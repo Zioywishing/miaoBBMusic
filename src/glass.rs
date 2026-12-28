@@ -1,5 +1,7 @@
 //! Small clipped backdrops. One compiled effect per scene, and a bounded pool
 //! of uniform slots reused after the old nodes are detached on a remount.
+#![forbid(unsafe_code)]
+
 use crate::{scene::shape, ui::Ui};
 use lim_liquid_glass::{
     GlassBackdropSlots, GlassBackdropSpec, GlassEffects, GlassMaterial, GlassTier, clamp_glass_dpr,
@@ -29,6 +31,22 @@ fn optics(radius: f32) -> ([f32; 4], [f32; 4]) {
 impl Materials {
     pub fn reset(&mut self) {
         self.used = 0;
+    }
+    pub fn teardown(&mut self, e: &mut UiEngine) -> anyhow::Result<()> {
+        for s in self.pool.drain(..) {
+            e.destroy_slot(s.track_geom)?;
+            e.destroy_slot(s.lens_geom)?;
+            e.destroy_slot(s.viewport_meta)?;
+            e.destroy_slot(s.pointer_light)?;
+            e.destroy_slot(s.optics_a)?;
+            e.destroy_slot(s.optics_b)?;
+            e.destroy_slot(s.orb_geom)?;
+            e.destroy_slot(s.lens_lift)?;
+            e.destroy_slot(s.lens_state)?;
+            e.destroy_slot(s.rim_color)?;
+        }
+        self.used = 0;
+        Ok(())
     }
     #[cfg(test)]
     pub fn liquid_count(&self) -> usize {
@@ -166,21 +184,84 @@ struct Material {
     space: GlassSpace,
 }
 
-pub fn plate(ui: &mut Ui<'_>, r: Rect, lens: [f32; 4], light: bool) {
+pub fn plate(ui: &mut Ui<'_>, r: Rect, lens: [f32; 4], light: bool, alpha: Option<Slot<f32>>) {
     let (x, y, w, h) = (r.left, r.top, r.width(), r.height());
     if w < 2. || h < 2. {
         return;
     }
     let rad = w.min(h) * 0.5;
-    let (tier, _) = backdrop(ui, r, lens, light, None);
-    ui.rect(x, y, w, h, rad, tint(tier, light));
-    ui.border(
-        x + 0.5,
-        y + 0.5,
-        w - 1.,
-        h - 1.,
-        rad - 0.5,
-        Color::WHITE.with_a(if light { 202 } else { 110 }),
+    let Some(alpha) = alpha else {
+        let (tier, _) = backdrop(ui, r, lens, light, None);
+        ui.rect(x, y, w, h, rad, tint(tier, light));
+        ui.border(
+            x + 0.5,
+            y + 0.5,
+            w - 1.,
+            h - 1.,
+            rad - 0.5,
+            Color::WHITE.with_a(if light { 202 } else { 110 }),
+        );
+        return;
+    };
+    let envelope = Rect::from_wh(w, h).with_outset((4., 4.));
+    let Material {
+        tier,
+        filter,
+        space,
+        ..
+    } = material(ui, r, lens, light, None, envelope);
+    crate::controls::layer(ui, None, Some(alpha), false, |ui| {
+        crate::controls::theme_shadow(ui, [x, y, w, h], rad, false);
+    });
+    let s = space.0;
+    let mut rim = crate::scene::fill(Color::WHITE.with_a(if light { 202 } else { 110 }));
+    rim.set_stroke(true).set_stroke_width(s);
+    let rim_rect = sk::RRect::new_rect_xy(
+        Rect::from_xywh(0.5 * s, 0.5 * s, (w - 1.).max(0.) * s, (h - 1.).max(0.) * s),
+        (rad - 0.5).max(0.) * s,
+        (rad - 0.5).max(0.) * s,
+    );
+    let clip_node = ui.scene.add(
+        ui.engine,
+        ui.parent,
+        r,
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            transform: Prop::Static(space.transform(r, r)),
+            shape: shape(w * s, h * s, rad * s),
+            clip: lim_ui_core::ClipScope::Children,
+            ..Default::default()
+        },
+    );
+    ui.scene.add(
+        ui.engine,
+        clip_node,
+        Rect::from_wh(w, h),
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            shape: shape(w * s, h * s, rad * s),
+            clip: lim_ui_core::ClipScope::Content,
+            layer: Some(lim_ui_core::SaveLayerSpec {
+                opacity: Prop::Slot(alpha),
+                backdrop: filter,
+                backdrop_tile_mode: sk::TileMode::Clamp,
+                bounds: space.bounds(envelope),
+                ..Default::default()
+            }),
+            content: vec![
+                DrawOp::Shape {
+                    geometry: None,
+                    paint: Reactive::Static(crate::scene::fill(tint(tier, light))),
+                    bounds: BoundsPolicy::Auto,
+                },
+                DrawOp::Shape {
+                    geometry: Some(Reactive::Static(NodeShape::RRect(rim_rect))),
+                    paint: Reactive::Static(rim),
+                    bounds: BoundsPolicy::Auto,
+                },
+            ],
+            ..Default::default()
+        },
     );
 }
 
@@ -205,6 +286,7 @@ pub(crate) fn backdrop(
     crate::controls::theme_shadow(ui, [x, y, w, h], rad, false);
     if let Some(filter) = filter {
         ui.scene.add(
+            ui.engine,
             ui.parent,
             r,
             VisualSpec {
@@ -244,7 +326,7 @@ fn material(
     let mut slots = None;
     if matches!(tier, Mode::Liquid | Mode::Performance) {
         materials.performance = tier == Mode::Performance;
-        filter = materials.liquid(&mut ui.scene.engine, r, lens, light, dpr, envelope);
+        filter = materials.liquid(ui.engine, r, lens, light, dpr, envelope);
         if filter.is_some() {
             slots = Some(materials.pool[materials.used - 1]);
         } else {
@@ -296,6 +378,13 @@ impl SearchPlate {
         }
     }
 
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        engine.destroy_slot(self.translation)?;
+        engine.destroy_slot(self.size)?;
+        self.lens = None;
+        Ok(())
+    }
+
     pub fn sample(&self, engine: &mut UiEngine, dest: Rect, field: Rect) -> anyhow::Result<()> {
         let (w, h) = (field.width(), field.height());
         engine.set_slot(self.translation, self.space.transform(dest, field))?;
@@ -337,6 +426,7 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
     plate.light = light;
     let size = plate.size;
     let shift = plate.translation;
+    let dark = ui.p.dark;
     let shape = Reactive::dynamic([size.into()], move |ctx| {
         let [w, h] = *ctx.read(size)?;
         let radius = w.min(h) * 0.5;
@@ -351,15 +441,59 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
         paint: Reactive::Static(brush),
         bounds: BoundsPolicy::Auto,
     };
-    let mut shadow = crate::scene::fill(Color::BLACK.with_a(if light { 23 } else { 56 }));
-    shadow.set_mask_filter(sk::MaskFilter::blur(
-        sk::BlurStyle::Outer,
-        7. * space.0,
-        true,
-    ));
+    // Match `controls::theme_shadow(..., false)` (used by NavigationBar) so
+    // returning from search to the dock search button has zero shadow pop.
+    let s = space.0;
+    let shadow_pic = Reactive::dynamic([size.into()], move |ctx| {
+        let [w, h] = *ctx.read(size)?;
+        let radius = w.min(h) * 0.5;
+        let tint = if dark {
+            Color::BLACK
+        } else {
+            Color::new(0xff0f172a)
+        };
+        let layers: [(f32, f32, f32); 2] = if dark {
+            [(8., 24., 0.44), (1., 2., 0.28)]
+        } else {
+            [(8., 24., 0.08), (2., 6., 0.04)]
+        };
+        let pad = 44. * s;
+        let mut recorder = sk::PictureRecorder::new();
+        let canvas = recorder.begin_recording(
+            Rect::from_xywh(-pad, -pad, w + 2. * pad, h + 2. * pad),
+            false,
+        );
+        canvas.save();
+        let base = Rect::from_wh(w, h);
+        canvas.clip_rrect(
+            sk::RRect::new_rect_xy(base, radius, radius),
+            sk::ClipOp::Difference,
+            true,
+        );
+        let mut brush = sk::Paint::default();
+        brush.set_anti_alias(true);
+        for &(dy, blur, alpha) in layers.iter().rev() {
+            let color = tint.with_a((tint.a() as f32 * alpha).round() as u8);
+            brush.set_color(color).set_mask_filter(sk::MaskFilter::blur(
+                sk::BlurStyle::Normal,
+                blur * 0.5 * s,
+                true,
+            ));
+            canvas.draw_round_rect(Rect::from_xywh(0., dy * s, w, h), radius, radius, &brush);
+        }
+        canvas.restore();
+        recorder.finish_recording_as_picture(None).ok_or(
+            lim_ui_core::ResolveError::InvalidSkiaObject("search_shadow"),
+        )
+    });
     let mut edge = crate::scene::fill(Color::WHITE.with_a(if light { 202 } else { 110 }));
     edge.set_stroke(true).set_stroke_width(space.0);
-    let mut underlay = vec![paint(shadow)];
+    let mut underlay = vec![DrawOp::Picture {
+        picture: shadow_pic,
+        matrix: None,
+        paint: None,
+        bounds: space.bounds(envelope.with_outset((44., 44.))),
+    }];
     if let Some(filter) = filter {
         underlay.push(DrawOp::Backdrop {
             filter,
@@ -368,6 +502,7 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
         });
     }
     ui.scene.add(
+        ui.engine,
         ui.parent,
         r,
         VisualSpec {
@@ -383,60 +518,37 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
 
 /// An animated lens and its source occupy different coordinate systems.
 /// Keep a fixed, full-resolution sampling square through the entire spring.
+///
+/// Both desktop libmpv and Android Route B present video frames directly as
+/// Skia `sk::Image`s, so `DrawOp::Backdrop` samples the live video surface in
+/// physical pixel coordinates uniformly on all platforms without PixelCopy.
 pub(crate) struct PausePlate {
     radius: Slot<f32>,
+    alpha: Slot<f32>,
     size: f32,
     half: f32,
     lens: Option<GlassBackdropSlots>,
-    image: Slot<Option<sk::Image>>,
-    #[cfg(target_os = "android")]
-    geometry: Option<[i32; 3]>,
-    waiting_since: Option<std::time::Instant>,
 }
 impl PausePlate {
     pub fn new(engine: &mut UiEngine) -> Self {
         Self {
             radius: engine.create_slot(1.),
+            alpha: engine.create_slot(1.),
             size: 0.,
             half: 0.,
             lens: None,
-            image: engine.create_slot(None::<sk::Image>),
-            #[cfg(target_os = "android")]
-            geometry: None,
-            waiting_since: None,
         }
+    }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        engine.destroy_slot(self.radius)?;
+        engine.destroy_slot(self.alpha)?;
+        self.lens = None;
+        self.size = 0.;
+        Ok(())
     }
     pub fn clear(&mut self) {
         self.size = 0.;
-        self.waiting_since = None;
         self.lens = None;
-        #[cfg(target_os = "android")]
-        if self.geometry.take().is_some() {
-            crate::playback::pause_sample([0; 3]);
-        }
-    }
-    #[cfg(target_os = "android")]
-    pub fn refresh(&mut self, engine: &mut UiEngine) -> bool {
-        let Some(geometry) = self.geometry else {
-            return false;
-        };
-        let Some(image) = crate::playback::pause_sample(geometry) else {
-            // No decoder surface (e.g. a protected stream). Never withhold
-            // the controls if the host cannot supply a readable frame.
-            if self
-                .waiting_since
-                .is_some_and(|t| crate::motion::elapsed(&t).as_millis() >= 160)
-            {
-                self.waiting_since = None;
-                return true;
-            }
-            return false;
-        };
-        self.waiting_since = None;
-        engine.set_slot(self.image, Some(image)).is_ok()
-    }
-    pub fn waiting(&self) -> bool {
-        self.waiting_since.is_some()
     }
     pub fn mount(&mut self, ui: &mut Ui<'_>, stage: [f32; 4], diameter: f32) {
         let [x, y, w, h] = stage;
@@ -456,57 +568,19 @@ impl PausePlate {
         } = material(ui, r, [0.; 4], false, None, env);
         self.lens = slots;
         let radius = self.radius;
+        let alpha = self.alpha;
         let c = self.half * space.0;
-        let shape = Reactive::dynamic([radius.into()], move |ctx| {
-            let rad = *ctx.read(radius)? * space.0;
-            Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
-                Rect::new(c - rad, c - rad, c + rad, c + rad),
-                rad,
-                rad,
-            )))
-        });
+        let make_shape = || {
+            Reactive::dynamic([radius.into()], move |ctx| {
+                let rad = *ctx.read(radius)? * space.0;
+                Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
+                    Rect::new(c - rad, c - rad, c + rad, c + rad),
+                    rad,
+                    rad,
+                )))
+            })
+        };
         let mut content = Vec::new();
-        #[cfg(target_os = "android")]
-        if tier == Mode::Tint && self.geometry.take().is_some() {
-            self.waiting_since = None;
-            crate::playback::pause_sample([0; 3]);
-        }
-        if cfg!(target_os = "android") && tier != Mode::Tint {
-            #[cfg(target_os = "android")]
-            {
-                let geometry = [
-                    edge as i32,
-                    (w * dpr).round() as i32,
-                    (h * dpr).round() as i32,
-                ];
-                if self.geometry != Some(geometry) {
-                    self.geometry = Some(geometry);
-                    self.waiting_since = Some(crate::motion::now());
-                    if let Err(e) = ui.scene.engine.set_slot(self.image, None) {
-                        ui.scene.error = Some(e.into());
-                    }
-                }
-                self.refresh(&mut ui.scene.engine);
-            }
-            content.push(DrawOp::Image {
-                image: lim_ui_core::ImageSource::Slot(self.image),
-                src: None,
-                dst: Some(Reactive::Static(Rect::from_wh(
-                    side * space.0,
-                    side * space.0,
-                ))),
-                sampling: sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-                paint: None,
-                bounds: space.bounds(env),
-            });
-        }
-        if let Some(filter) = filter {
-            content.push(DrawOp::Backdrop {
-                filter,
-                tile_mode: sk::TileMode::Clamp,
-                bounds: space.bounds(env),
-            });
-        }
         let mut edge = crate::scene::fill(Color::WHITE.with_a(110));
         edge.set_stroke(true).set_stroke_width(2. * space.0);
         for paint in [crate::scene::fill(tint(tier, false)), edge] {
@@ -516,25 +590,48 @@ impl PausePlate {
                 bounds: BoundsPolicy::Auto,
             });
         }
-        ui.scene.add(
+        // Clip on the outer device-space wrapper first so the inner SaveLayer's
+        // backdrop samples live video pixels inside the animated circle, then
+        // composites backdrop + tint + rim back with smooth opacity modulation.
+        let clip_node = ui.scene.add(
+            ui.engine,
             ui.parent,
             r,
             VisualSpec {
                 hit: HitMode::IgnoreSubtree,
                 transform: Prop::Static(space.transform(r, r)),
-                shape,
+                shape: make_shape(),
+                clip: lim_ui_core::ClipScope::Children,
+                ..Default::default()
+            },
+        );
+        ui.scene.add(
+            ui.engine,
+            clip_node,
+            Rect::from_wh(r.width(), r.height()),
+            VisualSpec {
+                hit: HitMode::IgnoreSubtree,
+                shape: make_shape(),
                 clip: lim_ui_core::ClipScope::Content,
+                layer: Some(lim_ui_core::SaveLayerSpec {
+                    opacity: Prop::Slot(alpha),
+                    backdrop: filter,
+                    backdrop_tile_mode: sk::TileMode::Clamp,
+                    bounds: space.bounds(env),
+                    ..Default::default()
+                }),
                 content,
                 ..Default::default()
             },
         );
     }
-    pub fn sample(&self, engine: &mut UiEngine, scale: f32) -> anyhow::Result<()> {
+    pub fn sample(&self, engine: &mut UiEngine, scale: f32, alpha: f32) -> anyhow::Result<()> {
         if self.size <= 0. {
             return Ok(());
         }
         let rad = self.size * 0.5 * scale;
         engine.set_slot(self.radius, rad)?;
+        engine.set_slot(self.alpha, alpha.clamp(0., 1.))?;
         if let Some(lens) = self.lens {
             let r = (rad - 0.45).max(0.5);
             let (a, b) = optics(r);
@@ -611,8 +708,9 @@ mod tests {
     // even when the end result is upscaled to the correct display dimensions.
     #[test]
     fn clear_glass_preserves_device_pixel_detail() -> anyhow::Result<()> {
-        use crate::scene::{VP, style};
-        use lim_ui_core::{Background, RepaintRegion, ReplayRequest};
+        use crate::scene::style;
+        use lim_ui_core::{Background, RepaintRegion, ReplayRequest, ViewportId};
+        const VP: ViewportId = ViewportId(0);
         for density in [1., 2.25, 3.] {
             let mut engine = UiEngine::new();
             let root =

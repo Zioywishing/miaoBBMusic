@@ -21,28 +21,43 @@ fn queue_item(item: &Value) -> Value {
 impl App {
     pub(super) fn sync_controllers(&mut self) {
         self.controllers.set_device(self.extensions.device());
-        #[cfg(target_os = "android")]
-        let wake = self.wake.handle();
+        let inventory = self.extensions.inventory().into_owned();
+        // Resolve scripts upfront via PlatformBridge (immediate on desktop,
+        // non-blocking cache + async ExtensionCommand on Android).
+        let mut resolved = std::collections::HashMap::new();
+        let mut ready_inventory = Vec::with_capacity(inventory.len());
+        for item in inventory.iter() {
+            if item["enabled"] == true && item["controller"] == true {
+                let target = json!({"id": item["id"], "revision": item["revision"]});
+                match self.fetch_extension_script("controller", &target, "未找到插件控制器") {
+                    Some(res) => {
+                        resolved.insert(
+                            (s(&item["id"]).to_owned(), s(&item["revision"]).to_owned()),
+                            res,
+                        );
+                        ready_inventory.push(item.clone());
+                    }
+                    None => {
+                        // Still awaiting async PlatformEvent::ExtensionReply on Android.
+                    }
+                }
+            } else {
+                ready_inventory.push(item.clone());
+            }
+        }
+        let wake = self.wake.clone();
         let changed = self.controllers.sync(
             &self.path,
-            &self.extensions.inventory(),
+            &ready_inventory,
             move || {
-                #[cfg(target_os = "android")]
                 wake.wake();
             },
             |target| {
-                // The Android manager has already read and checked this
-                // bundle. Read its in-memory script once per enabled revision.
-                #[cfg(target_os = "android")]
-                let reply = android::extension_command("controller", target)?;
-                #[cfg(not(target_os = "android"))]
-                let reply = self.desktop_plugins.command("controller", target)?;
-                reply["script"].as_str().map(str::to_owned).ok_or_else(|| {
-                    reply["error"]
-                        .as_str()
-                        .unwrap_or("未找到插件控制器")
-                        .to_string()
-                })
+                let key = (s(&target["id"]).to_owned(), s(&target["revision"]).to_owned());
+                resolved
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| Err("未找到插件控制器".into()))
             },
         );
         if changed {
@@ -166,7 +181,7 @@ impl App {
         }
     }
 
-    pub(super) fn poll_controllers(&mut self) {
+    pub(super) fn poll_controllers(&mut self, engine: &mut UiEngine, now: Instant) {
         if self
             .controllers
             .overlay_changed(self.media.controller_epoch, self.player.status.position_ms)
@@ -189,7 +204,7 @@ impl App {
             }
         }
         for request in commands {
-            let outcome = self.apply_controller_command(&request);
+            let outcome = self.apply_controller_command(engine, &request);
             self.controllers.ack(&request, outcome);
         }
         if changed
@@ -198,7 +213,6 @@ impl App {
         {
             self.invalidate();
         }
-        let now = Instant::now();
         if self.controllers.due(now) {
             let player = self.controller_snapshot();
             self.controllers.update(now, &player);
@@ -219,7 +233,7 @@ impl App {
         self.controllers.document_result(ticket, result);
     }
 
-    fn apply_controller_command(&mut self, request: &Request) -> &'static str {
+    fn apply_controller_command(&mut self, engine: &mut UiEngine, request: &Request) -> &'static str {
         let mut target = request.target();
         if !request.current() || !self.extensions.accepts(&target) {
             return "stale";
@@ -236,13 +250,11 @@ impl App {
         // changed. No script-provided method name reaches the JNI bridge.
         match key {
             "connect" | "get" => {
-                #[cfg(target_os = "android")]
-                let wake = self.wake.handle();
+                let wake = self.wake.clone();
                 return match self.controllers.start_network(
                     request,
                     self.runtime.handle(),
                     move || {
-                        #[cfg(target_os = "android")]
                         wake.wake();
                     },
                 ) {
@@ -345,31 +357,31 @@ impl App {
                     return "unavailable";
                 }
                 if !active || status.paused || status.ended || status.error.is_some() {
-                    self.media_action("player.toggle", Value::Null);
+                    self.media_action(engine, "player.toggle", Value::Null);
                 }
             }
             "pause" if active => {
                 if !status.paused && !status.ended && status.error.is_none() {
-                    self.media_action("player.toggle", Value::Null);
+                    self.media_action(engine, "player.toggle", Value::Null);
                 }
             }
             "seek" if active && !status.live && status.error.is_none() => {
                 let Some(ms) = value.as_u64().filter(|n| *n <= i64::MAX as u64) else {
                     return "invalid";
                 };
-                self.media_action("player.seek", json!(ms));
+                self.media_action(engine, "player.seek", json!(ms));
             }
             "speed" if active && !status.live => {
                 if !value.as_f64().is_some_and(|v| (0.25..=4.).contains(&v)) {
                     return "invalid";
                 }
-                self.media_action("player.speed", value.clone());
+                self.media_action(engine, "player.speed", value.clone());
             }
             "volume" if active => {
                 if !value.as_f64().is_some_and(|v| (0.0..=1.).contains(&v)) {
                     return "invalid";
                 }
-                self.media_action("player.volume", value.clone());
+                self.media_action(engine, "player.volume", value.clone());
             }
             "quality" | "audioQuality" if active && !status.offline && !status.loading => {
                 let Some(q) = value.as_u64().and_then(|v| u32::try_from(v).ok()) else {
@@ -390,11 +402,11 @@ impl App {
                     return "unavailable";
                 }
                 if q != current {
-                    self.media_action(action, value.clone());
+                    self.media_action(engine, action, value.clone());
                 }
             }
-            "previous" if self.queue.can_prev() => self.media_action("player.prev", Value::Null),
-            "next" if self.queue.can_next() => self.media_action("player.next", Value::Null),
+            "previous" if self.queue.can_prev() => self.media_action(engine, "player.prev", Value::Null),
+            "next" if self.queue.can_next() => self.media_action(engine, "player.next", Value::Null),
             "select" => {
                 if !value["index"].is_u64()
                     || !value["videoId"].is_string()

@@ -6,7 +6,7 @@ use mbx_runtime::archive::Package;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 #[derive(Default)]
-pub(super) struct Store {
+pub(crate) struct Store {
     base: PathBuf,
     entries: BTreeMap<String, Item>,
     preview: Option<Preview>,
@@ -160,38 +160,12 @@ fn choose(save: Option<&str>) -> Result<Option<PathBuf>> {
         String::from_utf8(output.stdout)?.trim_end_matches(['\r', '\n']),
     )))
 }
-impl App {
-    pub(super) fn controller_open_document(&mut self, ticket: u64) {
-        let result = (|| -> Result<_> {
-            let Some(src) = choose(None)? else {
-                return Ok(None);
-            };
-            let path = self.path.join(format!("mbx-picked-{ticket}.txt"));
-            fs::copy(src, &path)?;
-            Ok(Some(path))
-        })();
-        self.controller_document_result(ticket, result.map_err(|e| e.to_string()));
-    }
-    pub(super) fn controller_save_document(&mut self, ticket: u64, path: PathBuf, name: String) {
-        let result = (|| -> Result<_> {
-            let Some(dest) = choose(Some(&name))? else {
-                return Ok(None);
-            };
-            fs::copy(path, &dest)?;
-            Ok(Some(dest))
-        })();
-        self.controller_document_result(ticket, result.map_err(|e| e.to_string()));
-    }
-    pub fn import_mbx(&mut self, file: &Path) -> Result<()> {
-        self.desktop_plugins.preview = Some(self.desktop_plugins.stage(file)?);
-        self.navigate(Route::root("plugins"), false);
-        self.extensions_changed();
-        Ok(())
-    }
+pub(crate) fn pick_desktop_file(save: Option<&str>) -> Result<Option<PathBuf>> {
+    choose(save)
 }
 
 impl Store {
-    pub(super) fn open(dir: &Path) -> Self {
+    pub(crate) fn open(dir: &Path) -> Self {
         let mut store = Self {
             base: dir.join("mbx"),
             ..Self::default()
@@ -201,6 +175,11 @@ impl Store {
         }
         store.collect();
         store
+    }
+
+    pub(crate) fn import_mbx(&mut self, file: &Path) -> Result<()> {
+        self.preview = Some(self.stage(file)?);
+        Ok(())
     }
     fn restore(&mut self) -> Result<()> {
         fs::create_dir_all(&self.base)?;
@@ -314,7 +293,7 @@ impl Store {
         self.collect();
         Ok(())
     }
-    pub(super) fn command(&mut self, method: &str, arg: &Value) -> Result<Value, String> {
+    pub(crate) fn command(&mut self, method: &str, arg: &Value) -> Result<Value, String> {
         let backup = matches!(
             method,
             "install"
@@ -552,6 +531,35 @@ impl Store {
 }
 
 #[cfg(test)]
+pub(crate) fn effect_fixture(name: &str, configuration: Value, slots: Value, order: u64) -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("extensions/examples/effects")
+        .join(name);
+    let mut meta: Value =
+        serde_json::from_slice(&fs::read(root.join("plugin.json")).unwrap()).unwrap();
+    let values = crate::plugin_support::values(&meta, &configuration, &slots);
+    meta["values"] = Value::Array(
+        meta["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| values[s(&p["id"])].clone())
+            .collect(),
+    );
+    meta["order"] = order.into();
+    meta["enabled"] = true.into();
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("assets")).unwrap();
+    fs::copy(root.join("filter.js"), temp.path().join("assets/filter.js")).unwrap();
+    let mut item = Item {
+        root: temp.path().to_owned(),
+        meta,
+    };
+    compile_effect(&mut item).unwrap();
+    item.meta
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::extension_controller::Controllers;
@@ -696,33 +704,4 @@ mod tests {
                 .exists()
         );
     }
-}
-
-#[cfg(test)]
-pub(crate) fn effect_fixture(name: &str, configuration: Value, slots: Value, order: u64) -> Value {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("extensions/examples/effects")
-        .join(name);
-    let mut meta: Value =
-        serde_json::from_slice(&fs::read(root.join("plugin.json")).unwrap()).unwrap();
-    let values = crate::plugin_support::values(&meta, &configuration, &slots);
-    meta["values"] = Value::Array(
-        meta["parameters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| values[s(&p["id"])].clone())
-            .collect(),
-    );
-    meta["order"] = order.into();
-    meta["enabled"] = true.into();
-    let temp = tempfile::tempdir().unwrap();
-    fs::create_dir(temp.path().join("assets")).unwrap();
-    fs::copy(root.join("filter.js"), temp.path().join("assets/filter.js")).unwrap();
-    let mut item = Item {
-        root: temp.path().to_owned(),
-        meta,
-    };
-    compile_effect(&mut item).unwrap();
-    item.meta
 }

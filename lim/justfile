@@ -1,0 +1,28 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+    @just --list
+
+fmt:
+    cd bindings/js && bun run fmt
+
+fmt-check:
+    cd bindings/js && bun run fmt:check
+
+lint:
+    cd bindings/js && bun run lint
+
+typecheck:
+    cd bindings/js && bun run typecheck
+
+test-js:
+    cd bindings/js && bun test
+
+test-rust:
+    cargo test --workspace
+
+check-rust:
+    cargo clippy --workspace --all-targets -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+check: fmt-check lint typecheck test-js test-rust check-rust

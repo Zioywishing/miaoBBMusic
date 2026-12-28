@@ -6,7 +6,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use md5::{Digest, Md5};
-use reqwest::Client;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER};
 use serde::de::{DeserializeOwned, Deserializer};
@@ -35,7 +34,7 @@ use crate::domain::catalog::{
     VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStaffMember, VideoStats, VideoSummary,
     VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
-use crate::infrastructure::http::webpki_client_builder;
+use crate::infrastructure::http::{ResettableClient, webpki_client_builder};
 
 const DEFAULT_API_ORIGIN: &str = "https://api.bilibili.com";
 const DEFAULT_PASSPORT_ORIGIN: &str = "https://passport.bilibili.com";
@@ -169,9 +168,9 @@ struct AiSummaryCache {
 }
 
 pub struct BilibiliClient {
-    client: Client,
-    subtitle_client: Client,
-    redirect_client: Client,
+    client: ResettableClient,
+    subtitle_client: ResettableClient,
+    redirect_client: ResettableClient,
     cookies: Arc<Jar>,
     api_origin: String,
     passport_origin: String,
@@ -275,30 +274,46 @@ impl BilibiliClient {
             .flatten();
         let redirect_test_origin = allowed_subtitle_test_origin.clone();
         let subtitle_headers = headers.clone();
-        let client = webpki_client_builder()
-            .cookie_provider(cookies.clone())
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .default_headers(headers)
-            .referer(true)
-            .build()?;
-        let subtitle_client = webpki_client_builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .default_headers(subtitle_headers)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() < 5
-                    && is_allowed_subtitle_url(attempt.url(), redirect_test_origin.as_ref())
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .build()?;
-        let redirect_client = webpki_client_builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let client_cookies = cookies.clone();
+        let client_headers = headers.clone();
+        let client = ResettableClient::new(move || {
+            webpki_client_builder()
+                .cookie_provider(client_cookies.clone())
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .default_headers(client_headers.clone())
+                .referer(true)
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(20))
+                .build()
+        })?;
+        let subtitle_client = ResettableClient::new(move || {
+            let redirect_test_origin = redirect_test_origin.clone();
+            webpki_client_builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .default_headers(subtitle_headers.clone())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() < 5
+                        && is_allowed_subtitle_url(attempt.url(), redirect_test_origin.as_ref())
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+                .build()
+        })?;
+        let redirect_client = ResettableClient::new(|| {
+            webpki_client_builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(5))
+                .build()
+        })?;
         Ok(Self {
             client,
             subtitle_client,
@@ -323,6 +338,14 @@ impl BilibiliClient {
             emote_panel_cache: Mutex::new(HashMap::new()),
             buvid_seeded: AtomicBool::new(false),
         })
+    }
+
+    /// Drops pooled HTTP sockets across all Bilibili clients while preserving
+    /// the shared cookie jar and WBI/metadata caches.
+    pub fn reset_network_connections(&self) {
+        let _ = self.client.reset();
+        let _ = self.subtitle_client.reset();
+        let _ = self.redirect_client.reset();
     }
 
     fn raw_cookies(&self) -> Option<String> {
@@ -2726,12 +2749,22 @@ impl BilibiliClient {
         fresh_idx: u32,
     ) -> Result<FeedPage, BilibiliError> {
         let signer = self.get_wbi_signer().await?;
-        let fresh_idx_str = fresh_idx.to_string();
+        // Bilibili's anonymous rcmd feed keys pagination on `fresh_idx` and ignores
+        // an unsent `page` cursor. Combine the pull-to-refresh generation (`fresh_idx`)
+        // with the infinite-scroll `page` number so scroll pages advance cleanly and
+        // pull-to-refresh jumps to a disjoint batch instead of replaying page 2.
+        let request_fresh_idx = fresh_idx
+            .max(1)
+            .saturating_sub(1)
+            .saturating_mul(32)
+            .saturating_add(page.max(1));
+        let fresh_idx_str = request_fresh_idx.to_string();
         let signed = signer.sign_at(
             &[
                 ("ps", "20"),
                 ("fresh_type", "4"),
                 ("fresh_idx", &fresh_idx_str),
+                ("fresh_idx_1h", &fresh_idx_str),
                 ("feed_version", "V8"),
             ],
             unix_timestamp()?,

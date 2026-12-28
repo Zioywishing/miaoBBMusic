@@ -150,6 +150,7 @@ struct Feed {
     messages: VecDeque<Value>,
     unpublished: usize,
     dirty: bool,
+    wake: crate::wakeup::WakeupHub,
 }
 type Shared = Arc<Mutex<Feed>>;
 
@@ -189,8 +190,15 @@ impl Feed {
     }
 }
 fn update(shared: &Shared, change: impl FnOnce(&mut Feed)) {
-    if let Ok(mut feed) = shared.lock() {
+    let wake = {
+        let Ok(mut feed) = shared.lock() else {
+            return;
+        };
         change(&mut feed);
+        feed.dirty.then(|| feed.wake.clone())
+    };
+    if let Some(wake) = wake {
+        wake.wake();
     }
 }
 
@@ -213,11 +221,58 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct LiveChat {
     active: Option<Session>,
+    wake: crate::wakeup::WakeupHub,
 }
 
 impl LiveChat {
+    pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
+        self.wake = wake.clone();
+        if let Some(active) = &self.active
+            && let Ok(mut feed) = active.feed.lock()
+        {
+            feed.wake = wake;
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        let active = self.active.as_ref()?;
+        let feed = active.feed.lock().ok()?;
+        let now = Instant::now();
+        let target = if feed.dirty {
+            Some(active.publish_at)
+        } else if !active.task.is_finished() {
+            // Renew the foreground poll lease before POLL_LEASE expires so a
+            // quiet paused stream never silently disconnects under zero-polling.
+            feed.last_poll.map(|t| t + POLL_LEASE / 2)
+        } else {
+            None
+        }?;
+        let remaining = target.saturating_duration_since(now);
+        Some(std::time::Instant::now() + remaining)
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.enabled)
+    }
+
     pub fn disconnect(&mut self) {
         self.active = None;
+    }
+
+    /// Immediately aborts any stale WebSocket/backoff task and reconnects with
+    /// a fresh ticket while preserving already-received room messages.
+    pub fn reconnect(&mut self, host: &Host, runtime: &Handle) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.task.abort();
+        let room = active.room;
+        if let Ok(mut feed) = active.feed.lock() {
+            feed.status("connecting");
+            feed.unpublished = 0;
+        }
+        *active.overlay.get_mut() = Overlay::default();
+        active.task = runtime.spawn(subscribe(host.clone(), room, active.feed.clone()));
     }
 
     /// Poll from App::tick. Replacing the room DTO while changing qualities
@@ -250,6 +305,7 @@ impl LiveChat {
             let feed = Arc::new(Mutex::new(Feed {
                 status: "connecting",
                 dirty: true,
+                wake: self.wake.clone(),
                 ..Feed::default()
             }));
             let task = runtime.spawn(subscribe(host.clone(), room, feed.clone()));
@@ -266,13 +322,13 @@ impl LiveChat {
             return false;
         };
         let now = Instant::now();
-        if !fresh && now < active.publish_at {
-            return false;
-        }
         let Ok(mut feed) = active.feed.lock() else {
             return false;
         };
         feed.last_poll = Some(now);
+        if !fresh && now < active.publish_at {
+            return false;
+        }
         if active.task.is_finished() {
             match feed.status {
                 "suspended" => {
@@ -291,6 +347,7 @@ impl LiveChat {
         }
         if active.enabled {
             let overlay = active.overlay.get_mut();
+            let arrived = crate::motion::now();
             for msg in feed
                 .messages
                 .iter()
@@ -300,7 +357,7 @@ impl LiveChat {
                     if overlay.pending.len() >= MAX_SCROLL {
                         overlay.pending.pop_front();
                     }
-                    overlay.pending.push_back((now, msg.clone()));
+                    overlay.pending.push_back((arrived, msg.clone()));
                 }
             }
         }
@@ -629,9 +686,17 @@ async fn subscribe(host: Host, room: u64, feed: Shared) {
         tokio::select! {
             _ = &mut running => return,
             _ = time::sleep_until(expires) => {
-                let Ok(mut f) = feed.lock() else { return };
-                if f.last_poll == last_poll {
-                    f.status("suspended");
+                let wake = {
+                    let Ok(mut f) = feed.lock() else { return };
+                    if f.last_poll == last_poll {
+                        f.status("suspended");
+                        Some(f.wake.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(wake) = wake {
+                    wake.wake();
                     return;
                 }
             }
@@ -790,18 +855,30 @@ async fn connect(
 // while measuring text or replaying a picture.
 const MAX_SCROLL: usize = 120;
 const CLEARANCE: f32 = 24.;
-#[derive(Default)]
 struct Overlay {
-    pending: VecDeque<(Instant, Value)>,
+    pending: VecDeque<(std::time::Instant, Value)>,
     bullets: Vec<Bullet>,
-    last: Option<Instant>,
+    last: Option<std::time::Instant>,
     style: Option<OverlayStyle>,
+    fade: crate::motion::ScalarMotion,
+}
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            bullets: Vec::new(),
+            last: None,
+            style: None,
+            fade: crate::motion::ScalarMotion::at(1.),
+        }
+    }
 }
 struct Bullet {
     lane: usize,
     x: f32,
     width: f32,
     speed: f32,
+    own: bool,
     picture: sk::Picture,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -944,8 +1021,33 @@ impl Overlay {
                 x: style.w,
                 width,
                 speed,
+                own,
                 picture,
             });
+        }
+    }
+
+    fn adapt_style(&mut self, old: OverlayStyle, next: OverlayStyle) {
+        if next.block_scroll && !old.block_scroll {
+            self.bullets.retain(|b| b.own);
+        }
+        let width_scale = if old.w > 0. { next.w / old.w } else { 1. };
+        let speed_scale = if old.speed > 0. {
+            next.speed / old.speed
+        } else {
+            1.
+        };
+        let lanes = next.lanes.max(1);
+        for bullet in &mut self.bullets {
+            if (width_scale - 1.).abs() > 1e-3 {
+                bullet.x *= width_scale;
+            }
+            if (speed_scale - 1.).abs() > 1e-3 {
+                bullet.speed *= speed_scale;
+            }
+            if bullet.lane >= lanes {
+                bullet.lane %= lanes;
+            }
         }
     }
 }
@@ -953,11 +1055,13 @@ impl LiveChat {
     /// A connected room can be silent for minutes. Never schedule overlay
     /// frames merely because the session has enabled comments.
     pub fn moving(&self, settings: &Value) -> bool {
-        settings["showDanmaku"] == true
-            && self.active.as_ref().is_some_and(|s| {
-                let layer = s.overlay.borrow();
-                s.enabled && !(layer.pending.is_empty() && layer.bullets.is_empty())
-            })
+        self.active.as_ref().is_some_and(|s| {
+            let layer = s.overlay.borrow();
+            if layer.pending.is_empty() && layer.bullets.is_empty() {
+                return false;
+            }
+            (s.enabled && settings["showDanmaku"] == true) || layer.fade.active()
+        })
     }
 
     pub fn enabled(&self) -> bool {
@@ -966,7 +1070,9 @@ impl LiveChat {
     pub fn toggle(&mut self) {
         if let Some(active) = self.active.as_mut() {
             active.enabled = !active.enabled;
-            *active.overlay.get_mut() = Overlay::default();
+            let overlay = active.overlay.get_mut();
+            overlay.pending.clear();
+            overlay.fade.to(if active.enabled { 1. } else { 0. }, false);
         }
     }
     /// Called with the same clipped, local canvas as the video surface.
@@ -985,17 +1091,28 @@ impl LiveChat {
             return;
         };
         let mut overlay = active.overlay.borrow_mut();
-        if !active.enabled || settings["showDanmaku"] != true || w <= 0. || h <= 0. {
-            *overlay = Overlay::default();
-            return;
-        }
-        let now = Instant::now();
-        let style = OverlayStyle::read(settings, w, h, reduced);
-        if overlay.style != Some(style) {
-            overlay.style = Some(style);
+        let visible = active.enabled && settings["showDanmaku"] == true;
+        overlay.fade.to(if visible { 1. } else { 0. }, reduced);
+        let now = crate::motion::now();
+        let alpha = overlay.fade.step(
+            now,
+            crate::motion::MICRO,
+            crate::motion::Curve::Smooth,
+            reduced,
+        );
+        if w <= 0. || h <= 0. || (!visible && alpha <= 1e-3) {
+            overlay.pending.clear();
             overlay.bullets.clear();
             overlay.last = None;
+            return;
         }
+        let style = OverlayStyle::read(settings, w, h, reduced);
+        if let Some(old) = overlay.style
+            && old != style
+        {
+            overlay.adapt_style(old, style);
+        }
+        overlay.style = Some(style);
         let elapsed = overlay.last.replace(now).map_or(0., |t| {
             now.saturating_duration_since(t).as_secs_f32().min(0.1)
         });
@@ -1006,16 +1123,23 @@ impl LiveChat {
                 bullet.x -= elapsed * bullet.speed;
             }
             overlay.bullets.retain(|b| b.x + b.width >= -16.);
-            // Bound shaping and picture recording per frame even in a burst.
-            for _ in 0..8 {
-                let Some((arrival, msg)) = overlay.pending.pop_front() else {
-                    break;
-                };
-                if now.saturating_duration_since(arrival) <= Duration::from_millis(1500) {
-                    overlay.spawn(fonts, style, &msg);
+            if visible {
+                // Bound shaping and picture recording per frame even in a burst.
+                for _ in 0..8 {
+                    let Some((arrival, msg)) = overlay.pending.pop_front() else {
+                        break;
+                    };
+                    if now.saturating_duration_since(arrival) <= Duration::from_millis(1500) {
+                        overlay.spawn(fonts, style, &msg);
+                    }
                 }
             }
         }
+        let fade_paint = (alpha < 0.999).then(|| {
+            let mut paint = sk::Paint::default();
+            paint.set_alpha_f(alpha.clamp(0., 1.));
+            paint
+        });
         for bullet in &overlay.bullets {
             canvas.draw_picture(
                 &bullet.picture,
@@ -1023,7 +1147,7 @@ impl LiveChat {
                     bullet.x,
                     4. + bullet.lane as f32 * style.line,
                 ))),
-                None,
+                fade_paint.as_ref(),
             );
         }
     }
@@ -1243,5 +1367,126 @@ mod tests {
         assert!(user_message(&json!({"msg":" "})).is_none());
         assert!(user_message(&json!({"msg":"弹".repeat(40)})).is_some());
         assert!(user_message(&json!({"msg":"弹".repeat(41)})).is_none());
+    }
+
+    #[tokio::test]
+    async fn overlay_uses_frame_clock_retains_bullets_on_resize_and_fades_on_toggle() {
+        let mut fonts = FontCollection::new();
+        fonts.set_default_font_manager(sk::FontMgr::new(), None);
+        let mut surface = sk::surfaces::raster_n32_premul((640, 360)).unwrap();
+        let settings = json!({"showDanmaku": true});
+        let t0 = std::time::Instant::now();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut chat = LiveChat {
+            active: Some(Session {
+                room: 99,
+                task,
+                feed: Shared::default(),
+                publish_at: Instant::now(),
+                enabled: true,
+                overlay: RefCell::new(Overlay::default()),
+            }),
+            wake: crate::wakeup::WakeupHub::default(),
+        };
+        chat.active
+            .as_mut()
+            .unwrap()
+            .overlay
+            .get_mut()
+            .pending
+            .push_back((t0, json!({"text":"测试弹幕","color":"#ffffff"})));
+        {
+            let _f = crate::motion::Frame::at(t0);
+            chat.paint(
+                surface.canvas(),
+                &fonts,
+                640.,
+                360.,
+                &settings,
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            chat.active.as_ref().unwrap().overlay.borrow().bullets.len(),
+            1
+        );
+        let x0 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
+        // Advance frame clock by 50 ms and resize viewport: bullet must stay alive and advance.
+        {
+            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(50));
+            chat.paint(
+                surface.canvas(),
+                &fonts,
+                800.,
+                450.,
+                &settings,
+                false,
+                false,
+            );
+        }
+        let bullets_after_resize = chat.active.as_ref().unwrap().overlay.borrow().bullets.len();
+        assert_eq!(bullets_after_resize, 1);
+        let x1 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
+        assert!(x1 < x0 * (800. / 640.));
+        // Toggle off: smoothly fades out over 120 ms rather than wiping immediately.
+        chat.toggle();
+        assert!(chat.moving(&settings));
+        {
+            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(60));
+            chat.paint(
+                surface.canvas(),
+                &fonts,
+                800.,
+                450.,
+                &settings,
+                false,
+                false,
+            );
+        }
+        {
+            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(90));
+            chat.paint(
+                surface.canvas(),
+                &fonts,
+                800.,
+                450.,
+                &settings,
+                false,
+                false,
+            );
+        }
+        let mid_alpha = chat.active.as_ref().unwrap().overlay.borrow().fade.value;
+        assert!(
+            mid_alpha > 0. && mid_alpha < 1.,
+            "expected mid-fade alpha, got {mid_alpha}"
+        );
+        assert_eq!(
+            chat.active.as_ref().unwrap().overlay.borrow().bullets.len(),
+            1
+        );
+        // After 120 ms fade-out completes, bullets clear and moving() stops.
+        for step in 1..=6 {
+            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(90 + step * 30));
+            chat.paint(
+                surface.canvas(),
+                &fonts,
+                800.,
+                450.,
+                &settings,
+                false,
+                false,
+            );
+        }
+        assert!(
+            chat.active
+                .as_ref()
+                .unwrap()
+                .overlay
+                .borrow()
+                .bullets
+                .is_empty()
+        );
+        assert!(!chat.moving(&settings));
     }
 }

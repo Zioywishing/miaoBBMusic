@@ -33,6 +33,13 @@ impl Rail {
         self.header = None;
         self.saved.clear();
     }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        engine.destroy_slot(self.height)?;
+        engine.destroy_slot(self.shift)?;
+        engine.destroy_slot(self.corners)?;
+        self.clear();
+        Ok(())
+    }
     pub(crate) fn remember(&mut self, pos: &Offsets) {
         for id in READING.into_iter().chain([FOLD]) {
             if let Some(&v) = pos.get(id) {
@@ -76,16 +83,22 @@ impl Rail {
         offsets.get(id).map_or(0., |v| v[1])
     }
 }
+pub(super) fn sticky_corner_radius(scroll_y: f32, header_h: f32) -> f32 {
+    let delta = scroll_y - header_h;
+    ((-delta / 20.).clamp(0., 1.)) * 20.
+}
 impl crate::scene::Scene {
-    pub fn sync_watch_header(&mut self) -> anyhow::Result<()> {
+    pub fn sync_watch_header(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
         if let Some((id, _, height)) = self.watch.header
             && let Some(lane) = self.lanes.get(id)
         {
-            let delta = lane.state.offset()[1] - height;
-            self.engine
-                .set_slot(self.watch.shift, Matrix::translate((0., delta.max(0.))))?;
-            self.engine
-                .set_slot(self.watch.corners, (-delta / 20.).clamp(0., 1.))?;
+            let scroll_y = lane.state.offset()[1];
+            let delta = scroll_y - height;
+            engine.set_slot(self.watch.shift, Matrix::translate((0., delta.max(0.))))?;
+            engine.set_slot(
+                self.watch.corners,
+                sticky_corner_radius(scroll_y, height) / 20.,
+            )?;
         }
         Ok(())
     }
@@ -121,8 +134,9 @@ impl Watch<'_> {
         let p = ui.p;
         let slots = tab_slots(ui, tabs, w);
         let shift = ui.scene.watch.shift;
+        let corners = ui.scene.watch.corners;
         let right = pad + w;
-        let extent = slots.last().map_or(0., |(p, _)| p[0] + 36.);
+        let extent = slots.last().map_or(0., |(p, width)| p[0] - 4. + width);
         let available = (w - 76.).max(48.).min(w);
         let cur = tabs.iter().position(|t| t.id == active);
         let state = ui.discussion.map(|v| &v.tabs);
@@ -130,12 +144,13 @@ impl Watch<'_> {
             for (t, ([left, bar], width)) in tabs.iter().zip(&slots) {
                 let tx = x + left - 4.;
                 let on = active == t.id;
+                let title_w = (*bar + 8.).max(36.);
                 line_label(
                     ui,
                     t.title,
                     tx,
                     top,
-                    36.,
+                    title_w,
                     48.,
                     16.,
                     1.4,
@@ -146,9 +161,9 @@ impl Watch<'_> {
                     line_label(
                         ui,
                         &t.count,
-                        tx + 37.,
+                        tx + title_w + 1.,
                         top + 1.,
-                        *width - 43.,
+                        (*width - title_w - 7.).max(0.),
                         48.,
                         12.,
                         1.2,
@@ -156,9 +171,9 @@ impl Watch<'_> {
                         p.tertiary,
                     );
                 }
-                if !on {
+                if !on && !self.loading {
                     let from = cur.map_or(*left, |i| slots[i].0[0]);
-                    let from_w = cur.map_or(24., |i| slots[i].0[1]);
+                    let from_w = cur.map_or(*bar, |i| slots[i].0[1]);
                     let r = Rect::from_xywh(tx - 4., top, width.min(available.max(44.)), 51.);
                     crate::tabs::TabItem::new(r, on).hit(ui, || {
                         Action::Run(
@@ -169,16 +184,70 @@ impl Watch<'_> {
                 }
             }
             if let Some(i) = cur {
-                crate::tabs::underline(ui, x, top + 42., extent, slots[i].0, state);
+                crate::tabs::underline(ui, x, top + 42., extent.max(w), slots[i].0, state);
             }
         };
         crate::controls::layer(ui, Some(shift), None, true, |ui| {
             let whole = w + 2. * pad;
-            ui.rect(0., y, whole, 52., 0., p.surface);
-            crate::controls::layer(ui, None, Some(ui.scene.watch.corners), true, |ui| {
-                ui.rect(0., y, whole, 20., 0., p.bg);
-                ui.rect(0., y, whole, 42., 20., p.surface);
+            let bg_shape = lim_ui_core::Reactive::dynamic([corners.into()], move |ctx| {
+                let r = (*ctx.read(corners)? * 20.).clamp(0., 20.);
+                if r <= 0.05 {
+                    Ok(lim_ui_core::NodeShape::Rect(Rect::new_empty()))
+                } else {
+                    Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(
+                        whole,
+                        (r + 1.).min(20.),
+                    )))
+                }
             });
+            ui.scene.add(
+                ui.engine,
+                ui.parent,
+                Rect::from_xywh(0., y, whole, 20.),
+                lim_ui_core::VisualSpec {
+                    hit: lim_ui_core::HitMode::IgnoreSubtree,
+                    shape: bg_shape,
+                    content: vec![lim_ui_core::DrawOp::Shape {
+                        geometry: None,
+                        paint: lim_ui_core::Reactive::Static(crate::scene::fill(p.bg)),
+                        bounds: lim_ui_core::BoundsPolicy::Auto,
+                    }],
+                    ..Default::default()
+                },
+            );
+            let sheet_shape = lim_ui_core::Reactive::dynamic([corners.into()], move |ctx| {
+                let r = (*ctx.read(corners)? * 20.).clamp(0., 20.);
+                if r <= 0.05 {
+                    Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(whole, 52.)))
+                } else {
+                    Ok(lim_ui_core::NodeShape::RRect(
+                        skia_safe::RRect::new_rect_radii(
+                            Rect::from_wh(whole, 52.),
+                            &[
+                                skia_safe::Vector::new(r, r),
+                                skia_safe::Vector::new(r, r),
+                                skia_safe::Vector::new(0., 0.),
+                                skia_safe::Vector::new(0., 0.),
+                            ],
+                        ),
+                    ))
+                }
+            });
+            ui.scene.add(
+                ui.engine,
+                ui.parent,
+                Rect::from_xywh(0., y, whole, 52.),
+                lim_ui_core::VisualSpec {
+                    hit: lim_ui_core::HitMode::IgnoreSubtree,
+                    shape: sheet_shape,
+                    content: vec![lim_ui_core::DrawOp::Shape {
+                        geometry: None,
+                        paint: lim_ui_core::Reactive::Static(crate::scene::fill(p.surface)),
+                        bounds: lim_ui_core::BoundsPolicy::Auto,
+                    }],
+                    ..Default::default()
+                },
+            );
             ui.hit(0., y, whole, 52., Action::None);
             if extent > available {
                 ui.hscroll("watch.tabs", pad, y, available, 52., |ui| {
@@ -188,7 +257,7 @@ impl Watch<'_> {
             } else {
                 draw(ui, pad, y)
             }
-            if active == "comments" && !self.disabled() {
+            if active == "comments" && !self.disabled() && !self.loading {
                 let time = ui.route.params["commentSort"] == "time";
                 label(
                     ui,
@@ -215,7 +284,7 @@ impl Watch<'_> {
                     })
                     .collect();
                 ui.hit(right - 56., y, 64., 52., Action::Menu(options));
-            } else if active == "related" {
+            } else if active == "related" && !self.loading {
                 self.auto_next(ui, right, y + 2.);
             }
             ui.rect(0., y + 51.25, whole, 0.75, 0., p.line);

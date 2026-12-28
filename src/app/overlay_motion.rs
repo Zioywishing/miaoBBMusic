@@ -170,18 +170,21 @@ impl OverlayMotion {
         self.pause_plate.clear();
     }
 
-    #[cfg(target_os = "android")]
-    pub(super) fn refresh_pause(&mut self, engine: &mut UiEngine) -> bool {
-        let first = self.pause_plate.waiting();
-        let changed = self.pause_plate.refresh(engine);
-        if first && changed && self.pause.shown && !self.reduced {
-            self.pause.start = Some(crate::motion::now());
-        }
-        changed
+    pub(super) fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        self.clear_pause();
+        self.pause_plate.teardown(engine)?;
+        engine.destroy_slot(self.stage_matrix)?;
+        engine.destroy_slot(self.pause_matrix)?;
+        engine.destroy_slot(self.pause_alpha)?;
+        engine.destroy_slot(self.bars_alpha)?;
+        engine.destroy_slot(self.mini_alpha)?;
+        engine.destroy_slot(self.mini_matrix)?;
+        engine.destroy_slot(self.drag_matrix)?;
+        Ok(())
     }
+
     pub(super) fn active(&self) -> bool {
-        self.pause_plate.waiting()
-            || self.pause.start.is_some()
+        self.pause.start.is_some()
             || self.bars.start.is_some()
             || self.mini.start.is_some()
             || self.drag.release.is_some()
@@ -197,6 +200,10 @@ impl OverlayMotion {
 
     pub(super) fn mini_visible(&self) -> bool {
         self.mini.shown || self.mini.start.is_some()
+    }
+
+    pub(super) fn bars_alpha_value(&self) -> f32 {
+        self.bars.value(crate::motion::now()).clamp(0., 1.)
     }
 
     pub(super) fn finished(&mut self) -> bool {
@@ -245,22 +252,17 @@ impl OverlayMotion {
                 (now.saturating_duration_since(start).as_secs_f32() / (DURATION * 2).as_secs_f32())
                     .clamp(0., 1.)
             });
-            let a = if self.pause_plate.waiting() {
-                0.
-            } else if self.pause.shown {
-                t
-            } else {
-                1. - t
-            };
+            let a = if self.pause.shown { t } else { 1. - t };
             let scale = pause_scale(a);
             let mut matrix = Matrix::new_identity();
             matrix.set_scale_translate(
                 (scale, scale),
                 ((x + w * 0.5) * (1. - scale), (y + h * 0.5) * (1. - scale)),
             );
-            self.pause_plate.sample(engine, scale)?;
+            let alpha = (a * 3.).min(1.);
+            self.pause_plate.sample(engine, scale, alpha)?;
             engine.set_slot(self.pause_matrix, matrix)?;
-            engine.set_slot(self.pause_alpha, (a * 3.).min(1.))?;
+            engine.set_slot(self.pause_alpha, alpha)?;
         }
         let a = self.mini.value(now);
         engine.set_slot(self.mini_alpha, a)?;
@@ -319,9 +321,9 @@ impl OverlayMotion {
                 controls::layer(
                     ui,
                     None,
-                    // A desktop backdrop reads the already drawn video. An
-                    // alpha layer here would isolate it on transparent black.
-                    cfg!(target_os = "android").then_some(self.pause_alpha),
+                    // Both desktop and Android Route B draw video directly in Skia,
+                    // so the backdrop reads live video pixels without an isolating SaveLayer.
+                    None,
                     paused,
                     |ui| {
                         let size = controls::pause_diameter(ui.w, stage, full);
@@ -334,8 +336,7 @@ impl OverlayMotion {
                             self.pause_matrix,
                             &mut self.pause_plate,
                             video,
-                            (!cfg!(target_os = "android") && self.pause.start.is_some())
-                                .then_some(self.pause_alpha),
+                            self.pause.start.is_some().then_some(self.pause_alpha),
                         );
                     },
                 );
@@ -384,9 +385,13 @@ impl OverlayMotion {
             moving.then_some(self.mini_alpha),
             self.mini.shown,
             |ui| {
-                controls::layer(ui, Some(ui.scene.mini_shift), None, true, |ui| {
-                    controls::mini(ui, data, !self.mini.shown, self.drag_matrix)
-                })
+                controls::layer(
+                    ui,
+                    self.mini.shown.then_some(ui.scene.mini_shift),
+                    None,
+                    true,
+                    |ui| controls::mini(ui, data, !self.mini.shown, self.drag_matrix),
+                )
             },
         );
     }
@@ -511,14 +516,16 @@ mod tests {
     fn exiting_mini_and_controls_keep_only_the_transformed_stage_tappable() -> anyhow::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let images = crate::images::Images::new(runtime.handle().clone())?;
-        let mut scene = crate::scene::Scene::new()?;
-        scene
-            .engine
-            .set_viewport_size(crate::scene::VP, skia_safe::Size::new(390., 640.), 1.)?;
-        let mut motion = OverlayMotion::new(&mut scene.engine);
+        let vp = lim_ui_core::ViewportId(0);
+        let mut engine = UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, vp)?;
+        engine.set_viewport_size(vp, skia_safe::Size::new(390., 640.), 1.)?;
+        let mut motion = OverlayMotion::new(&mut engine);
+        let parent = scene.layer(&mut engine, scene.root, 390., 640.);
         let mut ui = Ui {
-            parent: scene.layer(scene.root, 390., 640.),
+            parent,
             fonts: scene.fonts.clone(),
+            engine: &mut engine,
             scene: &mut scene,
             images: &images,
             window: None,
@@ -545,11 +552,11 @@ mod tests {
         motion.sync(false, true, true);
         motion.mini(&mut ui, [0., 580., 390., 57.], &status, "mini", "");
         assert_eq!(
-            ui.scene.hit(360., 609.).unwrap().action,
+            ui.scene.hit(ui.engine, 360., 609.).unwrap().action,
             Action::Run("player.close", Value::Null)
         );
-        ui.scene.clear()?;
-        ui.parent = ui.scene.layer(ui.scene.root, 390., 640.);
+        ui.scene.clear(ui.engine)?;
+        ui.parent = ui.scene.layer(ui.engine, ui.scene.root, 390., 640.);
         motion.sync(false, false, false);
         let start = motion.mini.start.unwrap();
         motion.sync(false, false, false);
@@ -557,26 +564,28 @@ mod tests {
         let stage = [0., 0., 390., 640.];
         motion.controls(&mut ui, stage, &status, "stage", true, false);
         motion.mini_exit(&mut ui);
-        motion.sample_at(&mut ui.scene.engine, None, start)?;
+        motion.sample_at(ui.engine, None, start)?;
         let tap = Action::Run("player.controls", Value::Null);
         assert_eq!(ui.scene.order.len(), 1);
-        assert_eq!(ui.scene.hit(360., 609.).unwrap().action, tap);
+        assert_eq!(ui.scene.hit(ui.engine, 360., 609.).unwrap().action, tap);
         assert!(!motion.finish_at(start + Duration::from_millis(159)));
         assert!(motion.mini_visible() && motion.snapshot.is_some());
         assert!(motion.finish_at(start + DURATION));
         assert!(!motion.mini_visible() && motion.snapshot.is_none());
         assert!(!motion.finish_at(start + DURATION));
 
-        ui.scene.clear()?;
-        ui.parent = ui.scene.layer(ui.scene.root, 390., 640.);
+        ui.scene.clear(ui.engine)?;
+        ui.parent = ui.scene.layer(ui.engine, ui.scene.root, 390., 640.);
         motion.sync(true, false, true);
         motion.sync(false, false, false);
         motion.controls(&mut ui, stage, &status, "stage", true, false);
-        motion.sample(&mut ui.scene.engine, Some([30., 80., 195., 320.]))?;
+        motion.sample(ui.engine, Some([30., 80., 195., 320.]))?;
         assert_eq!(ui.scene.order.len(), 1);
-        assert_eq!(ui.scene.hit(49., 97.).unwrap().action, tap);
-        assert_eq!(ui.scene.hit(49., 383.).unwrap().action, tap);
-        assert!(ui.scene.hit(300., 300.).is_none());
+        assert_eq!(ui.scene.hit(ui.engine, 49., 97.).unwrap().action, tap);
+        assert_eq!(ui.scene.hit(ui.engine, 49., 383.).unwrap().action, tap);
+        assert!(ui.scene.hit(ui.engine, 300., 300.).is_none());
+        ui.scene.teardown(ui.engine)?;
+        motion.teardown(ui.engine)?;
         Ok(())
     }
 }

@@ -21,6 +21,31 @@ impl Watch<'_> {
         }
         json!({"name":item["memberName"],"quote":quote(item),"payload":payload})
     }
+    pub(super) fn composer_placeholder(
+        &self,
+        ui: &mut Ui<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        pad: f32,
+    ) -> f32 {
+        let p = ui.p;
+        let cy = y + 24.;
+        ui.rect(x - pad, y - 8., w + 2. * pad, 0.7, 0., p.line);
+        let fill = Color::from(if p.dark { 0xff292a2e } else { 0xfff4f4f1 });
+        crate::components::pill(ui, Rect::from_xywh(x, cy - 21., w, 42.), fill, None);
+        ui.rect(x + 14., cy - 8., 16., 16., 8., p.soft);
+        ui.rect(
+            x + 38.,
+            cy - 6.,
+            (w - 96.).clamp(48., 120.),
+            12.,
+            6.,
+            p.soft,
+        );
+        ui.rect(x + w - 34., cy - 11., 22., 22., 11., p.soft);
+        y + 48.
+    }
     pub(super) fn composer(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32, pad: f32) -> f32 {
         let p = ui.p;
         let cy = y + 24.;
@@ -37,7 +62,12 @@ impl Watch<'_> {
                 false,
                 p.muted,
             );
-            ui.rect(x + w - 72., cy - 17., 72., 34., 17., p.cta);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(x + w - 72., cy - 17., 72., 34.),
+                p.cta,
+                None,
+            );
             ui.center(
                 "去登录",
                 x + w - 72.,
@@ -72,8 +102,8 @@ impl Watch<'_> {
             });
         }
         let fill = Color::from(if p.dark { 0xff292a2e } else { 0xfff4f4f1 });
-        ui.rect(x, cy - 21., w, 42., 21., fill);
-        glyph(ui, Glyph::Pen, x + 14., cy - 8., 16., p.muted, false);
+        crate::components::pill(ui, Rect::from_xywh(x, cy - 21., w, 42.), fill, None);
+        ui.icon("edit", x + 14., cy - 8., 16., p.muted);
         line_label(
             ui,
             &hint,
@@ -90,15 +120,7 @@ impl Watch<'_> {
                 p.muted
             },
         );
-        glyph(
-            ui,
-            Glyph::Smile,
-            x + w - 34.,
-            cy - 11.,
-            22.,
-            p.secondary,
-            false,
-        );
+        ui.icon("smile", x + w - 34., cy - 11., 22., p.secondary);
         if !self.loading
             && !ui.pending
             && (ui.discussion.is_none_or(|v| v.thread.is_none()) || root.is_object())
@@ -163,13 +185,24 @@ impl Watch<'_> {
             &stamp
         };
         line_label(ui, text, x, y, space, 44., 12., 1.4, false, p.tertiary);
-        let color = if liked { p.ink } else { p.muted };
-        glyph(ui, Glyph::Like, like + 6., y + 13., 18., color, liked);
+        let pending = ui.pending;
+        let dim = |c: Color| {
+            if pending {
+                c.with_a((c.a() as f32 * 0.6).round() as u8)
+            } else {
+                c
+            }
+        };
+        let color = dim(if liked { p.ink } else { p.muted });
+        if liked {
+            glyph(ui, Glyph::Like, like + 6., y + 13., 18., color, true);
+        } else {
+            ui.icon("thumb-up", like + 6., y + 13., 18., color);
+        }
         if tw > 0. {
             label(ui, &num, like + 29., y, tw + 1., 44., 12., false, color);
         }
-        glyph(ui, Glyph::Reply, right - 69., y + 13., 18., p.muted, false);
-        ui.icon("more", right - 22., y + 13., 18., p.muted);
+        ui.icon("message-circle", right - 69., y + 13., 18., dim(p.muted));
         if !ui.pending {
             let mut payload = self.comment_target();
             payload["rpid"] = json!(rpid);
@@ -206,7 +239,14 @@ impl Watch<'_> {
                 ),
             ));
         }
-        ui.hit(right - 38., y, 44., 44., Action::Menu(items));
+        crate::components::icon_button(
+            ui,
+            Rect::from_xywh(right - 38., y, 44., 44.),
+            "more",
+            18.,
+            p.muted,
+            Action::Menu(items),
+        );
         y + 44.
     }
 
@@ -320,7 +360,14 @@ impl Watch<'_> {
         let foot = if h > 168. { 64. } else { 0. };
         let inner = w - pad * 2.;
         crate::tabs::body(ui, Some(&state.tabs), |ui| {
-            ui.icon("back", x + pad - 2., y + 16., 20., p.ink);
+            crate::components::icon_button(
+                ui,
+                Rect::from_xywh(x + pad - 14., y + 4., 44., 44.),
+                "back",
+                20.,
+                p.ink,
+                Action::Run("watch.threadBack", Value::Null),
+            );
             label(
                 ui,
                 &format!("{total} 条回复"),
@@ -333,9 +380,9 @@ impl Watch<'_> {
                 p.ink,
             );
             ui.hit(
-                x,
+                x + pad + 30.,
                 y,
-                140.,
+                110.,
                 52.,
                 Action::Run("watch.threadBack", Value::Null),
             );
@@ -361,29 +408,34 @@ impl Watch<'_> {
                     }
                     dy
                 });
-                if t.loading || t.error.is_some() || t.page["hasMore"] == true {
-                    let msg = if !t.loading && t.error.is_some() {
-                        "回复加载失败，点此重试"
-                    } else {
-                        "正在加载回复…"
-                    };
-                    ui.center(msg, pad, end, inner, 48., 14., false, p.muted);
-                    if !t.loading && t.error.is_some() {
-                        ui.hit(
-                            pad,
-                            end,
-                            inner,
-                            48.,
-                            Action::Run("watch.replies", json!(t.page["hasMore"] == true)),
-                        );
-                    }
+                if !t.loading && t.error.is_some() {
+                    ui.center(
+                        "回复加载失败，点此重试",
+                        pad,
+                        end,
+                        inner,
+                        48.,
+                        14.,
+                        false,
+                        p.muted,
+                    );
+                    ui.hit(
+                        pad,
+                        end,
+                        inner,
+                        48.,
+                        Action::Run("watch.replies", json!(t.page["hasMore"] == true)),
+                    );
                     end += 48.;
+                } else if t.loading || t.page["hasMore"] == true {
+                    let count = if items.is_empty() { 3 } else { 1 };
+                    end = comment_skeleton_rows(ui, pad, end, inner, count);
                 }
                 end + 16.
             });
+            if foot > 0. {
+                self.composer(ui, x + pad, y + h - foot + 8., inner, pad);
+            }
         });
-        if foot > 0. {
-            self.composer(ui, x + pad, y + h - foot + 8., inner, pad);
-        }
     }
 }

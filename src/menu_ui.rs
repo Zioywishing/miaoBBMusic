@@ -3,10 +3,10 @@
 use crate::{
     chrome,
     model::{Action, Button},
-    scene::{Scene, VP, fill},
+    scene::{Scene, fill},
     ui::{Palette, Ui},
 };
-use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, VisualSpec};
+use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, UiEngine, VisualSpec};
 use skia_safe::{
     Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, RRect, Rect,
     font_style::{Slant, Width},
@@ -120,7 +120,9 @@ impl Kind {
     fn width(self, vw: f32, anchor: Rect, content: f32) -> f32 {
         let natural = content + 2. * self.inset();
         let width = match self {
-            Self::Video => natural.clamp(192., 256.),
+            // Reserve enough width for the longest async tile action
+            // ("取消屏蔽此 UP 主") so right-aligned menus never jump left.
+            Self::Video => natural.clamp(212., 256.),
             Self::Select => anchor.width().max(144.),
             Self::Detail => natural.max(216.),
             Self::Cloud => natural.max(168.),
@@ -168,9 +170,14 @@ impl<'a> Entry<'a> {
         let toggle = label == "移出稍后再看" && (b.active || kind == Kind::Detail);
         item.icon = match label {
             "下一个播放" => "next",
-            "加入播放队列" => "add",
+            "加入播放队列" => "list-plus",
             "加入稍后再看" => "history",
             _ if toggle => "check",
+            "正在查询稍后再看…" | "稍后再看状态暂不可用" | "登录后查看稍后再看"
+                if kind == Kind::Detail =>
+            {
+                "space"
+            }
             "前往 UP 主空间" => "login",
             "屏蔽此 UP 主" | "取消屏蔽此 UP 主" => "ban",
             "移至其他收藏夹" | "移到此处" => "move",
@@ -202,7 +209,7 @@ impl<'a> Entry<'a> {
             matches!(item.icon, "trash" | "unsubscribe" | "unfollow") || label == "屏蔽此 UP 主";
         item.group = match kind {
             Kind::Video => match item.icon {
-                "next" | "add" | "history" | "check" => 0,
+                "next" | "list-plus" | "history" | "check" => 0,
                 "login" | "ban" => 1,
                 "trash" => 3,
                 _ => 2,
@@ -244,7 +251,7 @@ fn entries(kind: Kind, items: &[Button]) -> Vec<Entry<'_>> {
     if kind == Kind::Video {
         rows.sort_by_key(|item| match item.icon {
             "next" => 0,
-            "add" => 1,
+            "list-plus" => 1,
             "history" | "check" => 2,
             "login" => 3,
             "ban" => 4,
@@ -294,12 +301,12 @@ fn trigger(
             _ => None,
         })
         .collect();
-    if !candidates.is_empty() && ui.scene.engine.spatial_snapshot(VP).is_ok() {
+    if !candidates.is_empty() && ui.engine.spatial_snapshot(ui.scene.viewport).is_ok() {
         let mut first = None;
         for id in candidates {
             let Some(hit) = ui
                 .scene
-                .bounds(id)
+                .bounds(ui.engine, id)
                 .filter(|r| r.width() > 0. && r.height() > 0.)
             else {
                 continue;
@@ -331,7 +338,7 @@ fn trigger(
 
 fn viewport(ui: &Ui<'_>, kind: Kind) -> Rect {
     let (bar, nav) = chrome::metrics(ui.w, ui.h, ui.route, ui.settings);
-    let safe = |key: &str| ui.settings[key].as_f64().unwrap_or_default() as f32;
+    let safe = |key: &str| ui.settings[key].as_f64().unwrap_or_default().max(0.) as f32;
     let top = if bar > 0. {
         let min = if matches!(kind, Kind::Select | Kind::Video) {
             56.
@@ -340,24 +347,26 @@ fn viewport(ui: &Ui<'_>, kind: Kind) -> Rect {
         };
         ((bar + safe("safeAreaInsetTop")).round() + EDGE).max(min)
     } else {
-        EDGE
+        EDGE + safe("safeAreaInsetTop")
     };
-    let mini = if ui.settings["immersive"] != true
+    let primary = chrome::primary(ui.route);
+    let dock = chrome::Dock::new(ui.w, ui.h, ui.settings, primary);
+    let has_mini = ui.settings["immersive"] != true
         && ui.settings["enableMiniPlayer"] != false
         && ui.route.params["playerUi"].is_object()
-        && !matches!(ui.route.name, "detail" | "player" | "live")
-    {
-        if ui.w <= 750. {
-            57. + safe("safeAreaInsetBottom")
-        } else {
-            70.
-        }
+        && !matches!(ui.route.name, "detail" | "player" | "live");
+    let dock_clearance = if has_mini {
+        (ui.h - dock.mini[1]).max(0.)
+    } else if primary && dock.phone {
+        (ui.h - dock.track.top).max(0.)
     } else {
-        0.
+        safe("safeAreaInsetBottom")
     };
-    let clearance = (nav + mini).min((ui.h - 120.).max(0.));
+    let clearance = nav.max(dock_clearance).min((ui.h - 120.).max(0.));
     let bottom = (ui.h - clearance - EDGE).max(top + 40.).min(ui.h - EDGE);
-    Rect::new(EDGE, top.min(bottom - 32.), ui.w - EDGE, bottom)
+    let left = (EDGE + safe("safeLeft")).min(ui.w - EDGE);
+    let right = (ui.w - EDGE - safe("safeRight")).max(left + 32.);
+    Rect::new(left, top.min(bottom - 32.), right, bottom)
 }
 
 // UiSelect's fixed box keeps fractional coordinates. UiPopover and
@@ -423,55 +432,28 @@ fn place(
 
 fn frame(ui: &mut Ui<'_>, r: Rect) {
     let (x, y, w, h) = (r.left, r.top, r.width(), r.height());
-    let dark = ui.p.dark;
     // --shadow-md, including the separate contact shadow in each theme.
     crate::controls::theme_shadow(ui, [x, y, w, h], 12., false);
-    ui.rect(
-        x,
-        y,
-        w,
-        h,
-        12.,
-        if dark {
-            Color::from_rgb(39, 41, 50)
-        } else {
-            Color::WHITE
-        },
-    );
+    ui.rect(x, y, w, h, 12., ui.p.surface_elevated);
     ui.border(x, y, w, h, 12., ui.p.strong);
     ui.hit(x, y, w, h, Action::None);
 }
 
-// Menu-only Lucide paths from the same @lucide/vue set as icons.rs.
-// Keep the 24-unit viewBox, rounded joins and 1.5-unit strokes.
+// Menu-only Lucide paths not present in icons.rs. Standard glyphs delegate
+// directly to ui.icon(). Keep the 24-unit viewBox, rounded joins and 1.5 stroke.
 fn icon(ui: &mut Ui<'_>, name: &str, x: f32, y: f32, side: f32, color: Color) {
     let data = match name {
         "" | "space" => return,
         "next" => "M3 5h6 M3 12h13 M3 19h13 M16 8l-3-3 3-3 M21 19V7a2 2 0 0 0-2-2h-6",
-        "add" => "M16 5H3 M11 12H3 M16 19H3 M18 9v6 M21 12h-6",
-        "ban" => "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0Z M4.929 4.929 19.07 19.071",
-        "trash" => {
-            "M10 11v6 M14 11v6 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
-        }
         "move" => {
             "M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1 M2 13h10 M9 16l3-3-3-3"
         }
-        "copy" => {
-            "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
-        }
         "checks" => "M18 6 7 17l-5-5 M22 10l-7.5 7.5L13 16",
-        "edit" => {
-            "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z M15 5l4 4"
-        }
         "eraser" => {
             "M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21 M5.082 11.09l8.828 8.828"
         }
         "unfollow" | "unsubscribe" => {
             "M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z"
-        }
-        "link" => "M9 17H7A5 5 0 0 1 7 7h2 M15 7h2a5 5 0 1 1 0 10h-2 M8 12h8",
-        "sparkles" => {
-            "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z M20 2v4 M22 4h-4 M6 20a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"
         }
         _ => return ui.icon(name, x, y, side, color),
     };
@@ -684,7 +666,7 @@ impl<'a> Line<'a> {
             &hint,
             Rect::from_xywh(dp(10.4), top + dp(16.9) + 2., available, dp(14.85)),
         );
-        crate::components::switch(ui, bx, y, active, 1., true);
+        crate::components::switch_keyed(ui, "menu.history.cloudShadow", bx, y, active, 1., true);
         ui.hit(bx, y - 22., 40., 44., self.entry.button.action.clone());
     }
 }
@@ -787,6 +769,22 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
         total + 2. * inset,
         rows.len(),
     );
+    // Record the resolved panel anchor corner so Popup scales from the real
+    // menu corner even when opened via keyboard.
+    let anchor_x =
+        if (anchor.center_x() - panel.left).abs() <= (anchor.center_x() - panel.right).abs() {
+            panel.left
+        } else {
+            panel.right
+        };
+    let anchor_y = if panel.top >= anchor.center_y() {
+        panel.top
+    } else if panel.bottom <= anchor.center_y() {
+        panel.bottom
+    } else {
+        anchor.center_y().clamp(panel.top, panel.bottom)
+    };
+    ui.scene.menu_anchor = Some((anchor_x, anchor_y));
     let inner_h = panel.height() - 2. * inset;
     frame(ui, panel);
     if kind == Kind::Select {
@@ -826,6 +824,7 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
 /// Called before Scene::render on hover/keyboard changes. Only update the
 /// state of the affected hit nodes. The page and scroll lane stay mounted.
 pub fn highlight(
+    engine: &mut UiEngine,
     scene: &mut Scene,
     items: &[Button],
     p: Palette,
@@ -854,8 +853,7 @@ pub fn highlight(
     for (i, (&id, row)) in nodes.iter().zip(enabled()).enumerate() {
         let focused = focus == Some(id);
         let lit = focused || hover == Some(id) || initial == Some(i);
-        if scene
-            .engine
+        if engine
             .visual(id)
             .is_ok_and(|v| (!v.content.is_empty(), !v.overlay.is_empty()) == (lit, focused))
         {
@@ -864,7 +862,7 @@ pub fn highlight(
         if scene.actions.get(&id) != Some(&row.button.action) || row.switch() {
             continue;
         }
-        let Ok(layout) = scene.engine.layout(id) else {
+        let Ok(layout) = engine.layout(id) else {
             continue;
         };
         let size = layout.size;
@@ -899,7 +897,7 @@ pub fn highlight(
             stroke.set_stroke(true).set_stroke_width(1.5);
             visual.overlay.push(rounded(0.75, stroke));
         }
-        if let Err(error) = scene.engine.set_visual(id, visual) {
+        if let Err(error) = engine.set_visual(id, visual) {
             scene.error = Some(error.into());
             break;
         }
@@ -921,21 +919,21 @@ mod tests {
                 800.,
                 Rect::from_xywh(245.390625, 272., 30., 30.),
                 false,
-                (83., 308., 219.),
+                (63., 308., 219.),
             ),
             (
                 1138.,
                 711.,
                 Rect::from_xywh(252.5, 282.0625, 44., 44.),
                 true,
-                (105., 332., 249.),
+                (85., 332., 249.),
             ),
             (
                 390.,
                 844.,
                 Rect::from_xywh(340., 114.578125, 44., 44.),
                 true,
-                (190., 165., 249.),
+                (170., 165., 249.),
             ),
         ] {
             let width = kind.width(w, anchor, 138.);
@@ -953,7 +951,7 @@ mod tests {
                 height,
                 5,
             );
-            assert_eq!(panel.width(), 192.);
+            assert_eq!(panel.width(), 212.);
             assert_eq!((panel.left, panel.top, panel.height()), expected);
         }
     }
@@ -1051,5 +1049,21 @@ mod tests {
             ),
         ];
         assert_eq!(Kind::of(&quota), Kind::Select);
+    }
+
+    #[test]
+    fn detail_loading_later_row_reserves_icon_column_width() {
+        let loading = Button::new("正在查询稍后再看…", Action::None);
+        let ready = Button::new(
+            "加入稍后再看",
+            Action::Run("watchLater.add", json!({"videoId":"BV1"})),
+        );
+        let loading_entry = Entry::new(Kind::Detail, &loading);
+        let ready_entry = Entry::new(Kind::Detail, &ready);
+        assert_eq!(
+            loading_entry.icon_size(Kind::Detail),
+            ready_entry.icon_size(Kind::Detail)
+        );
+        assert_eq!(loading_entry.group, ready_entry.group);
     }
 }

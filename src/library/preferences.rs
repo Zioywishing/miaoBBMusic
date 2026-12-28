@@ -8,13 +8,44 @@ use std::{
 
 pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
     let mut p = page("设置");
-    let selected = s(&params["tab"]);
+    let selected = params["section"]
+        .as_str()
+        .or_else(|| params["tab"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let need_storage = selected == "storage";
+    let need_blocklist = matches!(selected, "" | "blocklist");
+    let need_diagnostics = matches!(selected, "diagnostics" | "about");
     let (core, usage, downloads, blocked, diagnostic) = tokio::join!(
         snapshot(host),
-        call(host, "storage.getUsage", json!({})),
-        call(host, "downloads.list", json!({})),
-        call(host, "blocklist.get", json!({})),
-        call(host, "diagnostics.summary", json!({})),
+        async {
+            if need_storage {
+                call(host, "storage.getUsage", json!({})).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if need_storage {
+                call(host, "downloads.list", json!({})).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if need_blocklist {
+                call(host, "blocklist.get", json!({})).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if need_diagnostics {
+                call(host, "diagnostics.summary", json!({})).await.ok()
+            } else {
+                None
+            }
+        },
     );
     let core = core?;
     let settings = &core["settings"];
@@ -24,9 +55,11 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
     let blocked = blocked.unwrap_or_default();
     let diagnostic = diagnostic.unwrap_or_default();
     let show = |section: &str| selected.is_empty() || selected == section;
-    if show("general") {
+    if show("general") || selected == "appearance" {
         p.blocks.push(Block::Section("账号与外观".into()));
-        p.blocks.push(account::account_row(&core["auth"]));
+        if show("general") {
+            p.blocks.push(account::account_row(&core["auth"]));
+        }
         let fallback = if settings["followSystem"] == true {
             "system"
         } else {
@@ -39,27 +72,20 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
             settings["themeMode"].as_str().unwrap_or(fallback),
             &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
         );
-        p.blocks.push(row(
-            "快捷键说明",
-            "",
-            "",
-            Action::Menu(vec![
-                Button::new("Space / K    播放或暂停", Action::None),
-                Button::new("← / →    快退或快进 5 秒", Action::None),
-                Button::new("J / L    快退或快进 10 秒", Action::None),
-                Button::new("0–9    跳转至 0%–90% 进度", Action::None),
-                Button::new("↑ / ↓    调节音量", Action::None),
-                Button::new("M    静音或取消静音", Action::None),
-                Button::new("F    切换全屏", Action::None),
-                Button::new("Esc    关闭面板或退出全屏", Action::None),
-            ]),
-            vec![],
-        ));
+        if selected == "appearance" {
+            glass_choices(&mut p, settings);
+        }
+        if show("general") {
+            shortcuts_row(&mut p);
+        }
+    }
+    if selected == "shortcuts" {
+        shortcuts_row(&mut p);
     }
     if show("content") {
         content(&mut p, settings);
     }
-    if show("blocklist") {
+    if need_blocklist {
         if blocked.is_null() {
             failed(&mut p, "屏蔽列表");
         } else {
@@ -69,10 +95,13 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
     if show("playback") {
         playback(&mut p, settings);
     }
-    if show("storage") {
+    if selected == "backup" {
+        backup_section(&mut p);
+    }
+    if need_storage {
         storage(&usage, &downloads, &mut p);
     }
-    if show("diagnostics") {
+    if need_diagnostics {
         if diagnostic.is_null() {
             failed(&mut p, "诊断信息");
         } else {
@@ -82,6 +111,66 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
     p.extra = json!({"settings":settings,"auth":core["auth"],"storage":usage,"blocklist":blocked,
         "diagnostics":diagnostic,"downloads":downloads});
     Ok(p)
+}
+
+fn shortcuts_row(p: &mut Page) {
+    p.blocks.push(row(
+        "快捷键说明",
+        "",
+        "",
+        Action::Menu(vec![
+            Button::new("Space / K    播放或暂停", Action::None),
+            Button::new("← / →    快退或快进 5 秒", Action::None),
+            Button::new("J / L    快退或快进 10 秒", Action::None),
+            Button::new("0–9    跳转至 0%–90% 进度", Action::None),
+            Button::new("↑ / ↓    调节音量", Action::None),
+            Button::new("M    静音或取消静音", Action::None),
+            Button::new("F    切换全屏", Action::None),
+            Button::new("Esc    关闭面板或退出全屏", Action::None),
+        ]),
+        vec![],
+    ));
+}
+
+fn glass_choices(p: &mut Page, settings: &Value) {
+    choices(
+        p,
+        "玻璃效果",
+        "glassMode",
+        s(&settings["glassMode"]),
+        &[
+            ("auto", "自动"),
+            ("liquid", "液态玻璃 · 质量"),
+            ("liquidPerformance", "液态玻璃 · 性能"),
+            ("blur", "高斯模糊"),
+            ("tint", "半透明底色"),
+        ],
+    );
+}
+
+fn backup_section(p: &mut Page) {
+    p.blocks.push(Block::Section("备份与迁移".into()));
+    p.blocks.push(Block::Text(
+        "备份包含本地收藏夹、视频信息、片段书签和音频场景。导入时合并内容并跳过重复项。".into(),
+    ));
+    p.blocks.push(Block::Buttons(vec![
+        Button::new(
+            "导出备份",
+            prompt(
+                "保存到新的 .json 文件，输入完整路径",
+                "",
+                Action::Run("library.exportJson", json!({"path":"$input"})),
+            ),
+        ),
+        Button::new(
+            "导入备份",
+            prompt(
+                "输入要合并的 .json 备份文件完整路径",
+                "",
+                Action::Run("library.importJson", json!({"path":"$input"})),
+            ),
+        ),
+    ]));
 }
 
 fn failed(p: &mut Page, name: &str) {
@@ -134,6 +223,7 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
             "enableMiniPlayer" => "离开播放页时在底部保持迷你播放条",
             "enablePlayerGestures" => "触屏横滑调进度，全屏左右两侧分别调节亮度和音量",
             "resumePlayback" => "打开已看视频时自动从上次播放位置继续",
+            "showResumePrompt" => "自动续播后在播放器底部显示提示和从头播放按钮",
             "syncCloudHistory" => "已登录时定时向 B 站云端历史同步播放位置",
             _ => "",
         };
@@ -211,19 +301,7 @@ fn playback(p: &mut Page, settings: &Value) {
 
 fn content(p: &mut Page, settings: &Value) {
     p.blocks.push(Block::Section("界面精简".into()));
-    choices(
-        p,
-        "玻璃效果",
-        "glassMode",
-        s(&settings["glassMode"]),
-        &[
-            ("auto", "自动"),
-            ("liquid", "液态玻璃 · 质量"),
-            ("liquidPerformance", "液态玻璃 · 性能"),
-            ("blur", "高斯模糊"),
-            ("tint", "半透明底色"),
-        ],
-    );
+    glass_choices(p, settings);
     switches(
         p,
         settings,
@@ -348,28 +426,7 @@ fn storage(usage: &Value, downloads: &Value, p: &mut Page) {
         go("downloads", Value::Null),
         vec![Button::new("管理", go("downloads", Value::Null))],
     ));
-    p.blocks.push(Block::Section("备份与迁移".into()));
-    p.blocks.push(Block::Text(
-        "备份包含本地收藏夹、视频信息、片段书签和音频场景。导入时合并内容并跳过重复项。".into(),
-    ));
-    p.blocks.push(Block::Buttons(vec![
-        Button::new(
-            "导出备份",
-            prompt(
-                "保存到新的 .json 文件，输入完整路径",
-                "",
-                Action::Run("library.exportJson", json!({"path":"$input"})),
-            ),
-        ),
-        Button::new(
-            "导入备份",
-            prompt(
-                "输入要合并的 .json 备份文件完整路径",
-                "",
-                Action::Run("library.importJson", json!({"path":"$input"})),
-            ),
-        ),
-    ]));
+    backup_section(p);
 }
 
 fn diagnostics(data: &Value, p: &mut Page) {
@@ -421,7 +478,8 @@ fn diagnostics(data: &Value, p: &mut Page) {
         ));
     }
     let summary = format!(
-        "MiaoBili v{} · {} · {}\n已安装插件 {} 个\n收藏夹 {} · 视频 {} · 历史 {} · 书签 {} · 本地字幕 {} · 缓存 {}",
+        "{} v{} · {} · {}\n已安装插件 {} 个\n收藏夹 {} · 视频 {} · 历史 {} · 书签 {} · 本地字幕 {} · 缓存 {}",
+        s(&data["appName"]),
         s(&data["appVersion"]),
         s(&data["platform"]),
         s(&data["arch"]),

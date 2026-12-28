@@ -7,16 +7,18 @@ use chrono::{DateTime, Local};
 use regex::Regex;
 use serde_json::{Value, json};
 use skia_safe::{
-    BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
-    TileMode,
+    Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
     font_style::{Slant, Width},
-    gradient,
     textlayout::{
         Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle,
         RectHeightStyle, RectWidthStyle, TextAlign, TextDecoration, TextStyle,
     },
 };
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::LazyLock,
+};
 
 const RATIO: f32 = 9. / 16.;
 const MOBILE: f32 = 600.;
@@ -187,11 +189,7 @@ fn with_image_background(ui: &mut Ui<'_>, color: Color, render: impl FnOnce(&mut
     ui.p.soft = saved;
 }
 fn surface3(ui: &Ui<'_>) -> Color {
-    if ui.p.dark {
-        Color::from_rgb(39, 41, 50)
-    } else {
-        Color::WHITE
-    }
+    ui.p.surface_elevated
 }
 
 #[derive(Clone, Copy)]
@@ -260,30 +258,7 @@ impl Area {
         self.edge(ui, height, r, ui.p.line);
     }
     fn shadow(self, ui: &mut Ui<'_>, height: f32, r: f32) {
-        let dark = ui.p.dark;
-        ui.paint(
-            self.x - 5.,
-            self.y - 4.,
-            self.w + 10.,
-            height + 10.,
-            |canvas| {
-                let mut paint = Paint::default();
-                let bounds = Rect::from_xywh(5., 5., self.w, height);
-                let mut layer = |sigma, color| {
-                    paint
-                        .set_color(color)
-                        .set_anti_alias(true)
-                        .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, None));
-                    canvas.draw_round_rect(bounds, r, r, &paint);
-                };
-                if dark {
-                    layer(1., Color::from_argb(71, 0, 0, 0));
-                } else {
-                    layer(1.5, Color::from_argb(10, 15, 23, 42));
-                    layer(0.5, Color::from_argb(5, 15, 23, 42));
-                }
-            },
-        );
+        crate::components::panel_shadow(ui, self.x, self.y, self.w, height, r, false);
     }
     fn photo(self, ui: &mut Ui<'_>, url: &str, h: f32, r: f32) {
         self.fill(ui, h, r, ui.p.soft);
@@ -322,20 +297,26 @@ impl Area {
     }
 }
 
-// Additional Lucide glyphs used by the Vue views, in the same 24-unit
-// coordinate system as icons.rs. See that module for the license notices.
+// Additional Lucide glyphs not present in icons.rs, in the same 24-unit
+// coordinate system. Standard icons delegate directly to ui.icon().
 fn glyph(ui: &mut Ui<'_>, name: &str, x: f32, y: f32, size: f32, color: Color) {
+    let delegate = match name {
+        "like" => Some("thumb-up"),
+        "queue" => Some("list-plus"),
+        "photo-prev" => Some("chevron-left"),
+        "photo-next" => Some("chevron"),
+        "user-plus" | "user-check" | "heart" | "smile" | "send" | "down" | "up" => Some(name),
+        _ => None,
+    };
+    if let Some(icon) = delegate {
+        ui.icon(icon, x, y, size, color);
+        return;
+    }
     let path = match name {
         "users" => {
             "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M16 3.128a4 4 0 0 1 0 7.744 M22 21v-2a4 4 0 0 0-3-3.87 M13 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0"
         }
-        "user-plus" => {
-            "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M13 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0 M19 8v6 M22 11h-6"
-        }
-        "user-check" => {
-            "M16 11l2 2 4-4 M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M13 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0"
-        }
-        "like" | "liked" => {
+        "liked" => {
             "M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z M7 10v12"
         }
         "comment" => {
@@ -353,26 +334,12 @@ fn glyph(ui: &mut Ui<'_>, name: &str, x: f32, y: f32, size: f32, color: Color) {
         "lock" => {
             "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z"
         }
-        "queue" => "M16 5H3 M11 12H3 M16 19H3 M18 9v6 M21 12h-6",
-        "heart" => {
-            "M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5Z"
-        }
-        "smile" => {
-            "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0 M8 14s1.5 2 4 2 4-2 4-2 M9 9h.01 M15 9h.01"
-        }
-        "send" => {
-            "M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z M6 12h16"
-        }
-        "photo-prev" => "m15 18-6-6 6-6",
-        "photo-next" => "m9 18 6-6-6-6",
         "photo-zoom" => "M21 21l-4.34-4.34 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M10 7v6 M7 10h6",
         "photo-restore" => "M21 21l-4.34-4.34 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M7 10h6",
         "arrow-down" => "M12 5v14 M19 12l-7 7-7-7",
         "send-diagonal" => {
             "M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.178a2 2 0 0 1 1.114 1.114z M21.854 2.147l-10.94 10.939"
         }
-        "down" => "M6 9l6 6 6-6",
-        "up" => "M6 15l6-6 6 6",
         _ => {
             ui.icon(name, x, y, size, color);
             return;
@@ -587,148 +554,35 @@ fn login_gate(ui: &mut Ui<'_>, a: Area, live: bool) -> f32 {
 }
 
 fn rail_fades(ui: &mut Ui<'_>, a: Area, h: f32, offset: f32, total: f32, id: &str) {
-    let editorial = matches!(
-        id,
-        "space.tabs" | "space.order" | "following.types" | "live.tabs"
-    );
-    let threshold = if editorial { 2. } else { 1. };
-    let left = offset > threshold;
-    let right = total - offset - a.w > threshold;
-    let widths = match id {
-        "live.areas" => (24., 28.),
-        "live.subAreas" | "comments.packages" => (20., 24.),
-        "following.ups" if left && right => (20., 20.),
-        "following.ups" => (24., 24.),
-        _ if left && right => (24., 24.),
-        _ => (28., 28.),
-    };
+    let left = offset > 1.;
+    let right = total - offset - a.w > 1.;
+    let fw = a.w.min(if left && right { 20. } else { 24. });
     let color = if id == "comments.packages" {
         ui.p.surface
     } else {
         ui.p.bg
     };
-    for (is_left, visible, w) in [(true, left, widths.0), (false, right, widths.1)] {
-        if !visible {
-            continue;
-        }
-        let w = a.w.min(w);
-        let x = if is_left { a.x } else { a.x + a.w - w };
-        ui.paint(x, a.y, w, h, |canvas| {
-            let stops = [color.into(), color.with_a(0).into()];
-            let colors = gradient::Colors::new_evenly_spaced(&stops, TileMode::Clamp, None);
-            let ramp = gradient::Gradient::new(colors, gradient::Interpolation::default());
-            let points = if is_left {
-                ((0., 0.), (w, 0.))
-            } else {
-                ((w, 0.), (0., 0.))
-            };
-            if let Some(shader) = gradient::shaders::linear_gradient(points, &ramp, None) {
-                let mut paint = Paint::default();
-                paint.set_shader(shader);
-                canvas.draw_rect(Rect::from_wh(w, h), &paint);
-            }
-        });
+    if left {
+        crate::components::fade_edge(ui, a.x, a.y, fw, h, color, true);
+    }
+    if right {
+        crate::components::fade_edge(ui, a.x + a.w - fw, a.y, fw, h, color, false);
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tabs {
-    Standard,
-    Space,
-    Parent,
-    Sub,
-}
-fn rail(ui: &mut Ui<'_>, a: Area, id: &'static str, variant: Tabs, items: &[Button]) -> f32 {
-    let p = ui.p;
-    let coarse = touch(ui);
-    let (h, px, gap, size) = match variant {
-        Tabs::Space if ui.w <= 360. => (44., 8., 2.4, 12.48),
-        Tabs::Space if ui.w <= 380. => (44., 8.8, 3.2, 12.8),
-        Tabs::Space if ui.w <= MOBILE => (44., 10.4, 4., 13.),
-        Tabs::Parent => (if coarse { 40. } else { 32. }, 14., 6., 13.),
-        Tabs::Sub => (
-            if coarse { 36. } else { 30. },
-            if coarse { 12. } else { 11.2 },
-            4.,
-            12.48,
-        ),
-        _ => (if coarse { 40. } else { 34. }, 14., 5.6, 13.),
-    };
-    let px = (px * 64_f32).floor() / 64.;
-    let gap = (gap * 64_f32).floor() / 64.;
-    let areas = matches!(variant, Tabs::Sub | Tabs::Parent);
-    let mut total = 0.;
-    let mut desired = 0.;
-    let mut positions = Vec::with_capacity(items.len());
-    for item in items {
-        let width = inline_width(ui, &item.label, size, item.active) + 2. * px + 2.;
-        if item.active {
-            desired = if areas {
-                (total - (a.w - width) * 0.5)
-                    .max(total + width + 24. - a.w)
-                    .min(total)
-                    .max(0.)
-                    .round()
-            } else {
-                (total + width + 28. - a.w).min(total).max(0.)
-            };
-        }
-        positions.push(Area {
-            x: total,
-            y: 2.390625,
-            w: width,
-        });
-        total += width + gap;
-    }
-    total = (total - gap).max(0.)
-        + if areas || (variant == Tabs::Space && ui.w <= 380.) {
-            4.
-        } else {
-            0.
-        };
-    let offset = ui.rail_offset(id, desired, total, a.w);
-    ui.hscroll(id, a.x, a.y, a.w, h + 4.78125, |ui| {
-        for (item, b) in items.iter().zip(positions) {
-            let tab = crate::tabs::TabItem::new(Rect::from_xywh(b.x, b.y, b.w, h), item.active);
-            let color = match variant {
-                Tabs::Parent if item.active => {
-                    tab.pill(ui, p.cta, None);
-                    p.on_cta
-                }
-                Tabs::Parent => {
-                    tab.pill(ui, p.soft, Some(p.line));
-                    p.secondary
-                }
-                Tabs::Sub if item.active => {
-                    tab.pill(ui, if p.dark { surface3(ui) } else { p.soft }, Some(p.line));
-                    p.ink
-                }
-                _ if item.active => {
-                    if !p.dark {
-                        b.shadow(ui, h, h / 2.);
-                    }
-                    tab.pill(ui, if p.dark { p.soft } else { p.surface }, Some(p.line));
-                    p.ink
-                }
-                _ => p.muted,
-            };
-            b.center(ui, &item.label, h, size, item.active, color);
-            tab.hit(ui, || item.action.clone());
-        }
-        total
-    });
-    rail_fades(ui, a, h + 4.78125, offset, total, id);
-    h + 4.78125
-}
-fn tabs(ui: &mut Ui<'_>, a: Area, id: &'static str, key: &str, options: &[(&str, &str)]) -> f32 {
-    let selected = fallback(s(&ui.route.params[key]), options[0].0);
-    let items: Vec<_> = options
+fn pill_strip_buttons(
+    ui: &mut Ui<'_>,
+    a: Area,
+    key: &'static str,
+    h: f32,
+    font_size: f32,
+    items: &[Button],
+) -> f32 {
+    let entries: Vec<_> = items
         .iter()
-        .map(|&(val, label)| {
-            Button::new(label, filter(ui.route, json!({(key):val}))).active(selected == val)
-        })
+        .map(|b| crate::tabs::Entry::new(&b.label, b.active, b.action.clone()))
         .collect();
-    rail(ui, a, id, Tabs::Standard, &items)
+    crate::tabs::pill_strip(ui, key, key, a.x, a.y, a.w, h, &entries, font_size)
 }
 
 fn skeleton_lines(ui: &mut Ui<'_>, a: Area, lines: usize) -> f32 {
@@ -749,35 +603,82 @@ fn grid_layout(view: f32, w: f32, min: f32, gap: f32) -> (usize, f32) {
     let cols = ((w + gap) / (min + gap)).floor().max(1.);
     (cols as usize, (w + gap) / cols - gap)
 }
-fn grid_skeleton(ui: &mut Ui<'_>, a: Area, min: f32, count: usize) -> f32 {
+fn folder_skeleton(ui: &mut Ui<'_>, a: Area, count: usize) -> f32 {
     let mobile = ui.w <= MOBILE;
-    let gap = if min == 216. { 16. } else { 18. };
-    let (columns, cell) = grid_layout(ui.w, a.w, min, gap);
-    let cw = if mobile { 120_f32.min(a.w) } else { cell };
-    let ch = cw * RATIO;
-    let step = if mobile {
-        ch + if min == 248. { 14. } else { 16. }
+    let gap = 18.;
+    let (columns, cell) = grid_layout(ui.w, a.w, 244., gap);
+    let total = count.max(columns).div_ceil(columns) * columns;
+    let cw = if mobile {
+        if ui.w <= 360. { 104. } else { 120. }
     } else {
-        ch + 46. + if min == 216. { 21.6 } else { 24. }
+        cell
     };
-    for i in 0..count {
+    let ch = cw * RATIO;
+    let row_h = if mobile { ch.max(66.) } else { ch + 74. };
+    let row_gap = if mobile { 16. } else { 24. };
+    let step = row_h + row_gap;
+    for i in 0..total {
         let b = a.at(
             (i % columns) as f32 * (cell + gap),
             (i / columns) as f32 * step,
             cell,
         );
-        b.at(0., 0., cw).fill(ui, ch, 12., ui.p.soft);
-        skeleton_lines(
-            ui,
-            if mobile {
-                b.at(cw + 12., 0., cell - cw - 12.)
-            } else {
-                b.down(ch + 10.)
-            },
-            2,
-        );
+        b.at(0., 0., cw)
+            .fill(ui, ch, if mobile { 10. } else { 12. }, ui.p.soft);
+        let text = if mobile {
+            b.at(cw + 12., 0., (cell - cw - 12.).max(0.))
+        } else {
+            b.down(ch + 9.6)
+        };
+        text.fill(ui, 13.5, 6., ui.p.soft);
+        text.at(0., 21., text.w * 0.62).fill(ui, 12., 6., ui.p.soft);
+        text.at(0., 43., text.w * 0.42)
+            .fill(ui, 11., 5.5, ui.p.soft);
     }
-    count.div_ceil(columns) as f32 * step
+    (total / columns) as f32 * step
+}
+fn live_room_skeleton(ui: &mut Ui<'_>, a: Area, count: usize) -> f32 {
+    let mobile = ui.w <= MOBILE;
+    let gap = 18.;
+    let (columns, cell) = grid_layout(ui.w, a.w, 248., gap);
+    let total = count.max(columns).div_ceil(columns) * columns;
+    let (cw, cgap, radius) = if !mobile {
+        (cell, 10., 12.)
+    } else if ui.w <= 360. {
+        (104., 10., 8.)
+    } else {
+        (120., 12., 8.)
+    };
+    let ch = cw * RATIO;
+    // Match loaded room_card height: 2-line title + anchor + live status row.
+    let text_h = 39.2 + 4. + (if mobile { 16.2 } else { 17.55 }) + 4. + 16.2;
+    let row_h = if mobile {
+        ch.max(text_h)
+    } else {
+        ch + cgap + text_h + 10.
+    };
+    let row_gap = if mobile { 14. } else { 24. };
+    let step = row_h + row_gap;
+    for i in 0..total {
+        let b = a.at(
+            (i % columns) as f32 * (cell + gap),
+            (i / columns) as f32 * step,
+            cell,
+        );
+        b.at(0., 0., cw).fill(ui, ch, radius, ui.p.soft);
+        let text = if mobile {
+            b.at(cw + cgap, 0., (cell - cw - cgap).max(0.))
+        } else {
+            b.down(ch + cgap)
+        };
+        text.at(0., 2., text.w).fill(ui, 13., 6., ui.p.soft);
+        text.at(0., 21., text.w * 0.72).fill(ui, 13., 6., ui.p.soft);
+        text.at(0., 44., text.w * 0.45)
+            .fill(ui, 11.5, 5.5, ui.p.soft);
+        text.at(0., 64., text.w * 0.58)
+            .fill(ui, 11., 5.5, ui.p.soft);
+    }
+    (total / columns) as f32 * step
 }
 
 // Inline content is laid out in one SkParagraph. Links use its actual UTF-16
@@ -1141,7 +1042,7 @@ impl Rich {
                 continue;
             }
             match item {
-                Inline::Emote(url, d) => ui.image(
+                Inline::Emote(url, d) => ui.emote_image(
                     url,
                     a.x + r.center_x() - d / 2.,
                     top + r.center_y() - d / 2.,
@@ -1688,7 +1589,7 @@ impl<'a> Gallery<'a> {
 
 enum Piece<'a> {
     Paragraph(CopyBlock),
-    Body(Rich),
+    Body(Rich, bool),
     Link(&'static str, Action),
     Media(Attachment),
     Pictures(Gallery<'a>),
@@ -1700,6 +1601,7 @@ struct Body<'a> {
     parts: Vec<(f32, Piece<'a>)>,
     h: f32,
     gap: f32,
+    expanded: bool,
 }
 impl<'a> Body<'a> {
     fn push(&mut self, piece: Piece<'a>, height: f32) {
@@ -1714,6 +1616,7 @@ impl<'a> Body<'a> {
             parts: Vec::new(),
             h: 0.,
             gap: if nested { 8.796875 } else { 11.1875 },
+            expanded: false,
         };
         if nested && v["deleted"] == true {
             result.push(
@@ -1735,6 +1638,9 @@ impl<'a> Body<'a> {
         if !s(&v["text"]).is_empty() {
             let key = format!("_expanded_{}", s(&v["id"]));
             let expanded = !full && ui.route.params[&key] == true;
+            if !nested && expanded {
+                result.expanded = true;
+            }
             let kind = if nested {
                 Kind::Original
             } else {
@@ -1744,20 +1650,20 @@ impl<'a> Body<'a> {
             let toggle = body.body.para.did_exceed_max_lines()
                 || (expanded && body.body.para.line_number() > 6);
             let h = body.body.height;
-            result.push(Piece::Body(body), h);
+            result.push(Piece::Body(body, !nested && expanded), h);
             if !nested && !full && toggle {
                 result.push(
                     Piece::Link(
                         if expanded { "收起" } else { "展开全文" },
                         local(json!({(key):!expanded})),
                     ),
-                    if ui.w <= MOBILE { 40. } else { 36. },
+                    if touch(ui) { 44. } else { 36. },
                 );
             }
         }
         if !nested && full {
             result.push(Piece::Link("阅读全文",go("dynamic",json!({"dynamicId":v["id"],"title":title,"authorName":v["authorName"],"authorMid":v["authorMid"],"commentCount":v["commentCount"],
-                "commentIdStr":v["commentIdStr"],"commentType":v["commentType"],"pubTimeLabel":v["pubTimeLabel"],"kind":v["kind"]}))),40.);
+                "commentIdStr":v["commentIdStr"],"commentType":v["commentType"],"pubTimeLabel":v["pubTimeLabel"],"kind":v["kind"]}))),if touch(ui) { 44. } else { 40. });
         }
         for key in ["video", "live", "pgc"] {
             if v[key].is_object() {
@@ -1789,15 +1695,33 @@ impl<'a> Body<'a> {
             let b = a.down(*y);
             match part {
                 Piece::Paragraph(text) => text.draw(ui, b),
-                Piece::Body(body) => body.draw(ui, b),
+                Piece::Body(body, true) => {
+                    crate::components::disclosure(ui, "dynamic.expand", true, |ui| {
+                        body.draw(ui, b);
+                    });
+                }
+                Piece::Body(body, false) => body.draw(ui, b),
                 Piece::Media(card) => card.draw(ui, b),
                 Piece::Pictures(images) => images.draw(ui, b),
                 Piece::Link(label, action) => {
                     let full = *label == "阅读全文";
-                    let h = if full || ui.w <= MOBILE { 40. } else { 36. };
+                    let h = if touch(ui) {
+                        44.
+                    } else if full {
+                        40.
+                    } else {
+                        36.
+                    };
                     let dx = if full { 19.12 } else { 0. };
                     if full {
-                        glyph(ui, "article", b.x, b.y + 13., 14., ui.p.secondary);
+                        glyph(
+                            ui,
+                            "article",
+                            b.x,
+                            b.y + (h - 14.) * 0.5,
+                            14.,
+                            ui.p.secondary,
+                        );
                     }
                     let width = b.at(dx, 0., b.w - dx).line(
                         ui,
@@ -1807,7 +1731,12 @@ impl<'a> Body<'a> {
                         false,
                         if full { ui.p.secondary } else { ui.p.muted },
                     );
-                    b.at(0., 0., width + dx + 10.4).hit(ui, h, action.clone());
+                    b.at(
+                        0.,
+                        0.,
+                        (width + dx + 10.4).max(if touch(ui) { 44. } else { 0. }),
+                    )
+                    .hit(ui, h, action.clone());
                 }
                 Piece::Author(v) => {
                     let width = b.line(
@@ -1818,7 +1747,13 @@ impl<'a> Body<'a> {
                         true,
                         ui.p.ink,
                     );
-                    b.at(0., 0., width).hit(ui, 40., user(&v["authorMid"]));
+                    let hh = if touch(ui) { 44. } else { 40. };
+                    b.at(
+                        0.,
+                        (40. - hh) * 0.5,
+                        width.max(if touch(ui) { 44. } else { 0. }),
+                    )
+                    .hit(ui, hh, user(&v["authorMid"]));
                 }
                 Piece::Deleted(text) => {
                     b.line(ui, text, 28.16, 13.44, false, ui.p.muted);
@@ -1852,29 +1787,11 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
         aw + gap
     };
     if dx > 0. {
+        // Keep a true circle centered vertically inside the 40 dp row instead
+        // of stretching the avatar to 34x40 / 38x40.
         let av = a.at(0., (40. - aw) * 0.5, aw);
         let image = s(&v["authorAvatarUrl"]);
-        if article {
-            av.avatar(ui, image, name, 11.2);
-        } else {
-            // .avatar-btn inherits the 40px minimum height from App.vue.
-            let cell = a.at(0., 0., aw);
-            cell.fill(ui, 40., aw / 2., p.soft);
-            cell.center(
-                ui,
-                &name.chars().take(1).collect::<String>().to_uppercase(),
-                40.,
-                13.44,
-                true,
-                p.muted,
-            );
-            if !image.is_empty() {
-                with_image_background(ui, Color::TRANSPARENT, |ui| {
-                    ui.image(image, a.x + 1., a.y + 1., aw - 2., 38., aw / 2.)
-                });
-            }
-            cell.edge(ui, 40., aw / 2., p.line);
-        }
+        av.avatar(ui, image, name, if article { 11.2 } else { 13.44 });
     }
     let wt = if time.is_empty() {
         0.
@@ -1889,7 +1806,13 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
         true,
         if article { p.secondary } else { p.ink },
     );
-    a.at(0., 0., dx + nw).hit(ui, 40., user(&v["authorMid"]));
+    let hit_h = if touch(ui) { 44. } else { 40. };
+    a.at(
+        0.,
+        (40. - hit_h) * 0.5,
+        (dx + nw).max(if touch(ui) { 44. } else { 0. }),
+    )
+    .hit(ui, hit_h, user(&v["authorMid"]));
     if !time.is_empty() {
         let x = dx + nw + 7.2;
         a.at(x, if article { 0. } else { 1. }, a.w - x).line(
@@ -1966,31 +1889,52 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
     let a = a.limit(STREAM);
     let mobile = ui.w <= MOBILE;
     if entries.is_empty() {
+        crate::components::disclosure(ui, "dynamic.expand", false, |_| {});
         if !ui.loading {
             return empty(ui, a, no_data);
         }
+        let pad_x = if mobile { 17. } else { 21. };
+        let pad_y = if mobile { 15.390625 } else { 17. };
+        let radius = if mobile { 12. } else { 16. };
+        let av = if mobile { 34. } else { 38. };
+        let indent = if mobile { 0. } else { 49.1875 };
+        let button_h = if mobile { 40. } else { 32. };
+        let card_h = pad_y * 2. + 50.390625 + 36. + 11.1875 + 128. + 13.578125 + button_h;
         let mut h = 0.;
         for _ in 0..3 {
             let b = a.down(h);
-            b.fill(ui, 274., 16., ui.p.surface);
-            b.edge(ui, 274., 16., ui.p.line);
-            b.at(21., 17., 36.).fill(ui, 36., 18., ui.p.soft);
-            b.at(69., 27., 144.).fill(ui, 16., 6., ui.p.soft);
-            skeleton_lines(ui, b.inset(21., 65.), 2);
-            b.inset(21., 113.).fill(ui, 144., 6., ui.p.soft);
-            h += 274. + CARD_GAP;
+            b.panel(ui, card_h, radius);
+            let inside = b.inset(pad_x, pad_y);
+            inside
+                .at(0., (40. - av) * 0.5, av)
+                .fill(ui, av, av * 0.5, ui.p.soft);
+            inside
+                .at(av + 11.2, 12., 136_f32.min((inside.w - av - 11.2).max(0.)))
+                .fill(ui, 15., 6., ui.p.soft);
+            let content = inside.at(indent, 50.390625, (inside.w - indent).max(0.));
+            skeleton_lines(ui, content, 2);
+            content.down(47.2).fill(ui, 128., 12., ui.p.soft);
+            let footer_y = 47.2 + 128. + 13.578125;
+            for j in 0..3 {
+                content
+                    .at(j as f32 * 70., footer_y + (button_h - 16.) * 0.5, 52.)
+                    .fill(ui, 16., 8., ui.p.soft);
+            }
+            h += card_h + CARD_GAP;
         }
         return h;
     }
     let mut h = 0.;
     let pad = if mobile { 15.390625 } else { 17. };
-    let button = if mobile { 40. } else { 32. };
+    let button = if touch(ui) { 44. } else { 32. };
+    let mut any_expanded = false;
     for &(post, orig) in entries {
         let b = a.down(h);
         let inside = b.inset(if mobile { 17. } else { 21. }, pad);
         let indent = if mobile { 0. } else { 49.1875 };
         let content = inside.at(indent, 50.390625, inside.w - indent);
         let body = Body::new(ui, post, content.w, false, orig);
+        any_expanded |= body.expanded;
         let fy = body.h + if body.h > 0. { 11.1875 } else { 0. } + 2.390625;
         let card_h = pad * 2. + 50.390625 + fy + button;
         b.panel(ui, card_h, if mobile { 12. } else { 16. });
@@ -1998,6 +1942,9 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
         Body::draw(ui, content, &body.parts);
         footer(ui, post, content.down(fy), button);
         h += card_h + CARD_GAP;
+    }
+    if !any_expanded {
+        crate::components::disclosure(ui, "dynamic.expand", false, |_| {});
     }
     if page.next.is_none() {
         a.down(h + 1. + CARD_GAP + 5.6 + 10.4).center(
@@ -2194,7 +2141,7 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
         return h;
     }
     let entries = posts(page, "dynamics");
-    if ui.route.params["feedType"] != "video"
+    if fallback(s(&ui.route.params["feedType"]), "video") != "video"
         && (page.extra["dynamics"].is_array() || cards(page).next().is_none())
     {
         return h + stream(ui, page, a.down(h), &entries, "关注动态暂时为空");
@@ -2213,14 +2160,20 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
     } else {
         cards(page).cloned().collect()
     };
+    let row_gap = if ui.w <= crate::chrome::NARROW {
+        20.
+    } else {
+        24.
+    };
     if clips.is_empty() {
         if ui.loading {
-            return h + grid_skeleton(ui, a.down(h), 216., 8);
+            return h
+                + (crate::tiles::placeholders(ui, a.x, a.y + h, a.w, 8) - row_gap).max(0.)
+                + gap;
         }
         return h + empty(ui, a.down(h), "关注列表暂时没有新的视频投稿");
     }
-    h +=
-        crate::tiles::grid(ui, &clips, a.x, a.y + h, a.w) - if ui.w <= MOBILE { 16. } else { 21.6 };
+    h += (crate::tiles::grid(ui, &clips, a.x, a.y + h, a.w) - row_gap).max(0.);
     if page.next.is_none() {
         h += gap * 2. + 1. + 24.;
         a.down(h)
@@ -2336,8 +2289,12 @@ fn toggle(ui: &mut Ui<'_>, a: Area, key: &str, expanded: bool) {
         13.6,
         ui.p.muted,
     );
-    a.at(-6.4, 0., 53.28)
-        .hit(ui, 28., local(json!({(key):!expanded})));
+    let hit_h = if touch(ui) { 44. } else { 28. };
+    a.at(-6.4, (28. - hit_h) * 0.5, 53.28_f32.max(44.)).hit(
+        ui,
+        hit_h,
+        local(json!({(key):!expanded})),
+    );
 }
 fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     let narrow = ui.w <= 680.;
@@ -2351,15 +2308,32 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     };
     let b = a.inset(px, py);
     if !v.is_object() {
+        crate::components::disclosure(ui, "space.bio", false, |_| {});
         if !ui.loading {
             return 0.;
         }
-        let h = 72. + py * 2.;
+        let side = if small { 52. } else { 64. };
+        let own = is_self(ui);
+        let actions_h = if narrow { 44. } else { 38. };
+        let info_h = 106.;
+        let main_h = info_h + if narrow && !own { gap + actions_h } else { 0. };
+        let h = py * 2. + main_h;
         a.panel(ui, h, 16.);
-        b.at(0., 4., 64.).fill(ui, 64., 32., p.soft);
-        b.at(82.4, 4., 160_f32.min(b.w - 82.4))
-            .fill(ui, 19.2, 6., p.soft);
-        skeleton_lines(ui, b.at(82.4, 32., b.w - 82.4), 2);
+        b.at(0., 0., side).fill(ui, side, side * 0.5, p.soft);
+        let text_w = (b.w - side - gap - if narrow || own { 0. } else { 116. }).max(0.);
+        let tx = side + gap;
+        b.at(tx, 2., 160_f32.min(text_w)).fill(ui, 20., 6., p.soft);
+        skeleton_lines(ui, b.at(tx, 32., text_w), 2);
+        b.at(tx, 84., 188_f32.min(text_w)).fill(ui, 13., 6., p.soft);
+        if !own {
+            if narrow {
+                b.at(0., info_h + gap, b.w)
+                    .fill(ui, actions_h, actions_h * 0.5, p.soft);
+            } else {
+                b.at(b.w - 96., 0., 96.)
+                    .fill(ui, actions_h, actions_h * 0.5, p.soft);
+            }
+        }
         return h;
     }
     let actions = row_actions(page);
@@ -2459,12 +2433,19 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     a.panel(ui, h, 16.);
     let av = b.at(0., 0., side);
     av.avatar(ui, first(v, &["avatarResourceId", "avatarUrl"]), "", 14.);
-    av.inset(1., 1.).edge(ui, side - 2., side / 2. - 1., p.line);
     if let Some(block) = actions.iter().find(|b| b.label == "屏蔽") {
         av.hit(ui, side, Action::Menu(vec![block.clone()]));
     }
     name.draw(ui, text);
-    sign.draw(ui, text.down(name.height + 4.796875));
+    let sign_area = text.down(name.height + 4.796875);
+    if expanded {
+        crate::components::disclosure(ui, "space.bio", true, |ui| {
+            sign.draw(ui, sign_area);
+        });
+    } else {
+        crate::components::disclosure(ui, "space.bio", false, |_| {});
+        sign.draw(ui, sign_area);
+    }
     if show_toggle {
         toggle(ui, text.down(off - 28.), "_bio", expanded);
     }
@@ -2483,11 +2464,10 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
             if tab.is_empty() { p.secondary } else { p.ink },
         );
         if !tab.is_empty() {
-            b.inset(-5.6, if coarse { -4. } else { -2. }).hit(
-                ui,
-                stat_h + if coarse { 8. } else { 4. },
-                go("space", json!({"mid":v["mid"],"tab":tab})),
-            );
+            let hit_w = if coarse { b.w.max(44.) } else { b.w + 11.2 };
+            let hit_h = if coarse { 44. } else { stat_h + 4. };
+            b.at((b.w - hit_w) * 0.5, (stat_h - hit_h) * 0.5, hit_w)
+                .hit(ui, hit_h, go("space", json!({"mid":v["mid"],"tab":tab})));
         }
     }
     if !own {
@@ -2580,11 +2560,13 @@ fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, tab: &str) -> f32 {
             .active(tab == k)
         })
         .collect();
-    h + rail(ui, a.down(h), "space.tabs", Tabs::Space, &items) + 20.
+    let tab_h = if touch(ui) { 44. } else { 36. };
+    h + pill_strip_buttons(ui, a.down(h), "space.tabs", tab_h, 13., &items) + 20.
 }
 fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool) -> f32 {
     let p = ui.p;
-    let h = if ui.w <= MOBILE { 42. } else { 38. };
+    let coarse = touch(ui);
+    let h = if coarse { 44. } else { 38. };
     let radius = if relation { 10. } else { h * 0.5 };
     let keyword = s(&ui.route.params["keyword"]);
     let hint = if relation {
@@ -2609,7 +2591,7 @@ fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool) -> f32 {
         p.muted,
     );
     let x = if relation { 35.4 } else { 39.703125 };
-    a.at(x, 0., a.w - x - 40.).line(
+    a.at(x, 0., a.w - x - 44.).line(
         ui,
         fallback(keyword, hint),
         h,
@@ -2631,10 +2613,17 @@ fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool) -> f32 {
         ),
     );
     if !keyword.is_empty() {
-        ui.icon("close", a.x + a.w - 29.8, a.y + h / 2. - 8., 16., p.muted);
-        a.at(a.w - 37.8, (h - 32.) / 2., 32.).hit(
+        let clear = if coarse { 44. } else { 32. };
+        ui.icon(
+            "close",
+            a.x + a.w - clear * 0.5 - 8.,
+            a.y + h / 2. - 8.,
+            16.,
+            p.muted,
+        );
+        a.at(a.w - clear, (h - clear) * 0.5, clear).hit(
             ui,
-            32.,
+            clear,
             filter(ui.route, json!({"keyword":null})),
         );
     }
@@ -2674,7 +2663,7 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
     let items = list(&page.extra["items"]);
     if items.is_empty() {
         if ui.loading {
-            return grid_skeleton(ui, a, 244., 4);
+            return folder_skeleton(ui, a, 4);
         }
         return empty(
             ui,
@@ -2787,113 +2776,150 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         return relations(ui, page, a);
     }
     let mut h = space_head(ui, page, a, tab);
-    if tab == "videos" {
-        let mobile = ui.w <= MOBILE;
-        let orders = [
-            ("pubdate", "最新发布"),
-            ("click", "最多播放"),
-            ("stow", "最多收藏"),
-        ];
-        let th = tabs(
-            ui,
-            a.at(
-                0.,
-                h,
-                if mobile {
-                    a.w
-                } else {
-                    (a.w - 292.).max(257.25)
-                },
-            ),
-            "space.order",
-            "order",
-            &orders,
-        );
-        if mobile {
-            h += th + 9.59375;
-            h += search_field(ui, a.down(h), false);
-        } else {
-            search_field(ui, a.at(a.w - 280., h + (th - 38.) / 2., 280.), false);
-            h += th;
-        }
-        h += 18.;
-    }
-    if let Some(b) = page.blocks.iter().find(
-        |b| matches!(b,Block::Row{title,action:Action::Refresh,..} if title!="个人资料加载失败"),
-    ) {
-        h += ui.block(b, a.x, a.y + h, a.w);
-        if !signed_in(ui) {
-            a.down(h)
-                .limit(76.)
-                .action(ui, "去登录", 44., true, login());
-            h += 56.;
-        }
-        return h;
-    }
-    if hidden(page) {
-        return h + privacy(ui, a.down(h), tab);
-    }
-    if tab == "dynamics" {
-        let entries = posts(page, "items");
-        return h + stream(
-            ui,
-            page,
-            a.down(h),
-            &entries,
-            if is_self(ui) {
-                "暂无公开动态"
+    crate::tabs::route_body(ui, "space.tabs", |ui| {
+        if tab == "videos" {
+            let mobile = ui.w <= MOBILE;
+            let selected = fallback(s(&ui.route.params["order"]), "pubdate");
+            let orders: Vec<_> = [
+                ("pubdate", "最新发布"),
+                ("click", "最多播放"),
+                ("stow", "最多收藏"),
+            ]
+            .into_iter()
+            .map(|(val, label)| {
+                Button::new(label, filter(ui.route, json!({"order":val}))).active(selected == val)
+            })
+            .collect();
+            let th = if touch(ui) { 44. } else { 36. };
+            pill_strip_buttons(
+                ui,
+                a.at(
+                    0.,
+                    h,
+                    if mobile {
+                        a.w
+                    } else {
+                        (a.w - 292.).max(257.25)
+                    },
+                ),
+                "space.order",
+                th,
+                13.,
+                &orders,
+            );
+            if mobile {
+                h += th + 9.59375;
+                h += search_field(ui, a.down(h), false);
             } else {
-                "该 UP 主暂无公开动态"
-            },
-        );
-    }
-    if matches!(tab, "collections" | "favorites") {
-        return h + folders(ui, page, a.down(h), tab == "favorites");
-    }
-    let clips: Vec<_> = cards(page)
-        .cloned()
-        .map(|mut c| {
-            if tab == "videos"
-                && let Action::Go(r) = &mut c.action
-                && r.params["tile"].is_object()
-            {
-                let label = date(&r.params["tile"]["pubdate"], "%Y-%m-%d");
-                r.params["tile"]["pubdateLabel"] = json!(label);
+                let fh = if touch(ui) { 44. } else { 38. };
+                search_field(ui, a.at(a.w - 280., h + (th - fh) / 2., 280.), false);
+                h += th.max(fh);
             }
-            c
-        })
-        .collect();
-    if clips.is_empty() {
-        if ui.loading {
-            return h + grid_skeleton(ui, a.down(h), 244., if tab == "videos" { 8 } else { 6 });
+            h += 18.;
         }
-        let msg = match (tab, is_self(ui)) {
-            ("coins", true) => "你近期还没有投币记录",
-            ("likes", true) => "你近期还没有点赞记录",
-            ("coins", false) => "暂无公开的最近投币视频",
-            ("likes", false) => "暂无公开的最近点赞视频",
-            _ if !s(&ui.route.params["keyword"]).is_empty() => "没有找到匹配的投稿",
-            (_, true) => "暂无公开投稿",
-            _ => "该 UP 主暂无公开投稿",
+        if let Some(b) = page.blocks.iter().find(
+            |b| matches!(b,Block::Row{title,action:Action::Refresh,..} if title!="个人资料加载失败"),
+        ) {
+            h += ui.block(b, a.x, a.y + h, a.w);
+            if !signed_in(ui) {
+                a.down(h)
+                    .limit(76.)
+                    .action(ui, "去登录", 44., true, login());
+                h += 56.;
+            }
+            return;
+        }
+        if hidden(page) {
+            h += privacy(ui, a.down(h), tab);
+            return;
+        }
+        if tab == "dynamics" {
+            let entries = posts(page, "items");
+            h += stream(
+                ui,
+                page,
+                a.down(h),
+                &entries,
+                if is_self(ui) {
+                    "暂无公开动态"
+                } else {
+                    "该 UP 主暂无公开动态"
+                },
+            );
+            return;
+        }
+        if matches!(tab, "collections" | "favorites") {
+            h += folders(ui, page, a.down(h), tab == "favorites");
+            return;
+        }
+        let draw_videos = |ui: &mut Ui<'_>, h: &mut f32| {
+            let clips: Vec<_> = cards(page)
+                .cloned()
+                .map(|mut c| {
+                    if tab == "videos"
+                        && let Action::Go(r) = &mut c.action
+                        && r.params["tile"].is_object()
+                    {
+                        let label = date(&r.params["tile"]["pubdate"], "%Y-%m-%d");
+                        r.params["tile"]["pubdateLabel"] = json!(label);
+                    }
+                    c
+                })
+                .collect();
+            let row_gap = if ui.w <= crate::chrome::NARROW {
+                20.
+            } else {
+                24.
+            };
+            if clips.is_empty() {
+                if ui.loading {
+                    *h += (crate::tiles::placeholders(
+                        ui,
+                        a.x,
+                        a.y + *h,
+                        a.w,
+                        if tab == "videos" { 8 } else { 6 },
+                    ) - row_gap)
+                        .max(0.)
+                        + 18.;
+                    return;
+                }
+                let msg = match (tab, is_self(ui)) {
+                    ("coins", true) => "你近期还没有投币记录",
+                    ("likes", true) => "你近期还没有点赞记录",
+                    ("coins", false) => "暂无公开的最近投币视频",
+                    ("likes", false) => "暂无公开的最近点赞视频",
+                    _ if !s(&ui.route.params["keyword"]).is_empty() => "没有找到匹配的投稿",
+                    (_, true) => "暂无公开投稿",
+                    _ => "该 UP 主暂无公开投稿",
+                };
+                *h += empty(ui, a.down(*h), msg);
+                return;
+            }
+            *h += (crate::tiles::grid(ui, &clips, a.x, a.y + *h, a.w) - row_gap).max(0.);
+            if page.next.is_none() {
+                let total = n(&page.extra["total"]).max(clips.len() as u64);
+                let label = match tab {
+                    "coins" => format!("共 {total} 个最近投币视频"),
+                    "likes" => format!("共 {total} 个最近点赞视频"),
+                    _ => format!("共 {total} 条投稿"),
+                };
+                *h += space_end(
+                    ui,
+                    a.down(*h),
+                    &label,
+                    if tab == "videos" { 18. } else { 8.5 },
+                );
+            }
+            *h += 18.;
         };
-        return h + empty(ui, a.down(h), msg);
-    }
-    h += crate::tiles::grid(ui, &clips, a.x, a.y + h, a.w) - if ui.w <= MOBILE { 16. } else { 24. };
-    if page.next.is_none() {
-        let total = n(&page.extra["total"]).max(clips.len() as u64);
-        let label = match tab {
-            "coins" => format!("共 {total} 个最近投币视频"),
-            "likes" => format!("共 {total} 个最近点赞视频"),
-            _ => format!("共 {total} 条投稿"),
-        };
-        h += space_end(
-            ui,
-            a.down(h),
-            &label,
-            if tab == "videos" { 18. } else { 8.5 },
-        );
-    }
-    h + 18.
+        if tab == "videos" {
+            crate::tabs::route_body(ui, "space.order", |ui| draw_videos(ui, &mut h));
+        } else {
+            draw_videos(ui, &mut h);
+        }
+    });
+    h
 }
 
 fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
@@ -2902,223 +2928,238 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let profile = &page.extra["profile"];
     let p = ui.p;
     let coarse = touch(ui);
-    let th = if coarse { 40. } else { 34. };
-    a.fill(ui, th + 8.375, th, p.soft);
-    a.edge(ui, th + 8.375, th, p.line);
-    let half = (a.w - 11.5625) / 2.;
-    for (i, (key, label, counter)) in [
-        ("followings", "关注", "followingCount"),
-        ("followers", "粉丝", "fans"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let b = a.at(4.1875 + i as f32 * (half + 3.1875), 4.1875, half);
-        let active = tab == key;
-        if active {
-            if !p.dark {
-                b.shadow(ui, th, th / 2.);
-            }
-            b.fill(ui, th, th / 2., surface3(ui));
-            b.edge(ui, th, th / 2., if p.dark { p.strong } else { p.line });
-        }
-        let suffix = if profile[counter].is_null() {
-            String::new()
+    let label_with = |label: &str, counter: &str| {
+        if profile[counter].is_null() {
+            label.to_owned()
         } else {
-            count(&profile[counter], false)
-        };
-        let sw = if suffix.is_empty() {
-            0.
-        } else {
-            4.8 + inline_width(ui, &suffix, 12., false)
-        };
-        let dx = (half - 26. - sw) / 2.;
-        b.at(dx, 0., 26.).center(
-            ui,
-            label,
-            th,
-            13.,
-            active,
-            if active { p.ink } else { p.muted },
-        );
-        b.at(dx + 30.8, 0., sw - 4.8).center(
-            ui,
-            &suffix,
-            th,
-            12.,
-            false,
-            if active { p.secondary } else { p.muted },
-        );
-        if !active {
-            b.hit(ui, th, filter(ui.route, json!({"tab":key,"keyword":null})));
+            format!("{label} {}", count(&profile[counter], false))
         }
-    }
-    let mut h = th + 8.375;
+    };
+    let followings_label = label_with("关注", "followingCount");
+    let followers_label = label_with("粉丝", "fans");
+    let seg_entries = [
+        crate::tabs::Entry::new(
+            &followings_label,
+            tab == "followings",
+            filter(ui.route, json!({"tab":"followings","keyword":null})),
+        ),
+        crate::tabs::Entry::new(
+            &followers_label,
+            tab == "followers",
+            filter(ui.route, json!({"tab":"followers","keyword":null})),
+        ),
+    ];
+    let seg_h = if coarse { 44. } else { 38. };
+    let mut h = crate::tabs::segmented(
+        ui,
+        "space.relations",
+        a.x,
+        a.y,
+        a.w,
+        seg_h,
+        &seg_entries,
+        13.,
+    );
     if following {
         h += 10.;
         h += search_field(ui, a.down(h), true);
-        if let Some(manage) = buttons(page).find(|b| b.label == "管理分组") {
-            let size = if coarse { 36. } else { 32. };
+        let manage = buttons(page)
+            .find(|b| b.label == "管理分组")
+            .map(|b| b.action.clone());
+        // Always reserve the "管理分组" toolbar for the owner even while loading
+        // so the list below never jumps vertically on load.
+        if manage.is_some() || is_self(ui) {
+            let size = 44.;
             h += 10.;
-            let b = a.at(a.w - size, h, size);
-            b.fill(ui, size, size / 2., p.soft);
-            b.edge(ui, size, size / 2., p.line);
+            let action = manage.unwrap_or_else(|| Action::Go(Route::root("groups")));
+            let label = "管理分组";
+            let bw = (inline_width(ui, label, 13., false) + 14.4 + 28.).max(96.);
+            let b = a.at(a.w - bw, h, bw);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(b.x, b.y, bw, size),
+                p.soft,
+                Some(p.line),
+            );
             glyph(
                 ui,
                 "groups",
-                b.x + (size - 14.4) * 0.5,
+                b.x + 12.,
                 b.y + (size - 14.4) * 0.5,
                 14.4,
                 p.secondary,
             );
-            b.hit(ui, size, manage.action.clone());
-            a.at(0., h, 48.4).fill(ui, size, size / 2., p.cta);
-            a.at(0., h, 48.4)
-                .center(ui, "全部", size, 12., true, p.on_cta);
+            b.at(32., 0., bw - 42.)
+                .center(ui, label, size, 13., false, p.ink);
+            b.hit(ui, size, action);
             h += size;
         }
     }
     a.down(h + 12.).fill(ui, 1., 0., p.line);
     h += 17.;
-    h += error_blocks(ui, page, a.down(h));
-    if hidden(page) {
-        return h + privacy(ui, a.down(h), tab);
-    }
-    let users = list(&page.extra["items"]);
-    if users.is_empty() {
-        if !ui.loading {
-            if !page.extra["items"].is_array() {
-                return h;
-            }
-            let keyword = s(&ui.route.params["keyword"]);
-            let msg = if !keyword.is_empty() {
-                format!("未找到名称含“{keyword}”的已关注 UP 主")
-            } else if following {
-                "暂无关注".into()
-            } else {
-                "暂无粉丝".into()
-            };
-            return h + empty(ui, a.down(h), &msg);
+    crate::tabs::route_body(ui, "space.relations", |ui| {
+        h += error_blocks(ui, page, a.down(h));
+        if hidden(page) {
+            h += privacy(ui, a.down(h), tab);
+            return;
         }
-        for _ in 0..5 {
-            a.at(4., h + 11.2, 40.).fill(ui, 40., 20., p.soft);
-            skeleton_lines(ui, a.at(56., h + 13.2, a.w - 128.), 2);
-            a.at(a.w - 60., h + 14.2, 56.).fill(ui, 34., 17., p.soft);
-            h += 63.4;
-        }
-        return h;
-    }
-    let rows: HashMap<_, _> = page
-        .blocks
-        .iter()
-        .filter_map(|b| match b {
-            Block::Row {
-                action: Action::Go(route),
-                buttons,
-                ..
-            } if route.name == "space" => Some((n(&route.params["mid"]), buttons.as_slice())),
-            _ => None,
-        })
-        .collect();
-    let tiny = ui.w <= 420.;
-    let (px, py, side, gap): (f32, f32, f32, f32) = if tiny {
-        (3.2, 9.6, 36., 8.)
-    } else {
-        (6.4, 10.4, 40., 11.2)
-    };
-    for (i, u) in users.iter().enumerate() {
-        let mid = n(&u["mid"]);
-        let active = u["following"] == true || u["isFollowing"] == true;
-        let label = if !active {
-            "关注"
-        } else if u["mutual"] == true {
-            "互相关注"
+        let tiny = ui.w <= 420.;
+        let (px, py, side, gap): (f32, f32, f32, f32) = if tiny {
+            (3.2, 9.6, 36., 8.)
         } else {
-            "已关注"
+            (6.4, 10.4, 40., 11.2)
         };
-        let show = mid != n(&ui.auth["user"]["id"]);
-        let group = show && active && following && is_self(ui);
-        let bh = if coarse { 38. } else { 34. };
-        let bw = inline_width(ui, label, 12., true) + if tiny { 19.6 } else { 26. };
+        let bh = if coarse { 44. } else { 34. };
+        let gs = if coarse { 44. } else { 34. };
         let row_h = side.max(bh).max(37.34);
-        let b = a.inset(px, h + py);
-        let identity = b.at(
-            0.,
-            0.,
-            b.w - if show {
-                bw + 10.4 + if group { 38.8 } else { 0. }
-            } else {
-                0.
-            },
-        );
-        identity.at(0., (row_h - side) * 0.5, side).avatar(
-            ui,
-            first(u, &["avatarResourceId", "avatarUrl"]),
-            s(&u["name"]),
-            14.,
-        );
-        let sign = s(&u["sign"]);
-        let copy = identity.at(
-            side + gap,
-            (row_h - if sign.is_empty() { 18.9 } else { 37.34 }) / 2.,
-            identity.w - side - gap,
-        );
-        copy.line(ui, s(&u["name"]), 18.9, 14., true, p.ink);
-        copy.down(21.14).line(ui, sign, 16.2, 12., false, p.muted);
-        identity.hit(ui, row_h, user(&u["mid"]));
-        if show {
-            let buttons = rows.get(&mid).copied().unwrap_or_default();
-            let right = b.at(
-                b.w - bw - if group { 38.8 } else { 0. },
-                (row_h - bh) / 2.,
-                bw,
-            );
-            right.fill(ui, bh, bh / 2., if active { p.soft } else { p.cta });
-            if active {
-                right.edge(ui, bh, bh / 2., p.line);
+        let users = list(&page.extra["items"]);
+        if users.is_empty() {
+            if !ui.loading {
+                if !page.extra["items"].is_array() {
+                    return;
+                }
+                let keyword = s(&ui.route.params["keyword"]);
+                let msg = if !keyword.is_empty() {
+                    format!("未找到名称含“{keyword}”的已关注 UP 主")
+                } else if following {
+                    "暂无关注".into()
+                } else {
+                    "暂无粉丝".into()
+                };
+                h += empty(ui, a.down(h), &msg);
+                return;
             }
-            right.center(
-                ui,
-                label,
-                bh,
-                12.,
-                true,
-                if active { p.secondary } else { p.on_cta },
-            );
-            right.hit(ui, bh, follow_action(ui, buttons, &u["mid"], active));
-            if group {
-                let btn = b.at(b.w - 34., (row_h - 34.) / 2., 34.);
-                btn.fill(ui, 34., 17., p.soft);
-                btn.edge(ui, 34., 17., p.line);
-                glyph(ui, "groups", btn.x + 9.8, btn.y + 9.8, 14.4, p.secondary);
-                btn.hit(ui, 34., group_link(buttons, u));
+            let own_followings = following && is_self(ui);
+            let btn_w = if tiny { 64. } else { 72. };
+            let actions_w = btn_w + if own_followings { gs + 6. } else { 0. };
+            for i in 0..5 {
+                let b = a.inset(px, h + py);
+                b.at(0., (row_h - side) * 0.5, side)
+                    .fill(ui, side, side * 0.5, p.soft);
+                let text_w = (b.w - side - gap - actions_w - 10.).max(0.);
+                let copy_y = (row_h - 34.) * 0.5;
+                b.at(side + gap, copy_y, text_w * 0.52)
+                    .fill(ui, 13.5, 6., p.soft);
+                b.at(side + gap, copy_y + 20., text_w * 0.84)
+                    .fill(ui, 11.5, 5.5, p.soft);
+                b.at(b.w - actions_w, (row_h - bh) * 0.5, btn_w)
+                    .fill(ui, bh, bh * 0.5, p.soft);
+                if own_followings {
+                    b.at(b.w - gs, (row_h - gs) * 0.5, gs)
+                        .fill(ui, gs, gs * 0.5, p.soft);
+                }
+                h += py * 2. + row_h + 1.;
+                if i < 4 {
+                    a.down(h - 1.).fill(ui, 1., 0., p.line);
+                }
             }
+            return;
         }
-        h += py * 2. + row_h + 1.;
-        if i + 1 < users.len() {
-            a.down(h - 1.).fill(ui, 1., 0., p.line);
-        }
-    }
-    let limited = page.extra["limitedByPrivacy"] == true
-        || page
+        let rows: HashMap<_, _> = page
             .blocks
             .iter()
-            .any(|b| matches!(b,Block::Text(t) if t.starts_with("受隐私设置限制")));
-    if limited || page.next.is_none() {
-        a.down(h + 15.4).center(
-            ui,
-            if limited {
-                "受 B 站隐私限制，仅可查看前 5 页"
+            .filter_map(|b| match b {
+                Block::Row {
+                    action: Action::Go(route),
+                    buttons,
+                    ..
+                } if route.name == "space" => Some((n(&route.params["mid"]), buttons.as_slice())),
+                _ => None,
+            })
+            .collect();
+        for (i, u) in users.iter().enumerate() {
+            let mid = n(&u["mid"]);
+            let active = u["following"] == true || u["isFollowing"] == true;
+            let label = if !active {
+                "关注"
+            } else if u["mutual"] == true {
+                "互相关注"
             } else {
-                "已经到底了"
-            },
-            17.4,
-            12.,
-            false,
-            p.tertiary,
-        );
-        h += 39.2;
-    }
+                "已关注"
+            };
+            let show = mid != n(&ui.auth["user"]["id"]);
+            let group = show && active && following && is_self(ui);
+            let bw = (inline_width(ui, label, 12., true) + if tiny { 19.6 } else { 26. })
+                .max(if coarse { 52. } else { 0. });
+            let group_slot = if group { gs + 4.8 } else { 0. };
+            let b = a.inset(px, h + py);
+            let identity = b.at(
+                0.,
+                0.,
+                (b.w - if show { bw + 10.4 + group_slot } else { 0. }).max(0.),
+            );
+            identity.at(0., (row_h - side) * 0.5, side).avatar(
+                ui,
+                first(u, &["avatarResourceId", "avatarUrl"]),
+                s(&u["name"]),
+                14.,
+            );
+            let sign = s(&u["sign"]);
+            let copy = identity.at(
+                side + gap,
+                (row_h - if sign.is_empty() { 18.9 } else { 37.34 }) / 2.,
+                (identity.w - side - gap).max(0.),
+            );
+            copy.line(ui, s(&u["name"]), 18.9, 14., true, p.ink);
+            copy.down(21.14).line(ui, sign, 16.2, 12., false, p.muted);
+            identity.hit(ui, row_h, user(&u["mid"]));
+            if show {
+                let buttons = rows.get(&mid).copied().unwrap_or_default();
+                let right = b.at(b.w - bw - group_slot, (row_h - bh) / 2., bw);
+                right.fill(ui, bh, bh / 2., if active { p.soft } else { p.cta });
+                if active {
+                    right.edge(ui, bh, bh / 2., p.line);
+                }
+                right.center(
+                    ui,
+                    label,
+                    bh,
+                    12.,
+                    true,
+                    if active { p.secondary } else { p.on_cta },
+                );
+                right.hit(ui, bh, follow_action(ui, buttons, &u["mid"], active));
+                if group {
+                    let btn = b.at(b.w - gs, (row_h - gs) / 2., gs);
+                    btn.fill(ui, gs, gs * 0.5, p.soft);
+                    btn.edge(ui, gs, gs * 0.5, p.line);
+                    glyph(
+                        ui,
+                        "groups",
+                        btn.x + (gs - 14.4) * 0.5,
+                        btn.y + (gs - 14.4) * 0.5,
+                        14.4,
+                        p.secondary,
+                    );
+                    btn.hit(ui, gs, group_link(buttons, u));
+                }
+            }
+            h += py * 2. + row_h + 1.;
+            if i + 1 < users.len() {
+                a.down(h - 1.).fill(ui, 1., 0., p.line);
+            }
+        }
+        let limited = page.extra["limitedByPrivacy"] == true
+            || page
+                .blocks
+                .iter()
+                .any(|b| matches!(b,Block::Text(t) if t.starts_with("受隐私设置限制")));
+        if limited || page.next.is_none() {
+            a.down(h + 15.4).center(
+                ui,
+                if limited {
+                    "受 B 站隐私限制，仅可查看前 5 页"
+                } else {
+                    "已经到底了"
+                },
+                17.4,
+                12.,
+                false,
+                p.tertiary,
+            );
+            h += 39.2;
+        }
+    });
     h
 }
 
@@ -3228,10 +3269,37 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h += head_h + 16.;
     if episodes.is_empty() {
         if ui.loading {
-            for i in 0..5 {
-                a.down(h + i as f32 * 62.4).fill(ui, 52., 6., p.soft);
+            let (pad_x, _pad_y) = if small { (12., 9.6) } else { (16., 10.4) };
+            let (num, cw, ch, gap): (f32, f32, f32, f32) = if ui.w <= 420. {
+                (22.4, 72., 40., 8.)
+            } else {
+                (28., 88., 50., 12.)
+            };
+            let row_h = 68.;
+            let count = 5;
+            let list_h = 1. + count as f32 * (row_h + 1.);
+            let body = a.down(h);
+            body.panel(ui, list_h, 16.);
+            for i in 0..count {
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i != 0 {
+                    body.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                }
+                let row = body.inset(pad_x + 1., top);
+                row.at(0., (row_h - 12.) * 0.5, num)
+                    .fill(ui, 12., 4., p.soft);
+                row.at(num + gap, (row_h - ch) * 0.5, cw)
+                    .fill(ui, ch, 10., p.soft);
+                let tw = (row.w - num - cw - 3. * gap - 44.).max(0.);
+                let tx = num + cw + 2. * gap;
+                row.at(tx, (row_h - 32.) * 0.5, tw * 0.85)
+                    .fill(ui, 13., 6., p.soft);
+                row.at(tx, (row_h - 32.) * 0.5 + 20., tw * 0.45)
+                    .fill(ui, 11.5, 5.5, p.soft);
+                row.at(row.w - 38., (row_h - 12.) * 0.5, 38.)
+                    .fill(ui, 12., 6., p.soft);
             }
-            return h + 312.;
+            return h + list_h + 16.;
         }
         return h + empty(ui, a.down(h), "该合集暂无公开剧集");
     }
@@ -3293,8 +3361,21 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
 
 fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let choices = list(&page.extra["areas"]);
+    let h_parent = if touch(ui) { 44. } else { 34. };
     if choices.is_empty() {
-        return 0.;
+        if !ui.loading {
+            return 0.;
+        }
+        // Reserve area rail height while loading so rooms below never jump.
+        let mut x = 0.;
+        for w in [56., 72., 68., 80., 64., 74.] {
+            if x + w > a.w {
+                break;
+            }
+            a.at(x, 0., w).fill(ui, h_parent, h_parent * 0.5, ui.p.soft);
+            x += w + 6.;
+        }
+        return h_parent.max(40.) + 16.;
     }
     let parent = n(&ui.route.params["parentAreaId"]);
     let sub = n(&ui.route.params["areaId"]);
@@ -3316,7 +3397,7 @@ fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             );
         }
     }
-    let mut h = rail(ui, a, "live.areas", Tabs::Parent, &parents);
+    let mut h = pill_strip_buttons(ui, a, "live.areas", h_parent, 13., &parents);
     if parent > 0
         && let Some(v) = choices.iter().find(|v| n(&v["id"]) == parent)
     {
@@ -3334,12 +3415,14 @@ fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             }
         }
         if children.len() > 1 {
+            let h_sub = if touch(ui) { 44. } else { 32. };
             h += 7.1875
-                + rail(
+                + pill_strip_buttons(
                     ui,
                     a.down(h + 7.1875),
                     "live.subAreas",
-                    Tabs::Sub,
+                    h_sub,
+                    12.48,
                     &children,
                 );
         }
@@ -3392,52 +3475,72 @@ fn room_card(ui: &mut Ui<'_>, v: &Value, a: Area) -> f32 {
 }
 fn live(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let followed = ui.route.params["tab"] == "followed";
-    let options = [("followed", "关注主播"), ("popular", "热门直播")].map(|(k, label)| {
-        Button::new(label, filter(ui.route, json!({"tab":k}))).active((k == "followed") == followed)
+    let tab_entries = [
+        crate::tabs::Entry::new(
+            "关注主播",
+            followed,
+            filter(
+                ui.route,
+                json!({"tab":"followed","parentAreaId":null,"areaId":null}),
+            ),
+        ),
+        crate::tabs::Entry::new(
+            "热门直播",
+            !followed,
+            filter(ui.route, json!({"tab":"popular"})),
+        ),
+    ];
+    let mut h = crate::tabs::text_tabs(ui, "live.tabs", a.x, a.y, a.w, &tab_entries, 15.) + 12.;
+    crate::tabs::route_body(ui, "live.tabs", |ui| {
+        if followed && !signed_in(ui) {
+            h += login_gate(ui, a.down(h), true);
+            return;
+        }
+        if !followed {
+            h += areas(ui, page, a.down(h));
+        }
+        crate::tabs::route_body(ui, "live.areas", |ui| {
+            h += error_blocks(ui, page, a.down(h));
+            let rooms = list(&page.extra["items"]);
+            if rooms.is_empty() {
+                if ui.loading {
+                    h += live_room_skeleton(ui, a.down(h), 8);
+                    return;
+                }
+                let label = if followed {
+                    "关注的主播当前均未开播"
+                } else if n(&ui.route.params["parentAreaId"]) > 0 {
+                    "当前分区暂时没有直播"
+                } else {
+                    "暂时没有推荐直播"
+                };
+                let height = (ui.h * 0.45).max(103.);
+                a.down(h).fill(ui, height, 16., ui.p.surface);
+                a.down(h).edge(ui, height, 16., ui.p.line);
+                a.down(h).center(ui, label, height, 14., false, ui.p.muted);
+                h += height + 16.;
+                return;
+            }
+            let (cols, cell) = grid_layout(ui.w, a.w, 248., 18.);
+            for (i, row) in rooms.chunks(cols).enumerate() {
+                if i > 0 {
+                    h += if ui.w <= MOBILE { 14. } else { 24. };
+                }
+                let mut max_h = 0_f32;
+                for (j, v) in row.iter().enumerate() {
+                    max_h = max_h.max(room_card(ui, v, a.at(j as f32 * (cell + 18.), h, cell)));
+                }
+                h += max_h;
+            }
+            if page.next.is_none() {
+                a.down(h + 49.)
+                    .center(ui, "已浏览全部直播", 18., 12., false, ui.p.muted);
+                h += 75.;
+            }
+            h += 16.;
+        });
     });
-    let mut h = rail(ui, a, "live.tabs", Tabs::Standard, &options) + 16.;
-    if followed && !signed_in(ui) {
-        return h + login_gate(ui, a.down(h), true);
-    }
-    if !followed {
-        h += areas(ui, page, a.down(h));
-    }
-    h += error_blocks(ui, page, a.down(h));
-    let rooms = list(&page.extra["items"]);
-    if rooms.is_empty() {
-        if ui.loading {
-            return h + grid_skeleton(ui, a.down(h), 248., 8);
-        }
-        let label = if followed {
-            "关注的主播当前均未开播"
-        } else if n(&ui.route.params["parentAreaId"]) > 0 {
-            "当前分区暂时没有直播"
-        } else {
-            "暂时没有推荐直播"
-        };
-        let height = (ui.h * 0.45).max(103.);
-        a.down(h).fill(ui, height, 16., ui.p.surface);
-        a.down(h).edge(ui, height, 16., ui.p.line);
-        a.down(h).center(ui, label, height, 14., false, ui.p.muted);
-        return h + height + 16.;
-    }
-    let (cols, cell) = grid_layout(ui.w, a.w, 248., 18.);
-    for (i, row) in rooms.chunks(cols).enumerate() {
-        if i > 0 {
-            h += if ui.w <= MOBILE { 14. } else { 24. };
-        }
-        let mut max_h = 0_f32;
-        for (j, v) in row.iter().enumerate() {
-            max_h = max_h.max(room_card(ui, v, a.at(j as f32 * (cell + 18.), h, cell)));
-        }
-        h += max_h;
-    }
-    if page.next.is_none() {
-        a.down(h + 49.)
-            .center(ui, "已浏览全部直播", 18., 12., false, ui.p.muted);
-        h += 75.;
-    }
-    h + 16.
+    h
 }
 
 fn live_info(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
@@ -3488,9 +3591,15 @@ fn live_info(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     );
     let desc = s(&v["description"]);
     if desc.is_empty() {
+        crate::components::disclosure(ui, "live.desc", false, |_| {});
         return head_h;
     }
-    let pos = head_h + if ui.w <= 999. { 12. } else { 14. };
+    let pos = head_h
+        + if ui.w <= crate::chrome::NARROW {
+            12.
+        } else {
+            14.
+        };
     let expanded = ui.route.params["_description"] == true;
     let width = a.w - 30.8;
     let mut description = CopyBlock::new(ui, desc, width, 13., 1.5, 400, p.muted, Some(1));
@@ -3510,7 +3619,14 @@ fn live_info(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     let h = 22. + description.height.max(if button { 28. } else { 0. });
     a.down(pos).panel(ui, h, 12.);
     let b = a.inset(15.4, pos + 11.);
-    description.draw(ui, b);
+    if expanded {
+        crate::components::disclosure(ui, "live.desc", true, |ui| {
+            description.draw(ui, b);
+        });
+    } else {
+        crate::components::disclosure(ui, "live.desc", false, |_| {});
+        description.draw(ui, b);
+    }
     if button {
         toggle(ui, b.at(b.w - 48., 0., 48.), "_description", expanded);
     }
@@ -3602,7 +3718,7 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     let p = ui.p;
     let signed = signed_in(ui);
     let coarse = touch(ui);
-    let mobile = ui.w <= 999.;
+    let mobile = ui.w <= crate::chrome::NARROW;
     let bottom = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
     let pad_bottom = if mobile { bottom.max(10.) } else { 10. };
     let bh = if coarse { 44. } else { 32. };
@@ -3641,17 +3757,30 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     let sw = inline_width(ui, state, 12., false) + 32.;
     let tag = a.at(a.w - sw - 17., 11.5, sw);
     tag.fill(ui, 24., 12., p.soft);
-    let color = match state {
-        "已连接" => Color::from_rgb(56, 178, 122),
-        "连接中…" if ui.settings["reducedMotion"] != true => {
-            let t = Local::now().timestamp_millis().rem_euclid(1200) as f32 / 1200.;
-            p.muted
-                .with_a((255. * (0.725 + 0.275 * (t * std::f32::consts::TAU).cos())) as u8)
-        }
-        "连接中…" => p.muted,
-        _ => p.tertiary,
-    };
-    tag.at(10., 9., 6.).fill(ui, 6., 3., color);
+    if state == "连接中…" && ui.settings["reducedMotion"] != true {
+        static PULSE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let dot_color = p.muted;
+        crate::controls::indicator(ui, [tag.x + 10., tag.y + 9., 6., 6.], move |canvas| {
+            let t = (crate::motion::elapsed(PULSE_START.get_or_init(crate::motion::now))
+                .as_secs_f32()
+                % 1.2)
+                / 1.2;
+            let alpha = (255. * (0.45 + 0.55 * (0.5 + 0.5 * (t * std::f32::consts::TAU).cos())))
+                .round() as u8;
+            let mut paint = Paint::default();
+            paint
+                .set_anti_alias(true)
+                .set_color(dot_color.with_a(alpha));
+            canvas.draw_circle((3., 3.), 3., &paint);
+        });
+    } else {
+        let color = match state {
+            "已连接" => Color::from_rgb(56, 178, 122),
+            "连接中…" => p.muted,
+            _ => p.tertiary,
+        };
+        tag.at(10., 9., 6.).fill(ui, 6., 3., color);
+    }
     tag.at(22., 0., sw - 32.)
         .center(ui, state, 24., 12., false, p.muted);
     a.inset(1., 46.).fill(ui, 1., 0., p.line);
@@ -3713,8 +3842,8 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         }
         if !pinned {
             let pad = if coarse { 12. } else { 11.1875 };
-            let w = pad * 2. + 20. + inline_width(ui, "回到底部", 12., false);
-            let h = if coarse { 34. } else { 32. };
+            let w = (pad * 2. + 20. + inline_width(ui, "回到底部", 12., false)).max(44.);
+            let h = if coarse { 36. } else { 32. };
             let jump = body.at(body.w - 10. - w, body_h - h - 10., w);
             jump.shadow(ui, h, h / 2.);
             jump.fill(ui, h, h / 2., p.surface.with_a(224));
@@ -3729,7 +3858,9 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
             );
             jump.at(pad + 19., 0., w - pad * 2. - 20.)
                 .center(ui, "回到底部", h, 12., false, p.ink);
-            jump.hit(ui, h, local(json!({"_chatBottom":!reset})));
+            let hit_h = if coarse { 44. } else { h };
+            jump.at(0., (h - hit_h) * 0.5, w)
+                .hit(ui, hit_h, local(json!({"_chatBottom":!reset})));
         }
     }
     a.inset(1., 47. + body_h).fill(ui, 1., 0., p.line);
@@ -3811,25 +3942,61 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let safe = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
     let viewport = (ui.h - top - safe).max(0.);
     let r = 0.;
+    let white = Color::from_rgb(242, 243, 245);
     if !v.is_object() {
+        // Use the dark stage background immediately to avoid a grey-to-black flash.
+        stage.fill(ui, h, r, Color::from_rgb(11, 12, 15));
+        let row = crate::components::video_row(ui, [x, y, w, h]);
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
+        if ui.loading {
+            let mut content_h = 0.;
+            ui.scroll("live.info", side, top, info_w, viewport, |ui| {
+                let b = Area {
+                    x: 16.,
+                    y: 16.,
+                    w: (info_w - 32.).max(1.),
+                };
+                let narrow = ui.w <= 420.;
+                let fh = if touch(ui) { 44. } else { 36. };
+                let info_h = 26. + 48. + if narrow { 10. + fh } else { 0. };
+                b.panel(ui, info_h, 12.);
+                let inner = b.inset(if narrow { 14.6 } else { 17. }, 13.);
+                inner.at(0., 4., 40.).fill(ui, 40., 20., p.soft);
+                let dx = if narrow { 52. } else { 54. };
+                let tw = (inner.w - dx - if narrow { 0. } else { 98. }).max(0.);
+                inner.at(dx, 2., tw * 0.72).fill(ui, 16., 6., p.soft);
+                inner.at(dx, 26., tw * 0.92).fill(ui, 12., 6., p.soft);
+                if narrow {
+                    inner.down(58.).fill(ui, fh, fh * 0.5, p.soft);
+                } else {
+                    inner
+                        .at(inner.w - 84., 6., 84.)
+                        .fill(ui, fh, fh * 0.5, p.soft);
+                }
+                let chat_top = info_h + 16.;
+                let chat_h = (viewport - chat_top - 32.).max(264.);
+                let cb = b.down(chat_top);
+                cb.panel(ui, chat_h, 16.);
+                cb.at(17., 15., 76.).fill(ui, 16., 6., p.soft);
+                cb.at(cb.w - 84., 11.5, 67.).fill(ui, 24., 12., p.soft);
+                cb.inset(1., 46.).fill(ui, 1., 0., p.line);
+                skeleton_lines(ui, cb.inset(17., 64.), 4);
+                cb.inset(13., chat_h - 54.).fill(ui, 42., 21., p.soft);
+                content_h = 32. + chat_top + chat_h + 16.;
+                content_h
+            });
+            return top - a.y + content_h;
+        }
         let b = Area {
             x: side + 16.,
             y: top + 16.,
-            w: info_w - 32.,
+            w: (info_w - 32.).max(1.),
         };
-        stage.fill(ui, h, r, p.soft);
-        let row = crate::components::video_row(ui, [x, y, w, h]);
-        crate::components::TopBar::layout(row, 0., 0.).back(ui, p.ink);
-        return top
-            + if ui.loading {
-                skeleton_lines(ui, b, 3)
-            } else {
-                initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b))
-            };
+        return top + initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b));
     }
     stage.fill(ui, h, r, Color::from_rgb(11, 12, 15));
     let online = n(&v["liveStatus"]) == 1;
-    let white = Color::from_rgb(242, 243, 245);
+    let has_stage = online && ui.route.params["playerUi"]["danmakuEnabled"].is_boolean();
     if online {
         if let Some(Block::Hero(card)) = page.blocks.iter().find(|b| matches!(b, Block::Hero(_))) {
             with_image_background(ui, Color::TRANSPARENT, |ui| ui.cover(card, x, y, w, h, r));
@@ -3853,8 +4020,11 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         link.center(ui, "前往主播空间", 38., 13., false, white);
         link.hit(ui, 38., user(&v["uid"]));
     }
-    let row = crate::components::video_row(ui, [x, y, w, h]);
-    crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
+    // Avoid duplicating the back button once controls::Stage::header owns the live stage chrome.
+    if !has_stage {
+        let row = crate::components::video_row(ui, [x, y, w, h]);
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
+    }
     let mut content_h = 0.;
     ui.scroll("live.info", side, top, info_w, viewport, |ui| {
         let b = Area {
@@ -4149,6 +4319,14 @@ impl<'a> Comments<'a> {
         }
     }
     fn compose(&self, root: u64, parent: u64, name: &str) -> Action {
+        let prefix = if root != parent && !name.is_empty() {
+            format!("回复 @{name}：")
+        } else {
+            String::new()
+        };
+        self.compose_with(root, parent, name, &prefix)
+    }
+    fn compose_with(&self, root: u64, parent: u64, name: &str, prefix: &str) -> Action {
         if self.account == 0 {
             return login();
         }
@@ -4164,56 +4342,36 @@ impl<'a> Comments<'a> {
         } else {
             "写评论".into()
         };
-        let prefix = if root != parent && !name.is_empty() {
-            format!("回复 @{name}：")
-        } else {
-            String::new()
-        };
-        input(&label, &prefix, Action::Run("comments.post", payload))
+        input(&label, prefix, Action::Run("comments.post", payload))
     }
     fn header(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
         if self.root > 0 {
             return 0.;
         }
-        let p = ui.p;
-        let h = if touch(ui) { 40. } else { 32. };
-        let sep = inline_width(ui, "/", 12., false);
-        let mut right = a.w;
         let by_time = ui.route.params["sort"] == "time";
-        for (key, label, active) in [("time", "按时间", by_time), ("hot", "按热度", !by_time)]
-        {
-            let width = inline_width(ui, label, 12.48, active) + 11.2;
-            right -= width;
-            let b = a.at(right, -3.2, width);
-            b.center(
-                ui,
-                label,
-                h,
-                12.48,
-                active,
-                if active { p.ink } else { p.muted },
-            );
-            if !active {
-                b.hit(
-                    ui,
-                    h,
-                    filter(ui.route, json!({"sort":key,"_delete":null,"emotes":null})),
-                );
-            }
-            if key == "time" {
-                right -= sep + 6.4;
-                a.at(right + 3.2, -3.2, sep)
-                    .center(ui, "/", h, 12., false, p.tertiary);
-            }
-        }
-        h + 4.8
+        let entries = [
+            crate::tabs::Entry::new(
+                "按热度",
+                !by_time,
+                filter(ui.route, json!({"sort":"hot","_delete":null,"emotes":null})),
+            ),
+            crate::tabs::Entry::new(
+                "按时间",
+                by_time,
+                filter(
+                    ui.route,
+                    json!({"sort":"time","_delete":null,"emotes":null}),
+                ),
+            ),
+        ];
+        crate::tabs::text_tabs(ui, "comments.sort", a.x, a.y, a.w, &entries, 13.5) + 4.
     }
     fn composer(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
         let p = ui.p;
         let coarse = touch(ui);
         if self.account == 0 {
             let prompt = "登录后即可发表评论、点赞和回复";
-            let lh = if coarse { 40. } else { 34. };
+            let lh = if coarse { 44. } else { 34. };
             let width = inline_width(ui, "去登录", 14., true) + 25.6;
             let inner = a.inset(14.6, 9.8);
             let wrap = inner.w < inline_width(ui, prompt, 13., false) + 10.4 + width;
@@ -4235,7 +4393,7 @@ impl<'a> Comments<'a> {
             return h;
         }
         let (start, end) = if ui.w <= 420. { (13., 5.) } else { (16.2, 6.6) };
-        let slot = if coarse { 40. } else { 32. };
+        let slot = if coarse { 44. } else { 32. };
         let mut h = if coarse { 48.4 } else { 44.4 };
         let emoji = a.w - end - slot * 2. - 4.;
         a.fill(ui, h, h / 2., p.soft);
@@ -4268,56 +4426,88 @@ impl<'a> Comments<'a> {
             15.2,
             p.muted.with_a(107),
         );
-        if !ui.pending && !ui.loading {
+        if !ui.pending {
             let write = buttons(self.page)
                 .find(|b| matches!(b.label.as_str(), "写评论" | "回复楼主"))
                 .map(|b| b.action.clone())
                 .unwrap_or_else(|| self.compose(self.root, self.root, ""));
-            let emote = buttons(self.page)
-                .find(|b| matches!(b.label.as_str(), "表情" | "收起表情"))
-                .map(|b| b.action.clone())
-                .unwrap_or_else(|| {
-                    Action::Replace(Route::new(
-                        "comments",
-                        patch(&ui.route.params, json!({"emotes":!selected})),
-                    ))
-                });
+            // Toggle emotes locally via ui.params without reloading or wiping comments.
+            let emote = local(json!({"emotes":!selected}));
             a.hit(ui, h, write);
             smile.hit(ui, slot, emote);
         }
-        if selected {
+        crate::components::disclosure(ui, "comments.emotes", selected, |ui| {
             h += self.emotes(ui, a.down(h));
-        }
+        });
         h
     }
     fn emotes(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
-        // Only actual emote packages and compose actions returned by the
-        // service are shown. Keep the user's open package across repaints.
-        let packages: Vec<_> = self
-            .page
-            .blocks
-            .windows(2)
-            .filter_map(|pair| match pair {
-                [Block::Section(name), Block::Buttons(items)] if !items.is_empty() => {
-                    Some((name, items))
-                }
-                _ => None,
-            })
-            .collect();
-        if packages.is_empty() {
-            return 0.;
+        // Prefer cached emotePackages in page.extra so opening the picker is
+        // instantaneous without wiping comments; fall back to block buttons.
+        let mut owned_packages: Vec<(String, Vec<Button>)> = Vec::new();
+        for package in list(&self.page.extra["emotePackages"]) {
+            let name = s(&package["name"]);
+            let choices: Vec<_> = list(&package["emotes"])
+                .iter()
+                .filter_map(|item| {
+                    let text = s(&item["text"]);
+                    (!text.is_empty()).then(|| {
+                        Button::new(text, self.compose_with(self.root, self.root, "", text))
+                    })
+                })
+                .collect();
+            if !choices.is_empty() {
+                owned_packages.push((name.to_owned(), choices));
+            }
         }
-        let selected = (n(&ui.route.params["_emotes"]) as usize).min(packages.len() - 1);
-        let tabs: Vec<_> = packages
+        if owned_packages.is_empty() {
+            for pair in self.page.blocks.windows(2) {
+                if let [Block::Section(name), Block::Buttons(items)] = pair
+                    && !items.is_empty()
+                {
+                    owned_packages.push((name.clone(), items.clone()));
+                }
+            }
+        }
+        let b = a.inset(8., 6.);
+        let tab_h = if touch(ui) { 44. } else { 32. };
+        if owned_packages.is_empty() {
+            if !ui.loading {
+                return 0.;
+            }
+            let mut x = 0.;
+            for w in [58., 64., 54., 66.] {
+                if x + w > b.w {
+                    break;
+                }
+                b.at(x, 0., w).fill(ui, tab_h, tab_h * 0.5, ui.p.soft);
+                x += w + 6.;
+            }
+            let grid_y = tab_h + 10.;
+            let cell = 44.;
+            let cols = (((b.w + 8.) / (cell + 8.)).floor() as usize).max(1);
+            for r in 0..2 {
+                for c in 0..cols.min(7) {
+                    b.at(
+                        c as f32 * (cell + 8.),
+                        grid_y + r as f32 * (cell + 8.),
+                        cell,
+                    )
+                    .fill(ui, cell, 10., ui.p.soft);
+                }
+            }
+            return 6. + grid_y + 2. * (cell + 8.);
+        }
+        let selected = (n(&ui.route.params["_emotes"]) as usize).min(owned_packages.len() - 1);
+        let tabs: Vec<_> = owned_packages
             .iter()
             .enumerate()
             .map(|(i, (name, _))| {
                 Button::new(name.as_str(), local(json!({"_emotes":i}))).active(i == selected)
             })
             .collect();
-        let b = a.inset(8., 6.);
-        let mut h = 6. + rail(ui, b, "comments.packages", Tabs::Sub, &tabs) + 6.;
-        h += ui.buttons(packages[selected].1, b.x, a.y + h, b.w);
+        let mut h = 6. + pill_strip_buttons(ui, b, "comments.packages", tab_h, 12.48, &tabs) + 8.;
+        h += ui.buttons(&owned_packages[selected].1, b.x, a.y + h, b.w);
         h
     }
     fn author(&self, ui: &mut Ui<'_>, a: Area, item: &Value) -> f32 {
@@ -4400,7 +4590,7 @@ impl<'a> Comments<'a> {
                 actions.push(("删除", "", local(json!({"_delete":rpid}))));
             }
         }
-        let height = if touch(ui) { 40. } else { 32. };
+        let height = if touch(ui) { 44. } else { 32. };
         let font = if compact { 11.52 } else { 12. };
         let icon = if compact { 12.48 } else { 13.12 };
         let pad = if compact || sub {
@@ -4418,17 +4608,19 @@ impl<'a> Comments<'a> {
             2.4
         };
         let stride = icon + if compact || sub { 3.2 } else { 4. };
+        let min_touch_w = if touch(ui) { 44. } else { 0. };
         let widths: Vec<_> = actions
             .iter()
             .map(|(label, glyph, _)| {
                 let width = inline_width(ui, label, font, *glyph == "liked")
                     + 2. * pad
                     + if glyph.is_empty() { 0. } else { stride };
-                if *label == "复制" {
+                let width = if *label == "复制" {
                     width.max(2.6 * font)
                 } else {
                     width
-                }
+                };
+                width.max(min_touch_w)
             })
             .collect();
         let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
@@ -4486,27 +4678,34 @@ impl<'a> Comments<'a> {
             } else {
                 p.muted
             };
-            if name.is_empty() {
-                b.center(ui, label, height, font, false, color);
+            let draw_btn = |ui: &mut Ui<'_>| {
+                if name.is_empty() {
+                    b.center(ui, label, height, font, false, color);
+                } else {
+                    glyph(
+                        ui,
+                        name,
+                        b.x + pad,
+                        b.y + (height - icon) / 2.,
+                        icon,
+                        if name == "liked" { p.accent } else { color },
+                    );
+                    b.at(pad + stride, 0., width - 2. * pad - stride).center(
+                        ui,
+                        label,
+                        height,
+                        font,
+                        name == "liked",
+                        color,
+                    );
+                }
+                b.hit(ui, height, action);
+            };
+            if label == "确认删除" || label == "取消" {
+                crate::components::disclosure(ui, "comments.delete", true, draw_btn);
             } else {
-                glyph(
-                    ui,
-                    name,
-                    b.x + pad,
-                    b.y + (height - icon) / 2.,
-                    icon,
-                    if name == "liked" { p.accent } else { color },
-                );
-                b.at(pad + stride, 0., width - 2. * pad - stride).center(
-                    ui,
-                    label,
-                    height,
-                    font,
-                    name == "liked",
-                    color,
-                );
+                draw_btn(ui);
             }
-            b.hit(ui, height, action);
             x += width + gap;
         }
         h + height
@@ -4607,7 +4806,7 @@ impl<'a> Comments<'a> {
                     );
                 }
                 y += 2.4;
-                let bh = if touch(ui) { 40. } else { 34. };
+                let bh = if touch(ui) { 44. } else { 34. };
                 let mut left = 0.;
                 let mut controls = Vec::new();
                 if full {
@@ -4666,64 +4865,70 @@ impl<'a> Comments<'a> {
     fn draw(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
         let mut h = self.header(ui, a);
         h += self.composer(ui, a.down(h)) + 12.;
-        h += error_blocks(ui, self.page, a.down(h));
-        let top = &self.data[if self.root == 0 { "pinned" } else { "root" }];
-        let mut any = false;
-        if n(&top["rpid"]) > 0 {
-            any = true;
-            h += self.item(ui, a.down(h), top, self.root, false, false);
+        if n(&ui.route.params["_delete"]) == 0 {
+            crate::components::disclosure(ui, "comments.delete", false, |_| {});
         }
-        // Replies normally live in their root's indented column. The host
-        // can omit a hidden or deleted root while keeping its replies.
-        if self.root == 0 || !any {
-            for item in list(&self.data["items"]) {
-                if n(&item["rpid"]) == 0 || item["rpid"] == top["rpid"] {
-                    continue;
-                }
+        crate::tabs::route_body(ui, "comments.sort", |ui| {
+            h += error_blocks(ui, self.page, a.down(h));
+            let top = &self.data[if self.root == 0 { "pinned" } else { "root" }];
+            let mut any = false;
+            if n(&top["rpid"]) > 0 {
                 any = true;
-                h += self.item(ui, a.down(h), item, self.root, self.root != 0, false);
+                h += self.item(ui, a.down(h), top, self.root, false, false);
             }
-        } else {
-            return h;
-        }
-        if ui.loading && !any {
-            for _ in 0..4 {
-                a.at(0., h + 13.6, 36.).fill(ui, 36., 18., ui.p.soft);
-                h += 28.2 + skeleton_lines(ui, a.at(42.4, h + 13.6, a.w - 42.4), 3);
-                a.down(h - 1.).fill(ui, 1., 0., ui.p.line);
+            // Replies normally live in their root's indented column. The host
+            // can omit a hidden or deleted root while keeping its replies.
+            if self.root == 0 || !any {
+                for item in list(&self.data["items"]) {
+                    if n(&item["rpid"]) == 0 || item["rpid"] == top["rpid"] {
+                        continue;
+                    }
+                    any = true;
+                    h += self.item(ui, a.down(h), item, self.root, self.root != 0, false);
+                }
+            } else {
+                return;
             }
-        } else if self.page.next.is_some() {
-            let height = if touch(ui) { 40. } else { 38. };
-            let button = a.limit(120.).down(h + 12.);
-            button.center(
-                ui,
-                if self.root == 0 {
-                    "加载更多评论"
-                } else {
-                    "加载更多回复"
-                },
-                height,
-                14.,
-                false,
-                ui.p.secondary,
-            );
-            button.hit(ui, height, Action::Run("ui.append", Value::Null));
-            h += 12. + height;
-        } else if !any && self.data.is_object() {
-            h += empty(
-                ui,
-                a.down(h),
-                if self.root == 0 {
-                    "暂无评论，来抢个沙发吧"
-                } else {
-                    "暂无可显示的回复"
-                },
-            );
-        } else if any && self.data["isEnd"] == true {
-            a.down(h + 13.6)
-                .center(ui, "没有更多评论了", 18., 12., false, ui.p.tertiary);
-            h += 31.6;
-        }
+            if ui.loading && !any {
+                // Match loaded 32x32 avatar at x=2.4 and text column offset 44.8.
+                for _ in 0..4 {
+                    a.at(2.4, h + 13.6, 32.).fill(ui, 32., 16., ui.p.soft);
+                    h += 28.2 + skeleton_lines(ui, a.at(44.8, h + 13.6, (a.w - 47.2).max(1.)), 3);
+                    a.down(h - 1.).fill(ui, 1., 0., ui.p.line);
+                }
+            } else if self.page.next.is_some() {
+                let height = if touch(ui) { 44. } else { 38. };
+                let button = a.limit(120.).down(h + 12.);
+                button.center(
+                    ui,
+                    if self.root == 0 {
+                        "加载更多评论"
+                    } else {
+                        "加载更多回复"
+                    },
+                    height,
+                    14.,
+                    false,
+                    ui.p.secondary,
+                );
+                button.hit(ui, height, Action::Run("ui.append", Value::Null));
+                h += 12. + height;
+            } else if !any && self.data.is_object() {
+                h += empty(
+                    ui,
+                    a.down(h),
+                    if self.root == 0 {
+                        "暂无评论，来抢个沙发吧"
+                    } else {
+                        "暂无可显示的回复"
+                    },
+                );
+            } else if any && self.data["isEnd"] == true {
+                a.down(h + 13.6)
+                    .center(ui, "没有更多评论了", 18., 12., false, ui.p.tertiary);
+                h += 31.6;
+            }
+        });
         h
     }
 }
@@ -4774,20 +4979,101 @@ impl PhotoFrame {
             .map_or([0., 0.], |i| [i.width() as f32, i.height() as f32]);
         self.bounds(decoded)
     }
-    fn bind(self, scene: &mut crate::scene::Scene, parent: lim_ui_core::NodeId, url: &str) {
+    #[cfg(test)]
+    fn bind(
+        self,
+        engine: &mut lim_ui_core::UiEngine,
+        scene: &mut crate::scene::Scene,
+        parent: lim_ui_core::NodeId,
+        url: &str,
+    ) {
+        self.bind_animated(engine, scene, parent, url, 0, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_animated(
+        self,
+        engine: &mut lim_ui_core::UiEngine,
+        scene: &mut crate::scene::Scene,
+        parent: lim_ui_core::NodeId,
+        url: &str,
+        index: usize,
+        zoom_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
+        slide_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
+        loaded: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    ) {
+        use crate::image_view::{ImageFade, ImageRole, ImageStage};
         use lim_ui_core::{
             BoundsPolicy, ClipScope, DrawOp, ImageSource, NodeShape, Reactive, VisualSpec,
         };
         let (w, h) = (self.w + 2. * self.pan(), self.stage_h + 2. * self.pan());
-        let slot = scene.engine.create_slot(None::<skia_safe::Image>);
-        let shape = Reactive::dynamic([slot.into()], move |ctx| {
-            let dst = self.image_bounds(ctx.read(slot)?);
+        let slot = engine.create_slot(None::<skia_safe::Image>);
+        let alpha = engine.create_slot(1.0_f32);
+        let mut deps = vec![slot.into()];
+        if let Some(zs) = zoom_slot {
+            deps.push(zs.into());
+        }
+        if let Some(ss) = slide_slot {
+            deps.push(ss.into());
+        }
+        let animated_rect =
+            move |base: Rect, zoom_val: Option<f32>, slide_val: Option<f32>| -> Rect {
+                if base.is_empty() {
+                    return base;
+                }
+                let mut rect = base;
+                if let Some(scale) = zoom_val {
+                    let target = if self.zoomed { 2. } else { 1. };
+                    let ratio = (scale / target).clamp(0.5, 2.0);
+                    let cx = rect.center_x();
+                    let cy = rect.center_y();
+                    let nw = rect.width() * ratio;
+                    let nh = rect.height() * ratio;
+                    rect = Rect::from_xywh(cx - nw * 0.5, cy - nh * 0.5, nw, nh);
+                }
+                if let Some(cur) = slide_val {
+                    let dx = (index as f32 - cur).clamp(-1., 1.) * self.w.min(120.);
+                    rect = rect.with_offset((dx, 0.));
+                }
+                rect
+            };
+        let loaded_flag = loaded.clone();
+        let shape = Reactive::dynamic(deps.clone(), move |ctx| {
+            let img = ctx.read(slot)?;
+            if let Some(flag) = &loaded_flag {
+                flag.set(img.is_some());
+            }
+            let zoom_val = zoom_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
+            let slide_val = slide_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
+            let dst = animated_rect(self.image_bounds(img), zoom_val, slide_val);
             let r = if self.zoomed { 20. } else { 10. };
             Ok(NodeShape::RRect(skia_safe::RRect::new_rect_xy(dst, r, r)))
         });
-        let dst = Reactive::dynamic([slot.into()], move |ctx| {
-            Ok(self.image_bounds(ctx.read(slot)?))
+        let dst = Reactive::dynamic(deps, move |ctx| {
+            let img = ctx.read(slot)?;
+            if let Some(flag) = &loaded {
+                flag.set(img.is_some());
+            }
+            let zoom_val = zoom_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
+            let slide_val = slide_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
+            Ok(animated_rect(self.image_bounds(img), zoom_val, slide_val))
         });
+        let paint = match slide_slot {
+            Some(ss) => Some(Reactive::dynamic([alpha.into(), ss.into()], move |ctx| {
+                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
+                let cur = ctx.read(ss)?[0];
+                let dist = (index as f32 - cur).abs().min(1.);
+                let mut p = Paint::default();
+                p.set_alpha_f(fade_a * (0.25 + 0.75 * (1. - dist)));
+                Ok(p)
+            })),
+            None => Some(Reactive::dynamic([alpha.into()], move |ctx| {
+                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
+                let mut p = Paint::default();
+                p.set_alpha_f(fade_a);
+                Ok(p)
+            })),
+        };
         let visual = VisualSpec {
             shape,
             clip: ClipScope::Content,
@@ -4799,27 +5085,39 @@ impl PhotoFrame {
                     skia_safe::FilterMode::Linear,
                     skia_safe::MipmapMode::None,
                 ),
-                paint: None,
+                paint,
                 bounds: BoundsPolicy::Auto,
             }],
             ..Default::default()
         };
-        let node = scene.add(parent, Rect::from_wh(w, h), visual);
+        let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
         // A tap on the photo is inert. Only the surrounding backdrop closes.
         scene.actions.insert(node, Action::None);
         scene.images.push(crate::scene::ImageRef {
             node,
             slot,
+            alpha,
+            fade: ImageFade::default(),
             url: url.into(),
-            qr: false,
+            role: ImageRole::Viewer,
             card: None,
             w,
             h,
-            bound: false,
+            stage: ImageStage::Empty,
+            awaiting: false,
             preview: None,
         });
     }
-    fn draw(self, ui: &mut Ui<'_>, a: Area, url: &str) {
+    fn draw(
+        self,
+        ui: &mut Ui<'_>,
+        a: Area,
+        url: &str,
+        index: usize,
+        zoom_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
+        slide_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
+        loaded: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    ) {
         if self.stage_h <= 0. {
             return;
         }
@@ -4830,7 +5128,9 @@ impl PhotoFrame {
             ui.scroll("image.pan-y", a.x, a.y, self.w, self.stage_h, |ui| {
                 let h = self.stage_h + 2. * pan;
                 ui.hscroll("image.pan-x", 0., 0., self.w, h, |ui| {
-                    self.bind(ui.scene, ui.parent, url);
+                    self.bind_animated(
+                        ui.engine, ui.scene, ui.parent, url, index, zoom_slot, slide_slot, loaded,
+                    );
                     self.w + 2. * pan
                 });
                 h
@@ -4838,7 +5138,9 @@ impl PhotoFrame {
         } else {
             // This fixed stage also keeps wheel and drag events off the feed.
             ui.scroll("image.stage", a.x, a.y, self.w, self.stage_h, |ui| {
-                self.bind(ui.scene, ui.parent, url);
+                self.bind_animated(
+                    ui.engine, ui.scene, ui.parent, url, index, zoom_slot, slide_slot, loaded,
+                );
                 self.stage_h
             });
         }
@@ -4972,6 +5274,55 @@ fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
             button.hit(ui, 40., Action::Refresh);
         }
     } else {
+        let target_scale = if gallery.zoomed { 2.0 } else { 1.0 };
+        let zoom_slot = ui.scene.tab_line.select(
+            ui.engine,
+            "image.zoom",
+            a.w,
+            [target_scale, 0.],
+            ui.scene.reduced,
+        );
+        let slide_slot = ui.scene.tab_line.select(
+            ui.engine,
+            "image.slide",
+            a.w,
+            [gallery.index as f32, 0.],
+            ui.scene.reduced,
+        );
+        let loaded = std::rc::Rc::new(std::cell::Cell::new(false));
+        if ui.images.pending() {
+            static LIGHTBOX_SPIN: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            let flag = std::rc::Rc::clone(&loaded);
+            let reduced = ui.scene.reduced;
+            let spin = move |canvas: &skia_safe::Canvas| {
+                if flag.get() {
+                    return;
+                }
+                let deg = if reduced {
+                    0.
+                } else {
+                    let t = crate::motion::elapsed(LIGHTBOX_SPIN.get_or_init(crate::motion::now))
+                        .as_secs_f64();
+                    (t % 0.96 / 0.96 * 360.) as f32
+                };
+                let mut paint = Paint::default();
+                paint
+                    .set_anti_alias(true)
+                    .set_style(PaintStyle::Stroke)
+                    .set_stroke_cap(PaintCap::Round)
+                    .set_stroke_width(2.)
+                    .set_color(ink.with_a(180));
+                canvas.draw_arc(Rect::from_xywh(2., 2., 24., 24.), deg, 240., false, &paint);
+            };
+            let sx = stage.x + (a.w - 28.) * 0.5;
+            let sy = stage.y + (stage_h - 28.) * 0.5;
+            if reduced {
+                ui.paint(sx, sy, 28., 28., spin);
+            } else {
+                crate::controls::indicator(ui, [sx, sy, 28., 28.], spin);
+            }
+        }
         PhotoFrame {
             w: a.w,
             h,
@@ -4980,7 +5331,15 @@ fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
             intrinsic: photo.size,
             zoomed: gallery.zoomed,
         }
-        .draw(ui, stage, photo.url);
+        .draw(
+            ui,
+            stage,
+            photo.url,
+            gallery.index,
+            zoom_slot,
+            slide_slot,
+            Some(loaded),
+        );
     }
     if nav {
         let mid = (stage_h - 44.) / 2.;
@@ -5091,7 +5450,9 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     close.hit(ui, size, Action::Back);
     let head = header_y + header_h + if mobile { 12. } else { 14.4 };
     let info = article_info(page, ui.route);
-    let footer = if ui.route.name == "dynamic" && page.extra["article"].is_object() {
+    let footer = if ui.route.name == "dynamic"
+        && (page.extra["article"].is_object() || !s(&ui.route.params["commentIdStr"]).is_empty())
+    {
         comment_link(&info, true)
     } else {
         Action::None
@@ -5152,6 +5513,409 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     viewport
 }
 
+fn read_tag_ids(value: &Value) -> BTreeSet<i64> {
+    list(value)
+        .iter()
+        .filter_map(Value::as_i64)
+        .filter(|&id| id != 0)
+        .collect()
+}
+
+fn groups_create_action() -> Action {
+    input(
+        "分组名称（1 至 16 个字）",
+        "",
+        Action::Run("relation.createTag", json!({"name":"$input"})),
+    )
+}
+
+fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let p = ui.p;
+    let coarse = touch(ui);
+    let a = a.limit(760.);
+    let params = &ui.route.params;
+    let mid = n(&params["mid"]);
+    let tag_id = params["tagId"].as_i64();
+    let bh = if coarse { 44. } else { 38. };
+    let mut h = 0.;
+    h += error_blocks(ui, page, a.down(h));
+    let tags = list(&page.extra["groups"]);
+
+    if mid != 0 {
+        let name = fallback(s(&params["name"]), s(&page.extra["name"]));
+        let heading = if name.is_empty() {
+            "设置分组".to_owned()
+        } else {
+            format!("设置分组 · {name}")
+        };
+        a.down(h).line(ui, &heading, 28., 17., true, p.ink);
+        h += 30.;
+        a.down(h).line(
+            ui,
+            "选择要加入的分组，默认分组与其他分组互斥",
+            20.,
+            12.5,
+            false,
+            p.muted,
+        );
+        h += 28.;
+        if tags.is_empty() {
+            if ui.loading {
+                let row_h = 56.;
+                let card_h = 1. + 4. * (row_h + 1.);
+                let card = a.down(h);
+                card.panel(ui, card_h, 16.);
+                for i in 0..4 {
+                    let top = 1. + i as f32 * (row_h + 1.);
+                    if i > 0 {
+                        card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                    }
+                    let row = card.inset(18., top);
+                    row.at(0., (row_h - 14.) * 0.5, 112.)
+                        .fill(ui, 14., 6., p.soft);
+                    row.at(row.w - 40., (row_h - 22.) * 0.5, 40.)
+                        .fill(ui, 22., 11., p.soft);
+                }
+                h += card_h + 18.;
+                a.at(0., h, 96.).fill(ui, bh, bh * 0.5, p.soft);
+                a.at(106., h, 84.).fill(ui, bh, bh * 0.5, p.soft);
+                return h + bh + 16.;
+            }
+            return h + empty(ui, a.down(h), "暂无可用分组");
+        }
+        let stored = read_tag_ids(&page.extra["tagIds"]);
+        let selected = if params["selectedTagIds"].is_array() {
+            read_tag_ids(&params["selectedTagIds"])
+        } else {
+            stored.clone()
+        };
+        let row_h = if coarse { 56. } else { 52. };
+        let card_h = 1. + tags.len() as f32 * (row_h + 1.);
+        let card = a.down(h);
+        card.panel(ui, card_h, 16.);
+        for (i, tag) in tags.iter().enumerate() {
+            let Some(id) = tag["tagId"].as_i64() else {
+                continue;
+            };
+            let top = 1. + i as f32 * (row_h + 1.);
+            if i > 0 {
+                card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+            }
+            let mut toggled = selected.clone();
+            let active = if id == 0 {
+                toggled.clear();
+                selected.is_empty()
+            } else if toggled.remove(&id) {
+                true
+            } else {
+                toggled.insert(id);
+                false
+            };
+            let row = card.inset(18., top);
+            let title = s(&tag["name"]);
+            let meta = format!("{} 人", count(&tag["count"], true));
+            row.at(0., 8., (row.w - 60.).max(0.))
+                .line(ui, title, 20., 14., true, p.ink);
+            row.at(0., 30., (row.w - 60.).max(0.))
+                .line(ui, &meta, 16., 12., false, p.muted);
+            crate::components::switch_keyed(
+                ui,
+                &format!("groups.tag.{id}"),
+                row.x + row.w - 40.,
+                row.y + row_h * 0.5,
+                active,
+                1.,
+                true,
+            );
+            card.down(top)
+                .hit(ui, row_h, local(json!({"selectedTagIds":toggled})));
+        }
+        h += card_h + 16.;
+        let create_w = (inline_width(ui, "新建分组", 13., false) + 32.).max(92.);
+        a.at(0., h, create_w)
+            .action(ui, "新建分组", bh, false, groups_create_action());
+        let mut cursor = create_w + 10.;
+        if selected != stored {
+            let ids = if selected.is_empty() {
+                json!([0])
+            } else {
+                json!(selected)
+            };
+            let save_w = 88.;
+            a.at(cursor, h, save_w).action(
+                ui,
+                "保存",
+                bh,
+                true,
+                Action::Run("relation.setUserTags", json!({"fid":mid,"tagIds":ids})),
+            );
+            cursor += save_w + 10.;
+            a.at(cursor, h, 80.).action(
+                ui,
+                "取消",
+                bh,
+                false,
+                local(json!({"selectedTagIds":null})),
+            );
+        } else {
+            a.at(cursor, h, 84.)
+                .action(ui, "完成", bh, false, Action::Back);
+        }
+        return h + bh + 20.;
+    }
+
+    if let Some(_id) = tag_id {
+        let group = &page.extra["group"];
+        let members = list(&page.extra["items"]);
+        let title = if group.is_object() {
+            format!(
+                "{} · {} 人",
+                s(&group["name"]),
+                count(&page.extra["total"], true)
+            )
+        } else if !page.title.is_empty() {
+            page.title.clone()
+        } else {
+            "分组成员".to_owned()
+        };
+        a.down(h).line(ui, &title, 28., 17., true, p.ink);
+        h += 38.;
+        let tiny = ui.w <= 420.;
+        let side: f32 = if tiny { 36. } else { 40. };
+        let gap: f32 = if tiny { 8. } else { 12. };
+        let row_bh: f32 = if coarse { 44. } else { 34. };
+        let row_h = (side.max(row_bh) + 20.).max(64.);
+        if members.is_empty() {
+            if ui.loading {
+                let card_h = 1. + 5. * (row_h + 1.);
+                let card = a.down(h);
+                card.panel(ui, card_h, 16.);
+                for i in 0..5 {
+                    let top = 1. + i as f32 * (row_h + 1.);
+                    if i > 0 {
+                        card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                    }
+                    let row = card.inset(16., top);
+                    row.at(0., (row_h - side) * 0.5, side)
+                        .fill(ui, side, side * 0.5, p.soft);
+                    let tw = (row.w - side - gap - 156.).max(0.);
+                    row.at(side + gap, (row_h - 34.) * 0.5, tw * 0.52)
+                        .fill(ui, 13.5, 6., p.soft);
+                    row.at(side + gap, (row_h - 34.) * 0.5 + 20., tw * 0.8)
+                        .fill(ui, 11.5, 5.5, p.soft);
+                    row.at(row.w - 148., (row_h - row_bh) * 0.5, 68.).fill(
+                        ui,
+                        row_bh,
+                        row_bh * 0.5,
+                        p.soft,
+                    );
+                    row.at(row.w - 72., (row_h - row_bh) * 0.5, 72.).fill(
+                        ui,
+                        row_bh,
+                        row_bh * 0.5,
+                        p.soft,
+                    );
+                }
+                return h + card_h + 16.;
+            }
+            return h + empty(ui, a.down(h), "这个分组还没有成员");
+        }
+        let card_h = 1. + members.len() as f32 * (row_h + 1.);
+        let card = a.down(h);
+        card.panel(ui, card_h, 16.);
+        for (i, u) in members.iter().enumerate() {
+            let top = 1. + i as f32 * (row_h + 1.);
+            if i > 0 {
+                card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+            }
+            let row = card.inset(16., top);
+            let active = u["following"] == true || u["isFollowing"] == true;
+            let follow_label = if active { "已关注" } else { "关注" };
+            let follow_w = (inline_width(ui, follow_label, 12., true) + 22.).max(if coarse {
+                56.
+            } else {
+                52.
+            });
+            let assign_w = (inline_width(ui, "设置分组", 12., false) + 22.).max(if coarse {
+                72.
+            } else {
+                68.
+            });
+            let actions_w = follow_w + 8. + assign_w;
+            let id_w = (row.w - actions_w - 10.).max(0.);
+            let identity = row.at(0., 0., id_w);
+            identity.at(0., (row_h - side) * 0.5, side).avatar(
+                ui,
+                first(u, &["avatarResourceId", "avatarUrl"]),
+                s(&u["name"]),
+                14.,
+            );
+            let sign = s(&u["sign"]);
+            let copy = identity.at(
+                side + gap,
+                (row_h - if sign.is_empty() { 19. } else { 38. }) * 0.5,
+                (id_w - side - gap).max(0.),
+            );
+            copy.line(ui, s(&u["name"]), 19., 14., true, p.ink);
+            if !sign.is_empty() {
+                copy.down(21.).line(ui, sign, 17., 12., false, p.muted);
+            }
+            identity.hit(ui, row_h, user(&u["mid"]));
+            let follow_box = row.at(row.w - actions_w, (row_h - row_bh) * 0.5, follow_w);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(follow_box.x, follow_box.y, follow_w, row_bh),
+                if active { p.soft } else { p.cta },
+                active.then_some(p.line),
+            );
+            follow_box.center(
+                ui,
+                follow_label,
+                row_bh,
+                12.,
+                true,
+                if active { p.secondary } else { p.on_cta },
+            );
+            follow_box.hit(ui, row_bh, follow_action(ui, &[], &u["mid"], active));
+            let assign_box = row.at(row.w - assign_w, (row_h - row_bh) * 0.5, assign_w);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(assign_box.x, assign_box.y, assign_w, row_bh),
+                p.soft,
+                Some(p.line),
+            );
+            assign_box.center(ui, "设置分组", row_bh, 12., false, p.ink);
+            assign_box.hit(ui, row_bh, group_link(&[], u));
+        }
+        h += card_h + 16.;
+        if page.next.is_some() {
+            let more = a.limit(128.).down(h);
+            more.action(
+                ui,
+                "加载更多",
+                bh,
+                false,
+                Action::Run("ui.append", Value::Null),
+            );
+            h += bh + 16.;
+        }
+        return h;
+    }
+
+    // Group list view
+    let create_w = (inline_width(ui, "新建分组", 14., true) + 36.).max(108.);
+    a.at(0., h, create_w)
+        .action(ui, "新建分组", bh, true, groups_create_action());
+    h += bh + 16.;
+    let row_h = if coarse { 68. } else { 62. };
+    if tags.is_empty() {
+        if ui.loading {
+            let card_h = 1. + 4. * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            for i in 0..4 {
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                }
+                let row = card.inset(16., top);
+                row.at(0., (row_h - 36.) * 0.5, 36.)
+                    .fill(ui, 36., 18., p.soft);
+                row.at(48., (row_h - 34.) * 0.5, 112.)
+                    .fill(ui, 14., 6., p.soft);
+                row.at(48., (row_h - 34.) * 0.5 + 20., 68.)
+                    .fill(ui, 11.5, 5.5, p.soft);
+            }
+            return h + card_h + 16.;
+        }
+        return h + empty(ui, a.down(h), "暂无关注分组");
+    }
+    let card_h = 1. + tags.len() as f32 * (row_h + 1.);
+    let card = a.down(h);
+    card.panel(ui, card_h, 16.);
+    let btn_h = if coarse { 44. } else { 32. };
+    for (i, tag) in tags.iter().enumerate() {
+        let Some(id) = tag["tagId"].as_i64() else {
+            continue;
+        };
+        let top = 1. + i as f32 * (row_h + 1.);
+        if i > 0 {
+            card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+        }
+        let row = card.inset(16., top);
+        let name = s(&tag["name"]);
+        let tip = s(&tag["tip"]);
+        let meta = if tip.is_empty() {
+            format!("{} 人", count(&tag["count"], true))
+        } else {
+            format!("{} 人 · {tip}", count(&tag["count"], true))
+        };
+        let custom = id > 0;
+        let rename_w =
+            (inline_width(ui, "重命名", 12., false) + 22.).max(if coarse { 58. } else { 54. });
+        let delete_w =
+            (inline_width(ui, "删除", 12., false) + 22.).max(if coarse { 50. } else { 46. });
+        let trailing_w = if custom {
+            rename_w + 8. + delete_w
+        } else {
+            24.
+        };
+        let body_w = (row.w - trailing_w - 8.).max(0.);
+        let badge = row.at(0., (row_h - 36.) * 0.5, 36.);
+        badge.fill(ui, 36., 18., p.soft);
+        glyph(ui, "groups", badge.x + 10., badge.y + 10., 16., p.secondary);
+        let copy = row.at(48., (row_h - 38.) * 0.5, (body_w - 48.).max(0.));
+        copy.line(ui, name, 20., 14.5, true, p.ink);
+        copy.down(21.).line(ui, &meta, 17., 12., false, p.muted);
+        row.at(0., 0., body_w)
+            .hit(ui, row_h, go("groups", json!({"tagId":id})));
+        if custom {
+            let ren = row.at(row.w - trailing_w, (row_h - btn_h) * 0.5, rename_w);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(ren.x, ren.y, rename_w, btn_h),
+                p.soft,
+                Some(p.line),
+            );
+            ren.center(ui, "重命名", btn_h, 12., false, p.ink);
+            ren.hit(
+                ui,
+                btn_h,
+                input(
+                    "重命名分组",
+                    name,
+                    Action::Run("relation.renameTag", json!({"tagId":id,"name":"$input"})),
+                ),
+            );
+            let del = row.at(row.w - delete_w, (row_h - btn_h) * 0.5, delete_w);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(del.x, del.y, delete_w, btn_h),
+                p.soft,
+                Some(p.line),
+            );
+            del.center(ui, "删除", btn_h, 12., false, p.danger);
+            del.hit(
+                ui,
+                btn_h,
+                Action::Confirm(
+                    format!("删除分组「{name}」？组内的 UP 主仍会保留关注。"),
+                    Box::new(Action::Run("relation.deleteTag", json!({"tagId":id}))),
+                ),
+            );
+        } else {
+            ui.icon(
+                "chevron",
+                row.x + row.w - 16.,
+                row.y + (row_h - 16.) * 0.5,
+                16.,
+                p.muted,
+            );
+        }
+    }
+    h + card_h + 20.
+}
+
 /// The host supplies the independently fading backdrop during route motion.
 pub(crate) fn drawer_content(ui: &mut Ui<'_>, page: &Page) {
     let a = Area {
@@ -5193,6 +5957,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         "following" => following(ui, page, a),
         "space" => space(ui, page, a),
         "collection" => collection(ui, page, a),
+        "groups" => groups_page(ui, page, a),
         "live" if n(&ui.route.params["roomId"]) > 0 || page.extra["room"].is_object() => {
             live_room(ui, page, a)
         }
@@ -5352,14 +6117,20 @@ mod tests {
     #[test]
     fn loaded_raster_updates_the_retained_hit_shape_and_leaves_the_backdrop_tappable()
     -> anyhow::Result<()> {
-        use crate::scene::{Scene, VP};
+        use crate::scene::Scene;
+        use lim_ui_core::{UiEngine, ViewportId};
         use skia_safe::{Size, surfaces};
-        let mut scene = Scene::new()?;
-        scene
-            .engine
-            .set_viewport_size(VP, Size::new(800., 600.), 1.)?;
-        let layer = scene.layer(scene.root, 800., 600.);
-        let backdrop = scene.add(layer, Rect::from_wh(800., 600.), Default::default());
+        let vp = ViewportId(0);
+        let mut engine = UiEngine::new();
+        let mut scene = Scene::new(&mut engine, vp)?;
+        engine.set_viewport_size(vp, Size::new(800., 600.), 1.)?;
+        let layer = scene.layer(&mut engine, scene.root, 800., 600.);
+        let backdrop = scene.add(
+            &mut engine,
+            layer,
+            Rect::from_wh(800., 600.),
+            Default::default(),
+        );
         scene.actions.insert(backdrop, Action::Back);
         let frame = PhotoFrame {
             w: 800.,
@@ -5369,17 +6140,33 @@ mod tests {
             intrinsic: [0., 0.],
             zoomed: false,
         };
-        frame.bind(&mut scene, layer, "fixture");
+        frame.bind(&mut engine, &mut scene, layer, "fixture");
         let slot = scene.images[0].slot;
         let mut wide = surfaces::raster_n32_premul((320, 180)).unwrap();
-        scene.engine.set_slot(slot, Some(wide.image_snapshot()))?;
-        assert_eq!(scene.hit(400., 266.).unwrap().action, Action::None);
-        assert_eq!(scene.hit(530., 266.).unwrap().action, Action::None);
-        assert_eq!(scene.hit(400., 136.).unwrap().action, Action::Back);
+        engine.set_slot(slot, Some(wide.image_snapshot()))?;
+        assert_eq!(
+            scene.hit(&mut engine, 400., 266.).unwrap().action,
+            Action::None
+        );
+        assert_eq!(
+            scene.hit(&mut engine, 530., 266.).unwrap().action,
+            Action::None
+        );
+        assert_eq!(
+            scene.hit(&mut engine, 400., 136.).unwrap().action,
+            Action::Back
+        );
         let mut tall = surfaces::raster_n32_premul((180, 320)).unwrap();
-        scene.engine.set_slot(slot, Some(tall.image_snapshot()))?;
-        assert_eq!(scene.hit(530., 266.).unwrap().action, Action::Back);
-        assert_eq!(scene.hit(400., 136.).unwrap().action, Action::None);
+        engine.set_slot(slot, Some(tall.image_snapshot()))?;
+        assert_eq!(
+            scene.hit(&mut engine, 530., 266.).unwrap().action,
+            Action::Back
+        );
+        assert_eq!(
+            scene.hit(&mut engine, 400., 136.).unwrap().action,
+            Action::None
+        );
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 

@@ -1,7 +1,10 @@
 mod catalog;
 pub mod model;
+pub mod platform;
+pub mod wakeup;
 
 mod icons;
+mod image_view;
 mod images;
 mod library;
 mod motion;
@@ -10,6 +13,7 @@ mod playback;
 mod thumbs;
 
 pub mod app;
+pub use app::{LaunchOptions, MiaoBiliHostApp};
 mod chrome;
 mod components;
 mod controls;

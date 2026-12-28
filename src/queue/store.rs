@@ -73,10 +73,14 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub fn new(host: Host, runtime: &Handle) -> Self {
+    pub fn new(host: Host, runtime: &Handle, wake: crate::wakeup::WakeupHub) -> Self {
         let (tx, mut requests) = mpsc::unbounded_channel();
         let (send, events) = mpsc::unbounded_channel();
         runtime.spawn(async move {
+            let emit = |event: Event| {
+                let _ = send.send(event);
+                wake.wake();
+            };
             while let Some(request) = requests.recv().await {
                 let event = match request {
                     Request::Load | Request::Refresh => {
@@ -88,12 +92,12 @@ impl Store {
                         let load = matches!(request, Request::Load);
                         let restore = load && settings.as_ref().is_ok_and(|s| s.restore);
                         let resume = load && settings.as_ref().is_ok_and(|s| s.resume);
-                        let _ = send.send(Event::Settings(settings, false));
+                        emit(Event::Settings(settings, false));
                         if restore {
                             let saved = call(&host, "queue.getSaved", json!({}))
                                 .await
                                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
-                            let _ = send.send(Event::Restored(saved));
+                            emit(Event::Restored(saved));
                         }
                         if resume && let Ok(data) = call(&host, "history.list", json!({})).await {
                             let progress = data["items"]
@@ -111,7 +115,7 @@ impl Store {
                                     ))
                                 })
                                 .collect();
-                            let _ = send.send(Event::Progress(progress));
+                            emit(Event::Progress(progress));
                         }
                         continue;
                     }
@@ -145,7 +149,7 @@ impl Store {
                         Event::Bookmarks(epoch, method, payload, result)
                     }
                 };
-                let _ = send.send(event);
+                emit(event);
             }
         });
         let store = Self { tx, events };

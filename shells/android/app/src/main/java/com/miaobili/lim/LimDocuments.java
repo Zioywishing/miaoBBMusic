@@ -155,8 +155,6 @@ final class LimDocuments {
         if (request != null && request.answered) IO.execute(request.signal::cancel);
     }
 
-    private static native boolean nativeResult(MainActivity activity, long id, String path, String error);
-
     private void finish(Request request, String path, String error) {
         MainActivity activity = owner.get();
         boolean delivered = false;
@@ -164,7 +162,7 @@ final class LimDocuments {
             if (pending != request) return;
             pending = null;
             if (!closed && activity != null && !activity.isDestroyed() && !activity.isFinishing()) {
-                delivered = nativeResult(activity, request.id, path, error);
+                delivered = activity.deliverDocumentResult(request.id, path, error);
             }
         } finally {
             if (!delivered && request.source == null && path != null) {

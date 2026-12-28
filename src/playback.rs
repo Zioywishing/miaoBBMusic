@@ -78,7 +78,6 @@ impl Default for Status {
 
 // Only the most recent frame and seek target are useful. The worker never
 // holds the mailbox while it calls libmpv or waits on the host.
-#[derive(Default)]
 struct Session {
     status: Status,
     new_frame: Option<Frame>,
@@ -90,8 +89,30 @@ struct Session {
     switch_line: Option<usize>,
     stopped: bool,
     dirty: bool,
+    wake: crate::wakeup::WakeupHub,
+    waiter: Arc<mpv::Waiter>,
     #[cfg(test)]
     source_id: Option<String>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            status: Status::default(),
+            new_frame: None,
+            filters: Arc::from(""),
+            audio_focus: false,
+            can_disable_video: false,
+            seek: None,
+            switch_line: None,
+            stopped: false,
+            dirty: false,
+            wake: crate::wakeup::WakeupHub::new(),
+            waiter: mpv::Waiter::new(),
+            #[cfg(test)]
+            source_id: None,
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Session>>;
@@ -99,6 +120,7 @@ type Shared = Arc<Mutex<Session>>;
 pub struct Playback {
     host: Arc<NativeHost>,
     runtime: Handle,
+    wake: crate::wakeup::WakeupHub,
     gate: Arc<tokio::sync::Mutex<()>>,
     cancel_resolve: Option<oneshot::Sender<()>>,
     nodes: Vec<Value>,
@@ -114,6 +136,7 @@ impl Playback {
         Self {
             host,
             runtime,
+            wake: crate::wakeup::WakeupHub::new(),
             gate: Arc::default(),
             cancel_resolve: None,
             nodes: Vec::new(),
@@ -122,6 +145,13 @@ impl Playback {
             active: None,
             status: Status::default(),
             frame: None,
+        }
+    }
+
+    pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
+        self.wake = wake.clone();
+        if let Some(active) = &self.active {
+            active.lock().unwrap().wake = wake;
         }
     }
 
@@ -147,7 +177,12 @@ impl Playback {
         if graph != self.filters.as_ref() {
             self.filters = graph.into();
             if let Some(active) = &self.active {
-                active.lock().unwrap().filters = self.filters.clone();
+                let waiter = {
+                    let mut state = active.lock().unwrap();
+                    state.filters = self.filters.clone();
+                    state.waiter.clone()
+                };
+                waiter.notify();
             }
         }
     }
@@ -214,6 +249,9 @@ impl Playback {
             return Err("音视频轨道尚未就绪，无法切换纯听模式".into());
         }
         state.audio_focus = enabled;
+        let waiter = state.waiter.clone();
+        drop(state);
+        waiter.notify();
         Ok(())
     }
 
@@ -257,11 +295,13 @@ impl Playback {
             filters: self.filters.clone(),
             audio_focus,
             dirty: true,
+            wake: self.wake.clone(),
             ..Session::default()
         }));
         self.active = Some(session.clone());
         let host = self.host.clone();
         let gate = self.gate.clone();
+        let wake = self.wake.clone();
         let (cancel, cancelled) = oneshot::channel();
         self.cancel_resolve = Some(cancel);
         self.runtime.spawn(async move {
@@ -273,11 +313,14 @@ impl Playback {
                 return;
             }
             if let Err(error) = run(host, payload, live, session.clone(), cancelled).await {
-                let mut state = session.lock().unwrap();
-                state.status.error = Some(error);
-                state.status.loading = false;
-                state.status.paused = true;
-                state.dirty = true;
+                {
+                    let mut state = session.lock().unwrap();
+                    state.status.error = Some(error);
+                    state.status.loading = false;
+                    state.status.paused = true;
+                    state.dirty = true;
+                }
+                wake.wake();
             }
         });
     }
@@ -285,7 +328,12 @@ impl Playback {
     fn cancel(&mut self) {
         self.cancel_resolve = None;
         if let Some(active) = self.active.take() {
-            active.lock().unwrap().stopped = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.stopped = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -330,14 +378,29 @@ impl Playback {
         }
     }
 
+    pub fn on_network_changed(&mut self, available: bool) -> bool {
+        if !available || self.status.offline {
+            return false;
+        }
+        if self.status.error.is_some() && self.request.is_some() {
+            self.retry();
+            return true;
+        }
+        false
+    }
+
     pub fn toggle(&mut self) {
         if self.status.ended || self.status.error.is_some() {
             self.retry();
         } else if let Some(active) = &self.active {
-            let mut state = active.lock().unwrap();
-            state.status.paused = !state.status.paused;
-            self.status.paused = state.status.paused;
-            state.dirty = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.status.paused = !state.status.paused;
+                self.status.paused = state.status.paused;
+                state.dirty = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -355,13 +418,17 @@ impl Playback {
                 self.start(req, false, false, true);
             }
         } else if let Some(active) = &self.active {
-            let mut state = active.lock().unwrap();
-            state.seek = Some(target);
-            state.status.position_ms = target;
-            state.status.loading = true;
-            state.dirty = true;
-            self.status.position_ms = target;
-            self.status.loading = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.seek = Some(target);
+                state.status.position_ms = target;
+                state.status.loading = true;
+                state.dirty = true;
+                self.status.position_ms = target;
+                self.status.loading = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -371,9 +438,13 @@ impl Playback {
         }
         self.status.volume = volume.clamp(0., 1.);
         if let Some(active) = &self.active {
-            let mut state = active.lock().unwrap();
-            state.status.volume = self.status.volume;
-            state.dirty = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.status.volume = self.status.volume;
+                state.dirty = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -383,9 +454,13 @@ impl Playback {
         }
         self.status.speed = speed.clamp(0.25, 4.);
         if let Some(active) = &self.active {
-            let mut state = active.lock().unwrap();
-            state.status.speed = self.status.speed;
-            state.dirty = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.status.speed = self.status.speed;
+                state.dirty = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -418,13 +493,17 @@ impl Playback {
             if let Some(request) = &mut self.request {
                 request["line"] = json!(line);
             }
-            let mut state = active.lock().unwrap();
-            state.status.line = line;
-            state.status.loading = true;
-            state.switch_line = Some(line);
-            state.dirty = true;
-            self.status.line = line;
-            self.status.loading = true;
+            let waiter = {
+                let mut state = active.lock().unwrap();
+                state.status.line = line;
+                state.status.loading = true;
+                state.switch_line = Some(line);
+                state.dirty = true;
+                self.status.line = line;
+                self.status.loading = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
 
@@ -527,10 +606,18 @@ async fn run(
             .as_u64()
             .filter(|&p| p < item["durationMs"].as_u64().unwrap_or(0))
     {
-        let mut state = session.lock().unwrap();
-        if state.seek.is_none() {
-            state.status.position_ms = pos;
-            state.dirty = true;
+        let wake = {
+            let mut state = session.lock().unwrap();
+            if state.seek.is_none() {
+                state.status.position_ms = pos;
+                state.dirty = true;
+                Some(state.wake.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
         }
     }
     if session.lock().unwrap().stopped {
@@ -565,7 +652,12 @@ async fn run(
     struct CancelWorker(Shared);
     impl Drop for CancelWorker {
         fn drop(&mut self) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+            let waiter = {
+                let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.stopped = true;
+                state.waiter.clone()
+            };
+            waiter.notify();
         }
     }
     let _cancel = CancelWorker(session.clone());
@@ -659,6 +751,7 @@ fn play_source(
         }
         state.dirty = true;
     }
+    session.lock().unwrap().wake.clone().wake();
     if live {
         // The primary source ID owns all lines. Keep it registered across
         // failover, then release the entire group in run().
@@ -686,6 +779,7 @@ fn play_source(
                 state.can_disable_video = false;
                 state.dirty = true;
             }
+            session.lock().unwrap().wake.clone().wake();
             let url = lines
                 .get(index)
                 .map(|v| &v["streamUrl"])
@@ -713,11 +807,17 @@ fn decode(
     audio: Option<&str>,
     mut history: Option<&mut History>,
 ) -> Result<(), String> {
-    let (mut current, mut filters) = {
+    let (mut current, mut filters, wake, waiter) = {
         let state = session.lock().unwrap();
-        (state.status.clone(), state.filters.clone())
+        (
+            state.status.clone(),
+            state.filters.clone(),
+            state.wake.clone(),
+            state.waiter.clone(),
+        )
     };
-    let mut player = mpv::Player::open(url, audio, &current, &filters)?;
+    let mut player =
+        mpv::Player::open_with_waiter(url, audio, &current, &filters, waiter.clone())?;
     let mut next_filter_update = Instant::now();
     let mut loaded = false;
     let mut has_audio = false;
@@ -731,6 +831,9 @@ fn decode(
     let mut seeking = false;
     let mut deadline = Instant::now() + Duration::from_secs(if current.live { 15 } else { 35 });
     loop {
+        // Clear before polling mpv events/frames/session so any signal arriving
+        // during this iteration wakes wait_timeout immediately without sleeping.
+        waiter.clear();
         let (stopped, paused, volume, speed, target, next_filters, audio_focus) = {
             let mut state = session.lock().unwrap();
             (
@@ -890,24 +993,30 @@ fn decode(
         {
             history.save(&current, current.ended);
         }
+        let mut notify_ui = false;
+        let filter_pending;
         {
             let mut state = session.lock().unwrap();
             if state.switch_line.is_some() {
                 return Ok(());
             }
+            filter_pending = !Arc::ptr_eq(&filters, &state.filters);
             state.can_disable_video = can_disable_video;
             if info_changed {
                 state.status.stream_info = current.stream_info.clone();
                 state.dirty = true;
+                notify_ui = true;
             }
             if state.status.audio_only != current.audio_only {
                 state.status.audio_only = current.audio_only;
                 state.dirty = true;
+                notify_ui = true;
             }
             if current.audio_only && state.status.video_ready {
                 state.status.video_ready = false;
                 state.new_frame = None;
                 state.dirty = true;
+                notify_ui = true;
             }
             if state.seek.is_none() || current.ended {
                 // A control may have changed during render. Preserve it until
@@ -926,22 +1035,40 @@ fn decode(
                         status.paused = true;
                     }
                     state.dirty = true;
+                    notify_ui = true;
                 }
             }
             if frame.is_some() {
                 state.status.video_ready = true;
                 state.new_frame = frame;
                 state.dirty = true;
+                notify_ui = true;
             }
+        }
+        if notify_ui {
+            wake.wake();
         }
         if current.ended {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(if paused && !current.loading {
-            25
-        } else {
-            5
-        }));
+        let now = Instant::now();
+        let mut wait = Duration::from_millis(if paused && !current.loading { 1000 } else { 50 });
+        if filter_pending {
+            wait = wait.min(next_filter_update.saturating_duration_since(now));
+        }
+        if current.loading {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+        if audio.is_some()
+            && !has_audio
+            && !paused
+            && !buffering
+            && !seeking
+            && let Some(started) = started_at
+        {
+            wait = wait.min((started + Duration::from_secs(3)).saturating_duration_since(now));
+        }
+        waiter.wait_timeout(wait);
     }
 }
 

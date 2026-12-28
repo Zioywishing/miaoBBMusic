@@ -303,6 +303,70 @@ async fn fetches_recommended_popular_region_feeds_and_fallbacks() {
 }
 
 #[tokio::test]
+async fn rcmd_feed_advances_fresh_idx_across_scroll_pages_and_refreshes() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+
+    for (expected_idx, bvid) in [
+        ("1", "BV1PAGE1"),
+        ("2", "BV1PAGE2"),
+        ("3", "BV1PAGE3"),
+        ("33", "BV1REFRESH2P1"),
+        ("34", "BV1REFRESH2P2"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/x/web-interface/wbi/index/top/feed/rcmd"))
+            .and(query_param("fresh_idx", expected_idx))
+            .and(query_param("fresh_idx_1h", expected_idx))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "data": {
+                    "item": [{
+                        "bvid": bvid,
+                        "cid": 100,
+                        "title": format!("Video {bvid}"),
+                        "pic": "https://i0.hdslb.com/v.jpg",
+                        "duration": 120,
+                        "owner": { "mid": 1, "name": "UP" },
+                        "stat": { "view": 100 }
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let p1 = client.recommended_feed("rcmd", 1, 1).await.unwrap();
+    let p2 = client.recommended_feed("rcmd", 2, 1).await.unwrap();
+    let p3 = client.recommended_feed("rcmd", 3, 1).await.unwrap();
+    let r2p1 = client.recommended_feed("rcmd", 1, 2).await.unwrap();
+    let r2p2 = client.recommended_feed("rcmd", 2, 2).await.unwrap();
+
+    assert_eq!(p1.items[0].bvid, "BV1PAGE1");
+    assert_eq!(p2.items[0].bvid, "BV1PAGE2");
+    assert_eq!(p3.items[0].bvid, "BV1PAGE3");
+    assert_eq!(r2p1.items[0].bvid, "BV1REFRESH2P1");
+    assert_eq!(r2p2.items[0].bvid, "BV1REFRESH2P2");
+    assert_eq!(p2.page, 2);
+    assert_eq!(p2.fresh_idx, 1);
+    assert_eq!(r2p1.fresh_idx, 2);
+}
+
+#[tokio::test]
 async fn fetches_related_videos_and_authenticated_video_relation() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -9250,4 +9314,70 @@ async fn live_smoke_sprint25_readonly() {
         .await
         .unwrap();
     assert!(!users.items.is_empty(), "expected verified music users");
+}
+
+#[tokio::test]
+async fn bilibili_client_reset_network_connections_preserves_session_cookies_and_opens_fresh_socket() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        let body = r#"{"code":0,"message":"0","data":{"isLogin":true,"mid":42,"uname":"Miao","face":"https://i0.hdslb.com/face.jpg"}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        );
+        while let Ok((mut socket, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                            assert!(
+                                req.contains("sessdata=keepme") && req.contains("bili_jct=csrf123"),
+                                "session cookies must survive reset: {req}"
+                            );
+                            if socket.write_all(reply.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let client = BilibiliClient::for_test_with_session(
+        format!("http://{addr}"),
+        Some("SESSDATA=keepme; bili_jct=csrf123"),
+    )
+    .unwrap();
+
+    let first = client.current_user().await.unwrap().unwrap();
+    assert_eq!(first.id, "42");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Reuses pooled socket before reset.
+    let second = client.current_user().await.unwrap().unwrap();
+    assert_eq!(second.name, "Miao");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Resets connection pool while retaining the shared cookie jar.
+    client.reset_network_connections();
+    let third = client.current_user().await.unwrap().unwrap();
+    assert_eq!(third.id, "42");
+    assert_eq!(client.csrf_token().as_deref(), Some("csrf123"));
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
 }

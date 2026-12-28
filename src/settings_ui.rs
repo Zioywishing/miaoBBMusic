@@ -4,10 +4,11 @@ use crate::model::{Action, Block, Button, Page, Route};
 use crate::ui::{Palette, Ui};
 use serde_json::{Value, json};
 use skia_safe::{
-    BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
+    Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
     font_style::{Slant, Width},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
+use std::{sync::OnceLock, time::Instant};
 
 const BODY: f32 = 14.0;
 const META: f32 = 13.0;
@@ -116,14 +117,6 @@ fn danger_soft(ui: &Ui<'_>) -> Color {
     opacity(ui.p.danger, if ui.p.dark { 0.13 } else { 0.09 })
 }
 
-fn elevated(ui: &Ui<'_>) -> Color {
-    if ui.p.dark {
-        Color::from_rgb(0x27, 0x29, 0x32)
-    } else {
-        ui.p.surface
-    }
-}
-
 fn fill(ui: &mut Ui<'_>, r: Rect, radius: f32, bg: Color, border: Option<Color>) {
     ui.rect(r.left, r.top, r.width(), r.height(), radius, bg);
     if let Some(line) = border {
@@ -132,53 +125,7 @@ fn fill(ui: &mut Ui<'_>, r: Rect, radius: f32, bg: Color, border: Option<Color>)
 }
 
 fn shadow(ui: &mut Ui<'_>, r: Rect, radius: f32, medium: bool) {
-    // Shadow layers store the blur diameter (twice the Gaussian sigma).
-    let layers: &[(f32, f32, f32)] = match (medium, ui.p.dark) {
-        (true, true) => &[(8.0, 24.0, 0.44), (1.0, 2.0, 0.28)],
-        (true, false) => &[(8.0, 24.0, 0.08), (2.0, 6.0, 0.04)],
-        (false, true) => &[(1.0, 2.0, 0.28)],
-        (false, false) => &[(1.0, 3.0, 0.04), (1.0, 1.0, 0.02)],
-    };
-    let color = if ui.p.dark {
-        Color::BLACK
-    } else {
-        Color::from_rgb(15, 23, 42)
-    };
-    let pad = if medium { 44.0 } else { 6.0 };
-    #[cfg(target_os = "android")]
-    let ui_dark = ui.p.dark;
-    ui.paint(
-        r.left - pad,
-        r.top - pad,
-        r.width() + 2.0 * pad,
-        r.height() + 2.0 * pad,
-        |canvas| {
-            #[cfg(target_os = "android")]
-            if !medium
-                && crate::ui::panel_shadow(
-                    canvas,
-                    area(pad, pad + 1., r.width(), r.height()),
-                    radius,
-                    ui_dark,
-                )
-            {
-                return;
-            }
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true);
-            for &(dy, blur, a) in layers {
-                paint
-                    .set_color(opacity(color, a))
-                    .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, blur / 2.0, true));
-                canvas.draw_round_rect(
-                    area(pad, pad + dy, r.width(), r.height()),
-                    radius,
-                    radius,
-                    &paint,
-                );
-            }
-        },
-    );
+    crate::components::panel_shadow(ui, r.left, r.top, r.width(), r.height(), radius, medium);
 }
 
 fn card(ui: &mut Ui<'_>, r: Rect) {
@@ -367,6 +314,11 @@ fn button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action) {
     busy_button(ui, label, r, tone, action, false);
 }
 
+fn spinner_seconds() -> f64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    crate::motion::elapsed(EPOCH.get_or_init(crate::motion::now)).as_secs_f64()
+}
+
 fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action, busy: bool) {
     let (bg, border, ink) = match tone {
         Tone::Normal => (ui.p.soft, Some(ui.p.line), ui.p.ink),
@@ -392,14 +344,21 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
     let text = if busy {
         // UiButton's spinner precedes its slot inside a centered flex row.
         let left = r.center_x() - (intrinsic(ui, label, META, weight) + SPINNER_WIDTH) / 2.0;
-        ui.paint(left, r.center_y() - 8.0, 16.0, 16.0, |canvas| {
+        let reduced = ui.scene.reduced;
+        crate::controls::indicator(ui, [left, r.center_y() - 8.0, 16.0, 16.0], move |canvas| {
+            let start = if reduced {
+                135.0
+            } else {
+                (spinner_seconds() * 420.0 % 360.0) as f32
+            };
             let mut paint = Paint::default();
             paint
                 .set_anti_alias(true)
                 .set_style(PaintStyle::Stroke)
                 .set_stroke_width(2.0)
+                .set_stroke_cap(PaintCap::Round)
                 .set_color(color);
-            canvas.draw_arc(area(1.0, 1.0, 14.0, 14.0), 135.0, 270.0, false, &paint);
+            canvas.draw_arc(area(1.0, 1.0, 14.0, 14.0), start, 270.0, false, &paint);
         });
         area(
             r.left + SPINNER_WIDTH,
@@ -428,39 +387,6 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
     if !disabled {
         hit(ui, r, action);
     }
-}
-
-fn switch(ui: &mut Ui<'_>, x: f32, cy: f32, on: bool, alpha: f32) {
-    crate::components::switch(ui, x, cy, on, alpha, true);
-}
-
-fn chevron(ui: &mut Ui<'_>, x: f32, cy: f32, size: f32, down: bool) {
-    let color = ui.p.muted;
-    ui.paint(x, cy - size * 0.5, size, size, |c| {
-        let mut paint = Paint::default();
-        paint
-            .set_anti_alias(true)
-            .set_color(color)
-            .set_style(PaintStyle::Stroke)
-            .set_stroke_width(if down { 1.0 } else { 1.5 })
-            .set_stroke_cap(if down {
-                PaintCap::Butt
-            } else {
-                PaintCap::Round
-            })
-            .set_stroke_join(PaintJoin::Round);
-        let path = if down {
-            "M1.65 4.0 6.4 8.75 11.15 4.0"
-        } else {
-            "M9 6 15 12 9 18"
-        };
-        let scale = size / if down { 12.8 } else { 24.0 };
-        if let Some(path) = Path::from_svg(path) {
-            c.save();
-            c.scale((scale, scale)).draw_path(&path, &paint);
-            c.restore();
-        }
-    });
 }
 
 fn trigger(ui: &mut Ui<'_>, r: Rect, label: &str, key: &str, open: bool) {
@@ -497,7 +423,7 @@ fn text_field(ui: &mut Ui<'_>, r: Rect, value: &str, placeholder: &str, size: f3
         (value, ui.p.ink)
     };
     let pad = if size == META { rem(0.95) + 1.0 } else { 17.0 };
-    fill(ui, r, r.height() / 2.0, ui.p.soft, Some(ui.p.line));
+    crate::components::pill(ui, r, ui.p.soft, Some(ui.p.line));
     line(
         ui,
         label,
@@ -508,15 +434,6 @@ fn text_field(ui: &mut Ui<'_>, r: Rect, value: &str, placeholder: &str, size: f3
         TextAlign::Left,
     );
     hit(ui, r, action);
-}
-
-fn skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, lines: usize) -> f32 {
-    let h = rem(0.8);
-    for n in 0..lines {
-        let width = if n + 1 == lines && n > 0 { w * 0.65 } else { w };
-        ui.rect(x, y + n as f32 * (h + rem(0.65)), width, h, 6.0, ui.p.soft);
-    }
-    lines as f32 * h + lines.saturating_sub(1) as f32 * rem(0.65)
 }
 
 pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
@@ -541,7 +458,190 @@ fn login_qr(page: &Page) -> Option<&Block> {
         .find(|b| matches!(b, Block::Qr(url) if !url.is_empty()))
 }
 
+fn is_signed_in_account(ui: &Ui<'_>, page: &Page) -> bool {
+    let page_auth = &page.extra["auth"];
+    let renewing = matches!(s(&page_auth["status"]), "waiting" | "expired" | "anonymous")
+        || login_qr(page).is_some()
+        || ui.settings["sessionExpired"] == true;
+    let auth = if page_auth.is_object() {
+        page_auth
+    } else {
+        ui.auth
+    };
+    !renewing && auth["status"] == "authenticated"
+}
+
+fn logout_action(page: &Page) -> Action {
+    command(page, "auth.logout").unwrap_or_else(|| {
+        Action::Confirm(
+            "确定要退出当前账号吗？".into(),
+            Box::new(Action::Run("auth.logout", json!({}))),
+        )
+    })
+}
+
+fn signed_in_account(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let auth = if page.extra["auth"].is_object() {
+        &page.extra["auth"]
+    } else {
+        ui.auth
+    };
+    let user = &auth["user"];
+    let name = {
+        let display = field(user, "displayName", s(&user["name"]));
+        if display.is_empty() {
+            "我的账号"
+        } else {
+            display
+        }
+    };
+    let id_text = user["id"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| user["id"].as_u64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let uid = if id_text.is_empty() {
+        "已登录 B 站账号".to_owned()
+    } else {
+        format!("UID {id_text}")
+    };
+    let mid = user["id"]
+        .as_u64()
+        .or_else(|| id_text.parse::<u64>().ok())
+        .unwrap_or(0);
+    let width = w.min(448.0);
+    let left = x + (w - width) * 0.5;
+    let pad = if compact(ui) { 20.0 } else { 24.0 };
+    let cta_h = if compact(ui) { 44.0 } else { 40.0 };
+    let mut top = y + if compact(ui) { 12.0 } else { 24.0 };
+
+    // Profile card with avatar, name, UID, and space navigation.
+    let profile_h = 84.0;
+    let profile_r = area(left, top, width, profile_h);
+    shadow(ui, profile_r, 20.0, false);
+    fill(ui, profile_r, 20.0, ui.p.surface, Some(ui.p.line));
+    let [_, face_r, _, info_r, arrow_r, _] = crate::components::row(
+        profile_r,
+        [
+            Some(16.0),
+            Some(52.0),
+            Some(16.0),
+            None,
+            Some(if mid > 0 { 20.0 } else { 0.0 }),
+            Some(16.0),
+        ],
+    );
+    crate::components::avatar(
+        ui,
+        face_r.left,
+        face_r.center_y() - 26.0,
+        52.0,
+        s(&user["avatarResourceId"]),
+        crate::components::Avatar::Profile(ui.p.soft),
+    );
+    line(
+        ui,
+        name,
+        area(info_r.left, profile_r.top + 16.0, info_r.width(), 24.0),
+        17.0,
+        600,
+        ui.p.ink,
+        TextAlign::Left,
+    );
+    line(
+        ui,
+        &uid,
+        area(info_r.left, profile_r.top + 44.0, info_r.width(), 20.0),
+        META,
+        400,
+        ui.p.muted,
+        TextAlign::Left,
+    );
+    if mid > 0 {
+        ui.icon(
+            "chevron",
+            arrow_r.left,
+            arrow_r.center_y() - 9.0,
+            18.0,
+            ui.p.muted,
+        );
+        hit(
+            ui,
+            profile_r,
+            Action::Go(Route::new("space", json!({"mid": mid}))),
+        );
+    }
+    top += profile_h + 16.0;
+
+    // Quick links group matching library/account.rs signed_in().
+    let shortcuts: &[(&str, &str, Route)] = &[
+        ("favorites", "我的收藏", Route::root("favorites")),
+        (
+            "history",
+            "云端历史",
+            Route::new("history", json!({"tab":"cloud"})),
+        ),
+        ("later", "稍后再看", Route::root("later")),
+        ("messages", "我的消息", Route::root("messages")),
+    ];
+    let group_h = shortcuts.len() as f32 * 56.0;
+    let group_r = area(left, top, width, group_h);
+    fill(ui, group_r, 20.0, ui.p.surface, Some(ui.p.line));
+    for (idx, (icon_name, label, route)) in shortcuts.iter().enumerate() {
+        let ry = top + idx as f32 * 56.0;
+        if idx > 0 {
+            divider(ui, left + 16.0, ry, width - 32.0);
+        }
+        let row_r = area(left, ry, width, 56.0);
+        let [_, ic_r, _, lbl_r, ch_r, _] = crate::components::row(
+            row_r,
+            [
+                Some(16.0),
+                Some(20.0),
+                Some(12.0),
+                None,
+                Some(18.0),
+                Some(16.0),
+            ],
+        );
+        ui.icon(icon_name, ic_r.left, ic_r.center_y() - 10.0, 20.0, ui.p.ink);
+        line(ui, label, lbl_r, 15.0, 450, ui.p.ink, TextAlign::Left);
+        ui.icon(
+            "chevron",
+            ch_r.left,
+            ch_r.center_y() - 9.0,
+            18.0,
+            ui.p.muted,
+        );
+        hit(ui, row_r, Action::Go(route.clone()));
+    }
+    top += group_h + pad;
+
+    // Logout button with confirm.auth.logout contract.
+    let logout_r = area(left, top, width, cta_h);
+    let disabled = ui.pending;
+    let a = if disabled { 0.42 } else { 1.0 };
+    crate::components::pill(ui, logout_r, opacity(danger_soft(ui), a), None);
+    styled_line(
+        ui,
+        "退出登录",
+        logout_r,
+        META,
+        550,
+        opacity(ui.p.danger, a),
+        TextAlign::Center,
+        TextRole::Button,
+    );
+    if !disabled {
+        hit(ui, logout_r, logout_action(page));
+    }
+    (top + cta_h + 24.0) - y
+}
+
 fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    if is_signed_in_account(ui, page) {
+        return signed_in_account(ui, page, x, y, w);
+    }
     let qr = login_qr(page);
     let expired = page.extra["auth"]["status"] == "expired";
     let requesting =
@@ -713,6 +813,16 @@ const AUDIO: Options = &[
     ("high", "高品质"),
     ("standard", "标准"),
 ];
+type IntOptions = &'static [(u64, &'static str)];
+const LIVE_QUALITY: IntOptions = &[
+    (0, "自动"),
+    (80, "流畅"),
+    (150, "高清"),
+    (250, "超清"),
+    (400, "蓝光"),
+    (10000, "原画"),
+    (20000, "4K"),
+];
 
 #[derive(Clone, Copy)]
 enum Control {
@@ -720,6 +830,7 @@ enum Control {
     Segments(&'static str, Options),
     Toggle(&'static str),
     Select(&'static str, Options),
+    SelectInt(&'static str, IntOptions),
     Accordion(&'static str),
     Link(&'static str, &'static str),
     Backup,
@@ -791,6 +902,11 @@ const PLAYBACK: &[Setting] = &[
         Select("preferredAudioQuality", AUDIO),
     ),
     (
+        "默认直播画质",
+        "进入直播间时自动匹配不高于此档位的清晰度",
+        SelectInt("preferredLiveQuality", LIVE_QUALITY),
+    ),
+    (
         "启动时恢复上次播放队列",
         "仅恢复列表与位置，不会自动播放声音；关闭后立即清除本地记录",
         Toggle("restoreQueueOnLaunch"),
@@ -824,6 +940,11 @@ const PLAYBACK: &[Setting] = &[
         "断点续播",
         "打开已看视频时自动从上次播放位置继续",
         Toggle("resumePlayback"),
+    ),
+    (
+        "显示续播提示",
+        "自动续播后在播放器底部显示提示和从头播放按钮",
+        Toggle("showResumePrompt"),
     ),
     (
         "同步 B 站云端播放进度",
@@ -891,41 +1012,35 @@ fn byte_label(bytes: u64) -> String {
     }
 }
 
-fn segments(ui: &mut Ui<'_>, r: Rect, key: &str, items: Options, value: &str) {
-    let gap = rem(0.2);
-    fill(ui, r, r.height() / 2.0, ui.p.soft, Some(ui.p.line));
-    let mut left = r.left + 1.0 + gap;
-    for &(id, label) in items {
-        let active = value == id;
-        let w =
-            intrinsic(ui, label, META, if active { 600 } else { 500 }) + 2.0 * (1.0 + rem(0.65));
-        let rect = area(left, r.top + 1.0 + gap, w, 36.0);
-        let cell = crate::tabs::TabItem::new(rect, active);
-        if active {
-            shadow(ui, rect, 18., false);
-            cell.pill(
-                ui,
-                elevated(ui),
-                Some(if ui.p.dark { ui.p.strong } else { ui.p.line }),
-            );
-        } else if !ui.pending {
-            cell.hit(ui, || update(key, id));
-        }
-        line(
-            ui,
-            label,
-            rect,
-            META,
-            if active { 600 } else { 500 },
-            if active { ui.p.ink } else { ui.p.muted },
-            TextAlign::Center,
-        );
-        left += w + gap;
-    }
+fn segments(ui: &mut Ui<'_>, r: Rect, key: &'static str, items: Options, value: &str) {
+    let entries: Vec<_> = items
+        .iter()
+        .map(|&(id, label)| {
+            crate::tabs::Entry::new(
+                label,
+                value == id,
+                if ui.pending {
+                    Action::None
+                } else {
+                    update(key, id)
+                },
+            )
+        })
+        .collect();
+    crate::tabs::segmented(
+        ui,
+        key,
+        r.left,
+        r.top,
+        r.width(),
+        r.height(),
+        &entries,
+        META,
+    );
 }
 
 fn select_trigger(ui: &mut Ui<'_>, r: Rect, label: &str) {
-    fill(ui, r, r.height() * 0.5, ui.p.soft, Some(ui.p.line));
+    crate::components::pill(ui, r, ui.p.soft, Some(ui.p.line));
     let pad = 1.0 + rem(0.85);
     let available = (r.width() - SELECT_TRIM).max(0.0);
     // At narrow panel widths only the ellipsis fits. SkParagraph drops
@@ -945,10 +1060,21 @@ fn select_trigger(ui: &mut Ui<'_>, r: Rect, label: &str) {
         TextAlign::Left,
     );
     let center = r.right - pad - rem(0.15) - rem(0.42) / 2.0;
-    chevron(ui, center - 6.4, r.center_y(), 12.8, true);
+    ui.icon("down", center - 7.0, r.center_y() - 7.0, 14.0, ui.p.muted);
 }
 
 fn select(ui: &mut Ui<'_>, r: Rect, key: &str, items: Options, value: &str, label: &str) {
+    select_trigger(ui, r, label);
+    if !ui.pending {
+        let options = items
+            .iter()
+            .map(|&(id, label)| Button::new(label, update(key, id)).active(id == value))
+            .collect();
+        hit(ui, r, Action::Menu(options));
+    }
+}
+
+fn select_int(ui: &mut Ui<'_>, r: Rect, key: &str, items: IntOptions, value: u64, label: &str) {
     select_trigger(ui, r, label);
     if !ui.pending {
         let options = items
@@ -973,26 +1099,14 @@ fn account_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
         "未登录"
     };
     let (label, tone, action) = if signed_in {
-        let action = command(page, "auth.logout").unwrap_or_else(|| {
-            Action::Confirm(
-                "确定要退出当前账号吗？".into(),
-                Box::new(Action::Run("auth.logout", json!({}))),
-            )
-        });
-        ("退出", Tone::Normal, action)
+        ("退出", Tone::Normal, logout_action(page))
     } else {
         ("登录", Tone::Primary, Action::Replace(Route::root("login")))
     };
     let bw = 26.0 + 2.0 * (1.0 + rem(0.9));
-    let value = area(r.left, r.top, r.width() - bw - 8.0, r.height());
+    let [value, _, btn_r] = crate::components::row(r, [None, Some(8.0), Some(bw)]);
     line(ui, name, value, META, 400, ui.p.muted, TextAlign::Right);
-    button(
-        ui,
-        label,
-        area(r.right - bw, r.top, bw, r.height()),
-        tone,
-        action,
-    );
+    button(ui, label, btn_r, tone, action);
 }
 
 fn cache_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
@@ -1033,22 +1147,33 @@ fn cache_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
 }
 
 fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
-    let w = (r.width() - 8.0) / 2.0;
-    for (dx, name, label) in [
-        (0.0, "library.importJson", "导入备份"),
-        (w + 8.0, "library.exportJson", "导出备份"),
-    ] {
-        button(
-            ui,
-            label,
-            area(r.left + dx, r.top, w, r.height()),
-            Tone::Normal,
-            command(page, name).unwrap_or(Action::None),
-        );
-    }
+    let [import_r, _, export_r] = crate::components::row(r, [None, Some(8.0), None]);
+    let import_action = command(page, "library.importJson").unwrap_or_else(|| {
+        input(
+            "输入要合并的 .json 备份文件完整路径",
+            "",
+            Action::Run("library.importJson", json!({"path":"$input"})),
+        )
+    });
+    let export_action = command(page, "library.exportJson").unwrap_or_else(|| {
+        input(
+            "保存到新的 .json 文件，输入完整路径",
+            "",
+            Action::Run("library.exportJson", json!({"path":"$input"})),
+        )
+    });
+    button(ui, "导入备份", import_r, Tone::Normal, import_action);
+    button(ui, "导出备份", export_r, Tone::Normal, export_action);
 }
 
-fn accordion(ui: &mut Ui<'_>, page: &Page, key: &str, title: &str, r: Rect, draw: bool) -> f32 {
+fn accordion(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    key: &'static str,
+    title: &str,
+    r: Rect,
+    draw: bool,
+) -> f32 {
     let state = &ui.route.params;
     let open = state[key].as_bool().unwrap_or_else(|| {
         key == "diagnosticsOpen" && matches!(s(&state["section"]), "diagnostics" | "about")
@@ -1057,24 +1182,40 @@ fn accordion(ui: &mut Ui<'_>, page: &Page, key: &str, title: &str, r: Rect, draw
     });
     if draw {
         let mut label = title.to_owned();
-        if key == "blocklistOpen" {
+        if key == "blocklistOpen" && page.extra["blocklist"].is_object() {
             let rules = &page.extra["blocklist"];
             let n = list(&rules["keywords"]).len() + list(&rules["ups"]).len();
             label = format!("屏蔽管理 · 共 {n} 条规则");
         }
         trigger(ui, r, &label, key, open);
     }
-    if !open {
-        return ACCORDION;
-    }
     let (x, y, w) = (r.left, r.bottom + 8.0, r.width());
-    let h = match key {
-        "shortcutsOpen" => shortcuts(ui, x, y, w, draw),
-        "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, draw),
-        "diagnosticsOpen" => diagnostics(ui, page, x, y, w, draw) + 4.0,
-        _ => 0.0,
-    };
-    ACCORDION + 8.0 + h + 16.0
+    if !draw {
+        if !open {
+            return ACCORDION;
+        }
+        let h = match key {
+            "shortcutsOpen" => shortcuts(ui, x, y, w, false),
+            "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, false),
+            "diagnosticsOpen" => diagnostics(ui, page, x, y, w, false) + 4.0,
+            _ => 0.0,
+        };
+        return ACCORDION + 8.0 + h + 16.0;
+    }
+    let mut h = 0.0;
+    crate::components::disclosure(ui, key, open, |ui| {
+        h = match key {
+            "shortcutsOpen" => shortcuts(ui, x, y, w, true),
+            "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, true),
+            "diagnosticsOpen" => diagnostics(ui, page, x, y, w, true) + 4.0,
+            _ => 0.0,
+        };
+    });
+    if !open {
+        ACCORDION
+    } else {
+        ACCORDION + 8.0 + h + 16.0
+    }
 }
 
 // Both passes use the same intrinsic widths and text layout. The first gives
@@ -1129,6 +1270,7 @@ fn setting_rows(
             continue;
         }
         let mut selection = "";
+        let mut int_selection = 0u64;
         let (cw, ch) = match control {
             Toggle(_) => (SWITCH_W, SWITCH_H),
             Segments(key, items) => {
@@ -1139,20 +1281,30 @@ fn setting_rows(
                 } else {
                     selected(settings, key)
                 };
-                let gap = rem(0.2);
-                let mut width = 2.0 + gap;
-                for &(id, label) in items {
-                    width += intrinsic(ui, label, META, if selection == id { 600 } else { 500 })
-                        + 2.0 * (rem(0.65) + 1.0)
-                        + gap;
-                }
-                (width, 36.0 + 2.0 * (1.0 + gap))
+                let max_cell = items
+                    .iter()
+                    .map(|&(_, label)| intrinsic(ui, label, META, 600) + 2.0 * (rem(0.65) + 1.0))
+                    .fold(52.0f32, f32::max);
+                let width = (max_cell * items.len() as f32 + 6.0).min(inner);
+                (width, 40.0)
             }
             Select(key, items) => {
                 selection = items
                     .iter()
                     .find(|(id, _)| *id == selected(settings, key))
                     .map_or("请选择", |(_, label)| *label);
+                let width = intrinsic(ui, selection, META, 500) + SELECT_TRIM;
+                (width, control_h(ui))
+            }
+            SelectInt(key, items) => {
+                int_selection = settings[key]
+                    .as_u64()
+                    .or_else(|| settings[key].as_str()?.parse().ok())
+                    .unwrap_or(0);
+                selection = items
+                    .iter()
+                    .find(|(id, _)| *id == int_selection)
+                    .map_or("自动", |(_, label)| *label);
                 let width = intrinsic(ui, selection, META, 500) + SELECT_TRIM;
                 (width, control_h(ui))
             }
@@ -1232,7 +1384,15 @@ fn setting_rows(
         match control {
             Toggle(key) => {
                 let on = setting_on(settings, key);
-                switch(ui, rect.left, rect.center_y(), on, alpha * alpha);
+                crate::components::switch_keyed(
+                    ui,
+                    &format!("settings.{key}"),
+                    rect.left,
+                    rect.center_y(),
+                    on,
+                    alpha,
+                    true,
+                );
                 if !disabled {
                     hit(ui, area(x, top, w, row_h), update(key, !on));
                 }
@@ -1242,6 +1402,7 @@ fn setting_rows(
             Backup => backup_control(ui, page, rect),
             Segments(key, items) => segments(ui, rect, key, items, selection),
             Select(key, items) => select(ui, rect, key, items, selected(settings, key), selection),
+            SelectInt(key, items) => select_int(ui, rect, key, items, int_selection, selection),
             Link(name, label) => {
                 let text_w = rect.width() + rem(0.45) - rem(0.95) - rem(0.3) - 2.0 * rem(0.65);
                 let link = area(rect.left, rect.top, rect.width() + rem(0.45), rect.height());
@@ -1254,12 +1415,13 @@ fn setting_rows(
                     ui.p.muted,
                     TextAlign::Left,
                 );
-                chevron(
-                    ui,
-                    link.right - rem(0.65) - rem(0.95),
-                    link.center_y(),
-                    rem(0.95),
-                    false,
+                let icon_s = rem(0.95);
+                ui.icon(
+                    "chevron",
+                    link.right - rem(0.65) - icon_s,
+                    link.center_y() - icon_s * 0.5,
+                    icon_s,
+                    ui.p.muted,
                 );
                 let target = if cfg!(target_os = "android") {
                     area(x, top, w, row_h)
@@ -1377,19 +1539,74 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     } else {
         "登录后同步账号数据".into()
     };
-    card(ui, area(x, y, w, 84.));
+    let account_r = area(x, y, w, 84.);
+    card(ui, account_r);
+    let logout_w = if signed { 64. } else { 0. };
+    let [_, face_r, _, info_r, trailing_r, _] = crate::components::row(
+        account_r,
+        [
+            Some(16.),
+            Some(52.),
+            Some(16.),
+            None,
+            Some(if signed { logout_w } else { 20. }),
+            Some(16.),
+        ],
+    );
     crate::components::avatar(
         ui,
-        x + 16.,
-        y + 16.,
+        face_r.left,
+        face_r.center_y() - 26.,
         52.,
         user["avatarResourceId"].as_str().unwrap_or_default(),
         crate::components::Avatar::Profile(p.soft),
     );
-    ui.text(name, x + 84., y + 14., w - 122., 17., true, p.ink, 1);
-    ui.text(&tip, x + 84., y + 44., w - 122., 13., false, p.muted, 1);
-    ui.icon("chevron", x + w - 36., y + 33., 18., p.muted);
-    ui.hit(x, y, w, 84., Action::Go(Route::root("login")));
+    ui.text(
+        name,
+        info_r.left,
+        y + 14.,
+        (info_r.width() - 8.).max(1.),
+        17.,
+        true,
+        p.ink,
+        1,
+    );
+    ui.text(
+        &tip,
+        info_r.left,
+        y + 44.,
+        (info_r.width() - 8.).max(1.),
+        13.,
+        false,
+        p.muted,
+        1,
+    );
+    if signed {
+        let tap_w = (trailing_r.left - x - 8.).max(1.);
+        ui.hit(x, y, tap_w, 84., Action::Go(Route::root("login")));
+        let bh = pill_h(ui);
+        button(
+            ui,
+            "退出",
+            area(
+                trailing_r.left,
+                y + (84. - bh) * 0.5,
+                trailing_r.width(),
+                bh,
+            ),
+            Tone::Normal,
+            logout_action(page),
+        );
+    } else {
+        ui.icon(
+            "chevron",
+            trailing_r.left,
+            trailing_r.center_y() - 9.,
+            18.,
+            p.muted,
+        );
+        ui.hit(x, y, w, 84., Action::Go(Route::root("login")));
+    }
     let groups: &[&[(&str, &str)]] = &[
         &[
             ("appearance", "外观"),
@@ -1417,15 +1634,27 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
             if idx > 0 {
                 divider(ui, x + 16., top, w - 32.);
             }
-            ui.text(label, x + 16., top + 16., w - 66., 15., false, p.ink, 1);
-            ui.icon("chevron", x + w - 34., top + 19., 18., p.muted);
+            let row_r = area(x, top, w, 56.);
+            let [_, label_r, val_r, chev_r, _] =
+                crate::components::row(row_r, [Some(16.), None, Some(92.), Some(18.), Some(16.)]);
+            ui.text(
+                label,
+                label_r.left,
+                top + 16.,
+                label_r.width(),
+                15.,
+                false,
+                p.ink,
+                1,
+            );
+            ui.icon("chevron", chev_r.left, chev_r.center_y() - 9., 18., p.muted);
             let value = match key {
                 "appearance" => THEMES
                     .iter()
                     .find(|(k, _)| *k == selected(ui.settings, "themeMode"))
                     .map_or("", |v| v.1)
                     .to_owned(),
-                "blocklist" => {
+                "blocklist" if page.extra["blocklist"].is_object() => {
                     let rules = &page.extra["blocklist"];
                     format!(
                         "{} 条规则",
@@ -1435,7 +1664,9 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 _ => String::new(),
             };
             if !value.is_empty() {
-                ui.center(&value, x + w - 122., top, 84., 56., 13., false, p.muted);
+                line(ui, &value, val_r, 13., 400, p.muted, TextAlign::Right);
+            } else if key == "blocklist" && ui.loading {
+                ui.rect(val_r.right - 56., top + 21., 56., 13., 6., p.soft);
             }
             let target = match key {
                 "plugins" => Route::root("plugins"),
@@ -1588,14 +1819,7 @@ fn shortcuts(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     h
 }
 
-fn unavailable(ui: &mut Ui<'_>, message: &str, x: f32, y: f32, w: f32, draw: bool) -> f32 {
-    if ui.loading {
-        return if draw {
-            skeleton(ui, x, y, w, 4)
-        } else {
-            4.0 * rem(0.8) + 3.0 * rem(0.65)
-        };
-    }
+fn unavailable_retry(ui: &mut Ui<'_>, message: &str, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let h = pill_h(ui);
     let bw = 26.0 + 2.0 * (1.0 + rem(0.9));
     let info = Label::new(
@@ -1622,15 +1846,160 @@ fn unavailable(ui: &mut Ui<'_>, message: &str, x: f32, y: f32, w: f32, draw: boo
     height
 }
 
+fn diagnostics_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    let stacked = ui.w <= 480.0;
+    let pad = rem(0.85);
+    let row_h = if stacked { 54.0 } else { rem(2.35) };
+    let card_h = 8.0 + 4.0 * row_h;
+    let bh = pill_h(ui);
+    if draw {
+        fill(ui, area(x, y, w, card_h), 12.0, ui.p.soft, None);
+        for i in 0..4 {
+            let ry = y + 4.0 + i as f32 * row_h;
+            if i > 0 {
+                divider(ui, x + pad, ry, w - 2.0 * pad);
+            }
+            let lw = [76.0, 68.0, 92.0, 88.0][i];
+            let vw = (w - 2.0 * pad - lw - 24.0).clamp(60.0, [140.0, 110.0, 160.0, 220.0][i]);
+            if stacked {
+                ui.rect(x + pad, ry + 9.0, lw, 13.0, 6.0, ui.p.surface);
+                ui.rect(
+                    x + pad,
+                    ry + 30.0,
+                    (w - 2.0 * pad).min(vw),
+                    13.0,
+                    6.0,
+                    ui.p.surface,
+                );
+            } else {
+                let cy = ry + (row_h - 13.0) * 0.5;
+                ui.rect(x + pad, cy, lw, 13.0, 6.0, ui.p.surface);
+                ui.rect(x + w - pad - vw, cy, vw, 13.0, 6.0, ui.p.surface);
+            }
+        }
+        let by = y + card_h + rem(0.85);
+        ui.rect(x, by, 118.0, bh, bh * 0.5, ui.p.soft);
+        ui.rect(
+            x,
+            by + bh + rem(0.45),
+            (w * 0.68).min(280.0),
+            12.0,
+            6.0,
+            ui.p.soft,
+        );
+    }
+    card_h + rem(0.85) + bh + rem(0.45) + 17.28
+}
+
+fn blocklist_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    let gap = rem(0.65);
+    let stacked = ui.w <= 480.0;
+    let form_h = if touch_controls(ui.w, ui.settings) {
+        rem(2.65)
+    } else {
+        rem(2.35)
+    };
+    let form_total = if stacked { form_h * 2.0 + 8.0 } else { form_h };
+    let pill_h_row = 36.0;
+    let up_h = 56.0;
+    let mut h = 0.0;
+    // Section 1: keyword blocklist
+    if draw {
+        ui.rect(x, y + 3.0, 76.0, 14.0, 6.0, ui.p.soft);
+        ui.rect(x + w - 48.0, y + 4.0, 48.0, 12.0, 6.0, ui.p.soft);
+    }
+    h += 19.5 + gap;
+    if draw {
+        if stacked {
+            ui.rect(x, y + h, w, form_h, form_h * 0.5, ui.p.soft);
+            ui.rect(
+                x,
+                y + h + form_h + 8.0,
+                108.0,
+                form_h,
+                form_h * 0.5,
+                ui.p.soft,
+            );
+            ui.rect(
+                x + w - 62.0,
+                y + h + form_h + 8.0,
+                62.0,
+                form_h,
+                form_h * 0.5,
+                ui.p.soft,
+            );
+        } else {
+            let add_w = 62.0;
+            let reg_w = 108.0;
+            ui.rect(
+                x,
+                y + h,
+                (w - add_w - reg_w - 16.0).max(80.0),
+                form_h,
+                form_h * 0.5,
+                ui.p.soft,
+            );
+            ui.rect(
+                x + w - add_w - reg_w - 8.0,
+                y + h,
+                reg_w,
+                form_h,
+                form_h * 0.5,
+                ui.p.soft,
+            );
+            ui.rect(x + w - add_w, y + h, add_w, form_h, form_h * 0.5, ui.p.soft);
+        }
+    }
+    h += form_total + gap;
+    if draw {
+        let mut px = x;
+        for pw in [86.0, 112.0, 74.0] {
+            if px + pw > x + w {
+                break;
+            }
+            ui.rect(px, y + h, pw, pill_h_row, pill_h_row * 0.5, ui.p.soft);
+            px += pw + 8.0;
+        }
+    }
+    h += pill_h_row + rem(1.15);
+    if draw {
+        divider(ui, x, y + h, w);
+    }
+    h += 1.0 + rem(0.85);
+    // Section 2: blocked UPs
+    if draw {
+        ui.rect(x, y + h + 3.0, 68.0, 14.0, 6.0, ui.p.soft);
+        ui.rect(x + w - 48.0, y + h + 4.0, 48.0, 12.0, 6.0, ui.p.soft);
+    }
+    h += 19.5 + gap;
+    if draw {
+        ui.rect(x, y + h, 104.0, form_h, form_h * 0.5, ui.p.soft);
+    }
+    h += form_h + gap;
+    for i in 0..2 {
+        if i > 0 {
+            h += rem(0.4);
+        }
+        if draw {
+            ui.rect(x, y + h, w, up_h, 12.0, ui.p.soft);
+        }
+        h += up_h;
+    }
+    h
+}
+
 // Only the host's allowlisted summary is copyable. Manifest display strings,
 // identifiers, account names, and file paths never enter the clipboard payload.
 fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let data = &page.extra["diagnostics"];
     if !data.is_object() {
-        return unavailable(ui, "暂时无法读取诊断信息，请重试。", x, y, w, draw);
+        if ui.loading {
+            return diagnostics_skeleton(ui, x, y, w, draw);
+        }
+        return unavailable_retry(ui, "暂时无法读取诊断信息，请重试。", x, y, w, draw);
     }
     let app = match s(&data["appName"]).trim() {
-        "" | "MiaoMusic" => "MiaoBili",
+        "" | "MiaoMusic" => miaobb_native_host::app_name(false),
         name => name,
     };
     let version = format!("{app} v{}", s(&data["appVersion"]));
@@ -1663,9 +2032,13 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
     };
     let counts = &data["counts"];
     let local = format!(
-        "收藏夹 {} · 书签 {} · 缓存 {}",
+        "收藏夹 {} · 收藏视频 {} · 历史记录 {} · 片段书签 {} · 音频场景 {} · 本地歌词 {} · 缓存 {}",
         counts["folders"].as_u64().unwrap_or(0),
+        counts["favoriteVideos"].as_u64().unwrap_or(0),
+        counts["watchHistory"].as_u64().unwrap_or(0),
         counts["bookmarks"].as_u64().unwrap_or(0),
+        counts["audioScenes"].as_u64().unwrap_or(0),
+        counts["localLyrics"].as_u64().unwrap_or(0),
         byte_label(data["storageBytes"].as_u64().unwrap_or(0))
     );
     let stacked = ui.w <= 480.0;
@@ -1923,7 +2296,7 @@ fn keyword_form(ui: &mut Ui<'_>, keywords: &[Value], x: f32, y: f32, w: f32, dra
             edit,
         );
         let r = area(if stacked { x } else { x + field_w + 8.0 }, cy, regex_w, h);
-        fill(ui, r, h * 0.5, ui.p.soft, Some(ui.p.line));
+        crate::components::pill(ui, r, ui.p.soft, Some(ui.p.line));
         line(
             ui,
             "正则",
@@ -1933,12 +2306,14 @@ fn keyword_form(ui: &mut Ui<'_>, keywords: &[Value], x: f32, y: f32, w: f32, dra
             ui.p.muted,
             TextAlign::Left,
         );
-        switch(
+        crate::components::switch_keyed(
             ui,
+            "settings.blocklist.regex",
             r.right - 1.0 - rem(0.55) - SWITCH_W,
             r.center_y(),
             regex,
             1.0,
+            true,
         );
         hit(
             ui,
@@ -1979,10 +2354,13 @@ fn keyword_form(ui: &mut Ui<'_>, keywords: &[Value], x: f32, y: f32, w: f32, dra
 }
 
 fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: bool) -> f32 {
-    let spacing = rem(0.45);
+    if items.is_empty() {
+        return 0.0;
+    }
+    let spacing = 8.0;
     let gap = rem(0.3);
     let close = rem(1.65);
-    let h = 2.0 * (1.0 + rem(0.2)) + close;
+    let h = 36.0;
     let mut left = 0.0;
     let mut top = 0.0;
     for rule in items {
@@ -2001,7 +2379,7 @@ fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw:
         }
         if draw {
             let pill = area(x + left, y + top, width, h);
-            fill(ui, pill, h * 0.5, ui.p.soft, Some(ui.p.line));
+            crate::components::pill(ui, pill, ui.p.soft, Some(ui.p.line));
             line(
                 ui,
                 text,
@@ -2024,7 +2402,7 @@ fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw:
                     tag_w,
                     18.2,
                 );
-                fill(ui, tag, 9.1, ui.p.surface, Some(ui.p.line));
+                crate::components::pill(ui, tag, ui.p.surface, Some(ui.p.line));
                 styled_line(
                     ui,
                     "正则",
@@ -2036,6 +2414,8 @@ fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw:
                     TextRole::Mono,
                 );
             }
+            // Keep the visual icon crisp inside the pill while guaranteeing a >= 44×44 dp touch target.
+            let touch_remove = area(remove.center_x() - 22.0, pill.center_y() - 22.0, 44.0, 44.0);
             ui.icon(
                 "close",
                 remove.center_x() - 6.8,
@@ -2045,7 +2425,7 @@ fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw:
             );
             hit(
                 ui,
-                remove,
+                touch_remove,
                 Action::Run("blocklist.removeKeyword", json!({"id":rule["id"]})),
             );
         }
@@ -2055,10 +2435,13 @@ fn keyword_pills(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw:
 }
 
 fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: bool) -> f32 {
-    let remove_h = if touch_controls(ui.w, ui.settings) {
-        rem(2.65)
+    if items.is_empty() {
+        return 0.0;
+    }
+    let remove_h: f32 = if touch_controls(ui.w, ui.settings) {
+        44.0
     } else {
-        32.0
+        36.0
     };
     let label_h = 13.6 * 1.35 + rem(0.15) + 11.52 * 1.25;
     let row_h = 2.0 * (1.0 + rem(0.35)) + remove_h.max(label_h);
@@ -2072,14 +2455,16 @@ fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: b
             fill(ui, r, 12.0, ui.p.soft, Some(ui.p.line));
             let name = s(&user["name"]);
             let uid = format!("UID {}", s(&user["mid"]));
-            let left = x + 1.0 + rem(0.85);
+            let bw = (24.0 + 2.0 * rem(0.65)).max(44.0);
+            let [_, text_r, _, remove_col, _] = crate::components::row(
+                r,
+                [Some(1.0 + rem(0.85)), None, Some(12.0), Some(bw), Some(9.0)],
+            );
             let top = r.center_y() - label_h * 0.5;
-            let bw = 24.0 + 2.0 * rem(0.65);
-            let label_w = r.right - 9.0 - bw - 12.0 - left;
             line(
                 ui,
                 if name.is_empty() { &uid } else { name },
-                area(left, top, label_w, 13.6 * 1.35),
+                area(text_r.left, top, text_r.width(), 13.6 * 1.35),
                 13.6,
                 500,
                 ui.p.ink,
@@ -2088,7 +2473,12 @@ fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: b
             styled_line(
                 ui,
                 &uid,
-                area(left, top + 13.6 * 1.35 + rem(0.15), label_w, 11.52 * 1.25),
+                area(
+                    text_r.left,
+                    top + 13.6 * 1.35 + rem(0.15),
+                    text_r.width(),
+                    11.52 * 1.25,
+                ),
                 11.52,
                 400,
                 ui.p.muted,
@@ -2096,9 +2486,9 @@ fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: b
                 TextRole::Mono,
             );
             let remove = area(
-                r.right - 9.0 - bw,
+                remove_col.left,
                 r.center_y() - remove_h * 0.5,
-                bw,
+                remove_col.width(),
                 remove_h,
             );
             line(
@@ -2123,22 +2513,27 @@ fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: b
 
 fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     if !rules.is_object() {
-        return unavailable(ui, "无法读取屏蔽列表，请重试。", x, y, w, draw);
+        if ui.loading {
+            return blocklist_skeleton(ui, x, y, w, draw);
+        }
+        return unavailable_retry(ui, "无法读取屏蔽列表，请重试。", x, y, w, draw);
     }
     let gap = rem(0.65);
     let mut h = 0.0;
-    for (key, label, more, empty) in [
+    for (key, label, more, disc_key, empty) in [
         (
             "keywords",
             "关键词屏蔽",
             "showAllKeywords",
+            "blocklist.keywords.more",
             "暂无关键词屏蔽规则，添加后将静默过滤推荐、搜索、弹幕与评论",
         ),
         (
             "ups",
             "UP 主屏蔽",
             "showAllUps",
-            "暂无已屏蔽的 UP 主，可在视频卡片「⋯」菜单中屏蔽",
+            "blocklist.ups.more",
+            "暂无已屏蔽的 UP 主，可在上方添加 UID 或在视频卡片「⋯」菜单中屏蔽",
         ),
     ] {
         let keywords = key == "keywords";
@@ -2167,13 +2562,37 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
         h += 19.5 + gap;
         if keywords {
             h += keyword_form(ui, entries, x, y + h, w, draw) + gap;
-        }
-        let visible = if all {
-            entries
         } else {
-            &entries[..entries.len().min(PREVIEW)]
-        };
-        if visible.is_empty() {
+            let bh = if touch_controls(ui.w, ui.settings) {
+                rem(2.65)
+            } else {
+                rem(2.35)
+            };
+            if draw {
+                let bw = intrinsic(ui, "添加 UP 主", META, 500) + 2.0 * (1.0 + rem(0.95));
+                let add_up = if entries.len() >= RULE_LIMIT {
+                    Action::None
+                } else {
+                    input(
+                        "输入 UP 主的 UID",
+                        "",
+                        Action::Run("blocklist.addUp", json!({"mid":"$input"})),
+                    )
+                };
+                button(
+                    ui,
+                    "添加 UP 主",
+                    area(x, y + h, bw, bh),
+                    Tone::Normal,
+                    add_up,
+                );
+            }
+            h += bh + gap;
+        }
+        let preview_end = entries.len().min(PREVIEW);
+        let head = &entries[..preview_end];
+        let rest = &entries[preview_end..];
+        if head.is_empty() {
             let info = Label::new(
                 ui,
                 empty,
@@ -2189,14 +2608,41 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
             }
             h += info.h;
         } else if keywords {
-            h += keyword_pills(ui, visible, x, y + h, w, draw);
+            h += keyword_pills(ui, head, x, y + h, w, draw);
+            if !rest.is_empty() {
+                if draw {
+                    let mut extra_h = 0.0;
+                    crate::components::disclosure(ui, disc_key, all, |ui| {
+                        extra_h = 8.0 + keyword_pills(ui, rest, x, y + h + 8.0, w, true);
+                    });
+                    if all {
+                        h += extra_h;
+                    }
+                } else if all {
+                    h += 8.0 + keyword_pills(ui, rest, x, y + h + 8.0, w, false);
+                }
+            }
         } else {
-            h += blocked_ups(ui, visible, x, y + h, w, draw);
+            h += blocked_ups(ui, head, x, y + h, w, draw);
+            if !rest.is_empty() {
+                let sep = rem(0.4);
+                if draw {
+                    let mut extra_h = 0.0;
+                    crate::components::disclosure(ui, disc_key, all, |ui| {
+                        extra_h = sep + blocked_ups(ui, rest, x, y + h + sep, w, true);
+                    });
+                    if all {
+                        h += extra_h;
+                    }
+                } else if all {
+                    h += sep + blocked_ups(ui, rest, x, y + h + sep, w, false);
+                }
+            }
         }
         if entries.len() > PREVIEW {
             h += gap;
             let bh = if touch_controls(ui.w, ui.settings) {
-                rem(2.65)
+                44.0
             } else {
                 36.0
             };
@@ -2209,7 +2655,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
                 };
                 let bw = intrinsic(ui, &label, MICRO, 400) + 2.0 * rem(0.7);
                 let r = area(x, y + h, bw, bh);
-                fill(ui, r, bh * 0.5, ui.p.soft, None);
+                crate::components::pill(ui, r, ui.p.soft, None);
                 line(ui, &label, r, MICRO, 400, ui.p.secondary, TextAlign::Center);
                 hit(ui, r, params(json!({(more):!all})));
             }
@@ -2248,7 +2694,7 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(toggles.len(), 15);
+        assert_eq!(toggles.len(), 16);
         assert_eq!(
             toggles
                 .iter()
@@ -2408,5 +2854,209 @@ mod tests {
                 "{pattern}"
             );
         }
+    }
+
+    fn mount_settings(
+        w: f32,
+        h: f32,
+        route: &Route,
+        page: &Page,
+        auth: &Value,
+        settings: &Value,
+        loading: bool,
+    ) -> (f32, lim_ui_core::UiEngine, crate::scene::Scene) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let images = crate::images::Images::new(runtime.handle().clone()).unwrap();
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
+        scene.reduced = true;
+        let parent = scene.layer(&mut engine, scene.root, w, h);
+        let mut offsets = crate::scene::Offsets::new();
+        let fonts = scene.fonts.clone();
+        let mut ui = Ui {
+            window: None,
+            images: &images,
+            mouse: None,
+            engine: &mut engine,
+            scene: &mut scene,
+            parent,
+            offsets: &mut offsets,
+            fonts,
+            p: crate::ui::Palette::new(false),
+            w,
+            h,
+            route,
+            settings,
+            following: None,
+            discussion: None,
+            auth,
+            loading,
+            pending: false,
+            draft: "",
+            position_ms: 0,
+            editing: false,
+            preedit: "",
+            select_all: false,
+            cursor: 0,
+        };
+        let height = render(&mut ui, page, 16., 0., w - 32.);
+        engine
+            .set_viewport_size(lim_ui_core::ViewportId(0), skia_safe::Size::new(w, h), 1.)
+            .unwrap();
+        engine
+            .prepare_frame(lim_ui_core::ViewportId(0))
+            .unwrap()
+            .commit_frame();
+        (height, engine, scene)
+    }
+
+    #[test]
+    fn login_renders_signed_in_account_with_logout_instead_of_qr() {
+        let auth = json!({"status":"authenticated","user":{"id":42,"name":"测试用户"}});
+        let settings = json!({});
+        let route = Route::root("login");
+        let page = Page {
+            extra: json!({"auth": auth}),
+            ..Page::default()
+        };
+        let (_, _, signed_scene) =
+            mount_settings(600., 800., &route, &page, &auth, &settings, false);
+        assert!(
+            signed_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Confirm(_, inner) if matches!(inner.as_ref(), Action::Run("auth.logout", _)))),
+            "signed-in login page must expose confirm.auth.logout"
+        );
+        assert!(
+            !signed_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("auth.startQrLogin" | "auth.pollQrLogin", _))),
+            "signed-in login page must not show QR login actions"
+        );
+
+        // Unauthenticated users still see the QR login flow.
+        let guest = json!({"status":"anonymous"});
+        let qr_page = Page {
+            blocks: vec![Block::Qr("http://127.0.0.1/qr".into())],
+            extra: json!({"auth":{"status":"waiting"}}),
+            ..Page::default()
+        };
+        let (_, _, guest_scene) =
+            mount_settings(600., 800., &route, &qr_page, &guest, &settings, false);
+        assert!(
+            guest_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("auth.pollQrLogin", _)))
+        );
+    }
+
+    #[test]
+    fn settings_hub_and_sections_preserve_logout_touch_targets_and_new_controls() {
+        let auth = json!({"status":"authenticated","user":{"id":42,"name":"测试用户"}});
+        let settings = json!({"coarsePointer":true});
+        // Settings hub keeps confirm.auth.logout for flows.py:195.
+        let (_, _, hub_scene) = mount_settings(
+            600.,
+            800.,
+            &Route::root("settings"),
+            &Page::default(),
+            &auth,
+            &settings,
+            true,
+        );
+        assert!(
+            hub_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Confirm(_, inner) if matches!(inner.as_ref(), Action::Run("auth.logout", _)))),
+            "flows.py:195 requires confirm.auth.logout on settings"
+        );
+
+        // Playback section surfaces preferredLiveQuality (7 options) and showResumePrompt.
+        let (_, _, pb_scene) = mount_settings(
+            600.,
+            800.,
+            &Route::new("settings", json!({"section":"playback"})),
+            &Page::default(),
+            &auth,
+            &settings,
+            false,
+        );
+        assert!(
+            pb_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Menu(opts) if opts.len() == LIVE_QUALITY.len())),
+            "playback section must surface preferredLiveQuality selector"
+        );
+        assert!(
+            pb_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("settings.update", v) if v.get("showResumePrompt").is_some())),
+            "playback section must surface showResumePrompt toggle"
+        );
+
+        // Blocklist section surfaces 添加 UP 主 and gives keyword close buttons >= 44x44 dp hit box.
+        let bl_page = Page {
+            extra: json!({"blocklist":{"keywords":[{"id":"k1","pattern":"广告","isRegex":false}],"ups":[]}}),
+            ..Page::default()
+        };
+        let (_, mut bl_engine, mut bl_scene) = mount_settings(
+            600.,
+            800.,
+            &Route::new("settings", json!({"section":"blocklist"})),
+            &bl_page,
+            &auth,
+            &settings,
+            false,
+        );
+        assert!(
+            bl_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Input { submit, .. } if matches!(submit.as_ref(), Action::Run("blocklist.addUp", _)))),
+            "blocklist must expose 添加 UP 主 input action"
+        );
+        let remove_node = bl_scene
+            .actions
+            .iter()
+            .find_map(|(&node, a)| {
+                matches!(a, Action::Run("blocklist.removeKeyword", _)).then_some(node)
+            })
+            .expect("keyword remove hit node");
+        let rect = bl_scene.bounds(&mut bl_engine, remove_node).unwrap();
+        assert!(
+            rect.width() >= 44.0 && rect.height() >= 44.0,
+            "keyword remove hit target must be >= 44x44 dp, got {rect:?}"
+        );
+
+        // Backup section keeps import/export buttons enabled even while loading.
+        let (_, _, bk_scene) = mount_settings(
+            600.,
+            800.,
+            &Route::new("settings", json!({"section":"backup"})),
+            &Page::default(),
+            &auth,
+            &settings,
+            true,
+        );
+        assert!(
+            bk_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Input { submit, .. } if matches!(submit.as_ref(), Action::Run("library.exportJson", _))))
+        );
+        assert!(
+            bk_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Input { submit, .. } if matches!(submit.as_ref(), Action::Run("library.importJson", _))))
+        );
     }
 }

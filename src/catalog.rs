@@ -76,17 +76,7 @@ pub async fn load(host: &Host, route: &Route) -> Result<Page> {
         "space" | "collection" => social::space(host, route).await,
         "detail" => video::detail(host, route).await,
         "comments" => comments::list(host, route).await,
-        "image" => Ok(Page {
-            title: "查看图片".into(),
-            blocks: vec![Block::Hero(Card {
-                title: s(&route.params["caption"]).into(),
-                meta: String::new(),
-                cover: s(&route.params["url"]).into(),
-                badge: String::new(),
-                action: Action::None,
-            })],
-            ..Page::default()
-        }),
+        "image" => Ok(Page::default()),
         _ => Err(format!("无法打开页面 {}", route.name)),
     }
 }

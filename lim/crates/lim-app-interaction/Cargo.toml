@@ -1,0 +1,14 @@
+[package]
+name = "lim-app-interaction"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-ui-core.workspace = true
+lim-input-router.workspace = true
+lim-gestures.workspace = true
+lim-scroll.workspace = true
+lim-scroll-store.workspace = true
+lim-a11y.workspace = true
+lim-input.workspace = true
+lim-host = { workspace = true, features = ["a11y"] }

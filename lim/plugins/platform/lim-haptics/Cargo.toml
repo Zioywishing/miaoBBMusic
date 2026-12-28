@@ -1,0 +1,8 @@
+[package]
+name = "lim-haptics"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSHapticFeedback"] }

@@ -1,0 +1,13 @@
+[package]
+name = "lim-codecs-web"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+gl = ["skia-safe/ganesh", "skia-safe/gl"]
+
+[dependencies]
+lim-ui-core.workspace = true
+lim-codecs.workspace = true
+skia-safe.workspace = true

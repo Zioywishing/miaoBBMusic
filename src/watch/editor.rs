@@ -11,7 +11,7 @@ fn cell(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, width: f32, h: f32) {
     let text = s(&item["text"]);
     if !url.is_empty() && !ui.image_failed(url) {
         let side = if n(&item["size"]) > 1 { 40. } else { 30. };
-        ui.image_layer(
+        ui.emote_image(
             url,
             x + (width - side) / 2.,
             y + (h - side) / 2.,
@@ -34,67 +34,89 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32) {
     let cols = (w / 46.).floor().max(1.) as usize;
     let cw = w / cols as f32;
     ui.rect(x, y, w, 0.8, 0., p.line);
-    ui.scroll("comment.emotes", x, y + 1., w, bar - 2., |ui| {
-        let mut top = 8.;
-        if e.selected == 0 && !e.shown.is_empty() {
-            label(ui, "最近使用", 0., top, w, 22., 12., false, p.muted);
-            top += 22.;
-            for (i, item) in e.shown.iter().take(cols).enumerate() {
-                cell(ui, item, cw * i as f32, top, cw, 46.);
+    crate::tabs::body(ui, Some(&d.panel), |ui| {
+        ui.scroll("comment.emotes", x, y + 1., w, bar - 2., |ui| {
+            let mut top = 8.;
+            if e.selected == 0 && !e.shown.is_empty() {
+                label(ui, "最近使用", 0., top, w, 22., 12., false, p.muted);
+                top += 22.;
+                for (i, item) in e.shown.iter().take(cols).enumerate() {
+                    cell(ui, item, cw * i as f32, top, cw, 46.);
+                }
+                top += 52.;
             }
-            top += 52.;
-        }
-        let Some(pack) = pack else {
-            if e.error {
-                ui.center(
-                    "表情加载失败，点此重试",
-                    0.,
-                    top,
-                    w,
-                    48.,
-                    14.,
-                    false,
-                    p.muted,
-                );
-                ui.hit(0., top, w, 48., action("watch.retryEmotes"));
+            let Some(pack) = pack else {
+                if e.error {
+                    ui.center(
+                        "表情加载失败，点此重试",
+                        0.,
+                        top,
+                        w,
+                        48.,
+                        14.,
+                        false,
+                        p.muted,
+                    );
+                    ui.hit(0., top, w, 48., action("watch.retryEmotes"));
+                    return top + 48.;
+                }
+                ui.rect(0., top + 5., 68., 12., 6., p.soft);
+                top += 26.;
+                for row in 0..3 {
+                    let dy = top + row as f32 * 48.;
+                    for col in 0..cols {
+                        let cx = col as f32 * cw + (cw - 30.) * 0.5;
+                        ui.rect(cx, dy + 9., 30., 30., 10., p.soft);
+                    }
+                }
+                return top + 3. * 48. + 8.;
+            };
+            label(ui, s(&pack["name"]), 0., top, w, 22., 12., false, p.muted);
+            top += 24.;
+            let items = rows(&pack["emotes"]);
+            let large = items
+                .iter()
+                .any(|v| v["isText"] == true || n(&v["size"]) > 1);
+            let (cols, rh) = if large {
+                ((w / 74.).floor().max(1.) as usize, 58.)
             } else {
-                ui.center("正在加载表情…", 0., top, w, 48., 14., false, p.muted);
-            }
-            return top + 48.;
-        };
-        label(ui, s(&pack["name"]), 0., top, w, 22., 12., false, p.muted);
-        top += 24.;
-        let items = rows(&pack["emotes"]);
-        let large = items
-            .iter()
-            .any(|v| v["isText"] == true || n(&v["size"]) > 1);
-        let (cols, rh) = if large {
-            ((w / 74.).floor().max(1.) as usize, 58.)
-        } else {
-            (cols, 48.)
-        };
-        let cw = w / cols as f32;
-        for (i, chunk) in items.chunks(cols).enumerate() {
-            let dy = top + i as f32 * rh;
-            if ui.visible_band(dy, rh) {
-                for (j, item) in chunk.iter().enumerate() {
-                    cell(ui, item, j as f32 * cw, dy, cw, rh);
+                (cols, 48.)
+            };
+            let cw = w / cols as f32;
+            for (i, chunk) in items.chunks(cols).enumerate() {
+                let dy = top + i as f32 * rh;
+                if ui.visible_band(dy, rh) {
+                    for (j, item) in chunk.iter().enumerate() {
+                        cell(ui, item, j as f32 * cw, dy, cw, rh);
+                    }
                 }
             }
-        }
-        top + items.len().div_ceil(cols) as f32 * rh + 8.
+            top + items.len().div_ceil(cols) as f32 * rh + 8.
+        });
     });
     let by = y + bar;
     ui.rect(x, by, w, 0.8, 0., p.line);
     ui.hscroll("comment.packs", x, by, w - 52., 52., |ui| {
+        if e.packages.is_empty() && !e.error {
+            for i in 0..5 {
+                let left = i as f32 * 48.;
+                if i == 0 {
+                    ui.rect(left + 3., 6., 42., 40., 12., p.soft);
+                }
+                ui.rect(left + 11., 13., 26., 26., 13., p.soft);
+            }
+            return 5. * 48.;
+        }
+        let total = e.packages.len() as f32 * 48.;
         for (i, pack) in e.packages.iter().enumerate() {
             let left = i as f32 * 48.;
-            if i == e.selected {
+            let selected = i == e.selected;
+            if selected {
                 ui.rect(left + 3., 6., 42., 40., 12., p.soft);
             }
             let url = s(&pack["iconUrl"]);
             if !url.is_empty() && !ui.image_failed(url) {
-                ui.image_layer(url, left + 11., 13., 26., 26., 0.);
+                ui.emote_image(url, left + 11., 13., 26., 26., 0.);
             } else {
                 ui.center(
                     s(&pack["name"]),
@@ -103,25 +125,34 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32) {
                     44.,
                     52.,
                     12.,
-                    i == e.selected,
-                    p.secondary,
+                    selected,
+                    if selected { p.ink } else { p.secondary },
                 );
             }
-            ui.hit(left, 0., 48., 52., Action::Run("watch.package", json!(i)));
+            crate::tabs::TabItem::new(Rect::from_xywh(left, 0., 48., 52.), selected)
+                .hit(ui, || Action::Run("watch.package", json!(i)));
         }
-        e.packages.len() as f32 * 48.
+        if !e.packages.is_empty() {
+            let sel = e.selected.min(e.packages.len() - 1) as f32;
+            crate::tabs::route_line(
+                ui,
+                "watch.emote.packs",
+                0.,
+                47.,
+                total,
+                [sel * 48. + 12., 24.],
+            );
+        }
+        total
     });
     ui.rect(x + w - 49., by + 14., 1., 24., 0., p.line);
-    glyph(
+    crate::components::icon_action(
         ui,
-        Glyph::Erase,
-        x + w - 32.,
-        by + 15.,
+        Rect::from_xywh(x + w - 46., by, 48., 52.),
         22.,
-        p.secondary,
-        false,
+        action("watch.erase"),
+        |ui, gx, gy| glyph(ui, Glyph::Erase, gx, gy, 22., p.secondary, false),
     );
-    ui.hit(x + w - 46., by, 48., 52., action("watch.erase"));
 }
 
 // Placeholders keep the caret, fallback text and images on the same baseline.
@@ -300,8 +331,14 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
             let len = advance(ui, &label_text, 13., false).min(w * 0.5);
             let link = Color::from(if p.dark { 0xffa5c5db } else { 0xff43657d });
             label(ui, &label_text, left, ty, len + 1., 28., 13., false, link);
-            ui.icon("close", left + w - 18., ty + 5., 16., p.muted);
-            ui.hit(left + w - 34., ty - 8., 44., 40., action("ui.dismiss"));
+            crate::components::icon_button(
+                ui,
+                Rect::from_xywh(left + w - 34., ty - 8., 44., 40.),
+                "close",
+                16.,
+                p.muted,
+                action("ui.dismiss"),
+            );
             len + 10.
         };
         ui.rect(left + dx, ty + 6., 2., 16., 1., p.strong);
@@ -377,7 +414,7 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
                 continue;
             }
             if let Some(url) = url {
-                ui.image_layer(&url, tx + b.left, field_y + b.top - dy, 21., 21., 0.);
+                ui.emote_image(&url, tx + b.left, field_y + b.top - dy, 21., 21., 0.);
             } else if ui.editing {
                 ui.rect(tx + b.left, field_y + b.top - dy, 1.5, 19., 0., p.ink);
             }
@@ -388,24 +425,12 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
         Rect::from_xywh(left - 8., cy - 22., w + 12., 44.),
         [Some(48.), None, Some(80.)],
     );
-    glyph(
+    crate::components::icon_button(
         ui,
-        if d.grid {
-            Glyph::Keyboard
-        } else {
-            Glyph::Smile
-        },
-        smile.left + 9.,
-        smile.center_y() - 12.,
+        smile,
+        if d.grid { "keyboard" } else { "smile" },
         24.,
         p.secondary,
-        false,
-    );
-    ui.hit(
-        smile.left,
-        smile.top,
-        smile.width(),
-        smile.height(),
         action("watch.grid"),
     );
     if d.failed {
@@ -454,6 +479,6 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
         );
     }
     if d.grid {
-        crate::tabs::body(ui, Some(&d.panel), |ui| panel(ui, left, y + body, w, grid));
+        panel(ui, left, y + body, w, grid);
     }
 }

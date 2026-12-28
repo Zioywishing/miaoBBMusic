@@ -15,3 +15,4 @@ taffy = { workspace = true, features = ["taffy_tree"] }
 
 [features]
 profiling = []
+ganesh = ["skia-safe/ganesh"]

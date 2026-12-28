@@ -2,16 +2,14 @@
 //! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
+use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, VisualSpec};
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
 use regex::Regex;
 use reqwest::Url;
 use serde_json::{Value, json};
-use skia_safe::{
-    BlurStyle, Color, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect, TileMode,
-    gradient,
-};
+use skia_safe::{Color, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect, TileMode};
 use std::sync::LazyLock;
 
 const GAP: f32 = 13.6;
@@ -163,7 +161,8 @@ impl Filter {
 // separately so it never leaks into the active request. A new request has no cursor.
 fn search_params(route: &Route, query: &str, next_tab: &str) -> Value {
     let p = &route.params;
-    let mut next = json!({"query":query.trim(), "tab":next_tab, "literal":true});
+    let trimmed = query.trim();
+    let mut next = json!({"query":trimmed, "tab":next_tab, "literal":true});
     for key in [
         "duration",
         "tid",
@@ -175,6 +174,13 @@ fn search_params(route: &Route, query: &str, next_tab: &str) -> Value {
         if !p[key].is_null() {
             next[key] = p[key].clone();
         }
+    }
+    if p["filterOpen"] == true {
+        next["filterOpen"] = json!(true);
+    }
+    if !trimmed.is_empty() {
+        let same_query = trimmed == s(&p["query"]);
+        next["_skipHistory"] = json!(same_query);
     }
     let order_key = |kind: &str| {
         if kind == "user" {
@@ -439,20 +445,41 @@ pub(crate) fn submit(route: &Route, draft: &str) -> Action {
 pub(crate) use crate::motion::transform;
 
 // Follow the field's lower edge without scaling the list or its hit targets.
-// Let the gap open slightly in flight and close as the field comes to rest.
+// Let the gap open slightly in flight and close as the field comes to rest,
+// supporting both upward (dock/idle -> results) and downward (results -> idle) flights.
 pub(crate) fn body_transform(from: Rect, current: Rect, to: Rect, t: f32) -> skia_safe::Matrix {
-    let distance = (from.bottom - to.bottom).max(0.);
+    let distance = (from.bottom - to.bottom).abs();
     let trailing = (distance * 0.25).min(48.) * t;
-    skia_safe::Matrix::translate((
-        0.,
-        (current.bottom - to.bottom).max(0.) + trailing * (1. - t),
-    ))
+    skia_safe::Matrix::translate((0., (current.bottom - to.bottom) + trailing * (1. - t)))
 }
 
 // Retain a softened backdrop. The quality preset keeps the original device pixels.
 // This avoids filtering a live video grid on every keystroke or animation frame.
-pub(crate) fn soften(
-    canvas: &skia_safe::Canvas,
+fn offscreen_surface(
+    direct_context: &mut Option<&mut skia_safe::gpu::DirectContext>,
+    dim: (i32, i32),
+) -> Option<skia_safe::Surface> {
+    use skia_safe as sk;
+    let info = sk::ImageInfo::new_n32_premul(dim, None);
+    if let Some(ctx) = direct_context.as_deref_mut()
+        && let Some(surface) = sk::gpu::surfaces::render_target(
+            ctx,
+            sk::gpu::Budgeted::Yes,
+            &info,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    {
+        return Some(surface);
+    }
+    sk::surfaces::raster_n32_premul(dim)
+}
+
+pub(crate) fn soften_with_context(
+    mut direct_context: Option<&mut skia_safe::gpu::DirectContext>,
     source: &skia_safe::Picture,
     w: f32,
     h: f32,
@@ -467,31 +494,28 @@ pub(crate) fn soften(
         paint.set_alpha(50);
         dest.draw_picture(source, None, Some(&paint));
     } else {
-        let dim = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
-        let info = sk::ImageInfo::new_n32_premul(dim, None);
-        let mut small = canvas
-            .new_surface(&info, None)
-            .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
+        let dim = (
+            (w * scale).ceil().max(1.) as i32,
+            (h * scale).ceil().max(1.) as i32,
+        );
+        let mut small = offscreen_surface(&mut direct_context, dim)?;
         let c = small.canvas();
         c.clear(Color::TRANSPARENT);
         c.scale((scale, scale));
         c.draw_picture(source, None, None);
-        return soften_image(canvas, small.image_snapshot(), scale);
+        return soften_image_with_context(direct_context, small.image_snapshot(), scale);
     }
     recorder.finish_recording_as_picture(None)
 }
 
-pub(crate) fn soften_image(
-    canvas: &skia_safe::Canvas,
+pub(crate) fn soften_image_with_context(
+    mut direct_context: Option<&mut skia_safe::gpu::DirectContext>,
     source: skia_safe::Image,
     scale: f32,
 ) -> Option<skia_safe::Picture> {
     use skia_safe as sk;
     let dim = (source.width(), source.height());
-    let info = sk::ImageInfo::new_n32_premul(dim, None);
-    let mut filtered = canvas
-        .new_surface(&info, None)
-        .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
+    let mut filtered = offscreen_surface(&mut direct_context, dim)?;
     let f = filtered.canvas();
     f.clear(Color::TRANSPARENT);
     let mut paint = Paint::default();
@@ -568,45 +592,74 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     ui.scene.search_rect = Some(rect);
     let cancel = Action::Run("ui.cancelSearch", Value::Null);
     if idle {
-        crate::glass::plate(ui, trailing, [0.; 4], !ui.p.dark);
-        crate::components::icon_button(ui, trailing, "close", 20., ui.p.ink, cancel);
+        // Keep the glass plate out of any enclosing SaveLayer so its GPU
+        // Backdrop samples the real blurred background instead of an empty
+        // offscreen layer, while still fading and scaling in lockstep.
+        crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
+            crate::glass::plate(
+                ui,
+                trailing,
+                [0.; 4],
+                !ui.p.dark,
+                Some(ui.scene.search_chrome_alpha),
+            );
+            crate::controls::layer(ui, None, Some(ui.scene.search_chrome_alpha), true, |ui| {
+                crate::components::icon_button(ui, trailing, "close", 20., ui.p.ink, cancel);
+            });
+        });
     } else {
-        crate::components::icon_button(
+        crate::controls::layer(
             ui,
-            leading.with_offset((-6., 0.)),
-            "back",
-            20.,
-            ui.p.ink,
-            cancel,
+            Some(ui.scene.search_chrome_shift),
+            Some(ui.scene.search_chrome_alpha),
+            true,
+            |ui| {
+                crate::components::icon_button(
+                    ui,
+                    leading.with_offset((-6., 0.)),
+                    "back",
+                    20.,
+                    ui.p.ink,
+                    cancel,
+                );
+            },
         );
     }
     ui.search_input(input_x, field_y, input_w, field_h);
     let mut bottom = field_y + field_h;
-    crate::controls::layer(ui, Some(ui.scene.search_body_shift), None, true, |ui| {
-        if let Some(preview) = &preview {
-            bottom += 12.;
-            bottom += quick_jump(
-                ui,
-                preview,
-                link_page.then_some(page),
-                field_x,
-                bottom,
-                field_w,
-            );
-        }
-        if idle {
-            if draft.is_empty() && preview.is_none() {
-                bottom += discovery(ui, page, field_x, bottom, field_w);
+    crate::controls::layer(
+        ui,
+        Some(ui.scene.search_body_shift),
+        Some(ui.scene.search_body_alpha),
+        true,
+        |ui| {
+            if let Some(preview) = &preview {
+                bottom += 12.;
+                bottom += quick_jump(
+                    ui,
+                    preview,
+                    link_page.then_some(page),
+                    field_x,
+                    bottom,
+                    field_w,
+                );
             }
-        } else {
-            bottom += 8.;
-            bottom += tabs(ui, query, active, x, bottom, w) + 12.;
-            bottom += results(ui, page, query, active, x, bottom, w);
-        }
-        if preview.is_none() && !draft.is_empty() && ui.editing {
-            bottom = bottom.max(suggestions(ui, field_x, field_y + field_h + 12., field_w));
-        }
-    });
+            if idle {
+                if draft.is_empty() && preview.is_none() {
+                    bottom += discovery(ui, page, field_x, bottom, field_w);
+                }
+            } else {
+                bottom += 8.;
+                bottom += tabs(ui, query, active, x, bottom, w) + 12.;
+                crate::tabs::route_body(ui, "search", |ui| {
+                    bottom += results(ui, page, query, active, x, bottom, w);
+                });
+            }
+            if preview.is_none() && !draft.is_empty() && ui.editing {
+                bottom = bottom.max(suggestions(ui, field_x, field_y + field_h + 12., field_w));
+            }
+        },
+    );
     bottom - y + GAP
 }
 
@@ -627,14 +680,6 @@ fn touch(ui: &Ui<'_>) -> bool {
             .unwrap_or(cfg!(target_os = "android"))
 }
 
-fn surface3(ui: &Ui<'_>) -> Color {
-    if ui.p.dark {
-        Color::from_rgb(39, 41, 50)
-    } else {
-        ui.p.surface
-    }
-}
-
 fn live_color(ui: &Ui<'_>) -> Color {
     if ui.p.dark {
         Color::from_rgb(251, 90, 122)
@@ -643,52 +688,8 @@ fn live_color(ui: &Ui<'_>) -> Color {
     }
 }
 
-fn shadow(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, dropdown: bool) {
-    let ink = if ui.p.dark {
-        Color::BLACK
-    } else {
-        Color::from_rgb(15, 23, 42)
-    };
-    let layers: &[(f32, f32, u8)] = match (ui.p.dark, dropdown) {
-        (false, false) => &[(1., 1.5, 10), (1., 0.5, 5)],
-        (true, false) => &[(1., 1., 71)],
-        (false, true) => &[(8., 12., 20), (2., 3., 10)],
-        (true, true) => &[(8., 12., 112), (1., 1., 71)],
-    };
-    let outset = if dropdown { 44. } else { 6. };
-    #[cfg(target_os = "android")]
-    let ui_dark = ui.p.dark;
-    ui.paint(
-        x - outset,
-        y - outset,
-        w + outset * 2.,
-        h + outset * 2.,
-        |canvas| {
-            #[cfg(target_os = "android")]
-            if !dropdown
-                && crate::ui::panel_shadow(
-                    canvas,
-                    Rect::from_xywh(outset, outset + 1., w, h),
-                    r,
-                    ui_dark,
-                )
-            {
-                return;
-            }
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true);
-            for &(dy, sigma, alpha) in layers {
-                paint
-                    .set_color(ink.with_a(alpha))
-                    .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, true));
-                canvas.draw_round_rect(Rect::from_xywh(outset, outset + dy, w, h), r, r, &paint);
-            }
-        },
-    );
-}
-
 fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32) {
-    shadow(ui, x, y, w, h, r, false);
+    crate::components::panel_shadow(ui, x, y, w, h, r, false);
     ui.rect(x, y, w, h, r, ui.p.surface);
     ui.border(x, y, w, h, r, ui.p.line);
 }
@@ -696,7 +697,7 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32) {
 fn result_panel(ui: &mut Ui<'_>, bounds: Rect) {
     let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
     if ui.hovered(x, y, w, h) {
-        shadow(ui, x, y, w, h, 12., false);
+        crate::components::panel_shadow(ui, x, y, w, h, 12., false);
         ui.rect(x, y, w, h, 12., ui.p.hover);
         ui.border(x, y, w, h, 12., ui.p.strong);
     } else {
@@ -733,21 +734,11 @@ impl Pill {
         }
     }
 
-    fn draw(&self, ui: &mut Ui<'_>, bounds: Rect, tab: bool) {
+    fn draw_label(&self, ui: &mut Ui<'_>, bounds: Rect) {
         let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
         let p = ui.p;
-        if self.selected {
-            if tab && !p.dark {
-                panel(ui, x, y, w, h, h / 2.);
-            } else {
-                let color = if !tab && p.dark { surface3(ui) } else { p.soft };
-                ui.rect(x, y, w, h, h / 2., color);
-                if p.dark {
-                    ui.border(x, y, w, h, h / 2., p.line);
-                }
-            }
-        } else if ui.hovered(x, y, w, h) {
-            ui.rect(x, y, w, h, h / 2., if tab { p.soft } else { p.hover });
+        if !self.selected && ui.hovered(x, y, w, h) {
+            crate::components::pill(ui, bounds, p.hover, None);
             Caption::inline(ui, self.label, self.font, p.ink).align(ui, bounds, true);
             return;
         }
@@ -803,25 +794,6 @@ fn tabs(ui: &mut Ui<'_>, query: &str, active: &str, x: f32, y: f32, w: f32) -> f
     44.
 }
 
-fn fade(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, left: bool) {
-    let color = ui.p.surface;
-    ui.paint(x, y, w, h, |canvas| {
-        let stops = [color.into(), color.with_a(0).into()];
-        let colors = gradient::Colors::new_evenly_spaced(&stops, TileMode::Clamp, None);
-        let grad = gradient::Gradient::new(colors, gradient::Interpolation::default());
-        let points = if left {
-            ((0., 0.), (w, 0.))
-        } else {
-            ((w, 0.), (0., 0.))
-        };
-        if let Some(shader) = gradient::shaders::linear_gradient(points, &grad, None) {
-            let mut paint = Paint::default();
-            paint.set_shader(shader);
-            canvas.draw_rect(Rect::from_wh(w, h), &paint);
-        }
-    });
-}
-
 fn scroll_target(left: f32, width: f32, total: f32, view: f32) -> f32 {
     if left <= 0. || total <= view {
         return 0.;
@@ -835,6 +807,57 @@ fn scroll_target(left: f32, width: f32, total: f32, view: f32) -> f32 {
         .round()
 }
 
+fn rail_capsule(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    track_w: f32,
+    h: f32,
+    at: [f32; 2],
+    bg: Color,
+    border: Option<Color>,
+    slot: Option<Slot<[f32; 2]>>,
+) {
+    let Some(slot) = slot else {
+        crate::components::pill(ui, Rect::from_xywh(x + at[0], y, at[1], h), bg, border);
+        return;
+    };
+    let shape = Reactive::dynamic([slot.into()], move |ctx| {
+        let [left, width] = *ctx.read(slot)?;
+        let r = h.min(width) * 0.5;
+        Ok(NodeShape::RRect(skia_safe::RRect::new_rect_xy(
+            Rect::from_xywh(left, 0., width.max(1.), h),
+            r,
+            r,
+        )))
+    });
+    let mut content = vec![DrawOp::Shape {
+        geometry: None,
+        paint: Reactive::Static(crate::scene::fill(bg)),
+        bounds: BoundsPolicy::Auto,
+    }];
+    if let Some(color) = border {
+        let mut stroke = crate::scene::fill(color);
+        stroke.set_stroke(true).set_stroke_width(1.);
+        content.push(DrawOp::Shape {
+            geometry: None,
+            paint: Reactive::Static(stroke),
+            bounds: BoundsPolicy::Auto,
+        });
+    }
+    ui.scene.add(
+        ui.engine,
+        ui.parent,
+        Rect::from_xywh(x, y, track_w, h),
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            shape,
+            content,
+            ..Default::default()
+        },
+    );
+}
+
 fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
     let w = bounds.width();
     let h = bounds.height();
@@ -844,12 +867,13 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
     let selected = filter.selected(&ui.route.params);
     let mut entries = Vec::with_capacity(filter.options.len());
     let (mut total, mut active_left, mut active_width) = (0., 0., 0.);
+    let min_w = if touch(ui) { 44. } else { 0. };
     for &(id, label) in filter.options {
         if filter.key == "userType" && id == "2" && selected != "2" {
             continue;
         }
         let pill = Pill::new(ui, label, id == selected, 12.8, 1.5);
-        let width = pill.caption.width + 24.;
+        let width = (pill.caption.width + 24.).max(min_w);
         if pill.selected {
             active_left = total;
             active_width = width;
@@ -857,15 +881,38 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
         entries.push((id, pill, total, width));
         total += width + 4.;
     }
-    total -= 4.;
+    total = (total - 4.).max(0.);
+    let p = ui.p;
+    let bg = if p.dark { p.surface_elevated } else { p.soft };
+    let border = p.dark.then_some(p.line);
     let draw = |ui: &mut Ui<'_>, x: f32, y: f32| {
+        if active_width > 0. {
+            let slot = ui.scene.tab_line.select(
+                ui.engine,
+                filter.rail,
+                total,
+                [active_left, active_width],
+                ui.scene.reduced,
+            );
+            rail_capsule(
+                ui,
+                x,
+                y,
+                total,
+                h,
+                [active_left, active_width],
+                bg,
+                border,
+                slot,
+            );
+        }
         for (id, pill, offset, width) in entries {
             let left = x + offset;
-            pill.draw(ui, Rect::from_xywh(left, y, width, h), false);
-            if !pill.selected {
-                let action = change_filter(ui.route, query, Some((filter, id)));
-                ui.hit(left, y, width, h, action);
-            }
+            let rect = Rect::from_xywh(left, y, width, h);
+            pill.draw_label(ui, rect);
+            let item = crate::tabs::TabItem::new(rect, pill.selected);
+            let action = change_filter(ui.route, query, Some((filter, id)));
+            item.hit(ui, || action);
         }
         total
     };
@@ -882,10 +929,18 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
     let right = offset + w < total - 1.;
     let fade_w = w.min(if left && right { 20. } else { 24. });
     if left {
-        fade(ui, bounds.left, bounds.top, fade_w, h, true);
+        crate::components::fade_edge(ui, bounds.left, bounds.top, fade_w, h, p.surface, true);
     }
     if right {
-        fade(ui, bounds.right - fade_w, bounds.top, fade_w, h, false);
+        crate::components::fade_edge(
+            ui,
+            bounds.right - fade_w,
+            bounds.top,
+            fade_w,
+            h,
+            p.surface,
+            false,
+        );
     }
 }
 
@@ -903,17 +958,11 @@ fn filter_panel(
     let mobile = ui.w <= 600.;
     let px = layout_px(if mobile { 11.2 } else { 13.6 }) + 1.;
     let py = layout_px(if mobile { 9.6 } else { 10.4 }) + 1.;
-    let row_h = if user && touch(ui) {
-        44.
-    } else if mobile {
-        36.
-    } else {
-        32.
-    };
+    let row_h = if touch(ui) { 44. } else { 32. };
     let gap = layout_px(7.2);
     let label_gap = layout_px(10.4);
     let wrap = reset && ui.w <= if user { 420. } else { 480. };
-    let reset_h = if user && touch(ui) { 44. } else { 32. };
+    let reset_h = if touch(ui) { 44. } else { 32. };
     let reset_pad = layout_px(9.6);
     let reset_icon = layout_px(13.12);
     let reset_text = reset.then(|| Caption::inline(ui, "重置筛选", (12.16, 1.25, 500), ui.p.muted));
@@ -979,16 +1028,8 @@ fn filter_panel(
     h
 }
 
-// Additional 24-unit Lucide glyphs used only on this page. See icons.rs for
-// the @lucide/vue 1.41.0 and Feather license notices.
-enum Mark {
-    Direct,
-    Link,
-    Film,
-    Follow(bool),
-}
-
-fn mark(ui: &mut Ui<'_>, kind: Mark, x: f32, y: f32, size: f32, color: Color) {
+// Direct arrow glyph specific to quick-jump preview. Other icons live in icons.rs.
+fn direct_mark(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
     ui.paint(x, y, size, size, |canvas| {
         canvas.save();
         canvas.scale((size / 24., size / 24.));
@@ -1000,23 +1041,10 @@ fn mark(ui: &mut Ui<'_>, kind: Mark, x: f32, y: f32, size: f32, color: Color) {
             .set_stroke_width(1.5)
             .set_stroke_cap(PaintCap::Round)
             .set_stroke_join(PaintJoin::Round);
-        let data = match kind {
-            Mark::Direct => "M7 7h10v10 M7 17 17 7",
-            Mark::Link => "M9 17H7A5 5 0 0 1 7 7h2 M15 7h2a5 5 0 1 1 0 10h-2 M8 12h8",
-            Mark::Film => {
-                canvas.draw_round_rect(Rect::from_xywh(3., 3., 18., 18.), 2., 2., &paint);
-                "M7 3v18 M3 7.5h4 M3 12h18 M3 16.5h4 M17 3v18 M17 7.5h4 M17 16.5h4"
-            }
-            Mark::Follow(following) => {
-                canvas.draw_circle((9., 7.), 4., &paint);
-                if following {
-                    "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M16 11l2 2 4-4"
-                } else {
-                    "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M19 8v6 M22 11h-6"
-                }
-            }
-        };
-        canvas.draw_path(&Path::from_svg(data).expect("static search icon"), &paint);
+        canvas.draw_path(
+            &Path::from_svg("M7 7h10v10 M7 17 17 7").expect("static search icon"),
+            &paint,
+        );
         canvas.restore();
     });
 }
@@ -1066,10 +1094,10 @@ fn quick_jump(
     let hint_x = x + w - 15.4 - hint_w;
     panel(ui, x, y, w, 44., 12.);
     match jump.kind {
-        JumpKind::Video => mark(ui, Mark::Direct, x + 15.4, y + 14.4, 15.2, p.accent),
+        JumpKind::Video => direct_mark(ui, x + 15.4, y + 14.4, 15.2, p.accent),
         JumpKind::Live => ui.icon("live", x + 15.4, y + 14.4, 15.2, p.secondary),
         JumpKind::Short if busy => spinner(ui, x + 15.4, y + 15., 14., p.muted),
-        JumpKind::Short => mark(ui, Mark::Link, x + 15.4, y + 14.4, 15.2, p.secondary),
+        JumpKind::Short => ui.icon("link", x + 15.4, y + 14.4, 15.2, p.secondary),
     }
     line(
         ui,
@@ -1157,7 +1185,7 @@ fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
         .min(values.len() - count);
     let height = (14. + pitch * values.len() as f32 - layout_px(2.4)).min(max_h);
     let p = ui.p;
-    shadow(ui, x, y, w, height, 20., true);
+    crate::components::panel_shadow(ui, x, y, w, height, 20., true);
     ui.rect(x, y, w, height, 20., p.surface);
     ui.hit(
         x,
@@ -1216,7 +1244,7 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         bottom += 12.;
         let count = history.len().min(if mobile { 4 } else { 6 });
         let h = 46. + count as f32 * 48.;
-        shadow(ui, x, bottom, w, h, 20., true);
+        crate::components::panel_shadow(ui, x, bottom, w, h, 20., true);
         ui.rect(x, bottom, w, h, 20., p.surface);
         ui.text(
             "搜索历史",
@@ -1422,24 +1450,41 @@ fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f
         .iter()
         .any(|row| row.selected(&ui.route.params) != row.options[0].0);
     let mut top = y;
-    if !rows.is_empty() && ui.route.params["filterOpen"] == true {
+    let filter_open = !rows.is_empty() && ui.route.params["filterOpen"] == true;
+    crate::components::disclosure(ui, "search.filters", filter_open, |ui| {
         top += filter_panel(ui, query, active, reset, x, top, w) + gap;
-    }
+    });
     let p = ui.p;
-    if ui.loading {
+    let entries = (active != "video").then(|| result_items(page, active));
+    let has_loaded = if active == "video" {
+        page.blocks
+            .iter()
+            .any(|block| matches!(block, Block::Grid(cards) if !cards.is_empty()))
+    } else {
+        entries.as_ref().is_some_and(|list| !list.is_empty())
+    };
+    // Render the status row consistently during loading and when results are
+    // present so the result grid never jumps upward by 37.6 dp on load.
+    if ui.loading || has_loaded {
         let label = status(active, number(&page.extra["total"]), ui.loading);
-        let inset = layout_px(3.2);
-        line(
-            ui,
-            &label,
-            Rect::from_xywh(x + inset, top, w - 2. * inset, line_height(12.48, 1.5)),
-            (12.48, 1.5, 400),
-            p.muted,
-        );
+        if !label.is_empty() {
+            let inset = layout_px(3.2);
+            line(
+                ui,
+                &label,
+                Rect::from_xywh(x + inset, top, w - 2. * inset, line_height(12.48, 1.5)),
+                (12.48, 1.5, 400),
+                p.muted,
+            );
+        }
         top += 24. + gap;
     }
     let has_results = if active == "video" {
-        let row_gap = if ui.w <= 600. { 16. } else { 24. };
+        let row_gap = if ui.w <= crate::chrome::NARROW {
+            20.
+        } else {
+            24.
+        };
         let mut grids = page
             .blocks
             .iter()
@@ -1472,8 +1517,8 @@ fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f
         }
         first.is_some()
     } else {
-        let entries = result_items(page, active);
-        top += card_grid(ui, &entries, active, x, top, w);
+        let entries = entries.as_deref().unwrap_or_default();
+        top += card_grid(ui, entries, active, x, top, w);
         !entries.is_empty()
     };
     // A fully blocked response can still have another page. Leave the sentinel
@@ -1619,42 +1664,117 @@ fn card_grid(ui: &mut Ui<'_>, entries: &[Item<'_>], kind: &str, x: f32, y: f32, 
 
 fn placeholder(ui: &mut Ui<'_>, kind: &str, x: f32, y: f32, w: f32) -> f32 {
     let p = ui.p;
-    let (left, top, width, count, height) = match kind {
+    match kind {
         "user" => {
-            let h = 48. + 2. * 16.2;
-            ui.rect(x, y, w, h, 12., p.surface);
-            ui.border(x, y, w, h, 12., p.line);
-            ui.rect(x + 17.8, y + 16.2, 48., 48., 24., p.soft);
-            (x + 79.4, y + (h - 36.) / 2., w - 97.2, 2, h)
-        }
-        "live" if ui.w <= 600. => {
-            ui.rect(x, y, 120., 67.5, 12., p.soft);
-            (x + 132., y, w - 132., 2, 67.5)
+            let small = ui.w <= 420.;
+            let (avatar, gap, px, py, btn_w) = if small {
+                (
+                    layout_px(42.4),
+                    layout_px(11.2),
+                    layout_px(14.6),
+                    layout_px(14.6),
+                    layout_px(69.6),
+                )
+            } else {
+                (48., layout_px(14.4), layout_px(17.8), layout_px(16.2), 76.)
+            };
+            let name_h = line_height(14.72, 1.5);
+            let bio_h = line_height(12.48, 1.45);
+            let stats_h = line_height(11.84, 1.5);
+            let bio_y = y + py + name_h + layout_px(3.2);
+            let stats_y = bio_y + bio_h + layout_px(3.2);
+            let h = stats_y + stats_h + py - y;
+            if !ui.visible_band(y, h) {
+                return h;
+            }
+            panel(ui, x, y, w, h, 12.);
+            let avatar_y = y + layout_px((h - avatar) / 2.);
+            ui.rect(x + px, avatar_y, avatar, avatar, avatar * 0.5, p.soft);
+            let btn_h = if ui.w <= 600. { 40. } else { 36. };
+            let btn_x = x + w - px - btn_w;
+            let btn_y = y + layout_px((h - btn_h) / 2.);
+            ui.rect(btn_x, btn_y, btn_w, btn_h, btn_h * 0.5, p.soft);
+            let left = x + px + avatar + gap;
+            let width = (btn_x - gap - left).max(0.);
+            ui.rect(left, y + py + 4., width * 0.55, 13.5, 6., p.soft);
+            ui.rect(left, bio_y + 3., width * 0.9, 12., 6., p.soft);
+            ui.rect(left, stats_y + 3., width * 0.48, 11., 5.5, p.soft);
+            h
         }
         "live" => {
-            let poster = w * 9. / 16.;
-            ui.rect(x, y, w, poster, 12., p.soft);
-            (x, y + poster + 10., w, 2, poster + 46.)
+            let mobile = ui.w <= 600.;
+            let (cover_w, gap, radius) = if ui.w <= 360. {
+                (104., 10., 10.)
+            } else if mobile {
+                (120., 12., 10.)
+            } else {
+                (w, 10., 12.)
+            };
+            let cover_h = layout_px(cover_w * 9. / 16.);
+            let title_h = line_height(14., 1.45) * 2.;
+            let anchor_h = line_height(13., 1.5);
+            let status_h = line_height(12., 1.4);
+            let text_h = title_h + 4. + anchor_h + 4. + status_h;
+            let h = if mobile {
+                cover_h.max(text_h)
+            } else {
+                cover_h + gap + text_h
+            };
+            if !ui.visible_band(y, h) {
+                return h;
+            }
+            ui.rect(x, y, cover_w, cover_h, radius, p.soft);
+            let left = if mobile { x + cover_w + gap } else { x };
+            let width = (x + w - left).max(0.);
+            let top = if mobile { y } else { y + cover_h + gap };
+            ui.rect(left, top + 3., width, 13., 6., p.soft);
+            ui.rect(
+                left,
+                top + line_height(14., 1.45) + 3.,
+                width * 0.72,
+                13.,
+                6.,
+                p.soft,
+            );
+            let anchor_y = top + title_h + 4.;
+            ui.rect(
+                left,
+                anchor_y + layout_px((anchor_h - 18.) / 2.),
+                18.,
+                18.,
+                9.,
+                p.soft,
+            );
+            ui.rect(
+                left + 24.,
+                anchor_y + 3.5,
+                (width - 24.).max(0.) * 0.55,
+                12.,
+                6.,
+                p.soft,
+            );
+            let status_y = anchor_y + anchor_h + 4.;
+            ui.rect(left, status_y + 2.5, width * 0.45, 11.5, 5.5, p.soft);
+            h
         }
         _ => {
             let (pad, poster, gap) = poster_dims(ui.w);
             let h = pad * 2. + poster * 4. / 3.;
+            if !ui.visible_band(y, h) {
+                return h;
+            }
             panel(ui, x, y, w, h, 12.);
             ui.rect(x + pad, y + pad, poster, poster * 4. / 3., 10., p.soft);
-            (
-                x + pad + poster + gap,
-                y + pad + 2.4,
-                w - 2. * pad - poster - gap,
-                3,
-                h,
-            )
+            let left = x + pad + poster + gap;
+            let top = y + pad + 2.4;
+            let width = (w - 2. * pad - poster - gap).max(0.);
+            for i in 0..3 {
+                let length = if i == 2 { width * 0.65 } else { width };
+                ui.rect(left, top + i as f32 * 23.2, length, 12.8, 6., p.soft);
+            }
+            h
         }
-    };
-    for i in 0..count {
-        let length = if i + 1 == count { width * 0.65 } else { width };
-        ui.rect(left, top + i as f32 * 23.2, length, 12.8, 6., p.soft);
     }
-    height
 }
 
 fn count(value: &Value) -> String {
@@ -1820,7 +1940,13 @@ fn user_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
     if pending {
         spinner(ui, icon_x, icon_y, icon, color);
     } else {
-        mark(ui, Mark::Follow(following), icon_x, icon_y, icon, color);
+        ui.icon(
+            if following { "user-check" } else { "user-plus" },
+            icon_x,
+            icon_y,
+            icon,
+            color,
+        );
     }
     label.align(
         ui,
@@ -2096,9 +2222,8 @@ impl Pgc {
         let url = s(&dto["coverResourceId"]);
         if ui.image_failed(url) {
             ui.rect(x, y, poster, poster_h, 10., p.soft);
-            mark(
-                ui,
-                Mark::Film,
+            ui.icon(
+                "film",
                 x + (poster - 24.) / 2.,
                 y + (poster_h - 24.) / 2.,
                 24.,
@@ -2192,7 +2317,7 @@ fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
     if !ui.image_failed(avatar) {
         let ty = top + layout_px((anchor_h - 18.) / 2.);
         ui.rect(left, ty, 18., 18., 9., p.soft);
-        ui.image_layer(avatar, left + 1., ty + 1., 16., 16., 8.);
+        ui.avatar_image(avatar, left + 1., ty + 1., 16., 16., 8.);
         ui.border(left, ty, 18., 18., 9., p.line);
         anchor_x += 24.;
     }
@@ -2481,5 +2606,56 @@ mod tests {
         assert_eq!(pgc_meta(&pgc), "番剧 · 2023 · 日本 · 奇幻/冒险");
         assert_eq!(year(0), "");
         assert_eq!(year(u64::MAX), "");
+    }
+
+    #[test]
+    fn search_params_preserves_filter_open_and_marks_same_query_skip_history() {
+        let route = Route::new(
+            "search",
+            json!({"query":"现场", "tab":"video", "filterOpen":true}),
+        );
+        let filtered = replace(change_filter(&route, "现场", Some((&VIDEOS[0], "click"))));
+        assert_eq!(filtered.params["filterOpen"], true);
+        assert_eq!(filtered.params["order"], "click");
+        assert_eq!(filtered.params["_skipHistory"], true);
+        let switched = replace(keyword(&filtered, "现场", "user"));
+        assert_eq!(switched.params["filterOpen"], true);
+        assert_eq!(switched.params["_skipHistory"], true);
+        let fresh = replace(keyword(&filtered, "新关键词", "video"));
+        assert_eq!(fresh.params["filterOpen"], true);
+        assert_eq!(fresh.params["_skipHistory"], false);
+        let closed = Route::new("search", json!({"query":"现场", "tab":"video"}));
+        let unchanged = replace(change_filter(&closed, "现场", Some((&VIDEOS[1], "2"))));
+        assert!(unchanged.params["filterOpen"].is_null());
+    }
+
+    #[test]
+    fn body_transform_animates_both_upward_and_downward_flights() {
+        let top = Rect::from_xywh(60., 16., 596., 48.);
+        let idle = Rect::from_xywh(16., 200., 596., 52.);
+        // Downward flight (results -> idle): negative translation approaching 0.
+        let mut prev_y = f32::NEG_INFINITY;
+        for frame in 0..=10 {
+            let t = crate::chrome::ease(frame as f32 * 16.);
+            let current = transform(top, idle, t).map_rect(idle).0;
+            let m = body_transform(top, current, idle, t);
+            let ty = m.map_point((0., 0.)).y;
+            let body_top = m.map_point((idle.left, idle.bottom + 8.)).y;
+            assert!(body_top >= current.bottom + 7.99);
+            if frame < 10 {
+                assert!(
+                    ty < 0.,
+                    "downward flight must translate upward from dest at frame {frame}, got {ty}"
+                );
+            } else {
+                assert!(ty.abs() < 0.01);
+            }
+            assert!(ty >= prev_y - 0.01);
+            prev_y = ty;
+        }
+        // Upward flight (idle -> results): positive translation approaching 0.
+        let mid = transform(idle, top, 0.5).map_rect(top).0;
+        let ty = body_transform(idle, mid, top, 0.5).map_point((0., 0.)).y;
+        assert!(ty > 0.);
     }
 }

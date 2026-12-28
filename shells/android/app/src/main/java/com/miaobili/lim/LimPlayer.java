@@ -6,8 +6,11 @@ import android.graphics.Color;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.TextureView;
 import android.widget.FrameLayout;
 
@@ -48,25 +51,65 @@ import java.nio.file.Files;
 import java.util.Arrays;
 
 /**
- * Activity-thread Media3 endpoint for Rust playback. The host supplies loopback
- * URLs. LIM draws the cover and controls above this non-interactive underlay.
+ * Activity-thread Media3 endpoint.
+ *
+ * Supports two output modes:
+ * 1. Main app mode ({@link #LimPlayer(Context, SnapshotListener)}): zero TextureView / FrameLayout;
+ *    decodes to the GL-owned external {@link Surface} from {@link VideoGlImporter}, pushes clock
+ *    snapshots + streamInfo asynchronously, and forwards MbxVideo color matrices to GL.
+ * 2. Lab/probe mode ({@link #LimPlayer(Context, FrameLayout)}): retains TextureView + PauseBackdrop
+ *    so MbxFrameProbe and MbxPlaybackTestActivity keep working unchanged.
  */
 @UnstableApi
 final class LimPlayer implements Player.Listener {
+    // nativeMediaSnapshot flags bit definitions (INTERFACE_CONTRACT.md §2.4).
+    static final int FLAG_PLAYING = 1 << 0;
+    static final int FLAG_PAUSED = 1 << 1;
+    static final int FLAG_BUFFERING = 1 << 2;
+    static final int FLAG_ENDED = 1 << 3;
+    static final int FLAG_VIDEO_READY = 1 << 4;
+    static final int FLAG_AUDIO_ONLY = 1 << 5;
+    static final int FLAG_LIVE = 1 << 6;
+    static final int FLAG_UNSUPPORTED_TRACK = 1 << 7;
+
+    private static final long HEARTBEAT_MS = 500L;
+    private static final long LIVE_INFO_INTERVAL_MS = 3_000L;
+
+    interface SnapshotListener {
+        void onPlayerSnapshot(long epoch, long basePosMs, long baseElapsedMs, long durationMs,
+                              float speed, int flags, int errorCode, int videoW, int videoH,
+                              String streamInfoJson);
+        void onVideoSizeChanged(int width, int height);
+        void onVideoColorMatrix(float[] matrix20OrNull);
+    }
+
     private final Context context;
     private final boolean traceFrames;
     private VodTrace vodTrace;
     private final FrameLayout container;
+    private final SnapshotListener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private final DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory();
     private final long[] state = new long[8];
     private final SceneProcessor effects = new SceneProcessor();
     private final StemMixer stems;
 
+    // Field name "player" is retained for MbxFrameProbe compatibility.
     private ExoPlayer player;
     private TextureView texture;
     final MbxVideo video;
     final MbxFrameHost frames;
     private SurfaceTexture renderedTexture;
+    private Surface externalSurface;
+    private int externalSurfaceGen;
+    private boolean renderedExternalFrame;
+    private boolean hasVideoTrackUrl;
+    private long currentEpoch;
+    private int lastVideoW, lastVideoH;
+    private long lastStreamInfoAtMs;
+    private boolean heartbeatScheduled;
+    private boolean released;
+
     private int x, y, width, height;
     private float aspect;
     private String aspectMode = "fit";
@@ -78,6 +121,7 @@ final class LimPlayer implements Player.Listener {
     private boolean unsupportedTrack;
     private long bufferingSince;
 
+    /** Legacy TextureView mode retained for MbxFrameProbe / MbxPlaybackTestActivity. */
     LimPlayer(Context context, FrameLayout container) {
         traceFrames = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
                 && new File(context.getFilesDir(), "trace-frames").isFile();
@@ -86,7 +130,92 @@ final class LimPlayer implements Player.Listener {
         frames = new MbxFrameHost(context);
         this.context = context.getApplicationContext();
         this.container = container;
+        this.listener = null;
         container.setBackgroundColor(Color.BLACK);
+    }
+
+    /** Main application mode: zero TextureView, renders into GL-owned external Surface. */
+    LimPlayer(Context context, SnapshotListener listener) {
+        traceFrames = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && new File(context.getFilesDir(), "trace-frames").isFile();
+        stems = new StemMixer(traceFrames);
+        video = new MbxVideo(context);
+        frames = new MbxFrameHost(context);
+        this.context = context.getApplicationContext();
+        this.container = null;
+        this.listener = listener;
+        video.attachMatrixSink(matrix -> {
+            if (!released && this.listener != null) {
+                this.listener.onVideoColorMatrix(matrix);
+            }
+        });
+    }
+
+    void setDisplayRefreshRate(float hz) {
+        if (hz > 0f && Float.isFinite(hz)) {
+            frames.refreshHz = hz;
+        }
+    }
+
+    boolean isActive() {
+        return !released && player != null && currentEpoch != 0L
+                && hasActiveMedia() && player.getPlaybackState() != Player.STATE_ENDED;
+    }
+
+    private boolean hasActiveMedia() {
+        return player != null && (player.getMediaItemCount() != 0
+                || player.getPlaybackState() != Player.STATE_IDLE);
+    }
+
+    private void notifyCachedVideoSize() {
+        if (listener == null || released) return;
+        int w = lastVideoW;
+        int h = lastVideoH;
+        if ((w <= 0 || h <= 0) && player != null) {
+            VideoSize vs = player.getVideoSize();
+            if (vs.width > 0 && vs.height > 0) {
+                w = vs.width;
+                h = vs.height;
+                lastVideoW = w;
+                lastVideoH = h;
+            }
+        }
+        if (w > 0 && h > 0) {
+            listener.onVideoSizeChanged(w, h);
+        }
+    }
+
+    /** Attaches the GL-owned Surface created by VideoGlImporter on onSurfaceCreated(). */
+    void attachVideoSurface(Surface surface, int surfaceGen) {
+        if (released || container != null) return;
+        if (surfaceGen <= externalSurfaceGen) return;
+        externalSurfaceGen = surfaceGen;
+        if (surface == null || !surface.isValid()) {
+            clearVideoSurfaceInternal();
+            return;
+        }
+        externalSurface = surface;
+        renderedExternalFrame = false;
+        if (!background && player != null && !audioOnly && hasActiveMedia()) {
+            notifyCachedVideoSize();
+            player.setVideoSurface(surface);
+            video.setVideoActive(hasVideoTrackUrl);
+            updateFrameOutput();
+        }
+    }
+
+    void clearVideoSurface() {
+        if (container != null) return;
+        clearVideoSurfaceInternal();
+    }
+
+    private void clearVideoSurfaceInternal() {
+        externalSurface = null;
+        renderedExternalFrame = false;
+        frames.allowed = false;
+        if (player != null) {
+            player.clearVideoSurface();
+        }
     }
 
     // Only the opt-in debug trace receives elapsed times. Never log a URI,
@@ -127,8 +256,7 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
-    // Physical pixels in the same coordinate space as LimView. A resize, including
-    // fullscreen, only moves the existing texture and never resets the decoder.
+    // Legacy TextureView layout helpers (used only when container != null).
     void setRect(int x, int y, int width, int height) {
         if (this.x == x && this.y == y && this.width == width && this.height == height) {
             return;
@@ -147,7 +275,6 @@ final class LimPlayer implements Player.Listener {
         layoutVideo();
     }
 
-    // Share the aspect and crop calculation between the video and pause lens.
     private final Point displaySize = new Point();
 
     private void contentSize(int width, int height, Point out) {
@@ -166,16 +293,11 @@ final class LimPlayer implements Player.Listener {
 
     private void layoutVideo() {
         if (texture == null) return;
-        // A fully clipped TextureView may never create a surface. Until LIM has
-        // a rect, keep one pixel behind its opaque cover so preparation can finish.
         boolean visible = width > 0 && height > 0;
         if (visible) contentSize(width, height, displaySize);
         else displaySize.set(1, 1);
         int w = displaySize.x;
         int h = displaySize.y;
-        // Keep a single, window-sized TextureView. Animating layout params
-        // requests traversal and resizes the decoder surface on each vsync.
-        // View properties affect presentation only, leaving getBitmap intact.
         int baseWidth = Math.max(1, texture.getWidth());
         int baseHeight = Math.max(1, texture.getHeight());
         float sx = (float) w / baseWidth;
@@ -187,8 +309,6 @@ final class LimPlayer implements Player.Listener {
         texture.setTranslationX(mirror ? left + w : left);
         texture.setTranslationY(top);
         if (visible && (w > width || h > height)) {
-            // Clip bounds are in the unscaled view's local space. Round out
-            // on both edges. LIM clips the outermost fractional pixel.
             int cropX = mirror ? left + w - x - width : x - left;
             int cropY = y - top;
             texture.setClipBounds(new Rect((int) Math.floor(cropX / sx),
@@ -203,70 +323,106 @@ final class LimPlayer implements Player.Listener {
     @Override
     public void onVideoSizeChanged(VideoSize size) {
         aspect = size.height > 0 ? size.width * size.pixelWidthHeightRatio / size.height : 0;
+        if (size.width > 0 && size.height > 0) {
+            lastVideoW = size.width;
+            lastVideoH = size.height;
+            if (listener != null && !released) {
+                listener.onVideoSizeChanged(size.width, size.height);
+            }
+        }
         layoutVideo();
+        pushSnapshot(true);
     }
 
     @Override
     public void onRenderedFirstFrame() {
         pauseBackdrop.reset();
-        if (texture != null && !audioOnly) {
-            renderedTexture = texture.getSurfaceTexture();
-            if (traceFrames) {
-                long now = System.nanoTime();
-                android.util.Log.i("MiaoBiliLIM", "first_video_ns=" + now);
-                if (vodTrace != null && vodTrace.frame == 0 && renderedTexture != null) {
-                    vodTrace.frame = now;
-                    android.util.Log.i("MiaoBiliLIM", "vod_video_bytes_ns=" + vodTrace.videoBytes
-                            + " vod_audio_bytes_ns=" + vodTrace.audioBytes
-                            + " vod_tracks_ns=" + vodTrace.tracks
-                            + " vod_frame_ns=" + (now - vodTrace.start));
-                }
+        if (container != null) {
+            if (texture != null && !audioOnly) {
+                renderedTexture = texture.getSurfaceTexture();
+                logFirstFrame(renderedTexture != null);
             }
+        } else if (!audioOnly && externalSurface != null && externalSurface.isValid()) {
+            renderedExternalFrame = true;
+            logFirstFrame(true);
+            pushSnapshot(true);
+        }
+    }
+
+    private void logFirstFrame(boolean validTarget) {
+        if (!traceFrames) return;
+        long now = System.nanoTime();
+        android.util.Log.i("MiaoBiliLIM", "first_video_ns=" + now);
+        if (vodTrace != null && vodTrace.frame == 0 && validTarget) {
+            vodTrace.frame = now;
+            android.util.Log.i("MiaoBiliLIM", "vod_video_bytes_ns=" + vodTrace.videoBytes
+                    + " vod_audio_bytes_ns=" + vodTrace.audioBytes
+                    + " vod_tracks_ns=" + vodTrace.tracks
+                    + " vod_frame_ns=" + (now - vodTrace.start));
         }
     }
 
     @Override
-    public void onPlaybackStateChanged(int state) {
-        if (vodTrace != null && !vodTrace.ready && state == Player.STATE_READY) {
+    public void onPlaybackStateChanged(int playbackState) {
+        if (vodTrace != null && !vodTrace.ready && playbackState == Player.STATE_READY) {
             vodTrace.ready = true;
             android.util.Log.i("MiaoBiliLIM", "vod_ready_ns=" + (System.nanoTime() - vodTrace.start));
         }
+        pushSnapshot(playbackState == Player.STATE_READY);
+        updateHeartbeat();
+    }
+
+    @Override
+    public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+        pushSnapshot(false);
+        updateHeartbeat();
+    }
+
+    @Override
+    public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                        Player.PositionInfo newPosition, int reason) {
+        pushSnapshot(false);
     }
 
     @Override
     public void onTracksChanged(Tracks tracks) {
-        // READY with a disabled renderer should request a compatible pair
-        // instead of silently losing the soundtrack or video.
-        boolean video = tracks.containsType(C.TRACK_TYPE_VIDEO);
-        boolean audio = tracks.containsType(C.TRACK_TYPE_AUDIO);
-        if (video && vodTrace != null && vodTrace.tracks == 0) {
+        boolean videoTrack = tracks.containsType(C.TRACK_TYPE_VIDEO);
+        boolean audioTrack = tracks.containsType(C.TRACK_TYPE_AUDIO);
+        if (videoTrack && vodTrace != null && vodTrace.tracks == 0) {
             vodTrace.tracks = System.nanoTime() - vodTrace.start;
         }
-        if (listenOnly && video && !audio) {
-            // A request made during resolve must not leave a silent video
-            // with both renderers disabled when its tracks finally arrive.
+        if (listenOnly && videoTrack && !audioTrack) {
             setAudioOnly(false);
             return;
         }
-        if (audio || video) audioOnly = audio && (listenOnly || !video);
-        if (audioOnly) renderedTexture = null;
-        unsupportedTrack = (video && !listenOnly && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
-                || (audio && !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO));
+        if (audioTrack || videoTrack) audioOnly = audioTrack && (listenOnly || !videoTrack);
+        if (audioOnly) {
+            renderedTexture = null;
+            renderedExternalFrame = false;
+        }
+        unsupportedTrack = (videoTrack && !listenOnly && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
+                || (audioTrack && !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO));
+        if (container == null) {
+            video.setVideoActive(!audioOnly && hasVideoTrackUrl);
+        }
+        pushSnapshot(true);
     }
 
-    // Also called after open, since ExoPlayer retains track selection across
-    // items. Keep the audio renderer, playback position and play intent intact.
     boolean setAudioOnly(boolean enabled) {
+        if (player == null) return false;
         Tracks tracks = player.getCurrentTracks();
         boolean audio = tracks.containsType(C.TRACK_TYPE_AUDIO);
-        boolean video = tracks.containsType(C.TRACK_TYPE_VIDEO);
-        if (enabled && video && !audio) return false;
-        boolean intrinsic = texture == null || (audio && !video);
+        boolean videoTrack = tracks.containsType(C.TRACK_TYPE_VIDEO);
+        if (enabled && videoTrack && !audio) return false;
+        boolean hasVideoSource = container != null ? (texture != null) : hasVideoTrackUrl;
+        boolean intrinsic = !hasVideoSource || (audio && !videoTrack);
         if (intrinsic && !enabled) return false;
         boolean disableVideo = enabled && !intrinsic;
+        boolean changed = (audioOnly != enabled) || (listenOnly != disableVideo);
         if (audioOnly != enabled) {
             audioOnly = enabled;
             renderedTexture = null;
+            renderedExternalFrame = false;
             bufferingSince = 0;
         }
         if (listenOnly != disableVideo) {
@@ -274,6 +430,17 @@ final class LimPlayer implements Player.Listener {
             unsupportedTrack = false;
             player.setTrackSelectionParameters(player.getTrackSelectionParameters()
                     .buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disableVideo).build());
+        }
+        if (container == null) {
+            if (audioOnly) {
+                player.clearVideoSurface();
+            } else if (!background && externalSurface != null && externalSurface.isValid() && hasActiveMedia()) {
+                notifyCachedVideoSize();
+                player.setVideoSurface(externalSurface);
+            }
+            video.setVideoActive(!audioOnly && hasVideoTrackUrl);
+            updateFrameOutput();
+            if (changed) pushSnapshot(true);
         }
         return true;
     }
@@ -290,8 +457,10 @@ final class LimPlayer implements Player.Listener {
     private void updateScreen(Player current) {
         int playbackState = current.getPlaybackState();
         updateFrameOutput();
-        container.setKeepScreenOn(!background && texture != null && !audioOnly && current.getPlayWhenReady()
-                && (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY));
+        if (container != null) {
+            container.setKeepScreenOn(!background && texture != null && !audioOnly && current.getPlayWhenReady()
+                    && (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY));
+        }
     }
 
     @Override
@@ -299,46 +468,51 @@ final class LimPlayer implements Player.Listener {
         if (live && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
             player.seekToDefaultPosition();
             player.prepare();
+            return;
         }
+        pushSnapshot(false);
+        updateHeartbeat();
     }
 
-    private MediaSource mediaSource(String video, String audio, boolean hls) {
-        if (hls) return new HlsMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(video));
+    private MediaSource mediaSource(String videoUrl, String audioUrl, boolean hls) {
+        if (hls) return new HlsMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(videoUrl));
         ProgressiveMediaSource.Factory factory = vodTrace == null
-                ? new ProgressiveMediaSource.Factory(new androidx.media3.datasource.DefaultDataSource.Factory(context, http)) : vodTrace.factory(false);
-        if (video.isEmpty()) return factory.createMediaSource(MediaItem.fromUri(audio));
-        MediaSource primary = factory.createMediaSource(MediaItem.fromUri(video));
-        if (audio.isEmpty() || audio.equals(video)) return primary;
-        // Bilibili DASH returns independent indexed MP4 files. Feed both
-        // extractors to one player so seek, buffering and rate share a clock.
+                ? new ProgressiveMediaSource.Factory(new androidx.media3.datasource.DefaultDataSource.Factory(context, http))
+                : vodTrace.factory(false);
+        if (videoUrl.isEmpty()) return factory.createMediaSource(MediaItem.fromUri(audioUrl));
+        MediaSource primary = factory.createMediaSource(MediaItem.fromUri(videoUrl));
+        if (audioUrl.isEmpty() || audioUrl.equals(videoUrl)) return primary;
         if (vodTrace != null) factory = vodTrace.factory(true);
-        MediaSource sound = factory.createMediaSource(MediaItem.fromUri(audio));
+        MediaSource sound = factory.createMediaSource(MediaItem.fromUri(audioUrl));
         return new MergingMediaSource(/* adjustPeriodTimeOffsets= */ true,
                 /* clipDurations= */ true, primary, sound);
     }
 
-    // Load Media3 and construct its renderer chain once at idle. There is no
-    // media item, network request, decoder, audio focus or wake lock until open.
-    // The player and all listeners continue to live on the Activity looper.
+    // Speculative idle warm-up of ExoPlayer renderer chain.
     private final android.os.MessageQueue.IdleHandler warmAtIdle = this::warmPlayer;
+
     private boolean warmPlayer() {
-        if (!background && player == null && container.isAttachedToWindow()) {
+        boolean attached = container == null ? !released : container.isAttachedToWindow();
+        if (!background && player == null && attached) {
             try {
                 ensurePlayer();
             } catch (RuntimeException failure) {
-                // A speculative warm-up failure must not take down navigation.
                 android.util.Log.w("MiaoBiliLIM", "Media3 warm-up unavailable", failure);
             }
         }
         return false;
     }
+
     private final Runnable scheduleWarm = () -> {
-        if (!background && player == null) android.os.Looper.myQueue().addIdleHandler(warmAtIdle);
+        if (!background && !released && player == null) {
+            Looper.myQueue().addIdleHandler(warmAtIdle);
+        }
     };
 
     private void cancelWarm() {
-        container.removeCallbacks(scheduleWarm);
-        android.os.Looper.myQueue().removeIdleHandler(warmAtIdle);
+        if (container != null) container.removeCallbacks(scheduleWarm);
+        main.removeCallbacks(scheduleWarm);
+        Looper.myQueue().removeIdleHandler(warmAtIdle);
     }
 
     private void ensurePlayer() {
@@ -350,13 +524,12 @@ final class LimPlayer implements Player.Listener {
                         androidx.media3.exoplayer.mediacodec.MediaCodecSelector selector, boolean fallback,
                         android.os.Handler handler, androidx.media3.exoplayer.video.VideoRendererEventListener listener,
                         long joining, java.util.ArrayList<androidx.media3.exoplayer.Renderer> out) {
-                    out.add(new MbxFrameRenderer(ctx,getCodecAdapterFactory(),selector,joining,
-                            fallback,handler,listener,frames));
+                    out.add(new MbxFrameRenderer(ctx, getCodecAdapterFactory(), selector, joining,
+                            fallback, handler, listener, frames));
                 }
+
                 @Override
                 protected AudioSink buildAudioSink(Context ctx, boolean floatOutput, boolean trackParams) {
-                    // Keep Media3's Sonic processor, media clock mapping and speed
-                    // changes. Enabled block processors run in the selected order.
                     AudioSink sink = new DefaultAudioSink.Builder(ctx)
                             .setEnableFloatOutput(false)
                             .setEnableAudioTrackPlaybackParams(false)
@@ -375,17 +548,232 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
-    // Called only by android_playback.rs. A negative start selects the live edge.
-    void open(String video, String audio, boolean hls, long startMs,
+    // --- Asynchronous epoch-guarded API (Main app mode) ---
+
+    void openAsync(long epoch, String videoUrl, String audioUrl, boolean hls, long startMs,
+                   boolean paused, float volume, float speed, boolean audioOnlyRequested) {
+        if (released || epoch < currentEpoch) return;
+        long started = traceFrames ? System.nanoTime() : 0;
+        currentEpoch = epoch;
+        stopPlaybackOnly();
+
+        vodTrace = traceFrames && startMs >= 0 && !videoUrl.isEmpty() ? new VodTrace(started) : null;
+        ensurePlayer();
+        hasVideoTrackUrl = !videoUrl.isEmpty();
+        live = startMs < 0;
+        boolean intrinsicAudio = videoUrl.isEmpty();
+        audioOnly = intrinsicAudio || audioOnlyRequested;
+        listenOnly = audioOnlyRequested && !intrinsicAudio;
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters()
+                .buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listenOnly).build());
+
+        if (!audioOnly && !background && externalSurface != null && externalSurface.isValid()) {
+            player.setVideoSurface(externalSurface);
+        } else {
+            player.clearVideoSurface();
+        }
+        video.setVideoActive(!audioOnly && hasVideoTrackUrl);
+        updateFrameOutput();
+
+        MediaSource source = mediaSource(videoUrl, audioUrl, hls);
+        if (live) player.setMediaSource(source);
+        else player.setMediaSource(source, startMs);
+        player.setVolume(volume);
+        setSpeed(speed);
+        setPaused(paused);
+        player.prepare();
+        stems.source(live ? null : audioUrl.isEmpty() ? videoUrl : audioUrl);
+        if (traceFrames) android.util.Log.i("MiaoBiliLIM", "player_open_ns=" + (System.nanoTime() - started));
+
+        pushSnapshot(true);
+        updateHeartbeat();
+    }
+
+    void stopAsync(long epoch) {
+        if (released || epoch < currentEpoch) return;
+        currentEpoch = epoch;
+        stopPlaybackOnly();
+    }
+
+    void setPausedAsync(long epoch, boolean paused) {
+        if (released || epoch != currentEpoch || player == null) return;
+        setPaused(paused);
+        pushSnapshot(false);
+        updateHeartbeat();
+    }
+
+    void seekAsync(long epoch, long positionMs) {
+        if (released || epoch != currentEpoch || player == null) return;
+        seek(positionMs);
+        pushSnapshot(false);
+    }
+
+    void setVolumeAsync(long epoch, float volume) {
+        if (released || epoch != currentEpoch || player == null) return;
+        setVolume(volume);
+    }
+
+    void setSpeedAsync(long epoch, float speed) {
+        if (released || epoch != currentEpoch || player == null) return;
+        setSpeed(speed);
+        pushSnapshot(false);
+    }
+
+    void setAudioOnlyAsync(long epoch, boolean enabled) {
+        if (released || epoch != currentEpoch || player == null) return;
+        setAudioOnly(enabled);
+    }
+
+    private void stopPlaybackOnly() {
+        cancelHeartbeat();
+        frames.allowed = false;
+        pauseBackdrop.reset();
+        stems.source(null);
+        vodTrace = null;
+        bufferingSince = 0;
+        live = false;
+        hasVideoTrackUrl = false;
+        renderedExternalFrame = false;
+        lastVideoW = 0;
+        lastVideoH = 0;
+        lastStreamInfoAtMs = 0;
+        if (player != null) {
+            player.pause();
+            player.stop();
+            player.clearMediaItems();
+            player.clearVideoSurface();
+        }
+        frames.displayedBuffer = null;
+        unsupportedTrack = false;
+        audioOnly = false;
+        listenOnly = false;
+        aspect = 0;
+        video.setVideoActive(false);
+    }
+
+    private final Runnable heartbeat = new Runnable() {
+        @Override
+        public void run() {
+            heartbeatScheduled = false;
+            if (released || listener == null || player == null || currentEpoch == 0L || !hasActiveMedia()) {
+                return;
+            }
+            int playbackState = player.getPlaybackState();
+            boolean playbackActive = playbackState != Player.STATE_ENDED
+                    && (player.getPlayWhenReady() || playbackState == Player.STATE_BUFFERING);
+            if (playbackActive) {
+                pushSnapshot(false);
+            } else if (!background && effects.extension != null && !live) {
+                tickStems();
+            }
+            updateHeartbeat();
+        }
+    };
+
+    private void tickStems() {
+        if (released || player == null || live || !hasActiveMedia()) return;
+        ExtensionAudio ext = effects.extension;
+        if (ext == null) return;
+        long basePosMs = Math.max(0L, player.getCurrentPosition());
+        long durationMs = Math.max(0L, player.getDuration());
+        stems.tick(ext, basePosMs, durationMs, player.isPlaying(),
+                player.getPlaybackParameters().speed);
+    }
+
+    private void updateHeartbeat() {
+        if (listener == null || released) return;
+        boolean needStemTick = !background && effects.extension != null && !live;
+        boolean shouldRun = player != null && currentEpoch != 0L && hasActiveMedia()
+                && player.getPlaybackState() != Player.STATE_ENDED
+                && (player.getPlayWhenReady()
+                        || player.getPlaybackState() == Player.STATE_BUFFERING
+                        || needStemTick);
+        if (shouldRun) {
+            if (!heartbeatScheduled) {
+                heartbeatScheduled = true;
+                main.postDelayed(heartbeat, HEARTBEAT_MS);
+            }
+        } else {
+            cancelHeartbeat();
+        }
+    }
+
+    private void cancelHeartbeat() {
+        heartbeatScheduled = false;
+        main.removeCallbacks(heartbeat);
+    }
+
+    private void pushSnapshot(boolean includeStreamInfo) {
+        if (listener == null || released || player == null || currentEpoch == 0L) return;
+        int playbackState = player.getPlaybackState();
+        PlaybackException error = player.getPlayerError();
+        int code = error == null ? 0 : error.errorCode;
+        if (code == 0 && playbackState == Player.STATE_READY && unsupportedTrack) {
+            code = PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED;
+        }
+        boolean videoReady = renderedExternalFrame && !audioOnly
+                && externalSurface != null && externalSurface.isValid();
+        boolean waiting = playbackState == Player.STATE_BUFFERING
+                || (!background && playbackState == Player.STATE_READY && !videoReady && !audioOnly);
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (waiting && code == 0 && player.getPlayWhenReady()) {
+            if (bufferingSince == 0L) bufferingSince = nowElapsed;
+            if (nowElapsed - bufferingSince > (live ? 15_000L : 35_000L)) {
+                code = PlaybackException.ERROR_CODE_TIMEOUT;
+            }
+        } else {
+            bufferingSince = 0L;
+        }
+
+        long basePosMs = Math.max(0L, player.getCurrentPosition());
+        long durationMs = live ? 0L : Math.max(0L, player.getDuration());
+        float speed = player.getPlaybackParameters().speed;
+        if (effects.extension != null && !live) {
+            stems.tick(effects.extension, basePosMs, durationMs, player.isPlaying(), speed);
+        }
+
+        int flags = 0;
+        if (player.isPlaying()) flags |= FLAG_PLAYING;
+        if (!player.getPlayWhenReady()) flags |= FLAG_PAUSED;
+        if (playbackState == Player.STATE_BUFFERING) flags |= FLAG_BUFFERING;
+        if (playbackState == Player.STATE_ENDED) flags |= FLAG_ENDED;
+        if (videoReady) flags |= FLAG_VIDEO_READY;
+        if (audioOnly) flags |= FLAG_AUDIO_ONLY;
+        if (live) flags |= FLAG_LIVE;
+        if (unsupportedTrack) flags |= FLAG_UNSUPPORTED_TRACK;
+
+        VideoSize size = player.getVideoSize();
+        int vw = size.width > 0 ? size.width : lastVideoW;
+        int vh = size.height > 0 ? size.height : lastVideoH;
+
+        String infoJson = null;
+        boolean needInfo = includeStreamInfo
+                || (lastStreamInfoAtMs == 0L && (videoReady || audioOnly))
+                || (live && !waiting && nowElapsed - lastStreamInfoAtMs >= LIVE_INFO_INTERVAL_MS);
+        if (needInfo) {
+            try {
+                infoJson = streamInfo();
+                lastStreamInfoAtMs = nowElapsed;
+            } catch (JSONException ignored) {
+                infoJson = null;
+            }
+        }
+
+        listener.onPlayerSnapshot(currentEpoch, basePosMs, nowElapsed, durationMs,
+                speed, flags, code, vw, vh, infoJson);
+    }
+
+    // --- Legacy synchronous TextureView API (retained for MbxFrameProbe / MbxPlaybackTestActivity) ---
+
+    void open(String videoUrl, String audioUrl, boolean hls, long startMs,
               boolean paused, float volume, float speed) {
         long started = traceFrames ? System.nanoTime() : 0;
-        // Rust normally stopped the previous source before resolving this one.
-        // Live line switches and finished items can still own a source here.
         if (texture != null || (player != null && (player.getMediaItemCount() != 0
                 || player.getPlaybackState() != Player.STATE_IDLE))) stop();
-        vodTrace = traceFrames && startMs >= 0 && !video.isEmpty() ? new VodTrace(started) : null;
+        vodTrace = traceFrames && startMs >= 0 && !videoUrl.isEmpty() ? new VodTrace(started) : null;
         ensurePlayer();
-        if (!video.isEmpty()) {
+        hasVideoTrackUrl = !videoUrl.isEmpty();
+        if (!videoUrl.isEmpty() && container != null) {
             texture = new TextureView(container.getContext());
             this.video.attach(texture);
             texture.setImportantForAccessibility(TextureView.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -402,16 +790,16 @@ final class LimPlayer implements Player.Listener {
             player.setVideoTextureView(texture);
         }
         live = startMs < 0;
-        audioOnly = video.isEmpty();
+        audioOnly = videoUrl.isEmpty();
         updateFrameOutput();
-        MediaSource source = mediaSource(video, audio, hls);
+        MediaSource source = mediaSource(videoUrl, audioUrl, hls);
         if (live) player.setMediaSource(source);
         else player.setMediaSource(source, startMs);
         player.setVolume(volume);
         setSpeed(speed);
         setPaused(paused);
         player.prepare();
-        stems.source(live ? null : audio.isEmpty() ? video : audio);
+        stems.source(live ? null : audioUrl.isEmpty() ? videoUrl : audioUrl);
         if (traceFrames) android.util.Log.i("MiaoBiliLIM", "player_open_ns=" + (System.nanoTime() - started));
     }
 
@@ -436,7 +824,7 @@ final class LimPlayer implements Player.Listener {
 
     private final PauseBackdrop pauseBackdrop = new PauseBackdrop();
 
-    // Polled only while the lens is visible. Null means no new source frame.
+    // Retained for MbxFrameProbe compatibility.
     byte[] pauseSample(int side, int stageWidth, int stageHeight) {
         if (side <= 0) {
             pauseBackdrop.reset();
@@ -446,21 +834,18 @@ final class LimPlayer implements Player.Listener {
                 || texture.getSurfaceTexture() != renderedTexture || !texture.isAvailable()) return null;
         contentSize(stageWidth, stageHeight, displaySize);
         VideoSize videoSize = player.getVideoSize();
-        // PixelCopy's crop is in producer pixels. The content aspect and
-        // the size of the buffer containing those pixels are independent.
-        android.util.Size buffer=frames.displayedBuffer;
+        android.util.Size buffer = frames.displayedBuffer;
         try {
             return pauseBackdrop.sample(texture, side, displaySize.x, displaySize.y,
-                    buffer==null ? videoSize.width : buffer.getWidth(),
-                    buffer==null ? videoSize.height : buffer.getHeight(), mirror);
+                    buffer == null ? videoSize.width : buffer.getWidth(),
+                    buffer == null ? videoSize.height : buffer.getHeight(), mirror);
         } catch (IllegalStateException detached) {
             pauseBackdrop.reset();
             return null;
         }
     }
 
-    // Called synchronously from the Activity thread. Only publish a complete
-    // PNG at the exact app-private path chosen by the caller.
+    // Retained for legacy callers.
     String capturePng(String path) {
         if (background || audioOnly || texture == null || renderedTexture == null
                 || !texture.isAvailable() || texture.getSurfaceTexture() != renderedTexture
@@ -509,34 +894,33 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
-    // Export only display fields. MediaItem, metadata, headers and media URLs
-    // stay on the player side of the bridge.
+    // Export only display fields. MediaItem, metadata, headers and media URLs stay here.
     String streamInfo() throws JSONException {
         JSONObject info = new JSONObject();
         Tracks tracks = player.getCurrentTracks();
         if (tracks.containsType(C.TRACK_TYPE_AUDIO)) {
             info.put("audioOnly", !tracks.containsType(C.TRACK_TYPE_VIDEO));
         }
-        Format video = player.getVideoFormat();
+        Format videoFormat = player.getVideoFormat();
         VideoSize size = player.getVideoSize();
         if (size.width > 0 && size.height > 0) {
             info.put("videoWidth", size.width);
             info.put("videoHeight", size.height);
-        } else if (video != null && video.width > 0 && video.height > 0) {
-            info.put("videoWidth", video.width);
-            info.put("videoHeight", video.height);
+        } else if (videoFormat != null && videoFormat.width > 0 && videoFormat.height > 0) {
+            info.put("videoWidth", videoFormat.width);
+            info.put("videoHeight", videoFormat.height);
         }
-        if (video != null) {
-            putFormat(info, "video", video);
-            if (video.frameRate > 0 && Float.isFinite(video.frameRate)) {
-                info.put("fps", (double) video.frameRate);
+        if (videoFormat != null) {
+            putFormat(info, "video", videoFormat);
+            if (videoFormat.frameRate > 0 && Float.isFinite(videoFormat.frameRate)) {
+                info.put("fps", (double) videoFormat.frameRate);
             }
         }
-        Format audio = player.getAudioFormat();
-        if (audio != null) {
-            putFormat(info, "audio", audio);
-            if (audio.sampleRate > 0) info.put("audioSampleRate", audio.sampleRate);
-            if (audio.channelCount > 0) info.put("audioChannels", audio.channelCount);
+        Format audioFormat = player.getAudioFormat();
+        if (audioFormat != null) {
+            putFormat(info, "audio", audioFormat);
+            if (audioFormat.sampleRate > 0) info.put("audioSampleRate", audioFormat.sampleRate);
+            if (audioFormat.channelCount > 0) info.put("audioChannels", audioFormat.channelCount);
         }
         return info.toString();
     }
@@ -556,6 +940,10 @@ final class LimPlayer implements Player.Listener {
         if (effects.extension != splitter) {
             stems.reset();
             effects.extension = splitter;
+            if (listener != null && !released) {
+                tickStems();
+                updateHeartbeat();
+            }
         }
         if (!Arrays.equals(effects.blocks, blocks)) {
             effects.blocks = blocks;
@@ -583,6 +971,7 @@ final class LimPlayer implements Player.Listener {
         volatile ExtensionAudio extension;
         volatile MbxProcessor[] blocks = new MbxProcessor[0];
         private final ByteBuffer chain = ByteBuffer.allocateDirect(256 * 1024).order(java.nio.ByteOrder.nativeOrder());
+
         void resetExtension() {
             ExtensionAudio active = extension;
             if (active != null) active.reset();
@@ -591,13 +980,11 @@ final class LimPlayer implements Player.Listener {
 
         @Override
         protected AudioFormat onConfigure(AudioFormat format) {
-            // Stay active for neutral scenes so live changes need no decoder restart.
             return format.encoding == C.ENCODING_PCM_16BIT ? format : AudioFormat.NOT_SET;
         }
 
         @Override
         protected void onFlush() {
-            // A seek or decoder switch must not leak old delay lines into new audio.
             resetExtension();
             if (inputAudioFormat.sampleRate > 0) sampleRate = inputAudioFormat.sampleRate;
         }
@@ -625,23 +1012,20 @@ final class LimPlayer implements Player.Listener {
             output.position(origin);
             for (MbxProcessor effect : active) {
                 if (!effect.process(chain, sampleRate, channels, deadline)) {
-                    // All-or-dry. Never expose a partially processed chain or a split buffer.
                     for (MbxProcessor e : active) e.reset();
                     return;
                 }
             }
-            // The worker transport has its own read deadline. Once every node has
-            // produced a block, discarding it would only introduce a dry glitch.
             if (blocks == active) {
                 output.put(chain);
                 output.position(origin);
-            } else for (MbxProcessor e : active) e.reset();
+            } else {
+                for (MbxProcessor e : active) e.reset();
+            }
         }
-
     }
 
-    // Borrowed synchronously from the UI thread. Keep field order in sync with
-    // Rust's snapshot() and avoid object/string allocations on every tick.
+    // Legacy polled snapshot retained for MbxFrameProbe / MbxPlaybackTestActivity.
     long[] snapshot() {
         int playbackState = player.getPlaybackState();
         PlaybackException error = player.getPlayerError();
@@ -649,14 +1033,13 @@ final class LimPlayer implements Player.Listener {
         if (code == 0 && playbackState == Player.STATE_READY && unsupportedTrack) {
             code = PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED;
         }
-        boolean ready = renderedTexture != null && texture != null
-                && renderedTexture == texture.getSurfaceTexture();
+        boolean ready = container != null
+                ? (renderedTexture != null && texture != null && renderedTexture == texture.getSurfaceTexture())
+                : (renderedExternalFrame && externalSurface != null && externalSurface.isValid());
         if (ready && vodTrace != null && !vodTrace.polled && vodTrace.frame != 0) {
             vodTrace.polled = true;
             android.util.Log.i("MiaoBiliLIM", "vod_frame_poll_ns=" + (System.nanoTime() - vodTrace.frame));
         }
-        // A background TextureView may have no surface even while audio and
-        // the playback clock are healthy. Still detect real network stalls.
         boolean waiting = playbackState == Player.STATE_BUFFERING
                 || (!background && playbackState == Player.STATE_READY && !ready && !audioOnly);
         if (waiting && code == 0 && player.getPlayWhenReady()) {
@@ -689,52 +1072,96 @@ final class LimPlayer implements Player.Listener {
         background = true;
         frames.allowed = false;
         bufferingSince = 0;
-        container.setKeepScreenOn(false);
+        if (container != null) {
+            container.setKeepScreenOn(false);
+        } else {
+            // Detach video output surface immediately while keeping audio playback running seamlessly.
+            clearVideoSurfaceInternal();
+            if (hasActiveMedia()) {
+                pushSnapshot(false);
+            }
+            updateHeartbeat();
+        }
     }
 
     void onResume() {
         background = false;
         updateFrameOutput();
         bufferingSince = 0;
-        if (player != null) updateScreen(player);
-        else container.postDelayed(scheduleWarm, 450);
+        if (player != null) {
+            if (container != null) {
+                updateScreen(player);
+            } else {
+                if (!audioOnly && hasActiveMedia() && externalSurface != null && externalSurface.isValid()) {
+                    notifyCachedVideoSize();
+                    player.setVideoSurface(externalSurface);
+                    video.setVideoActive(hasVideoTrackUrl);
+                    updateFrameOutput();
+                }
+                tickStems();
+                updateHeartbeat();
+            }
+        } else {
+            if (container != null) container.postDelayed(scheduleWarm, 450);
+            else main.postDelayed(scheduleWarm, 450);
+        }
     }
 
     private void updateFrameOutput() {
-        frames.allowed = !background && !audioOnly && texture != null;
-        if (container.getDisplay() != null) frames.refreshHz = container.getDisplay().getRefreshRate();
+        boolean hasOutput = container != null
+                ? (texture != null)
+                : (externalSurface != null && externalSurface.isValid() && hasVideoTrackUrl);
+        frames.allowed = !background && !audioOnly && hasOutput;
+        if (container != null && container.getDisplay() != null) {
+            frames.refreshHz = container.getDisplay().getRefreshRate();
+        }
     }
 
     void stop() {
+        cancelHeartbeat();
         frames.allowed = false;
         pauseBackdrop.reset();
         stems.source(null);
         vodTrace = null;
         bufferingSince = 0;
         live = false;
+        hasVideoTrackUrl = false;
+        renderedExternalFrame = false;
+        lastVideoW = 0;
+        lastVideoH = 0;
+        lastStreamInfoAtMs = 0;
         if (player != null) {
             player.pause();
             player.stop();
             player.clearMediaItems();
             if (texture != null) player.clearVideoTextureView(texture);
+            else player.clearVideoSurface();
         }
-        if (texture != null) { video.attach(null); container.removeView(texture); }
+        if (texture != null && container != null) {
+            video.attach(null);
+            container.removeView(texture);
+        }
         texture = null;
         renderedTexture = null;
         frames.displayedBuffer = null;
         unsupportedTrack = false;
         audioOnly = false;
+        listenOnly = false;
         aspect = 0;
-        container.setKeepScreenOn(false);
+        video.setVideoActive(false);
+        if (container != null) container.setKeepScreenOn(false);
     }
 
     void release() {
+        released = true;
+        cancelHeartbeat();
         setExtensions(null, new MbxProcessor[0]);
         stems.release();
         video.close();
         frames.close();
         cancelWarm();
         stop();
+        externalSurface = null;
         if (player != null) {
             player.removeListener(this);
             player.release();

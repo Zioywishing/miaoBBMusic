@@ -31,7 +31,7 @@
 | [app/main.ts](app/main.ts)、[app/shell.ts](app/shell.ts) | 在 QuickJS 上挂载 Signals 根节点。根据主题、视口和路由计算页面及导航层，控制新旧页面叠放、封面形变和全屏伸缩。 |
 | [src/script.rs](src/script.rs)、[src/scene.rs](src/scene.rs)、[src/ui.rs](src/ui.rs) | 把 TS 层与 LIM 视口连接，在页面节点下挂载 Rust 控件。维护可复用的图片槽、滚动区域、命中测试、文本和绘制。 |
 | [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 路由、编辑和手势、播放与队列状态、异步结果校验、数据查询与写入。首页、搜索、详情、设置等具体页面主要由 Rust 绘制。 |
-| [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、JNI、原生文本编辑、系统文件选择器、屏幕旋转、EGL 和 Media3。 |
+| [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、标准不透明 `GLSurfaceView`、JNI、原生文本编辑、系统文件选择器、屏幕旋转、硬件视频纹理导入和 Media3。 |
 | [lim](lim) | 随库固定的 Signals 发行版与对应的 Rust 核心、绑定、插件源码。来源与本地改动见[版本说明](lim/README.md)。 |
 | [src/core](src/core)、[src/host](src/host)、[src/contracts](src/contracts) | 数据源、离线存储、宿主请求与 Rust 协议类型 |
 | [extensions](extensions) | MBX 运行时、SDK、打包器、示例和验证工具 |
@@ -42,7 +42,7 @@
 - `lim-input` 归一化触摸、键盘和输入法事件。`lim-input-router` 根据命中路径分派事件，`lim-gestures` 仲裁点击、长按、水平和垂直拖动。`lim-scroll` 管理惯性和嵌套滚轮余量。
 - [LimEditText](lim/plugins/platform/lim-input/android/README.md) 直接覆盖文本内容区。系统绘制文字、光标和选区手柄。LIM 保留边框、图标、按钮和页面逻辑。每个编辑会话有独立 ID。旋转和软键盘改变视口时保留同一 Editable，旧会话的迟到消息会被丢弃。
 - [ime.rs](src/app/ime.rs) 把有方向的 UTF-16 选区和组词范围交给 `lim-text-input`。单行过滤等修正按 `sync_to_ime` 回写。仅移动光标不重建整页，组词完成后再请求搜索建议。
-- `lim-host` 合并后台任务的唤醒信号。`lim-clipboard` 接 Android 系统剪贴板，输入框粘贴仍由系统菜单处理。`lim-text` 和 `lim-image` 负责正文和图片。
+- `lim-host` 通过标准 `HostApp` / `HostDriver` 与 `AndroidAppDriver` 驱动单 `UiEngine`，并合并后台任务的唤醒信号。`lim-clipboard` 接 Android 系统剪贴板，输入框粘贴仍由系统菜单处理。`lim-text` 和 `lim-image` 负责正文和图片。
 - Media3 负责分离音视频合流、直播、后台播放和播放时钟。当前 LIM Android 编解码适配器仍需宿主运行解码指令，倍速和 PCM 读取未完整实现。客户端保留 Media3，避免影响这些功能。
 
 ### 图片缓存
@@ -55,7 +55,7 @@ MiaoBili 的应用插件用于扩展播放器和其他产品功能。上面的 L
 
 ### 应用内插件 MBX 2
 
-LIM 0.2.2 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧 MBX 1 需重打包。详见[使用说明](extensions/README.md)和[跨平台方案与验证范围](docs/architecture/lim-mbx-2.md)。
+LIM 0.3.0 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧 MBX 1 需重打包。详见[使用说明](extensions/README.md)和[跨平台方案与验证范围](docs/architecture/lim-mbx-2.md)。
 
 移调、均衡器、动态、混响和增益分别作为[独立插件](extensions/examples/effects/README.md)分发。Android 从插件加载 DSP，桌面由插件生成 libmpv 滤镜。控制器、LIM 面板、服务发现和原生服务客户端可跨平台复用。Android 播放器支持短块、长窗、分轨、调色及基于真实解码帧的处理。独立的[插帧插件](extensions/examples/interpolation/README.md)自行选择运动估计、工作分辨率和请求帧率。桌面主程序支持 `--import-mbx 文件` 预览包，桌面视频帧适配仍待接入。
 
@@ -63,4 +63,4 @@ LIM 0.2.2 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法
 
 - 当前实现了原生页面、播放控制、字幕和弹幕、队列、文件导入导出与插件管理。部分表单、选择器和菜单的交互仍与 Vue 有差异。登录、云端写入、后台恢复及不同厂商输入法仍需更多实机覆盖。
 - 分轨场景支持同一效果重复使用和独立参数。长窗目前支持 44.1 / 48 kHz 点播单声道或双声道。Fast 模型需要可用的 ARM64 OpenCL FP32 后端，预热或缺窗时保留原音。直播不走分离。
-- 默认使用透明 GPU 图层叠加视频。位图回退路径在高分辨率平板上仍有整帧回放成本。长列表按可见范围挂载，首次遇到的可变高度文本仍需测量。
+- Android 默认使用独立 GL 线程的标准不透明 `GLSurfaceView` 与硬件纹理导入合成视频及液态玻璃图层。长列表按可见范围挂载，首次遇到的可变高度文本仍需测量。

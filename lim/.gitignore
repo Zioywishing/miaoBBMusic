@@ -1,0 +1,13 @@
+/target
+.DS_Store
+node_modules/
+dist/
+!examples/verre/app/dist/
+!examples/verre/app/dist/verre.bundle.js
+*.log
+.gradle/
+shells/android/build/
+shells/android/app/build/
+shells/android/app/src/main/jniLibs/
+shells/android/local.properties
+shells/web/dist/

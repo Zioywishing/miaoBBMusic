@@ -1,0 +1,8 @@
+[package]
+name = "lim-motion-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs.workspace = true
+lim-motion.workspace = true

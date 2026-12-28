@@ -124,7 +124,7 @@ pub(super) async fn history(host: &Host, params: &Value) -> Result<Page> {
         tab("本地记录", "history", Value::Null, !cloud),
         tab("B 站云端历史", "history", json!({"tab":"cloud"}), cloud),
     ]));
-    let keyword = s(&params["keyword"]);
+    let keyword = first(params, &["keyword", "query"]);
     let mut controls = vec![];
     let mut filters = json!({"tab":params["tab"],"business":params["business"],"keyword":"$input"});
     controls.push(Button::new(
@@ -290,7 +290,7 @@ pub(super) async fn later(host: &Host, params: &Value) -> Result<Page> {
         return Ok(p);
     }
     let data = call(host, "watchLater.list", json!({})).await?;
-    let pending = params["pending"] == true;
+    let pending = params["pending"] == true || params["filter"] == "unwatched";
     let items = list(&data["items"]);
     let watched = items.iter().filter(|item| item["watched"] == true).count();
     let mut controls = vec![
@@ -470,7 +470,9 @@ pub(super) async fn messages(host: &Host, params: &Value) -> Result<Page> {
             json!({"cursorId":params["cursorId"],"cursorTime":params["cursorTime"]})
         ),
         async {
-            if params["cursorId"].is_null() {
+            if params["unread"].is_object() {
+                Ok(params["unread"].clone())
+            } else if params["cursorId"].is_null() && params["_keepUnread"] != true {
                 call(host, "messages.unread", json!({})).await
             } else {
                 Ok(Value::Null)

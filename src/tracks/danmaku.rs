@@ -117,6 +117,7 @@ pub(super) struct Stream {
     items: Vec<Comment>,
     scroll_ms: u64,
     fixed_ms: u64,
+    scale: f32,
     alpha: u32,
     layout_key: Option<(Style, bool)>,
 }
@@ -191,6 +192,7 @@ impl Stream {
             items,
             scroll_ms: 0,
             fixed_ms: 0,
+            scale: 1.,
             alpha: 0,
             layout_key: None,
         })
@@ -219,6 +221,7 @@ impl Stream {
         self.scroll_ms = (7500. / style.speed).round() as u64;
         self.fixed_ms = (4000. / style.speed).round() as u64;
         let scale = style.font_size / DEFAULT_FONT_SIZE;
+        self.scale = scale;
         let full_rows = (BASE_ROWS / scale).round() as usize;
         let rows = full_rows - usize::from(subtitles);
         let area = ((full_rows as f32 * style.area).floor() as usize).clamp(1, rows);
@@ -279,18 +282,38 @@ impl Stream {
             .items
             .partition_point(|item| item.time < ms.saturating_sub(self.scroll_ms));
         let end = self.items.partition_point(|item| item.time <= ms);
+        const FIXED_FADE_MS: f32 = crate::motion::MICRO * 1000.;
         self.items[start..end]
             .iter()
             .filter_map(|item| {
                 let y = item.center_y?;
                 let age = ms - item.time;
-                let x = match item.mode {
-                    Mode::Scroll if age < self.scroll_ms => 1. - age as f32 / self.scroll_ms as f32,
-                    Mode::Reverse if age < self.scroll_ms => age as f32 / self.scroll_ms as f32,
-                    Mode::Top | Mode::Bottom if age < self.fixed_ms => 0.5,
+                // Offset scroll travel by the estimated half-width + edge margin
+                // so bullets enter cleanly from outside the right edge and exit
+                // completely past the left edge.
+                let pad = (item.half_width * self.scale).max(0.02) + 0.02;
+                let span = 1. + 2. * pad;
+                let (x, fade) = match item.mode {
+                    Mode::Scroll if age < self.scroll_ms => {
+                        let t = age as f32 / self.scroll_ms as f32;
+                        ((1. + pad) - span * t, 1.)
+                    }
+                    Mode::Reverse if age < self.scroll_ms => {
+                        let t = age as f32 / self.scroll_ms as f32;
+                        (-pad + span * t, 1.)
+                    }
+                    Mode::Top | Mode::Bottom if age < self.fixed_ms => {
+                        let fade_in = (age as f32 / FIXED_FADE_MS).clamp(0., 1.);
+                        let fade_out = (self.fixed_ms.saturating_sub(age) as f32 / FIXED_FADE_MS)
+                            .clamp(0., 1.);
+                        let alpha = crate::motion::Curve::Smooth.eval(fade_in.min(fade_out));
+                        (0.5, alpha)
+                    }
                     _ => return None,
                 };
-                Some((item.text.clone(), x, y, self.alpha | item.rgb))
+                let base_alpha = (self.alpha >> 24) as f32;
+                let a = ((base_alpha * fade).round().clamp(0., 255.) as u32) << 24;
+                Some((item.text.clone(), x, y, a | item.rgb))
             })
             .take(MAX_PER_FRAME)
             .collect()

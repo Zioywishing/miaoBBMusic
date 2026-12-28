@@ -1,5 +1,7 @@
 //! QuickJS owns the mounted Signals tree. The native renderer borrows its
 //! full-viewport parents between calls, using the same UiEngine.
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, anyhow, ensure};
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
@@ -7,14 +9,12 @@ use lim_text_rquickjs::TextAdapterStore;
 use lim_ui_core::{NodeId, UiEngine, ViewportId};
 use serde_json::Value;
 use std::{
+    any::Any,
     cell::RefCell,
-    mem,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     time::Instant,
 };
-
-const VIEWPORT: ViewportId = ViewportId(1);
 
 #[derive(Debug)]
 pub struct Layout {
@@ -93,7 +93,12 @@ pub struct Script {
 }
 
 impl Script {
+    #[cfg(test)]
     pub fn new() -> Result<Self> {
+        Self::new_at(Instant::now())
+    }
+
+    pub fn new_at(clock: Instant) -> Result<Self> {
         let handle = EngineHandle::new(UiEngine::new());
         let vm = LimJsRuntime::new(handle.clone())?;
         {
@@ -110,7 +115,7 @@ impl Script {
         vm.drain_jobs()?;
         Ok(Self {
             vm,
-            clock: Instant::now(),
+            clock,
             animating: false,
         })
     }
@@ -120,40 +125,54 @@ impl Script {
         engine: &mut UiEngine,
         f: impl for<'js> FnOnce(&Ctx<'js>, Object<'js>) -> rquickjs::Result<T>,
     ) -> Result<T> {
+        enum Outcome<T> {
+            Done(Result<T>),
+            Panic(Box<dyn Any + Send>),
+        }
         let handle = self.vm.engine();
-        let mut swap = || {
-            handle.with_engine(|inner| {
-                mem::swap(inner, engine);
-                Ok(())
-            })
-        };
-        swap().context("enter LIM script")?;
-        // JS callbacks borrow the handle themselves. Never hold its RefMut
-        // across QuickJS, and restore the caller's engine before propagating
-        // either an exception, a failed microtask, or a Rust unwind.
-        let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<T> {
-            let value = {
-                let _phase = handle.enter_phase(EnginePhase::Script)?;
-                self.vm.with_ctx(|ctx| {
-                    ctx.globals()
-                        .get("__app")
-                        .and_then(|app| f(&ctx, app))
-                        .catch(&ctx)
-                        .map_err(|e| anyhow!("MiaoBili Signals: {e}"))
-                })?
-            };
-            self.vm.drain_jobs()?;
-            Ok(value)
-        }));
-        swap().context("restore native LIM engine")?;
-        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+        // Reuse the standard `lim-host-rquickjs` engine swap adapter while
+        // also catching Rust unwinds so the external `UiEngine` is always
+        // swapped back even if a panic occurs inside QuickJS bindings.
+        let outcome = lim_host_rquickjs::with_swapped_engine(handle, engine, || {
+            Ok::<_, std::convert::Infallible>(
+                match catch_unwind(AssertUnwindSafe(|| -> Result<T> {
+                    let value = {
+                        let _phase = handle.enter_phase(EnginePhase::Script)?;
+                        self.vm.with_ctx(|ctx| {
+                            ctx.globals()
+                                .get("__app")
+                                .and_then(|app| f(&ctx, app))
+                                .catch(&ctx)
+                                .map_err(|e| anyhow!("MiaoBili Signals: {e}"))
+                        })?
+                    };
+                    self.vm.drain_jobs()?;
+                    Ok(value)
+                })) {
+                    Ok(res) => Outcome::Done(res),
+                    Err(panic) => Outcome::Panic(panic),
+                },
+            )
+        })
+        .map_err(|e| anyhow!("{e}"))?;
+        match outcome {
+            Outcome::Done(res) => res,
+            Outcome::Panic(panic) => resume_unwind(panic),
+        }
     }
 
-    pub fn update(&mut self, engine: &mut UiEngine, root: NodeId, state: &Value) -> Result<Layout> {
+    pub fn update(
+        &mut self,
+        engine: &mut UiEngine,
+        viewport: ViewportId,
+        root: NodeId,
+        state: &Value,
+    ) -> Result<Layout> {
         let _scope = lim_ui_core::profile::scope("Signals");
         ensure!(
-            engine.viewport_root(VIEWPORT)? == root,
-            "expected LIM viewport 1 root"
+            engine.viewport_root(viewport)? == root,
+            "expected LIM viewport {} root",
+            viewport.0
         );
         let handle = self.vm.engine();
         let json = serde_json::to_vec(state)?;
@@ -161,7 +180,7 @@ impl Script {
         let (layout, animating) = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
             let result: Object = update.call((
-                VIEWPORT.0,
+                viewport.0,
                 handle.wrap_node_id(ctx, root)?,
                 ctx.json_parse(json)?,
                 now,
@@ -212,10 +231,12 @@ mod tests {
     use lim_ui_core::{Background, RepaintRegion, ReplayRequest, skia_safe as sk};
     use serde_json::json;
 
+    const TEST_VP: ViewportId = ViewportId(0);
+
     fn scene() -> Result<(Script, UiEngine, NodeId, Value)> {
         let mut engine = UiEngine::new();
         let root =
-            engine.create_viewport(VIEWPORT, sk::Size::new(390., 844.), 1., Default::default())?;
+            engine.create_viewport(TEST_VP, sk::Size::new(390., 844.), 1., Default::default())?;
         Ok((
             Script::new()?,
             engine,
@@ -231,14 +252,14 @@ mod tests {
     #[test]
     fn native_children_survive_navigation_and_resize() -> Result<()> {
         let (mut script, mut engine, root, mut state) = scene()?;
-        let home = script.update(&mut engine, root, &state)?;
+        let home = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(home.view, "home");
         assert_eq!([home.x, home.y, home.w, home.h], [16., 67., 358., 721.]);
         let parents = [home.body, home.chrome, home.overlay];
         let mut widgets = Vec::new();
         for parent in parents {
             assert!(engine.children(parent)?.is_empty());
-            let widget = engine.create_node(VIEWPORT, Default::default(), Default::default())?;
+            let widget = engine.create_node(TEST_VP, Default::default(), Default::default())?;
             engine.append_child(parent, widget)?;
             widgets.push(widget);
         }
@@ -251,12 +272,12 @@ mod tests {
         state["mini"] = json!(70);
         state["systemDark"] = json!(true);
         state["route"] = json!("history");
-        let history = script.update(&mut engine, root, &state)?;
+        let history = script.update(&mut engine, TEST_VP, root, &state)?;
         assert!(history.dark);
         assert_eq!(history.view, "library");
         assert_eq!(
             [history.x, history.y, history.w, history.h],
-            [224., 93., 832., 707.]
+            [32., 93., 1216., 707.]
         );
         assert_eq!([history.body, history.chrome, history.overlay], parents);
         for (parent, widget) in parents.into_iter().zip(widgets) {
@@ -270,12 +291,12 @@ mod tests {
         }
         state["route"] = json!("detail");
         state["mini"] = json!(0);
-        let watch = script.update(&mut engine, root, &state)?;
+        let watch = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(watch.view, "watch");
         assert_eq!([watch.x, watch.y, watch.w, watch.h], [0., 61., 1280., 739.]);
         assert!(script.animating());
         state["reduced"] = json!(true);
-        script.update(&mut engine, root, &state)?;
+        script.update(&mut engine, TEST_VP, root, &state)?;
         assert!(!script.animating());
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
@@ -297,24 +318,24 @@ mod tests {
             state["h"] = json!(h);
             state["top"] = json!(top);
             state["coarse"] = json!(coarse);
-            let page = script.update(&mut engine, root, &state)?;
+            let page = script.update(&mut engine, TEST_VP, root, &state)?;
             assert_eq!([page.x, page.y, page.w, page.h], expected);
         }
         state["h"] = json!(844);
         state["route"] = json!("player");
         state["fullscreen"] = json!(true);
         state["top"] = json!(0);
-        let full = script.update(&mut engine, root, &state)?;
+        let full = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!([full.x, full.y, full.w, full.h], [0., 0., 390., 844.]);
 
-        let before = engine.viewport_stats(VIEWPORT)?;
+        let before = engine.viewport_stats(TEST_VP)?;
         for position in 0..8 {
             state["params"] = json!({"position":position});
-            let updated = script.update(&mut engine, root, &state)?;
+            let updated = script.update(&mut engine, TEST_VP, root, &state)?;
             assert_eq!(updated.body, full.body);
-            engine.spatial_snapshot(VIEWPORT)?;
+            engine.spatial_snapshot(TEST_VP)?;
         }
-        let after = engine.viewport_stats(VIEWPORT)?;
+        let after = engine.viewport_stats(TEST_VP)?;
         assert_eq!(before.total_layout_passes, after.total_layout_passes);
         assert_eq!(before.total_plan_compiles, after.total_plan_compiles);
         script.unmount(&mut engine)?;
@@ -327,10 +348,10 @@ mod tests {
         state["toast"] = json!("已添加到稍后再看 · Saved");
         state["loading"] = json!(true);
         state["reduced"] = json!(true);
-        let layout = script.update(&mut engine, root, &state)?;
+        let layout = script.update(&mut engine, TEST_VP, root, &state)?;
         assert!(!script.animating());
         let mut surface = sk::surfaces::raster_n32_premul((390, 844)).unwrap();
-        let frame = engine.prepare_frame(VIEWPORT)?;
+        let frame = engine.prepare_frame(TEST_VP)?;
         frame.replay_frame(
             surface.canvas(),
             ReplayRequest {
@@ -346,17 +367,20 @@ mod tests {
         assert!(text.clone().any(|pt| pix.get_color(pt).r() < 40));
         assert!(text.clone().any(|pt| pix.get_color(pt).r() == 255));
         state["toast"] = json!("更新成功");
-        script.update(&mut engine, root, &state)?;
+        script.update(&mut engine, TEST_VP, root, &state)?;
         state["toast"] = json!("");
         state["loading"] = json!(false);
-        let after = script.update(&mut engine, root, &state)?;
+        let after = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(layout.overlay, after.overlay);
         assert!(engine.children(layout.overlay)?.is_empty());
         script.unmount(&mut engine)?;
         script.unmount(&mut engine)?;
         assert_eq!(engine.slot_count(), 0);
         assert_eq!(script.vm.engine().resource_stats()?, Default::default());
-        assert_ne!(script.update(&mut engine, root, &state)?.body, layout.body);
+        assert_ne!(
+            script.update(&mut engine, TEST_VP, root, &state)?.body,
+            layout.body
+        );
         script.unmount(&mut engine)?;
         Ok(())
     }
@@ -366,7 +390,7 @@ mod tests {
         use lim_ui_core::{BoundsPolicy, DrawOp, Reactive, VisualSpec};
         fn sample(engine: &mut UiEngine) -> Result<sk::Color> {
             let mut surface = sk::surfaces::raster_n32_premul((390, 844)).unwrap();
-            let frame = engine.prepare_frame(VIEWPORT)?;
+            let frame = engine.prepare_frame(TEST_VP)?;
             frame.replay_frame(
                 surface.canvas(),
                 ReplayRequest {
@@ -379,7 +403,7 @@ mod tests {
             Ok(result)
         }
         let (mut script, mut engine, root, mut state) = scene()?;
-        let first = script.update(&mut engine, root, &state)?;
+        let first = script.update(&mut engine, TEST_VP, root, &state)?;
         let mut pages = Vec::new();
         for (parent, color) in [
             (first.outgoing, sk::Color::RED),
@@ -388,7 +412,7 @@ mod tests {
             let mut paint = sk::Paint::default();
             paint.set_color(color);
             let page = engine.create_node(
-                VIEWPORT,
+                TEST_VP,
                 engine.style(parent)?.clone(),
                 VisualSpec {
                     content: vec![DrawOp::Shape {
@@ -404,14 +428,14 @@ mod tests {
         }
         state["route"] = json!("search");
         state["transition"] = json!({"kind":"page","elapsedMs":0});
-        let start = script.update(&mut engine, root, &state)?;
+        let start = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(start.outgoing, first.outgoing);
         assert_eq!(start.motion.outgoing_alpha, 1.);
         assert_eq!(sample(&mut engine)?, sk::Color::RED);
         state["transition"]["elapsedMs"] = json!(20);
-        let page = script.update(&mut engine, root, &state)?;
+        let page = script.update(&mut engine, TEST_VP, root, &state)?;
         let point = sk::Point::new(190., 200.);
-        let snapshot = engine.spatial_snapshot(VIEWPORT)?;
+        let snapshot = engine.spatial_snapshot(TEST_VP)?;
         for (id, expected) in [(page.outgoing, -5.8029), (page.body, 9.2957)] {
             let at = snapshot.map_point(Some(id), None, point)?;
             assert!((at.x - point.x - expected).abs() < 0.001);
@@ -422,13 +446,13 @@ mod tests {
         let mixed = sample(&mut engine)?;
         assert!(mixed.r() > 0 && mixed.b() > 0);
         state["transition"]["elapsedMs"] = json!(160);
-        let end = script.update(&mut engine, root, &state)?;
+        let end = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(end.motion.kind, "none");
         assert_eq!(sample(&mut engine)?, sk::Color::BLUE);
 
         state["route"] = json!("home");
         state["transition"] = json!({"kind":"page","elapsedMs":20,"back":true});
-        let reverse = script.update(&mut engine, root, &state)?;
+        let reverse = script.update(&mut engine, TEST_VP, root, &state)?;
         assert!(
             reverse.motion.back
                 && reverse.motion.outgoing_dx > 0.
@@ -442,13 +466,13 @@ mod tests {
             "image":[640,360],"elapsedMs":0
         });
         let canvas = sk::Color::from_rgb(240, 240, 231);
-        script.update(&mut engine, root, &state)?;
+        script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(sample(&mut engine)?, canvas);
         state["transition"]["elapsedMs"] = json!(240);
-        script.update(&mut engine, root, &state)?;
+        script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(sample(&mut engine)?, canvas);
         state["transition"]["elapsedMs"] = json!(320);
-        script.update(&mut engine, root, &state)?;
+        script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(sample(&mut engine)?, sk::Color::BLUE);
         script.unmount(&mut engine)?;
         assert_eq!(engine.slot_count(), 0);
@@ -458,14 +482,14 @@ mod tests {
     #[test]
     fn motion_rectangles_cross_quickjs_in_logical_units() -> Result<()> {
         let (mut script, mut engine, root, mut state) = scene()?;
-        let initial = script.update(&mut engine, root, &state)?;
+        let initial = script.update(&mut engine, TEST_VP, root, &state)?;
         state["route"] = json!("detail");
         state["bottom"] = json!(0);
         state["transition"] = json!({
             "kind":"cover-in","elapsedMs":40,
             "from":[14,422.5,120,67.5],"to":[0,106.1875,390,219.375],"image":[640,360]
         });
-        let cover = script.update(&mut engine, root, &state)?;
+        let cover = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(cover.motion.kind, "cover-in");
         assert_eq!(cover.motion.clip, Some([0., 51., 390., 793.]));
         let rect = cover.motion.rect.unwrap();
@@ -477,12 +501,12 @@ mod tests {
         state["top"] = json!(0);
         state["transition"] = json!({"kind":"fullscreen-in","elapsedMs":40,
             "from":[0,106.1875,390,218.375],"to":[0,0,390,844]});
-        let stage = script.update(&mut engine, root, &state)?;
+        let stage = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(stage.body, initial.body);
         assert_eq!(stage.motion.rect, Some([0., 54.828125, 390., 520.90625]));
         assert!(stage.motion.image.is_none());
         state["reduced"] = json!(true);
-        let instant = script.update(&mut engine, root, &state)?;
+        let instant = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(instant.motion.rect, None);
         assert!(!script.animating());
         script.unmount(&mut engine)?;
@@ -492,14 +516,19 @@ mod tests {
     #[test]
     fn exception_returns_the_same_engine() -> Result<()> {
         let (mut script, mut engine, root, mut state) = scene()?;
-        let before = script.update(&mut engine, root, &state)?;
+        let before = script.update(&mut engine, TEST_VP, root, &state)?;
         state["dpr"] = json!(-1);
-        let err = script.update(&mut engine, root, &state).unwrap_err();
+        let err = script
+            .update(&mut engine, TEST_VP, root, &state)
+            .unwrap_err();
         assert!(err.to_string().contains("dpr"), "{err:#}");
-        assert_eq!(engine.viewport_root(VIEWPORT)?, root);
+        assert_eq!(engine.viewport_root(TEST_VP)?, root);
         assert!(engine.contains_node(before.body));
         state["dpr"] = json!(1);
-        assert_eq!(script.update(&mut engine, root, &state)?.body, before.body);
+        assert_eq!(
+            script.update(&mut engine, TEST_VP, root, &state)?.body,
+            before.body
+        );
         script.unmount(&mut engine)?;
         Ok(())
     }

@@ -67,15 +67,45 @@ export LIBCLANG_PATH="$toolchain/lib" CLANG_PATH="$toolchain/bin/clang"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=${target}26 --sysroot=$toolchain/sysroot"
 [[ -x "$CC_aarch64_linux_android" ]] || { echo "Missing NDK compiler at $CC_aarch64_linux_android" >&2; exit 1; }
 
-cargo +1.95.0 build --manifest-path "$root/Cargo.toml" --lib --target "$target" --locked "${options[@]}"
+# Optimized debug APKs use the Rust release profile but retain the test identity.
+MIAOBILI_ANDROID_VARIANT="$variant" cargo +1.95.0 build --manifest-path "$root/Cargo.toml" --lib --target "$target" --locked "${options[@]}"
 library=libmiaobili_lim.so
 native="$CARGO_TARGET_DIR/$target/$profile/$library"
-if ! "$toolchain/bin/llvm-nm" -D --defined-only "$native" | grep -F ' Java_com_miaobili_lim_LimView_nativeFrame' >/dev/null; then
-    echo "Missing LIM Android JNI entry points in $native" >&2
+nm_out="$("$toolchain/bin/llvm-nm" -D --defined-only "$native")"
+if ! grep -F ' Java_com_miaobili_lim_LimGlView_nativeDraw' <<<"$nm_out" >/dev/null \
+    || ! grep -F ' Java_com_miaobili_lim_LimGlView_nativeResize' <<<"$nm_out" >/dev/null; then
+    echo "Missing LIM Android JNI entry points (LimGlView_nativeDraw / LimGlView_nativeResize) in $native" >&2
     exit 1
 fi
 install -Dm755 "$native" "$build/generated/jniLibs/$variant/$abi/$library"
 "$root/extensions/mbx/stage-host.sh" "$variant"
+
+check_elf_16k() {
+    local so="$1"
+    local readelf_out aligns align align_dec
+    readelf_out="$("$toolchain/bin/llvm-readelf" -lW "$so")"
+    aligns="$(awk '$1 == "LOAD" { print $NF }' <<<"$readelf_out")"
+    if [[ -z "$aligns" ]]; then
+        echo "No ELF LOAD program headers found in $so" >&2
+        exit 1
+    fi
+    while IFS= read -r align; do
+        align_dec=$((align))
+        if (( align_dec < 16384 )); then
+            echo "ELF LOAD segment alignment $align (< 0x4000 / 16 KiB) in $so" >&2
+            exit 1
+        fi
+    done <<<"$aligns"
+}
+
+check_elf_16k "$build/generated/jniLibs/$variant/$abi/$library"
+for extra_so in libmbxrunner.so libmbxvideo.so; do
+    extra_path="$build/generated/jniLibs/$variant/$abi/$extra_so"
+    if [[ -f "$extra_path" ]]; then
+        check_elf_16k "$extra_path"
+    fi
+done
+
 "$gradle" --max-workers=2 -p "$root/shells/android" ":app:assemble${variant^}"
 
 apk="$build/outputs/apk/$variant/app-$variant.apk"

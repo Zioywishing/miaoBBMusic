@@ -1,7 +1,51 @@
-# Selected native Rust crates from LIM ee4ef601123d. See README.md.
 [workspace]
 resolver = "2"
-members = ["crates/lim-ui-core", "plugins/portable/*", "plugins/platform/lim-input", "plugins/platform/lim-host", "plugins/platform/lim-clipboard", "bindings/lim-rquickjs", "bindings/adapters/*"]
+members = [
+    "crates/lim-ui-core",
+    "crates/lim-app-interaction",
+    "plugins/portable/lim-input-router",
+    "plugins/portable/lim-gestures",
+    "plugins/portable/lim-scroll",
+    "plugins/portable/lim-scroll-store",
+    "plugins/portable/lim-motion",
+    "plugins/portable/lim-timer",
+    "plugins/portable/lim-router",
+    "plugins/portable/lim-image",
+    "plugins/portable/lim-text",
+    "plugins/portable/lim-text-input",
+    "plugins/portable/lim-codecs",
+    "plugins/portable/lim-a11y",
+    "plugins/portable/lim-liquid-glass",
+    "plugins/platform/lim-input",
+    "plugins/platform/lim-host",
+    "plugins/platform/lim-fetch",
+    "plugins/platform/lim-storage",
+    "plugins/platform/lim-fs",
+    "plugins/platform/lim-clipboard",
+    "plugins/platform/lim-haptics",
+    "plugins/platform/lim-a11y-android",
+    "plugins/platform/lim-codecs-apple",
+    "plugins/platform/lim-codecs-android",
+    "plugins/platform/lim-codecs-web",
+    "bindings/lim-rquickjs",
+    "bindings/adapters/lim-text-rquickjs",
+    "bindings/adapters/lim-text-input-rquickjs",
+    "bindings/adapters/lim-scroll-rquickjs",
+    "bindings/adapters/lim-motion-rquickjs",
+    "bindings/adapters/lim-timer-rquickjs",
+    "bindings/adapters/lim-codecs-rquickjs",
+    "bindings/adapters/lim-router-rquickjs",
+    "bindings/adapters/lim-image-rquickjs",
+    "bindings/adapters/lim-fetch-rquickjs",
+    "bindings/adapters/lim-storage-rquickjs",
+    "bindings/adapters/lim-fs-rquickjs",
+    "bindings/adapters/lim-a11y-rquickjs",
+    "bindings/adapters/lim-host-rquickjs",
+    "bindings/adapters/lim-app-interaction-rquickjs",
+    "bindings/adapters/lim-clipboard-rquickjs",
+    "bindings/adapters/lim-haptics-rquickjs",
+    "bindings/adapters/lim-liquid-glass-rquickjs",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +53,49 @@ edition = "2024"
 
 [workspace.dependencies]
 lim-ui-core = { path = "crates/lim-ui-core" }
+lim-app-interaction = { path = "crates/lim-app-interaction" }
+lim-input-router = { path = "plugins/portable/lim-input-router" }
+lim-gestures = { path = "plugins/portable/lim-gestures" }
+lim-scroll = { path = "plugins/portable/lim-scroll" }
+lim-scroll-store = { path = "plugins/portable/lim-scroll-store" }
+lim-motion = { path = "plugins/portable/lim-motion" }
+lim-timer = { path = "plugins/portable/lim-timer" }
+lim-router = { path = "plugins/portable/lim-router" }
+lim-image = { path = "plugins/portable/lim-image" }
+lim-text = { path = "plugins/portable/lim-text" }
+lim-text-input = { path = "plugins/portable/lim-text-input" }
+lim-codecs = { path = "plugins/portable/lim-codecs" }
+lim-a11y = { path = "plugins/portable/lim-a11y" }
+lim-liquid-glass = { path = "plugins/portable/lim-liquid-glass" }
+lim-input = { path = "plugins/platform/lim-input" }
+lim-host = { path = "plugins/platform/lim-host" }
+lim-fetch = { path = "plugins/platform/lim-fetch" }
+lim-storage = { path = "plugins/platform/lim-storage" }
+lim-fs = { path = "plugins/platform/lim-fs" }
+lim-clipboard = { path = "plugins/platform/lim-clipboard" }
+lim-haptics = { path = "plugins/platform/lim-haptics" }
+lim-a11y-android = { path = "plugins/platform/lim-a11y-android" }
+lim-codecs-apple = { path = "plugins/platform/lim-codecs-apple" }
+lim-codecs-android = { path = "plugins/platform/lim-codecs-android" }
+lim-codecs-web = { path = "plugins/platform/lim-codecs-web" }
+lim-rquickjs = { path = "bindings/lim-rquickjs" }
+lim-text-rquickjs = { path = "bindings/adapters/lim-text-rquickjs" }
+lim-text-input-rquickjs = { path = "bindings/adapters/lim-text-input-rquickjs" }
+lim-scroll-rquickjs = { path = "bindings/adapters/lim-scroll-rquickjs" }
+lim-motion-rquickjs = { path = "bindings/adapters/lim-motion-rquickjs" }
+lim-timer-rquickjs = { path = "bindings/adapters/lim-timer-rquickjs" }
+lim-codecs-rquickjs = { path = "bindings/adapters/lim-codecs-rquickjs" }
+lim-router-rquickjs = { path = "bindings/adapters/lim-router-rquickjs" }
+lim-image-rquickjs = { path = "bindings/adapters/lim-image-rquickjs" }
+lim-fetch-rquickjs = { path = "bindings/adapters/lim-fetch-rquickjs" }
+lim-storage-rquickjs = { path = "bindings/adapters/lim-storage-rquickjs" }
+lim-fs-rquickjs = { path = "bindings/adapters/lim-fs-rquickjs" }
+lim-a11y-rquickjs = { path = "bindings/adapters/lim-a11y-rquickjs" }
+lim-host-rquickjs = { path = "bindings/adapters/lim-host-rquickjs" }
+lim-app-interaction-rquickjs = { path = "bindings/adapters/lim-app-interaction-rquickjs" }
+lim-clipboard-rquickjs = { path = "bindings/adapters/lim-clipboard-rquickjs" }
+lim-haptics-rquickjs = { path = "bindings/adapters/lim-haptics-rquickjs" }
+lim-liquid-glass-rquickjs = { path = "bindings/adapters/lim-liquid-glass-rquickjs" }
 taffy = { version = "0.16", default-features = false, features = [
     "std",
     "flexbox",
@@ -19,23 +106,34 @@ taffy = { version = "0.16", default-features = false, features = [
     "content_size",
     "detailed_layout_info",
 ] }
-# The vendored renderer queries Ganesh capabilities on Android and Linux.
-skia-safe = { version = "=0.158.0", features = ["gl"] }
+skia-safe = "0.158"
 slotmap = "1.1"
 smallvec = "1.15"
 bitflags = "2"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 rquickjs = "0.15"
-lim-rquickjs = { path = "bindings/lim-rquickjs" }
-lim-text = { path = "plugins/portable/lim-text" }
+metal = "0.33"
 objc2 = "0.5"
 objc2-foundation = "0.2"
 objc2-app-kit = "0.2"
-lim-a11y = { path = "plugins/portable/lim-a11y" }
-lim-input = { path = "plugins/platform/lim-input" }
-metal = "0.33"
 objc2-quartz-core = "0.2"
 block2 = "0.5"
 core-graphics-types = "0.2"
+jni-sys = "0.4"
 accesskit = "0.25"
 accesskit_consumer = "0.39"
 accesskit_macos = "0.27"
+accesskit_android = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.release.package.lim-ui-core]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3

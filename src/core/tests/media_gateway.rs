@@ -305,3 +305,85 @@ async fn preserves_upstream_content_type_and_falls_back_on_octet_stream() {
 
     task.abort();
 }
+
+#[tokio::test]
+async fn variant_query_falls_back_on_400_and_remote_url_for_strips_query() {
+    use miaobb_native_core::infrastructure::image_variants::{
+        ImageFormatPref, ImageTier, ImageVariantResolver,
+    };
+    use reqwest::header::{CONTENT_TYPE, HeaderMap};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct TestSuffixResolver;
+    impl ImageVariantResolver for TestSuffixResolver {
+        fn try_resolve(
+            &self,
+            base_url: &str,
+            tier: ImageTier,
+            fmt: ImageFormatPref,
+            _preserve_animation: bool,
+        ) -> Option<Vec<String>> {
+            let width = tier.max_edge_px()?;
+            if fmt == ImageFormatPref::Avif {
+                Some(vec![
+                    format!("{base_url}@{width}w.avif"),
+                    format!("{base_url}@{width}w.webp"),
+                    base_url.to_owned(),
+                ])
+            } else {
+                Some(vec![format!("{base_url}@{width}w.webp"), base_url.to_owned()])
+            }
+        }
+    }
+
+    let upstream = MockServer::start().await;
+    // AVIF returns 400 -> gateway must transparently fail over to WebP.
+    Mock::given(method("GET"))
+        .and(path("/bfs/archive/cover.jpg@672w.avif"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bfs/archive/cover.jpg@672w.webp"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/webp")
+                .set_body_bytes(b"RIFFWEBP672".to_vec()),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bfs/archive/cover.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(b"ORIGJPG".to_vec()),
+        )
+        .mount(&upstream)
+        .await;
+
+    let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+    gateway.push_image_resolver(Box::new(TestSuffixResolver));
+    let origin_url = format!("{}/bfs/archive/cover.jpg", upstream.uri());
+    let proxied = gateway
+        .register_remote_headers(&origin_url, "image/jpeg", HeaderMap::new())
+        .unwrap();
+    let server = gateway.clone();
+    let task = tokio::spawn(async move { server.serve().await });
+
+    let variant_url = format!("{proxied}?tier=medium&fmt=avif&anim=0");
+    assert_eq!(gateway.remote_url_for(&variant_url).as_deref(), Some(origin_url.as_str()));
+
+    let resp_variant = reqwest::get(&variant_url).await.unwrap();
+    assert_eq!(resp_variant.status(), 200);
+    assert_eq!(resp_variant.headers()[CONTENT_TYPE], "image/webp");
+    assert_eq!(resp_variant.bytes().await.unwrap().as_ref(), b"RIFFWEBP672");
+
+    // Plain proxy URL without query still serves the original untouched.
+    let resp_orig = reqwest::get(&proxied).await.unwrap();
+    assert_eq!(resp_orig.status(), 200);
+    assert_eq!(resp_orig.bytes().await.unwrap().as_ref(), b"ORIGJPG");
+
+    task.abort();
+}
