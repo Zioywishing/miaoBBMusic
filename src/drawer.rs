@@ -13,6 +13,7 @@ use skia_safe::{
     font_style::{Slant, Width},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
+use std::cell::Cell;
 
 type Box4 = [f32; 4];
 const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
@@ -22,6 +23,55 @@ const RATIOS: [(&str, &str); 4] = [
     ("16:9", "16:9"),
     ("4:3", "4:3"),
 ];
+const DRAWER_SECTION_KEYS: [&str; 15] = [
+    "drawer.section.hub",
+    "drawer.section.quality",
+    "drawer.section.line",
+    "drawer.section.audio",
+    "drawer.section.speed",
+    "drawer.section.sleep",
+    "drawer.section.plugins",
+    "drawer.section.display",
+    "drawer.section.info",
+    "drawer.section.queue",
+    "drawer.section.loop",
+    "drawer.section.subtitles",
+    "drawer.section.danmaku",
+    "drawer.section.download",
+    "drawer.section.extension",
+];
+
+thread_local! {
+    static LAST_DRAWER_CUE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn section_key(section: &str) -> &'static str {
+    match section {
+        "quality" => "drawer.section.quality",
+        "line" => "drawer.section.line",
+        "audio" | "audioQuality" => "drawer.section.audio",
+        "speed" => "drawer.section.speed",
+        "sleep" | "timer" => "drawer.section.sleep",
+        "plugins" | "scenes" | "audioScenes" => "drawer.section.plugins",
+        "settings" | "display" => "drawer.section.display",
+        "info" => "drawer.section.info",
+        "queue" => "drawer.section.queue",
+        "loop" => "drawer.section.loop",
+        "subtitles" | "tracks" => "drawer.section.subtitles",
+        "danmaku" => "drawer.section.danmaku",
+        "download" => "drawer.section.download",
+        "extension" => "drawer.section.extension",
+        _ => "drawer.section.hub",
+    }
+}
+
+pub(crate) fn episode_id(ep: &Value) -> String {
+    if ep["isPgc"] == true && ms(&ep["epId"]) > 0 {
+        format!("ep{}", ms(&ep["epId"]))
+    } else {
+        s(&ep["videoId"]).to_owned()
+    }
+}
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -147,23 +197,11 @@ fn glyph(ui: &mut Ui<'_>, path: &str, x: f32, y: f32, d: f32, color: Color) {
     });
 }
 fn chevron(ui: &mut Ui<'_>, x: f32, cy: f32, color: Color) {
-    glyph(ui, "M9 18 15 12 9 6", x, cy - 7.6, 15.2, color);
+    ui.icon("chevron", x, cy - 7.6, 15.2, color);
 }
-fn knob(ui: &mut Ui<'_>, x: f32, y: f32, r: f32, blur: f32, alpha: u8, color: Color) {
-    let pad = r + blur * 2.;
-    ui.paint(x - pad, y - pad, pad * 2., pad * 2., |c| {
-        let mut p = Paint::default();
-        p.set_anti_alias(true)
-            .set_color(Color::BLACK.with_a(alpha))
-            .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, blur / 2., true));
-        c.draw_circle((pad, pad + 1.), r, &p);
-        p.set_mask_filter(None).set_color(color);
-        c.draw_circle((pad, pad), r, &p);
-    });
-}
-fn switch(ui: &mut Ui<'_>, right: f32, cy: f32, on: bool, action: Action) {
+fn switch(ui: &mut Ui<'_>, key: &str, right: f32, cy: f32, on: bool, action: Action) {
     let x = right - 40.;
-    crate::components::switch(ui, x, cy, on, 1., true);
+    crate::components::switch_keyed(ui, key, x, cy, on, 1., true);
     hit(ui, [x, cy - 22., 40., 44.], action);
 }
 fn slider(
@@ -174,17 +212,7 @@ fn slider(
     fraction: f32,
     change: impl Fn(f32) -> Action + 'static,
 ) {
-    let theme = ui.p;
-    if w <= 13. {
-        return;
-    }
-    let v = fraction.clamp(0., 1.);
-    ui.rect(x, cy - 2., w, 4., 2., theme.strong);
-    ui.rect(x, cy - 2., w * v, 4., 2., theme.cta);
-    knob(ui, x + 6.4 + (w - 12.8) * v, cy, 6.4, 3., 89, theme.cta);
-    ui.slider(x, cy - 16., w, 32., move |at| {
-        change(((at * w - 6.4) / (w - 12.8)).clamp(0., 1.))
-    });
+    crate::components::slider(ui, x, cy - 22., w, 44., fraction, true, change);
 }
 
 // A measuring pass on phones gives the sheet its intrinsic height, including
@@ -211,6 +239,38 @@ impl Flow<'_, '_> {
     }
     fn notice(&mut self, value: &str) {
         self.row(67.5, |ui, b| center(ui, b, value, (13., 400, ui.p.muted)));
+    }
+    fn disclose(&mut self, key: &'static str, open: bool, draw: impl FnOnce(&mut Flow<'_, '_>)) {
+        let mut y = self.y;
+        let (x, w, active) = (self.x, self.w, self.draw);
+        crate::components::disclosure(self.ui, key, open, |ui| {
+            let mut inner = Flow {
+                ui,
+                draw: active,
+                x,
+                y,
+                w,
+            };
+            draw(&mut inner);
+            y = inner.y;
+        });
+        self.y = y;
+    }
+    fn route_body(&mut self, key: &'static str, draw: impl FnOnce(&mut Flow<'_, '_>)) {
+        let mut y = self.y;
+        let (x, w, active) = (self.x, self.w, self.draw);
+        crate::tabs::route_body(self.ui, key, |ui| {
+            let mut inner = Flow {
+                ui,
+                draw: active,
+                x,
+                y,
+                w,
+            };
+            draw(&mut inner);
+            y = inner.y;
+        });
+        self.y = y;
     }
 }
 
@@ -278,30 +338,22 @@ pub fn render(
         &[]
     };
     let batch = candidates.len() > 1;
-    let pad = match (sheet, batch) {
-        (true, true) => 14.4,
-        (true, false) | (false, true) => 16.,
-        _ => 18.,
-    };
+    let has_handle = sheet && !embedded;
+    // Keep horizontal/vertical header chrome invariant between single and batch
+    // download states so candidates finishing never shifts the drawer header.
+    let pad = if sheet { 16. } else { 18. };
     let inset = pad + if sheet { 0. } else { 1. };
     let inner = width - inset - pad;
     if inner <= 0. {
         return;
     }
-    let top = match (sheet, batch) {
-        (true, true) => 19.4,
-        (true, false) => 25.8,
-        (false, true) => 12.,
-        _ => 16.,
-    };
+    let top = if has_handle { 25.8 } else { 16. };
     let bottom = if sheet {
-        (if batch { 12_f32 } else { 20. }).max(props["safeBottom"].as_f64().unwrap_or(0.) as f32)
-    } else if batch {
-        13.6
+        20_f32.max(props["safeBottom"].as_f64().unwrap_or(0.) as f32)
     } else {
         20.
     };
-    let start = top + if batch { 46. } else { 52. };
+    let start = top + 52.;
     let old = ui.p;
     if full {
         ui.p = Palette::new(true);
@@ -329,7 +381,7 @@ pub fn render(
     } else {
         (ui.w - width, 0.)
     };
-    if sheet && !embedded {
+    if has_handle || (full && !split) {
         popup.scrim(ui, ui.p.scrim);
     }
     popup.drawer(ui, [x, y, width, height], sheet);
@@ -339,48 +391,89 @@ pub fn render(
         backdrop(ui, [x, y, width, height], sheet, split, full);
     }
     ui.hit(x, y, width, height, Action::None);
+    let active_key = section_key(section);
+    let mut section_slots = None;
+    for key in DRAWER_SECTION_KEYS {
+        let slots = ui
+            .scene
+            .disclosures
+            .bind(ui.engine, key, key == active_key, ui.scene.reduced);
+        if key == active_key {
+            section_slots = slots;
+        }
+    }
+    if !matches!(section, "subtitles" | "tracks") {
+        LAST_DRAWER_CUE.with(|c| c.set(None));
+    }
+    let mut active_cue_scroll: Option<(usize, f32, f32)> = None;
+    let mut drawer_extent = height;
     ui.scroll("drawer", x, y, width, height, |ui| {
-        if sheet {
-            ui.rect(
-                (width - 36.) / 2.,
-                if batch { 9. } else { 11.4 },
-                36.,
-                4.,
-                2.,
-                ui.p.strong,
-            );
+        if has_handle {
+            ui.rect((width - 36.) / 2., 11.4, 36., 4., 2., ui.p.strong);
         }
         d.header(ui, inset, top, inner);
-        let mut flow = Flow {
-            ui,
-            draw: true,
-            x: inset,
-            y: start,
-            w: inner,
-        };
-        if section == "extension" {
-            let id = extensions.drawer_id.clone();
-            flow.y += extensions.detail(
-                flow.ui,
-                &id,
-                inset,
-                start,
-                inner,
-                dpr,
-                !status.paused && !status.ended,
-            );
-            return flow.y + bottom;
-        } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
-            flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
-            flow.y += 4.;
-        }
-        if batch {
-            d.batch_download(&mut flow, height - start - bottom, candidates);
-        } else {
-            d.content(&mut flow);
-        }
-        flow.y + bottom
+        let mut end = start;
+        let (shift, opacity) = section_slots
+            .map(|(s, o)| (Some(s), Some(o)))
+            .unwrap_or((None, None));
+        crate::controls::layer(ui, shift, opacity, true, |ui| {
+            let mut flow = Flow {
+                ui,
+                draw: true,
+                x: inset,
+                y: start,
+                w: inner,
+            };
+            if section == "extension" {
+                let id = extensions.drawer_id.clone();
+                flow.y += extensions.detail(
+                    flow.ui,
+                    &id,
+                    inset,
+                    start,
+                    inner,
+                    dpr,
+                    !status.paused && !status.ended,
+                );
+                end = flow.y;
+                return;
+            } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
+                flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
+                flow.y += 4.;
+            }
+            if batch {
+                d.batch_download(&mut flow, height - start - bottom, candidates);
+            } else {
+                active_cue_scroll = d.content(&mut flow);
+            }
+            end = flow.y;
+        });
+        drawer_extent = end + bottom;
+        drawer_extent
     });
+    if let Some((cue_idx, cue_y, cue_h)) = active_cue_scroll {
+        let changed = LAST_DRAWER_CUE.with(|c| {
+            let prev = c.get();
+            c.set(Some(cue_idx));
+            prev != Some(cue_idx)
+        });
+        if changed && drawer_extent > height {
+            let target =
+                (cue_y - (height - cue_h) * 0.42).clamp(0., (drawer_extent - height).max(0.));
+            let reduced = ui.scene.reduced;
+            ui.scene.scroll(ui.engine, "drawer", |state| {
+                if state.is_dragging() {
+                    return Ok(());
+                }
+                if reduced {
+                    state.jump_to([0., target])?;
+                } else {
+                    state.animate_to([0., target], 180., 27.)?;
+                }
+                Ok(())
+            });
+        }
+    }
     ui.p = old;
 }
 
@@ -810,32 +903,44 @@ impl Drawer<'_> {
             _ => "播放器设置",
         };
         let back = title != "播放器设置" && self.props["sidebarFromHub"] != false;
+        let bar_area = Rect::from_xywh((x - 10.).max(0.), (y - 3.).max(0.), w + 20., 44.);
+        let bar = crate::components::TopBar::layout(bar_area, 44., 0.);
         if back {
-            ui.icon("back", x + 3.6, y + 10., 18., theme.ink);
-            ui.hit(
-                x - 6.4,
-                y,
-                38.,
-                38.,
+            crate::components::icon_button(
+                ui,
+                bar.back,
+                "back",
+                18.,
+                theme.ink,
                 more(if self.section == "extension" {
                     "plugins"
                 } else {
                     ""
                 }),
             );
+            left(
+                ui,
+                [
+                    bar.title.left,
+                    bar.title.top,
+                    bar.title.width(),
+                    bar.title.height(),
+                ],
+                title,
+                (15., 600, theme.ink),
+            );
+        } else {
+            left(
+                ui,
+                [x, bar_area.top, (bar.actions.left - x).max(0.), 44.],
+                title,
+                (15., 600, theme.ink),
+            );
         }
-        let dx = if back { 29.2 } else { 0. };
-        left(
-            ui,
-            [x + dx, y, w - dx - 39.6, 38.],
-            title,
-            (15., 600, theme.ink),
-        );
-        ui.icon("close", x + w - 21.6, y + 10., 18., theme.ink);
-        ui.hit(x + w - 31.6, y, 38., 38., run("ui.dismiss"));
+        crate::components::icon_button(ui, bar.actions, "close", 18., theme.ink, run("ui.dismiss"));
     }
 
-    fn content(&self, f: &mut Flow<'_, '_>) {
+    fn content(&self, f: &mut Flow<'_, '_>) -> Option<(usize, f32, f32)> {
         match self.section {
             "quality" | "audio" | "audioQuality" | "speed" | "line" => self.options(f),
             "sleep" | "timer" => self.sleep(f),
@@ -844,11 +949,12 @@ impl Drawer<'_> {
             "info" => self.info(f),
             "queue" => self.queue(f),
             "loop" => self.practice(f),
-            "subtitles" | "tracks" => self.subtitles(f),
+            "subtitles" | "tracks" => return self.subtitles(f),
             "danmaku" => self.danmaku(f),
             "download" => self.download(f),
             _ => self.hub(f),
         }
+        None
     }
 
     fn hub(&self, f: &mut Flow<'_, '_>) {
@@ -1012,12 +1118,18 @@ impl Drawer<'_> {
                             "纯听省电模式",
                             (13., 400, theme.ink),
                         );
+                        hit(
+                            ui,
+                            [x + 1., y, w - 2., h],
+                            Action::Run("player.audioFocus", json!(!on)),
+                        );
                         switch(
                             ui,
+                            "drawer.audioFocus",
                             x + w - 13.,
                             y + h / 2.,
                             on,
-                            Action::Run("player.audioFocus", json!(!on)),
+                            Action::None,
                         );
                     }
                     HubRow::Volume(v) => {
@@ -1062,52 +1174,12 @@ fn option(f: &mut Flow<'_, '_>, label: &str, active: bool, action: Action, h: f3
     f.y += 4.;
 }
 
-fn segments(ui: &mut Ui<'_>, b @ [x, y, w, h]: Box4, items: &[Button], size: f32) {
-    let theme = ui.p;
-    let pill = size == 13.;
-    panel(
-        ui,
-        b,
-        if pill { h / 2. } else { 10. },
-        theme.soft,
-        theme.line,
-    );
-    let intrinsic: Vec<_> = items
+fn segments(ui: &mut Ui<'_>, key: &'static str, [x, y, w, h]: Box4, items: &[Button], size: f32) {
+    let entries: Vec<_> = items
         .iter()
-        .map(|t| ui.measure(&t.label, size, t.active))
+        .map(|t| crate::tabs::Entry::new(&t.label, t.active, t.action.clone()))
         .collect();
-    let space = w - 8.4 - 3.2 * (items.len().saturating_sub(1) as f32);
-    let extra = (space - intrinsic.iter().sum::<f32>()) / items.len().max(1) as f32;
-    let mut dx = x + 4.2;
-    for (t, tw) in items.iter().zip(intrinsic) {
-        let tw = if extra < 0. {
-            space / items.len() as f32
-        } else {
-            tw + extra
-        };
-        let r = [dx, y + 4.2, tw, h - 8.4];
-        if t.active {
-            panel(
-                ui,
-                r,
-                if pill { h / 2. } else { 7. },
-                theme.hover,
-                theme.strong,
-            );
-        }
-        center(
-            ui,
-            r,
-            &t.label,
-            if t.active {
-                (size, 600, theme.ink)
-            } else {
-                (size, 500, theme.muted)
-            },
-        );
-        hit(ui, r, t.action.clone());
-        dx += tw + 3.2;
-    }
+    crate::tabs::segmented(ui, key, x, y, w, h, &entries, size);
 }
 
 // Match the Vue scene store's persistent fields. The native player also
@@ -1224,57 +1296,6 @@ fn scene_menu(scene: &Value, active: &[Value], has_room: bool) -> Action {
     Action::Menu(actions)
 }
 
-fn scene_tab(
-    ui: &mut Ui<'_>,
-    x: f32,
-    h: f32,
-    name: &str,
-    active: bool,
-    add: bool,
-    action: Action,
-) -> f32 {
-    let theme = ui.p;
-    let style = if active {
-        (13.12, 600, theme.ink)
-    } else {
-        (13.12, 400, theme.muted)
-    };
-    let label = paragraph(ui, name, 1e6, style, TextAlign::Left, false);
-    let prefix = if add { 13.6 + 4. } else { 0. };
-    let w = prefix + (label.longest_line() * 64.).ceil() / 64.;
-    let hovered = !active && ui.hovered(x, 0., w, h);
-    let label = if hovered {
-        paragraph(
-            ui,
-            name,
-            1e6,
-            (13.12, 400, theme.ink),
-            TextAlign::Left,
-            false,
-        )
-    } else {
-        label
-    };
-    if add {
-        glyph(
-            ui,
-            "M5 12h14 M12 5v14",
-            x,
-            (h - 13.6) / 2.,
-            13.6,
-            if hovered { theme.ink } else { theme.muted },
-        );
-    }
-    ui.paint(x, 0., w, h, |canvas| {
-        label.paint(canvas, (prefix, (h - label.height()) / 2.))
-    });
-    if active {
-        ui.rect(x, h - 1.5, w, 1.5, 0., theme.ink);
-    }
-    hit(ui, [x, 0., w, h], action);
-    x + w
-}
-
 pub(crate) fn live_selector(live: bool, section: &str) -> bool {
     live && matches!(section, "quality" | "line")
 }
@@ -1298,13 +1319,16 @@ impl Drawer<'_> {
         ]);
         let narrow = ui.w <= 600.;
         let row = if narrow || self.touch { 44. } else { 36. };
-        let extent = ((row + 2.) * count as f32 - 2.).max(row);
+        // Reserve 3-row minimum height while live options are loading so the
+        // menu does not snap vertically when qualities/lines arrive.
+        let visible_rows = count.max(3);
+        let extent = ((row + 2.) * visible_rows as f32 - 2.).max(row);
         let (x, y, width, height, header) = if narrow {
             let safe = self.props["safeBottom"].as_f64().unwrap_or_default() as f32;
             let w = (ui.w - 24.).clamp(1., 416.);
             let h = (extent + 66.).min(ui.h * 0.65).min(384.);
             let y = (ui.h - h - safe.max(12.)).max(0.);
-            popup.scrim(ui, Color::new(0x8f000000));
+            popup.scrim(ui, theme.scrim);
             popup.drawer(ui, [0., y, ui.w, ui.h - y], true);
             ((ui.w - w) / 2., y, w, h, 56.)
         } else {
@@ -1316,8 +1340,13 @@ impl Drawer<'_> {
             (x, y, w, h, 0.)
         };
         let r = if narrow { 16. } else { 12. };
-        let color = if narrow { 0xff1a1c23 } else { 0xff22242c };
-        ui.rect(x, y, width, height, r, Color::new(color));
+        let bg = if narrow {
+            theme.surface
+        } else {
+            theme.surface_elevated
+        };
+        crate::components::panel_shadow(ui, x, y, width, height, r, true);
+        ui.rect(x, y, width, height, r, bg);
         ui.border(x, y, width, height, r, theme.strong);
         ui.hit(x, y, width, height, Action::None);
         if narrow {
@@ -1336,12 +1365,12 @@ impl Drawer<'_> {
                 theme.ink,
                 1,
             );
-            ui.icon("close", x + width - 40., y + 18., 20., theme.ink);
-            ui.hit(
-                x + width - 56.,
-                y + 4.,
-                48.,
-                48.,
+            crate::components::icon_button(
+                ui,
+                Rect::from_xywh(x + width - 52., y + 6., 44., 44.),
+                "close",
+                20.,
+                theme.ink,
                 Action::Run("ui.dismiss", Value::Null),
             );
             ui.rect(x + 1., y + header - 1., width - 2., 1., 0., theme.line);
@@ -1371,7 +1400,7 @@ impl Drawer<'_> {
                     };
                     let y = (row + 2.) * i as f32;
                     if active {
-                        ui.rect(0., y, inner, row, 8., Color::new(0x1fffffff));
+                        ui.rect(0., y, inner, row, 8., theme.soft);
                     }
                     ui.text(
                         &label,
@@ -1386,7 +1415,18 @@ impl Drawer<'_> {
                     ui.hit(0., y, inner, row, action);
                 }
                 if count == 0 {
-                    ui.center("加载中", 0., 0., inner, row, 13., false, theme.muted);
+                    for i in 0..3 {
+                        let y = (row + 2.) * i as f32;
+                        let frac = [0.68, 0.54, 0.46][i];
+                        ui.rect(
+                            10.,
+                            y + (row - 12.) * 0.5,
+                            (inner - 20.) * frac,
+                            12.,
+                            6.,
+                            theme.soft,
+                        );
+                    }
                 }
                 extent
             },
@@ -1583,7 +1623,7 @@ impl Drawer<'_> {
             },
         );
         f.y += 4.;
-        if manage {
+        f.disclose("drawer.scenes.manage", manage, |f| {
             f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
             for item in items {
                 f.row(48., |ui, [x, y, w, h]| {
@@ -1635,20 +1675,14 @@ impl Drawer<'_> {
                     } else {
                         theme.muted
                     };
-                    glyph(
-                        ui,
-                        TRASH,
-                        x + w - size / 2. - 7.6,
-                        center - 7.6,
-                        15.2,
-                        color,
-                    );
+                    ui.icon("trash", x + w - size / 2. - 7.6, center - 7.6, 15.2, color);
                     hit(ui, delete, scene_remove(item));
                     ui.rect(x, y + h - 1., w, 1., 0., theme.line);
                 });
             }
-        } else {
-            f.row(size + 1., |ui, [x, y, w, _]| {
+        });
+        if !manage {
+            f.row(45., |ui, [x, y, w, _]| {
                 let selected = items
                     .iter()
                     .position(|scene| nodes.len() == active.len() && scene_matches(scene, &active));
@@ -1657,34 +1691,65 @@ impl Drawer<'_> {
                 } else {
                     Action::Run("player.pluginBypass", json!(true))
                 };
-                ui.hscroll("drawer-scenes", x, y, w, size, |ui| {
-                    let mut end =
-                        scene_tab(ui, 0., size, "全部直通", nodes.is_empty(), false, bypass);
-                    for (i, item) in items.iter().enumerate() {
-                        end = scene_tab(
+                let mut entries = Vec::with_capacity(items.len() + 2);
+                entries.push(crate::tabs::Entry::new(
+                    "全部直通",
+                    nodes.is_empty(),
+                    bypass,
+                ));
+                for (i, item) in items.iter().enumerate() {
+                    entries.push(crate::tabs::Entry::new(
+                        s(&item["name"]),
+                        selected == Some(i),
+                        scene_restore(item),
+                    ));
+                }
+                if room && !active.is_empty() {
+                    entries.push(crate::tabs::Entry::new(
+                        "+ 保存场景",
+                        false,
+                        scene_save(&active, false),
+                    ));
+                }
+                let gap = if w < 360. { 14. } else { 22. };
+                let natural: f32 = entries
+                    .iter()
+                    .map(|e| ui.measure(e.label, 13.12, true).max(44.))
+                    .sum::<f32>()
+                    + gap * (entries.len().saturating_sub(1)) as f32;
+                if natural <= w {
+                    crate::tabs::text_tabs(ui, "drawer.scenes", x, y, w, &entries, 13.12);
+                } else {
+                    let scroll = ui.rail_offset("drawer-scenes", 0., natural, w);
+                    ui.hscroll("drawer-scenes", x, y, w, 44., |ui| {
+                        crate::tabs::text_tabs(
                             ui,
-                            end + 14.4,
-                            size,
-                            s(&item["name"]),
-                            selected == Some(i),
+                            "drawer.scenes",
+                            0.,
+                            0.,
+                            natural,
+                            &entries,
+                            13.12,
+                        );
+                        natural
+                    });
+                    let fw = w.min(24.);
+                    if scroll > 1. {
+                        crate::components::fade_edge(ui, x, y, fw, 44., theme.surface, true);
+                    }
+                    if scroll + w < natural - 1. {
+                        crate::components::fade_edge(
+                            ui,
+                            x + w - fw,
+                            y,
+                            fw,
+                            44.,
+                            theme.surface,
                             false,
-                            scene_restore(item),
                         );
                     }
-                    if room && !active.is_empty() {
-                        end = scene_tab(
-                            ui,
-                            end + 14.4,
-                            size,
-                            "保存场景",
-                            false,
-                            true,
-                            scene_save(&active, false),
-                        );
-                    }
-                    end
-                });
-                ui.rect(x, y + size, w, 1., 0., theme.line);
+                }
+                ui.rect(x, y + 44., w, 1., 0., theme.line);
             });
         }
         f.y += 8.;
@@ -1694,10 +1759,30 @@ impl Drawer<'_> {
         let theme = f.ui.p;
         let nodes = list(&self.props["activeNodes"]);
         let items = list(&self.props["audioScenes"]["items"]);
+        let scenes_loading = !self.props["audioScenes"].is_object() && nodes.is_empty();
         let scenes = !nodes.is_empty() || !items.is_empty();
-        if scenes {
-            self.audio_scenes(f, nodes, items);
+        if scenes_loading {
+            f.row(32., |ui, b| {
+                left(ui, b, "声效场景", (11.84, 400, theme.muted))
+            });
+            f.y += 4.;
+            f.row(36., |ui, [x, y, w, _]| {
+                ui.rect(x, y + 6., (w * 0.24).min(76.), 20., 10., theme.soft);
+                ui.rect(
+                    x + (w * 0.24).min(76.) + 14.,
+                    y + 6.,
+                    (w * 0.28).min(88.),
+                    20.,
+                    10.,
+                    theme.soft,
+                );
+                ui.rect(x, y + 35., w, 1., 0., theme.line);
+            });
+            f.y += 8.;
         }
+        f.disclose("drawer.audioScenes", scenes, |f| {
+            self.audio_scenes(f, nodes, items);
+        });
         let names = self.plugin_names();
         let n = self.active_plugins();
         // The scene strip owns bypass. Retain the newer one-click restore
@@ -1732,8 +1817,8 @@ impl Drawer<'_> {
             });
             f.y += 10.4;
         }
+        let expanded = n > 1 && self.route["drawerPluginOrder"] == true;
         if n > 1 {
-            let expanded = self.route["drawerPluginOrder"] == true;
             f.row(44., |ui, b @ [x, y, w, h]| {
                 left(
                     ui,
@@ -1741,47 +1826,53 @@ impl Drawer<'_> {
                     "调整顺序",
                     (13., 500, theme.ink),
                 );
-                chevron(ui, x + w - 29., y + h / 2., theme.muted);
+                ui.icon(
+                    if expanded { "up" } else { "down" },
+                    x + w - 29.,
+                    y + h / 2. - 7.6,
+                    15.2,
+                    theme.muted,
+                );
                 hit(ui, b, params(json!({"drawerPluginOrder":!expanded})));
             });
-            if expanded {
-                for (i, name) in names.iter().enumerate() {
-                    f.row(44., |ui, [x, y, w, h]| {
-                        left(ui, [x + 14., y, w - 108., h], name, (13., 400, theme.ink));
-                        for (dx, to, path) in [
-                            (88., i.checked_sub(1), "M12 19V5 M5 12l7-7 7 7"),
-                            (
-                                44.,
-                                (i + 1 < names.len()).then_some(i + 1),
-                                "M12 5v14 M5 12l7 7 7-7",
-                            ),
-                        ] {
-                            glyph(
-                                ui,
-                                path,
-                                x + w - dx + 14.,
-                                y + 14.,
-                                16.,
-                                if to.is_some() {
-                                    theme.ink
-                                } else {
-                                    theme.muted.with_a(100)
-                                },
-                            );
-                            if let Some(to) = to {
-                                ui.hit(
-                                    x + w - dx,
-                                    y,
-                                    44.,
-                                    44.,
-                                    Action::Run("player.pluginMove", json!({"from":i,"to":to})),
-                                );
-                            }
-                        }
-                    });
-                }
-            }
         }
+        f.disclose("drawer.plugins.order", expanded, |f| {
+            for (i, name) in names.iter().enumerate() {
+                f.row(44., |ui, [x, y, w, h]| {
+                    left(ui, [x + 14., y, w - 108., h], name, (13., 400, theme.ink));
+                    for (dx, to, path) in [
+                        (88., i.checked_sub(1), "M12 19V5 M5 12l7-7 7 7"),
+                        (
+                            44.,
+                            (i + 1 < names.len()).then_some(i + 1),
+                            "M12 5v14 M5 12l7 7 7-7",
+                        ),
+                    ] {
+                        glyph(
+                            ui,
+                            path,
+                            x + w - dx + 14.,
+                            y + 14.,
+                            16.,
+                            if to.is_some() {
+                                theme.ink
+                            } else {
+                                theme.muted.with_a(100)
+                            },
+                        );
+                        if let Some(to) = to {
+                            ui.hit(
+                                x + w - dx,
+                                y,
+                                44.,
+                                44.,
+                                Action::Run("player.pluginMove", json!({"from":i,"to":to})),
+                            );
+                        }
+                    }
+                });
+            }
+        });
         if !names.is_empty() {
             f.row(34., |ui, b| {
                 left(
@@ -1802,7 +1893,7 @@ impl Drawer<'_> {
             Button::new(title, params(json!({"aspectRatio":v}))).active(v == self.aspect().0)
         });
         f.row(if self.touch { 52.4 } else { 44.4 }, |ui, b| {
-            segments(ui, b, &options, 12.)
+            segments(ui, "drawer.aspect", b, &options, 12.)
         });
         f.y += 16.;
         f.row(68.4, |ui, b @ [x, y, w, h]| {
@@ -1821,7 +1912,14 @@ impl Drawer<'_> {
             );
             let on = self.mirror();
             hit(ui, b, params(json!({"mirrorHorizontal":!on})));
-            switch(ui, x + w - 15., y + h / 2., on, Action::None);
+            switch(
+                ui,
+                "drawer.mirror",
+                x + w - 15.,
+                y + h / 2.,
+                on,
+                Action::None,
+            );
         });
     }
 
@@ -1930,9 +2028,6 @@ impl Drawer<'_> {
     }
 }
 
-const TRASH: &str = "M3 6h18 M5 6l1 14a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-14 M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2 M10 10v8 M14 10v8";
-const REPEAT: &str =
-    "M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3";
 fn clock_point(ms: u64) -> String {
     format!("{:02}:{:02}.{}", ms / 60_000, ms / 1000 % 60, ms / 100 % 10)
 }
@@ -2179,7 +2274,7 @@ impl Drawer<'_> {
                     );
                     hit(ui, b, Action::Run("queue.bookmarkApply", args.clone()));
                     if let Some(delete) = buttons.first() {
-                        glyph(ui, TRASH, x + w - 34.6, y + h / 2. - 7.6, 15.2, theme.muted);
+                        ui.icon("trash", x + w - 34.6, y + h / 2. - 7.6, 15.2, theme.muted);
                         ui.hit(x + w - 49., y, 44., h, delete.action.clone());
                     }
                 },
@@ -2428,7 +2523,7 @@ fn group_buttons<'a>(blocks: &'a [Block], key: &str) -> &'a [Button] {
 }
 
 impl Drawer<'_> {
-    fn subtitles(&self, f: &mut Flow<'_, '_>) {
+    fn subtitles(&self, f: &mut Flow<'_, '_>) -> Option<(usize, f32, f32)> {
         let theme = f.ui.p;
         let toggle = button(self.tracks, "tracks.subtitles");
         let blocks = track_blocks(self.tracks, "字幕与歌词", "章节");
@@ -2472,34 +2567,27 @@ impl Drawer<'_> {
                     ui.measure(&progress, 11.52, false) + 8.
                 };
                 right(ui, [x, y, w, h], &progress, (11.52, 400, theme.muted));
-                ui.hscroll("drawer-subtitles", x, y, w - tail, h, |ui| {
-                    let mut dx = 0.;
-                    for b in toggle.into_iter().chain(primary) {
+                let entries: Vec<_> = toggle
+                    .into_iter()
+                    .chain(primary)
+                    .map(|b| {
                         let off = matches!(b.action, Action::Run("tracks.subtitles", _));
-                        let label = if off { "关闭" } else { &b.label };
+                        let label = if off { "关闭" } else { b.label.as_str() };
                         let on = if off { !b.active } else { b.active };
-                        let width = ui.measure(label, 13., on) + 24.;
-                        let r = [dx, 0., width, h];
-                        if on {
-                            ui.rect(dx, 0., width, h, h / 2., theme.soft);
-                        }
-                        center(
-                            ui,
-                            r,
-                            label,
-                            if on {
-                                (13., 600, theme.ink)
-                            } else {
-                                (13., 400, theme.muted)
-                            },
-                        );
-                        if !on {
-                            hit(ui, r, b.action.clone());
-                        }
-                        dx += width + 4.8;
-                    }
-                    (dx - 4.8).max(0.)
-                });
+                        crate::tabs::Entry::new(label, on, b.action.clone())
+                    })
+                    .collect();
+                crate::tabs::pill_strip(
+                    ui,
+                    "drawer.subtitles.tracks",
+                    "drawer-subtitles",
+                    x,
+                    y,
+                    (w - tail).max(1.),
+                    h,
+                    &entries,
+                    13.,
+                );
             });
             f.y += 7.2;
             f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
@@ -2512,7 +2600,15 @@ impl Drawer<'_> {
                     "字幕与歌词",
                     (13., 400, theme.ink),
                 );
-                switch(ui, x + w - 13., y + h / 2., btn.active, btn.action.clone());
+                hit(ui, b, btn.action.clone());
+                switch(
+                    ui,
+                    "drawer.subtitles",
+                    x + w - 13.,
+                    y + h / 2.,
+                    btn.active,
+                    Action::None,
+                );
             });
             f.y += 8.;
         }
@@ -2535,14 +2631,7 @@ impl Drawer<'_> {
                         value,
                         (13., 500, theme.ink),
                     );
-                    glyph(
-                        ui,
-                        "M6 9l6 6 6-6",
-                        x + width + 3.,
-                        y + h / 2. - 7.5,
-                        15.,
-                        theme.muted,
-                    );
+                    ui.icon("down", x + width + 3., y + h / 2. - 7.5, 15., theme.muted);
                     hit(ui, r, Action::Menu(secondary.to_vec()));
                 }
                 if offsets.len() >= 3 {
@@ -2585,114 +2674,185 @@ impl Drawer<'_> {
             f.y += 7.2;
             f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         }
-
-        let mut line_index = 0_usize;
-        for block in blocks {
-            match block {
-                Block::Section(name) if name == "第二字幕" => continue,
-                Block::Buttons(v)
-                    if !v.is_empty() && (v.as_slice() == primary || v.as_slice() == secondary) =>
-                {
-                    continue;
-                }
-                Block::Buttons(v) if v.len() >= 3 && v.as_slice() == offsets => {
-                    if v.len() > 3 {
-                        chips(f, &v[3..], h, false);
-                    }
-                }
-                Block::Row {
-                    title,
-                    meta,
-                    action: Action::Run("player.seek", v),
-                    buttons,
-                    ..
-                } => {
-                    let i = line_index;
-                    line_index += 1;
-                    let at = ms(&v["ms"]);
-                    let end = v["endMs"]
-                        .as_u64()
-                        .or_else(|| cues.get(i + 1).map(|v| ms(&v["ms"])));
-                    let translation = v["secondaryText"]
-                        .as_str()
-                        .or_else(|| meta.split_once(" · ").map(|v| v.1))
-                        .unwrap_or("");
-                    let on = active == Some(i);
-                    let icon = if self.touch { 44. } else { 38. };
-                    let width = f.w - 76.4 - icon;
-                    let p = paragraph(
-                        f.ui,
-                        title,
-                        width,
-                        if on {
-                            (13.5, 600, theme.ink)
+        let query = if cues.len() >= 15 {
+            s(&self.route["drawerSubtitleQuery"]).trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        if cues.len() >= 15 {
+            f.y += 7.2;
+            f.row(
+                if self.touch { 46. } else { 38. },
+                |ui, b @ [x, y, w, h]| {
+                    panel(ui, b, h / 2., theme.soft, theme.line);
+                    ui.icon("search", x + 12., y + h / 2. - 7.6, 15.2, theme.muted);
+                    left(
+                        ui,
+                        [x + 34., y, w - 76., h],
+                        if query.is_empty() {
+                            "搜索字幕或歌词…"
                         } else {
-                            (13.5, 400, theme.muted)
+                            &query
                         },
-                        TextAlign::Left,
-                        true,
+                        (
+                            13.,
+                            400,
+                            if query.is_empty() {
+                                theme.muted
+                            } else {
+                                theme.ink
+                            },
+                        ),
                     );
-                    let second = (!translation.is_empty()).then(|| {
-                        paragraph(
+                    hit(
+                        ui,
+                        b,
+                        Action::Input {
+                            label: "搜索字幕或歌词…".into(),
+                            initial: query.clone(),
+                            submit: Box::new(params(json!({"drawerSubtitleQuery":"$input"}))),
+                        },
+                    );
+                    if !query.is_empty() {
+                        ui.icon("close", x + w - 28., y + h / 2. - 7., 14., theme.muted);
+                        ui.hit(
+                            x + w - 42.,
+                            y,
+                            42.,
+                            h,
+                            params(json!({"drawerSubtitleQuery":""})),
+                        );
+                    }
+                },
+            );
+            f.y += 4.;
+        }
+
+        let mut active_cue_scroll = None;
+        let mut matched_any = false;
+        f.route_body("drawer.subtitles.tracks", |f| {
+            let mut line_index = 0_usize;
+            for block in blocks {
+                match block {
+                    Block::Section(name) if name == "第二字幕" => continue,
+                    Block::Buttons(v)
+                        if !v.is_empty()
+                            && (v.as_slice() == primary || v.as_slice() == secondary) =>
+                    {
+                        continue;
+                    }
+                    Block::Buttons(v) if v.len() >= 3 && v.as_slice() == offsets => {
+                        if v.len() > 3 {
+                            chips(f, &v[3..], h, false);
+                        }
+                    }
+                    Block::Row {
+                        title,
+                        meta,
+                        action: Action::Run("player.seek", v),
+                        buttons,
+                        ..
+                    } => {
+                        let i = line_index;
+                        line_index += 1;
+                        let at = ms(&v["ms"]);
+                        let end = v["endMs"]
+                            .as_u64()
+                            .or_else(|| cues.get(i + 1).map(|v| ms(&v["ms"])));
+                        let translation = v["secondaryText"]
+                            .as_str()
+                            .or_else(|| meta.split_once(" · ").map(|v| v.1))
+                            .unwrap_or("");
+                        let stamp = meta.split(" · ").next().unwrap_or_default();
+                        if !query.is_empty()
+                            && !title.to_lowercase().contains(&query)
+                            && !translation.to_lowercase().contains(&query)
+                            && !stamp.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        matched_any = true;
+                        let on = active == Some(i);
+                        let icon = if self.touch { 44. } else { 38. };
+                        let width = f.w - 76.4 - icon;
+                        // Keep constant weight (400) across active/inactive cues
+                        // so line-wrapping never jumps when playback advances.
+                        let p = paragraph(
                             f.ui,
-                            translation,
+                            title,
                             width,
-                            (12., 400, theme.muted),
+                            (13.5, 400, if on { theme.ink } else { theme.muted }),
                             TextAlign::Left,
                             true,
-                        )
-                    });
-                    let text_h = p.height() + second.as_ref().map_or(0., |q| q.height() + 2.24);
-                    let line_h = (text_h + 17.36).max(if self.touch { 46. } else { 42. });
-                    f.row(line_h, |ui, b @ [x, y, w, h]| {
-                        let range =
-                            end.map(|end| (at.saturating_sub(200), end.saturating_add(200)));
-                        let looping = range.is_some_and(|(a, b)| self.looping(a, b));
-                        if looping {
-                            panel(ui, b, 10., ui.p.accent.with_a(26), ui.p.accent.with_a(61));
-                        } else if on {
-                            panel(ui, b, 10., theme.soft, theme.line);
-                        }
-                        let stamp = meta.split(" · ").next().unwrap_or_default();
-                        left(
-                            ui,
-                            [x + 12.2, y + 10.92, 43.2, 17.86],
-                            stamp,
-                            (
-                                11.52,
-                                if on { 600 } else { 400 },
-                                if on { ui.p.accent } else { theme.muted },
-                            ),
                         );
-                        ui.paint(x + 63.4, y + 8.68, width, text_h, |c| {
-                            p.paint(c, (0., 0.));
-                            if let Some(second) = second {
-                                second.paint(c, (0., p.height() + 2.24));
+                        let second = (!translation.is_empty()).then(|| {
+                            paragraph(
+                                f.ui,
+                                translation,
+                                width,
+                                (12., 400, theme.muted),
+                                TextAlign::Left,
+                                true,
+                            )
+                        });
+                        let text_h = p.height() + second.as_ref().map_or(0., |q| q.height() + 2.24);
+                        let line_h = (text_h + 17.36).max(if self.touch { 46. } else { 42. });
+                        let row_y = f.y;
+                        if on && query.is_empty() {
+                            active_cue_scroll = Some((i, row_y, line_h));
+                        }
+                        f.row(line_h, |ui, b @ [x, y, w, h]| {
+                            if !ui.visible_band(y, h) {
+                                return;
+                            }
+                            let range =
+                                end.map(|end| (at.saturating_sub(200), end.saturating_add(200)));
+                            let looping = range.is_some_and(|(a, b)| self.looping(a, b));
+                            if looping {
+                                panel(ui, b, 10., ui.p.accent.with_a(26), ui.p.accent.with_a(61));
+                            } else if on {
+                                panel(ui, b, 10., theme.soft, theme.line);
+                            }
+                            left(
+                                ui,
+                                [x + 12.2, y + 10.92, 43.2, 17.86],
+                                stamp,
+                                (11.52, 400, if on { ui.p.accent } else { theme.muted }),
+                            );
+                            ui.paint(x + 63.4, y + 8.68, width, text_h, |c| {
+                                p.paint(c, (0., 0.));
+                                if let Some(second) = second {
+                                    second.paint(c, (0., p.height() + 2.24));
+                                }
+                            });
+                            hit(ui, b, Action::Run("player.seek", v.clone()));
+                            if let Some((a, b)) = range {
+                                self.loop_button(
+                                    ui,
+                                    [x + w - icon - 1., y + (h - icon) / 2., icon, icon],
+                                    a,
+                                    b,
+                                );
                             }
                         });
-                        hit(ui, b, Action::Run("player.seek", v.clone()));
-                        if let Some((a, b)) = range {
-                            self.loop_button(
-                                ui,
-                                [x + w - icon - 1., y + (h - icon) / 2., icon, icon],
-                                a,
-                                b,
-                            );
+                        if !buttons.is_empty() {
+                            chips(f, buttons, h, false);
                         }
-                    });
-                    if !buttons.is_empty() {
-                        chips(f, buttons, h, false);
+                        f.y += 3.2;
+                        continue;
                     }
-                    f.y += 3.2;
-                    continue;
+                    _ => controls_block(f, block, self.touch),
                 }
-                _ => controls_block(f, block, self.touch),
+                f.y += 5.6;
             }
-            f.y += 5.6;
-        }
-        if blocks.is_empty() && toggle.is_none() {
-            f.notice("暂无字幕");
-        }
+            if !query.is_empty() && !matched_any {
+                f.notice("未找到匹配的字幕");
+            }
+            if blocks.is_empty() && toggle.is_none() {
+                f.notice("暂无字幕");
+            }
+        });
+        active_cue_scroll
     }
 
     fn looping(&self, a: u64, b: u64) -> bool {
@@ -2707,9 +2867,8 @@ impl Drawer<'_> {
             end
         };
         let on = self.looping(a, end);
-        glyph(
-            ui,
-            REPEAT,
+        ui.icon(
+            "repeat",
             x + (w - 14.72) / 2.,
             y + (h - 14.72) / 2.,
             14.72,
@@ -2816,24 +2975,55 @@ impl Drawer<'_> {
         } else {
             "queue"
         };
-        f.row(57.2,|ui,r @ [x,y,w,h]|{
-            card(ui,r);
-            let (label,path)=match s(&extra["playMode"]){
-                "single"=>("单曲循环","M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3 M11 11l1-1v4"),
-                "loop"=>("列表循环",REPEAT),
-                "shuffle"=>("随机","M18 3l3 3-3 3 M18 15l3 3-3 3 M3 6h2c7 0 7 12 14 12h2 M3 18h2c2 0 3-1 5-3 M14 9c2-2 3-3 5-3h2"),
-                _=>("顺序",REPEAT),
+        f.row(57.2, |ui, r @ [x, y, w, h]| {
+            card(ui, r);
+            let (label, path) = match s(&extra["playMode"]) {
+                "single" => (
+                    "单曲循环",
+                    Some("M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3 M11 11l1-1v4"),
+                ),
+                "loop" => ("列表循环", None),
+                "shuffle" => (
+                    "随机",
+                    Some("M18 3l3 3-3 3 M18 15l3 3-3 3 M3 6h2c7 0 7 12 14 12h2 M3 18h2c2 0 3-1 5-3 M14 9c2-2 3-3 5-3h2"),
+                ),
+                _ => ("顺序", None),
             };
-            let bw=ui.measure(label,13.,false)+48.4;
-            let b=[x+8.2,y+11.6,bw,34.];
-            panel(ui,b,17.,theme.surface,theme.line);
-            glyph(ui,path,x+21.2,y+21.,15.2,theme.ink);
-            left(ui,[x+43.6,y,bw-47.,h],label,(13.,500,theme.ink));
-            hit(ui,b,run("queue.mode"));
-            let on=extra["autoNext"].as_bool().unwrap_or(self.settings["autoPlayNext"]==true);
-            left(ui,[x+w-113.,y,54.,h],"自动连播",(13.,400,theme.secondary));
-            ui.hit(x+w-113.,y,100.,h,Action::Run("queue.autoNext",json!({"enabled":!on})));
-            switch(ui,x+w-13.,y+h/2.,on,Action::None);
+            let bw = ui.measure(label, 13., false) + 48.4;
+            let b = [x + 8.2, y + 11.6, bw, 34.];
+            panel(ui, b, 17., theme.surface, theme.line);
+            if let Some(svg) = path {
+                glyph(ui, svg, x + 21.2, y + 21., 15.2, theme.ink);
+            } else {
+                ui.icon("repeat", x + 21.2, y + 21., 15.2, theme.ink);
+            }
+            left(ui, [x + 43.6, y, bw - 47., h], label, (13., 500, theme.ink));
+            hit(ui, b, run("queue.mode"));
+            let on = extra["autoNext"]
+                .as_bool()
+                .unwrap_or(self.settings["autoPlayNext"] == true);
+            left(
+                ui,
+                [x + w - 113., y, 54., h],
+                "自动连播",
+                (13., 400, theme.secondary),
+            );
+            let toggle_x = (x + 8.2 + bw + 8.).min(x + w - 113.);
+            ui.hit(
+                toggle_x,
+                y,
+                (x + w - toggle_x).max(100.),
+                h,
+                Action::Run("queue.autoNext", json!({"enabled": !on})),
+            );
+            switch(
+                ui,
+                "drawer.queue.autoNext",
+                x + w - 13.,
+                y + h / 2.,
+                on,
+                Action::None,
+            );
         });
         if tabs {
             f.y += 14.;
@@ -2848,30 +3038,38 @@ impl Drawer<'_> {
                 })
                 .collect();
             f.row(if self.touch { 48.4 } else { 42.4 }, |ui, b| {
-                segments(ui, b, &choices, 13.)
+                segments(ui, "drawer.queue.tabs", b, &choices, 13.)
             });
         }
         f.y += 14.;
-        if tab == "season" {
-            let episodes = self.season_head(f);
-            self.episode_list(f, "season", episodes);
-        } else if tab == "chapters" {
-            f.label(&format!("视频章节 ({})", chapters.len()));
-            f.y += 8.;
-            self.episode_list(f, "chapters", chapters);
-        } else {
-            if parts.len() > 1 && (!tabs || tab == "parts") {
-                f.label(&format!("分 P ({})", parts.len()));
+        f.route_body("drawer.queue.tabs", |f| {
+            if tab == "season" {
+                let episodes = self.season_head(f);
+                self.episode_list(f, "season", episodes);
+            } else if tab == "chapters" {
+                f.label(&format!("视频章节 ({})", chapters.len()));
                 f.y += 8.;
-                self.episode_list(f, "parts", parts);
-                if !tabs {
-                    f.y += 14.;
+                self.episode_list(f, "chapters", chapters);
+            } else {
+                if parts.len() > 1 && (!tabs || tab == "parts") {
+                    f.label(&format!("分 P ({})", parts.len()));
+                    f.y += 8.;
+                    self.episode_list(f, "parts", parts);
+                    if !tabs {
+                        f.y += 14.;
+                    }
+                }
+                if tab == "queue" {
+                    self.queue_items(f);
                 }
             }
-            if tab == "queue" {
-                self.queue_items(f);
-            }
-        }
+        });
+    }
+
+    fn current_episode(&self, ep: &Value, vid: &str) -> bool {
+        let pgc_ep = ms(&self.detail()["pgc"]["epId"]);
+        (pgc_ep > 0 && pgc_ep == ms(&ep["epId"]))
+            || (!vid.is_empty() && (episode_id(ep) == vid || ep["videoId"] == vid))
     }
 
     fn season_head(&self, f: &mut Flow<'_, '_>) -> &[Value] {
@@ -2879,7 +3077,7 @@ impl Drawer<'_> {
         let season = self.season();
         let sections = list(&season["sections"]);
         let vid = self.video_id();
-        let current = |ep: &Value| !vid.is_empty() && ep["videoId"] == vid;
+        let current = |ep: &Value| self.current_episode(ep, &vid);
         let active = sections
             .iter()
             .position(|v| list(&v["episodes"]).iter().any(current))
@@ -2920,9 +3118,8 @@ impl Drawer<'_> {
                     s(&section["title"]),
                     (13., 500, theme.ink),
                 );
-                glyph(
-                    ui,
-                    "M6 9l6 6 6-6",
+                ui.icon(
+                    "down",
                     x + w - 145.,
                     y + 42. + cy / 2. - 7.,
                     14.,
@@ -2944,9 +3141,8 @@ impl Drawer<'_> {
             let h = if self.touch { 40. } else { 34. };
             let r = [x + w - 107., y + 42. + (cy - h) / 2., 94., h];
             panel(ui, r, h / 2., theme.surface, theme.line);
-            glyph(
-                ui,
-                "M16 5H3 M11 12H3 M16 19H3 M18 9v6 M21 12h-6",
+            ui.icon(
+                "list-plus",
                 x + w - 94.,
                 r[1] + h / 2. - 7.2,
                 14.4,
@@ -2958,10 +3154,18 @@ impl Drawer<'_> {
                 "加入队列",
                 (12., 500, theme.ink),
             );
+            let enqueue_items: Vec<Value> = episodes
+                .iter()
+                .map(|ep| {
+                    let mut v = (*ep).clone();
+                    v["videoId"] = json!(episode_id(ep));
+                    v
+                })
+                .collect();
             hit(
                 ui,
                 r,
-                Action::Run("ui.enqueueAll", json!({"items":episodes})),
+                Action::Run("ui.enqueueAll", json!({"items": enqueue_items})),
             );
         });
         f.y += 8.;
@@ -3054,7 +3258,13 @@ impl Drawer<'_> {
                     let on=if pid.is_empty(){i==0}else{part_id==pid};
                     (on,Action::Play{video_id:vid.clone(),part_id,title:s(&self.detail()["title"]).into(),cover:s(&self.detail()["coverResourceId"]).into(),start_ms:0})
                 }else{
-                    (item["videoId"]==vid,Action::Go(Route::new("detail",json!({"videoId":item["videoId"],"partId":item["partId"],"tile":item}))))
+                    (
+                        self.current_episode(item, &vid),
+                        Action::Go(Route::new(
+                            "detail",
+                            json!({"videoId": episode_id(item), "partId": item["partId"], "tile": item}),
+                        )),
+                    )
                 };
                 if on{panel(ui,b,10.,theme.soft,theme.strong);}
                 hit(ui,b,action);
@@ -3144,6 +3354,18 @@ impl Drawer<'_> {
             }
         });
         f.y += 8.;
+        let loading =
+            count == 0
+                && extra["ready"] == false
+                && !self.queue.blocks.iter().any(
+                    |b| matches!(b, Block::Buttons(v) if v.iter().any(|btn| btn.label == "重试")),
+                );
+        let reorder_slots = f.ui.scene.disclosures.bind(
+            f.ui.engine,
+            "drawer.queue.reorder",
+            reorder,
+            f.ui.scene.reduced,
+        );
         let mut index = 0_usize;
         let mut practice = false;
         for block in &self.queue.blocks {
@@ -3155,6 +3377,7 @@ impl Drawer<'_> {
                 _ if practice => continue,
                 Block::Buttons(items) if items.as_slice() == actions => continue,
                 Block::Empty(_) if count == 0 => continue,
+                Block::Text(t) if loading && t == "正在读取播放设置…" => continue,
                 Block::Row {
                     title,
                     meta,
@@ -3206,37 +3429,41 @@ impl Drawer<'_> {
                                 .find(|btn| matches!(&btn.action,Action::Run(op,_) if *op==method))
                         };
                         if reorder {
-                            for (n, key, path) in [
-                                (1., "queue.up", "M12 19V5 M5 12l7-7 7 7"),
-                                (0., "queue.down", "M12 5v14 M5 12l7 7 7-7"),
-                            ] {
-                                let sx = x + w - size - 5. - n * (size + 4.);
-                                let button = get(key);
-                                glyph(
-                                    ui,
-                                    path,
-                                    sx + size / 2. - 8.,
-                                    y + h / 2. - 8.,
-                                    16.,
-                                    if button.is_some() {
-                                        theme.ink
-                                    } else {
-                                        theme.muted.with_a(90)
-                                    },
-                                );
-                                ui.hit(
-                                    sx,
-                                    y,
-                                    size,
-                                    h,
-                                    button.map_or(Action::None, |v| v.action.clone()),
-                                );
-                            }
+                            let (shift, opacity) = reorder_slots
+                                .map(|(s, o)| (Some(s), Some(o)))
+                                .unwrap_or((None, None));
+                            crate::controls::layer(ui, shift, opacity, true, |ui| {
+                                for (n, key, path) in [
+                                    (1., "queue.up", "M12 19V5 M5 12l7-7 7 7"),
+                                    (0., "queue.down", "M12 5v14 M5 12l7 7 7-7"),
+                                ] {
+                                    let sx = x + w - size - 5. - n * (size + 4.);
+                                    let button = get(key);
+                                    glyph(
+                                        ui,
+                                        path,
+                                        sx + size / 2. - 8.,
+                                        y + h / 2. - 8.,
+                                        16.,
+                                        if button.is_some() {
+                                            theme.ink
+                                        } else {
+                                            theme.muted.with_a(90)
+                                        },
+                                    );
+                                    ui.hit(
+                                        sx,
+                                        y,
+                                        size,
+                                        h,
+                                        button.map_or(Action::None, |v| v.action.clone()),
+                                    );
+                                }
+                            });
                         } else if let Some(remove) = get("queue.remove") {
                             let sx = x + w - size - 5.;
-                            glyph(
-                                ui,
-                                TRASH,
+                            ui.icon(
+                                "trash",
                                 sx + size / 2. - 8.,
                                 y + h / 2. - 8.,
                                 16.,
@@ -3253,15 +3480,29 @@ impl Drawer<'_> {
             }
         }
         if count == 0 {
-            f.row(53.5, |ui, b| {
-                card(ui, b);
-                center(
-                    ui,
-                    b,
-                    "队列为空，可从视频详情或收藏添加。",
-                    (13., 400, theme.muted),
-                );
-            });
+            if loading {
+                for i in 0..3 {
+                    if i > 0 {
+                        f.y += 3.2;
+                    }
+                    f.row(61.6, |ui, b @ [x, y, w, _]| {
+                        card(ui, b);
+                        let frac = [0.68, 0.56, 0.62][i];
+                        ui.rect(x + 13., y + 13., (w - 42.) * frac, 14., 7., theme.hover);
+                        ui.rect(x + 13., y + 37., (w - 42.) * 0.36, 11., 5.5, theme.hover);
+                    });
+                }
+            } else {
+                f.row(53.5, |ui, b| {
+                    card(ui, b);
+                    center(
+                        ui,
+                        b,
+                        "队列为空，可从视频详情或收藏添加。",
+                        (13., 400, theme.muted),
+                    );
+                });
+            }
         }
     }
 }
@@ -3297,7 +3538,15 @@ impl Drawer<'_> {
                 (12., 400, theme.muted),
             );
             let action = toggle.map_or_else(|| run("player.danmaku"), |v| v.action.clone());
-            switch(ui, x + w - 15., y + h / 2., enabled, action);
+            hit(ui, b, action);
+            switch(
+                ui,
+                "drawer.danmaku.enabled",
+                x + w - 15.,
+                y + h / 2.,
+                enabled,
+                Action::None,
+            );
         });
         f.y += 14.;
         let mode = self.route["drawerDmMode"].as_u64().unwrap_or(1);
@@ -3313,29 +3562,13 @@ impl Drawer<'_> {
             hit(ui,b,if guest{Action::Go(Route::root("login"))}else{Action::Input{label:hint.into(),initial:String::new(),submit:Box::new(send)}});
         });
         f.y += 9.6;
-        f.row(38.8, |ui, b @ [x, y, w, h]| {
-            panel(ui, b, h / 2., theme.soft, theme.line);
-            let width = (w - 14.8) / 3.;
-            for (i, (k, label)) in [(1, "滚动"), (5, "顶部"), (4, "底部")]
-                .into_iter()
-                .enumerate()
-            {
-                let r = [x + 4.2 + i as f32 * (width + 3.2), y + 4.2, width, h - 8.4];
-                if mode == k {
-                    panel(ui, r, h / 2., theme.hover, theme.strong);
-                }
-                center(
-                    ui,
-                    r,
-                    label,
-                    if mode == k {
-                        (12., 600, theme.ink)
-                    } else {
-                        (12., 500, theme.muted)
-                    },
-                );
-                hit(ui, r, params(json!({"drawerDmMode":k})));
-            }
+        f.row(38.8, |ui, [x, y, w, h]| {
+            let entries = [
+                crate::tabs::Entry::new("滚动", mode == 1, params(json!({"drawerDmMode": 1}))),
+                crate::tabs::Entry::new("顶部", mode == 5, params(json!({"drawerDmMode": 5}))),
+                crate::tabs::Entry::new("底部", mode == 4, params(json!({"drawerDmMode": 4}))),
+            ];
+            crate::tabs::segmented(ui, "drawer.danmaku.mode", x, y, w, h, &entries, 12.);
         });
         f.y += 9.6;
         f.row(28.4, |ui, [x, y, w, h]| {
@@ -3437,44 +3670,52 @@ impl Drawer<'_> {
                 (13., 400, theme.secondary),
             );
             let ty = y + 109.2;
-            ui.border(x + 15., ty, tw, area_h, area_h / 2., theme.line);
-            let width = (tw - 18.) / 4.;
-            for (i, label) in ["1/4", "1/2", "3/4", "全屏"].into_iter().enumerate() {
-                let value = (i + 1) as f32 / 4.;
-                let r = [
-                    x + 19.2 + i as f32 * (width + 3.2),
-                    ty + 4.2,
-                    width,
-                    area_h - 8.4,
-                ];
-                if area == value {
-                    panel(ui, r, area_h / 2., theme.surface, theme.line);
-                }
-                center(
-                    ui,
-                    r,
-                    label,
-                    if area == value {
-                        (13., 600, theme.ink)
-                    } else {
-                        (13., 500, theme.muted)
-                    },
-                );
-                hit(
-                    ui,
-                    r,
-                    Action::Run("tracks.style", json!({"key":"area","value":value})),
-                );
-            }
+            let entries = [
+                crate::tabs::Entry::new(
+                    "1/4",
+                    (area - 0.25).abs() < 0.01,
+                    Action::Run("tracks.style", json!({"key": "area", "value": 0.25})),
+                ),
+                crate::tabs::Entry::new(
+                    "1/2",
+                    (area - 0.5).abs() < 0.01,
+                    Action::Run("tracks.style", json!({"key": "area", "value": 0.5})),
+                ),
+                crate::tabs::Entry::new(
+                    "3/4",
+                    (area - 0.75).abs() < 0.01,
+                    Action::Run("tracks.style", json!({"key": "area", "value": 0.75})),
+                ),
+                crate::tabs::Entry::new(
+                    "全屏",
+                    (area - 1.0).abs() < 0.01,
+                    Action::Run("tracks.style", json!({"key": "area", "value": 1.0})),
+                ),
+            ];
+            crate::tabs::segmented(
+                ui,
+                "drawer.danmaku.area",
+                x + 15.,
+                ty,
+                tw,
+                area_h,
+                &entries,
+                13.,
+            );
         });
         f.y += 14.;
         f.row(222.8, |ui, b @ [x, y, w, _]| {
             card(ui, b);
-            for (i, (label, key, field)) in [
-                ("屏蔽顶部", "top", "blockTop"),
-                ("屏蔽底部", "bottom", "blockBottom"),
-                ("屏蔽滚动", "scroll", "blockScroll"),
-                ("防重叠", "overlap", "preventOverlap"),
+            for (i, (label, key, switch_key, field)) in [
+                ("屏蔽顶部", "top", "drawer.danmaku.top", "blockTop"),
+                ("屏蔽底部", "bottom", "drawer.danmaku.bottom", "blockBottom"),
+                ("屏蔽滚动", "scroll", "drawer.danmaku.scroll", "blockScroll"),
+                (
+                    "防重叠",
+                    "overlap",
+                    "drawer.danmaku.overlap",
+                    "preventOverlap",
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -3500,16 +3741,12 @@ impl Drawer<'_> {
                     label,
                     (13., 400, theme.ink),
                 );
-                switch(
-                    ui,
-                    x + w - 15.,
-                    top + 27.6,
-                    on,
-                    btn.map_or_else(
-                        || Action::Run("tracks.style", json!({"key":key})),
-                        |v| v.action.clone(),
-                    ),
+                let action = btn.map_or_else(
+                    || Action::Run("tracks.style", json!({"key":key})),
+                    |v| v.action.clone(),
                 );
+                hit(ui, [x + 1., top, w - 2., 55.2], action);
+                switch(ui, switch_key, x + w - 15., top + 27.6, on, Action::None);
             }
         });
         for block in self
@@ -3748,7 +3985,7 @@ impl Drawer<'_> {
             Button::new("仅音频", switch(true)).active(audio),
         ];
         f.row(if self.touch { 44.4 } else { 40.4 }, |ui, b| {
-            segments(ui, b, &modes, 12.)
+            segments(ui, "drawer.download.mode", b, &modes, 12.)
         });
         if !audio {
             f.y += 7.2;
@@ -4139,5 +4376,20 @@ mod tests {
                 json!({"id":"s","name":"通勤","nodes":nodes})
             )
         );
+    }
+
+    #[test]
+    fn pgc_episode_id_formats_ep_prefix_and_ugc_keeps_video_id() {
+        let pgc = json!({"isPgc": true, "epId": 987654, "videoId": "BV1IGNORED"});
+        assert_eq!(episode_id(&pgc), "ep987654");
+
+        let pgc_missing_ep = json!({"isPgc": true, "epId": 0, "videoId": "BV1FALLBACK"});
+        assert_eq!(episode_id(&pgc_missing_ep), "BV1FALLBACK");
+
+        let ugc = json!({"isPgc": false, "epId": 123, "videoId": "BV1UGC001"});
+        assert_eq!(episode_id(&ugc), "BV1UGC001");
+
+        let plain = json!({"videoId": "BV1PLAIN02"});
+        assert_eq!(episode_id(&plain), "BV1PLAIN02");
     }
 }
