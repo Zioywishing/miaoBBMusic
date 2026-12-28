@@ -236,6 +236,8 @@ pub(crate) struct RectFlight {
     clock: FrameClock,
     start_progress: f32,
     last_progress: f32,
+    #[cfg(any(test, target_os = "android"))]
+    max_text_alpha: f32,
 }
 impl RectFlight {
     pub(crate) fn new(from: Rect) -> Self {
@@ -247,20 +249,17 @@ impl RectFlight {
             clock: FrameClock::default(),
             start_progress: 0.,
             last_progress: 0.,
+            #[cfg(any(test, target_os = "android"))]
+            max_text_alpha: 0.,
         }
     }
     // Android draws the editable in a separate view. Its layout can lead
     // the GL surface by a frame. Keep the IME active throughout the flight,
     // and reveal the text smoothly once the field approaches its destination.
+    // Monotonic so an IME inset rebase mid-flight never blinks text back out.
     #[cfg(any(test, target_os = "android"))]
     pub(crate) fn text_alpha(&self) -> f32 {
-        let Some(dest) = self.target else { return 0. };
-        let remaining = (self.current.center_y() - dest.center_y())
-            .abs()
-            .max((self.current.left - dest.left).abs());
-        let geom = smooth((1. - remaining / 48.).clamp(0., 1.));
-        let timed = smooth(((self.last_progress - 0.35) / 0.55).clamp(0., 1.));
-        geom.max(timed)
+        self.max_text_alpha
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -268,6 +267,9 @@ impl RectFlight {
     }
     pub(crate) fn progress(&self) -> f32 {
         self.last_progress
+    }
+    pub(crate) fn time_progress(&self) -> f32 {
+        self.clock.progress
     }
     pub(crate) fn sample(&mut self, target: Rect, now: Instant) -> (Rect, f32) {
         if self.target.replace(target).is_some_and(|old| old != target) {
@@ -284,6 +286,15 @@ impl RectFlight {
             .clamp(0., 1.)
         };
         self.current = transform(self.from, target, p).map_rect(target).0;
+        #[cfg(any(test, target_os = "android"))]
+        {
+            let remaining = (self.current.center_y() - target.center_y())
+                .abs()
+                .max((self.current.left - target.left).abs());
+            let geom = smooth((1. - remaining / 24.).clamp(0., 1.));
+            let timed = smooth(((t - 0.65) / 0.35).clamp(0., 1.));
+            self.max_text_alpha = self.max_text_alpha.max(geom.max(timed));
+        }
         (self.from, p)
     }
 }
@@ -373,5 +384,32 @@ mod tests {
             0.
         );
         assert!(!m.active());
+    }
+    #[test]
+    fn rect_flight_text_alpha_stays_monotonic_across_ime_rebase() {
+        let start = Instant::now();
+        let mut f = RectFlight::new(Rect::from_xywh(24., 440., 60., 60.));
+        let pre_ime = Rect::from_xywh(248., 170., 576., 52.);
+        let post_ime = Rect::from_xywh(248., 32., 576., 52.);
+        let mut prev_alpha = 0.;
+        for step in 0..=8 {
+            f.sample(pre_ime, start + Duration::from_millis(step * 24));
+            let a = f.text_alpha();
+            assert!(a >= prev_alpha);
+            prev_alpha = a;
+        }
+        assert!(prev_alpha > 0.);
+        // IME animation pushes the resting search bar up by 138 dp mid-flight;
+        // text alpha must never dip back toward 0 and cause placeholder blink.
+        for step in 9..=16 {
+            f.sample(post_ime, start + Duration::from_millis(step * 24));
+            let a = f.text_alpha();
+            assert!(
+                a >= prev_alpha,
+                "text_alpha blinked down from {prev_alpha} to {a} at step {step}"
+            );
+            prev_alpha = a;
+        }
+        assert_eq!(f.text_alpha(), 1.);
     }
 }

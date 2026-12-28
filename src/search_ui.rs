@@ -483,14 +483,18 @@ pub(crate) fn soften_with_context(
     source: &skia_safe::Picture,
     w: f32,
     h: f32,
+    bg: Color,
     flat: bool,
     scale: f32,
 ) -> Option<skia_safe::Picture> {
     use skia_safe as sk;
     let mut recorder = sk::PictureRecorder::new();
     let dest = recorder.begin_recording(Rect::from_wh(w, h), false);
-    let mut paint = Paint::default();
     if flat {
+        let mut base = Paint::default();
+        base.set_color(bg);
+        dest.draw_rect(Rect::from_wh(w, h), &base);
+        let mut paint = Paint::default();
         paint.set_alpha(50);
         dest.draw_picture(source, None, Some(&paint));
     } else {
@@ -503,7 +507,7 @@ pub(crate) fn soften_with_context(
         c.clear(Color::TRANSPARENT);
         c.scale((scale, scale));
         c.draw_picture(source, None, None);
-        return soften_image_with_context(direct_context, small.image_snapshot(), scale);
+        return soften_image_with_context(direct_context, small.image_snapshot(), bg, scale);
     }
     recorder.finish_recording_as_picture(None)
 }
@@ -511,6 +515,7 @@ pub(crate) fn soften_with_context(
 pub(crate) fn soften_image_with_context(
     mut direct_context: Option<&mut skia_safe::gpu::DirectContext>,
     source: skia_safe::Image,
+    bg: Color,
     scale: f32,
 ) -> Option<skia_safe::Picture> {
     use skia_safe as sk;
@@ -526,11 +531,15 @@ pub(crate) fn soften_image_with_context(
         None,
     )?);
     f.draw_image(source, (0., 0.), Some(&paint));
+    let bounds = Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale);
     let mut recorder = sk::PictureRecorder::new();
-    let dest = recorder.begin_recording(
-        Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale),
-        false,
-    );
+    let dest = recorder.begin_recording(bounds, false);
+    // Bake the opaque theme veil inside the backdrop picture so crossfading
+    // `search_bg_alpha` 0 <-> 1 blends cleanly against sharp live/outgoing
+    // pages on both open and close without flashing empty bg or punching through.
+    let mut base = Paint::default();
+    base.set_color(bg);
+    dest.draw_rect(bounds, &base);
     dest.scale((1. / scale, 1. / scale));
     let mut overlay = Paint::default();
     overlay.set_alpha(102);
@@ -1235,7 +1244,54 @@ fn hot_heading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     h + 12.
 }
 
+/// Non-interactive symmetric exit pass for the idle search close plate (`×`)
+/// and discovery/history card while returning to a primary tab. Driven by the
+/// shared `search_chrome_*` and `search_body_*` slots without creating hit nodes.
+pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
+    let field_h = rect.height();
+    let trailing = Rect::from_xywh(rect.right + 12., rect.top, field_h, field_h);
+    let field_w = rect.width() + 12. + field_h;
+    crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, false, |ui| {
+        crate::glass::plate(
+            ui,
+            trailing,
+            [0.; 4],
+            !ui.p.dark,
+            Some(ui.scene.search_chrome_alpha),
+        );
+        crate::controls::layer(ui, None, Some(ui.scene.search_chrome_alpha), false, |ui| {
+            ui.icon(
+                "close",
+                trailing.center_x() - 10.,
+                trailing.center_y() - 10.,
+                20.,
+                ui.p.ink,
+            );
+        });
+    });
+    crate::controls::layer(
+        ui,
+        Some(ui.scene.search_body_shift),
+        Some(ui.scene.search_body_alpha),
+        false,
+        |ui| {
+            discovery_inner(ui, page, rect.left, rect.bottom, field_w, false);
+        },
+    );
+}
+
 fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    discovery_inner(ui, page, x, y, w, true)
+}
+
+fn discovery_inner(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    interactive: bool,
+) -> f32 {
     let p = ui.p;
     let mobile = ui.w <= 600.;
     let mut bottom = y;
@@ -1257,7 +1313,7 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
             1,
         );
         ui.center("清空", x + w - 62., bottom, 56., 44., 13., false, p.muted);
-        if !ui.pending {
+        if interactive && !ui.pending {
             ui.hit(
                 x + w - 64.,
                 bottom,
@@ -1266,32 +1322,42 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 Action::Run("search.history.clear", json!({})),
             );
         }
-        ui.scroll("search-history", x, bottom + 40., w, h - 46., |ui| {
-            for (index, value) in history.iter().enumerate() {
-                let term = s(value);
-                let y = index as f32 * 48.;
-                ui.icon("history", 18., y + 16., 16., p.muted);
-                ui.text(term, 48., y + 11., w - 100., 15., false, p.ink, 1);
-                ui.hit(
-                    4.,
-                    y,
-                    w - 52.,
-                    48.,
-                    keyword(ui.route, term, tab(&ui.route.params)),
-                );
-                ui.icon("close", w - 32., y + 17., 14., p.muted);
-                if !ui.pending {
+        if interactive {
+            ui.scroll("search-history", x, bottom + 40., w, h - 46., |ui| {
+                for (index, value) in history.iter().enumerate() {
+                    let term = s(value);
+                    let y = index as f32 * 48.;
+                    ui.icon("history", 18., y + 16., 16., p.muted);
+                    ui.text(term, 48., y + 11., w - 100., 15., false, p.ink, 1);
                     ui.hit(
-                        w - 48.,
+                        4.,
                         y,
+                        w - 52.,
                         48.,
-                        48.,
-                        Action::Run("search.history.remove", json!({"keyword":term})),
+                        keyword(ui.route, term, tab(&ui.route.params)),
                     );
+                    ui.icon("close", w - 32., y + 17., 14., p.muted);
+                    if !ui.pending {
+                        ui.hit(
+                            w - 48.,
+                            y,
+                            48.,
+                            48.,
+                            Action::Run("search.history.remove", json!({"keyword":term})),
+                        );
+                    }
                 }
+                history.len() as f32 * 48.
+            });
+        } else {
+            for (index, value) in history.iter().take(count).enumerate() {
+                let term = s(value);
+                let ry = bottom + 40. + index as f32 * 48.;
+                ui.icon("history", x + 18., ry + 16., 16., p.muted);
+                ui.text(term, x + 48., ry + 11., w - 100., 15., false, p.ink, 1);
+                ui.icon("close", x + w - 32., ry + 17., 14., p.muted);
             }
-            history.len() as f32 * 48.
-        });
+        }
         bottom += h;
     }
     let hot = items(&page.extra["hot"]);
@@ -1333,13 +1399,15 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 (13.44, 1.5, 400),
                 p.ink,
             );
-            ui.hit(
-                left,
-                top,
-                col_w,
-                42.,
-                keyword(ui.route, term, tab(&ui.route.params)),
-            );
+            if interactive {
+                ui.hit(
+                    left,
+                    top,
+                    col_w,
+                    42.,
+                    keyword(ui.route, term, tab(&ui.route.params)),
+                );
+            }
         }
         bottom += panel_h;
     }
@@ -2657,5 +2725,34 @@ mod tests {
         let mid = transform(idle, top, 0.5).map_rect(top).0;
         let ty = body_transform(idle, mid, top, 0.5).map_point((0., 0.)).y;
         assert!(ty > 0.);
+    }
+
+    #[test]
+    fn softened_backdrop_is_fully_opaque_with_baked_theme_veil() {
+        let mut rec = skia_safe::PictureRecorder::new();
+        let c = rec.begin_recording(Rect::from_wh(64., 64.), false);
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgb(0x22, 0x44, 0x88));
+        c.draw_rect(Rect::from_wh(64., 64.), &p);
+        let src = rec.finish_recording_as_picture(None).unwrap();
+        let bg = Color::from_rgb(0xf0, 0xf0, 0xe7);
+        for flat in [false, true] {
+            let pic = soften_with_context(None, &src, 64., 64., bg, flat, 1.).unwrap();
+            let mut surf = skia_safe::surfaces::raster_n32_premul((64, 64)).unwrap();
+            surf.canvas().clear(Color::TRANSPARENT);
+            surf.canvas().draw_picture(&pic, None, None);
+            let mut px = [0u8; 4];
+            let info = skia_safe::ImageInfo::new(
+                (1, 1),
+                skia_safe::ColorType::RGBA8888,
+                skia_safe::AlphaType::Premul,
+                None,
+            );
+            assert!(surf.read_pixels(&info, &mut px, 4, (32, 32)));
+            assert_eq!(
+                px[3], 255,
+                "softened backdrop (flat={flat}) must be fully opaque so live home never punches through"
+            );
+        }
     }
 }

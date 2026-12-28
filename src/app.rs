@@ -563,6 +563,7 @@ pub struct App {
     outgoing: Option<sk::Picture>,
     search_background: Option<(sk::Picture, bool)>,
     leaving_search_bg: Option<(sk::Picture, bool)>,
+    leaving_search_overlay: Option<render::LeavingSearchOverlay>,
     search_bg_draw: render::PictureHandle,
     search_bg_node: Option<NodeId>,
     pending_search_soften: Option<render::PendingSearchSoften>,
@@ -747,6 +748,7 @@ impl App {
             outgoing: None,
             search_background: None,
             leaving_search_bg: None,
+            leaving_search_overlay: None,
             search_bg_draw: render::PictureHandle::default(),
             search_bg_node: None,
             pending_search_soften: None,
@@ -1195,6 +1197,7 @@ impl App {
         self.outgoing = None;
         self.search_background = None;
         self.leaving_search_bg = None;
+        self.leaving_search_overlay = None;
         self.pending_search_soften = None;
         self.pending_freeze_outgoing = None;
         self.pending_composite = None;
@@ -1276,6 +1279,7 @@ impl App {
         if self.w != w || self.dpr != dpr {
             self.search_background = None;
             self.leaving_search_bg = None;
+            self.leaving_search_overlay = None;
         }
         if self.w != w {
             self.keyboard.last = self.keyboard.height;
@@ -1291,6 +1295,7 @@ impl App {
         if !keyboard_resize {
             self.previous = None;
             self.leaving_search_bg = None;
+            self.leaving_search_overlay = None;
         }
         self.leaving_dialog = None;
         // Preserve in-flight fullscreen transitions across OS fullscreen /
@@ -1397,6 +1402,7 @@ impl App {
             self.return_page = None;
             self.leaving_dialog = None;
             self.leaving_search_bg = None;
+            self.leaving_search_overlay = None;
             self.closing_notice = None;
             self.previous = None;
             self.animation = None;
@@ -1669,6 +1675,7 @@ impl App {
                 self.previous = None;
                 self.leaving_dialog = None;
                 self.leaving_search_bg = None;
+                self.leaving_search_overlay = None;
                 self.outgoing = None;
                 self.animation = None;
                 self.invalidate();

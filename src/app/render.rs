@@ -70,8 +70,14 @@ pub(super) struct PendingSearchSoften {
     pub source: sk::Picture,
     pub w: f32,
     pub h: f32,
+    pub bg: sk::Color,
     pub flat: bool,
     pub scale: f32,
+}
+
+pub(super) struct LeavingSearchOverlay {
+    pub page: std::rc::Rc<Page>,
+    pub rect: Rect,
 }
 
 /// Stable Signals state between structural changes. Clock-only frames move
@@ -710,11 +716,27 @@ impl App {
             settings["themeMode"] = json!("dark");
         }
         let [st, sr, sb, sl] = self.safe;
+        let search_ime_height = if self.modal.is_some() {
+            0.
+        } else if self.platform.uses_native_editor()
+            && self.screen.route.name == "search"
+            && s(&self.screen.route.params["query"]).is_empty()
+            && self.editor.active
+            && self.search_flight.is_some()
+            && self.keyboard.last > 0.
+        {
+            // Keep the opening search bar aimed at the known soft-keyboard
+            // resting height throughout flight so it never jumps in two stages
+            // when Android's WindowInsetsAnimation kicks in ~100 ms later.
+            self.keyboard.height.max(self.keyboard.last)
+        } else {
+            self.keyboard.height
+        };
         merge(
             &mut settings,
             json!({
                 "imeHeight": self.keyboard.height,
-                "searchImeHeight": if self.modal.is_none() { self.keyboard.height } else { 0. },
+                "searchImeHeight": search_ime_height,
                 "lastImeHeight": self.keyboard.last,
                 "immersive": full,
                 "coarsePointer": self.coarse,
@@ -1081,11 +1103,38 @@ impl App {
                             source: background.clone(),
                             w,
                             h,
+                            bg: p.bg,
                             flat: settings["glassMode"] == "tint",
                             scale,
                         });
                     }
                 };
+            let opening_idle_search = route.name == "search"
+                && s(&route.params["query"]).is_empty()
+                && self.previous.is_some()
+                && self.search_flight.is_some();
+            if opening_idle_search
+                && let Some(sharp) = &self.outgoing
+            {
+                // Paint the frozen sharp source page directly beneath the
+                // fading blurred backdrop so opening search crossfades cleanly
+                // from sharp Home -> frosted blur instead of flashing empty bg.
+                ui.scene.add(
+                    ui.engine,
+                    ui.parent,
+                    Rect::from_wh(w, h),
+                    VisualSpec {
+                        hit: HitMode::IgnoreSubtree,
+                        content: vec![DrawOp::Picture {
+                            picture: lim_ui_core::Reactive::Static(sharp.clone()),
+                            matrix: None,
+                            paint: None,
+                            bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
             if let Some((background, ready)) = active_search_bg {
                 mount_search_bg(
                     &mut ui,
@@ -1130,6 +1179,9 @@ impl App {
                     &mut self.search_bg_node,
                     &mut self.pending_search_soften,
                 );
+                if let Some(leaving) = &self.leaving_search_overlay {
+                    crate::search_ui::render_leaving_idle(&mut ui, &leaving.page, leaving.rect);
+                }
             }
             if route.name == "search" {
                 let scroll = ui
@@ -1756,6 +1808,7 @@ impl App {
             let _ = start;
             let (origin, t) = flight.sample(dest, crate::motion::now());
             let p = flight.progress();
+            let tp = flight.time_progress();
             if chrome::primary(&self.screen.route) {
                 // The glass contracts to a circle. Translate the magnifier by
                 // its center so its stroke never stretches to the field width.
@@ -1764,12 +1817,25 @@ impl App {
                     flight.current.center_y() - dest.center_y(),
                 ));
                 search_bg_alpha = if self.leaving_search_bg.is_some() {
-                    crate::motion::smooth(1. - p)
+                    crate::motion::smooth(1. - tp)
                 } else {
                     0.
                 };
-                search_chrome_alpha = crate::motion::smooth(1. - p);
-                search_body_alpha = crate::motion::smooth(1. - p);
+                search_chrome_alpha = crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
+                search_body_alpha = crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
+                body_motion = sk::Matrix::translate((0., 16. * p));
+                if let Some(leaving) = &self.leaving_search_overlay {
+                    let lr = leaving.rect;
+                    let pivot_x = lr.right + 12. + lr.height() * 0.5;
+                    let pivot_y = lr.center_y();
+                    let dx = (flight.current.right - lr.right).clamp(-14., 14.);
+                    let dy = (flight.current.center_y() - lr.center_y()).clamp(-14., 14.);
+                    let s = 0.82 + 0.18 * search_chrome_alpha;
+                    search_chrome_shift.set_scale_translate(
+                        (s, s),
+                        (pivot_x * (1. - s) + dx, pivot_y * (1. - s) + dy),
+                    );
+                }
             }
             let (origin, dest) = if self.screen.route.name == "search" {
                 // Keep the glyph round and use pure translation for the text
@@ -1790,25 +1856,36 @@ impl App {
                 ));
                 body_motion = crate::search_ui::body_transform(flight.initial, field, dest, p);
                 search_bg_alpha = if self.leaving_search_bg.is_some() {
-                    crate::motion::smooth(1. - p)
+                    crate::motion::smooth(1. - tp)
                 } else if idle_search {
-                    crate::motion::smooth(p)
+                    crate::motion::smooth(tp)
                 } else {
                     0.
                 };
-                search_chrome_alpha = crate::motion::smooth(((p - 0.15) / 0.85).clamp(0., 1.));
-                search_body_alpha = crate::motion::smooth(p);
-                let dest_local = dest.with_offset((0., -top));
-                let pivot_x = if idle_search {
-                    dest_local.right + 12. + dest_local.height() * 0.5
+                search_chrome_alpha = crate::motion::smooth(((tp - 0.18) / 0.82).clamp(0., 1.));
+                search_body_alpha = if flight.initial.width() <= 60. {
+                    crate::motion::smooth(((tp - 0.12) / 0.88).clamp(0., 1.))
                 } else {
-                    dest_local.left - 22.
+                    crate::motion::smooth(tp)
+                };
+                let dest_local = dest.with_offset((0., -top));
+                let (pivot_x, dx) = if idle_search {
+                    (
+                        dest_local.right + 12. + dest_local.height() * 0.5,
+                        (field.right - dest.right).clamp(-14., 14.),
+                    )
+                } else {
+                    (
+                        dest_local.left - 22.,
+                        (field.left - dest.left).clamp(-14., 14.),
+                    )
                 };
                 let pivot_y = dest_local.center_y();
-                let s = 0.85 + 0.15 * search_chrome_alpha;
+                let dy = (field.center_y() - dest.center_y()).clamp(-14., 14.);
+                let s = 0.82 + 0.18 * search_chrome_alpha;
                 search_chrome_shift.set_scale_translate(
                     (s, s),
-                    (pivot_x * (1. - s), pivot_y * (1. - s) + (1. - p) * 10.),
+                    (pivot_x * (1. - s) + dx, pivot_y * (1. - s) + dy),
                 );
                 (origin.with_offset((0., -top)), dest.with_offset((0., -top)))
             } else {
@@ -2010,6 +2087,7 @@ impl App {
                 &req.source,
                 req.w,
                 req.h,
+                req.bg,
                 req.flat,
                 req.scale,
             ) {
@@ -2137,6 +2215,7 @@ impl App {
         self.outgoing = None;
         self.search_background = None;
         self.leaving_search_bg = None;
+        self.leaving_search_overlay = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.pending_search_soften = None;

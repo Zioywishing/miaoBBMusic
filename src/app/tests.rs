@@ -2241,6 +2241,74 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
 }
 
 #[test]
+fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetrically() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Opening idle search keeps the sharp frozen home picture underneath the
+    // opaque blurred veil so Frame 0 displays sharp home (zero blank bg flash).
+    let base = Instant::now();
+    {
+        let _f = crate::motion::Frame::at(base);
+        b.app.navigate(&mut b.engine, Route::root("search"), false);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert!(b.app.outgoing.is_some());
+    assert!(b.app.search_background.is_some());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    // Close plate `×` follows the flying pill horizontally instead of floating alone.
+    let open_chrome_mat = *b.engine.get_slot(b.app.scene.search_chrome_shift).unwrap();
+    assert!(
+        open_chrome_mat.translate_x().abs() > 10.,
+        "opening search_chrome_shift should couple to flying pill edge, got {open_chrome_mat:?}"
+    );
+
+    b.settled();
+    assert!(b.app.outgoing.is_none());
+    assert!(b.app.leaving_search_overlay.is_none());
+
+    // Closing idle search retains the exiting `×` plate + discovery overlay and
+    // fades background, chrome and body symmetrically 1.0 -> 0.0.
+    b.app.last_leave = None;
+    let exit_base = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(exit_base);
+        b.app.dispatch(&mut b.engine, run("ui.cancelSearch"));
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert_eq!(b.app.screen.route.name, "home");
+    assert!(b.app.leaving_search_bg.is_some());
+    assert!(b.app.leaving_search_overlay.is_some());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        1.
+    );
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        1.
+    );
+
+    for step in 1..=2 {
+        let t = exit_base + Duration::from_millis(step * 16);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    let exit_bg = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    let exit_chrome = *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap();
+    let exit_body = *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap();
+    assert!(exit_bg > 0. && exit_bg < 1., "exit_bg={exit_bg}");
+    assert!(exit_chrome > 0. && exit_chrome < 1., "exit_chrome={exit_chrome}");
+    assert!(exit_body > 0. && exit_body < 1., "exit_body={exit_body}");
+
+    b.settled();
+    assert!(b.app.leaving_search_bg.is_none());
+    assert!(b.app.leaving_search_overlay.is_none());
+}
+
+#[test]
 fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
