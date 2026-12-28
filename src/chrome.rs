@@ -36,11 +36,7 @@ fn inset(settings: &Value, key: &str) -> f32 {
 pub fn metrics(_: f32, _: f32, route: &Route, settings: &Value) -> (f32, f32) {
     let stage = matches!(route.name, "player" | "detail")
         || route.name == "live" && !route.params["roomId"].is_null();
-    if settings["immersive"] == true
-        || stage
-        || primary(route)
-        || matches!(route.name, "search" | "plugin" | "plugins")
-    {
+    if settings["immersive"] == true || stage || primary(route) || route.name == "search" {
         (0., 0.)
     } else {
         (52., 0.)
@@ -193,32 +189,7 @@ fn shift(w: f32, safe: [f32; 4], shown: f32) -> sk::Matrix {
         (-(edge(w) + 84. + safe[3]) * off, 0.)
     })
 }
-pub(crate) use crate::motion::FrameClock;
-pub(crate) fn smooth(t: f32) -> f32 {
-    t * t * (3. - 2. * t)
-}
-
-// Shared timing curve for the 160 ms transition.
-pub(crate) fn ease(ms: f32) -> f32 {
-    if ms <= 0.0 {
-        return 0.0;
-    }
-    if ms >= 160.0 {
-        return 1.0;
-    }
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..16 {
-        let u = (low + high) * 0.5;
-        let x = 0.6 * u * (1.0 - u) + u * u * u;
-        if x < ms / 160.0 {
-            low = u;
-        } else {
-            high = u;
-        }
-    }
-    let u = (low + high) * 0.5;
-    3.0 * u * (1.0 - u) * (0.8 + 0.2 * u) + u * u * u
-}
+pub(crate) use crate::motion::{FrameClock, ease, smooth};
 fn brush(v: u32) -> sk::Paint {
     crate::scene::fill(Color::from(v))
 }
@@ -349,28 +320,38 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
             1,
         );
     }
-    if primary(ui.route) && ui.settings["sessionExpired"] == true {
-        let w = (ui.w - 32.).clamp(1., 400.);
-        let x = (ui.w - w) * 0.5;
-        ui.rect(x, top + 8., w, 48., 24., ui.p.surface);
-        ui.text(
-            "登录已过期，点此重新登录",
-            x + 16.,
-            top + 21.,
-            w - 64.,
-            14.,
-            false,
-            ui.p.ink,
-            1,
-        );
-        ui.hit(x, top + 8., w - 48., 48., Action::Go(Route::root("login")));
-        ui.icon("close", x + w - 32., top + 24., 16., ui.p.muted);
-        ui.hit(
-            x + w - 48.,
-            top + 8.,
-            48.,
-            48.,
-            Action::Run("ui.dismissSessionExpired", Value::Null),
+    let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;
+    ui.scene.sync_session_banner(expired);
+    if primary(ui.route) && (expired || ui.scene.session_banner_visible()) {
+        crate::controls::layer(
+            ui,
+            Some(ui.scene.session_shift),
+            Some(ui.scene.session_alpha),
+            expired,
+            |ui| {
+                let w = (ui.w - 32.).clamp(1., 400.);
+                let x = (ui.w - w) * 0.5;
+                ui.rect(x, top + 8., w, 48., 24., ui.p.surface);
+                ui.text(
+                    "登录已过期，点此重新登录",
+                    x + 16.,
+                    top + 21.,
+                    w - 64.,
+                    14.,
+                    false,
+                    ui.p.ink,
+                    1,
+                );
+                ui.hit(x, top + 8., w - 48., 48., Action::Go(Route::root("login")));
+                ui.icon("close", x + w - 32., top + 24., 16., ui.p.muted);
+                ui.hit(
+                    x + w - 48.,
+                    top + 8.,
+                    48.,
+                    48.,
+                    Action::Run("ui.dismissSessionExpired", Value::Null),
+                );
+            },
         );
     }
 }

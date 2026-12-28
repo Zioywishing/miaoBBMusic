@@ -15,8 +15,8 @@ use skia_safe::textlayout::{
     RectHeightStyle, RectWidthStyle, TextBaseline, TextStyle,
 };
 use skia_safe::{
-    AutoCanvasRestore, BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin,
-    PaintStyle, Path, Rect, font_style,
+    AutoCanvasRestore, Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
+    font_style,
 };
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -24,7 +24,6 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DESKTOP: f32 = crate::chrome::NARROW;
-const TAB_GAP: f32 = 4.;
 
 // Keep the same 1/64px precision as PageFrame for repeated CSS lengths.
 fn layout_px(dp: f32) -> f32 {
@@ -388,7 +387,7 @@ fn detail_error(ui: &mut Ui<'_>, page: &Page, w: f32) -> f32 {
     let bh = if touch(ui) { 44. } else { 36. };
     let height = 66. + 32. + 12. + title.height() + 8. + hint.height() + 16. + bh;
     panel(ui, x, 40., width, height, 16., ui.p.line);
-    glyph(ui, Glyph::Info, w * 0.5 - 16., 73., 32., p.muted, false);
+    ui.icon("info", w * 0.5 - 16., 73., 32., p.muted);
     let mut y = 117.;
     for para in [title, hint] {
         let pw = para.longest_line().min(width - 50.);
@@ -410,27 +409,7 @@ fn detail_error(ui: &mut Ui<'_>, page: &Page, w: f32) -> f32 {
 
 fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, border: Color) {
     let p = ui.p;
-    // --shadow-sm. Include the blur margin in the recorded picture bounds.
-    ui.paint(x - 5., y - 5., w + 10., h + 10., |canvas| {
-        #[cfg(target_os = "android")]
-        if crate::ui::panel_shadow(canvas, Rect::from_xywh(5., 6., w, h), radius, p.dark) {
-            return;
-        }
-        let mut shadow = Paint::default();
-        let mut layer = |sigma, color: Color| {
-            shadow
-                .set_anti_alias(true)
-                .set_color(color)
-                .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, true));
-            canvas.draw_round_rect(Rect::from_xywh(5., 6., w, h), radius, radius, &shadow);
-        };
-        if p.dark {
-            layer(1., Color::BLACK.with_a(71));
-        } else {
-            layer(1.5, Color::from_argb(10, 15, 23, 42));
-            layer(0.5, Color::from_argb(5, 15, 23, 42));
-        }
-    });
+    crate::components::panel_shadow(ui, x, y, w, h, radius, false);
     ui.rect(x, y, w, h, radius, p.surface);
     ui.border(x, y, w, h, radius, border);
 }
@@ -453,6 +432,31 @@ fn skeleton(ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32, lines: usize) -> f32 {
         };
         ui.rect(x, y, width, 12.8, 6., ui.p.soft);
         y += 12.8;
+    }
+    y
+}
+
+fn comment_skeleton_rows(ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32, count: usize) -> f32 {
+    let p = ui.p;
+    let left = x + 44.;
+    let body_w = (w - 44.).max(1.);
+    for i in 0..count {
+        ui.rect(x, y + 16., 32., 32., 16., p.soft);
+        let name_w = (76. + (i % 3) as f32 * 18.).min(body_w * 0.55);
+        ui.rect(left, y + 19., name_w, 12.5, 6., p.soft);
+        ui.rect(left, y + 42., body_w, 12.8, 6., p.soft);
+        ui.rect(left, y + 63., (body_w * 0.72).max(40.), 12.8, 6., p.soft);
+        // Footer timestamp + action placeholders aligning with 44 dp comment_footer.
+        ui.rect(left, y + 90., 68f32.min(body_w * 0.35), 11., 5.5, p.soft);
+        let right = x + w;
+        if body_w > 140. {
+            ui.rect(right - 122., y + 89., 30., 13., 6.5, p.soft);
+            ui.rect(right - 70., y + 89., 18., 13., 6.5, p.soft);
+            ui.rect(right - 22., y + 89., 16., 13., 6.5, p.soft);
+        }
+        y += 112.;
+        ui.rect(left, y, body_w, 0.7, 0., p.line);
+        y += 1.;
     }
     y
 }
@@ -587,6 +591,7 @@ thread_local! {
     // Lazily allocated by the UI thread only. Header badges, names, dates
     // and counts repeat across both replies and subsequent control frames.
     static ADVANCES: RefCell<Vec<(u64, f32)>> = const { RefCell::new(Vec::new()) };
+    static LAST_SUBTITLE_CUE: RefCell<Option<(&'static str, usize)>> = const { RefCell::new(None) };
 }
 
 fn fingerprint(value: impl Hash) -> u64 {
@@ -732,26 +737,15 @@ fn avatar(ui: &mut Ui<'_>, name: &str, url: &str, x: f32, y: f32, size: f32, fon
     );
 }
 
-// Additional Lucide paths used by VideoInteractBar and CommentItem, under
-// the same @lucide/vue licenses as the common paths in icons.rs.
+// Additional Lucide paths not present in icons.rs (or filled variants for
+// active Like/Star states), under the same @lucide/vue licenses as icons.rs.
 #[derive(Clone, Copy)]
 enum Glyph {
     Like,
     Coins,
     Star,
-    Follow,
-    Following,
-    Heart,
-    Pen,
-    Down,
-    Keyboard,
     Erase,
     CornerDownRight,
-    Info,
-    Reply,
-    Smile,
-    Enqueue,
-    Repeat,
     RepeatOne,
     Shuffle,
     Ordered,
@@ -784,35 +778,14 @@ fn glyph(ui: &mut Ui<'_>, kind: Glyph, x: f32, y: f32, size: f32, color: Color, 
             Glyph::Star => draw!(
                 "M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"
             ),
-            Glyph::Follow | Glyph::Following => {
-                draw!("M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2");
-                c.draw_circle((9.,7.),4.,&pen);
-                if matches!(kind,Glyph::Follow) { draw!("M19 8v6 M16 11h6"); }
-                else { draw!("M16 11l2 2 4-4"); }
-            }
-            Glyph::Heart => draw!("M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5Z"),
-            Glyph::Pen => draw!("M16 4q2-2 4 0t0 4L8 20l-5 1 1-5ZM14 6l4 4"),
             Glyph::CornerDownRight => draw!("M15 10l5 5-5 5 M4 4v7a4 4 0 0 0 4 4h12"),
-            Glyph::Info => {
-                c.draw_circle((12.,12.),10.,&pen);
-                draw!("M12 16v-4 M12 8h.01");
-            }
-            Glyph::Reply => draw!("M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"),
-            Glyph::Enqueue => draw!("M16 5H3 M11 12H3 M16 19H3 M18 9v6 M21 12h-6"),
-            Glyph::Repeat | Glyph::RepeatOne => {
-                draw!("M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3");
-                if matches!(kind,Glyph::RepeatOne) { draw!("M11 10h1v4"); }
+            Glyph::RepeatOne => {
+                draw!("M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3 M11 10h1v4");
             }
             Glyph::Ordered => draw!("M11 5h10 M11 12h10 M11 19h10 M4 4h1v5 M4 9h2 M6.5 20H3.4c0-1 2.6-1.925 2.6-3.5a1.5 1.5 0 0 0-2.6-1.02"),
             Glyph::Shuffle => draw!("M18 14l4 4-4 4 M18 2l4 4-4 4 M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22 M2 6h1.972a4 4 0 0 1 3.6 2.2 M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"),
             Glyph::ArrowUp => draw!("M5 12l7-7 7 7 M12 19V5"),
             Glyph::ArrowDown => draw!("M12 5v14 M19 12l-7 7-7-7"),
-            Glyph::Smile => {
-                c.draw_circle((12.,12.),10.,&pen);
-                draw!("M8 14s1.5 2 4 2 4-2 4-2 M9 9h.01 M15 9h.01");
-            }
-            Glyph::Down => draw!("M6 9l6 6 6-6"),
-            Glyph::Keyboard => draw!("M4 5H20Q22 5 22 7V17Q22 19 20 19H4Q2 19 2 17V7Q2 5 4 5ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15.5h8"),
             Glyph::Erase => draw!("M8 5h12q2 0 2 2v10q0 2-2 2H8L2 12ZM12 9l6 6M18 9l-6 6"),
         }
     });
@@ -845,73 +818,17 @@ fn selected<'a>(tabs: &'a [Tab], value: &str) -> &'a str {
         .map_or("", |t| t.id)
 }
 
-// Secondary queue filters scroll with the list. Their tap targets stay 44 dp.
-fn tab_strip(ui: &mut Ui<'_>, tabs: &[Tab], active: &str, h: f32) -> f32 {
-    let compact = ui.w <= 380.;
-    let pad = if compact { 9. } else { 12. };
-    let gap = 4.;
-    let size = if compact { 12.48 } else { 13. };
-    let p = ui.p;
-    let mut total = TAB_GAP * tabs.len().saturating_sub(1) as f32;
-    let mut widths = Vec::with_capacity(tabs.len());
-    for tab in tabs {
-        let title = advance(ui, tab.title, size, active == tab.id);
-        let counter = if compact || tab.count.is_empty() {
-            0.
-        } else {
-            advance(ui, &tab.count, 11.52, active == tab.id) + gap
-        };
-        widths.push((title, counter));
-        total += title + counter + pad * 2.;
-    }
-    let mut x = 0.;
-    for (tab, (title, counter)) in tabs.iter().zip(widths) {
-        let current = active == tab.id;
-        let width = (title + counter + pad * 2.).max(0.);
-        let cell = crate::tabs::TabItem::new(Rect::from_xywh(x, 0., width, h), current);
-        let hover = ui.hovered(x, 0., width, h);
-        if current {
-            let fill = Color::from(if p.dark { 0xff292a2e } else { 0xfff4f4f1 });
-            crate::components::pill(
-                ui,
-                Rect::from_xywh(x, (h - 30.) / 2., width, 30.),
-                fill,
-                None,
-            );
-        }
-        let counter = if width < title + counter { 0. } else { counter };
-        let text_x = x + ((width - title - counter) * 0.5).max(0.);
-        line_label(
-            ui,
-            tab.title,
-            text_x,
-            0.,
-            title.min(width),
-            h,
-            size,
-            1.5,
-            current,
-            if current || hover { p.ink } else { p.muted },
-        );
-        if counter > 0. {
-            ui.center(
-                &tab.count,
-                text_x + title + gap,
-                0.,
-                counter - gap,
-                h,
-                11.52,
-                current,
-                p.muted,
-            );
-        }
-        cell.hit(ui, || local(json!({"watchQueue":tab.id})));
-        x += width + TAB_GAP;
-    }
-    total
-}
-
 impl Watch<'_> {
+    fn retry_supplement(&self, panel: &'static str) -> Action {
+        let nonce = n(&self.extra["_retryHandled"]) + 1;
+        local(json!({
+            "commentNext": null,
+            "commentOffset": null,
+            "_retryPanel": panel,
+            "_retryNonce": nonce
+        }))
+    }
+
     fn tabs(&self) -> Vec<Tab> {
         let mut tabs = Vec::new();
         if self.comments {
@@ -933,12 +850,14 @@ impl Watch<'_> {
 
     fn content(&self, ui: &mut Ui<'_>, layout: &Layout) {
         let wide = layout.rail > 0.;
-        let tabs = self.tabs();
+        let mut tabs = self.tabs();
         let params = &ui.route.params;
         let key = if wide { "watchSide" } else { "watchMobile" };
         let chosen = s(&params[key]);
-        // Subtitle tools are reached from the player, not a fourth main tab.
+        // Subtitle tools are reached from the player; surface an active tab
+        // only while viewing subtitles so the sliding underline stays intact.
         let active = if self.subtitles && chosen == "subtitles" {
+            tabs.push(Tab::new("subtitles", "字幕"));
             "subtitles"
         } else {
             selected(&tabs, chosen)
@@ -969,8 +888,7 @@ impl Watch<'_> {
             self.thread_panel(ui, layout.left, top, width, room, pad, bottom);
             return;
         }
-        let compose =
-            active == "comments" && !self.disabled() && !closed && room > 168. && !self.loading;
+        let compose = active == "comments" && !self.disabled() && !closed && room > 168.;
         let foot = if compose { 64. } else { 0. };
         let id = match (wide, active) {
             (true, "comments") => "watch-side-comments",
@@ -989,12 +907,13 @@ impl Watch<'_> {
             width,
             room + bottom,
             0.,
-            if tabs.is_empty() || self.loading {
+            if tabs.is_empty() {
                 ui.p.bg
             } else {
                 ui.p.surface
             },
         );
+        let mut subtitle_scroll: Option<f32> = None;
         ui.scroll(id, layout.left, top, width, room - foot, |ui| {
             let parent = ui.parent;
             // Record the information once, then insert its measured background below.
@@ -1034,7 +953,7 @@ impl Watch<'_> {
             if let Err(e) = ui.engine.set_slot(header, y) {
                 ui.scene.error = Some(e.into());
             }
-            if tabs.is_empty() || self.loading {
+            if tabs.is_empty() {
                 return y + 24.;
             }
             let pos = ui.scene.watch.mount(ui.offsets, id, active, y);
@@ -1046,24 +965,48 @@ impl Watch<'_> {
                 end = match active {
                     "comments" => self.comment_list(ui, pad, end, inner),
                     "queue" => self.queue_panel(ui, pad, end + 6., inner),
-                    "subtitles" => self.subtitle_panel(ui, pad, end + 6., inner),
+                    "subtitles" => {
+                        self.subtitle_panel(ui, pad, end + 6., inner, id, y, &mut subtitle_scroll)
+                    }
                     _ => self.related_list(ui, pad, end + 8., inner),
                 };
             });
             self.tabs_header(ui, &tabs, active, y, pad, inner);
             (end + 24.).max(y + room - foot)
         });
+        if let Some(target_y) = subtitle_scroll {
+            let reduced = ui.scene.reduced || ui.settings["reducedMotion"] == true;
+            ui.scene.scroll(ui.engine, id, |state| {
+                if state.is_dragging() {
+                    return Ok(());
+                }
+                let clamped = target_y.clamp(0., state.max_offset()[1]);
+                if (state.offset()[1] - clamped).abs() < 1. {
+                    return Ok(());
+                }
+                if reduced {
+                    state.jump_to([0., clamped])?;
+                } else {
+                    state.animate_to([0., clamped], 180., 27.)?;
+                }
+                Ok(())
+            });
+        }
         if compose {
             let y = top + room - foot;
             ui.rect(layout.left, y, width, foot + bottom, 0., ui.p.surface);
-            self.composer(ui, layout.left + pad, y + 8., inner, pad);
+            if self.loading {
+                self.composer_placeholder(ui, layout.left + pad, y + 8., inner, pad);
+            } else {
+                self.composer(ui, layout.left + pad, y + 8., inner, pad);
+            }
         }
     }
 }
 
 // VideoDetailView keeps all of this below the stage, also in playback mode.
 impl Watch<'_> {
-    fn info(&self, ui: &mut Ui<'_>, mut y: f32, w: f32, desktop: bool) -> f32 {
+    fn info(&self, ui: &mut Ui<'_>, mut y: f32, w: f32, _desktop: bool) -> f32 {
         let p = ui.p;
         let title = self.hero.map_or("", |card| card.title.trim());
         let expanded = ui.route.params["expandedInfo"] == true;
@@ -1085,19 +1028,32 @@ impl Watch<'_> {
                 18.,
                 p.muted,
             );
-            ui.hit(
-                0.,
-                y - 6.,
-                w,
-                (h + 10.).max(44.),
-                local(json!({"expandedInfo":!expanded})),
-            );
+            if !self.loading {
+                ui.hit(
+                    0.,
+                    y - 6.,
+                    w,
+                    (h + 10.).max(44.),
+                    local(json!({"expandedInfo":!expanded})),
+                );
+            }
             y += h;
         } else {
-            y = skeleton(ui, 0., y, w, 2);
+            ui.rect(0., y + 3., w, 17., 7., p.soft);
+            ui.rect(0., y + 28., w * 0.68, 17., 7., p.soft);
+            y += 52.;
         }
         if self.loading {
-            y += 8.;
+            // 1:1 structural silhouette matching Watch::interactions height
+            // (~126 dp touch / ~118 dp desktop below title) so loaded content
+            // swaps in with zero vertical jump.
+            y += 5.6;
+            ui.rect(0., y + 3., (w * 0.56).min(196.), 13., 6., p.soft);
+            y += 29. + 2.4;
+
+            let row = 40.8;
+            let cy = y + row * 0.5;
+            ui.rect(0., cy - 18., 36., 36., 18., p.soft);
             let preview = &ui.route.params["tile"];
             let author = s(&preview["creator"]);
             let author = if author.is_empty() {
@@ -1107,30 +1063,75 @@ impl Watch<'_> {
             } else {
                 author
             };
+            let follow_w = 76f32.min(w * 0.32);
+            let name_w = (w - 46. - follow_w - 16.).max(48.);
             if !author.is_empty() {
-                y += ui.text(author, 0., y, w, 13., false, p.muted, 1) + 12.;
+                line_label(
+                    ui,
+                    author,
+                    46.,
+                    cy - 10.5,
+                    name_w,
+                    21.,
+                    14.,
+                    1.5,
+                    true,
+                    p.ink,
+                );
+            } else {
+                ui.rect(46., cy - 7., name_w.min(112.), 14., 6., p.soft);
             }
-            y = skeleton(ui, 0., y + 4., w, 3);
-            y = skeleton(ui, 0., y + 16., w, if desktop { 4 } else { 3 }) + 16.;
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(w - follow_w, cy - 17., follow_w, 34.),
+                p.soft,
+                None,
+            );
+
+            let ay = y + row + 4.;
+            let action_h = if touch(ui) { 44. } else { 36. };
+            let more_w = if w <= 320. { 40. } else { action_h };
+            let gap = if w <= 320. {
+                4.
+            } else if w <= 480. {
+                5.6
+            } else {
+                8.
+            };
+            let slot_w = ((w - more_w - gap * 3.).max(60.) / 3.).min(108.);
+            for i in 0..3 {
+                let sx = i as f32 * (slot_w + gap);
+                let pill_w = (slot_w * 0.72).clamp(44., 76.);
+                ui.rect(
+                    sx + (slot_w - pill_w) * 0.5,
+                    ay + (action_h - 20.) * 0.5,
+                    pill_w,
+                    20.,
+                    10.,
+                    p.soft,
+                );
+            }
+            ui.rect(
+                w - more_w + (more_w - 20.) * 0.5,
+                ay + (action_h - 20.) * 0.5,
+                20.,
+                20.,
+                10.,
+                p.soft,
+            );
+            y = (ay + action_h).max(y + row);
         } else if self.detail.is_object() {
             y = self.interactions(ui, y + 5.6, w);
             let staff = rows(&self.detail["staff"]);
-            if expanded && !self.detail["pgc"].is_object() && staff.len() > 1 {
+            let show_staff = expanded && !self.detail["pgc"].is_object() && staff.len() > 1;
+            crate::components::disclosure(ui, "watch.staff", show_staff, |ui| {
                 y = staff_strip(ui, staff, y + 10.4, w);
-            }
+            });
             if self.detail["pgc"]["isPreview"] == true {
                 y += 10.4;
                 let h = 2. + 17.6 + 13. * 1.45;
                 panel(ui, 0., y, w, h, 12., p.line);
-                glyph(
-                    ui,
-                    Glyph::Info,
-                    15.4,
-                    y + (h - 15.2) * 0.5,
-                    15.2,
-                    p.muted,
-                    false,
-                );
+                ui.icon("info", 15.4, y + (h - 15.2) * 0.5, 15.2, p.muted);
                 label(
                     ui,
                     "大会员专享，当前试看前段",
@@ -1144,21 +1145,24 @@ impl Watch<'_> {
                 );
                 y += h;
             }
-            if let Some((part, ms)) = self.resume_candidate(ui) {
-                y = self.resume_bar(ui, y + 12., w, part, ms);
-            }
-            if expanded {
+            let resume = self.resume_candidate(ui);
+            crate::components::disclosure(ui, "watch.resume", resume.is_some(), |ui| {
+                if let Some((part, ms)) = resume {
+                    y = self.resume_bar(ui, y + 12., w, part, ms);
+                }
+            });
+            crate::components::disclosure(ui, "watch.description.card", expanded, |ui| {
                 y = self.description(ui, y + 12., w);
-            }
-            if expanded
+            });
+            let show_summary = expanded
                 && self.authenticated(ui)
                 && !self.detail["pgc"].is_object()
                 && !s(&self.detail["bvid"]).is_empty()
                 && !s(&self.extra["partId"]).is_empty()
-                && self.detail["offline"] != true
-            {
+                && self.detail["offline"] != true;
+            crate::components::disclosure(ui, "watch.summary.card", show_summary, |ui| {
                 y = self.summary(ui, y + 10.4, w);
-            }
+            });
             if ui.route.params["tab"] == "download" {
                 y += 12.;
                 for block in self.tab_content() {
@@ -1586,6 +1590,13 @@ impl Watch<'_> {
             let x = if stack { w - follow_w } else { identity + 12. };
             let fy = cy - follow_h * 0.5;
             let hover = !ui.pending && ui.hovered(x, fy, follow_w, follow_h);
+            let dim = |c: Color| {
+                if ui.pending {
+                    c.with_a((c.a() as f32 * 0.6).round() as u8)
+                } else {
+                    c
+                }
+            };
             let (background, color) = match (following, hover) {
                 (true, true) => (p.hover, p.ink),
                 (true, false) => (p.soft, p.secondary),
@@ -1595,30 +1606,25 @@ impl Watch<'_> {
                 ),
                 (false, false) => (p.cta, p.on_cta),
             };
-            ui.rect(x, fy, follow_w, follow_h, follow_h * 0.5, background);
-            if following {
-                ui.border(
-                    x,
-                    fy,
-                    follow_w,
-                    follow_h,
-                    follow_h * 0.5,
-                    if hover { p.strong } else { p.line },
-                );
-            }
+            let background = dim(background);
+            let color = dim(color);
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(x, fy, follow_w, follow_h),
+                background,
+                following.then(|| dim(if hover { p.strong } else { p.line })),
+            );
             let start = x + follow_pad + 1.;
-            if pgc.is_object() && following {
-                ui.icon("check", start, cy - 7.2, 14.4, color);
+            let icon_name = if pgc.is_object() && following {
+                "check"
+            } else if pgc.is_object() {
+                "heart"
+            } else if following {
+                "user-check"
             } else {
-                let glyph_kind = if pgc.is_object() {
-                    Glyph::Heart
-                } else if following {
-                    Glyph::Following
-                } else {
-                    Glyph::Follow
-                };
-                glyph(ui, glyph_kind, start, cy - 7.2, 14.4, color, false);
-            }
+                "user-plus"
+            };
+            ui.icon(icon_name, start, cy - 7.2, 14.4, color);
             let tw = advance(ui, &btn.label, 13., true);
             line_label(
                 ui,
@@ -1633,14 +1639,12 @@ impl Watch<'_> {
                 color,
             );
             if caret {
-                glyph(
-                    ui,
-                    Glyph::Down,
+                ui.icon(
+                    "down",
                     x + follow_w - follow_pad - 13.8,
                     cy - 6.4,
                     12.8,
                     color,
-                    false,
                 );
             }
             if !ui.pending {
@@ -1653,18 +1657,40 @@ impl Watch<'_> {
             let disabled = action == Action::None || self.disabled();
             let hover = !disabled && !ui.pending && ui.hovered(x, ay, width, h);
             let color = if on || hover { p.ink } else { p.secondary };
-            let ink = if disabled { color.with_a(107) } else { color };
+            let ink = if disabled {
+                color.with_a(107)
+            } else if ui.pending {
+                color.with_a((color.a() as f32 * 0.6).round() as u8)
+            } else {
+                color
+            };
+            let icon_color = if on {
+                if disabled {
+                    p.accent.with_a(107)
+                } else if ui.pending {
+                    p.accent.with_a((p.accent.a() as f32 * 0.6).round() as u8)
+                } else {
+                    p.accent
+                }
+            } else {
+                ink
+            };
             let tw = advance(ui, &text, size, on).min((width - icon - icon_gap - 4.).max(0.));
             let left = x + (width - icon - icon_gap - tw) * 0.5;
-            glyph(
-                ui,
-                kind,
-                left,
-                ay + (h - icon) * 0.5,
-                icon,
-                if on { p.accent } else { ink },
-                on && !matches!(kind, Glyph::Coins),
-            );
+            let iy = ay + (h - icon) * 0.5;
+            match (kind, on) {
+                (Glyph::Like, false) => ui.icon("thumb-up", left, iy, icon, icon_color),
+                (Glyph::Star, false) => ui.icon("star", left, iy, icon, icon_color),
+                _ => glyph(
+                    ui,
+                    kind,
+                    left,
+                    iy,
+                    icon,
+                    icon_color,
+                    on && !matches!(kind, Glyph::Coins),
+                ),
+            }
             if tw > 0. {
                 line_label(
                     ui,
@@ -1689,14 +1715,14 @@ impl Watch<'_> {
         } else {
             x - gap + outer_gap
         };
-        ui.icon(
+        crate::components::icon_button(
+            ui,
+            Rect::from_xywh(mx, ay, more_w, h),
             "more",
-            mx + (more_w - icon) * 0.5,
-            ay + (h - icon) * 0.5,
             icon,
             p.secondary,
+            self.more(ui),
         );
-        ui.hit(mx, ay, more_w, h, self.more(ui));
         (ay + h).max(y + row)
     }
 }
@@ -2222,52 +2248,58 @@ impl Watch<'_> {
             height + 12.,
             local(json!({"descriptionOpen":!open})),
         );
-        if let Some(rich) = body {
-            top += 3.2;
-            top += rich.draw(ui, self, 17., top, width);
-            if !tags.is_empty() || tags_error {
-                ui.rect(17., top + 12., width, 1., 0., p.line);
+        crate::components::disclosure(ui, "watch.description.body", open, |ui| {
+            if let Some(rich) = body {
+                top += 3.2;
+                top += rich.draw(ui, self, 17., top, width);
+                if !tags.is_empty() || tags_error {
+                    ui.rect(17., top + 12., width, 1., 0., p.line);
+                }
             }
-        }
-        if tags_error && tags.is_empty() {
-            ui.center(
-                "标签加载失败，点击重试",
-                17.,
-                top + gap,
-                width,
-                tag_h,
-                12.,
-                false,
-                p.muted,
-            );
-            ui.hit(17., top + gap, width, tag_h, Action::Refresh);
-        }
-        for (left, dy, tw, name) in tags {
-            let tx = 17. + left;
-            let ty = top + gap + dy;
-            ui.rect(tx, ty, tw, tag_h, tag_h * 0.5, p.soft);
-            ui.border(tx, ty, tw, tag_h, tag_h * 0.5, p.line);
-            let hash = ui.measure("#", 12., false);
-            ui.center("#", tx + pad, ty, hash, tag_h, 12., false, p.muted);
-            label(
-                ui,
-                name,
-                tx + pad + hash + 2.4,
-                ty,
-                tw - 2. * pad - hash - 2.4,
-                tag_h,
-                12.,
-                false,
-                p.secondary,
-            );
-            ui.hit(
-                tx,
-                ty,
-                tw,
-                tag_h,
-                Action::Go(Route::new("search", json!({"query":name}))),
-            );
-        }
+            if tags_error && tags.is_empty() {
+                ui.center(
+                    "标签加载失败，点击重试",
+                    17.,
+                    top + gap,
+                    width,
+                    tag_h,
+                    12.,
+                    false,
+                    p.muted,
+                );
+                ui.hit(17., top + gap, width, tag_h, self.retry_supplement("tags"));
+            }
+            for (left, dy, tw, name) in tags {
+                let tx = 17. + left;
+                let ty = top + gap + dy;
+                crate::components::pill(
+                    ui,
+                    Rect::from_xywh(tx, ty, tw, tag_h),
+                    p.soft,
+                    Some(p.line),
+                );
+                let hash = ui.measure("#", 12., false);
+                ui.center("#", tx + pad, ty, hash, tag_h, 12., false, p.muted);
+                label(
+                    ui,
+                    name,
+                    tx + pad + hash + 2.4,
+                    ty,
+                    tw - 2. * pad - hash - 2.4,
+                    tag_h,
+                    12.,
+                    false,
+                    p.secondary,
+                );
+                ui.hit(
+                    tx,
+                    ty,
+                    tw,
+                    tag_h,
+                    Action::Go(Route::new("search", json!({"query":name}))),
+                );
+            }
+        });
         end
     }
 
@@ -2330,15 +2362,16 @@ impl Watch<'_> {
             }
             if lines.is_empty() {
                 retry = !s(&self.extra["summaryError"]).is_empty()
-                    || self.tab_content().iter().any(|block| {
-                        matches!(
-                            block,
-                            Block::Row {
-                                action: Action::Refresh,
-                                ..
-                            }
-                        )
-                    });
+                    || (!summary.is_object()
+                        && self.tab_content().iter().any(|block| {
+                            matches!(
+                                block,
+                                Block::Row {
+                                    action: Action::Refresh,
+                                    ..
+                                }
+                            )
+                        }));
                 let msg = if retry {
                     "AI 视频总结加载失败，请稍后重试。"
                 } else if summary["status"] == "unsupported" {
@@ -2362,43 +2395,42 @@ impl Watch<'_> {
             height = 3.2 + 59.2;
         }
         let (top, end) = accordion(ui, y, w, "AI 视频总结", open, height + 13.6, toggle);
-        if !open {
-            return end;
-        }
-        if pending {
-            skeleton(ui, 17., top + 3.2, width, 3);
-        }
-        for dy in dividers {
-            ui.rect(17., top + dy, width, 1., 0., p.line);
-        }
-        for (left, dy, chip, para) in lines {
-            if let Some((clock, tw, ms, sub)) = chip {
-                let ink = if p.dark {
-                    p.accent
-                } else {
-                    Color::from_rgb(189, 51, 93)
-                };
-                ui.rect(17., top + dy, tw, 26., 6., p.soft);
-                if !sub {
-                    ui.border(17., top + dy, tw, 26., 6., p.line);
-                }
-                ui.center(&clock, 17., top + dy, tw, 26., 12., true, ink);
-                let extra = if touch(ui) { 8.8 } else { 0. };
-                ui.hit(
-                    17.,
-                    top + dy - extra,
-                    tw,
-                    26. + 2. * extra,
-                    self.play_at(ms, ""),
-                );
+        crate::components::disclosure(ui, "watch.summary.body", open, |ui| {
+            if pending {
+                skeleton(ui, 17., top + 3.2, width, 3);
             }
-            paint_text(ui, &para, 17. + left, top + dy, width - left);
-        }
-        if retry {
-            let h = if touch(ui) { 44. } else { 32. };
-            pill(ui, w - 83., top + 2.4, 66., h, "重试", 12.48, true);
-            ui.hit(w - 83., top + 2.4, 66., h, Action::Refresh);
-        }
+            for dy in dividers {
+                ui.rect(17., top + dy, width, 1., 0., p.line);
+            }
+            for (left, dy, chip, para) in lines {
+                if let Some((clock, tw, ms, sub)) = chip {
+                    let ink = if p.dark {
+                        p.accent
+                    } else {
+                        Color::from_rgb(189, 51, 93)
+                    };
+                    ui.rect(17., top + dy, tw, 26., 6., p.soft);
+                    if !sub {
+                        ui.border(17., top + dy, tw, 26., 6., p.line);
+                    }
+                    ui.center(&clock, 17., top + dy, tw, 26., 12., true, ink);
+                    let extra = if touch(ui) { 8.8 } else { 0. };
+                    ui.hit(
+                        17.,
+                        top + dy - extra,
+                        tw,
+                        26. + 2. * extra,
+                        self.play_at(ms, ""),
+                    );
+                }
+                paint_text(ui, &para, 17. + left, top + dy, width - left);
+            }
+            if retry {
+                let h = if touch(ui) { 44. } else { 32. };
+                pill(ui, w - 83., top + 2.4, 66., h, "重试", 12.48, true);
+                ui.hit(w - 83., top + 2.4, 66., h, self.retry_supplement("summary"));
+            }
+        });
         end
     }
 }
@@ -2492,18 +2524,18 @@ impl Watch<'_> {
             false,
             p.secondary,
         );
-        ui.rect(bx, top, bw, bh, bh * 0.5, p.soft);
+        crate::components::pill(ui, Rect::from_xywh(bx, top, bw, bh), p.soft, None);
         ui.center("继续播放", bx, top, bw, bh, size, true, p.ink);
         ui.hit(bx, top, bw, bh, self.play_at(ms, id));
         let dx = bx + bw + 4.;
-        ui.icon(
+        crate::components::icon_button(
+            ui,
+            Rect::from_xywh(dx, top, dismiss, bh),
             "close",
-            dx + (dismiss - 16.) * 0.5,
-            top + (bh - 16.) * 0.5,
             16.,
             p.muted,
+            local(json!({"resumeDismissed":true})),
         );
-        ui.hit(dx, top, dismiss, bh, local(json!({"resumeDismissed":true})));
         y + height
     }
 
@@ -2515,8 +2547,21 @@ impl Watch<'_> {
             .unwrap_or(ui.settings["autoPlayNext"] == true);
         let tx = right - 40.;
         let tw = advance(ui, "连播", 12., false);
-        ui.center("连播", tx - 7.2 - tw, y, tw, 44., 12., false, p.muted);
-        crate::components::switch(ui, tx, y + 22., auto, 1., false);
+        let label_color = if ui.pending {
+            p.muted.with_a((p.muted.a() as f32 * 0.6).round() as u8)
+        } else {
+            p.muted
+        };
+        ui.center("连播", tx - 7.2 - tw, y, tw, 44., 12., false, label_color);
+        crate::components::switch_keyed(
+            ui,
+            "watch.autoNext",
+            tx,
+            y + 22.,
+            auto,
+            if ui.pending { 0.6 } else { 1. },
+            false,
+        );
         if !ui.pending {
             ui.hit(
                 tx - 7.2 - tw,
@@ -2542,15 +2587,35 @@ impl Watch<'_> {
                 && related.is_empty()
                 && self.extra["relatedError"].is_null()
         {
+            let text_x = x + 130.4;
+            let text_w = (w - 130.4).max(1.);
             for _ in 0..5 {
-                ui.rect(x + 8., y + 8., 120., 67.5, 12., p.soft);
-                skeleton(ui, x + 138.4, y + 8., w - 146.4, 2);
+                let top = y + 8.;
+                ui.rect(x, top, 120., 67.5, 12., p.soft);
+                ui.rect(text_x, top + 2., text_w, 13., 6., p.soft);
+                ui.rect(text_x, top + 21., text_w * 0.78, 13., 6., p.soft);
+                ui.rect(
+                    text_x,
+                    top + 46.,
+                    (text_w * 0.56).min(132.),
+                    11.,
+                    5.5,
+                    p.soft,
+                );
                 y += 87.5;
             }
             return y - 4.;
         }
         if self.extra["relatedError"].is_string() {
-            return retry_panel(ui, x, y, w, "相关推荐加载失败", false);
+            return retry_panel(
+                ui,
+                x,
+                y,
+                w,
+                "相关推荐加载失败",
+                false,
+                self.retry_supplement("related"),
+            );
         }
         if related.is_empty() {
             ui.center("暂无相关推荐", x, y, w, 59.5, 13., false, p.muted);
@@ -2626,8 +2691,8 @@ impl Watch<'_> {
                 if ui.hovered(left - 8., y, w - pad * 2. + 16., 83.5) {
                     ui.rect(left - 8., y, w - pad * 2. + 16., 83.5, 10., p.soft);
                 }
-                ui.cover(&card, left, top, 120., 67.5, 8.);
-                ui.border(left - 1., top - 1., 122., 69.5, 9., p.line.with_a(20));
+                ui.cover(&card, left, top, 120., 67.5, 12.);
+                ui.border(left - 1., top - 1., 122., 69.5, 13., p.line.with_a(20));
                 let bw = advance(ui, &card.badge, 11., false) + 11.2;
                 let bh = 11. * 1.3 + 2.56;
                 let bx = left + 120. - 4.8 - bw;
@@ -2700,7 +2765,16 @@ impl Watch<'_> {
         }) - 4.
     }
 
-    fn subtitle_panel(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
+    fn subtitle_panel(
+        &self,
+        ui: &mut Ui<'_>,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        lane_id: &'static str,
+        header_y: f32,
+        auto_scroll: &mut Option<f32>,
+    ) -> f32 {
         let tracks = &self.tracks;
         let p = ui.p;
         let large = touch(ui);
@@ -2717,49 +2791,80 @@ impl Watch<'_> {
             };
             let tw = ui.measure(&progress, 11.52, false);
             let available = if tw > 0. { w - tw - 8. } else { w };
-            ui.hscroll("watch-track-tabs", x, y, available, h, |ui| {
-                let mut left = 0.;
-                for button in tracks.toggle.into_iter().chain(tracks.primary) {
+            let entries: Vec<_> = tracks
+                .toggle
+                .into_iter()
+                .chain(tracks.primary)
+                .map(|button| {
                     let toggle = matches!(button.action, Action::Run("tracks.subtitles", _));
-                    let text = if toggle { "关闭" } else { &button.label };
+                    let text = if toggle {
+                        "关闭"
+                    } else {
+                        button.label.as_str()
+                    };
                     let active = if toggle {
                         !button.active
                     } else {
                         button.active
                     };
-                    let width = ui.measure(text, 13., active) + 24.;
-                    if active {
-                        ui.rect(left, 0., width, h, h * 0.5, p.soft);
-                    }
-                    ui.center(
-                        text,
-                        left,
-                        0.,
-                        width,
-                        h,
-                        13.,
-                        active,
-                        if active { p.ink } else { p.muted },
-                    );
-                    if !active {
-                        ui.hit(left, 0., width, h, button.action.clone());
-                    }
-                    left += width + 4.8;
-                }
-                left - 4.8
-            });
+                    crate::tabs::Entry::new(text, active, button.action.clone())
+                })
+                .collect();
+            crate::tabs::pill_strip(
+                ui,
+                "watch.subtitles.tracks",
+                "watch-track-tabs",
+                x,
+                y,
+                available,
+                h,
+                &entries,
+                13.,
+            );
             label(ui, &progress, x + w - tw, y, tw, h, 11.52, false, p.muted);
             ui.rect(x, y + h + 7.2, w, 1., 0., p.line);
             y += h + 18.2;
             y = tracks.tools(ui, x, y, w);
             y = tracks.files(ui, x, y, w);
         }
+        let mut end = y;
+        crate::tabs::route_body(ui, "watch.subtitles.tracks", |ui| {
+            end = self.subtitle_body(ui, x, y, w, lane_id, header_y, auto_scroll);
+        });
+        end
+    }
+
+    fn subtitle_body(
+        &self,
+        ui: &mut Ui<'_>,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        lane_id: &'static str,
+        header_y: f32,
+        auto_scroll: &mut Option<f32>,
+    ) -> f32 {
+        let tracks = &self.tracks;
+        let p = ui.p;
+        let large = touch(ui);
         if self.loading || tracks.loading && tracks.lines.is_empty() {
-            y += 9.6;
-            for _ in 0..6 {
-                y = skeleton(ui, x, y, w, 1) + 13.6;
+            let row_h = if large { 46. } else { 42. };
+            let size = if large { 44. } else { 38. };
+            let cue_w = (w - 76.4 - size).max(48.);
+            for i in 0..6 {
+                let ratio = [0.86, 0.68, 0.92, 0.74, 0.82, 0.62][i];
+                ui.rect(x + 12.2, y + (row_h - 12.) * 0.5, 43.2, 12., 6., p.soft);
+                ui.rect(
+                    x + 63.4,
+                    y + (row_h - 13.) * 0.5,
+                    cue_w * ratio,
+                    13.,
+                    6.5,
+                    p.soft,
+                );
+                y += row_h + 3.2;
             }
-            return y - 4.;
+            return y - 3.2;
         }
         if !tracks.lines.is_empty() {
             let filter = if tracks.lines.len() >= 15 {
@@ -2772,6 +2877,8 @@ impl Watch<'_> {
             let active = tracks.active(ui.position_ms);
             let duration = self.part_duration();
             let queue = &self.extra["queue"];
+            let mut active_band: Option<(f32, f32)> = None;
+            let view_h = ui.window.map_or(0., |(_, _, vh)| vh);
             y = windowed_rows(ui, |ui, band| {
                 let mut y = y;
                 let mut shown = false;
@@ -2791,10 +2898,9 @@ impl Watch<'_> {
                     let on = active == Some(i);
                     let size = if large { 44. } else { 38. };
                     let width = w - 76.4 - size;
-                    // The active font is heavier and can change wrapping. Keep
-                    // the original cue index even while filtering the list.
+                    // Constant font weight (400) prevents active-cue wrap jumps.
                     let key =
-                        fingerprint(("cue", caption, cue.translation, width.to_bits(), on, large));
+                        fingerprint(("cue", caption, cue.translation, width.to_bits(), large));
                     let (h, runs) = band.measure(ui, i, key, y, || {
                         let para = paragraph(
                             ui,
@@ -2802,7 +2908,7 @@ impl Watch<'_> {
                             width,
                             13.5,
                             1.55,
-                            on,
+                            false,
                             if on { p.ink } else { p.muted },
                         );
                         let second = (!cue.translation.is_empty()).then(|| {
@@ -2815,6 +2921,9 @@ impl Watch<'_> {
                             (para, second),
                         )
                     });
+                    if on {
+                        active_band = Some((y, h));
+                    }
                     let Some((para, second)) = runs else {
                         y += h;
                         continue;
@@ -2854,7 +2963,7 @@ impl Watch<'_> {
                         43.2,
                         17.86,
                         11.52,
-                        on,
+                        false,
                         if on { p.accent } else { p.muted },
                     );
                     paint_text(ui, &para, x + 63.4, y + 8.68, width);
@@ -2872,20 +2981,12 @@ impl Watch<'_> {
                         && let Some((start, end)) = range
                     {
                         let bx = x + w - size - 1.;
-                        glyph(
+                        crate::components::icon_button(
                             ui,
-                            Glyph::Repeat,
-                            bx + (size - 14.72) * 0.5,
-                            y + (h - 14.72) * 0.5,
+                            Rect::from_xywh(bx, y + (h - size) * 0.5, size, size),
+                            "repeat",
                             14.72,
                             if looping { p.accent } else { p.muted },
-                            false,
-                        );
-                        ui.hit(
-                            bx,
-                            y + (h - size) * 0.5,
-                            size,
-                            size,
                             if looping {
                                 Action::Run("queue.loopClear", Value::Null)
                             } else {
@@ -2912,6 +3013,22 @@ impl Watch<'_> {
                 }
                 y
             });
+            if filter.is_empty()
+                && view_h > 52.
+                && let (Some(idx), Some((cue_y, _))) = (active, active_band)
+            {
+                let changed = LAST_SUBTITLE_CUE.with_borrow_mut(|last| {
+                    if *last != Some((lane_id, idx)) {
+                        *last = Some((lane_id, idx));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    *auto_scroll = Some((cue_y - 52. - (view_h - 52.) * 0.35).max(header_y));
+                }
+            }
             if !tracks.pager.is_empty() {
                 y += ui.buttons(tracks.pager, x, y + 10., w) + 10.;
             }
@@ -2954,7 +3071,7 @@ impl Watch<'_> {
             let bw = (ui.measure(button, 14., true) + 34.).min(w);
             let left = x + (w - bw) * 0.5;
             if login {
-                ui.rect(left, y, bw, h, h * 0.5, p.cta);
+                crate::components::pill(ui, Rect::from_xywh(left, y, bw, h), p.cta, None);
                 ui.center(button, left, y, bw, h, 14., true, p.on_cta);
             } else {
                 pill(ui, left, y, bw, h, button, 14., true);
@@ -3178,15 +3295,7 @@ impl<'a> TrackPanel<'a> {
             ui.rect(bx, y, bw, h, 10., p.soft);
             ui.border(bx, y, bw, h, 10., p.line);
             label(ui, label_text, bx + 11., y, bw - 39., h, 12., false, p.ink);
-            glyph(
-                ui,
-                Glyph::Down,
-                bx + bw - 26.,
-                y + (h - 16.) * 0.5,
-                16.,
-                p.muted,
-                false,
-            );
+            ui.icon("down", bx + bw - 26., y + (h - 16.) * 0.5, 16., p.muted);
             ui.hit(bx, y, bw, h, Action::Menu(self.secondary.to_vec()));
             used = 30.4 + bw + 12.;
         }
@@ -3273,7 +3382,15 @@ impl<'a> TrackPanel<'a> {
     }
 }
 
-fn retry_panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, msg: &str, comments: bool) -> f32 {
+fn retry_panel(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    msg: &str,
+    comments: bool,
+    action: Action,
+) -> f32 {
     let p = ui.p;
     let pad = if comments { 32. } else { 24. };
     let size = if comments { 14. } else { 13. };
@@ -3283,11 +3400,10 @@ fn retry_panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, msg: &str, comments: boo
     let by = ty + size * 1.5 + if comments { 12. } else { 10.4 };
     let bw = 34. + 16. + 7.2 + ui.measure("重试", 14., false);
     let bx = x + (w - bw) * 0.5;
-    ui.rect(bx, by, bw, h, h * 0.5, p.soft);
-    ui.border(bx, by, bw, h, h * 0.5, p.line);
+    crate::components::pill(ui, Rect::from_xywh(bx, by, bw, h), p.soft, Some(p.line));
     ui.icon("retry", bx + 17., by + (h - 16.) * 0.5, 16., p.ink);
     ui.center("重试", bx + 40.2, by, bw - 57.2, h, 14., false, p.ink);
-    ui.hit(bx, by, bw, h, Action::Refresh);
+    ui.hit(bx, by, bw, h, action);
     by + h + pad
 }
 
@@ -3356,9 +3472,39 @@ impl Watch<'_> {
         );
         if tabs.len() > 1 {
             let h = if large { 44. } else { 32. };
-            ui.hscroll("watch-queue-tabs", x, y, w, h, |ui| {
-                tab_strip(ui, &tabs, active, h)
-            });
+            let compact = ui.w <= 380.;
+            let labels: Vec<String> = tabs
+                .iter()
+                .map(|t| {
+                    if compact || t.count.is_empty() {
+                        t.title.to_owned()
+                    } else {
+                        format!("{} {}", t.title, t.count)
+                    }
+                })
+                .collect();
+            let entries: Vec<_> = tabs
+                .iter()
+                .zip(&labels)
+                .map(|(t, text)| {
+                    crate::tabs::Entry::new(
+                        text,
+                        active == t.id,
+                        local(json!({"watchQueue": t.id})),
+                    )
+                })
+                .collect();
+            crate::tabs::pill_strip(
+                ui,
+                "watch.queue.tabs",
+                "watch-queue-tabs",
+                x,
+                y,
+                w,
+                h,
+                &entries,
+                if compact { 12.48 } else { 13. },
+            );
             y += h + 5.6;
             ui.rect(x, y, w, 1., 0., p.line);
             y += 11.;
@@ -3374,6 +3520,28 @@ impl Watch<'_> {
             ui.rect(x, y + 33., w, 1., 0., p.line);
             y += 44.;
         }
+        let mut end = y;
+        crate::tabs::route_body(ui, "watch.queue.tabs", |ui| {
+            end = self.queue_body(ui, x, y, w, active, season_count, tabs.len(), &progress);
+        });
+        end
+    }
+
+    fn queue_body(
+        &self,
+        ui: &mut Ui<'_>,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        active: &str,
+        season_count: usize,
+        tab_count: usize,
+        progress: &str,
+    ) -> f32 {
+        let p = ui.p;
+        let large = touch(ui);
+        let queue = &self.extra["queue"];
+        let items = rows(&queue["items"]);
         let list = match active {
             "season" => {
                 let (top, section) = self.season_header(ui, x, y, w, season_count);
@@ -3382,211 +3550,220 @@ impl Watch<'_> {
             }
             "parts" => self.parts,
             "queue" => {
-                y = self.queue_toolbar(ui, x, y, w, if tabs.len() > 1 { &progress } else { "" });
+                y = self.queue_toolbar(ui, x, y, w, if tab_count > 1 { progress } else { "" });
                 items
             }
             _ => self.chapters,
         };
-        let query = if list.len() >= 15 && active != "queue" {
-            let (top, query) = list_filter(ui, x, y, w, active);
-            y = top;
-            query
-        } else {
-            String::new()
-        };
-        let mut shown = false;
-        let chapter = self
-            .chapters
-            .iter()
-            .rposition(|item| n(&item["fromMs"]) <= ui.position_ms);
-        for (i, item) in list.iter().enumerate() {
-            let title = s(&item["title"]);
-            let duration = n(&item["durationMs"]);
-            let time = if active == "chapters" {
-                timestamp(n(&item["fromMs"]))
-            } else if duration > 0 || active == "parts" {
-                timestamp(duration)
+        let mut end = y;
+        let draw_list = |ui: &mut Ui<'_>, mut y: f32| {
+            let query = if list.len() >= 15 && active != "queue" {
+                let (top, query) = list_filter(ui, x, y, w, active);
+                y = top;
+                query
             } else {
                 String::new()
             };
-            let index = if active == "season" {
-                format!("{:02}", i + 1)
-            } else {
-                (i + 1).to_string()
-            };
-            if !query.is_empty()
-                && !title.to_lowercase().contains(&query)
-                && !index.contains(&query)
-                && !time.contains(&query)
-                && !(active == "parts" && format!("p{index}").contains(&query))
-            {
-                continue;
-            }
-            if shown {
-                y += 3.2;
-            }
-            shown = true;
-            let (on, action) = match active {
-                "chapters" => (chapter == Some(i), self.play_at(n(&item["fromMs"]), "")),
-                "season" => {
-                    let params =
-                        json!({"videoId":episode_id(item),"partId":item["partId"],"tile":item});
-                    (
-                        self.current_episode(item),
-                        Action::Go(Route::new("detail", params)),
-                    )
+            let mut shown = false;
+            let chapter = self
+                .chapters
+                .iter()
+                .rposition(|item| n(&item["fromMs"]) <= ui.position_ms);
+            for (i, item) in list.iter().enumerate() {
+                let title = s(&item["title"]);
+                let duration = n(&item["durationMs"]);
+                let time = if active == "chapters" {
+                    timestamp(n(&item["fromMs"]))
+                } else if duration > 0 || active == "parts" {
+                    timestamp(duration)
+                } else {
+                    String::new()
+                };
+                let index = if active == "season" {
+                    format!("{:02}", i + 1)
+                } else {
+                    (i + 1).to_string()
+                };
+                if !query.is_empty()
+                    && !title.to_lowercase().contains(&query)
+                    && !index.contains(&query)
+                    && !time.contains(&query)
+                    && !(active == "parts" && format!("p{index}").contains(&query))
+                {
+                    continue;
                 }
-                "queue" => (
-                    queue["currentIndex"] == i,
-                    queue_action("queue.play", item, i),
-                ),
-                _ => {
-                    let same = item["id"] == self.extra["partId"];
-                    let params = json!({"partId":item["id"],"partNumber":null,"startMs":0,"summaryClosed":false});
-                    (same, detail_change(ui.route, params))
+                if shown {
+                    y += 3.2;
                 }
-            };
-            let h = match active {
-                "queue" => 53.2,
-                "chapters" => {
-                    if large {
-                        50.
-                    } else {
-                        46.
+                shown = true;
+                let (on, action) = match active {
+                    "chapters" => (chapter == Some(i), self.play_at(n(&item["fromMs"]), "")),
+                    "season" => {
+                        let params =
+                            json!({"videoId":episode_id(item),"partId":item["partId"],"tile":item});
+                        (
+                            self.current_episode(item),
+                            Action::Go(Route::new("detail", params)),
+                        )
                     }
-                }
-                _ => {
-                    if large {
-                        48.
-                    } else {
-                        44.
+                    "queue" => (
+                        queue["currentIndex"] == i,
+                        queue_action("queue.play", item, i),
+                    ),
+                    _ => {
+                        let same = item["id"] == self.extra["partId"];
+                        let params = json!({"partId":item["id"],"partNumber":null,"startMs":0,"summaryClosed":false});
+                        (same, detail_change(ui.route, params))
                     }
+                };
+                let h = match active {
+                    "queue" => 53.2,
+                    "chapters" => {
+                        if large {
+                            50.
+                        } else {
+                            46.
+                        }
+                    }
+                    _ => {
+                        if large {
+                            48.
+                        } else {
+                            44.
+                        }
+                    }
+                };
+                let hover = ui.hovered(x, y, w, h);
+                if on || hover {
+                    ui.rect(x, y, w, h, 10., p.soft);
                 }
-            };
-            let hover = ui.hovered(x, y, w, h);
-            if on || hover {
-                ui.rect(x, y, w, h, 10., p.soft);
-            }
-            if on {
-                ui.border(x, y, w, h, 10., p.line);
-            }
-            let text = if on || hover { p.ink } else { p.secondary };
-            if active == "queue" {
-                queue_row(ui, x, y, w, h, item, i, list.len(), on, &time, action);
-                y += h;
-                continue;
-            }
-            ui.hit(x, y, w, h, action);
-            if active == "chapters" {
-                let tw = ui.measure(&time, 11.52, false);
-                let loop_w = if large { 44. } else { 36. };
-                label(ui, &time, x + 10.6, y, tw, h, 11.52, false, p.muted);
-                label(
-                    ui,
-                    title,
-                    x + 19.4 + tw,
-                    y,
-                    w - tw - 34. - loop_w,
-                    h,
-                    13.,
-                    on,
-                    text,
-                );
-                let a = n(&item["fromMs"]);
-                let b = n(&item["toMs"]).max(a.saturating_add(600));
-                let duration = self.part_duration();
-                let b = if duration > 0 { b.min(duration) } else { b };
-                let looping = queue["loopA"]
-                    .as_u64()
-                    .is_some_and(|ms| ms.abs_diff(a) <= 250)
-                    && queue["loopB"]
-                        .as_u64()
-                        .is_some_and(|ms| ms.abs_diff(b) <= 250);
-                if self.playing {
-                    let right = x + w - loop_w - 1.;
-                    let loop_top = y + (h - loop_w) * 0.5;
-                    let color = if looping {
-                        p.accent
-                    } else if ui.hovered(right, loop_top, loop_w, loop_w) {
-                        ui.rect(right, loop_top, loop_w, loop_w, loop_w * 0.5, p.hover);
-                        p.ink
-                    } else if hover {
-                        p.muted
-                    } else {
-                        p.muted
-                            .with_a(if coarse_pointer(ui.settings) { 166 } else { 97 })
-                    };
-                    glyph(
+                if on {
+                    ui.border(x, y, w, h, 10., p.line);
+                }
+                let text = if on || hover { p.ink } else { p.secondary };
+                if active == "queue" {
+                    queue_row(ui, x, y, w, h, item, i, list.len(), on, &time, action);
+                    y += h;
+                    continue;
+                }
+                ui.hit(x, y, w, h, action);
+                if active == "chapters" {
+                    let tw = ui.measure(&time, 11.52, false);
+                    let loop_w = if large { 44. } else { 36. };
+                    label(ui, &time, x + 10.6, y, tw, h, 11.52, false, p.muted);
+                    label(
                         ui,
-                        Glyph::Repeat,
-                        right + (loop_w - 14.72) * 0.5,
-                        y + (h - 14.72) * 0.5,
-                        14.72,
-                        color,
-                        false,
+                        title,
+                        x + 19.4 + tw,
+                        y,
+                        w - tw - 34. - loop_w,
+                        h,
+                        13.,
+                        on,
+                        text,
                     );
-                    let action = if looping {
-                        Action::Run("queue.loopClear", Value::Null)
-                    } else {
-                        Action::Run("queue.loopRange", json!({"startMs":a,"endMs":b}))
-                    };
-                    ui.hit(right, loop_top, loop_w, loop_w, action);
+                    let a = n(&item["fromMs"]);
+                    let b = n(&item["toMs"]).max(a.saturating_add(600));
+                    let duration = self.part_duration();
+                    let b = if duration > 0 { b.min(duration) } else { b };
+                    let looping = queue["loopA"]
+                        .as_u64()
+                        .is_some_and(|ms| ms.abs_diff(a) <= 250)
+                        && queue["loopB"]
+                            .as_u64()
+                            .is_some_and(|ms| ms.abs_diff(b) <= 250);
+                    if self.playing {
+                        let right = x + w - loop_w - 1.;
+                        let loop_top = y + (h - loop_w) * 0.5;
+                        let color = if looping {
+                            p.accent
+                        } else if ui.hovered(right, loop_top, loop_w, loop_w) {
+                            ui.rect(right, loop_top, loop_w, loop_w, loop_w * 0.5, p.hover);
+                            p.ink
+                        } else if hover {
+                            p.muted
+                        } else {
+                            p.muted
+                                .with_a(if coarse_pointer(ui.settings) { 166 } else { 97 })
+                        };
+                        let action = if looping {
+                            Action::Run("queue.loopClear", Value::Null)
+                        } else {
+                            Action::Run("queue.loopRange", json!({"startMs":a,"endMs":b}))
+                        };
+                        crate::components::icon_button(
+                            ui,
+                            Rect::from_xywh(right, loop_top, loop_w, loop_w),
+                            "repeat",
+                            14.72,
+                            color,
+                            action,
+                        );
+                    }
+                } else {
+                    label(
+                        ui,
+                        &index,
+                        x + 11.4,
+                        y,
+                        26.4,
+                        h,
+                        12.,
+                        on,
+                        if on { p.accent } else { p.muted },
+                    );
+                    let tw = advance(ui, &time, 11.52, on);
+                    let mut right = x + w - 11.4 - tw;
+                    label(ui, &time, right, y, tw, h, 11.52, on, p.muted);
+                    let badge = s(&item["badge"]).chars().take(4).collect::<String>();
+                    if !badge.is_empty() {
+                        let bw = ui.measure(&badge, 11., false) + 14.8;
+                        right -= bw + if tw > 0. { 6.4 } else { 0. };
+                        let top = y + (h - 19.41) * 0.5;
+                        ui.rect(
+                            right,
+                            top,
+                            bw,
+                            19.41,
+                            6.,
+                            if on { p.surface } else { p.soft },
+                        );
+                        ui.border(right, top, bw, 19.41, 6., p.line);
+                        ui.center(
+                            &badge,
+                            right,
+                            top,
+                            bw,
+                            19.41,
+                            11.,
+                            false,
+                            if on { p.secondary } else { p.muted },
+                        );
+                    }
+                    label(ui, title, x + 45.8, y, right - x - 53.8, h, 13., on, text);
                 }
-            } else {
-                label(
-                    ui,
-                    &index,
-                    x + 11.4,
-                    y,
-                    26.4,
-                    h,
-                    12.,
-                    on,
-                    if on { p.accent } else { p.muted },
-                );
-                let tw = advance(ui, &time, 11.52, on);
-                let mut right = x + w - 11.4 - tw;
-                label(ui, &time, right, y, tw, h, 11.52, on, p.muted);
-                let badge = s(&item["badge"]).chars().take(4).collect::<String>();
-                if !badge.is_empty() {
-                    let bw = ui.measure(&badge, 11., false) + 14.8;
-                    right -= bw + if tw > 0. { 6.4 } else { 0. };
-                    let top = y + (h - 19.41) * 0.5;
-                    ui.rect(
-                        right,
-                        top,
-                        bw,
-                        19.41,
-                        6.,
-                        if on { p.surface } else { p.soft },
-                    );
-                    ui.border(right, top, bw, 19.41, 6., p.line);
-                    ui.center(
-                        &badge,
-                        right,
-                        top,
-                        bw,
-                        19.41,
-                        11.,
-                        false,
-                        if on { p.secondary } else { p.muted },
-                    );
-                }
-                label(ui, title, x + 45.8, y, right - x - 53.8, h, 13., on, text);
+                y += h;
             }
-            y += h;
+            if !shown && !query.is_empty() {
+                let text = if active == "chapters" {
+                    "未找到匹配的章节"
+                } else {
+                    "未找到匹配的分集"
+                };
+                ui.center(text, x, y, w, 52., 13., false, p.muted);
+                y += 52.;
+            }
+            ui.rect(x, y + 12., w, 1., 0., p.line);
+            y + 13.
+        };
+        if active == "season" {
+            crate::tabs::route_body(ui, "watch.seasons", |ui| {
+                end = draw_list(ui, y);
+            });
+        } else {
+            end = draw_list(ui, y);
         }
-        if !shown && !query.is_empty() {
-            let text = if active == "chapters" {
-                "未找到匹配的章节"
-            } else {
-                "未找到匹配的分集"
-            };
-            ui.center(text, x, y, w, 52., 13., false, p.muted);
-            y += 52.;
-        }
-        ui.rect(x, y + 12., w, 1., 0., p.line);
-        y + 13.
+        end
     }
 
     fn season_header(
@@ -3603,38 +3780,30 @@ impl Watch<'_> {
         let large = touch(ui);
         if seasons.len() > 1 {
             let h = if large { 44. } else { 32. };
-            ui.hscroll("watch-seasons", x, y + 1.6, w, h, |ui| {
-                let mut left = 0.;
-                for season in seasons {
+            let entries: Vec<_> = seasons
+                .iter()
+                .map(|season| {
                     let name = s(&season["seasonTitle"]);
                     let on = season["seasonId"] == pgc["seasonId"];
-                    let width = (advance(ui, name, 12.48, on) + 26.).min(152.);
-                    ui.rect(left, 0., width, h, h * 0.5, if on { p.cta } else { p.soft });
-                    if !on {
-                        ui.border(left, 0., width, h, h * 0.5, p.line);
-                        let id = format!("ss{}", n(&season["seasonId"]));
-                        ui.hit(
-                            left,
-                            0.,
-                            width,
-                            h,
-                            Action::Go(Route::new("detail", json!({"videoId":id}))),
-                        );
-                    }
-                    ui.center(
+                    let id = format!("ss{}", n(&season["seasonId"]));
+                    crate::tabs::Entry::new(
                         name,
-                        left + 13.,
-                        0.,
-                        width - 26.,
-                        h,
-                        12.48,
                         on,
-                        if on { p.on_cta } else { p.secondary },
-                    );
-                    left += width + 5.6;
-                }
-                left + 18.4
-            });
+                        Action::Go(Route::new("detail", json!({"videoId": id}))),
+                    )
+                })
+                .collect();
+            crate::tabs::pill_strip(
+                ui,
+                "watch.seasons",
+                "watch-seasons",
+                x,
+                y + 1.6,
+                w,
+                h,
+                &entries,
+                12.48,
+            );
             ui.rect(x, y + h + 10.4, w, 1., 0., p.line);
             y += h + 18.6;
         }
@@ -3702,8 +3871,12 @@ impl Watch<'_> {
                 .min(208.)
                 .min(w - ew - 8.);
             let hover = ui.hovered(x, y, bw, h);
-            ui.rect(x, y, bw, h, h * 0.5, if hover { p.hover } else { p.soft });
-            ui.border(x, y, bw, h, h * 0.5, if hover { p.strong } else { p.line });
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(x, y, bw, h),
+                if hover { p.hover } else { p.soft },
+                Some(if hover { p.strong } else { p.line }),
+            );
             label(
                 ui,
                 &label_text,
@@ -3715,32 +3888,16 @@ impl Watch<'_> {
                 false,
                 p.ink,
             );
-            glyph(
-                ui,
-                Glyph::Down,
-                x + bw - 29.96,
-                y + (h - 19.2) * 0.5,
-                19.2,
-                p.muted,
-                false,
-            );
+            ui.icon("down", x + bw - 29.96, y + (h - 19.2) * 0.5, 19.2, p.muted);
             ui.hit(x, y, bw, h, Action::Menu(options));
         }
         let left = x + w - ew;
         let hover = ui.hovered(left, y, ew, h);
         if hover {
-            ui.rect(left, y, ew, h, h * 0.5, p.soft);
+            crate::components::pill(ui, Rect::from_xywh(left, y, ew, h), p.soft, None);
         }
         let color = if hover { p.ink } else { p.secondary };
-        glyph(
-            ui,
-            Glyph::Enqueue,
-            left + 11.2,
-            y + (h - 14.4) * 0.5,
-            14.4,
-            color,
-            false,
-        );
+        ui.icon("list-plus", left + 11.2, y + (h - 14.4) * 0.5, 14.4, color);
         label(
             ui,
             "加入队列",
@@ -3778,11 +3935,11 @@ impl Watch<'_> {
         let p = ui.p;
         let h = if touch(ui) { 44. } else { 36. };
         let queue = &self.extra["queue"];
-        let (mode, icon) = match s(&queue["playMode"]) {
-            "loop" => ("列表循环", Glyph::Repeat),
-            "single" => ("单曲循环", Glyph::RepeatOne),
-            "shuffle" => ("随机", Glyph::Shuffle),
-            _ => ("顺序", Glyph::Ordered),
+        let mode = match s(&queue["playMode"]) {
+            "loop" => ("列表循环", None),
+            "single" => ("单曲循环", Some(Glyph::RepeatOne)),
+            "shuffle" => ("随机", Some(Glyph::Shuffle)),
+            _ => ("顺序", Some(Glyph::Ordered)),
         };
         let can_reorder = rows(&queue["items"]).len() > 1;
         let editing = can_reorder && ui.route.params["watchReorder"] == true;
@@ -3799,7 +3956,7 @@ impl Watch<'_> {
             let width = ui.measure(text, 12., editing) + 20.8;
             right -= width;
             if editing {
-                ui.rect(right, y, width, h, h * 0.5, p.soft);
+                crate::components::pill(ui, Rect::from_xywh(right, y, width, h), p.soft, None);
             }
             ui.center(
                 text,
@@ -3814,19 +3971,33 @@ impl Watch<'_> {
             ui.hit(right, y, width, h, local(json!({"watchReorder":!editing})));
             right -= 4.;
         }
-        let mw = ui.measure(mode, 12., false) + 42.8;
+        let mw = ui.measure(mode.0, 12., false) + 42.8;
         let left = right - mw;
         label(ui, progress, x, y, left - x - 8., h, 12., false, p.muted);
-        glyph(
+        if let Some(icon) = mode.1 {
+            glyph(
+                ui,
+                icon,
+                left + 10.6,
+                y + (h - 14.4) * 0.5,
+                14.4,
+                p.muted,
+                false,
+            );
+        } else {
+            ui.icon("repeat", left + 10.6, y + (h - 14.4) * 0.5, 14.4, p.muted);
+        }
+        label(
             ui,
-            icon,
-            left + 10.6,
-            y + (h - 14.4) * 0.5,
-            14.4,
-            p.muted,
+            mode.0,
+            left + 32.2,
+            y,
+            mw - 42.8,
+            h,
+            12.,
             false,
+            p.muted,
         );
-        label(ui, mode, left + 32.2, y, mw - 42.8, h, 12., false, p.muted);
         ui.hit(left, y, mw, h, Action::Run("queue.mode", Value::Null));
         ui.rect(x, y + h + 4.8, w, 1., 0., p.line);
         y + h + 13.
@@ -3935,12 +4106,12 @@ fn queue_row(
             }
         }
     } else {
-        ui.icon("close", left + inset, iy, 14.4, p.muted);
-        ui.hit(
-            left,
-            y + (h - size) * 0.5,
-            size,
-            size,
+        crate::components::icon_button(
+            ui,
+            Rect::from_xywh(left, y + (h - size) * 0.5, size, size),
+            "close",
+            14.4,
+            p.muted,
             queue_action("queue.remove", item, i),
         );
     }
@@ -4012,32 +4183,32 @@ impl Watch<'_> {
         if terminal {
             ui.rect(x, y, w, 115.8, 12., p.soft);
             ui.border(x, y, w, 115.8, 12., p.line);
-            glyph(
-                ui,
-                Glyph::Reply,
+            ui.icon(
+                "message-circle",
                 x + (w - 22.) * 0.5,
                 y + 32.,
                 22.,
                 p.tertiary,
-                false,
             );
             ui.center(error, x + 20., y + 62.8, w - 40., 21., 14., false, p.muted);
             return y + 115.8;
         }
         if self.loading
-            || switching_sort
+            || (switching_sort && !data.is_object())
             || !data.is_object() && error.is_empty() && self.extra["supplemented"] != true
         {
-            for _ in 0..4 {
-                ui.rect(x, y + 13.6, 36., 36., 18., p.soft);
-                y = skeleton(ui, x + 42.4, y + 13.6, w - 42.4, 3) + 13.6;
-                ui.rect(x, y, w, 1., 0., p.line);
-                y += 1.;
-            }
-            return y;
+            return comment_skeleton_rows(ui, x, y, w, 4);
         }
-        if !error.is_empty() {
-            return retry_panel(ui, x, y, w, "评论加载失败，请稍后重试。", true);
+        if !error.is_empty() && !switching_sort {
+            return retry_panel(
+                ui,
+                x,
+                y,
+                w,
+                "评论加载失败，请稍后重试。",
+                true,
+                self.retry_supplement("comments"),
+            );
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -4048,6 +4219,23 @@ impl Watch<'_> {
         } else {
             n(&params["focusRpid"])
         };
+        let parent = ui.parent;
+        let order = ui.scene.order.len();
+        if switching_sort {
+            ui.parent = ui.scene.add(
+                ui.engine,
+                parent,
+                Rect::from_wh(ui.w, ui.h),
+                lim_ui_core::VisualSpec {
+                    hit: lim_ui_core::HitMode::IgnoreSubtree,
+                    layer: Some(lim_ui_core::SaveLayerSpec {
+                        opacity: lim_ui_core::Prop::Static(0.55),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
         y = windowed_rows(ui, |ui, band| {
             seen.clear();
             let mut y = y;
@@ -4157,9 +4345,13 @@ impl Watch<'_> {
             }
             y
         });
+        if switching_sort {
+            ui.parent = parent;
+            ui.scene.order.truncate(order);
+            return y;
+        }
         let has_cursor = n(&data["next"]) > 0 || !s(&data["nextOffset"]).is_empty();
         if data["isEnd"] == false && has_cursor {
-            let h = if large { 40. } else { 38. };
             let change =
                 local(json!({"commentNext":data["next"],"commentOffset":data["nextOffset"]}));
             if self.extra["commentsMoreError"].is_string() {
@@ -4184,8 +4376,7 @@ impl Watch<'_> {
                 ui.hit(x + w - bw, by, bw, bh, change);
                 y += height;
             } else {
-                ui.center("加载中…", x, y + 12., w, h, 14., false, p.secondary);
-                y += 12. + h;
+                y = comment_skeleton_rows(ui, x, y, w, 1);
             }
         } else if seen.is_empty() {
             ui.center("暂无评论，来抢个沙发吧", x, y, w, 160., 14., false, p.muted);
@@ -4355,16 +4546,13 @@ impl Watch<'_> {
             if band.visible(ui, y, 19.392) {
                 let note = "UP 觉得很赞";
                 let tw = list_advance(ui, note, 11.52, false);
-                ui.rect(left, y, tw + 32., 19.392, 9.696, p.soft);
-                glyph(
+                crate::components::pill(
                     ui,
-                    Glyph::Heart,
-                    left + 8.,
-                    y + 3.936,
-                    11.52,
-                    p.accent,
-                    false,
+                    Rect::from_xywh(left, y, tw + 32., 19.392),
+                    p.soft,
+                    None,
                 );
+                ui.icon("heart", left + 8., y + 3.936, 11.52, p.accent);
                 ui.center(note, left + 24., y, tw, 19.392, 11.52, false, p.muted);
             }
             y += 19.392;
@@ -4700,5 +4888,135 @@ mod tests {
         assert!(valid_resume(5000, 90_000));
         assert!(valid_resume(79_999, 90_000));
         assert!(!valid_resume(80_000, 90_000));
+    }
+
+    #[test]
+    fn sticky_header_corner_radius_interpolates_smoothly_to_zero() {
+        assert!((rail::sticky_corner_radius(0., 160.) - 20.).abs() < 1e-4);
+        assert!((rail::sticky_corner_radius(100., 160.) - 20.).abs() < 1e-4);
+        let mid = rail::sticky_corner_radius(150., 160.);
+        assert!(
+            mid > 0. && mid < 20.,
+            "expected mid radius in (0,20), got {mid}"
+        );
+        assert!((mid - 10.).abs() < 0.01);
+        assert_eq!(rail::sticky_corner_radius(160., 160.), 0.);
+        assert_eq!(rail::sticky_corner_radius(240., 160.), 0.);
+        assert_eq!(rail::sticky_corner_radius(0., 0.), 0.);
+    }
+
+    #[test]
+    fn stage_one_loading_skeleton_matches_loaded_header_silhouette() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let images = crate::images::Images::new(runtime.handle().clone()).unwrap();
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
+        let route = Route::root("detail");
+        let settings = json!({"coarsePointer": true});
+        let auth = json!({"status": "authenticated", "user": {"id": "3"}});
+        let hero = Block::Hero(crate::model::Card {
+            title: "测试视频标题".into(),
+            meta: "测试作者  ·  1.2万".into(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::None,
+        });
+        let empty = Page {
+            blocks: vec![hero.clone()],
+            ..Default::default()
+        };
+        let loaded = Page {
+            blocks: vec![hero],
+            extra: json!({
+                "videoId": "BV1TEST",
+                "detail": {
+                    "title": "测试视频标题",
+                    "creator": "测试作者",
+                    "authorId": 42,
+                    "stats": {
+                        "view": 12000,
+                        "danmaku": 300,
+                        "like": 800,
+                        "coin": 120,
+                        "favorite": 340
+                    },
+                    "publishedAt": 1_700_000_000_u64
+                },
+                "comments": {"items": [], "isEnd": true, "total": 0}
+            }),
+            ..Default::default()
+        };
+        let mut measure_info = |page: &Page, loading: bool| {
+            scene.clear(&mut engine).unwrap();
+            let parent = scene.layer(&mut engine, scene.root, 390., 844.);
+            let mut ui = Ui {
+                window: None,
+                parent,
+                fonts: scene.fonts.clone(),
+                engine: &mut engine,
+                scene: &mut scene,
+                images: &images,
+                mouse: None,
+                offsets: &mut Default::default(),
+                p: crate::ui::Palette::new(false),
+                w: 390.,
+                h: 844.,
+                route: &route,
+                settings: &settings,
+                following: None,
+                discussion: None,
+                auth: &auth,
+                loading,
+                pending: false,
+                position_ms: 0,
+                draft: "",
+                editing: false,
+                preedit: "",
+                select_all: false,
+                cursor: 0,
+            };
+            let watch = Watch::new(&ui, page, true);
+            watch.info(&mut ui, 0., 390., false)
+        };
+        let skel_h = measure_info(&empty, true);
+        let real_h = measure_info(&loaded, false);
+        assert!(
+            (skel_h - real_h).abs() < 0.01,
+            "skeleton info height ({skel_h}) diverged from loaded ({real_h})"
+        );
+
+        // Full Stage-1 render runs cleanly without panicking and mounts the aligned layout.
+        scene.clear(&mut engine).unwrap();
+        let parent = scene.layer(&mut engine, scene.root, 390., 844.);
+        let mut ui = Ui {
+            window: None,
+            parent,
+            fonts: scene.fonts.clone(),
+            engine: &mut engine,
+            scene: &mut scene,
+            images: &images,
+            mouse: None,
+            offsets: &mut Default::default(),
+            p: crate::ui::Palette::new(false),
+            w: 390.,
+            h: 844.,
+            route: &route,
+            settings: &settings,
+            following: None,
+            discussion: None,
+            auth: &auth,
+            loading: true,
+            pending: false,
+            position_ms: 0,
+            draft: "",
+            editing: false,
+            preedit: "",
+            select_all: false,
+            cursor: 0,
+        };
+        render(&mut ui, &empty, 0., 219.375, 390., 624.625, true);
+        scene.teardown(&mut engine).unwrap();
     }
 }

@@ -46,6 +46,7 @@ pub struct Palette {
     pub dark: bool,
     pub bg: Color,
     pub surface: Color,
+    pub surface_elevated: Color,
     pub soft: Color,
     pub hover: Color,
     pub line: Color,
@@ -67,6 +68,7 @@ impl Palette {
             dark,
             bg: c(0xfff0f0e7, 0xff0e0f12),
             surface: c(0xffffffff, 0xff16171c),
+            surface_elevated: c(0xffffffff, 0xff272932),
             soft: c(0xffe9e9e2, 0xff1f2128),
             hover: c(0xffe3e6ec, 0xff242630),
             line: c(0x120f172a, 0x12ffffff),
@@ -460,9 +462,6 @@ impl Ui<'_> {
         self.scene.actions.insert(id, Action::None);
         self.scene.sliders.insert(id, Rc::new(f));
     }
-    pub fn scroll_x(&self, id: &'static str) -> f32 {
-        self.offsets.get(id).map_or(0., |p| p[0])
-    }
     pub fn rail_offset(&mut self, id: &'static str, desired: f32, total: f32, view: f32) -> f32 {
         let value = self.offsets.entry(id).or_insert([desired, 0.]);
         value[0] = value[0].clamp(0., (total - view).max(0.));
@@ -749,40 +748,56 @@ impl Ui<'_> {
         let clear = !self.draft.is_empty();
         let submit = clear && self.editing;
         let trailing = crate::search_ui::trailing(clear, self.editing);
-        crate::controls::layer(self, Some(self.scene.search_text_shift), None, true, |ui| {
-            ui.field(
-                x + 44.,
-                y,
-                (w - 44. - trailing).max(1.),
-                h,
-                "搜索视频、UP 主或粘贴链接",
-                16.,
-            );
-        });
-        if clear {
-            self.icon(
-                "close",
-                x + w - trailing + 14.,
-                y + h / 2. - 8.,
-                16.,
-                p.muted,
-            );
-            self.hit(
-                x + w - trailing,
-                y,
-                44.,
-                h,
-                Action::Run("ui.clear", Value::Null),
-            );
-        }
-        if submit {
-            self.icon("arrow-right", x + w - 34., y + h / 2. - 10., 20., p.ink);
-            self.hit(
-                x + w - 44.,
-                y,
-                44.,
-                h,
-                Action::Run("ui.submit", Value::Null),
+        crate::controls::layer(
+            self,
+            Some(self.scene.search_text_shift),
+            Some(self.scene.search_chrome_alpha),
+            true,
+            |ui| {
+                ui.field(
+                    x + 44.,
+                    y,
+                    (w - 44. - trailing).max(1.),
+                    h,
+                    "搜索视频、UP 主或粘贴链接",
+                    16.,
+                );
+            },
+        );
+        if clear || submit {
+            crate::controls::layer(
+                self,
+                Some(self.scene.search_shift),
+                Some(self.scene.search_chrome_alpha),
+                true,
+                |ui| {
+                    if clear {
+                        ui.icon(
+                            "close",
+                            x + w - trailing + 14.,
+                            y + h / 2. - 8.,
+                            16.,
+                            p.muted,
+                        );
+                        ui.hit(
+                            x + w - trailing,
+                            y,
+                            44.,
+                            h,
+                            Action::Run("ui.clear", Value::Null),
+                        );
+                    }
+                    if submit {
+                        ui.icon("arrow-right", x + w - 34., y + h / 2. - 10., 20., p.ink);
+                        ui.hit(
+                            x + w - 44.,
+                            y,
+                            44.,
+                            h,
+                            Action::Run("ui.submit", Value::Null),
+                        );
+                    }
+                },
             );
         }
     }

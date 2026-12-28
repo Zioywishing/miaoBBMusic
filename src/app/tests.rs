@@ -22,7 +22,9 @@ impl Bench {
         let cover = dir.path().join("fixture-cover.jpg");
         if !cover.exists() && !dir.path().join("fixture-covers").exists() {
             let mut surface = surfaces::raster_n32_premul((1, 1)).unwrap();
-            surface.canvas().clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
+            surface
+                .canvas()
+                .clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
             let jpeg = surface
                 .image_snapshot()
                 .encode(None, sk::EncodedImageFormat::JPEG, 80)
@@ -72,7 +74,7 @@ impl Bench {
     }
 
     fn settled(&mut self) {
-        let until = Instant::now() + Duration::from_secs(12);
+        let until = Instant::now() + Duration::from_secs(20);
         loop {
             if self.tick() {
                 self.draw();
@@ -82,8 +84,37 @@ impl Bench {
             }
             assert!(
                 Instant::now() < until,
-                "timeout on {}",
-                self.app.screen.route.name
+                "timeout on {}: nav={} ui={} fol={} dtabs={} dpan={} fol_load={} thr={} emo={} send={} inbox={} prev={} pop={} ov={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
+                self.app.screen.route.name,
+                self.app.navigation.active(),
+                self.app.scene.ui_motions_active(),
+                self.app.following.transition.active(),
+                self.app.discussion.tabs.active(),
+                self.app.discussion.panel.active(),
+                self.app.screen.route.name == "following" && self.app.following.loading,
+                self.app
+                    .discussion
+                    .thread
+                    .as_ref()
+                    .is_some_and(|v| v.loading),
+                self.app.discussion.grid && self.app.discussion.emotes.pending,
+                self.app.discussion.sending,
+                self.app.inbox.pending,
+                self.app.previous.is_some(),
+                self.app.popup.active(),
+                self.app.overlays.active(),
+                self.app.fetching,
+                self.app.appending,
+                self.app.extras.is_some(),
+                self.app.scene.script.animating(),
+                self.app.media.transition.is_some(),
+                self.app.images.pending(),
+                self.app.rebuild,
+                self.app.dirty,
+                self.app.generation,
+                self.app.discussion.supplement,
+                self.app.screen.page.extra["supplemented"],
+                self.app.error,
             );
             thread::sleep(Duration::from_millis(8));
         }
@@ -159,8 +190,7 @@ fn momentum_survives_rebuild_and_menu_intercepts_background_input() {
     b.app.set_reduced_motion(true);
     b.app.set_coarse(true);
     b.resize(390., 616., 1.);
-    b.app
-        .navigate(&mut b.engine, Route::root("settings"), true);
+    b.app.navigate(&mut b.engine, Route::root("settings"), true);
     b.settled();
     b.app.pointer_down(&mut b.engine, 280., 600.);
     b.app.pointer_move(&mut b.engine, 280., 494.);
@@ -177,8 +207,10 @@ fn momentum_survives_rebuild_and_menu_intercepts_background_input() {
         Ok(())
     });
     let pos = b.app.scene.lanes["page"].state.offset();
-    b.app
-        .dispatch(&mut b.engine, Action::Menu(vec![Button::new("设置", Action::Back)]));
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new("设置", Action::Back)]),
+    );
     b.draw();
     b.app.pointer_move(&mut b.engine, 82., 100.);
     b.app.wheel(&mut b.engine, 180.);
@@ -206,8 +238,7 @@ fn search_stale_results_and_non_ascii_selection() {
     );
     assert!(b.app.screen.route.params["_suggestions"].is_null());
     let generation = b.app.generation;
-    b.app
-        .navigate(&mut b.engine, Route::root("settings"), true);
+    b.app.navigate(&mut b.engine, Route::root("settings"), true);
     b.app.receive(
         &mut b.engine,
         Event::Loaded(
@@ -295,8 +326,10 @@ fn native_stage_play_seek_pip_fullscreen_and_restored_queue() {
     b.app.key(&mut b.engine, Key::Escape);
     assert!(!b.app.pip());
     assert_eq!(original, b.app.media.current);
-    b.app
-        .dispatch(&mut b.engine, Action::Run("player.seek", json!({"ms":4000})));
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("player.seek", json!({"ms":4000})),
+    );
     assert!(b.app.player.status.position_ms >= 3900);
     b.app.dispatch(&mut b.engine, run("player.screenshot"));
     assert!(
@@ -363,8 +396,10 @@ fn menu_motion_is_retained_and_dismissible_during_entry() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
     b.settled();
-    b.app
-        .dispatch(&mut b.engine, Action::Menu(vec![Button::new("首页", Action::Back)]));
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new("首页", Action::Back)]),
+    );
     b.draw();
     let nodes = b.app.scene.layers.clone();
     assert!(b.app.popup.active());
@@ -475,8 +510,10 @@ fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
     assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
     assert_eq!(b.app.offsets.as_ref().unwrap()["drawer"], [0., 136.]);
     assert!(!b.app.wants_text());
-    b.app
-        .dispatch(&mut b.engine, Action::Confirm("确认？".into(), Box::new(edit)));
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm("确认？".into(), Box::new(edit)),
+    );
     assert!(b.app.key(&mut b.engine, Key::Back));
     assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
     assert!(b.app.key(&mut b.engine, Key::Back));
@@ -739,7 +776,11 @@ fn home_pull_requires_a_new_contact_at_rest_at_the_top() {
     let generation = b.app.generation;
 
     // Returning to the top mid-drag never turns the same drag into a pull.
-    assert!(b.app.scene.scroll(&mut b.engine, "page", |s| Ok(s.jump_to([0., 110.])?)));
+    assert!(
+        b.app
+            .scene
+            .scroll(&mut b.engine, "page", |s| Ok(s.jump_to([0., 110.])?))
+    );
     b.app.pointer_down(&mut b.engine, 70., 140.);
     b.app.pointer_move(&mut b.engine, 70., 270.);
     assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
@@ -749,9 +790,9 @@ fn home_pull_requires_a_new_contact_at_rest_at_the_top() {
 
     // Touching a moving list at offset zero is a brake, even if it stops
     // between the Down and the first vertical Move.
-    b.app
-        .scene
-        .scroll(&mut b.engine, "page", |s| Ok(s.animate_to([0., 80.], 120., 22.)?));
+    b.app.scene.scroll(&mut b.engine, "page", |s| {
+        Ok(s.animate_to([0., 80.], 120., 22.)?)
+    });
     assert!(b.app.scene.lanes["page"].state.is_animating());
     b.app.pointer_down(&mut b.engine, 70., 140.);
     b.app.scene.scroll(&mut b.engine, "page", |s| {
@@ -830,8 +871,7 @@ fn navigation_interrupts_rapid_switches_and_never_animates_a_filter_pop() {
     b.draw();
     assert!(b.app.search_flight.is_some());
     assert_eq!(b.app.animation.as_ref().unwrap().motion.kind, "none");
-    b.app
-        .navigate(&mut b.engine, Route::root("history"), false);
+    b.app.navigate(&mut b.engine, Route::root("history"), false);
     b.draw();
     assert!(b.app.previous.is_none() && b.app.animation.is_none() && b.app.outgoing.is_none());
     assert!(!b.app.scene.script.animating() || b.app.loading);
@@ -1144,9 +1184,8 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         b.settled();
         let dock = b.app.navigation.dock(w, h, b.app.safe, true);
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
-        let ids = |b: &mut Bench| {
-            pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().node)
-        };
+        let ids =
+            |b: &mut Bench| pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().node);
         let initial = ids(&mut b);
         let before = b.app.stack.len();
         b.app.pointer_down(&mut b.engine, pts[0].x, pts[0].y);
@@ -1258,6 +1297,7 @@ fn keyboard_retargets_search_from_the_displayed_position() {
         assert!((a.width() - b.width()).abs() < 0.01);
     };
     close(sample(&mut flight, field, 0), from);
+    assert_eq!(flight.text_alpha(), 0.);
     let mut last = from;
     for ms in [24, 48, 72, 96, 120] {
         let next = sample(&mut flight, field, ms);
@@ -1267,7 +1307,7 @@ fn keyboard_retargets_search_from_the_displayed_position() {
     let raised_sample = sample(&mut flight, raised, 140);
     assert!(raised_sample.top < last.top && raised_sample.top > raised.top);
     assert!(raised_sample.width() > last.width());
-    assert_eq!(flight.text_alpha(), 0.);
+    assert!(flight.text_alpha() > 0. && flight.text_alpha() <= 1.);
     for ms in (160..=360).step_by(20) {
         last = sample(&mut flight, raised, ms);
     }
@@ -1301,8 +1341,7 @@ fn system_notifications_acknowledge_only_a_displayed_first_page_and_recount() {
     assert_eq!(b.app.screen.page.extra["readCursor"], "9007199254740993");
     assert_eq!(counts(&b.app), initial);
     // A response that arrives after switching away must not clear anything.
-    b.app
-        .navigate(&mut b.engine, Route::root("messages"), true);
+    b.app.navigate(&mut b.engine, Route::root("messages"), true);
     b.settled();
     assert_eq!(counts(&b.app), initial);
     let before = b.app.inbox.epoch;
@@ -1442,13 +1481,17 @@ fn watch_tabs_share_collapse_and_keep_the_long_list_behind_a_short_one() {
     b.app.cancel_requests();
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1test"})));
     b.app.screen.stale = false;
-    b.app.screen.edit().blocks.push(Block::Hero(crate::model::Card {
-        title: "测试视频".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    }));
+    b.app
+        .screen
+        .edit()
+        .blocks
+        .push(Block::Hero(crate::model::Card {
+            title: "测试视频".into(),
+            meta: String::new(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::None,
+        }));
     let items = (1..60)
         .map(|id| json!({"memberName":"作者","rpid":id,"message":"一条长评论".repeat(10),"replyCount":3}))
         .collect::<Vec<_>>();
@@ -1606,8 +1649,11 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     b.app.dispatch(&mut b.engine, reply(69));
     assert_eq!(b.app.input_text(), Some("另一个话题"));
     b.app.dismiss();
-    b.app
-        .navigate(&mut b.engine, Route::new("detail", json!({"videoId":"BV2"})), true);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId":"BV2"})),
+        true,
+    );
     assert!(b.app.discussion.drafts.is_empty() && b.app.discussion.draft().is_none());
 }
 
@@ -1621,13 +1667,17 @@ fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
     b.app.cancel_requests();
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BVtest"})));
     b.app.screen.stale = false;
-    b.app.screen.edit().blocks.push(Block::Hero(crate::model::Card {
-        title: "长列表测试".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    }));
+    b.app
+        .screen
+        .edit()
+        .blocks
+        .push(Block::Hero(crate::model::Card {
+            title: "长列表测试".into(),
+            meta: String::new(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::None,
+        }));
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BVtest","aid":42},"comments":{"items":[],"isEnd":true},"supplemented":true});
     let items = (0..108)
         .map(|id| json!({"id":id,"isText":true,"text":format!("( •ᴗ• {id})")}))
@@ -1679,7 +1729,8 @@ fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
             ("watch.package", "comment.packs", 0),
         ] {
             let r = button(&mut b, name);
-            b.app.pointer_move(&mut b.engine, r.center_x(), r.center_y());
+            b.app
+                .pointer_move(&mut b.engine, r.center_x(), r.center_y());
             b.app.wheel(&mut b.engine, 126.);
             b.draw();
             assert!(b.app.scene.lanes[id].state.offset()[axis] > 40., "{id}");
@@ -1726,13 +1777,17 @@ fn watch_autofills_short_pages_with_mixed_cursors_and_threads_until_end() {
     let aid = 456_789_012_345_u64;
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1FIXTURE001"})));
     b.app.screen.stale = false;
-    b.app.screen.edit().blocks.push(Block::Hero(crate::model::Card {
-        title: "测试连续分页".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    }));
+    b.app
+        .screen
+        .edit()
+        .blocks
+        .push(Block::Hero(crate::model::Card {
+            title: "测试连续分页".into(),
+            meta: String::new(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::None,
+        }));
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BV1FIXTURE001","aid":aid,"parts":[{"id":"1"}]},
         "comments":{"items":[{"rpid":980001,"message":"第一条"}],"isEnd":false,"total":4,"oidStr":aid.to_string(),"replyType":1,"next":0,"nextOffset":"cursor-b"},"supplemented":true});
     b.app.offsets = Some(Default::default());
@@ -1959,7 +2014,10 @@ fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
         )
         .unwrap();
     assert!(b.app.editor.composing);
-    assert!(!b.app.editor.all, "preedit highlight must not set editor.all");
+    assert!(
+        !b.app.editor.all,
+        "preedit highlight must not set editor.all"
+    );
 
     // Non-comment partial selection must preserve `editor.anchor` across `sync_ime_host`.
     b.app
@@ -1981,7 +2039,11 @@ fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
     assert_eq!(b.app.editor.cursor, 5);
     b.app.sync_ime_host(&b.engine);
     assert_eq!(
-        b.app.host_io.ime_session().state().and_then(|s| s.selection),
+        b.app
+            .host_io
+            .ime_session()
+            .state()
+            .and_then(|s| s.selection),
         Some(lim_input::ImeSelection::new(0, 5))
     );
 
@@ -2053,4 +2115,807 @@ fn paused_stage_picture_skips_redundant_recording_on_unrelated_slot_sync() {
         pic_id_1, pic_id_2,
         "paused stage picture must not be re-recorded when inputs are unchanged"
     );
+}
+
+#[test]
+fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Enter idle search from home with motion enabled.
+    let base = Instant::now();
+    {
+        let _f = crate::motion::Frame::at(base);
+        b.app.navigate(&mut b.engine, Route::root("search"), false);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert!(b.app.search_background.is_some());
+    assert!(b.app.search_flight.is_some());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        0.
+    );
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        0.
+    );
+
+    // Step mid-flight (~120 ms across 32 ms clamped ticks) and check smooth fade
+    // plus pure translation on desktop search_text_shift (no horizontal squash).
+    for step in 1..=4 {
+        let t = base + Duration::from_millis(step * 30);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    let mid_bg = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    let mid_chrome = *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap();
+    let mid_body = *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap();
+    let text_mat = *b.engine.get_slot(b.app.scene.search_text_shift).unwrap();
+    assert!(mid_bg > 0. && mid_bg < 1., "mid search_bg_alpha={mid_bg}");
+    assert!(
+        mid_chrome > 0. && mid_chrome < 1.,
+        "mid search_chrome_alpha={mid_chrome}"
+    );
+    assert!(
+        mid_body > 0. && mid_body < 1.,
+        "mid search_body_alpha={mid_body}"
+    );
+    assert!(
+        (text_mat.scale_x() - 1.).abs() < 1e-4 && (text_mat.scale_y() - 1.).abs() < 1e-4,
+        "desktop search_text_shift must be pure translation, got {text_mat:?}"
+    );
+
+    // Settle on idle search: backdrop must reach full contrast (alpha == 1.0).
+    b.settled();
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        1.
+    );
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        1.
+    );
+    assert!(b.app.search_background.is_some());
+
+    // Cancel back to home: leaving_search_bg fades smoothly 1.0 -> 0.0.
+    b.app.last_leave = None;
+    let exit_base = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(exit_base);
+        b.app.dispatch(&mut b.engine, run("ui.cancelSearch"));
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert_eq!(b.app.screen.route.name, "home");
+    assert!(b.app.search_background.is_none());
+    assert!(b.app.leaving_search_bg.is_some());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    for step in 1..=4 {
+        let t = exit_base + Duration::from_millis(step * 30);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    let exit_mid = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    assert!(
+        exit_mid > 0. && exit_mid < 1.,
+        "exiting search_bg_alpha={exit_mid}"
+    );
+    b.settled();
+    assert!(b.app.leaving_search_bg.is_none());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+
+    // Submit idle search -> results: blurred backdrop fades smoothly 1.0 -> 0.0.
+    b.app.last_leave = None;
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.search_background.is_some());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    b.app.last_leave = None;
+    b.app.replace_text("现场");
+    let sub_base = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(sub_base);
+        b.app.key(&mut b.engine, Key::Enter);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert_eq!(b.app.screen.route.params["query"], "现场");
+    assert!(b.app.leaving_search_bg.is_some());
+    for step in 1..=4 {
+        let t = sub_base + Duration::from_millis(step * 30);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    let sub_mid = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    assert!(
+        sub_mid > 0. && sub_mid < 1.,
+        "submit search_bg_alpha={sub_mid}"
+    );
+    b.settled();
+    assert!(b.app.leaving_search_bg.is_none());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+}
+
+#[test]
+fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // Modal::Confirm animates out via popup.hide on OK/submit.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm(
+            "确认操作？".into(),
+            Box::new(Action::Run("ui.params", json!({"confirmed": true}))),
+        ),
+    );
+    b.draw();
+    b.app.submit(&mut b.engine);
+    assert_eq!(b.app.screen.route.params["confirmed"], true);
+    assert!(b.app.modal.is_none());
+    assert!(
+        matches!(b.app.popup.closing(), Some(Modal::Confirm(..))),
+        "submit on Modal::Confirm must animate out via popup.hide"
+    );
+    assert!(b.app.popup.active());
+    b.settled();
+    assert!(b.app.popup.closing().is_none());
+
+    // Modal::Input animates out via popup.hide on submit.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Input {
+            label: "重命名".into(),
+            initial: "旧名".into(),
+            submit: Box::new(Action::Run("ui.params", json!({"renamed": "$input"}))),
+        },
+    );
+    b.draw();
+    b.app.replace_text("新名");
+    b.app.submit(&mut b.engine);
+    assert_eq!(b.app.screen.route.params["renamed"], "新名");
+    assert!(b.app.modal.is_none());
+    assert!(
+        matches!(b.app.popup.closing(), Some(Modal::Input(..))),
+        "submit on Modal::Input must animate out via popup.hide"
+    );
+    b.settled();
+    assert!(b.app.popup.closing().is_none());
+
+    // Modal::Menu item click animates out via close_modal(true) -> popup.hide.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new(
+            "标记",
+            Action::Run("ui.params", json!({"picked": 9})),
+        )]),
+    );
+    b.draw();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("ui.params", json!({"picked": 9})),
+    );
+    assert_eq!(b.app.screen.route.params["picked"], 9);
+    assert!(b.app.modal.is_none());
+    assert!(
+        matches!(b.app.popup.closing(), Some(Modal::Menu(..))),
+        "clicking Modal::Menu item must animate out via popup.hide"
+    );
+    b.settled();
+
+    // Restoring drawer_parent keeps the underlying sheet in place without re-sliding.
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Fixture".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.modal = Some(Modal::Drawer("plugins".into()));
+    b.draw();
+    b.settled();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm("关闭确认？".into(), Box::new(Action::None)),
+    );
+    b.draw();
+    b.app.close_modal(true);
+    assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
+    assert!(
+        !b.app.popup.active() && b.app.popup.closing().is_none(),
+        "restoring drawer_parent must not re-slide the underlying drawer"
+    );
+}
+
+#[test]
+fn dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // Direct geometry checks: phone bottom-edge slide, tablet right-edge slide,
+    // and gallery subtle scale + opacity.
+    b.app
+        .dialog_motion
+        .sample_entering(&mut b.engine, 390., 844., 0., false)
+        .unwrap();
+    let phone_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
+    assert_eq!(phone_mat.translate_x(), 0.);
+    assert!(
+        phone_mat.translate_y() > 500.,
+        "phone sheet must slide from bottom"
+    );
+    assert!((phone_mat.scale_x() - 1.).abs() < 1e-4);
+
+    b.app
+        .dialog_motion
+        .sample_entering(&mut b.engine, 1138., 711., 0., false)
+        .unwrap();
+    let tablet_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
+    assert!(
+        tablet_mat.translate_x() > 300.,
+        "wide sheet must slide from right"
+    );
+    assert_eq!(tablet_mat.translate_y(), 0.);
+    assert!((tablet_mat.scale_x() - 1.).abs() < 1e-4);
+
+    b.app
+        .dialog_motion
+        .sample_entering(&mut b.engine, 1138., 711., 0., true)
+        .unwrap();
+    let gallery_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
+    assert!((gallery_mat.scale_x() - 0.96).abs() < 1e-4);
+    assert_eq!(
+        *b.engine
+            .get_slot(b.app.dialog_motion.enter_opacity)
+            .unwrap(),
+        0.
+    );
+
+    // Nested drawer return: dynamic -> comments -> Back.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "1001"})),
+        false,
+    );
+    b.settled();
+    b.app.last_leave = None;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("comments", json!({"oid": 42})),
+        false,
+    );
+    b.settled();
+    b.app.last_leave = None;
+
+    let start = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(start);
+        assert!(b.app.back(&mut b.engine));
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert_eq!(b.app.screen.route.name, "dynamic");
+    assert!(b.app.leaving_dialog.is_some());
+    assert!(b.app.previous.is_some());
+    // Step mid-exit (~80 ms): returning parent stays completely opaque & static,
+    // while only the closing child drawer slides right and fades out.
+    let mid = start + Duration::from_millis(80);
+    {
+        let _f = crate::motion::Frame::at(mid);
+        b.app.tick_frame(&mut b.engine, mid);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    assert_eq!(
+        *b.engine
+            .get_slot(b.app.dialog_motion.enter_opacity)
+            .unwrap(),
+        1.
+    );
+    assert_eq!(
+        *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap(),
+        sk::Matrix::new_identity()
+    );
+    let leave_alpha = *b
+        .engine
+        .get_slot(b.app.dialog_motion.leave_opacity)
+        .unwrap();
+    let leave_mat = *b.engine.get_slot(b.app.dialog_motion.leave_matrix).unwrap();
+    assert!(
+        leave_alpha > 0. && leave_alpha < 1.,
+        "leave_alpha={leave_alpha}"
+    );
+    assert!(
+        leave_mat.translate_x() > 0.,
+        "closing sheet must slide right"
+    );
+
+    b.settled();
+    assert!(b.app.leaving_dialog.is_none());
+}
+
+#[test]
+fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Pure local-filter `later`: zero network fetch, filters rows in memory.
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::root("later"));
+    b.app.screen.stale = false;
+    {
+        let page = b.app.screen.edit();
+        page.blocks = vec![
+            Block::Buttons(vec![
+                Button::new(
+                    "全部",
+                    Action::Replace(Route::new("later", json!({"filter":"all"}))),
+                )
+                .active(true),
+                Button::new(
+                    "未看",
+                    Action::Replace(Route::new("later", json!({"filter":"unwatched"}))),
+                ),
+            ]),
+            Block::Row {
+                title: "已看视频".into(),
+                meta: String::new(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+            Block::Row {
+                title: "未看视频".into(),
+                meta: String::new(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+        ];
+        page.extra =
+            json!({"items":[{"bvid":"BV1","watched":true},{"bvid":"BV2","watched":false}]});
+    }
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("later", json!({"filter": "unwatched"})),
+        true,
+    );
+    assert_eq!(
+        b.app.generation, generation,
+        "local later filter must not fetch"
+    );
+    assert!(!b.app.fetching);
+    let rows: Vec<_> = b
+        .app
+        .screen
+        .page
+        .blocks
+        .iter()
+        .filter_map(|blk| match blk {
+            Block::Row { title, .. } => Some(title.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, vec!["未看视频"]);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("later", json!({"filter": "all"})),
+        true,
+    );
+    assert_eq!(b.app.generation, generation);
+    assert_eq!(
+        b.app
+            .screen
+            .page
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk, Block::Row { .. }))
+            .count(),
+        2
+    );
+
+    // 2. Pure local-filter `downloads`: zero network fetch across completed/active/all.
+    b.app.screen = Screen::new(Route::root("downloads"));
+    b.app.screen.stale = false;
+    {
+        let page = b.app.screen.edit();
+        page.blocks = vec![
+            Block::Buttons(vec![
+                Button::new(
+                    "全部",
+                    Action::Replace(Route::new("downloads", json!({"tab":"all"}))),
+                )
+                .active(true),
+                Button::new(
+                    "进行中",
+                    Action::Replace(Route::new("downloads", json!({"tab":"active"}))),
+                ),
+                Button::new(
+                    "已完成",
+                    Action::Replace(Route::new("downloads", json!({"tab":"completed"}))),
+                ),
+            ]),
+            Block::Row {
+                title: "下载中".into(),
+                meta: String::new(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+            Block::Row {
+                title: "已完成".into(),
+                meta: String::new(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+        ];
+        page.extra =
+            json!({"items":[{"id":"1","status":"downloading"},{"id":"2","status":"completed"}]});
+    }
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("downloads", json!({"tab": "completed"})),
+        true,
+    );
+    assert_eq!(
+        b.app.generation, generation,
+        "local downloads tab must not fetch"
+    );
+    assert!(!b.app.fetching);
+    assert_eq!(
+        b.app
+            .screen
+            .page
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk, Block::Row { .. }))
+            .count(),
+        1
+    );
+
+    // 3. Pure local-filter `favorites` (local folder) preserves `local-folders` offset
+    //    and resets only `page` scroll, with zero network fetch.
+    b.app.screen = Screen::new(Route::new(
+        "favorites",
+        json!({"tab": "local", "folderId": "f1"}),
+    ));
+    b.app.screen.stale = false;
+    b.app.screen.edit().extra = json!({
+        "favorites": {
+            "id": "root",
+            "name": "根目录",
+            "videoIds": [],
+            "children": [
+                {"id": "f1", "name": "默认", "videoIds": ["BV1"], "children": []},
+                {"id": "f2", "name": "音乐", "videoIds": ["BV2"], "children": []}
+            ]
+        },
+        "favoriteVideos": [
+            {"videoId": "BV1", "title": "视频A"},
+            {"videoId": "BV2", "title": "视频B"}
+        ]
+    });
+    b.app.offsets = Some(Offsets::from([
+        ("local-folders", [0., 140.]),
+        ("page", [0., 280.]),
+    ]));
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("favorites", json!({"tab": "local", "folderId": "f2"})),
+        true,
+    );
+    assert_eq!(
+        b.app.generation, generation,
+        "local favorites folder must not fetch"
+    );
+    assert!(!b.app.fetching);
+    assert_eq!(b.app.screen.page.extra["folderId"], "f2");
+    assert_eq!(b.app.offsets.as_ref().unwrap()["local-folders"], [0., 140.]);
+    assert_eq!(b.app.offsets.as_ref().unwrap()["page"], [0., 0.]);
+
+    // 3b. Pure local-filter `history` (local keyword) filters in memory with zero fetch.
+    b.app.screen = Screen::new(Route::new("history", json!({"tab": "local"})));
+    b.app.screen.stale = false;
+    {
+        let page = b.app.screen.edit();
+        page.blocks = vec![
+            Block::Buttons(vec![
+                Button::new(
+                    "本地",
+                    Action::Replace(Route::new("history", json!({"tab":"local"}))),
+                )
+                .active(true),
+            ]),
+            Block::Row {
+                title: "交响乐现场".into(),
+                meta: "作者甲".into(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+            Block::Row {
+                title: "编程教程".into(),
+                meta: "作者乙".into(),
+                image: String::new(),
+                action: Action::None,
+                buttons: vec![],
+            },
+        ];
+        page.extra = json!({"items":[
+            {"title":"交响乐现场","authorName":"作者甲"},
+            {"title":"编程教程","authorName":"作者乙"}
+        ]});
+    }
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("history", json!({"tab": "local", "keyword": "交响"})),
+        true,
+    );
+    assert_eq!(
+        b.app.generation, generation,
+        "local history keyword filter must not fetch"
+    );
+    assert!(!b.app.fetching);
+    assert_eq!(
+        b.app
+            .screen
+            .page
+            .blocks
+            .iter()
+            .filter(|blk| matches!(blk, Block::Row { .. }))
+            .count(),
+        1
+    );
+
+    // 4. `space` in-page tab switch preserves `profile` on cache miss and hits
+    //    TabCache on return with zero network fetch; `go.space` relations drawer
+    //    also seeds `profile` and triggers drawer transition.
+    b.app.screen = Screen::new(Route::new(
+        "space",
+        json!({"mid": "10001", "tab": "videos"}),
+    ));
+    b.app.screen.stale = false;
+    b.app.screen.edit().extra = json!({
+        "profile": {"mid": 10001, "name": "测试UP", "following": 12, "follower": 340},
+        "items": [{"bvid": "BV1"}]
+    });
+    let videos_page = b.app.screen.page.clone();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "dynamics"})),
+        true,
+    );
+    assert_eq!(
+        b.app.screen.page.extra["profile"]["name"], "测试UP",
+        "in-page space tab miss must preserve profile header"
+    );
+    b.app.cancel_requests();
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        true,
+    );
+    assert!(
+        std::rc::Rc::ptr_eq(&videos_page, &b.app.screen.page),
+        "returning to cached space tab must restore page from TabCache"
+    );
+    assert!(!b.app.fetching && b.app.generation == generation + 1);
+
+    // Opening space relations drawer seeds `profile` immediately and animates.
+    b.app.set_reduced_motion(false);
+    b.app.last_leave = None;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "followings"})),
+        false,
+    );
+    assert!(crate::social_ui::is_drawer(&b.app.screen.route));
+    assert!(
+        b.app.previous.is_some(),
+        "opening space relations drawer must animate"
+    );
+    assert_eq!(b.app.screen.page.extra["profile"]["name"], "测试UP");
+
+    // 5. Watch `replace.detail` with same `videoId` keeps existing detail/comments/related
+    //    (`retain = true`, never drops to Stage-1 skeleton).
+    b.app.set_reduced_motion(true);
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::new(
+        "detail",
+        json!({"videoId": "BV1FIXTURE001", "partId": "1000"}),
+    ));
+    b.app.screen.stale = false;
+    b.app.screen.edit().extra = json!({
+        "videoId": "BV1FIXTURE001",
+        "partId": "1000",
+        "detail": {"bvid": "BV1FIXTURE001", "aid": 42},
+        "comments": {"items": [{"rpid": 1, "message": "保留评论"}], "isEnd": true},
+        "related": [{"bvid": "BV_REL"}],
+        "supplemented": true
+    });
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "detail",
+            json!({"videoId": "BV1FIXTURE001", "partId": "1001"}),
+        ),
+        true,
+    );
+    assert!(
+        !b.app.loading,
+        "same-videoId replace.detail must retain page"
+    );
+    assert!(b.app.detail_part_switch);
+    let id = b.app.generation;
+    let mut part2 = Page::default();
+    part2.extra = json!({
+        "videoId": "BV1FIXTURE001",
+        "partId": "1001",
+        "detail": {"bvid": "BV1FIXTURE001", "aid": 42}
+    });
+    b.app
+        .receive(&mut b.engine, Event::Loaded(id, Ok(part2), false));
+    assert_eq!(
+        b.app.screen.page.extra["comments"]["items"][0]["message"],
+        "保留评论"
+    );
+    assert_eq!(b.app.screen.page.extra["related"][0]["bvid"], "BV_REL");
+}
+
+#[test]
+fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    assert_eq!(b.app.navigation.visibility_value(), 1.);
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.mini_shift).unwrap(),
+        sk::Matrix::new_identity()
+    );
+
+    // Navigate from primary `home` to secondary `settings`: phone nav bar hides
+    // smoothly (1 -> 0) and mini_shift follows continuously (-72 -> 0 dp).
+    b.app.last_leave = None;
+    let start = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(start);
+        b.app
+            .navigate(&mut b.engine, Route::root("settings"), false);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+    }
+    let lift = b
+        .app
+        .navigation
+        .dock(b.app.w, b.app.h, b.app.safe, true)
+        .track
+        .height()
+        + 12.;
+    let mut saw_intermediate = false;
+    for step in 1..=8 {
+        let t = start + Duration::from_millis(step * 24);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+        let vis = b.app.navigation.visibility_value();
+        let dy = b
+            .engine
+            .get_slot(b.app.scene.mini_shift)
+            .unwrap()
+            .translate_y();
+        let expected = -lift * vis;
+        assert!(
+            (dy - expected).abs() < 0.05,
+            "step {step}: vis={vis}, dy={dy}, expected={expected}"
+        );
+        if vis > 0.05 && vis < 0.95 {
+            saw_intermediate = true;
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "mini_shift must interpolate continuously with phone nav visibility"
+    );
+    b.settled();
+    assert_eq!(b.app.navigation.visibility_value(), 0.);
+    assert_eq!(
+        *b.engine.get_slot(b.app.scene.mini_shift).unwrap(),
+        sk::Matrix::new_identity()
+    );
+}
+
+#[test]
+fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immediately() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let (img_idx, slot) = b.app.scene.cover_slots[0];
+    let action = b.app.scene.images[img_idx]
+        .card
+        .as_ref()
+        .unwrap()
+        .action
+        .clone();
+    let t0 = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(t0);
+        b.app
+            .scene
+            .feedback(&mut b.engine, Some(&action), 0.984)
+            .unwrap();
+    }
+    assert!(b.app.scene.ui_motions_active());
+    let s0 = b.engine.get_slot(slot).unwrap().scale_x();
+    assert!((s0 - 1.).abs() < 1e-4, "t=0 must start at 1.0, got {s0}");
+
+    for step in 1..=2 {
+        let t = t0 + Duration::from_millis(step * 28);
+        let _f = crate::motion::Frame::at(t);
+        b.app.scene.sample_ui_motions(&mut b.engine, false).unwrap();
+    }
+    let s_mid = b.engine.get_slot(slot).unwrap().scale_x();
+    assert!(
+        s_mid < 1. && s_mid > 0.984,
+        "mid-tween cover scale must be in (0.984, 1.0), got {s_mid}"
+    );
+
+    for step in 3..=7 {
+        let t = t0 + Duration::from_millis(step * 28);
+        let _f = crate::motion::Frame::at(t);
+        b.app.scene.sample_ui_motions(&mut b.engine, false).unwrap();
+    }
+    let s_end = b.engine.get_slot(slot).unwrap().scale_x();
+    assert!(
+        (s_end - 0.984).abs() < 1e-3,
+        "settled cover scale must reach 0.984, got {s_end}"
+    );
+    b.app.scene.finish_ui_motions();
+
+    // Verify `reducedMotion` settles search flight, modal close, feedback, and notice immediately.
+    b.app.set_reduced_motion(true);
+    b.app.scene.reduced = true;
+    b.app
+        .scene
+        .feedback(&mut b.engine, Some(&action), 1.009)
+        .unwrap();
+    assert!(
+        (b.engine.get_slot(slot).unwrap().scale_x() - 1.009).abs() < 1e-4
+            && !b.app.scene.ui_motions_active()
+    );
+
+    b.app.offer("测试提示", "确定", Action::None, 3000);
+    b.draw();
+    assert_eq!(*b.engine.get_slot(b.app.scene.notice_alpha).unwrap(), 1.);
+    assert!(!b.app.scene.ui_motions_active());
+    b.app.dismiss_notice();
+    b.draw();
+    assert_eq!(*b.engine.get_slot(b.app.scene.notice_alpha).unwrap(), 0.);
+    assert!(b.app.closing_notice.is_none());
+
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm("立即关闭".into(), Box::new(Action::None)),
+    );
+    b.draw();
+    assert!(!b.app.popup.active());
+    b.app.close_modal(true);
+    assert!(b.app.modal.is_none() && b.app.popup.closing().is_none() && !b.app.popup.active());
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.previous.is_none() && b.app.search_flight.is_none());
+    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
 }

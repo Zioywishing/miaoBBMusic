@@ -260,6 +260,6 @@ pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
         "quality":p.quality,"line":p.line,"playerError":p.error.is_some(),
         "queue":app.queue.extra()["items"].as_array().map_or(0,Vec::len),
         "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.bound).count(),
-        "width":(app.w*dpr).round(),"height":(app.h*dpr).round(),
+        "width":(app.w*dpr).round(),"height":((app.h - app.keyboard.height).max(0.) * dpr).round(),
         "extensions":ext,"scroll":scroll,"targets":targets})
 }

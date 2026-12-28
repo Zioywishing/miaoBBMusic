@@ -62,7 +62,9 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
             let mut selection = params.clone();
             let mut folders = Value::Null;
             let mut show_resources = pick.is_empty() && number(&params["srcFolderId"]) == 0;
-            if number(&params["page"]) <= 1 {
+            let keep_folders =
+                params["_keepFolders"] == true && number(&params["folderId"]) > 0 && show_resources;
+            if number(&params["page"]) <= 1 && !keep_folders {
                 if let Err(error) = cloud_folders(host, params, &mut p).await {
                     if pick.is_empty() {
                         return Err(error);

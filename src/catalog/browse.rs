@@ -73,11 +73,16 @@ pub(super) async fn feed(host: &Host, route: &Route) -> Result<Page> {
     };
     let params = &resolved.params;
     let weekly = ranking && params["board"] == "weekly";
+    let skip_issues = yes(&params["_skipWeeklyIssues"]);
     let issues = async {
-        if weekly {
-            call(host, "feed.weeklyIssues", json!({})).await
-        } else {
+        if !weekly {
             Ok(Value::Null)
+        } else if params["_weeklyIssues"].is_array() {
+            Ok(json!({"items": params["_weeklyIssues"]}))
+        } else if skip_issues {
+            Ok(Value::Null)
+        } else {
+            call(host, "feed.weeklyIssues", json!({})).await
         }
     };
     let (data, blocked, issues) = tokio::join!(
@@ -200,7 +205,7 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     let buttons = SEARCH_TABS
         .iter()
         .map(|&(id, label)| {
-            let params = json!({"query":q,"tab":id,"literal":p["literal"]});
+            let params = json!({"query":q,"tab":id,"literal":p["literal"],"_skipHistory":true});
             Button::new(label, Action::Replace(Route::new("search", params))).active(id == tab)
         })
         .collect::<Vec<_>>();
@@ -217,7 +222,10 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     if filtered {
         out.blocks.push(Block::Buttons(vec![Button::new(
             "重置筛选",
-            Action::Replace(Route::new("search", json!({"query":q,"tab":tab}))),
+            Action::Replace(Route::new(
+                "search",
+                json!({"query":q,"tab":tab,"_skipHistory":true}),
+            )),
         )]));
     }
     let method = match tab {
@@ -230,8 +238,13 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     if method == "search.pgc" {
         payload["searchType"] = json!(tab);
     }
+    let record_history = num(&p["page"]) <= 1
+        && match p["_skipHistory"].as_bool() {
+            Some(skip) => !skip,
+            None => tab == "video" && !filtered,
+        };
     let add_history = async {
-        if num(&p["page"]) <= 1 {
+        if record_history {
             call(host, "search.history.add", json!({"keyword":q})).await?;
         }
         Ok::<_, String>(())
@@ -630,22 +643,33 @@ pub(super) async fn live(host: &Host, route: &Route) -> Result<Page> {
         return Ok(out);
     }
     let mut out = page("直播");
-    out.blocks.push(tabs(
-        route,
-        "tab",
-        &[("popular", "热门直播"), ("followed", "我的关注")],
-    ));
     let followed = p["tab"] == "followed";
+    out.blocks.push(Block::Buttons(vec![
+        Button::new("热门直播", filter(route, json!({"tab":"popular"}))).active(!followed),
+        Button::new(
+            "我的关注",
+            filter(
+                route,
+                json!({"tab":"followed","parentAreaId":null,"areaId":null}),
+            ),
+        )
+        .active(followed),
+    ]));
     let method = if followed {
         "live.followed"
     } else {
         "live.popular"
     };
+    let skip_areas = yes(&p["_skipAreas"]);
     let (data, blocked, areas) = tokio::join!(
         call(host, method, p.clone()),
         Blocklist::read(host),
         async {
             if followed {
+                Ok(Value::Null)
+            } else if p["_areas"].is_array() {
+                Ok(json!({"items": p["_areas"]}))
+            } else if skip_areas {
                 Ok(Value::Null)
             } else {
                 call(host, "live.areas", json!({})).await
@@ -654,10 +678,11 @@ pub(super) async fn live(host: &Host, route: &Route) -> Result<Page> {
     );
     if !followed {
         match areas {
-            Ok(areas) => {
+            Ok(areas) if areas["items"].is_array() => {
                 out.extra["areas"] = areas["items"].clone();
                 area_tabs(&mut out, route, items(&areas["items"]));
             }
+            Ok(_) => {}
             Err(error) => unavailable(&mut out, "直播分区", error),
         }
     }

@@ -1,7 +1,14 @@
 //! Shared LIM controls. A row gets measured once on mount. Painting and hit
 //! registration consume the same rectangles, including fractional safe insets.
-use crate::{model::Action, ui::Ui};
-use skia_safe::{self as sk, Color, Rect};
+use crate::{
+    model::Action,
+    motion::{Curve, MICRO, STANDARD, ScalarMotion},
+    ui::Ui,
+};
+use anyhow::Result;
+use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, Reactive, Slot, UiEngine, VisualSpec};
+use skia_safe::{self as sk, Color, Rect, TileMode, gradient};
+use std::collections::HashMap;
 use taffy::prelude::{AvailableSpace, Size, Style, TaffyTree, length};
 
 /// Fixed lengths and flexible tracks share the available row. Use unrounded
@@ -136,6 +143,306 @@ pub fn pill(ui: &mut Ui<'_>, r: Rect, bg: Color, border: Option<Color>) {
     }
 }
 
+/// Shared horizontal edge fade for scrollable strips.
+pub fn fade_edge(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, color: Color, left: bool) {
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    ui.paint(x, y, w, h, |canvas| {
+        let stops = [color.into(), color.with_a(0).into()];
+        let colors = gradient::Colors::new_evenly_spaced(&stops, TileMode::Clamp, None);
+        let grad = gradient::Gradient::new(colors, gradient::Interpolation::default());
+        let points = if left {
+            ((0., 0.), (w, 0.))
+        } else {
+            ((w, 0.), (0., 0.))
+        };
+        if let Some(shader) = gradient::shaders::linear_gradient(points, &grad, None) {
+            let mut paint = sk::Paint::default();
+            paint.set_shader(shader);
+            canvas.draw_rect(Rect::from_wh(w, h), &paint);
+        }
+    });
+}
+
+/// Shared subtle elevation shadow, using the cached nine-patch on Android.
+pub fn panel_shadow(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, dropdown: bool) {
+    let dark = ui.p.dark;
+    let ink = if dark {
+        Color::BLACK
+    } else {
+        Color::from_rgb(15, 23, 42)
+    };
+    let layers: &[(f32, f32, u8)] = match (dark, dropdown) {
+        (false, false) => &[(1., 1.5, 10), (1., 0.5, 5)],
+        (true, false) => &[(1., 1., 71)],
+        (false, true) => &[(8., 12., 20), (2., 3., 10)],
+        (true, true) => &[(8., 12., 112), (1., 1., 71)],
+    };
+    let outset = if dropdown { 44. } else { 6. };
+    ui.paint(
+        x - outset,
+        y - outset,
+        w + outset * 2.,
+        h + outset * 2.,
+        |canvas| {
+            #[cfg(target_os = "android")]
+            if !dropdown
+                && crate::ui::panel_shadow(
+                    canvas,
+                    Rect::from_xywh(outset, outset + 1., w, h),
+                    r,
+                    dark,
+                )
+            {
+                return;
+            }
+            let mut paint = sk::Paint::default();
+            paint.set_anti_alias(true);
+            for &(dy, sigma, alpha) in layers {
+                paint
+                    .set_color(ink.with_a(alpha))
+                    .set_mask_filter(sk::MaskFilter::blur(sk::BlurStyle::Normal, sigma, true));
+                canvas.draw_round_rect(Rect::from_xywh(outset, outset + dy, w, h), r, r, &paint);
+            }
+        },
+    );
+}
+
+/// Shared continuous slider with a guaranteed >= 44 dp vertical hit area.
+pub fn slider(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    value: f32,
+    enabled: bool,
+    on_change: impl Fn(f32) -> Action + 'static,
+) {
+    if w <= 0. {
+        return;
+    }
+    let p = ui.p;
+    let t = value.clamp(0., 1.);
+    let cy = y + h * 0.5;
+    let alpha = if enabled { 1. } else { 0.45 };
+    let fade = |c: Color| c.with_a((c.a() as f32 * alpha).round() as u8);
+    let track_h = 4.;
+    let thumb_r = 7.5;
+    let fill_w = (w * t).max(track_h);
+    ui.rect(x, cy - track_h * 0.5, w, track_h, track_h * 0.5, fade(p.soft));
+    if t > 0. {
+        ui.rect(
+            x,
+            cy - track_h * 0.5,
+            fill_w,
+            track_h,
+            track_h * 0.5,
+            fade(p.cta),
+        );
+    }
+    let cx = x + (w * t).clamp(thumb_r, (w - thumb_r).max(thumb_r));
+    ui.paint(cx - 11., cy - 11., 22., 23., |c| {
+        let mut s = crate::scene::fill(fade(Color::BLACK.with_a(56)));
+        s.set_mask_filter(sk::MaskFilter::blur(sk::BlurStyle::Normal, 1.5, true));
+        c.draw_circle((11., 12.), thumb_r, &s);
+    });
+    ui.rect(
+        cx - thumb_r,
+        cy - thumb_r,
+        thumb_r * 2.,
+        thumb_r * 2.,
+        thumb_r,
+        fade(if p.dark { p.cta } else { Color::WHITE }),
+    );
+    ui.border(
+        cx - thumb_r,
+        cy - thumb_r,
+        thumb_r * 2.,
+        thumb_r * 2.,
+        thumb_r,
+        fade(p.strong),
+    );
+    if enabled {
+        let hit_h = h.max(44.);
+        ui.slider(x, cy - hit_h * 0.5, w, hit_h, on_change);
+    }
+}
+
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0., 1.);
+    let lerp = |u: u8, v: u8| (u as f32 + (v as f32 - u as f32) * t).round() as u8;
+    Color::from_argb(
+        lerp(a.a(), b.a()),
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+    )
+}
+
+fn paint_switch(
+    c: &sk::Canvas,
+    p: crate::ui::Palette,
+    t: f32,
+    opacity: f32,
+    shadow: bool,
+) {
+    let op = opacity.clamp(0., 1.);
+    let fade = |col: Color| col.with_a((col.a() as f32 * op).round() as u8);
+    let track = fade(mix_color(p.soft, p.cta, t));
+    c.draw_round_rect(
+        Rect::from_xywh(4., 4., 40., 22.),
+        11.,
+        11.,
+        &crate::scene::fill(track),
+    );
+    if t < 0.99 {
+        let border = fade(p.strong.with_a(((p.strong.a() as f32) * (1. - t)).round() as u8));
+        let mut stroke = crate::scene::fill(border);
+        stroke.set_stroke(true).set_stroke_width(1.);
+        c.draw_round_rect(Rect::from_xywh(4.5, 4.5, 39., 21.), 10.5, 10.5, &stroke);
+    }
+    let cx = 4. + 11. + 18. * t;
+    let cy = 15.;
+    if shadow {
+        let mut s = crate::scene::fill(fade(Color::BLACK.with_a(61)));
+        s.set_mask_filter(sk::MaskFilter::blur(sk::BlurStyle::Normal, 1., true));
+        c.draw_circle((cx, cy + 1.), 8., &s);
+    }
+    let thumb = fade(mix_color(p.muted, p.on_cta, t));
+    c.draw_circle((cx, cy), 8., &crate::scene::fill(thumb));
+}
+
+struct SwitchEntry {
+    slot: Slot<f32>,
+    motion: ScalarMotion,
+    mounted: bool,
+}
+
+/// Retains 120 ms slot-driven animations for all keyed `components::switch_keyed`
+/// controls across scene rebuilds.
+#[derive(Default)]
+pub(crate) struct SwitchBank {
+    entries: HashMap<String, SwitchEntry>,
+}
+
+impl SwitchBank {
+    pub fn bind(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &str,
+        on: bool,
+        reduced: bool,
+    ) -> Option<Slot<f32>> {
+        let target = if on { 1. } else { 0. };
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.motion.to(target, reduced);
+            entry.mounted = true;
+            entry.motion.active().then_some(entry.slot)
+        } else {
+            let slot = engine.create_slot(target);
+            self.entries.insert(
+                key.to_owned(),
+                SwitchEntry {
+                    slot,
+                    motion: ScalarMotion::at(target),
+                    mounted: true,
+                },
+            );
+            None
+        }
+    }
+    pub fn active(&self) -> bool {
+        self.entries.values().any(|e| e.motion.active())
+    }
+    pub fn finish(&mut self) -> bool {
+        let mut any = false;
+        for entry in self.entries.values_mut() {
+            any |= entry.motion.finish();
+        }
+        any
+    }
+    pub fn sample(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        let now = crate::motion::now();
+        for entry in self.entries.values_mut() {
+            if entry.motion.active() {
+                let v = entry.motion.step(now, MICRO, Curve::Ease, reduced);
+                engine.set_slot(entry.slot, v)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn remount(&mut self, engine: &mut UiEngine) -> Result<()> {
+        let stale: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.mounted)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            if let Some(entry) = self.entries.remove(&key) {
+                engine.destroy_slot(entry.slot)?;
+            }
+        }
+        for entry in self.entries.values_mut() {
+            entry.mounted = false;
+        }
+        Ok(())
+    }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        for (_, entry) in self.entries.drain() {
+            engine.destroy_slot(entry.slot)?;
+        }
+        Ok(())
+    }
+}
+
+/// Animated 120 ms switch bound by a stable string key.
+pub fn switch_keyed(
+    ui: &mut Ui<'_>,
+    key: &str,
+    x: f32,
+    cy: f32,
+    on: bool,
+    opacity: f32,
+    shadow: bool,
+) {
+    let slot = ui
+        .scene
+        .switches
+        .bind(ui.engine, key, on, ui.scene.reduced);
+    let Some(slot) = slot else {
+        switch(ui, x, cy, on, opacity, shadow);
+        return;
+    };
+    let p = ui.p;
+    let picture = Reactive::dynamic([slot.into()], move |ctx| {
+        let t = *ctx.read(slot)?;
+        let mut recorder = sk::PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_wh(48., 30.), false);
+        paint_switch(canvas, p, t, opacity, shadow);
+        recorder
+            .finish_recording_as_picture(None)
+            .ok_or(lim_ui_core::ResolveError::InvalidSkiaObject("switch"))
+    });
+    ui.scene.add(
+        ui.engine,
+        ui.parent,
+        Rect::from_xywh(x - 4., cy - 15., 48., 30.),
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            content: vec![DrawOp::Picture {
+                picture,
+                matrix: None,
+                paint: None,
+                bounds: BoundsPolicy::Envelope(Rect::from_wh(48., 30.)),
+            }],
+            ..Default::default()
+        },
+    );
+}
+
 pub fn switch(ui: &mut Ui<'_>, x: f32, cy: f32, on: bool, opacity: f32, shadow: bool) {
     let p = ui.p;
     let fade = |c: Color| c.with_a((c.a() as f32 * opacity.clamp(0., 1.)).round() as u8);
@@ -161,6 +468,120 @@ pub fn switch(ui: &mut Ui<'_>, x: f32, cy: f32, on: bool, opacity: f32, shadow: 
         8.,
         fade(if on { p.on_cta } else { p.muted }),
     );
+}
+
+struct DisclosureEntry {
+    opacity: Slot<f32>,
+    translate: Slot<sk::Matrix>,
+    motion: ScalarMotion,
+    was_open: bool,
+    mounted: bool,
+}
+
+/// Retains 160 ms lightweight fade + `-6 -> 0 dp` disclosure motion for
+/// expandable panels (descriptions, filter bars, accordions, summaries).
+#[derive(Default)]
+pub(crate) struct DisclosureBank {
+    entries: HashMap<&'static str, DisclosureEntry>,
+}
+
+impl DisclosureBank {
+    pub fn bind(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &'static str,
+        open: bool,
+        reduced: bool,
+    ) -> Option<(Slot<sk::Matrix>, Slot<f32>)> {
+        let entry = self.entries.entry(key).or_insert_with(|| DisclosureEntry {
+            opacity: engine.create_slot(1.),
+            translate: engine.create_slot(sk::Matrix::new_identity()),
+            motion: ScalarMotion::at(if open { 1. } else { 0. }),
+            was_open: open,
+            mounted: true,
+        });
+        entry.mounted = true;
+        if open && !entry.was_open {
+            if reduced {
+                entry.motion.snap(1.);
+            } else {
+                entry.motion.snap(0.);
+                entry.motion.to(1., false);
+            }
+        } else if !open {
+            entry.motion.snap(0.);
+        }
+        entry.was_open = open;
+        (open && entry.motion.active()).then_some((entry.translate, entry.opacity))
+    }
+    pub fn active(&self) -> bool {
+        self.entries.values().any(|e| e.motion.active())
+    }
+    pub fn finish(&mut self) -> bool {
+        let mut any = false;
+        for entry in self.entries.values_mut() {
+            any |= entry.motion.finish();
+        }
+        any
+    }
+    pub fn sample(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        let now = crate::motion::now();
+        for entry in self.entries.values_mut() {
+            if entry.motion.active() {
+                let t = entry.motion.step(now, STANDARD, Curve::Ease, reduced);
+                engine.set_slot(entry.opacity, t)?;
+                engine.set_slot(entry.translate, sk::Matrix::translate((0., -6. * (1. - t))))?;
+            }
+        }
+        Ok(())
+    }
+    pub fn remount(&mut self, engine: &mut UiEngine) -> Result<()> {
+        let stale: Vec<&'static str> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.mounted)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in stale {
+            if let Some(entry) = self.entries.remove(key) {
+                engine.destroy_slot(entry.opacity)?;
+                engine.destroy_slot(entry.translate)?;
+            }
+        }
+        for entry in self.entries.values_mut() {
+            entry.mounted = false;
+        }
+        Ok(())
+    }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        for (_, entry) in self.entries.drain() {
+            engine.destroy_slot(entry.opacity)?;
+            engine.destroy_slot(entry.translate)?;
+        }
+        Ok(())
+    }
+}
+
+/// Lightweight `160 ms` fade + `-6 -> 0 dp` enter transition for local
+/// expandable content, without per-frame layout height reflows.
+pub(crate) fn disclosure(
+    ui: &mut Ui<'_>,
+    key: &'static str,
+    open: bool,
+    draw: impl FnOnce(&mut Ui<'_>),
+) {
+    let slots = ui
+        .scene
+        .disclosures
+        .bind(ui.engine, key, open, ui.scene.reduced);
+    if !open {
+        return;
+    }
+    if let Some((shift, opacity)) = slots {
+        crate::controls::layer(ui, Some(shift), Some(opacity), true, draw);
+    } else {
+        draw(ui);
+    }
 }
 
 pub enum Avatar<'a> {
@@ -222,6 +643,8 @@ pub fn avatar(ui: &mut Ui<'_>, x: f32, y: f32, d: f32, url: &str, style: Avatar<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     #[test]
     fn asymmetric_cutouts_and_long_tools_do_not_overlap_title() {
         for (width, left, right) in [
@@ -241,5 +664,42 @@ mod tests {
                 assert!((area.right - bar.actions.right).abs() < 0.001);
             }
         }
+    }
+
+    #[test]
+    fn switch_and_disclosure_banks_animate_and_prune_slots() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let start = std::time::Instant::now();
+        let _frame = crate::motion::Frame::at(start);
+
+        let mut switches = SwitchBank::default();
+        assert!(switches.bind(&mut engine, "setting.a", false, false).is_none());
+        let slot = switches.bind(&mut engine, "setting.a", true, false).unwrap();
+        assert!(switches.active());
+        switches.sample(&mut engine, false)?;
+        {
+            let _f2 = crate::motion::Frame::at(start + Duration::from_millis(30));
+            switches.sample(&mut engine, false)?;
+        }
+        let v = *engine.get_slot(slot)?;
+        assert!(v > 0. && v < 1.);
+        switches.remount(&mut engine)?;
+        switches.remount(&mut engine)?;
+        assert!(!switches.active());
+        switches.teardown(&mut engine)?;
+
+        let mut disclosures = DisclosureBank::default();
+        assert!(disclosures.bind(&mut engine, "desc", false, false).is_none());
+        let (_, alpha) = disclosures.bind(&mut engine, "desc", true, false).unwrap();
+        assert!(disclosures.active());
+        disclosures.sample(&mut engine, false)?;
+        {
+            let _f2 = crate::motion::Frame::at(start + Duration::from_millis(40));
+            disclosures.sample(&mut engine, false)?;
+        }
+        let a = *engine.get_slot(alpha)?;
+        assert!(a > 0. && a < 1.);
+        disclosures.teardown(&mut engine)?;
+        Ok(())
     }
 }

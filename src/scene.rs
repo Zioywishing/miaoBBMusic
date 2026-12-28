@@ -11,6 +11,7 @@ use crate::{
     icons,
     images::Images,
     model::{Action, Card},
+    motion::{Curve, MICRO, ScalarMotion},
     script::Script,
 };
 use anyhow::Result;
@@ -131,6 +132,40 @@ pub struct Target {
     pub slider: Option<Slider>,
 }
 
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0., 1.);
+    let lerp = |u: u8, v: u8| (u as f32 + (v as f32 - u as f32) * t).round() as u8;
+    Color::from_argb(
+        lerp(a.a(), b.a()),
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+    )
+}
+
+fn scale_alpha(c: Color, factor: f32) -> Color {
+    c.with_a((c.a() as f32 * factor.clamp(0., 1.)).round() as u8)
+}
+
+struct CoverTween {
+    slot: Slot<sk::Matrix>,
+    w: f32,
+    h: f32,
+    motion: ScalarMotion,
+}
+
+fn cover_matrix(scale: f32, w: f32, h: f32) -> sk::Matrix {
+    if (scale - 1.).abs() <= 1e-5 {
+        return sk::Matrix::new_identity();
+    }
+    let mut m = sk::Matrix::new_identity();
+    m.set_scale_translate(
+        (scale, scale),
+        ((1. - scale) * w * 0.5, (1. - scale) * h * 0.5),
+    );
+    m
+}
+
 pub struct Scene {
     pub viewport: ViewportId,
     pub tab_line: crate::tabs::RouteLine,
@@ -147,16 +182,43 @@ pub struct Scene {
     pub search_icon_shift: Slot<sk::Matrix>,
     pub search_text_shift: Slot<sk::Matrix>,
     pub search_body_shift: Slot<sk::Matrix>,
+    pub search_bg_alpha: Slot<f32>,
+    pub search_chrome_alpha: Slot<f32>,
+    pub search_chrome_shift: Slot<sk::Matrix>,
+    pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
     pub mini_shift: Slot<sk::Matrix>,
+    pub switches: crate::components::SwitchBank,
+    pub disclosures: crate::components::DisclosureBank,
+    pub menu_anchor: Option<(f32, f32)>,
+    pub notice_alpha: Slot<f32>,
+    pub notice_shift: Slot<sk::Matrix>,
+    notice_motion: ScalarMotion,
+    pub session_alpha: Slot<f32>,
+    pub session_shift: Slot<sk::Matrix>,
+    session_motion: ScalarMotion,
     // Retained overlay slots replacing former post-replay naked Canvas draws.
     focus_rect: Slot<[f32; 4]>,
     focus_color: Slot<[f32; 4]>,
+    focus_alpha: ScalarMotion,
+    focus_rect_t: ScalarMotion,
+    focus_from: [f32; 4],
+    focus_to: [f32; 4],
+    focus_rgb: Color,
     hover_more_shift: Slot<sk::Matrix>,
     hover_more_color: Slot<[f32; 4]>,
+    hover_more_alpha: ScalarMotion,
+    hover_more_pos: (f32, f32),
+    hover_more_rgb: Color,
     pull_shift: Slot<sk::Matrix>,
     pull_bg_color: Slot<[f32; 4]>,
     pull_icon_color: Slot<[f32; 4]>,
+    pull_state: Slot<[f32; 4]>,
+    pull_vis: ScalarMotion,
+    pull_arm: ScalarMotion,
+    pull_pos: (f32, f32),
+    pull_angle_deg: f32,
+    pull_colors: (Color, Color, Color),
     poster_draw: Rc<RefCell<Option<PosterOverlay>>>,
     pub(crate) poster_node: Option<NodeId>,
     pub(crate) composite_node: Option<NodeId>,
@@ -181,7 +243,7 @@ pub struct Scene {
     pub lanes: HashMap<&'static str, Lane>,
     pub images: Vec<ImageRef>,
     pub cover_slots: Vec<(usize, Slot<sk::Matrix>)>,
-    active_cover: Option<(Slot<sk::Matrix>, f32)>,
+    cover_tweens: Vec<CoverTween>,
     previews: crate::thumbs::Cache,
     pub fonts: sk::textlayout::FontCollection,
     pub error: Option<anyhow::Error>,
@@ -261,9 +323,12 @@ impl Scene {
     ) -> Result<Self> {
         let root = match engine.viewport_root(viewport) {
             Ok(root) => root,
-            Err(_) => {
-                engine.create_viewport(viewport, sk::Size::new(1., 1.), 1., taffy::Style::default())?
-            }
+            Err(_) => engine.create_viewport(
+                viewport,
+                sk::Size::new(1., 1.),
+                1.,
+                taffy::Style::default(),
+            )?,
         };
         engine.set_viewport_round_pixels(viewport, false)?;
         let mut fonts = sk::textlayout::FontCollection::new();
@@ -288,15 +353,42 @@ impl Scene {
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_bg_alpha: engine.create_slot(1.),
+            search_chrome_alpha: engine.create_slot(1.),
+            search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_body_alpha: engine.create_slot(1.),
             search_rect: None,
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
+            switches: Default::default(),
+            disclosures: Default::default(),
+            menu_anchor: None,
+            notice_alpha: engine.create_slot(0.),
+            notice_shift: engine.create_slot(sk::Matrix::translate((0., 8.))),
+            notice_motion: ScalarMotion::at(0.),
+            session_alpha: engine.create_slot(0.),
+            session_shift: engine.create_slot(sk::Matrix::translate((0., -8.))),
+            session_motion: ScalarMotion::at(0.),
             focus_rect: engine.create_slot([0.; 4]),
             focus_color: engine.create_slot([0.; 4]),
+            focus_alpha: ScalarMotion::at(0.),
+            focus_rect_t: ScalarMotion::at(1.),
+            focus_from: [0.; 4],
+            focus_to: [0.; 4],
+            focus_rgb: Color::TRANSPARENT,
             hover_more_shift: engine.create_slot(hidden_shift()),
             hover_more_color: engine.create_slot([0.; 4]),
+            hover_more_alpha: ScalarMotion::at(0.),
+            hover_more_pos: (0., 0.),
+            hover_more_rgb: Color::TRANSPARENT,
             pull_shift: engine.create_slot(hidden_shift()),
             pull_bg_color: engine.create_slot([0.; 4]),
             pull_icon_color: engine.create_slot([0.; 4]),
+            pull_state: engine.create_slot([0.; 4]),
+            pull_vis: ScalarMotion::at(0.),
+            pull_arm: ScalarMotion::at(0.),
+            pull_pos: (0., 0.),
+            pull_angle_deg: 0.,
+            pull_colors: (Color::TRANSPARENT, Color::TRANSPARENT, Color::TRANSPARENT),
             poster_draw: Rc::new(RefCell::new(None)),
             poster_node: None,
             composite_node: None,
@@ -309,7 +401,7 @@ impl Scene {
             layers: vec![],
             images: vec![],
             cover_slots: vec![],
-            active_cover: None,
+            cover_tweens: vec![],
             order: vec![],
             live_anchors: [None; 2],
             actions: HashMap::new(),
@@ -498,19 +590,43 @@ impl Scene {
         // Pull-to-refresh circular indicator (40x40 logical box moved by slot).
         let pull_bg = self.pull_bg_color;
         let pull_icon = self.pull_icon_color;
-        let pull_pic = Reactive::dynamic([pull_bg.into(), pull_icon.into()], move |ctx| {
-            let bg = *ctx.read(pull_bg)?;
-            let icon = *ctx.read(pull_icon)?;
-            let mut recorder = sk::PictureRecorder::new();
-            let canvas = recorder.begin_recording(Rect::from_wh(40., 40.), false);
-            if bg[3] > 0. {
-                canvas.draw_circle((20., 20.), 18., &fill(vec4_to_color(bg)));
-                icons::draw(canvas, "refresh", 11., 11., 18., vec4_to_color(icon));
-            }
-            recorder
-                .finish_recording_as_picture(None)
-                .ok_or(ResolveError::InvalidSkiaObject("pull_indicator"))
-        });
+        let pull_state = self.pull_state;
+        let pull_pic = Reactive::dynamic(
+            [pull_bg.into(), pull_icon.into(), pull_state.into()],
+            move |ctx| {
+                let bg = *ctx.read(pull_bg)?;
+                let icon = *ctx.read(pull_icon)?;
+                let [alpha, scale, angle_deg, _] = *ctx.read(pull_state)?;
+                let mut recorder = sk::PictureRecorder::new();
+                let canvas = recorder.begin_recording(Rect::from_wh(40., 40.), false);
+                if alpha > 0.001 && bg[3] > 0. {
+                    canvas.save();
+                    canvas.translate((20., 20.));
+                    canvas.scale((scale, scale));
+                    canvas.translate((-20., -20.));
+                    canvas.draw_circle(
+                        (20., 20.),
+                        18.,
+                        &fill(scale_alpha(vec4_to_color(bg), alpha)),
+                    );
+                    canvas.save();
+                    canvas.rotate(angle_deg, Some((20., 20.).into()));
+                    icons::draw(
+                        canvas,
+                        "refresh",
+                        11.,
+                        11.,
+                        18.,
+                        scale_alpha(vec4_to_color(icon), alpha),
+                    );
+                    canvas.restore();
+                    canvas.restore();
+                }
+                recorder
+                    .finish_recording_as_picture(None)
+                    .ok_or(ResolveError::InvalidSkiaObject("pull_indicator"))
+            },
+        );
         self.add(
             engine,
             root,
@@ -535,7 +651,7 @@ impl Scene {
         poster: Option<PosterOverlay>,
         focus: Option<(Rect, Color)>,
         hover_more: Option<(f32, f32, Color)>,
-        pull: Option<(f32, f32, Color, Color)>,
+        pull: Option<(f32, f32, f32, bool, Color, Color, Color)>,
     ) -> Result<()> {
         let poster_changed = match (self.poster_draw.borrow().as_ref(), poster.as_ref()) {
             (None, None) => false,
@@ -555,40 +671,121 @@ impl Scene {
                 engine.invalidate_node_visual(node, false)?;
             }
         }
+
+        // Smooth 120 ms focus ring fade & rect interpolation.
+        let now = crate::motion::now();
+        let reduced = self.reduced;
         match focus {
             Some((r, color)) => {
-                engine.set_slot(self.focus_rect, [r.left, r.top, r.width(), r.height()])?;
-                engine.set_slot(self.focus_color, color_to_vec4(color))?;
+                let target = [r.left, r.top, r.width(), r.height()];
+                let was_hidden =
+                    self.focus_alpha.value <= 0.001 && self.focus_alpha.target <= 0.001;
+                if was_hidden {
+                    self.focus_from = target;
+                    self.focus_to = target;
+                    self.focus_rect_t.snap(1.);
+                    if !reduced {
+                        self.focus_alpha.snap(0.12);
+                    }
+                } else if self.focus_to != target {
+                    let t = self.focus_rect_t.value;
+                    let cur = std::array::from_fn(|i| {
+                        self.focus_from[i] + (self.focus_to[i] - self.focus_from[i]) * t
+                    });
+                    self.focus_from = cur;
+                    self.focus_to = target;
+                    if reduced {
+                        self.focus_from = target;
+                        self.focus_rect_t.snap(1.);
+                    } else {
+                        self.focus_rect_t.snap(0.);
+                        self.focus_rect_t.to(1., false);
+                    }
+                }
+                self.focus_rgb = color;
+                self.focus_alpha.to(1., reduced);
             }
             None => {
-                engine.set_slot(self.focus_rect, [0.; 4])?;
-                engine.set_slot(self.focus_color, [0.; 4])?;
+                self.focus_alpha.to(0., reduced);
             }
         }
+        let fa = self.focus_alpha.step(now, MICRO, Curve::Ease, reduced);
+        let ft = self.focus_rect_t.step(now, MICRO, Curve::Ease, reduced);
+        if fa > 0.001 {
+            let rect = std::array::from_fn(|i| {
+                self.focus_from[i] + (self.focus_to[i] - self.focus_from[i]) * ft
+            });
+            engine.set_slot(self.focus_rect, rect)?;
+            engine.set_slot(
+                self.focus_color,
+                color_to_vec4(scale_alpha(self.focus_rgb, fa)),
+            )?;
+        } else {
+            engine.set_slot(self.focus_rect, [0.; 4])?;
+            engine.set_slot(self.focus_color, [0.; 4])?;
+        }
+
+        // Smooth 120 ms hover "more" fade.
         match hover_more {
             Some((cx, cy, color)) => {
-                engine.set_slot(
-                    self.hover_more_shift,
-                    sk::Matrix::translate((cx - 8., cy - 8.)),
-                )?;
-                engine.set_slot(self.hover_more_color, color_to_vec4(color))?;
+                self.hover_more_pos = (cx, cy);
+                self.hover_more_rgb = color;
+                self.hover_more_alpha.to(1., reduced);
             }
             None => {
-                engine.set_slot(self.hover_more_shift, hidden_shift())?;
-                engine.set_slot(self.hover_more_color, [0.; 4])?;
+                self.hover_more_alpha.to(0., reduced);
             }
         }
+        let ha = self.hover_more_alpha.step(now, MICRO, Curve::Ease, reduced);
+        if ha > 0.001 {
+            engine.set_slot(
+                self.hover_more_shift,
+                sk::Matrix::translate((self.hover_more_pos.0 - 8., self.hover_more_pos.1 - 8.)),
+            )?;
+            engine.set_slot(
+                self.hover_more_color,
+                color_to_vec4(scale_alpha(self.hover_more_rgb, ha)),
+            )?;
+        } else {
+            engine.set_slot(self.hover_more_shift, hidden_shift())?;
+            engine.set_slot(self.hover_more_color, [0.; 4])?;
+        }
+
+        // Pull-to-refresh smooth enter, continuous icon rotation, arming color
+        // blend, and 120 ms upward fade-out retract on release/cancel.
         match pull {
-            Some((cx, cy, bg, icon)) => {
-                engine.set_slot(self.pull_shift, sk::Matrix::translate((cx - 20., cy - 20.)))?;
-                engine.set_slot(self.pull_bg_color, color_to_vec4(bg))?;
-                engine.set_slot(self.pull_icon_color, color_to_vec4(icon))?;
+            Some((cx, cy, progress, armed, bg, muted, accent)) => {
+                let p = progress.clamp(0., 1.);
+                self.pull_pos = (cx, cy);
+                self.pull_angle_deg = p * 300.;
+                self.pull_colors = (bg, muted, accent);
+                self.pull_vis.snap((p * 3.).clamp(0., 1.));
+                self.pull_arm.to(if armed { 1. } else { 0. }, reduced);
             }
             None => {
-                engine.set_slot(self.pull_shift, hidden_shift())?;
-                engine.set_slot(self.pull_bg_color, [0.; 4])?;
-                engine.set_slot(self.pull_icon_color, [0.; 4])?;
+                self.pull_vis.to(0., reduced);
+                self.pull_arm.to(0., reduced);
             }
+        }
+        let pv = self.pull_vis.step(now, MICRO, Curve::Ease, reduced);
+        let pa = self.pull_arm.step(now, MICRO, Curve::Ease, reduced);
+        if pv > 0.001 {
+            let retract_dy = if pull.is_none() { -18. * (1. - pv) } else { 0. };
+            let scale = 0.72 + 0.28 * pv;
+            let (bg, muted, accent) = self.pull_colors;
+            let icon = mix_color(muted, accent, pa);
+            engine.set_slot(
+                self.pull_shift,
+                sk::Matrix::translate((self.pull_pos.0 - 20., self.pull_pos.1 - 20. + retract_dy)),
+            )?;
+            engine.set_slot(self.pull_bg_color, color_to_vec4(bg))?;
+            engine.set_slot(self.pull_icon_color, color_to_vec4(icon))?;
+            engine.set_slot(self.pull_state, [pv, scale, self.pull_angle_deg, pa])?;
+        } else {
+            engine.set_slot(self.pull_shift, hidden_shift())?;
+            engine.set_slot(self.pull_bg_color, [0.; 4])?;
+            engine.set_slot(self.pull_icon_color, [0.; 4])?;
+            engine.set_slot(self.pull_state, [0.; 4])?;
         }
         Ok(())
     }
@@ -613,7 +810,10 @@ impl Scene {
     pub fn clear(&mut self, engine: &mut UiEngine) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("Clear");
         self.clock.clear();
-        self.tab_line.remount();
+        self.tab_line.remount(engine)?;
+        self.switches.remount(engine)?;
+        self.disclosures.remount(engine)?;
+        self.menu_anchor = None;
         self.watch.clear();
         self.glass.reset();
         self.search_rect = None;
@@ -625,7 +825,7 @@ impl Scene {
         for id in self.layers.drain(..) {
             engine.remove_node(id)?;
         }
-        self.active_cover = None;
+        self.cover_tweens.clear();
         for (_, slot) in self.cover_slots.drain(..) {
             engine.destroy_slot(slot)?;
         }
@@ -659,6 +859,8 @@ impl Scene {
         self.glass.teardown(engine)?;
         self.search_plate.teardown(engine)?;
         self.tab_line.teardown(engine)?;
+        self.switches.teardown(engine)?;
+        self.disclosures.teardown(engine)?;
         self.watch.teardown(engine)?;
         for slot in [
             self.bottom_shift,
@@ -666,26 +868,126 @@ impl Scene {
             self.search_icon_shift,
             self.search_text_shift,
             self.search_body_shift,
+            self.search_chrome_shift,
             self.mini_shift,
+            self.notice_shift,
+            self.session_shift,
             self.hover_more_shift,
             self.pull_shift,
         ] {
             engine.destroy_slot(slot)?;
         }
-        engine.destroy_slot(self.occluded)?;
+        for slot in [
+            self.occluded,
+            self.search_bg_alpha,
+            self.search_chrome_alpha,
+            self.search_body_alpha,
+            self.notice_alpha,
+            self.session_alpha,
+        ] {
+            engine.destroy_slot(slot)?;
+        }
         for slot in [
             self.focus_rect,
             self.focus_color,
             self.hover_more_color,
             self.pull_bg_color,
             self.pull_icon_color,
+            self.pull_state,
         ] {
             engine.destroy_slot(slot)?;
         }
         Ok(())
     }
 
-    // Only the cover scales. The original target and the route anchor stay fixed.
+    pub fn sync_notice(&mut self, shown: bool) {
+        self.notice_motion
+            .to(if shown { 1. } else { 0. }, self.reduced);
+    }
+
+    pub fn notice_visible(&self) -> bool {
+        self.notice_motion.value > 0.001 || self.notice_motion.target > 0.5
+    }
+
+    pub fn sync_session_banner(&mut self, shown: bool) {
+        self.session_motion
+            .to(if shown { 1. } else { 0. }, self.reduced);
+    }
+
+    pub fn session_banner_visible(&self) -> bool {
+        self.session_motion.value > 0.001 || self.session_motion.target > 0.5
+    }
+
+    pub fn ui_motions_active(&self) -> bool {
+        self.tab_line.active()
+            || self.switches.active()
+            || self.disclosures.active()
+            || self.cover_tweens.iter().any(|t| t.motion.active())
+            || self.focus_alpha.active()
+            || self.focus_rect_t.active()
+            || self.hover_more_alpha.active()
+            || self.pull_vis.active()
+            || self.pull_arm.active()
+            || self.notice_motion.active()
+            || self.session_motion.active()
+    }
+
+    /// Returns `true` if a structural motion finished and requires a scene
+    /// remount (tab line, switches, disclosures, or banner exit). Pure slot
+    /// motions (cover feedback, focus ring, hover-more, pull retract) finish
+    /// cleanly without triggering a scene rebuild.
+    pub fn finish_ui_motions(&mut self) -> bool {
+        let structural =
+            self.tab_line.finish() | self.switches.finish() | self.disclosures.finish();
+        let notice_done = self.notice_motion.finish() && self.notice_motion.target <= 0.001;
+        let session_done = self.session_motion.finish() && self.session_motion.target <= 0.001;
+        for tween in &mut self.cover_tweens {
+            tween.motion.finish();
+        }
+        self.cover_tweens
+            .retain(|t| t.motion.active() || (t.motion.value - 1.).abs() > 1e-4);
+        self.focus_alpha.finish();
+        self.focus_rect_t.finish();
+        self.hover_more_alpha.finish();
+        self.pull_vis.finish();
+        self.pull_arm.finish();
+        structural || notice_done || session_done
+    }
+
+    pub fn sample_ui_motions(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        self.tab_line.sample(engine, reduced)?;
+        self.switches.sample(engine, reduced)?;
+        self.disclosures.sample(engine, reduced)?;
+        let now = crate::motion::now();
+        let nv = self.notice_motion.step(now, MICRO, Curve::Ease, reduced);
+        engine.set_slot(self.notice_alpha, nv)?;
+        engine.set_slot(
+            self.notice_shift,
+            sk::Matrix::translate((0., 8. * (1. - nv))),
+        )?;
+        let sv = self.session_motion.step(now, MICRO, Curve::Ease, reduced);
+        engine.set_slot(self.session_alpha, sv)?;
+        engine.set_slot(
+            self.session_shift,
+            sk::Matrix::translate((0., -8. * (1. - sv))),
+        )?;
+        self.sample_cover_tweens(engine, reduced)?;
+        Ok(())
+    }
+
+    pub fn sample_cover_tweens(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        let now = crate::motion::now();
+        for tween in &mut self.cover_tweens {
+            let s = tween.motion.step(now, MICRO, Curve::Ease, reduced);
+            engine.set_slot(tween.slot, cover_matrix(s, tween.w, tween.h))?;
+        }
+        self.cover_tweens
+            .retain(|t| t.motion.active() || (t.motion.value - 1.).abs() > 1e-4);
+        Ok(())
+    }
+
+    // Only the cover scales, smoothly over 120 ms. The original target and the
+    // route anchor stay fixed.
     pub fn feedback(
         &mut self,
         engine: &mut UiEngine,
@@ -698,23 +1000,25 @@ impl Scene {
                 (v.card.as_ref().is_some_and(|c| &c.action == action)).then_some((slot, v.w, v.h))
             })
         });
-        if let Some((old, s)) = self.active_cover.take() {
-            if selected.is_some_and(|(slot, _, _)| slot == old) && s == scale {
-                self.active_cover = Some((old, s));
-                return Ok(());
+        let reduced = self.reduced;
+        let mut found = false;
+        for tween in &mut self.cover_tweens {
+            if selected.is_some_and(|(slot, _, _)| slot == tween.slot) {
+                tween.motion.to(scale, reduced);
+                found = true;
+            } else {
+                tween.motion.to(1., reduced);
             }
-            engine.set_slot(old, sk::Matrix::new_identity())?;
         }
-        if let Some((slot, w, h)) = selected {
-            let mut m = sk::Matrix::new_identity();
-            m.set_scale_translate(
-                (scale, scale),
-                ((1. - scale) * w * 0.5, (1. - scale) * h * 0.5),
-            );
-            engine.set_slot(slot, m)?;
-            self.active_cover = Some((slot, scale));
+        if !found
+            && let Some((slot, w, h)) = selected
+            && (scale - 1.).abs() > 1e-4
+        {
+            let mut motion = ScalarMotion::at(1.);
+            motion.to(scale, reduced);
+            self.cover_tweens.push(CoverTween { slot, w, h, motion });
         }
-        Ok(())
+        self.sample_cover_tweens(engine, reduced)
     }
 
     /// Updates 1:1 physical-aligned CPU cover previews right before `FramePump`
@@ -760,25 +1064,31 @@ impl Scene {
 
         let saved_bottom = *engine.get_slot(self.bottom_shift)?;
         let saved_mini = *engine.get_slot(self.mini_shift)?;
+        let saved_notice_alpha = *engine.get_slot(self.notice_alpha)?;
+        let saved_session_alpha = *engine.get_slot(self.session_alpha)?;
         let saved_focus_rect = *engine.get_slot(self.focus_rect)?;
         let saved_focus_color = *engine.get_slot(self.focus_color)?;
         let saved_hover_shift = *engine.get_slot(self.hover_more_shift)?;
         let saved_pull_shift = *engine.get_slot(self.pull_shift)?;
+        let saved_pull_state = *engine.get_slot(self.pull_state)?;
         let saved_poster = self.poster_draw.borrow_mut().take();
-        let saved_cover = if let Some((slot, scale)) = self.active_cover {
-            Some((slot, scale, *engine.get_slot(slot)?))
-        } else {
-            None
-        };
+        let saved_covers: Vec<(Slot<sk::Matrix>, sk::Matrix)> = self
+            .cover_tweens
+            .iter()
+            .map(|t| Ok((t.slot, *engine.get_slot(t.slot)?)))
+            .collect::<Result<_>>()?;
 
         engine.set_slot(self.bottom_shift, hidden_shift())?;
         engine.set_slot(self.mini_shift, hidden_shift())?;
+        engine.set_slot(self.notice_alpha, 0.)?;
+        engine.set_slot(self.session_alpha, 0.)?;
         engine.set_slot(self.focus_rect, [0.; 4])?;
         engine.set_slot(self.focus_color, [0.; 4])?;
         engine.set_slot(self.hover_more_shift, hidden_shift())?;
         engine.set_slot(self.pull_shift, hidden_shift())?;
-        if saved_cover.is_some() {
-            self.feedback(engine, None, 1.)?;
+        engine.set_slot(self.pull_state, [0.; 4])?;
+        for &(slot, _) in &saved_covers {
+            engine.set_slot(slot, sk::Matrix::new_identity())?;
         }
 
         let result = (|| -> Result<()> {
@@ -797,15 +1107,17 @@ impl Scene {
             Ok(())
         })();
 
-        if let Some((slot, scale, matrix)) = saved_cover {
+        for (slot, matrix) in saved_covers {
             engine.set_slot(slot, matrix)?;
-            self.active_cover = Some((slot, scale));
         }
         *self.poster_draw.borrow_mut() = saved_poster;
+        engine.set_slot(self.pull_state, saved_pull_state)?;
         engine.set_slot(self.pull_shift, saved_pull_shift)?;
         engine.set_slot(self.hover_more_shift, saved_hover_shift)?;
         engine.set_slot(self.focus_color, saved_focus_color)?;
         engine.set_slot(self.focus_rect, saved_focus_rect)?;
+        engine.set_slot(self.session_alpha, saved_session_alpha)?;
+        engine.set_slot(self.notice_alpha, saved_notice_alpha)?;
         engine.set_slot(self.mini_shift, saved_mini)?;
         engine.set_slot(self.bottom_shift, saved_bottom)?;
         result
@@ -954,7 +1266,11 @@ impl Scene {
     }
 
     #[cfg(test)]
-    pub fn media(&mut self, engine: &mut UiEngine, key: &str) -> Option<(Rect, Option<sk::Image>, Card)> {
+    pub fn media(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &str,
+    ) -> Option<(Rect, Option<sk::Image>, Card)> {
         self.visible_media(engine, key, Rect::from_wh(100000., 100000.))
     }
 

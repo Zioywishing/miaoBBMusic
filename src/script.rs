@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(history.view, "library");
         assert_eq!(
             [history.x, history.y, history.w, history.h],
-            [224., 93., 832., 707.]
+            [32., 93., 1216., 707.]
         );
         assert_eq!([history.body, history.chrome, history.overlay], parents);
         for (parent, widget) in parents.into_iter().zip(widgets) {
@@ -518,7 +518,9 @@ mod tests {
         let (mut script, mut engine, root, mut state) = scene()?;
         let before = script.update(&mut engine, TEST_VP, root, &state)?;
         state["dpr"] = json!(-1);
-        let err = script.update(&mut engine, TEST_VP, root, &state).unwrap_err();
+        let err = script
+            .update(&mut engine, TEST_VP, root, &state)
+            .unwrap_err();
         assert!(err.to_string().contains("dpr"), "{err:#}");
         assert_eq!(engine.viewport_root(TEST_VP)?, root);
         assert!(engine.contains_node(before.body));

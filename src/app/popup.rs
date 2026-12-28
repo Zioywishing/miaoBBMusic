@@ -22,8 +22,10 @@ enum Travel {
 
 pub(crate) struct Popup {
     kind: Option<Kind>,
+    menu_id: u64,
     started: Option<Instant>,
     travel: Travel,
+    last_anchor: Option<(f32, f32)>,
     matrix: Slot<sk::Matrix>,
     opacity: Slot<f32>,
     closing: Option<Modal>,
@@ -33,8 +35,10 @@ impl Popup {
     pub(super) fn new(engine: &mut UiEngine) -> Self {
         Self {
             kind: None,
+            menu_id: 0,
             started: None,
             travel: Travel::Menu(0., 0.),
+            last_anchor: None,
             matrix: engine.create_slot(sk::Matrix::new_identity()),
             opacity: engine.create_slot(1f32),
             closing: None,
@@ -53,7 +57,22 @@ impl Popup {
     pub(super) fn active(&self) -> bool {
         self.started.is_some()
     }
-    pub(super) fn sync(&mut self, modal: Option<&Modal>, reduced: bool) {
+    pub(super) fn keep_sheet(&mut self) {
+        self.kind = Some(Kind::Sheet);
+        self.started = None;
+        self.closing = None;
+        self.origin = 1.;
+    }
+    pub(super) fn set_menu_anchor(&mut self, anchor: (f32, f32)) {
+        self.last_anchor = Some(anchor);
+        if matches!(self.travel, Travel::Menu(..)) {
+            self.travel = Travel::Menu(anchor.0, anchor.1);
+        }
+    }
+    pub(super) fn last_anchor(&self) -> Option<(f32, f32)> {
+        self.last_anchor
+    }
+    pub(super) fn sync(&mut self, modal: Option<&Modal>, menu_id: u64, reduced: bool) {
         let reopening =
             (modal.is_some() && self.closing.is_some() && !reduced).then(|| self.progress());
         if modal.is_some() || reduced {
@@ -64,13 +83,23 @@ impl Popup {
             Modal::Menu(..) => Kind::Menu,
             _ => Kind::Dialog,
         });
-        if kind != self.kind {
+        let menu_replaced =
+            kind == Some(Kind::Menu) && self.kind == Some(Kind::Menu) && self.menu_id != menu_id;
+        if kind != self.kind || menu_replaced {
             self.origin = 0.;
             self.started = kind.filter(|_| !reduced).map(|_| crate::motion::now());
             self.kind = kind;
+            if kind == Some(Kind::Menu) {
+                self.menu_id = menu_id;
+            } else {
+                self.last_anchor = None;
+            }
         } else if let Some(value) = reopening {
             self.origin = value;
             self.started = Some(crate::motion::now());
+            if kind == Some(Kind::Menu) {
+                self.menu_id = menu_id;
+            }
         }
         if reduced {
             self.started = None;
@@ -88,6 +117,7 @@ impl Popup {
         self.kind = None;
         self.started = None;
         self.closing = None;
+        self.last_anchor = None;
     }
     pub(super) fn finished(&mut self) -> bool {
         if self
@@ -227,45 +257,131 @@ fn animated_scrim(ui: &mut Ui<'_>, color: sk::Color, alpha: Slot<f32>) {
     );
 }
 
-/// Full-window article and relation dialogs coexist with nested action menus.
-/// They share the page clock, while the backdrop stays pinned to the window.
+/// Full-window article, comment, relation and gallery overlays with independent
+/// entering and leaving slot pairs so nested returns keep the parent drawer
+/// completely opaque and never double-stack scrims.
 pub(super) struct DialogMotion {
-    matrix: Slot<sk::Matrix>,
-    opacity: Slot<f32>,
+    pub(super) enter_matrix: Slot<sk::Matrix>,
+    pub(super) enter_opacity: Slot<f32>,
+    pub(super) leave_matrix: Slot<sk::Matrix>,
+    pub(super) leave_opacity: Slot<f32>,
 }
 impl DialogMotion {
     pub fn new(engine: &mut UiEngine) -> Self {
         Self {
-            matrix: engine.create_slot(sk::Matrix::new_identity()),
-            opacity: engine.create_slot(1.),
+            enter_matrix: engine.create_slot(sk::Matrix::new_identity()),
+            enter_opacity: engine.create_slot(1.),
+            leave_matrix: engine.create_slot(sk::Matrix::new_identity()),
+            leave_opacity: engine.create_slot(1.),
         }
     }
     pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
-        engine.destroy_slot(self.matrix)?;
-        engine.destroy_slot(self.opacity)?;
+        engine.destroy_slot(self.enter_matrix)?;
+        engine.destroy_slot(self.enter_opacity)?;
+        engine.destroy_slot(self.leave_matrix)?;
+        engine.destroy_slot(self.leave_opacity)?;
         Ok(())
     }
-    pub fn sample(&self, engine: &mut UiEngine, w: f32, h: f32, a: f32) -> Result<()> {
+    fn sample_pair(
+        engine: &mut UiEngine,
+        matrix_slot: Slot<sk::Matrix>,
+        opacity_slot: Slot<f32>,
+        w: f32,
+        h: f32,
+        a: f32,
+        gallery: bool,
+    ) -> Result<()> {
+        let a = a.clamp(0., 1.);
         let k = 1. - a;
-        let mut matrix = sk::Matrix::new_identity();
-        let scale = 1. - 0.02 * k;
-        let cx = if w <= 600. {
-            w / 2.
+        let matrix = if gallery {
+            let mut m = sk::Matrix::new_identity();
+            let scale = 1. - 0.04 * k;
+            m.set_scale_translate(
+                (scale, scale),
+                (w * 0.5 * (1. - scale), h * 0.5 * (1. - scale)),
+            );
+            m
+        } else if w <= 600. {
+            let sheet_h = h * 0.82;
+            sk::Matrix::translate((0., sheet_h * k))
         } else {
-            w - (w * 0.9).min(416.) / 2.
+            let sheet_w = (w * 0.9).min(416.);
+            sk::Matrix::translate((sheet_w * k, 0.))
         };
-        matrix.set_scale_translate(
-            (scale, scale),
-            (cx * (1. - scale), h / 2. * (1. - scale) + 8. * k),
-        );
-        engine.set_slot(self.matrix, matrix)?;
-        engine.set_slot(self.opacity, a)?;
+        engine.set_slot(matrix_slot, matrix)?;
+        engine.set_slot(opacity_slot, a)?;
         Ok(())
     }
-    pub fn draw(&self, ui: &mut Ui<'_>, page: &Page, leaving: bool) {
+    pub fn sample_entering(
+        &self,
+        engine: &mut UiEngine,
+        w: f32,
+        h: f32,
+        a: f32,
+        gallery: bool,
+    ) -> Result<()> {
+        Self::sample_pair(
+            engine,
+            self.enter_matrix,
+            self.enter_opacity,
+            w,
+            h,
+            a,
+            gallery,
+        )
+    }
+    pub fn sample_leaving(
+        &self,
+        engine: &mut UiEngine,
+        w: f32,
+        h: f32,
+        a: f32,
+        gallery: bool,
+    ) -> Result<()> {
+        Self::sample_pair(
+            engine,
+            self.leave_matrix,
+            self.leave_opacity,
+            w,
+            h,
+            a,
+            gallery,
+        )
+    }
+    pub fn draw_entering(&self, ui: &mut Ui<'_>, page: &Page, with_scrim: bool) {
+        self.draw_layer(
+            ui,
+            page,
+            self.enter_matrix,
+            self.enter_opacity,
+            false,
+            with_scrim,
+        );
+    }
+    pub fn draw_leaving(&self, ui: &mut Ui<'_>, page: &Page, with_scrim: bool) {
+        self.draw_layer(
+            ui,
+            page,
+            self.leave_matrix,
+            self.leave_opacity,
+            true,
+            with_scrim,
+        );
+    }
+    fn draw_layer(
+        &self,
+        ui: &mut Ui<'_>,
+        page: &Page,
+        matrix: Slot<sk::Matrix>,
+        opacity: Slot<f32>,
+        leaving: bool,
+        with_scrim: bool,
+    ) {
         let gallery = ui.route.name == "image";
         if !gallery {
-            animated_scrim(ui, ui.p.scrim, self.opacity);
+            if with_scrim {
+                animated_scrim(ui, ui.p.scrim, opacity);
+            }
             if !leaving {
                 ui.hit(0., 0., ui.w, ui.h, Action::Back);
             }
@@ -273,8 +389,8 @@ impl DialogMotion {
         let order = leaving.then(|| std::mem::take(&mut ui.scene.order));
         crate::controls::layer(
             ui,
-            (!gallery).then_some(self.matrix),
-            Some(self.opacity),
+            Some(matrix),
+            gallery.then_some(opacity),
             !leaving,
             |ui| {
                 if gallery {

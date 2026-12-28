@@ -23,6 +23,8 @@ pub(super) async fn load(host: &Host, route: &Route) -> Result<Page> {
     let tags = items(&groups["items"]);
     out.extra["groups"] = groups["items"].clone();
     if mid != 0 {
+        out.extra["mid"] = json!(mid);
+        out.extra["name"] = route.params["name"].clone();
         assignment(&mut out, route, mid, tags, &context);
     } else if let Some(id) = tag_id {
         let group = tags
@@ -30,6 +32,8 @@ pub(super) async fn load(host: &Host, route: &Route) -> Result<Page> {
             .find(|v| v["tagId"] == id)
             .ok_or_else(|| "此分组已被删除".to_owned())?;
         out.title = format!("{}  ·  {} 人", s(&group["name"]), count(&context["total"]));
+        out.extra["group"] = group.clone();
+        out.extra["total"] = context["total"].clone();
         out.extra["items"] = context["items"].clone();
         for user in items(&context["items"]) {
             let mut row = browse::user_row(user);
@@ -140,7 +144,7 @@ fn assignment(out: &mut Page, route: &Route, mid: u64, groups: &[Value], saved: 
         choices.push(
             Button::new(
                 s(&group["name"]),
-                replace(route, json!({"selectedTagIds":toggled})),
+                Action::Run("ui.params", json!({"selectedTagIds":toggled})),
             )
             .active(active),
         );
@@ -162,7 +166,7 @@ fn assignment(out: &mut Page, route: &Route, mid: u64, groups: &[Value], saved: 
         );
         controls.push(Button::new(
             "取消",
-            replace(route, json!({"selectedTagIds":null})),
+            Action::Run("ui.params", json!({"selectedTagIds":null})),
         ));
     } else {
         controls.push(Button::new("完成", Action::Back));

@@ -89,12 +89,18 @@ pub(super) async fn detail(host: &Host, route: &Route) -> Result<Page> {
         "视频详情"
     });
     let favorite = contains_video(&core["favorites"], bvid);
+    let keep_supplement = yes(&p["_keepSupplement"]);
     out.extra = json!({
         "detail":data,"videoId":playback_id,"partId":part_id,"startMs":start_ms,"auth":core["auth"],
-        "settings":settings, "resume":previous, "autoResume":auto_resume, "favorite":favorite, "supplemented":false,
-        "related":[], "tags":[], "chapters":[],
+        "settings":settings, "resume":previous, "autoResume":auto_resume, "favorite":favorite,
         "cloudProgress":cloud,"progressChecked":read_cloud
     });
+    if !keep_supplement {
+        out.extra["supplemented"] = json!(false);
+        out.extra["related"] = json!([]);
+        out.extra["tags"] = json!([]);
+        out.extra["chapters"] = json!([]);
+    }
     if let Err(error) = checkpoint {
         out.extra["cloudProgressError"] = error.into();
     }
@@ -700,6 +706,10 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
         &comments,
         (settings["showComments"] != false || focus_comment) && can_interact,
     );
+    let retry_panel = s(&p["_retryPanel"]);
+    let retry_fresh = !retry_panel.is_empty()
+        && !p["_retryNonce"].is_null()
+        && p["_retryNonce"] != extra["_retryHandled"];
     if yes(&extra["supplemented"]) && (append || sort_changed || p["_refreshComments"] == true) {
         // Paging the rail must not restart unrelated requests or change
         // the current part when a different cloud position has arrived.
@@ -713,6 +723,94 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
                 result["commentsError"] = json!(error);
             }
         }
+        return Ok(result);
+    }
+    if retry_fresh {
+        result["_retryHandled"] = p["_retryNonce"].clone();
+        match retry_panel {
+            "comments" => {
+                let (page, blocked) = tokio::join!(comment_request, Blocklist::read(host));
+                match blocked {
+                    Ok(blocked) => set_watch_comments(&mut result, page, false, &blocked),
+                    Err(error) => {
+                        result["comments"] = Value::Null;
+                        result["commentsError"] = json!(error);
+                    }
+                }
+                return Ok(result);
+            }
+            "related" => {
+                let (related, blocked) = tokio::join!(
+                    panel(
+                        host,
+                        "video.related",
+                        &payload,
+                        settings["showRelated"] != false
+                    ),
+                    Blocklist::read(host),
+                );
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("relatedError");
+                }
+                match (related, blocked) {
+                    (Ok(Some(mut value)), Ok(blocked)) => {
+                        if let Some(list) = value["items"].as_array_mut() {
+                            list.retain(|entry| {
+                                !blocked.hides(&entry["authorId"], s(&entry["title"]))
+                            });
+                        }
+                        result["related"] = value["items"].take();
+                    }
+                    (Ok(None), Ok(_)) => result["related"] = json!([]),
+                    (Err(error), _) | (_, Err(error)) => result["relatedError"] = json!(error),
+                }
+                return Ok(result);
+            }
+            "tags" => {
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("tagsError");
+                }
+                match panel(host, "video.tags", &payload, can_interact).await {
+                    Ok(Some(mut value)) => result["tags"] = value["tags"].take(),
+                    Ok(None) => result["tags"] = json!([]),
+                    Err(error) => result["tagsError"] = json!(error),
+                }
+                return Ok(result);
+            }
+            "summary" => {
+                let target = merge(&payload, json!({"upMid": data["authorId"]}));
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("summaryError");
+                }
+                match panel(host, "video.aiSummary", &target, !data["pgc"].is_object()).await {
+                    Ok(Some(value)) => result["summary"] = value,
+                    Ok(None) => result["summary"] = Value::Null,
+                    Err(error) => result["summaryError"] = json!(error),
+                }
+                return Ok(result);
+            }
+            _ => {}
+        }
+    }
+    if yes(&extra["supplemented"])
+        && extra["_chaptersPartId"] != extra["partId"]
+        && !s(&extra["partId"]).is_empty()
+    {
+        if yes(&settings["showVideoChapters"]) {
+            match panel(host, "video.chapters", &payload, true).await {
+                Ok(Some(mut value)) => {
+                    result["chapters"] = value["chapters"].take();
+                    if let Some(map) = result.as_object_mut() {
+                        map.remove("chaptersError");
+                    }
+                }
+                Ok(None) => result["chapters"] = json!([]),
+                Err(error) => result["chaptersError"] = json!(error),
+            }
+        } else {
+            result["chapters"] = json!([]);
+        }
+        result["_chaptersPartId"] = extra["partId"].clone();
         return Ok(result);
     }
     let (related, comments, tags, chapters, progress, blocked) = tokio::join!(
@@ -806,14 +904,24 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
             }
         }
     }
+    result["_chaptersPartId"] = result["partId"].clone();
     Ok(result)
 }
 
 /// Update the pending play action without seeking any already-running player.
 /// The caller checks the navigation generation before applying a response.
-pub fn apply_detail_supplement(page: &mut Page, extra: Value) {
+pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
     if page.extra["videoId"] != extra["videoId"] || !extra["detail"].is_object() {
         return;
+    }
+    if page.extra["partId"] == extra["partId"] {
+        for key in ["summary", "summaryError"] {
+            if extra.get(key).is_none_or(Value::is_null)
+                && let Some(existing) = page.extra.get(key).filter(|v| !v.is_null())
+            {
+                extra[key] = existing.clone();
+            }
+        }
     }
     if yes(&extra["autoResume"]) && num(&extra["startMs"]) > 0 {
         for block in &mut page.blocks {
@@ -938,5 +1046,40 @@ mod continuation_tests {
         set_watch_comments(&mut extra, Ok(Some(data(4, "c"))), true, &blocked);
         assert!(extra["commentsMoreError"].is_null());
         assert_eq!(extra["comments"]["nextOffset"], "c");
+    }
+
+    #[test]
+    fn apply_detail_supplement_preserves_summary_for_same_part() {
+        let mut page = Page {
+            extra: json!({
+                "videoId": "BV1TEST",
+                "detail": {},
+                "partId": "1001",
+                "summary": {"summary": "AI 总结内容"},
+                "comments": {"items": [{"rpid": 1}]},
+                "related": [{"videoId": "BV2"}]
+            }),
+            ..Default::default()
+        };
+        let supplement = json!({
+            "videoId": "BV1TEST",
+            "detail": {},
+            "partId": "1001",
+            "comments": {"items": [{"rpid": 2}]},
+            "related": [{"videoId": "BV2"}]
+        });
+        apply_detail_supplement(&mut page, supplement);
+        assert_eq!(page.extra["summary"]["summary"], "AI 总结内容");
+        assert_eq!(page.extra["comments"]["items"][0]["rpid"], 2);
+
+        // Switching to a different part does not leak the old part's summary.
+        let other_part = json!({
+            "videoId": "BV1TEST",
+            "detail": {},
+            "partId": "1002",
+            "comments": {"items": [{"rpid": 3}]}
+        });
+        apply_detail_supplement(&mut page, other_part);
+        assert!(page.extra["summary"].is_null());
     }
 }

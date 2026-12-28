@@ -1,6 +1,8 @@
 use super::*;
 use lim_host::EventResult;
-use lim_input::{PointerEvent, PointerKind, PointerPhase, PointerSignal, ScrollUnit, pointer_buttons};
+use lim_input::{
+    PointerEvent, PointerKind, PointerPhase, PointerSignal, ScrollUnit, pointer_buttons,
+};
 use lim_input_router::{HitTestEntry, PointerEvent as Contact};
 use lim_ui_core::UiEngine;
 use skia_safe::Contains;
@@ -87,26 +89,24 @@ impl Editor {
             .map_or(self.cursor, |c| self.cursor + c.len_utf8())
     }
 }
-// A pull belongs to one contact. Home can only qualify at touch-down, before
-// begin_drag cancels inertia and before the list can reach the top.
+// A pull belongs to one contact. Both Home and Following require touch-down
+// at rest at the top, before begin_drag cancels inertia or reaches the top.
 enum Pull {
     Inactive,
-    Home { armed: bool },
-    Following { offset: f32 },
+    Active { armed: bool },
 }
 impl Pull {
     fn armed(&self) -> bool {
         match *self {
-            Self::Home { armed } => armed,
-            Self::Following { offset } => offset > 48.,
+            Self::Active { armed } => armed,
             Self::Inactive => false,
         }
     }
 }
 
-const HOME_PULL_SLOP: f32 = 12.;
-const HOME_PULL_TRIGGER: f32 = 120.;
-const HOME_PULL_CANCEL: f32 = 90.;
+const PULL_SLOP: f32 = 12.;
+const PULL_TRIGGER: f32 = 120.;
+const PULL_CANCEL: f32 = 90.;
 
 pub(super) struct Pointer {
     start: (f32, f32),
@@ -133,29 +133,27 @@ impl Pointer {
         let dy = y - self.start.1;
         let delta = self.last.1 - y;
         match &mut self.pull {
-            Pull::Home { armed } if at_top && dy > 0. => {
-                *armed = dy >= HOME_PULL_TRIGGER || (*armed && dy > HOME_PULL_CANCEL);
+            Pull::Active { armed } if at_top && dy > 0. => {
+                *armed = dy >= PULL_TRIGGER || (*armed && dy > PULL_CANCEL);
                 return 0.;
             }
-            Pull::Home { .. } => {
+            Pull::Active { .. } => {
                 self.pull = Pull::Inactive;
                 if at_top {
                     return delta.min(-dy);
                 }
             }
-            Pull::Following { offset } if at_top => *offset = (dy * 0.45).clamp(0., 84.),
-            _ => {}
+            Pull::Inactive => {}
         }
         delta
     }
 
     pub(super) fn pull_indicator(&self) -> Option<(f32, bool)> {
         let offset = match self.pull {
-            Pull::Home { .. } if self.lane == Some("page") => {
+            Pull::Active { .. } if self.lane == Some("page") => {
                 let dy = self.last.1 - self.start.1;
-                ((dy - HOME_PULL_SLOP) * 0.45).clamp(0., 84.)
+                ((dy - PULL_SLOP) * 0.45).clamp(0., 84.)
             }
-            Pull::Following { offset } => offset,
             _ => return None,
         };
         (offset > 0.).then_some((offset, self.pull.armed()))
@@ -189,8 +187,7 @@ impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
         self.close_input_session();
         self.drawer_parent = None;
-        self.modal = None;
-        self.popup.cancel();
+        self.close_modal(false);
         self.pointer_cancel(engine);
         self.focus = None;
         self.hover = None;
@@ -308,19 +305,19 @@ impl App {
             self.send_comment();
             return;
         }
-        let action = match self.modal.take() {
-            Some(Modal::Confirm(_, a)) => a,
-            Some(Modal::Input(_, mut a)) => {
-                fill_input(&mut a, &self.editor.text);
-                a
+        // Peek/clone the action BEFORE calling dismiss() so Modal::Confirm and
+        // Modal::Input animate out cleanly via popup.hide(old) on OK/Enter.
+        let action = match self.modal.as_ref() {
+            Some(Modal::Confirm(_, a)) => a.clone(),
+            Some(Modal::Input(_, a)) => {
+                let mut filled = a.clone();
+                fill_input(&mut filled, &self.editor.text);
+                filled
             }
             None if self.screen.route.name == "search" => {
                 crate::search_ui::submit(&self.screen.route, &self.editor.text)
             }
-            other => {
-                self.modal = other;
-                return;
-            }
+            _ => return,
         };
         self.dismiss();
         self.dispatch(engine, action)
@@ -539,13 +536,14 @@ impl App {
             Key::Refresh => self.dispatch(engine, Action::Refresh),
             Key::Fullscreen => self.set_fullscreen(!self.fullscreen()),
             Key::Space if self.media.playing() => self.dispatch(engine, run("player.toggle")),
-            Key::Left | Key::Right if self.in_stage() => {
-                self.dispatch(engine, run(if key == Key::Left {
+            Key::Left | Key::Right if self.in_stage() => self.dispatch(
+                engine,
+                run(if key == Key::Left {
                     "player.rewind"
                 } else {
                     "player.forward"
-                }))
-            }
+                }),
+            ),
             Key::Up | Key::Down if self.in_stage() => self.dispatch(
                 engine,
                 Action::Run(
@@ -793,7 +791,7 @@ impl App {
         let vertical = lane(false);
         let horizontal = lane(true);
         let pull = match (vertical, self.screen.route.name) {
-            (Some("page"), "home")
+            (Some("page"), "home" | "following")
                 if !self.fetching
                     && self
                         .scene
@@ -801,9 +799,8 @@ impl App {
                         .get("page")
                         .is_some_and(|l| l.state.is_idle() && l.state.offset()[1] <= 0.) =>
             {
-                Pull::Home { armed: false }
+                Pull::Active { armed: false }
             }
-            (Some("page"), "following") => Pull::Following { offset: 0. },
             _ => Pull::Inactive,
         };
         let video = matches!(
@@ -861,18 +858,52 @@ impl App {
         let Some(mut p) = self.pointer.take() else {
             let target = self.scene.hit(engine, x, y);
             if self.hover.as_ref().map(|t| t.node) != target.as_ref().map(|t| t.node) {
-                let tile = |t: &Target| {
-                    matches!(
-                        &t.action,
-                        Action::Run("ui.tile", _)
-                            | Action::Menu(_)
-                            | Action::Go(Route {
-                                name: "detail" | "space",
-                                ..
-                            })
-                    )
+                let picker = self.screen.route.name == "favorites"
+                    && (!s(&self.screen.route.params["pick"]).is_empty()
+                        || self.screen.route.params["srcFolderId"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            > 0);
+                let tile = |t: &Target| match &t.action {
+                    Action::Run("ui.tile" | "history.articleNotice", _) => true,
+                    Action::Run("ui.params", _) if picker => true,
+                    Action::Menu(_) => {
+                        matches!(
+                            self.screen.route.name,
+                            "history"
+                                | "favorites"
+                                | "downloads"
+                                | "later"
+                                | "messages"
+                                | "home"
+                                | "ranking"
+                                | "search"
+                        ) || t.rect.width() > 44.
+                            || t.rect.height() > 44.
+                    }
+                    Action::Go(Route {
+                        name: "space" | "live" | "dynamic",
+                        ..
+                    }) => true,
+                    Action::Go(Route { name: "detail", .. }) => {
+                        // Only rebuild routes that render hover-dependent chrome (draw_menu / result_panel);
+                        // routes with pure slot-driven Scene::feedback skip full rebuilds.
+                        matches!(
+                            self.screen.route.name,
+                            "home"
+                                | "ranking"
+                                | "search"
+                                | "favorites"
+                                | "history"
+                                | "later"
+                                | "space"
+                                | "collection"
+                        )
+                    }
+                    _ => false,
                 };
                 if !self.coarse
+                    && self.modal.is_none()
                     && (target.as_ref().is_some_and(tile) || self.hover.as_ref().is_some_and(tile))
                 {
                     self.invalidate()
@@ -1059,10 +1090,10 @@ impl App {
                     // Up may carry a final reversal that had no Move sample.
                     refresh = p.pull.armed()
                         && match p.pull {
-                            Pull::Home { .. } => {
-                                s.offset()[1] <= 0. && y - p.start.1 > HOME_PULL_CANCEL
+                            Pull::Active { .. } => {
+                                s.offset()[1] <= 0. && y - p.start.1 > PULL_CANCEL
                             }
-                            _ => true,
+                            Pull::Inactive => false,
                         };
                     s.end_drag()?;
                 }

@@ -16,6 +16,7 @@ pub(super) enum Transition {
 }
 pub(super) struct Media {
     pub downloads: Value,
+    pub downloads_key: Option<(String, String)>,
     pub download_job: u64,
     pub track_pending: Value,
     pub track_saving: bool,
@@ -58,6 +59,7 @@ impl Media {
     pub fn new(_path: &std::path::Path) -> Self {
         Self {
             downloads: Value::Null,
+            downloads_key: None,
             download_job: 0,
             track_pending: Value::Null,
             track_saving: false,
@@ -176,7 +178,7 @@ impl App {
         let same = self.media.same(&a);
         let stage = self.in_stage();
         self.drawer_parent = None;
-        self.modal = None;
+        self.close_modal(true);
         let route = match &a {
             Action::Play {
                 video_id,
@@ -230,7 +232,9 @@ impl App {
         self.media.route = Some(route.clone());
         self.media.show();
         if !same {
+            self.tab_cache.invalidate_prefix("me");
             self.media.downloads = Value::Null;
+            self.media.downloads_key = None;
             self.media.download_job += 1;
             self.media.serial = None;
             self.media.frame = None;
@@ -276,20 +280,23 @@ impl App {
             self.media.fullscreen = false;
             self.host_io.request_fullscreen(false);
         }
+        self.media.downloads = Value::Null;
+        self.media.downloads_key = None;
         self.media.rect = None;
         self.media.frame = None;
         self.media.poster = None;
         self.media.timer = None;
         self.media.stop_at = None;
         self.media.transition = None;
-        self.modal = None;
+        self.close_modal(true);
         self.invalidate()
     }
     pub fn set_fullscreen(&mut self, value: bool) {
         if self.fullscreen() == value || !self.in_stage() {
             return;
         }
-        self.modal = None;
+        self.drawer_parent = None;
+        self.close_modal(true);
         self.media.transition = if self.reduced {
             None
         } else {
@@ -388,13 +395,25 @@ impl App {
                     }
                     // Timestamp-dependent watch lists still need their active row updated.
                     visual |= status.position_ms / 1000 != pos / 1000
-                        && (matches!(&self.modal,Some(Modal::Drawer(s)) if matches!(s.as_str(),"tracks"|"queue"|"loop"|"sleep"))
-                            || ["watchSide", "watchMobile"].iter().any(|k| {
-                                matches!(
-                                    s(&self.screen.route.params[*k]),
-                                    "subtitles" | "chapters" | "tracks" | "lyrics"
+                        && (matches!(
+                            &self.modal,
+                            Some(Modal::Drawer(s))
+                                if matches!(
+                                    s.as_str(),
+                                    "tracks"
+                                        | "subtitles"
+                                        | "chapters"
+                                        | "lyrics"
+                                        | "queue"
+                                        | "loop"
+                                        | "sleep"
                                 )
-                            }));
+                        ) || ["watchSide", "watchMobile", "watchQueue"].iter().any(|k| {
+                            matches!(
+                                s(&self.screen.route.params[*k]),
+                                "subtitles" | "chapters" | "tracks" | "lyrics"
+                            )
+                        }));
                 } else if current.position_ms != status.position_ms
                     && self.settings["enableMiniPlayer"] != false
                 {
@@ -415,7 +434,7 @@ impl App {
             let start = match t {
                 Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
             };
-            if crate::motion::elapsed(&start) >= Duration::from_millis(320) {
+            if crate::motion::elapsed(&start) >= Duration::from_secs_f32(crate::motion::SPATIAL) {
                 if matches!(t, Transition::Cover { reverse: true, .. }) {
                     self.return_page = None;
                 }
@@ -523,10 +542,9 @@ impl App {
             }
             crate::platform::ExtensionOutcome::Pending(seq) => {
                 self.ext_bridge.latest_effects_seq = seq;
-                self.ext_bridge.pending_effects.insert(
-                    seq,
-                    super::extensions::PendingEffects { targets, intent },
-                );
+                self.ext_bridge
+                    .pending_effects
+                    .insert(seq, super::extensions::PendingEffects { targets, intent });
             }
         }
         Ok(())
@@ -608,7 +626,7 @@ impl App {
                     } else {
                         result = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
                         if result.is_ok() {
-                            self.modal = None;
+                            self.close_modal(true);
                             self.media.pending_screenshot = Some(path);
                             self.dirty = true;
                         }
@@ -620,7 +638,7 @@ impl App {
                         .map_err(|e| e.to_string())
                         .and_then(|_| self.player.snapshot(&path));
                     if result.is_ok() {
-                        self.modal = None;
+                        self.close_modal(true);
                         if self.platform.uses_native_document_picker() {
                             self.save_document(path);
                         } else {
@@ -633,10 +651,8 @@ impl App {
             "player.pluginBypass" => {
                 if v == true {
                     let nodes = self.player.active_nodes().to_vec();
-                    result = self.apply_effects(
-                        vec![],
-                        super::extensions::EffectsIntent::BypassOn(nodes),
-                    );
+                    result = self
+                        .apply_effects(vec![], super::extensions::EffectsIntent::BypassOn(nodes));
                 } else {
                     result = self.apply_effects(
                         self.media.bypassed.clone(),
@@ -661,13 +677,13 @@ impl App {
             "player.timerEnd" if matches!(s(&v), "end-of-track" | "end-of-queue") => {
                 self.media.stop_at = Some(s(&v).to_owned());
                 self.media.timer = None;
-                self.modal = None;
+                self.close_modal(true);
             }
             "player.timer" => {
                 self.media.stop_at = None;
                 self.media.timer =
                     (n > 0.).then(|| crate::motion::now() + Duration::from_secs((n * 60.) as u64));
-                self.modal = None
+                self.close_modal(true);
             }
             "player.cancelAutoNext" => result = self.queue.handle("queue.cancelAutoNext", v, ms),
             "player.confirmAutoNext" => result = self.queue.handle("queue.confirmAutoNext", v, ms),
@@ -752,6 +768,27 @@ impl App {
         });
     }
     fn download_options(&mut self) {
+        let mut input = json!({"detail":self.screen.page.extra["detail"]});
+        let key = if let Some(Action::Play {
+            video_id, part_id, ..
+        }) = &self.media.current
+        {
+            input["videoId"] = json!(video_id);
+            input["partId"] = json!(part_id);
+            (video_id.clone(), part_id.clone())
+        } else {
+            (
+                s(&self.screen.page.extra["videoId"]).to_owned(),
+                s(&self.screen.page.extra["partId"]).to_owned(),
+            )
+        };
+        if !key.0.is_empty()
+            && self.media.downloads_key.as_ref() == Some(&key)
+            && self.media.downloads["downloadCandidates"].is_array()
+        {
+            return;
+        }
+        self.media.downloads_key = (!key.0.is_empty()).then_some(key);
         self.media.download_job += 1;
         self.media.downloads = json!({"downloadLoading":true});
         let (host, tx, id, job) = (
@@ -760,14 +797,6 @@ impl App {
             self.generation,
             self.media.download_job,
         );
-        let mut input = json!({"detail":self.screen.page.extra["detail"]});
-        if let Some(Action::Play {
-            video_id, part_id, ..
-        }) = &self.media.current
-        {
-            input["videoId"] = json!(video_id);
-            input["partId"] = json!(part_id);
-        }
         self.runtime.spawn(async move {
             let result = crate::download_batch::candidates(&host, input).await;
             let _ = tx.send(Event::DownloadOptions(id, job, result));
@@ -786,10 +815,9 @@ impl App {
                 self.notify("此场景没有可用的音效，已保留当前设置");
                 return;
             };
-            if let Err(e) = self.apply_effects(
-                nodes.clone(),
-                super::extensions::EffectsIntent::ApplyScene,
-            ) {
+            if let Err(e) =
+                self.apply_effects(nodes.clone(), super::extensions::EffectsIntent::ApplyScene)
+            {
                 self.notify(e);
             }
             return;

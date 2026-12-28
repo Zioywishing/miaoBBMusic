@@ -42,7 +42,7 @@
 
 手机在键盘上方就地输入，宽屏使用居中弹窗。正文独占一行或多行，表情和发送在下方。手机用表情网格等高接替键盘，宽屏将网格放入弹窗。底部表情包横向滚动，最近使用在默认包上方。表情按整枚退格，图片失败保留文字。草稿按回复目标保存在当前视频页的内存中，发送成功后清空，失败原位重试，离开视频静默清除。
 
-布局和动效规则见 [页面布局](../app/shell.ts)、[常驻导航](../src/chrome/navigation.rs)、[布局与迷你播放器](../src/chrome.rs)、[材质](../src/glass.rs) 和 [播放器动效](../src/app/overlay_motion.rs)。
+布局和动效规则见 [动效规范](motion-guidelines.md)、[页面布局](../app/shell.ts)、[常驻导航](../src/chrome/navigation.rs)、[布局与迷你播放器](../src/chrome.rs)、[材质](../src/glass.rs) 和 [播放器动效](../src/app/overlay_motion.rs)。
 
 ## 状态与验收
 

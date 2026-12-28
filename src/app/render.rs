@@ -9,7 +9,9 @@ use crate::{
     ui::paragraph,
 };
 use lim_host::GpuImportContext;
-use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NativeDraw, UiEngine, VisualSpec};
+use lim_ui_core::{
+    BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, SaveLayerSpec, UiEngine, VisualSpec,
+};
 use media::Transition;
 use std::{cell::RefCell, rc::Rc};
 
@@ -206,15 +208,25 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
     let (w, h) = (ui.w, ui.h);
     ui.hit(0., 0., w, h, run("ui.dismiss"));
     if matches!(dialog, Modal::Input(_, Action::Run("watch.send", _)))
-        && ui
-            .discussion
-            .is_some_and(|d| d.composer.is_some() || d.closing.is_some())
+        && let Some(d) = ui.discussion
+        && (d.composer.is_some() || d.closing.is_some())
     {
+        popup.scrim(ui, p.scrim);
         if w > crate::chrome::NARROW {
-            popup.scrim(ui, p.scrim);
             popup.group(ui, true, (0., 0.));
         } else {
-            popup.drawer(ui, [0., 0., w, 116.], true);
+            let grid_h = if d.grid {
+                let last = ui.settings["lastImeHeight"].as_f64().unwrap_or_default() as f32;
+                if last > 0. {
+                    last
+                } else {
+                    (h * 0.38).min(320.)
+                }
+            } else {
+                0.
+            };
+            let sheet_h = 116. + grid_h;
+            popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
         }
         crate::watch::comment_editor(ui);
         return;
@@ -224,12 +236,59 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
         popup.scrim(ui, p.scrim);
     }
     let origin = match dialog {
-        Modal::Menu(_, point) => *point,
+        Modal::Menu(_, point) => ui
+            .scene
+            .menu_anchor
+            .or_else(|| {
+                if point.0 < 0. || point.1 < 0. {
+                    popup.last_anchor()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(*point),
         _ => (w - 28., 24.),
     };
     popup.group(ui, dialog_window, origin);
     match dialog {
-        Modal::Menu(items, mouse) => crate::menu_ui::render(ui, items, *mouse),
+        Modal::Menu(items, mouse) => {
+            crate::menu_ui::render(ui, items, *mouse);
+            if let Some(anchor) = ui.scene.menu_anchor {
+                popup.set_menu_anchor(anchor);
+            } else if let Some(lane) = ui.scene.lanes.get("action.menu")
+                && let Ok(st) = ui.engine.style(lane.node)
+            {
+                let px = match st.inset.left.into_raw().tag() {
+                    taffy::CompactLength::LENGTH_TAG => st.inset.left.into_raw().value(),
+                    _ => origin.0,
+                };
+                let py = match st.inset.top.into_raw().tag() {
+                    taffy::CompactLength::LENGTH_TAG => st.inset.top.into_raw().value(),
+                    _ => origin.1,
+                };
+                let pw = match st.size.width.into_raw().tag() {
+                    taffy::CompactLength::LENGTH_TAG => st.size.width.into_raw().value(),
+                    _ => 0.,
+                };
+                let ph = match st.size.height.into_raw().tag() {
+                    taffy::CompactLength::LENGTH_TAG => st.size.height.into_raw().value(),
+                    _ => 0.,
+                };
+                if pw > 0. && ph > 0. {
+                    let ax = if origin.0 >= px + pw * 0.5 {
+                        px + pw
+                    } else {
+                        px
+                    };
+                    let ay = if origin.1 >= py + ph * 0.5 {
+                        py + ph
+                    } else {
+                        py
+                    };
+                    popup.set_menu_anchor((ax, ay));
+                }
+            }
+        }
         Modal::Confirm(label, _) | Modal::Input(label, _) => {
             let edit = matches!(dialog, Modal::Input(..));
             let safe = crate::components::window(ui, true);
@@ -366,7 +425,7 @@ pub(super) struct StageSignature {
     aspect: String,
     mirror: bool,
     color_matrix: Option<[u32; 20]>,
-    controls_visible: bool,
+    bars_alpha_q: u16,
     subtitle: String,
     danmaku_size: u32,
     danmaku: Vec<(String, u32, u32, u32)>,
@@ -531,14 +590,10 @@ fn stage_picture(
         );
         if let Ok(pic) = p.layout_and_record(width.ceil()) {
             let text_h = p.paragraph().height();
-            let y = (h
-                - text_h
-                - if app.media.visible {
-                    (h * 0.22).clamp(42., 90.)
-                } else {
-                    h * 0.06
-                })
-            .max(0.);
+            let low = h * 0.06;
+            let high = (h * 0.22).clamp(42., 90.);
+            let lift = low + (high - low) * app.overlays.bars_alpha_value();
+            let y = (h - text_h - lift).max(0.);
             let bw = (p.paragraph().longest_line() + 16.).min(w);
             c.draw_round_rect(
                 Rect::from_xywh((w - bw) / 2., y - 2., bw, text_h + 4.),
@@ -605,7 +660,11 @@ impl App {
         }
     }
 
-    pub(super) fn prepare_scene(&mut self, engine: &mut UiEngine, check_bounds: bool) -> Result<()> {
+    pub(super) fn prepare_scene(
+        &mut self,
+        engine: &mut UiEngine,
+        check_bounds: bool,
+    ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("PrepareScene");
         // Scroll offsets and decoded image/video slots already drive LIM.
         // Reusing the mounted tree also avoids reserializing large DTOs for
@@ -643,7 +702,8 @@ impl App {
         let (w, h) = (self.w, self.h);
         let physical_size = self.physical_size();
         let full = self.fullscreen() || self.pip;
-        self.popup.sync(self.modal.as_ref(), self.reduced);
+        self.popup
+            .sync(self.modal.as_ref(), self.menu_id, self.reduced);
         let drawer = social_ui::is_drawer(&self.screen.route);
         let mut settings = self.settings.clone();
         if self.override_dark {
@@ -667,21 +727,23 @@ impl App {
                 "gpu": self.renderer_is_gpu
             }),
         );
-        let backing = if drawer {
+        let backing_index = if drawer {
             self.stack
                 .iter()
-                .rev()
-                .find(|screen| !social_ui::is_drawer(&screen.route))
+                .rposition(|screen| !social_ui::is_drawer(&screen.route))
         } else {
             None
         };
+        let backing = backing_index.and_then(|idx| self.stack.get(idx));
         let current = backing.unwrap_or(&self.screen);
         if current.route.name == "settings" {
             settings["installedMbx"] = Value::Array(
                 self.extensions
                     .items()
                     .iter()
-                    .map(|p| json!({"name":p["name"],"version":p["version"],"enabled":p["enabled"]}))
+                    .map(
+                        |p| json!({"name":p["name"],"version":p["version"],"enabled":p["enabled"]}),
+                    )
                     .collect(),
             );
         }
@@ -769,7 +831,10 @@ impl App {
                     data["videoId"] = json!(video_id);
                     data["partId"] = json!(part_id);
                 }
-                if matches!(&self.modal, Some(Modal::Drawer(section)) if section == "download") {
+                if matches!(
+                    self.modal.as_ref().or(self.popup.closing()),
+                    Some(Modal::Drawer(section)) if section == "download"
+                ) {
                     merge(&mut data, self.media.downloads.clone());
                     data["downloadPending"] = json!(matches!(
                         self.mutation,
@@ -791,7 +856,7 @@ impl App {
         }
         let mini = (playing || dormant.is_some())
             && !in_stage
-            && route.name != "login"
+            && !matches!(route.name, "login" | "detail" | "player")
             && route.params["roomId"].is_null()
             && settings["enableMiniPlayer"] != false
             && !full;
@@ -800,9 +865,7 @@ impl App {
             .previous
             .as_ref()
             .is_some_and(|(from, _)| chrome::primary(from));
-        let dock = self
-            .navigation
-            .dock(w, h, self.safe, primary || from_primary);
+        let dock = self.navigation.dock(w, h, self.safe, primary);
         let reserve = if primary && dock.phone { 92. } else { 0. };
         let mini_h = if mini { 84. } else { 0. };
         let mut state = json!({
@@ -859,7 +922,11 @@ impl App {
             if self.rebuild && matches!(self.media.transition, Some(Transition::Full { .. })) {
                 None
             } else {
-                Some(scene.script.update(engine, scene.viewport, scene.root, &state)?)
+                Some(
+                    scene
+                        .script
+                        .update(engine, scene.viewport, scene.root, &state)?,
+                )
             };
         let offsets = if self.rebuild {
             scene.momentum.clear();
@@ -895,7 +962,9 @@ impl App {
         };
         let layout = match layout {
             Some(layout) => layout,
-            None => scene.script.update(engine, scene.viewport, scene.root, &state)?,
+            None => scene
+                .script
+                .update(engine, scene.viewport, scene.root, &state)?,
         };
         let p = Palette::new(layout.dark);
         if let Some(mut offsets) = offsets {
@@ -958,46 +1027,74 @@ impl App {
                 );
             }
             let error = self.error.as_deref().zip(self.retry.clone());
-            if route.name == "search"
-                && let Some((background, ready)) = &self.search_background
-            {
-                let bg_node = ui.scene.add(
-                    ui.engine,
-                    ui.parent,
-                    Rect::from_wh(w, h),
-                    VisualSpec {
-                        hit: HitMode::IgnoreSubtree,
-                        content: vec![DrawOp::Custom {
-                            draw: Box::new(self.search_bg_draw.clone()),
-                            bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
-                        }],
-                        ..Default::default()
-                    },
-                );
-                self.search_bg_node = Some(bg_node);
-                if *ready {
-                    self.search_bg_draw.set(Some(background.clone()));
-                } else {
-                    let scale = if matches!(
-                        crate::glass::mode(
-                            settings["glassMode"].as_str(),
-                            self.renderer_is_gpu,
-                            w * h * self.dpr * self.dpr,
-                        ),
-                        crate::glass::Mode::Liquid
-                    ) {
-                        self.dpr
+            let active_search_bg = if route.name == "search" {
+                self.search_background.as_ref().or_else(|| {
+                    self.previous
+                        .is_some()
+                        .then_some(self.leaving_search_bg.as_ref())
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let mount_search_bg =
+                |ui: &mut Ui<'_>,
+                 background: &sk::Picture,
+                 ready: bool,
+                 search_bg_draw: &PictureHandle,
+                 search_bg_node: &mut Option<NodeId>,
+                 pending_search_soften: &mut Option<PendingSearchSoften>| {
+                    let bg_node = ui.scene.add(
+                        ui.engine,
+                        ui.parent,
+                        Rect::from_wh(w, h),
+                        VisualSpec {
+                            hit: HitMode::IgnoreSubtree,
+                            layer: Some(SaveLayerSpec {
+                                opacity: Prop::Slot(ui.scene.search_bg_alpha),
+                                ..Default::default()
+                            }),
+                            content: vec![DrawOp::Custom {
+                                draw: Box::new(search_bg_draw.clone()),
+                                bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
+                            }],
+                            ..Default::default()
+                        },
+                    );
+                    *search_bg_node = Some(bg_node);
+                    if ready {
+                        search_bg_draw.set(Some(background.clone()));
                     } else {
-                        0.2
-                    };
-                    self.pending_search_soften = Some(PendingSearchSoften {
-                        source: background.clone(),
-                        w,
-                        h,
-                        flat: settings["glassMode"] == "tint",
-                        scale,
-                    });
-                }
+                        let scale = if matches!(
+                            crate::glass::mode(
+                                settings["glassMode"].as_str(),
+                                self.renderer_is_gpu,
+                                w * h * self.dpr * self.dpr,
+                            ),
+                            crate::glass::Mode::Liquid
+                        ) {
+                            self.dpr
+                        } else {
+                            0.2
+                        };
+                        *pending_search_soften = Some(PendingSearchSoften {
+                            source: background.clone(),
+                            w,
+                            h,
+                            flat: settings["glassMode"] == "tint",
+                            scale,
+                        });
+                    }
+                };
+            if let Some((background, ready)) = active_search_bg {
+                mount_search_bg(
+                    &mut ui,
+                    background,
+                    *ready,
+                    &self.search_bg_draw,
+                    &mut self.search_bg_node,
+                    &mut self.pending_search_soften,
+                );
             }
             let slot = if full {
                 Some([0., 0., w, h])
@@ -1018,6 +1115,22 @@ impl App {
                     playing && !self.player.status.ended,
                 )
             };
+            // When exiting idle search back to a primary tab, fade out the
+            // blurred backdrop smoothly over the returning primary page and
+            // underneath the floating chrome/search bar.
+            if route.name != "search"
+                && self.previous.is_some()
+                && let Some((background, ready)) = &self.leaving_search_bg
+            {
+                mount_search_bg(
+                    &mut ui,
+                    background,
+                    *ready,
+                    &self.search_bg_draw,
+                    &mut self.search_bg_node,
+                    &mut self.pending_search_soften,
+                );
+            }
             if route.name == "search" {
                 let scroll = ui
                     .scene
@@ -1336,10 +1449,52 @@ impl App {
                 self.overlays.mini_exit(&mut ui);
             }
             if drawer {
+                // Render any stacked parent drawers behind the active child
+                // drawer so forward drawer-to-drawer navigation (e.g.
+                // dynamic -> comments / image) keeps the parent visible.
+                let parent_start = backing_index.map_or(0, |i| i + 1);
+                let parent_drawers = &self.stack[parent_start..];
+                let has_parent_drawer = !parent_drawers.is_empty();
+                for (idx, ancestor) in parent_drawers.iter().enumerate() {
+                    let saved_route = ui.route;
+                    let saved_loading = ui.loading;
+                    ui.route = &ancestor.route;
+                    ui.loading = false;
+                    for (&id, &pos) in &ancestor.offsets {
+                        ui.offsets.entry(id).or_insert(pos);
+                    }
+                    let saved_order = std::mem::take(&mut ui.scene.order);
+                    crate::controls::layer(&mut ui, None, None, false, |ui| {
+                        if idx == 0 || ancestor.route.name == "image" {
+                            social_ui::render(ui, &ancestor.page, 0., 0., w);
+                        } else {
+                            social_ui::drawer_content(ui, &ancestor.page);
+                        }
+                    });
+                    ui.scene.order = saved_order;
+                    ui.route = saved_route;
+                    ui.loading = saved_loading;
+                }
                 ui.route = &self.screen.route;
                 ui.loading = self.loading;
-                if self.previous.is_some() {
-                    self.dialog_motion.draw(&mut ui, &self.screen.page, false);
+                if self.leaving_dialog.is_some() {
+                    // Returning via Back from a nested child drawer: keep the
+                    // parent drawer completely opaque at rest with no duplicate scrim.
+                    if has_parent_drawer && self.screen.route.name != "image" {
+                        ui.hit(0., 0., w, h, Action::Back);
+                        social_ui::drawer_content(&mut ui, &self.screen.page);
+                    } else {
+                        social_ui::render(&mut ui, &self.screen.page, 0., 0., w);
+                    }
+                } else if self.previous.is_some() {
+                    self.dialog_motion.draw_entering(
+                        &mut ui,
+                        &self.screen.page,
+                        !has_parent_drawer,
+                    );
+                } else if has_parent_drawer && self.screen.route.name != "image" {
+                    ui.hit(0., 0., w, h, Action::Back);
+                    social_ui::drawer_content(&mut ui, &self.screen.page);
                 } else {
                     social_ui::render(&mut ui, &self.screen.page, 0., 0., w);
                 }
@@ -1352,35 +1507,47 @@ impl App {
                 for (&id, &pos) in &leaving.offsets {
                     ui.offsets.entry(id).or_insert(pos);
                 }
-                self.dialog_motion.draw(&mut ui, &leaving.page, true);
+                self.dialog_motion
+                    .draw_leaving(&mut ui, &leaving.page, !drawer);
                 ui.route = route;
                 ui.loading = loading;
             }
-            if let Some(notice) = &self.notice
+            let notice_active = self.notice.is_some();
+            if let Some(notice) = self.notice.as_ref().or(self.closing_notice.as_ref())
                 && self.modal.is_none()
+                && (notice_active || ui.scene.notice_visible())
             {
-                let bw = ui.measure(notice.label, 12., true) + 22.4;
-                let width = (ui.measure(&notice.text, 13., false) + bw + 36.).min(w - 32.);
-                let height = if self.coarse { 56. } else { 42. };
-                let left = (w - width) / 2.;
-                let y = (h - bottom - mini_h - reserve - sb - height - 16.).max(top);
-                let bx = left + width - bw - 9.;
-                ui.rect(left, y, width, height, height / 2., p.surface);
-                ui.border(left, y, width, height, height / 2., p.strong);
-                ui.center(
-                    &notice.text,
-                    left + 17.,
-                    y,
-                    width - bw - 36.,
-                    height,
-                    13.,
-                    false,
-                    p.ink,
+                let (notice_shift, notice_alpha) = (ui.scene.notice_shift, ui.scene.notice_alpha);
+                crate::controls::layer(
+                    &mut ui,
+                    Some(notice_shift),
+                    Some(notice_alpha),
+                    notice_active,
+                    |ui| {
+                        let bw = ui.measure(notice.label, 12., true) + 22.4;
+                        let width = (ui.measure(&notice.text, 13., false) + bw + 36.).min(w - 32.);
+                        let height = if self.coarse { 56. } else { 42. };
+                        let left = (w - width) / 2.;
+                        let y = (h - bottom - mini_h - reserve - sb - height - 16.).max(top);
+                        let bx = left + width - bw - 9.;
+                        ui.rect(left, y, width, height, height / 2., p.surface);
+                        ui.border(left, y, width, height, height / 2., p.strong);
+                        ui.center(
+                            &notice.text,
+                            left + 17.,
+                            y,
+                            width - bw - 36.,
+                            height,
+                            13.,
+                            false,
+                            p.ink,
+                        );
+                        ui.rect(bx, y + 5., bw, height - 10., height / 2. - 5., p.soft);
+                        ui.center(notice.label, bx, y, bw, height, 12., true, p.ink);
+                        ui.hit(left, y, width, height, Action::None);
+                        ui.hit(bx - 4., y, bw + 8., height, run("ui.notice"));
+                    },
                 );
-                ui.rect(bx, y + 5., bw, height - 10., height / 2. - 5., p.soft);
-                ui.center(notice.label, bx, y, bw, height, 12., true, p.ink);
-                ui.hit(left, y, width, height, Action::None);
-                ui.hit(bx - 4., y, bw + 8., height, run("ui.notice"));
             }
             let closing = self.popup.closing().cloned();
             if let Some(dialog) = self.modal.as_ref().or(closing.as_ref()) {
@@ -1467,6 +1634,13 @@ impl App {
             )?);
             self.media.serial = Some(frame.serial);
         }
+        if self.media.frame.is_none()
+            && self.media.poster.is_none()
+            && !self.media.cover.is_empty()
+            && let Some(img) = self.images.request(&self.media.cover, false)
+        {
+            self.media.poster = Some(img);
+        }
         let flying = self
             .animation
             .as_ref()
@@ -1481,6 +1655,12 @@ impl App {
             && self.live_chat.is_enabled();
         let sig = (!live_moving).then(|| {
             let pos = status.position_ms;
+            let subtitle = self.tracks.subtitle(pos);
+            let bars_alpha_q = if subtitle.is_empty() {
+                0
+            } else {
+                (self.overlays.bars_alpha_value() * 1000.).round() as u16
+            };
             let danmaku = self
                 .tracks
                 .danmaku(pos)
@@ -1503,8 +1683,8 @@ impl App {
                 aspect: s(&self.screen.route.params["aspectRatio"]).to_owned(),
                 mirror: self.screen.route.params["mirrorHorizontal"] == true,
                 color_matrix: self.media.color_matrix.map(|m| m.map(f32::to_bits)),
-                controls_visible: self.media.visible,
-                subtitle: self.tracks.subtitle(pos),
+                bars_alpha_q,
+                subtitle,
                 danmaku_size: self.tracks.danmaku_font_size().to_bits(),
                 danmaku,
                 overlays: self.controllers.overlays(self.media.controller_epoch, pos),
@@ -1538,21 +1718,23 @@ impl App {
             // A clock tick only changes the two small ink layers. The page,
             // including any scrollers and the editor, stays mounted.
             let t = chrome::ease(crate::motion::elapsed(start).as_secs_f32() * 1000.);
-            if self.leaving_dialog.is_some() || social_ui::is_drawer(&self.screen.route) {
-                self.dialog_motion.sample(
-                    engine,
-                    w,
-                    h,
-                    if self.leaving_dialog.is_some() {
-                        1. - t
-                    } else {
-                        t
-                    },
-                )?;
+            let enter_gallery = self.screen.route.name == "image";
+            if social_ui::is_drawer(&self.screen.route) && self.leaving_dialog.is_none() {
+                self.dialog_motion
+                    .sample_entering(engine, w, h, t, enter_gallery)?;
+            } else {
+                self.dialog_motion
+                    .sample_entering(engine, w, h, 1., enter_gallery)?;
+            }
+            if let Some(leaving) = &self.leaving_dialog {
+                let leave_gallery = leaving.route.name == "image";
+                self.dialog_motion
+                    .sample_leaving(engine, w, h, 1. - t, leave_gallery)?;
             }
         }
-        self.navigation.sample(engine, &mut self.scene, w, self.safe)?;
-        self.scene.tab_line.motion.sample(engine, self.reduced)?;
+        self.navigation
+            .sample(engine, &mut self.scene, w, self.safe)?;
+        self.scene.sample_ui_motions(engine, self.reduced)?;
         self.following.transition.sample(engine, self.reduced)?;
         self.discussion.tabs.sample(engine, self.reduced)?;
         self.discussion.panel.sample(engine, self.reduced)?;
@@ -1560,24 +1742,38 @@ impl App {
         let mut icon_motion = sk::Matrix::new_identity();
         let mut body_motion = sk::Matrix::new_identity();
         let mut text_motion = sk::Matrix::new_identity();
-        let field_motion = if let (Some(_), Some(flight), Some(dest)) = (
+        let mut search_chrome_alpha = 1.;
+        let mut search_chrome_shift = sk::Matrix::new_identity();
+        let mut search_body_alpha = 1.;
+        let idle_search =
+            self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty();
+        let mut search_bg_alpha = if idle_search { 1. } else { 0. };
+        let field_motion = if let (Some((_, start)), Some(flight), Some(dest)) = (
             &self.previous,
             &mut self.search_flight,
             self.scene.search_rect,
         ) {
+            let _ = start;
             let (origin, t) = flight.sample(dest, crate::motion::now());
+            let p = flight.progress();
             if chrome::primary(&self.screen.route) {
                 // The glass contracts to a circle. Translate the magnifier by
                 // its center so its stroke never stretches to the field width.
                 icon_motion = sk::Matrix::translate((
-                    flight.current.left - dest.left
-                        + (26. - dest.width() * 0.5) * (1. - flight.progress()),
+                    flight.current.left - dest.left + (26. - dest.width() * 0.5) * (1. - p),
                     flight.current.center_y() - dest.center_y(),
                 ));
+                search_bg_alpha = if self.leaving_search_bg.is_some() {
+                    crate::motion::smooth(1. - p)
+                } else {
+                    0.
+                };
+                search_chrome_alpha = crate::motion::smooth(1. - p);
+                search_body_alpha = crate::motion::smooth(1. - p);
             }
             let (origin, dest) = if self.screen.route.name == "search" {
-                // Keep the glyph round and the native text inset constant even
-                // when the glass is still just the width of a single icon.
+                // Keep the glyph round and use pure translation for the text
+                // box so desktop text is never squashed horizontally from 1px.
                 let field = flight.current;
                 let inset = if flight.initial.width() <= 60. {
                     flight.initial.width() * 0.5 - 26.
@@ -1585,26 +1781,34 @@ impl App {
                     0.
                 };
                 icon_motion = sk::Matrix::translate((
-                    field.left - dest.left + inset * (1. - flight.progress()),
+                    field.left - dest.left + inset * (1. - p),
                     field.center_y() - dest.center_y(),
                 ));
-                let inset = 44.;
-                let trailing =
-                    crate::search_ui::trailing(!self.editor.text.is_empty(), self.editor.active);
-                let text = |r: Rect| {
-                    Rect::from_xywh(
-                        r.left + inset,
-                        r.top - top,
-                        (r.width() - inset - trailing).max(1.),
-                        r.height(),
-                    )
+                text_motion = sk::Matrix::translate((
+                    field.left - dest.left,
+                    field.center_y() - dest.center_y(),
+                ));
+                body_motion = crate::search_ui::body_transform(flight.initial, field, dest, p);
+                search_bg_alpha = if self.leaving_search_bg.is_some() {
+                    crate::motion::smooth(1. - p)
+                } else if idle_search {
+                    crate::motion::smooth(p)
+                } else {
+                    0.
                 };
-                text_motion = crate::search_ui::transform(text(field), text(dest), 0.);
-                body_motion = crate::search_ui::body_transform(
-                    flight.initial,
-                    field,
-                    dest,
-                    flight.progress(),
+                search_chrome_alpha = crate::motion::smooth(((p - 0.15) / 0.85).clamp(0., 1.));
+                search_body_alpha = crate::motion::smooth(p);
+                let dest_local = dest.with_offset((0., -top));
+                let pivot_x = if idle_search {
+                    dest_local.right + 12. + dest_local.height() * 0.5
+                } else {
+                    dest_local.left - 22.
+                };
+                let pivot_y = dest_local.center_y();
+                let s = 0.85 + 0.15 * search_chrome_alpha;
+                search_chrome_shift.set_scale_translate(
+                    (s, s),
+                    (pivot_x * (1. - s), pivot_y * (1. - s) + (1. - p) * 10.),
                 );
                 (origin.with_offset((0., -top)), dest.with_offset((0., -top)))
             } else {
@@ -1612,6 +1816,13 @@ impl App {
             };
             crate::search_ui::transform(origin, dest, t)
         } else {
+            if let Some((_, start)) = &self.previous
+                && self.leaving_search_bg.is_some()
+            {
+                let t = (crate::motion::elapsed(start).as_secs_f32() / crate::motion::STANDARD)
+                    .clamp(0., 1.);
+                search_bg_alpha = crate::motion::smooth(1. - t);
+            }
             sk::Matrix::new_identity()
         };
         if let Some(dest) = self.scene.search_rect {
@@ -1628,6 +1839,10 @@ impl App {
         engine.set_slot(self.scene.search_icon_shift, icon_motion)?;
         engine.set_slot(self.scene.search_text_shift, text_motion)?;
         engine.set_slot(self.scene.search_body_shift, body_motion)?;
+        engine.set_slot(self.scene.search_bg_alpha, search_bg_alpha)?;
+        engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
+        engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
+        engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
         if self.scan {
             let scan = self.scene.visible_images(engine, &mut self.images, w, h);
             self.images.finish_remount();
@@ -1755,8 +1970,11 @@ impl App {
             Some((
                 w / 2.,
                 top + offset - 22.,
+                (offset / 54.).clamp(0., 1.),
+                armed,
                 p.surface,
-                if armed { p.accent } else { p.muted },
+                p.muted,
+                p.accent,
             ))
         } else {
             None
@@ -1796,7 +2014,11 @@ impl App {
                 Some(pic) => (pic, true),
                 None => (req.source, false),
             };
-            self.search_background = Some((pic.clone(), softened));
+            if self.search_background.is_some() {
+                self.search_background = Some((pic.clone(), softened));
+            } else if self.leaving_search_bg.is_some() {
+                self.leaving_search_bg = Some((pic.clone(), softened));
+            }
             self.search_bg_draw.set(Some(pic));
             if let Some(node) = self.search_bg_node {
                 engine.invalidate_node_visual(node, false)?;
@@ -1856,12 +2078,7 @@ impl App {
             self.notify("当前没有可截取的视频画面");
             return;
         }
-        let info = sk::ImageInfo::new(
-            (w, h),
-            sk::ColorType::RGBA8888,
-            sk::AlphaType::Premul,
-            None,
-        );
+        let info = sk::ImageInfo::new((w, h), sk::ColorType::RGBA8888, sk::AlphaType::Premul, None);
         let row_bytes = info.min_row_bytes();
         let total = info.compute_byte_size(row_bytes);
         if total == 0 || total > 128 * 1024 * 1024 {
@@ -1889,8 +2106,9 @@ impl App {
                     sk::AlphaType::Premul,
                     None,
                 );
-                let img = sk::images::raster_from_data(&info, sk::Data::new_copy(&pixels), row_bytes)
-                    .ok_or_else(|| "无法读取视频画面，请重试".to_owned())?;
+                let img =
+                    sk::images::raster_from_data(&info, sk::Data::new_copy(&pixels), row_bytes)
+                        .ok_or_else(|| "无法读取视频画面，请重试".to_owned())?;
                 let png = img
                     .encode(None, sk::EncodedImageFormat::PNG, 100)
                     .ok_or_else(|| "截图编码失败，请重试".to_owned())?;
@@ -1916,6 +2134,7 @@ impl App {
         self.media.transition = None;
         self.outgoing = None;
         self.search_background = None;
+        self.leaving_search_bg = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.pending_search_soften = None;
@@ -1946,6 +2165,14 @@ impl App {
             self.media.poster = None;
         }
         self.images.evict_gpu_backed();
+        // Keep a raster cover poster ready so resuming from onPause shows the
+        // poster instead of a solid black frame until the first decoded video frame arrives.
+        if self.media.poster.is_none()
+            && !self.media.cover.is_empty()
+            && let Some(img) = self.images.request(&self.media.cover, false)
+        {
+            self.media.poster = Some(img);
+        }
         self.invalidate();
     }
 }
