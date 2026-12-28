@@ -305,7 +305,7 @@ impl Keyboard {
         }
         self.height = height.clamp(0., window.max(0.));
         if self.height > 0. {
-            self.last = self.height;
+            self.last = self.last.max(self.height);
         }
         self.height != prev
     }
@@ -332,6 +332,13 @@ mod tests {
         assert!(ime.update(320., 840., false));
         assert!(ime.update(0., 840., false));
         assert_eq!(ime.last, 320.);
+        // Continuous WindowInsetsAnimation open/close frames must never shrink
+        // `last` to a small intermediate closing inset before reaching 0.
+        for h in [40., 180., 390., 280., 120., 18., 0.] {
+            ime.update(h, 1138., false);
+        }
+        assert_eq!(ime.height, 0.);
+        assert_eq!(ime.last, 390.);
         ime.update(0., 390., true);
         assert_eq!(ime.last, 0.);
     }

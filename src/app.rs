@@ -622,7 +622,7 @@ pub struct App {
     clock_origin: Instant,
     clock_base_ns: Option<u64>,
     last_clock_ns: u64,
-    keyboard: crate::motion::Keyboard,
+    pub(crate) keyboard: crate::motion::Keyboard,
     last_tick: Instant,
     active_contact: Option<(u64, u64)>,
     pointer: Option<Pointer>,

@@ -184,21 +184,84 @@ struct Material {
     space: GlassSpace,
 }
 
-pub fn plate(ui: &mut Ui<'_>, r: Rect, lens: [f32; 4], light: bool) {
+pub fn plate(ui: &mut Ui<'_>, r: Rect, lens: [f32; 4], light: bool, alpha: Option<Slot<f32>>) {
     let (x, y, w, h) = (r.left, r.top, r.width(), r.height());
     if w < 2. || h < 2. {
         return;
     }
     let rad = w.min(h) * 0.5;
-    let (tier, _) = backdrop(ui, r, lens, light, None);
-    ui.rect(x, y, w, h, rad, tint(tier, light));
-    ui.border(
-        x + 0.5,
-        y + 0.5,
-        w - 1.,
-        h - 1.,
-        rad - 0.5,
-        Color::WHITE.with_a(if light { 202 } else { 110 }),
+    let Some(alpha) = alpha else {
+        let (tier, _) = backdrop(ui, r, lens, light, None);
+        ui.rect(x, y, w, h, rad, tint(tier, light));
+        ui.border(
+            x + 0.5,
+            y + 0.5,
+            w - 1.,
+            h - 1.,
+            rad - 0.5,
+            Color::WHITE.with_a(if light { 202 } else { 110 }),
+        );
+        return;
+    };
+    let envelope = Rect::from_wh(w, h).with_outset((4., 4.));
+    let Material {
+        tier,
+        filter,
+        space,
+        ..
+    } = material(ui, r, lens, light, None, envelope);
+    crate::controls::layer(ui, None, Some(alpha), false, |ui| {
+        crate::controls::theme_shadow(ui, [x, y, w, h], rad, false);
+    });
+    let s = space.0;
+    let mut rim = crate::scene::fill(Color::WHITE.with_a(if light { 202 } else { 110 }));
+    rim.set_stroke(true).set_stroke_width(s);
+    let rim_rect = sk::RRect::new_rect_xy(
+        Rect::from_xywh(0.5 * s, 0.5 * s, (w - 1.).max(0.) * s, (h - 1.).max(0.) * s),
+        (rad - 0.5).max(0.) * s,
+        (rad - 0.5).max(0.) * s,
+    );
+    let clip_node = ui.scene.add(
+        ui.engine,
+        ui.parent,
+        r,
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            transform: Prop::Static(space.transform(r, r)),
+            shape: shape(w * s, h * s, rad * s),
+            clip: lim_ui_core::ClipScope::Children,
+            ..Default::default()
+        },
+    );
+    ui.scene.add(
+        ui.engine,
+        clip_node,
+        Rect::from_wh(w, h),
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            shape: shape(w * s, h * s, rad * s),
+            clip: lim_ui_core::ClipScope::Content,
+            layer: Some(lim_ui_core::SaveLayerSpec {
+                opacity: Prop::Slot(alpha),
+                backdrop: filter,
+                backdrop_tile_mode: sk::TileMode::Clamp,
+                bounds: space.bounds(envelope),
+                ..Default::default()
+            }),
+            content: vec![
+                DrawOp::Shape {
+                    geometry: None,
+                    paint: Reactive::Static(crate::scene::fill(tint(tier, light))),
+                    bounds: BoundsPolicy::Auto,
+                },
+                DrawOp::Shape {
+                    geometry: Some(Reactive::Static(NodeShape::RRect(rim_rect))),
+                    paint: Reactive::Static(rim),
+                    bounds: BoundsPolicy::Auto,
+                },
+            ],
+            ..Default::default()
+        },
     );
 }
 

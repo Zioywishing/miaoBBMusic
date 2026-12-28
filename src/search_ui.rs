@@ -591,16 +591,29 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let input_w = rect.width().max(1.);
     ui.scene.search_rect = Some(rect);
     let cancel = Action::Run("ui.cancelSearch", Value::Null);
-    crate::controls::layer(
-        ui,
-        Some(ui.scene.search_chrome_shift),
-        Some(ui.scene.search_chrome_alpha),
-        true,
-        |ui| {
-            if idle {
-                crate::glass::plate(ui, trailing, [0.; 4], !ui.p.dark);
+    if idle {
+        // Keep the glass plate out of any enclosing SaveLayer so its GPU
+        // Backdrop samples the real blurred background instead of an empty
+        // offscreen layer, while still fading and scaling in lockstep.
+        crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
+            crate::glass::plate(
+                ui,
+                trailing,
+                [0.; 4],
+                !ui.p.dark,
+                Some(ui.scene.search_chrome_alpha),
+            );
+            crate::controls::layer(ui, None, Some(ui.scene.search_chrome_alpha), true, |ui| {
                 crate::components::icon_button(ui, trailing, "close", 20., ui.p.ink, cancel);
-            } else {
+            });
+        });
+    } else {
+        crate::controls::layer(
+            ui,
+            Some(ui.scene.search_chrome_shift),
+            Some(ui.scene.search_chrome_alpha),
+            true,
+            |ui| {
                 crate::components::icon_button(
                     ui,
                     leading.with_offset((-6., 0.)),
@@ -609,9 +622,9 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                     ui.p.ink,
                     cancel,
                 );
-            }
-        },
-    );
+            },
+        );
+    }
     ui.search_input(input_x, field_y, input_w, field_h);
     let mut bottom = field_y + field_h;
     crate::controls::layer(
