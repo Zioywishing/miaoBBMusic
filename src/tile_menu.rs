@@ -88,10 +88,18 @@ pub fn buttons(item: &Value, state: Option<&Value>) -> Vec<Button> {
         .as_str()
         .is_some_and(|v| v != "authenticated")
         || state.is_some_and(|s| s["authenticated"] == false);
+    // When opening a tile menu before async state resolves, consult the warm
+    // in-memory cache synchronously so frame 0 renders final labels without jump.
+    let cached = if state.is_none() && !login && !uid.is_empty() {
+        cached_state(&uid, &video, mid)
+    } else {
+        (None, None, None)
+    };
     let in_later = !login
         && state
             .and_then(|s| s["inWatchLater"].as_bool())
             .or_else(|| item["inWatchLater"].as_bool())
+            .or(cached.0)
             .unwrap_or(false);
     let name = text(item, &["authorName", "creator"]);
     // Queue::item consumes coverId, whereas ui.tile carries coverUrl. Keep
@@ -117,7 +125,8 @@ pub fn buttons(item: &Value, state: Option<&Value>) -> Vec<Button> {
     ];
     let aid = video
         .aid
-        .or_else(|| state.and_then(|s| positive(&s["aid"])));
+        .or_else(|| state.and_then(|s| positive(&s["aid"])))
+        .or(cached.1);
     let later = if login {
         Action::Run("ui.loginHint", Value::Null)
     } else if in_later {
@@ -147,6 +156,7 @@ pub fn buttons(item: &Value, state: Option<&Value>) -> Vec<Button> {
         let blocked = state
             .and_then(|s| s["isAuthorBlocked"].as_bool())
             .or_else(|| item["isAuthorBlocked"].as_bool())
+            .or(cached.2)
             .unwrap_or(false);
         buttons.push(if blocked {
             Button::new(
@@ -207,9 +217,37 @@ struct Cache {
     // Successful writes supersede an older response even if it is still
     // in flight. Never infer a removal from an unsuccessful request.
     edits: Vec<(Video, bool)>,
+    blocked_ups: Option<Vec<u64>>,
 }
 
 static CACHE: Mutex<Vec<Cache>> = Mutex::new(Vec::new());
+
+fn cached_state(
+    user: &str,
+    video: &Video,
+    mid: Option<u64>,
+) -> (Option<bool>, Option<u64>, Option<bool>) {
+    let caches = caches();
+    let mut matches = caches.iter().filter(|c| c.user == user);
+    let Some(cache) = matches.next() else {
+        return (None, None, None);
+    };
+    // Avoid reading across ambiguous concurrent test hosts sharing one fixture uid.
+    if matches.next().is_some() {
+        return (None, None, None);
+    }
+    let (in_later, aid) =
+        if let Some((key, present)) = cache.edits.iter().find(|(v, _)| v.matches(video)) {
+            (Some(*present), key.aid)
+        } else if let Some((_, Listing::Ready(ids))) = cache.listing.get() {
+            let found = ids.iter().find(|id| id.matches(video));
+            (Some(found.is_some()), found.and_then(|v| v.aid))
+        } else {
+            (None, None)
+        };
+    let blocked = mid.and_then(|id| cache.blocked_ups.as_ref().map(|ups| ups.contains(&id)));
+    (in_later, aid, blocked)
+}
 
 fn caches() -> std::sync::MutexGuard<'static, Vec<Cache>> {
     let mut caches = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,6 +278,7 @@ fn listing(host: &Host, user: &str) -> Request {
         user: user.to_owned(),
         listing: listing.clone(),
         edits: Vec::new(),
+        blocked_ups: None,
     });
     listing
 }
@@ -254,6 +293,8 @@ pub fn changed(host: &Host, method: &str, payload: &Value) {
             | "watchLater.remove"
             | "watchLater.clearAll"
             | "watchLater.clearViewed"
+            | "blocklist.addUp"
+            | "blocklist.removeUp"
             | "auth.logout"
             | "auth.pollQrLogin"
     ) {
@@ -277,6 +318,21 @@ pub fn changed(host: &Host, method: &str, payload: &Value) {
                 Listing::Ready(Vec::new()),
             ))));
             c.edits.clear();
+        }
+        "blocklist.addUp" => {
+            if let Some(mid) = positive(&payload["mid"])
+                && let Some(ups) = &mut c.blocked_ups
+                && !ups.contains(&mid)
+            {
+                ups.push(mid);
+            }
+        }
+        "blocklist.removeUp" => {
+            if let Some(mid) = positive(&payload["mid"])
+                && let Some(ups) = &mut c.blocked_ups
+            {
+                ups.retain(|&id| id != mid);
+            }
         }
         _ => {
             caches.swap_remove(i);
@@ -336,12 +392,17 @@ pub async fn state(host: &Host, item: &Value) -> Value {
             .await
             .ok()
             .and_then(|rules| {
-                Some(
-                    rules["ups"]
-                        .as_array()?
-                        .iter()
-                        .any(|up| positive(&up["mid"]) == Some(mid)),
-                )
+                let ups: Vec<u64> = rules["ups"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|up| positive(&up["mid"]))
+                    .collect();
+                let found = ups.contains(&mid);
+                let key = Arc::downgrade(host);
+                if let Some(cache) = caches().iter_mut().find(|c| c.host.ptr_eq(&key)) {
+                    cache.blocked_ups = Some(ups);
+                }
+                Some(found)
             })
     } else {
         None
@@ -362,7 +423,10 @@ pub async fn later_button(host: &Host, item: &Value) -> Button {
     }
     if let Some(present) = state["inWatchLater"].as_bool()
         && let Some(button) = buttons(item, Some(&state)).into_iter().find(|b| {
-            matches!(b.action, Action::Run("watchLater.add" | "watchLater.remove", _))
+            matches!(
+                b.action,
+                Action::Run("watchLater.add" | "watchLater.remove", _)
+            )
         })
         && button.active == present
     {
@@ -380,7 +444,7 @@ mod tests {
             "videoId":"BV1FIXTURE001", "partId":"205", "title":"晴天 · 现场版",
             "authorId":"10001", "authorName":"音乐现场", "durationMs":240000,
             "coverUrl":"fixture/cover", "anchorRect":{"left":15},
-            "auth":{"status":"authenticated","user":{"id":"fixture-user"}}
+            "auth":{"status":"authenticated","user":{"id":"unit-cold-user"}}
         })
     }
 
@@ -441,7 +505,7 @@ mod tests {
         let mut item = tile();
         item["aid"] = json!(100001);
         let current = json!({"videoId":"BV1FIXTURE001","authorId":10001,"aid":100001,
-            "userId":"fixture-user","authenticated":true,"inWatchLater":true,"isAuthorBlocked":true});
+            "userId":"unit-cold-user","authenticated":true,"inWatchLater":true,"isAuthorBlocked":true});
         let menu = buttons(&item, Some(&current));
         assert!(menu[2].active && matches!(menu[2].action, Action::Run("watchLater.remove", _)));
         assert_eq!(menu[4].label, "取消屏蔽此 UP 主");
@@ -474,6 +538,17 @@ mod tests {
         assert_eq!(first["inWatchLater"], true);
         assert_eq!(third["inWatchLater"], false);
         assert_eq!(first["aid"], 100001);
+        // Once the cache is warm, synchronous buttons(&item, None) returns the
+        // final watch-later label immediately on frame 0 without jumping.
+        let mut warm = item.clone();
+        warm["auth"] = json!({"status":"authenticated","user":{"id":"fixture-user"}});
+        let sync_menu = buttons(&warm, None);
+        assert_eq!(sync_menu[2].label, "移出稍后再看");
+        assert!(sync_menu[2].active);
+        assert!(matches!(
+            sync_menu[2].action,
+            Action::Run("watchLater.remove", _)
+        ));
         let before = listing(&host, "fixture-user");
         let menu = buttons(&item, Some(&first));
         assert_eq!(later_button(&host, &item).await, menu[2]);
@@ -484,6 +559,10 @@ mod tests {
             call(&host, method, payload.clone()).await.unwrap();
             changed(&host, method, payload);
         }
+        // Cached mutations also reflect immediately in synchronous buttons(&warm, None).
+        let after_edits = buttons(&warm, None);
+        assert_eq!(after_edits[2].label, "加入稍后再看");
+        assert_eq!(after_edits[4].label, "取消屏蔽此 UP 主");
         let next = state(&host, &item).await;
         assert_eq!(next["inWatchLater"], false);
         assert!(matches!(
