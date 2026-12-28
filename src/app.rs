@@ -1278,7 +1278,7 @@ impl App {
     }
     pub fn settled(&self) -> bool {
         !self.navigation.active()
-            && !self.scene.tab_line.motion.active()
+            && !self.scene.ui_motions_active()
             && !self.following.transition.active()
             && !self.discussion.tabs.active()
             && !self.discussion.panel.active()
@@ -1358,7 +1358,7 @@ impl App {
     }
     pub(crate) fn animated(&self) -> bool {
         let fast = self.navigation.active()
-            || self.scene.tab_line.motion.active()
+            || self.scene.ui_motions_active()
             || self.following.transition.active()
             || self.discussion.tabs.active()
             || self.discussion.panel.active()
@@ -1541,13 +1541,13 @@ impl App {
             .min(0.1);
         self.last_tick = sample;
         self.tick_async(engine, sample);
-        if self.scene.tab_line.motion.finish()
+        if self.scene.finish_ui_motions()
             | self.following.transition.finish()
             | self.discussion.tabs.finish()
             | self.discussion.panel.finish()
         {
             self.invalidate()
-        } else if self.scene.tab_line.motion.active()
+        } else if self.scene.ui_motions_active()
             || self.following.transition.active()
             || self.discussion.tabs.active()
             || self.discussion.panel.active()

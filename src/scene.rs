@@ -147,8 +147,15 @@ pub struct Scene {
     pub search_icon_shift: Slot<sk::Matrix>,
     pub search_text_shift: Slot<sk::Matrix>,
     pub search_body_shift: Slot<sk::Matrix>,
+    pub search_bg_alpha: Slot<f32>,
+    pub search_chrome_alpha: Slot<f32>,
+    pub search_chrome_shift: Slot<sk::Matrix>,
+    pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
     pub mini_shift: Slot<sk::Matrix>,
+    pub switches: crate::components::SwitchBank,
+    pub disclosures: crate::components::DisclosureBank,
+    pub menu_anchor: Option<(f32, f32)>,
     // Retained overlay slots replacing former post-replay naked Canvas draws.
     focus_rect: Slot<[f32; 4]>,
     focus_color: Slot<[f32; 4]>,
@@ -288,8 +295,15 @@ impl Scene {
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_bg_alpha: engine.create_slot(1.),
+            search_chrome_alpha: engine.create_slot(1.),
+            search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_body_alpha: engine.create_slot(1.),
             search_rect: None,
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
+            switches: Default::default(),
+            disclosures: Default::default(),
+            menu_anchor: None,
             focus_rect: engine.create_slot([0.; 4]),
             focus_color: engine.create_slot([0.; 4]),
             hover_more_shift: engine.create_slot(hidden_shift()),
@@ -613,7 +627,10 @@ impl Scene {
     pub fn clear(&mut self, engine: &mut UiEngine) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("Clear");
         self.clock.clear();
-        self.tab_line.remount();
+        self.tab_line.remount(engine)?;
+        self.switches.remount(engine)?;
+        self.disclosures.remount(engine)?;
+        self.menu_anchor = None;
         self.watch.clear();
         self.glass.reset();
         self.search_rect = None;
@@ -659,6 +676,8 @@ impl Scene {
         self.glass.teardown(engine)?;
         self.search_plate.teardown(engine)?;
         self.tab_line.teardown(engine)?;
+        self.switches.teardown(engine)?;
+        self.disclosures.teardown(engine)?;
         self.watch.teardown(engine)?;
         for slot in [
             self.bottom_shift,
@@ -666,13 +685,21 @@ impl Scene {
             self.search_icon_shift,
             self.search_text_shift,
             self.search_body_shift,
+            self.search_chrome_shift,
             self.mini_shift,
             self.hover_more_shift,
             self.pull_shift,
         ] {
             engine.destroy_slot(slot)?;
         }
-        engine.destroy_slot(self.occluded)?;
+        for slot in [
+            self.occluded,
+            self.search_bg_alpha,
+            self.search_chrome_alpha,
+            self.search_body_alpha,
+        ] {
+            engine.destroy_slot(slot)?;
+        }
         for slot in [
             self.focus_rect,
             self.focus_color,
@@ -682,6 +709,21 @@ impl Scene {
         ] {
             engine.destroy_slot(slot)?;
         }
+        Ok(())
+    }
+
+    pub fn ui_motions_active(&self) -> bool {
+        self.tab_line.active() || self.switches.active() || self.disclosures.active()
+    }
+
+    pub fn finish_ui_motions(&mut self) -> bool {
+        self.tab_line.finish() | self.switches.finish() | self.disclosures.finish()
+    }
+
+    pub fn sample_ui_motions(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        self.tab_line.sample(engine, reduced)?;
+        self.switches.sample(engine, reduced)?;
+        self.disclosures.sample(engine, reduced)?;
         Ok(())
     }
 

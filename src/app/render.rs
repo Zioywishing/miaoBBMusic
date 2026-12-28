@@ -1552,7 +1552,7 @@ impl App {
             }
         }
         self.navigation.sample(engine, &mut self.scene, w, self.safe)?;
-        self.scene.tab_line.motion.sample(engine, self.reduced)?;
+        self.scene.sample_ui_motions(engine, self.reduced)?;
         self.following.transition.sample(engine, self.reduced)?;
         self.discussion.tabs.sample(engine, self.reduced)?;
         self.discussion.panel.sample(engine, self.reduced)?;

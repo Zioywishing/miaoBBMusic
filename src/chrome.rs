@@ -193,32 +193,7 @@ fn shift(w: f32, safe: [f32; 4], shown: f32) -> sk::Matrix {
         (-(edge(w) + 84. + safe[3]) * off, 0.)
     })
 }
-pub(crate) use crate::motion::FrameClock;
-pub(crate) fn smooth(t: f32) -> f32 {
-    t * t * (3. - 2. * t)
-}
-
-// Shared timing curve for the 160 ms transition.
-pub(crate) fn ease(ms: f32) -> f32 {
-    if ms <= 0.0 {
-        return 0.0;
-    }
-    if ms >= 160.0 {
-        return 1.0;
-    }
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..16 {
-        let u = (low + high) * 0.5;
-        let x = 0.6 * u * (1.0 - u) + u * u * u;
-        if x < ms / 160.0 {
-            low = u;
-        } else {
-            high = u;
-        }
-    }
-    let u = (low + high) * 0.5;
-    3.0 * u * (1.0 - u) * (0.8 + 0.2 * u) + u * u * u
-}
+pub(crate) use crate::motion::{FrameClock, ease, smooth};
 fn brush(v: u32) -> sk::Paint {
     crate::scene::fill(Color::from(v))
 }

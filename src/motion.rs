@@ -1,9 +1,18 @@
-//! One presentation time for the entire retained frame. Business timers use
-//! wall-clock Instants and cannot change the time sampled by a sibling widget.
+//! One presentation time for the entire retained frame, unified motion tokens,
+//! and reusable retargetable transitions. Business timers use wall-clock
+//! Instants and cannot change the time sampled by a sibling widget.
 use std::{
     cell::Cell,
     time::{Duration, Instant},
 };
+
+/// Unified duration tiers (seconds) per `docs/motion-guidelines.md`.
+pub(crate) const MICRO: f32 = 0.120;
+pub(crate) const STANDARD: f32 = 0.160;
+pub(crate) const NAV: f32 = 0.240;
+pub(crate) const SEARCH: f32 = 0.280;
+pub(crate) const SPATIAL: f32 = 0.320;
+
 thread_local! {
     static PRESENT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -25,9 +34,101 @@ pub(crate) fn elapsed(start: &Instant) -> Duration {
     now().saturating_duration_since(*start)
 }
 
+/// Named easing curves shared by all native UI surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Curve {
+    Ease,
+    Smooth,
+    Cover,
+    Spring,
+    Back,
+}
+
+impl Curve {
+    pub(crate) fn eval(self, t: f32) -> f32 {
+        match self {
+            Curve::Ease => ease_unit(t),
+            Curve::Smooth => smooth(t),
+            Curve::Cover => cover(t),
+            Curve::Spring => spring(t),
+            Curve::Back => back(t),
+        }
+    }
+}
+
+pub(crate) fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// Standard deceleration `cubic-bezier(0.2, 0.8, 0.2, 1)` on normalized `t ∈ [0, 1]`.
+pub(crate) fn ease_unit(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..16 {
+        let u = (low + high) * 0.5;
+        let x = 0.6 * u * (1.0 - u) + u * u * u;
+        if x < t {
+            low = u;
+        } else {
+            high = u;
+        }
+    }
+    let u = (low + high) * 0.5;
+    3.0 * u * (1.0 - u) * (0.8 + 0.2 * u) + u * u * u
+}
+
+/// Convenience helper for `160 ms` standard timing curve (takes milliseconds).
+pub(crate) fn ease(ms: f32) -> f32 {
+    ease_unit(ms / 160.0)
+}
+
+/// Spatial trajectory `cubic-bezier(0.22, 1, 0.36, 1)` on normalized `t ∈ [0, 1]`.
+pub(crate) fn cover(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let cubic = |u: f32, a: f32, b: f32| {
+        let v = 1.0 - u;
+        3.0 * u * v * (v * a + u * b) + u * u * u
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..18 {
+        let u = (low + high) * 0.5;
+        if cubic(u, 0.22, 0.36) < t {
+            low = u;
+        } else {
+            high = u;
+        }
+    }
+    cubic((low + high) * 0.5, 1.0, 1.0)
+}
+
+/// Gentle overshoot spring settling at zero velocity.
+pub(crate) fn spring(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    let u = 1. - t;
+    1. - u * u * (1.78 * u - 0.78)
+}
+
+/// Ease-out back curve for emphasized center status badges.
+pub(crate) fn back(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    let u = t - 1.;
+    1. + 0.74 * (2.65 * u * u * u + 1.65 * u * u)
+}
+
 // Anchor short UI transitions at their first rendered frame. A slow GPU
 // upload or a keyboard relayout must not consume an entire animation.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(crate) struct FrameClock {
     last: Option<std::time::Instant>,
     progress: f32,
@@ -36,7 +137,7 @@ impl FrameClock {
     pub(crate) fn advance(&mut self, now: std::time::Instant, seconds: f32) -> f32 {
         if let Some(last) = self.last.replace(now) {
             let delta = now.saturating_duration_since(last).as_secs_f32().min(0.032);
-            self.progress = (self.progress + delta / seconds).min(1.);
+            self.progress = (self.progress + delta / seconds.max(f32::EPSILON)).min(1.);
         }
         self.progress
     }
@@ -45,6 +146,64 @@ impl FrameClock {
     }
     pub(crate) fn finished(&self) -> bool {
         self.progress >= 1.
+    }
+}
+
+/// Reusable retargetable scalar transition anchored at the first presented
+/// frame. Reversals always resume smoothly from the currently visible value.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ScalarMotion {
+    pub value: f32,
+    from: f32,
+    pub target: f32,
+    clock: FrameClock,
+}
+
+impl ScalarMotion {
+    pub(crate) fn at(value: f32) -> Self {
+        Self {
+            value,
+            from: value,
+            target: value,
+            clock: FrameClock::default(),
+        }
+    }
+    pub(crate) fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.from = value;
+        self.target = value;
+        self.clock = FrameClock::default();
+    }
+    pub(crate) fn to(&mut self, target: f32, reduced: bool) {
+        if reduced {
+            self.snap(target);
+        } else if (self.target - target).abs() > 1e-4 {
+            self.from = self.value;
+            self.target = target;
+            self.clock = FrameClock::default();
+        }
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.clock.running() || (self.value - self.target).abs() > 1e-4
+    }
+    pub(crate) fn step(&mut self, now: Instant, duration: f32, curve: Curve, reduced: bool) -> f32 {
+        if self.active() {
+            let t = self.clock.advance(now, duration);
+            if reduced || t >= 1. {
+                self.snap(self.target);
+            } else {
+                let p = curve.eval(t);
+                self.value = self.from + (self.target - self.from) * p;
+            }
+        }
+        self.value
+    }
+    pub(crate) fn finish(&mut self) -> bool {
+        if self.clock.finished() {
+            self.snap(self.target);
+            return true;
+        }
+        false
     }
 }
 
@@ -90,14 +249,16 @@ impl RectFlight {
     }
     // Android draws the editable in a separate view. Its layout can lead
     // the GL surface by a frame. Keep the IME active throughout the flight,
-    // and reveal the text once its baseline is inside the destination.
+    // and reveal the text smoothly once the field approaches its destination.
     #[cfg(any(test, target_os = "android"))]
     pub(crate) fn text_alpha(&self) -> f32 {
         let Some(dest) = self.target else { return 0. };
         let remaining = (self.current.center_y() - dest.center_y())
             .abs()
             .max((self.current.left - dest.left).abs());
-        crate::chrome::smooth((1. - remaining / 16.).clamp(0., 1.))
+        let geom = smooth((1. - remaining / 48.).clamp(0., 1.));
+        let timed = smooth(((self.last_progress - 0.35) / 0.55).clamp(0., 1.));
+        geom.max(timed)
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -111,8 +272,8 @@ impl RectFlight {
             self.from = self.current;
             self.start_progress = self.last_progress;
         }
-        let t = self.clock.advance(now, 0.28);
-        self.last_progress = t * (2. - t);
+        let t = self.clock.advance(now, SEARCH);
+        self.last_progress = cover(t);
         let p = if self.clock.finished() {
             1.
         } else {
@@ -182,5 +343,26 @@ mod tests {
             assert_eq!(now(), later);
         }
         assert_eq!(now(), at);
+    }
+    #[test]
+    fn scalar_motion_retargets_smoothly_and_honors_reduced_motion() {
+        let start = Instant::now();
+        let mut m = ScalarMotion::at(0.);
+        m.to(1., false);
+        assert_eq!(m.step(start, MICRO, Curve::Ease, false), 0.);
+        let mid = m.step(start + Duration::from_millis(30), MICRO, Curve::Ease, false);
+        assert!(mid > 0. && mid < 1.);
+        m.to(0., false);
+        assert_eq!(
+            m.step(start + Duration::from_millis(40), MICRO, Curve::Ease, false),
+            mid
+        );
+        let back_step = m.step(start + Duration::from_millis(60), MICRO, Curve::Ease, false);
+        assert!(back_step < mid);
+        assert_eq!(
+            m.step(start + Duration::from_millis(70), MICRO, Curve::Ease, true),
+            0.
+        );
+        assert!(!m.active());
     }
 }

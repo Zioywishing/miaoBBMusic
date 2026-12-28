@@ -1,6 +1,6 @@
 # UI 实现约束
 
-修改 UI 前阅读 [当前 UI 规范](docs/ui-guidelines.md)。
+修改 UI 或交互动效前阅读 [当前 UI 规范](docs/ui-guidelines.md) 与 [动效规范](docs/motion-guidelines.md)。
 
 当前客户端沿用 LIM `template/ts-signals`。在仓库根目录运行 `just check`，Android 构建使用 `just apk`。播放器全屏由原生宿主处理，动画使用统一运动参数。
 
