@@ -12,6 +12,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.graphics.Insets;
+import android.graphics.Region;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -183,7 +184,21 @@ public final class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackground(null);
 
-        editorOverlay = new FrameLayout(this);
+        editorOverlay = new FrameLayout(this) {
+            @Override
+            public boolean gatherTransparentRegion(Region region) {
+                if (region != null && getChildCount() > 0) {
+                    // LimEditText moves via setTranslationX/Y during search flight
+                    // and IME animations without triggering per-frame layout passes.
+                    // Clear SurfaceView's transparentRegionHint while an editor is
+                    // mounted so SurfaceFlinger never clips the translated editor
+                    // against a stale initial bounding rect.
+                    region.setEmpty();
+                    return true;
+                }
+                return super.gatherTransparentRegion(region);
+            }
+        };
         editorOverlay.setBackground(null);
         editorOverlay.setClipChildren(false);
 

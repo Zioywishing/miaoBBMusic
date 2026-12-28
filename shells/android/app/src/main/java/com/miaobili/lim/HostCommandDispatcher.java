@@ -329,6 +329,7 @@ final class HostCommandDispatcher {
                 glView.requestFocus();
             }
             editorOverlay.removeView(old);
+            editorOverlay.requestTransparentRegion(editorOverlay);
         }
         if (id == 0L) return;
 
@@ -350,6 +351,7 @@ final class HostCommandDispatcher {
                 });
             }
             editorOverlay.addView(editor, new FrameLayout.LayoutParams(width, height));
+            editorOverlay.requestTransparentRegion(editorOverlay);
         }
 
         LimEditText field = editor;
