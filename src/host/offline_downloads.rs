@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use miaobb_native_core::infrastructure::http::{ResettableClient, webpki_client_builder};
 use miaobb_native_core::infrastructure::media_gateway::{
-    permits_bilibili_cookie, permits_secure_media_url,
+    UPSTREAM_BOUNDED_CHUNK_BYTES, host_prefers_bounded_range, parse_content_range_header,
+    permits_bilibili_cookie, permits_secure_media_url, should_retry_bounded_range,
 };
 use miaobb_native_core::infrastructure::storage::sqlite::SqliteUserDataStore;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ORIGIN, RANGE, REFERER};
@@ -893,27 +894,48 @@ impl OfflineDownloadManager {
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
                 .unwrap_or("https://www.bilibili.com/");
-            let mut req = self
-                .http_client
-                .get(parsed.clone())
-                .header(REFERER, referer)
-                .header(ORIGIN, "https://www.bilibili.com");
-            if let Some(ref cookie) = stream.cookie_header
-                && permits_bilibili_cookie(&parsed)
-            {
-                req = req.header(reqwest::header::COOKIE, cookie.as_str());
-            }
-            if existing_len > 0 {
-                req = req.header(RANGE, format!("bytes={existing_len}-"));
-            }
+            let build_request = |range_header: String| {
+                let mut req = self
+                    .http_client
+                    .get(parsed.clone())
+                    .header(REFERER, referer)
+                    .header(ORIGIN, "https://www.bilibili.com")
+                    .header(RANGE, range_header);
+                if let Some(ref cookie) = stream.cookie_header
+                    && permits_bilibili_cookie(&parsed)
+                {
+                    req = req.header(reqwest::header::COOKIE, cookie.as_str());
+                }
+                req
+            };
 
-            let resp = match req.send().await {
+            let chunk_size = UPSTREAM_BOUNDED_CHUNK_BYTES;
+            let mut use_bounded = host_prefers_bounded_range(url);
+            let initial_range = if use_bounded {
+                format!("bytes={existing_len}-{}", existing_len + chunk_size - 1)
+            } else {
+                format!("bytes={existing_len}-")
+            };
+
+            let mut resp = match build_request(initial_range).send().await {
                 Ok(r) => r,
                 Err(err) => {
                     last_error = err.to_string();
                     continue;
                 }
             };
+            if !use_bounded && should_retry_bounded_range(resp.status()) {
+                use_bounded = true;
+                let bounded_range =
+                    format!("bytes={existing_len}-{}", existing_len + chunk_size - 1);
+                resp = match build_request(bounded_range).send().await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        last_error = err.to_string();
+                        continue;
+                    }
+                };
+            }
             let status = resp.status();
 
             // 416 Range Not Satisfiable: check if file is already fully downloaded!
@@ -934,7 +956,10 @@ impl OfflineDownloadManager {
                 continue;
             }
 
-            if matches!(status.as_u16(), 403 | 404 | 410 | 412) || status.is_server_error() {
+            if status.is_redirection()
+                || matches!(status.as_u16(), 403 | 404 | 410 | 412)
+                || status.is_server_error()
+            {
                 last_error = format!("HTTP {}", status.as_u16());
                 continue;
             }
@@ -943,69 +968,129 @@ impl OfflineDownloadManager {
                 continue;
             }
 
-            let (mut file, mut downloaded, total_expected) = if status
-                == reqwest::StatusCode::PARTIAL_CONTENT
-                && existing_len > 0
-            {
-                let total = resp
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range_total)
-                    .or_else(|| resp.content_length().map(|len| existing_len + len));
-                let f = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(part_path)
-                    .await
-                    .map_err(|e| DownloadStop::Failed(e.to_string()))?;
-                (f, existing_len, total)
-            } else {
-                // Server returned 200 OK (ignored Range) -> restart cleanly from byte 0
-                existing_len = 0;
-                let total = resp.headers().get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| resp.content_length());
-                let f = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(part_path)
-                    .await
-                    .map_err(|e| DownloadStop::Failed(e.to_string()))?;
-                (f, existing_len, total)
-            };
+            let parsed_cr = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_header);
 
-            on_progress(downloaded, total_expected);
-            let mut resp = resp;
-            let mut stream_ok = true;
-            loop {
-                if handle.cancel.load(Ordering::Acquire) {
-                    drop(file);
-                    return Err(DownloadStop::Cancelled);
-                }
-                if handle.pause.load(Ordering::Acquire) {
-                    let _ = file.flush().await;
-                    drop(file);
-                    return Err(DownloadStop::Paused);
-                }
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        file.write_all(&chunk)
+            let (mut file, mut downloaded, total_expected) =
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    let total = parsed_cr
+                        .and_then(|cr| cr.total)
+                        .or_else(|| {
+                            resp.headers()
+                                .get(CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_content_range_total)
+                        })
+                        .or_else(|| resp.content_length().map(|len| existing_len + len));
+                    if existing_len > 0 {
+                        let f = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(part_path)
                             .await
                             .map_err(|e| DownloadStop::Failed(e.to_string()))?;
-                        downloaded += chunk.len() as u64;
-                        on_progress(downloaded, total_expected);
+                        (f, existing_len, total)
+                    } else {
+                        let f = tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(part_path)
+                            .await
+                            .map_err(|e| DownloadStop::Failed(e.to_string()))?;
+                        (f, 0, total)
                     }
-                    Ok(None) => break,
+                } else {
+                    // Server returned 200 OK (ignored Range) -> restart cleanly from byte 0
+                    existing_len = 0;
+                    use_bounded = false;
+                    let total = resp
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| resp.content_length());
+                    let f = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(part_path)
+                        .await
+                        .map_err(|e| DownloadStop::Failed(e.to_string()))?;
+                    (f, existing_len, total)
+                };
+
+            on_progress(downloaded, total_expected);
+            let mut stream_ok = true;
+            loop {
+                loop {
+                    if handle.cancel.load(Ordering::Acquire) {
+                        drop(file);
+                        return Err(DownloadStop::Cancelled);
+                    }
+                    if handle.pause.load(Ordering::Acquire) {
+                        let _ = file.flush().await;
+                        drop(file);
+                        return Err(DownloadStop::Paused);
+                    }
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            file.write_all(&chunk)
+                                .await
+                                .map_err(|e| DownloadStop::Failed(e.to_string()))?;
+                            downloaded += chunk.len() as u64;
+                            on_progress(downloaded, total_expected);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            last_error = err.to_string();
+                            let _ = file.flush().await;
+                            stream_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !stream_ok {
+                    break;
+                }
+                let Some(total) = total_expected else {
+                    break;
+                };
+                if !use_bounded || downloaded >= total {
+                    break;
+                }
+                let next_end = downloaded.saturating_add(chunk_size - 1).min(total - 1);
+                let next_range = format!("bytes={downloaded}-{next_end}");
+                let next_resp = match build_request(next_range).send().await {
+                    Ok(r) => r,
                     Err(err) => {
                         last_error = err.to_string();
                         let _ = file.flush().await;
                         stream_ok = false;
                         break;
                     }
+                };
+                if next_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    last_error = format!("HTTP {}", next_resp.status().as_u16());
+                    let _ = file.flush().await;
+                    stream_ok = false;
+                    break;
                 }
+                let next_cr = next_resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_header);
+                if next_cr.is_none_or(|cr| cr.start != downloaded) {
+                    last_error = "unexpected continuation content-range".into();
+                    let _ = file.flush().await;
+                    stream_ok = false;
+                    break;
+                }
+                resp = next_resp;
             }
             if !stream_ok {
                 continue;
@@ -1370,5 +1455,76 @@ mod tests {
             seen_referer.lock().unwrap().as_str(),
             "https://www.bilibili.com/bangumi/play/ep216794"
         );
+    }
+
+    #[tokio::test]
+    async fn download_stream_recovers_from_overseas_cdn_403_via_bounded_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = b"OVERSEAS_AKAMAI_STREAM_PAYLOAD_OK".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    });
+                    // Reject missing or open-ended Range (`bytes=0-`), accept bounded `bytes=0-<end>`.
+                    let bounded = range.as_deref().and_then(|r| {
+                        let (s, e) = r.strip_prefix("bytes=")?.split_once('-')?;
+                        if s.is_empty() || e.is_empty() {
+                            return None;
+                        }
+                        let start: usize = s.parse().ok()?;
+                        let end: usize = e.parse().ok()?;
+                        Some((start, end.min(data.len() - 1)))
+                    });
+                    if let Some((start, end)) = bounded {
+                        let slice = &data[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = OfflineDownloadManager::new(dir.path()).unwrap();
+        mgr.allow_insecure_for_test = true;
+        let part_path = dir.path().join("overseas.part");
+        let final_path = dir.path().join("overseas.m4s");
+        let stream = crate::source::PlayableStream {
+            url: format!("http://{addr}/overseas.m4s"),
+            backup_urls: Vec::new(),
+            content_type: "video/mp4".into(),
+            cookie_header: None,
+            referer: None,
+            bytes: None,
+            quality: 80,
+        };
+        let handle = ActiveDownloadHandle::new();
+        let written = mgr
+            .download_stream_resumable(&stream, &part_path, &final_path, &handle, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     }
 }

@@ -17,7 +17,8 @@ use miaobb_native_core::infrastructure::bilibili::{
 };
 use miaobb_native_core::infrastructure::http::{ResettableClient, webpki_client_builder};
 use miaobb_native_core::infrastructure::media_gateway::{
-    permits_bilibili_cookie, permits_secure_media_url,
+    UPSTREAM_BOUNDED_CHUNK_BYTES, host_prefers_bounded_range, parse_content_range_header,
+    permits_bilibili_cookie, permits_secure_media_url, should_retry_bounded_range,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1036,7 +1037,8 @@ fn media_download_request(
     }
     let mut request = client
         .get(url)
-        .header("Referer", "https://www.bilibili.com/");
+        .header("Referer", "https://www.bilibili.com/")
+        .header("Origin", "https://www.bilibili.com");
     if let Some(session) = session
         && permits_bilibili_cookie(&parsed)
     {
@@ -1055,7 +1057,7 @@ impl BilibiliSource {
             client,
             download_client: ResettableClient::new(|| {
                 webpki_client_builder()
-                    .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
                     .connect_timeout(std::time::Duration::from_secs(10))
                     .read_timeout(std::time::Duration::from_secs(30))
                     .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -1462,23 +1464,11 @@ impl SourceAdapter for BilibiliSource {
             .max_by_key(|stream| (audio_quality_rank(stream.quality), u8::from(stream.codecs == "mp4a.40.2")))
             .ok_or(SourceError::PartNotFound)?;
         let session = self.session();
-        let mut response =
-            media_download_request(&self.download_client.current(), &stream.url, session.as_deref())?
-                .send()
-                .await?
-                .error_for_status()?;
-        let total = response.content_length();
-        let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
-        while let Some(chunk) = response.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            if observer
-                .as_ref()
-                .is_some_and(|callback| !callback(bytes.len() as u64, total))
-            {
-                return Err(SourceError::Cancelled);
-            }
-        }
-        Ok(bytes)
+        let urls = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
+        download_audio_bytes(&urls, observer, |url| {
+            media_download_request(&self.download_client.current(), url, session.as_deref())
+        })
+        .await
     }
 
     async fn download_audio_to(
@@ -2283,6 +2273,108 @@ impl SourceAdapter for BilibiliSource {
     }
 }
 
+async fn open_download_stream(
+    url: &str,
+    request: &impl Fn(&str) -> Result<reqwest::RequestBuilder, SourceError>,
+) -> Result<(reqwest::Response, bool, Option<u64>), SourceError> {
+    let chunk_size = UPSTREAM_BOUNDED_CHUNK_BYTES;
+    let mut use_bounded = host_prefers_bounded_range(url);
+    let initial_range = if use_bounded {
+        format!("bytes=0-{}", chunk_size - 1)
+    } else {
+        "bytes=0-".to_owned()
+    };
+    let mut response = request(url)?
+        .header(reqwest::header::RANGE, initial_range)
+        .send()
+        .await?;
+    if !use_bounded && should_retry_bounded_range(response.status()) {
+        use_bounded = true;
+        response = request(url)?
+            .header(reqwest::header::RANGE, format!("bytes=0-{}", chunk_size - 1))
+            .send()
+            .await?;
+    }
+    let response = response.error_for_status()?;
+    let total = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_header)
+            .and_then(|cr| cr.total)
+            .or_else(|| response.content_length())
+    } else {
+        use_bounded = false;
+        response.content_length()
+    };
+    Ok((response, use_bounded, total))
+}
+
+async fn download_audio_bytes(
+    urls: &[String],
+    observer: Option<DownloadObserver>,
+    request: impl Fn(&str) -> Result<reqwest::RequestBuilder, SourceError>,
+) -> Result<Vec<u8>, SourceError> {
+    let mut last = SourceError::PartNotFound;
+    for url in urls {
+        if observer.as_ref().is_some_and(|callback| !callback(0, None)) {
+            return Err(SourceError::Cancelled);
+        }
+        let attempt = async {
+            let (mut response, use_bounded, total) = open_download_stream(url, &request).await?;
+            let mut bytes = Vec::with_capacity(total.unwrap_or_default().min(32 * 1024 * 1024) as usize);
+            let chunk_size = UPSTREAM_BOUNDED_CHUNK_BYTES;
+            loop {
+                while let Some(chunk) = response.chunk().await? {
+                    bytes.extend_from_slice(&chunk);
+                    if observer
+                        .as_ref()
+                        .is_some_and(|callback| !callback(bytes.len() as u64, total))
+                    {
+                        return Err(SourceError::Cancelled);
+                    }
+                }
+                let downloaded = bytes.len() as u64;
+                let Some(expected) = total else {
+                    break;
+                };
+                if !use_bounded || downloaded >= expected {
+                    break;
+                }
+                let next_end = downloaded.saturating_add(chunk_size - 1).min(expected - 1);
+                let next_resp = request(url)?
+                    .header(reqwest::header::RANGE, format!("bytes={downloaded}-{next_end}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                if next_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(SourceError::Io(std::io::Error::other(
+                        "unexpected non-206 continuation response",
+                    )));
+                }
+                response = next_resp;
+            }
+            if total.is_some_and(|expected| expected != bytes.len() as u64) {
+                return Err(SourceError::Io(std::io::Error::other(
+                    "incomplete source download",
+                )));
+            }
+            if bytes.is_empty() {
+                return Err(SourceError::Io(std::io::Error::other("empty source audio")));
+            }
+            Ok(bytes)
+        }
+        .await;
+        match attempt {
+            Ok(bytes) => return Ok(bytes),
+            Err(SourceError::Cancelled) => return Err(SourceError::Cancelled),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 // A failed CDN must not discard an otherwise valid media request. Each
 // attempt uses a fresh file; cancellation never advances to a backup download.
 async fn download_audio_urls(
@@ -2297,8 +2389,13 @@ async fn download_audio_urls(
             return Err(SourceError::Cancelled);
         }
         let attempt = async {
-            let response = request(url)?.send().await?.error_for_status()?;
-            download_response_to(response, path, observer.clone()).await
+            let (response, use_bounded, total) = open_download_stream(url, &request).await?;
+            if use_bounded {
+                download_chunked_response_to(response, url, total, path, observer.clone(), &request)
+                    .await
+            } else {
+                download_response_to(response, path, observer.clone()).await
+            }
         }
         .await;
         match attempt {
@@ -2308,6 +2405,91 @@ async fn download_audio_urls(
         }
     }
     Err(last)
+}
+
+async fn download_chunked_response_to(
+    mut response: reqwest::Response,
+    url: &str,
+    total: Option<u64>,
+    path: &Path,
+    observer: Option<DownloadObserver>,
+    request: &impl Fn(&str) -> Result<reqwest::RequestBuilder, SourceError>,
+) -> Result<u64, SourceError> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    let chunk_size = UPSTREAM_BOUNDED_CHUNK_BYTES;
+    let result = async {
+        let mut downloaded = 0_u64;
+        let mut cancellation_check = tokio::time::interval(std::time::Duration::from_millis(200));
+        loop {
+            loop {
+                let next = response.chunk();
+                tokio::pin!(next);
+                let chunk = loop {
+                    tokio::select! {
+                        value = &mut next => break value?,
+                        _ = cancellation_check.tick() => {
+                            if observer.as_ref().is_some_and(|callback| !callback(downloaded, total)) {
+                                return Err(SourceError::Cancelled);
+                            }
+                        }
+                    }
+                };
+                let Some(chunk) = chunk else { break; };
+                if observer
+                    .as_ref()
+                    .is_some_and(|callback| !callback(downloaded, total))
+                {
+                    return Err(SourceError::Cancelled);
+                }
+                file.write_all(&chunk).await?;
+                downloaded += chunk.len() as u64;
+            }
+            let Some(expected) = total else {
+                break;
+            };
+            if downloaded >= expected {
+                break;
+            }
+            let next_end = downloaded.saturating_add(chunk_size - 1).min(expected - 1);
+            let next_resp = request(url)?
+                .header(reqwest::header::RANGE, format!("bytes={downloaded}-{next_end}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            if next_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(SourceError::Io(std::io::Error::other(
+                    "unexpected non-206 continuation response",
+                )));
+            }
+            response = next_resp;
+        }
+        if total.is_some_and(|expected| expected != downloaded) {
+            return Err(SourceError::Io(std::io::Error::other(
+                "incomplete source download",
+            )));
+        }
+        if downloaded == 0 {
+            return Err(SourceError::Io(std::io::Error::other("empty source audio")));
+        }
+        if observer
+            .as_ref()
+            .is_some_and(|callback| !callback(downloaded, total))
+        {
+            return Err(SourceError::Cancelled);
+        }
+        file.sync_all().await?;
+        Ok(downloaded)
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
 }
 
 async fn download_response_to(
@@ -2940,5 +3122,68 @@ mod tests {
                 "https://cn-gdgz-ct-01-01.bcache.bilivideo.com/video.m4s",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn audio_download_recovers_from_overseas_cdn_403_via_bounded_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload = b"BOUNDED_AUDIO_OK_1234567890".to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    });
+                    let bounded = range.as_deref().and_then(|r| {
+                        let (s, e) = r.strip_prefix("bytes=")?.split_once('-')?;
+                        if s.is_empty() || e.is_empty() {
+                            return None;
+                        }
+                        let start: usize = s.parse().ok()?;
+                        let end: usize = e.parse().ok()?;
+                        Some((start, end.min(data.len() - 1)))
+                    });
+                    if let Some((start, end)) = bounded {
+                        let slice = &data[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let urls = vec![format!("http://{addr}/audio.m4s")];
+        let bytes = super::download_audio_bytes(&urls, None, |url| Ok(reqwest::Client::new().get(url)))
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.m4s");
+        let len = super::download_audio_urls(&urls, &path, None, |url| {
+            Ok(reqwest::Client::new().get(url))
+        })
+        .await
+        .unwrap();
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }
