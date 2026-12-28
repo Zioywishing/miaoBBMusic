@@ -449,7 +449,8 @@ async fn sprint10_diagnostics_summary_is_strictly_allowlisted_with_zero_secret_o
         .dispatch("diagnostics.summary", json!({}))
         .await
         .unwrap();
-    assert_eq!(summary["appName"], "MiaoBili");
+    let expected_name = if cfg!(debug_assertions) { "bilimili test" } else { "bilimili" };
+    assert_eq!(summary["appName"], expected_name);
     assert_eq!(summary["appVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(summary["platform"], "desktop");
     assert!(!summary["arch"].as_str().unwrap().is_empty());

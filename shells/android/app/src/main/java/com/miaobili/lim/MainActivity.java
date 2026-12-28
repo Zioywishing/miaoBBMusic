@@ -374,7 +374,7 @@ public final class MainActivity extends Activity {
         try {
             ClipboardManager manager = getSystemService(ClipboardManager.class);
             if (manager != null) {
-                manager.setPrimaryClip(ClipData.newPlainText("MiaoBili", text));
+                manager.setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), text));
             }
         } catch (RuntimeException failure) {
             Log.w("MiaoBiliLIM", "Clipboard write failed", failure);
@@ -542,7 +542,7 @@ public final class MainActivity extends Activity {
         setCanBack(false);
         if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this)
-                .setMessage("无法加载 MiaoBili 界面。")
+                .setMessage("无法加载 " + getString(R.string.app_name) + " 界面。")
                 .setPositiveButton("重试", (dialog, which) -> recreate())
                 .setNegativeButton("退出", (dialog, which) -> finish())
                 .setOnCancelListener(dialog -> finish())

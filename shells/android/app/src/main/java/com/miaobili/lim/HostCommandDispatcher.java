@@ -524,8 +524,10 @@ final class HostCommandDispatcher {
             artworkCoverUrl = cover;
             artworkBitmap = null;
         }
+        String appName = activity.getString(R.string.app_name);
         PendingSession session = new PendingSession(
-                title, artist, cover, positionMs, SystemClock.elapsedRealtime(),
+                title.isEmpty() ? appName : title, artist.isEmpty() ? appName : artist,
+                cover, positionMs, SystemClock.elapsedRealtime(),
                 durationMs, speed, playing, loading, live, canPrev, canNext);
         lastSession = session;
         LimPlaybackService.sync(glView, session.toServiceState(artworkBitmap));

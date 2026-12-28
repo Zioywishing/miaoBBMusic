@@ -30,7 +30,7 @@ use winit::{
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey as WinitPhysical},
-    window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowId, WindowLevel},
+    window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Theme, Window, WindowId, WindowLevel},
 };
 
 use crate::{
@@ -46,17 +46,48 @@ const PIP_MARGIN: f64 = 24.;
 #[derive(Debug, Clone, Copy)]
 struct WinitWake;
 
+fn window_icon(test_branding: bool) -> Result<Icon> {
+    use resvg::{tiny_skia, usvg};
+
+    const SIZE: u32 = 128;
+    let svg: &[u8] = if test_branding {
+        include_bytes!("../assets/brand/miaobbmusic-test-icon.svg")
+    } else {
+        include_bytes!("../assets/brand/miaobbmusic-app-icon.svg")
+    };
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default())?;
+    let scale = SIZE as f32 / tree.size().width();
+    let mut pixmap = tiny_skia::Pixmap::new(SIZE, SIZE).context("allocate window icon")?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // Winit takes straight RGBA, while tiny-skia stores premultiplied pixels.
+    let rgba = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let c = pixel.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
+}
+
 pub fn run(options: LaunchOptions) -> Result<()> {
     let events = EventLoop::<WinitWake>::with_user_event()
         .build()
         .context("open the desktop display")?;
     let proxy = events.create_proxy();
     let platform = Box::new(DesktopPlatform::new(&options.data_dir));
+    let fixture = options.fixture;
     let mut opts = options;
     opts.raster_color_type = Some(ColorType::N32);
     opts.renderer_is_gpu = false;
     let host_app = MiaoBiliHostApp::new(opts, platform);
     let mut runner = WinitHostRunner {
+        fixture,
         viewport: ViewportId(0),
         driver: HostDriver::new(ViewportId(0), host_app),
         pump: FramePump::new(),
@@ -357,6 +388,7 @@ fn remap_ime_connection(ev: ImeEvent, connection: ImeConnectionId) -> ImeEvent {
 }
 
 struct WinitHostRunner {
+    fixture: bool,
     viewport: ViewportId,
     driver: HostDriver<MiaoBiliHostApp>,
     pump: FramePump,
@@ -392,7 +424,13 @@ impl ApplicationHandler<WinitWake> for WinitHostRunner {
         let on_wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = proxy.send_event(WinitWake);
         });
-        match WinitView::open(events, self.viewport, &mut self.driver, on_wakeup) {
+        match WinitView::open(
+            events,
+            self.fixture,
+            self.viewport,
+            &mut self.driver,
+            on_wakeup,
+        ) {
             Ok(view) => {
                 self.pump.on_surface_reset();
                 self.view = Some(view);
@@ -689,6 +727,7 @@ struct WinitView {
 impl WinitView {
     fn open(
         events: &ActiveEventLoop,
+        fixture: bool,
         viewport: ViewportId,
         driver: &mut HostDriver<MiaoBiliHostApp>,
         on_wakeup: Arc<dyn Fn() + Send + Sync>,
@@ -703,7 +742,8 @@ impl WinitView {
             initial.height = initial.height.min(screen.height * 0.9);
         }
         let attributes = Window::default_attributes()
-            .with_title("MiaoBili")
+            .with_title(miaobb_native_host::app_name(fixture))
+            .with_window_icon(Some(window_icon(miaobb_native_host::test_branding(fixture))?))
             .with_inner_size(initial)
             .with_min_inner_size(WINDOW_MIN);
         let window = Rc::new(
@@ -1499,6 +1539,12 @@ fn to_xrgb(pixels: &mut [u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_launcher_svgs_render_as_window_icons() {
+        window_icon(false).unwrap();
+        window_icon(true).unwrap();
+    }
 
     #[test]
     fn pip_uses_logical_margins_on_scaled_secondary_monitor() {

@@ -36,8 +36,8 @@ public final class LimPlaybackService extends Service {
 
         State(String title, String artist, long position, long duration, float speed, boolean playing,
               boolean loading, boolean live, boolean previous, boolean next, Bitmap cover) {
-            this.title = title.isEmpty() ? "MiaoBili" : title;
-            this.artist = artist.isEmpty() ? "MiaoBili" : artist;
+            this.title = title;
+            this.artist = artist;
             this.position = position;
             this.duration = duration;
             this.speed = speed;
