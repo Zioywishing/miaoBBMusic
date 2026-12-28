@@ -484,9 +484,30 @@ impl NavigationBar {
         let shown = self
             .visibility
             .step(now, DURATION * 1.5, Curve::Smooth, self.reduced);
-        let Some(m) = &self.mount else { return Ok(()) };
+        let Some(m) = &self.mount else {
+            engine.set_slot(scene.mini_shift, Matrix::new_identity())?;
+            return Ok(());
+        };
         let base = m.key.dock;
         let e = engine;
+        // Continuously slide the phone mini-player in lockstep with the bottom
+        // navigation bar visibility (0..1) so it never teleports 72 dp on swap.
+        let mini_shift = if base.phone {
+            let lift = base.track.height() + 12.;
+            let dy = if self.enabled {
+                lift * (1. - shown)
+            } else {
+                -lift * shown
+            };
+            if dy.abs() > 1e-4 {
+                Matrix::translate((0., dy))
+            } else {
+                Matrix::new_identity()
+            }
+        } else {
+            Matrix::new_identity()
+        };
+        e.set_slot(scene.mini_shift, mini_shift)?;
         let hidden = Matrix::translate((-32768., 0.));
         if shown <= 0. {
             e.set_slot(scene.bottom_shift, hidden)?;
@@ -575,6 +596,11 @@ impl NavigationBar {
     #[cfg(test)]
     pub fn liquid_count(&self) -> usize {
         self.materials.liquid_count()
+    }
+
+    #[cfg(test)]
+    pub fn visibility_value(&self) -> f32 {
+        self.visibility.value
     }
 }
 

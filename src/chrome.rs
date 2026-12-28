@@ -36,11 +36,7 @@ fn inset(settings: &Value, key: &str) -> f32 {
 pub fn metrics(_: f32, _: f32, route: &Route, settings: &Value) -> (f32, f32) {
     let stage = matches!(route.name, "player" | "detail")
         || route.name == "live" && !route.params["roomId"].is_null();
-    if settings["immersive"] == true
-        || stage
-        || primary(route)
-        || matches!(route.name, "search" | "plugin" | "plugins")
-    {
+    if settings["immersive"] == true || stage || primary(route) || route.name == "search" {
         (0., 0.)
     } else {
         (52., 0.)
@@ -324,28 +320,38 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
             1,
         );
     }
-    if primary(ui.route) && ui.settings["sessionExpired"] == true {
-        let w = (ui.w - 32.).clamp(1., 400.);
-        let x = (ui.w - w) * 0.5;
-        ui.rect(x, top + 8., w, 48., 24., ui.p.surface);
-        ui.text(
-            "登录已过期，点此重新登录",
-            x + 16.,
-            top + 21.,
-            w - 64.,
-            14.,
-            false,
-            ui.p.ink,
-            1,
-        );
-        ui.hit(x, top + 8., w - 48., 48., Action::Go(Route::root("login")));
-        ui.icon("close", x + w - 32., top + 24., 16., ui.p.muted);
-        ui.hit(
-            x + w - 48.,
-            top + 8.,
-            48.,
-            48.,
-            Action::Run("ui.dismissSessionExpired", Value::Null),
+    let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;
+    ui.scene.sync_session_banner(expired);
+    if primary(ui.route) && (expired || ui.scene.session_banner_visible()) {
+        crate::controls::layer(
+            ui,
+            Some(ui.scene.session_shift),
+            Some(ui.scene.session_alpha),
+            expired,
+            |ui| {
+                let w = (ui.w - 32.).clamp(1., 400.);
+                let x = (ui.w - w) * 0.5;
+                ui.rect(x, top + 8., w, 48., 24., ui.p.surface);
+                ui.text(
+                    "登录已过期，点此重新登录",
+                    x + 16.,
+                    top + 21.,
+                    w - 64.,
+                    14.,
+                    false,
+                    ui.p.ink,
+                    1,
+                );
+                ui.hit(x, top + 8., w - 48., 48., Action::Go(Route::root("login")));
+                ui.icon("close", x + w - 32., top + 24., 16., ui.p.muted);
+                ui.hit(
+                    x + w - 48.,
+                    top + 8.,
+                    48.,
+                    48.,
+                    Action::Run("ui.dismissSessionExpired", Value::Null),
+                );
+            },
         );
     }
 }

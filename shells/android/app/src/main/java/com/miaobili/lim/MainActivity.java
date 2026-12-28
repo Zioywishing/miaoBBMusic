@@ -26,12 +26,14 @@ import android.view.Surface;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
 
@@ -40,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -64,6 +67,7 @@ public final class MainActivity extends Activity {
 
     private OnBackInvokedCallback backCallback;
     private boolean keyboardVisible;
+    private boolean imeAnimating;
     private boolean playerFullscreen;
     private boolean keepScreenOnWanted;
     private boolean traceFrames;
@@ -280,49 +284,45 @@ public final class MainActivity extends Activity {
 
         // Keep canvas edge-to-edge; report logical dp safe area and IME occlusion to Rust.
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            int left = 0, top = 0, right = 0, bottom = 0, ime;
-            if (Build.VERSION.SDK_INT >= 30) {
-                Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
-                Insets gestures = insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures());
-                left = Math.max(cutout.left, gestures.left);
-                // In immersive mode the status-bar swipe strip remains reserved for gestures
-                // even on displays with no cutout; only avoid the physical cutout at the top.
-                top = cutout.top;
-                right = Math.max(cutout.right, gestures.right);
-                bottom = Math.max(cutout.bottom, gestures.bottom);
-                ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            } else {
-                int visible = insets.getSystemWindowInsetBottom();
-                ime = visible > insets.getStableInsetBottom() ? visible : 0;
-                if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
-                    DisplayCutout cutout = insets.getDisplayCutout();
-                    left = cutout.getSafeInsetLeft();
-                    top = cutout.getSafeInsetTop();
-                    right = cutout.getSafeInsetRight();
-                    bottom = cutout.getSafeInsetBottom();
-                }
-                if (Build.VERSION.SDK_INT >= 29) {
-                    Insets gestures = insets.getMandatorySystemGestureInsets();
-                    left = Math.max(left, gestures.left);
-                    right = Math.max(right, gestures.right);
-                    bottom = Math.max(bottom, gestures.bottom);
-                }
-            }
-            float dpr = getResources().getDisplayMetrics().density;
-            if (dpr <= 0f || !Float.isFinite(dpr)) dpr = 1f;
-            glView.updateInsets(top / dpr, right / dpr, bottom / dpr, left / dpr, ime / dpr);
-            dispatcher.setKeyboardInsetPx(ime);
-            if (keyboardVisible != (ime > 0)) {
-                keyboardVisible = ime > 0;
-                mainHandler.removeCallbacks(restoreBars);
-                if (!keyboardVisible) {
-                    dispatcher.onKeyboardHidden();
-                    // Android prevents changing bar visibility immediately after IME dismissal.
-                    mainHandler.postDelayed(restoreBars, 1100L);
-                }
-            }
+            applyWindowInsets(insets, false);
             return insets;
         });
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                    WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                @Override
+                public void onPrepare(@NonNull WindowInsetsAnimation animation) {
+                    if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                        imeAnimating = true;
+                    }
+                }
+
+                @NonNull
+                @Override
+                public WindowInsets onProgress(
+                        @NonNull WindowInsets insets,
+                        @NonNull List<WindowInsetsAnimation> runningAnimations) {
+                    applyWindowInsets(insets, true);
+                    return insets;
+                }
+
+                @Override
+                public void onEnd(@NonNull WindowInsetsAnimation animation) {
+                    if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                        imeAnimating = false;
+                        if (!closed && root != null) {
+                            WindowInsets current = root.getRootWindowInsets();
+                            if (current != null) {
+                                applyWindowInsets(current, false);
+                            }
+                        }
+                        if (!keyboardVisible && !paused && !closed) {
+                            immersive();
+                        }
+                    }
+                }
+            });
+        }
 
         // Root FrameLayout has strictly two children:
         // Child 0: LimGlView (GLSurfaceView, default Z = -2, PixelFormat.OPAQUE)
@@ -337,6 +337,59 @@ public final class MainActivity extends Activity {
         glView.requestFocus();
         immersive();
         root.requestApplyInsets();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyWindowInsets(WindowInsets insets, boolean fromAnimation) {
+        if (closed || glView == null || dispatcher == null) return;
+        int left = 0, top = 0, right = 0, bottom = 0, ime;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+            Insets gestures = insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures());
+            left = Math.max(cutout.left, gestures.left);
+            // In immersive mode the status-bar swipe strip remains reserved for gestures
+            // even on displays with no cutout; only avoid the physical cutout at the top.
+            top = cutout.top;
+            right = Math.max(cutout.right, gestures.right);
+            bottom = Math.max(cutout.bottom, gestures.bottom);
+            ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        } else {
+            int visible = insets.getSystemWindowInsetBottom();
+            ime = visible > insets.getStableInsetBottom() ? visible : 0;
+            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                left = cutout.getSafeInsetLeft();
+                top = cutout.getSafeInsetTop();
+                right = cutout.getSafeInsetRight();
+                bottom = cutout.getSafeInsetBottom();
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                Insets gestures = insets.getMandatorySystemGestureInsets();
+                left = Math.max(left, gestures.left);
+                right = Math.max(right, gestures.right);
+                bottom = Math.max(bottom, gestures.bottom);
+            }
+        }
+        float dpr = getResources().getDisplayMetrics().density;
+        if (dpr <= 0f || !Float.isFinite(dpr)) dpr = 1f;
+        if (fromAnimation) {
+            glView.updateImeInset(ime / dpr);
+            dispatcher.setKeyboardInsetPx(ime);
+        } else if (imeAnimating) {
+            glView.updateSafeArea(top / dpr, right / dpr, bottom / dpr, left / dpr);
+        } else {
+            glView.updateInsets(top / dpr, right / dpr, bottom / dpr, left / dpr, ime / dpr);
+            dispatcher.setKeyboardInsetPx(ime);
+        }
+        if (!fromAnimation && keyboardVisible != (ime > 0)) {
+            keyboardVisible = ime > 0;
+            mainHandler.removeCallbacks(restoreBars);
+            if (!keyboardVisible) {
+                dispatcher.onKeyboardHidden();
+                immersive();
+                mainHandler.postDelayed(restoreBars, 160L);
+            }
+        }
     }
 
     private String prepareDataDirectory(boolean fixtures) {
@@ -669,10 +722,10 @@ public final class MainActivity extends Activity {
         pushSettingsAndRefreshRate();
         if (glView != null) {
             glView.setKeepScreenOn(keepScreenOnWanted);
+            glView.onResume();
         }
-        if (player != null) player.onResume();
         if (vsyncClock != null) vsyncClock.start();
-        if (glView != null) glView.onResume();
+        if (player != null) player.onResume();
         if (extensions != null) extensions.onResume();
         reportImageMemory(0);
     }

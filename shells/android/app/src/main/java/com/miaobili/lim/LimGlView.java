@@ -13,6 +13,7 @@ import android.view.ViewConfiguration;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.microedition.khronos.egl.EGLConfig;
@@ -100,6 +101,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     // Shared display/inset metrics read by GL thread on onSurfaceChanged, updated on UI thread.
     private final Object metricsLock = new Object();
+    private final AtomicBoolean pendingInsetFlush = new AtomicBoolean(false);
     private float cachedDpr = 1f;
     private boolean cachedDark;
     private boolean cachedReduced;
@@ -204,12 +206,56 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             cachedPadLeft = padLeft;
             cachedImeBottom = imeBottom;
         }
+        scheduleInsetFlush(false);
+    }
+
+    void updateSafeArea(float padTop, float padRight, float padBottom, float padLeft) {
+        synchronized (metricsLock) {
+            if (cachedPadTop == padTop && cachedPadRight == padRight
+                    && cachedPadBottom == padBottom && cachedPadLeft == padLeft) {
+                return;
+            }
+            cachedPadTop = padTop;
+            cachedPadRight = padRight;
+            cachedPadBottom = padBottom;
+            cachedPadLeft = padLeft;
+        }
+        scheduleInsetFlush(false);
+    }
+
+    void updateImeInset(float imeBottom) {
+        synchronized (metricsLock) {
+            if (Math.abs(cachedImeBottom - imeBottom) < 0.25f) {
+                return;
+            }
+            cachedImeBottom = imeBottom;
+        }
+        scheduleInsetFlush(true);
+    }
+
+    private void scheduleInsetFlush(boolean animateFrame) {
         if (closed) return;
+        if (!pendingInsetFlush.compareAndSet(false, true)) return;
         queueEvent(() -> {
+            pendingInsetFlush.set(false);
             if (closed || !nativeInitialized || !surfaceReady) return;
+            float padTop, padRight, padBottom, padLeft, imeBottom;
+            synchronized (metricsLock) {
+                padTop = cachedPadTop;
+                padRight = cachedPadRight;
+                padBottom = cachedPadBottom;
+                padLeft = cachedPadLeft;
+                imeBottom = cachedImeBottom;
+            }
             try {
                 nativeSetInsets(padTop, padRight, padBottom, padLeft, imeBottom);
-                if (running) requestRender();
+                if (running) {
+                    if (animateFrame) {
+                        vsyncClock.requestAnimationFrame();
+                    } else {
+                        requestRender();
+                    }
+                }
             } catch (RuntimeException failure) {
                 reportFailure(failure);
             }
@@ -446,6 +492,9 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (closed) return;
         running = true;
         super.onResume();
+        if (surfaceReady) {
+            requestRender();
+        }
     }
 
     /**
