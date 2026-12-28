@@ -62,6 +62,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeExtensionReply(long seq, String method, String json, String error);
     static native long nativeDocumentResult(long requestId, String pathOrNull, String errorOrNull);
     static native void nativeImageMemory(int pressure);
+    static native long nativeNetworkChanged(boolean available, boolean unmetered);
 
     // 6. Fixtures 专用只读检查（仅 --features fixtures 编译；在 GL 线程调用）
     static native String nativeFixtureSnapshot();
@@ -405,6 +406,21 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             if (closed || !nativeInitialized) return;
             try {
                 nativeImageMemory(pressure);
+            } catch (RuntimeException failure) {
+                reportFailure(failure);
+            }
+        });
+    }
+
+    void sendNetworkChanged(boolean available, boolean unmetered) {
+        if (closed) return;
+        queueEvent(() -> {
+            if (closed) return;
+            ensureNativeInitializedOnGl();
+            if (!nativeInitialized) return;
+            try {
+                long status = nativeNetworkChanged(available, unmetered);
+                applyStatus(status, false);
             } catch (RuntimeException failure) {
                 reportFailure(failure);
             }

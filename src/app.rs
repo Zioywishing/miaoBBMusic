@@ -1151,6 +1151,10 @@ impl App {
                 self.images.set_pressure(pressure);
                 false
             }
+            PlatformEvent::NetworkChanged {
+                available,
+                unmetered,
+            } => self.on_network_changed(available, unmetered),
         }
     }
 

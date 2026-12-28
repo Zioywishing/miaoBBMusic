@@ -3,6 +3,8 @@ use std::path::{Path as FilePath, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::body::{Body, HttpBody};
 use axum::extract::{Path, State};
@@ -16,10 +18,10 @@ use axum::routing::get;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use crate::infrastructure::http::webpki_client_builder;
+use crate::infrastructure::http::{ResettableClient, webpki_client_builder};
 
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 const LIVE_HLS_MAX_SESSIONS: usize = 64;
@@ -245,7 +247,8 @@ pub struct NativeMediaGateway {
     listener: Mutex<Option<TcpListener>>,
     registry: RwLock<MediaRegistry>,
     live_hls: RwLock<LiveHlsRegistry>,
-    remote_client: reqwest::Client,
+    remote_client: ResettableClient,
+    network_generation: watch::Sender<u64>,
 }
 
 impl NativeMediaGateway {
@@ -258,24 +261,40 @@ impl NativeMediaGateway {
     ) -> Result<Self, MediaGatewayError> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let origin = format!("http://{}", listener.local_addr()?);
+        let (network_generation, _) = watch::channel(0u64);
         Ok(Self {
             origin,
             listener: Mutex::new(Some(listener)),
             registry: RwLock::new(MediaRegistry::new(max_entries)),
             live_hls: RwLock::new(LiveHlsRegistry::default()),
-            remote_client: webpki_client_builder()
-                .user_agent(CHROME_DESKTOP_USER_AGENT)
-                .referer(true)
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
-                        attempt.follow()
-                    } else {
-                        attempt.stop()
-                    }
-                }))
-                .build()
-                .expect("valid media proxy client"),
+            remote_client: ResettableClient::new(|| {
+                webpki_client_builder()
+                    .user_agent(CHROME_DESKTOP_USER_AGENT)
+                    .referer(true)
+                    .connect_timeout(Duration::from_secs(8))
+                    .read_timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url())
+                        {
+                            attempt.follow()
+                        } else {
+                            attempt.stop()
+                        }
+                    }))
+                    .build()
+            })
+            .expect("valid media proxy client"),
+            network_generation,
         })
+    }
+
+    /// Rebuilds the upstream HTTP client pool and cancels active remote proxy
+    /// streams bound to the previous network so players and image loaders can
+    /// reconnect immediately on the new network.
+    pub fn reset_network_connections(&self) {
+        let _ = self.remote_client.reset();
+        self.network_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub fn origin(&self) -> &str {
@@ -759,7 +778,64 @@ fn rewrite_live_hls_playlist(
     output
 }
 
-async fn read_bounded_bytes(mut upstream: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+enum UpstreamSend {
+    Response(reqwest::Response),
+    NetworkChanged,
+    Failed,
+}
+
+async fn send_cancellable(
+    request: reqwest::RequestBuilder,
+    net_rx: &mut watch::Receiver<u64>,
+) -> UpstreamSend {
+    tokio::select! {
+        biased;
+        changed = net_rx.changed() => {
+            if changed.is_ok() {
+                UpstreamSend::NetworkChanged
+            } else {
+                UpstreamSend::Failed
+            }
+        }
+        result = request.send() => match result {
+            Ok(upstream) => UpstreamSend::Response(upstream),
+            Err(_) => UpstreamSend::Failed,
+        }
+    }
+}
+
+fn remote_body_stream(mut upstream: reqwest::Response, mut net_rx: watch::Receiver<u64>) -> Body {
+    Body::from_stream(async_stream::stream! {
+        loop {
+            tokio::select! {
+                biased;
+                changed = net_rx.changed() => {
+                    if changed.is_ok() {
+                        yield Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "network changed",
+                        ));
+                        break;
+                    }
+                }
+                chunk = upstream.chunk() => match chunk {
+                    Ok(Some(bytes)) => yield Ok(bytes),
+                    Ok(None) => break,
+                    Err(error) => {
+                        yield Err(std::io::Error::other(error));
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn read_bounded_bytes(
+    mut upstream: reqwest::Response,
+    max_bytes: usize,
+    net_rx: &mut watch::Receiver<u64>,
+) -> Option<Vec<u8>> {
     if upstream
         .content_length()
         .is_some_and(|len| len as usize > max_bytes)
@@ -767,7 +843,20 @@ async fn read_bounded_bytes(mut upstream: reqwest::Response, max_bytes: usize) -
         return None;
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = upstream.chunk().await.ok()? {
+    loop {
+        let next = tokio::select! {
+            biased;
+            changed = net_rx.changed() => {
+                if changed.is_ok() {
+                    return None;
+                }
+                continue;
+            }
+            chunk = upstream.chunk() => chunk.ok()?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
@@ -809,19 +898,34 @@ async fn serve_live_hls_playlist(
         return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
     }
     let start_idx = session.active_index.load(Ordering::Relaxed) % session.playlist_urls.len();
+    let mut net_rx = gateway.network_generation.subscribe();
     let mut chosen: Option<(usize, reqwest::Response)> = None;
-    for offset in 0..session.playlist_urls.len() {
-        let idx = (start_idx + offset) % session.playlist_urls.len();
-        let candidate_url = &session.playlist_urls[idx];
-        let Ok(upstream) = gateway.live_request(candidate_url, None).send().await else {
-            continue;
-        };
-        let status = upstream.status();
-        let has_more = offset + 1 < session.playlist_urls.len();
-        if should_failover_status(status) && has_more {
-            continue;
+    let mut retried_after_network_change = false;
+    'outer: loop {
+        for offset in 0..session.playlist_urls.len() {
+            let idx = (start_idx + offset) % session.playlist_urls.len();
+            let candidate_url = &session.playlist_urls[idx];
+            let upstream = match send_cancellable(
+                gateway.live_request(candidate_url, None),
+                &mut net_rx,
+            )
+            .await
+            {
+                UpstreamSend::Response(resp) => resp,
+                UpstreamSend::NetworkChanged if !retried_after_network_change => {
+                    retried_after_network_change = true;
+                    continue 'outer;
+                }
+                UpstreamSend::NetworkChanged | UpstreamSend::Failed => continue,
+            };
+            let status = upstream.status();
+            let has_more = offset + 1 < session.playlist_urls.len();
+            if should_failover_status(status) && has_more {
+                continue;
+            }
+            chosen = Some((idx, upstream));
+            break 'outer;
         }
-        chosen = Some((idx, upstream));
         break;
     }
     let Some((winning_idx, upstream)) = chosen else {
@@ -833,7 +937,9 @@ async fn serve_live_hls_playlist(
     }
     session.active_index.store(winning_idx, Ordering::Relaxed);
     let base_url = upstream.url().clone();
-    let Some(raw_bytes) = read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES).await else {
+    let Some(raw_bytes) =
+        read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES, &mut net_rx).await
+    else {
         return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
     };
     let Ok(playlist_text) = String::from_utf8(raw_bytes) else {
@@ -873,12 +979,28 @@ async fn serve_live_hls_segment(
     let Some(upstream_url) = upstream_url else {
         return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
     };
-    let Ok(upstream) = gateway
-        .live_request(&upstream_url, request_headers.get(RANGE))
-        .send()
+    let mut net_rx = gateway.network_generation.subscribe();
+    let upstream = match send_cancellable(
+        gateway.live_request(&upstream_url, request_headers.get(RANGE)),
+        &mut net_rx,
+    )
+    .await
+    {
+        UpstreamSend::Response(resp) => resp,
+        UpstreamSend::NetworkChanged => match send_cancellable(
+            gateway.live_request(&upstream_url, request_headers.get(RANGE)),
+            &mut net_rx,
+        )
         .await
-    else {
-        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+        {
+            UpstreamSend::Response(resp) => resp,
+            UpstreamSend::NetworkChanged | UpstreamSend::Failed => {
+                return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+            }
+        },
+        UpstreamSend::Failed => {
+            return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+        }
     };
     let status = upstream.status();
     let headers = upstream.headers().clone();
@@ -899,7 +1021,9 @@ async fn serve_live_hls_segment(
         });
     if status.is_success() && (path_is_m3u8 || ct_is_m3u8) {
         let base_url = upstream.url().clone();
-        let Some(raw_bytes) = read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES).await else {
+        let Some(raw_bytes) =
+            read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES, &mut net_rx).await
+        else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         };
         if let Ok(playlist_text) = String::from_utf8(raw_bytes.clone()) {
@@ -958,7 +1082,7 @@ async fn serve_live_hls_segment(
         builder = builder.header(CONTENT_RANGE, value);
     }
     builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(remote_body_stream(upstream, net_rx))
         .expect("valid hls segment response")
 }
 
@@ -993,33 +1117,43 @@ async fn serve_media(
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         }
         let start_idx = active_index.load(Ordering::Relaxed) % urls.len();
+        let mut net_rx = gateway.network_generation.subscribe();
         let mut chosen: Option<(usize, reqwest::Response)> = None;
-        for offset in 0..urls.len() {
-            let idx = (start_idx + offset) % urls.len();
-            let candidate_url = &urls[idx];
-            let request = if let Some(headers) = headers {
-                let mut headers = headers.clone();
-                if let Some(range) = request_headers.get(RANGE) {
-                    headers.insert(RANGE, range.clone());
+        let mut retried_after_network_change = false;
+        'outer: loop {
+            for offset in 0..urls.len() {
+                let idx = (start_idx + offset) % urls.len();
+                let candidate_url = &urls[idx];
+                let request = if let Some(headers) = headers {
+                    let mut headers = headers.clone();
+                    if let Some(range) = request_headers.get(RANGE) {
+                        headers.insert(RANGE, range.clone());
+                    }
+                    gateway.remote_client.get(candidate_url).headers(headers)
+                } else {
+                    gateway.remote_request(
+                        candidate_url,
+                        cookie_header.as_ref(),
+                        referer.as_ref(),
+                        request_headers.get(RANGE),
+                    )
+                };
+                let upstream = match send_cancellable(request, &mut net_rx).await {
+                    UpstreamSend::Response(resp) => resp,
+                    UpstreamSend::NetworkChanged if !retried_after_network_change => {
+                        retried_after_network_change = true;
+                        continue 'outer;
+                    }
+                    UpstreamSend::NetworkChanged | UpstreamSend::Failed => continue,
+                };
+                let status = upstream.status();
+                let has_more_candidates = offset + 1 < urls.len();
+                if should_failover_status(status) && has_more_candidates {
+                    continue;
                 }
-                gateway.remote_client.get(candidate_url).headers(headers)
-            } else {
-                gateway.remote_request(
-                    candidate_url,
-                    cookie_header.as_ref(),
-                    referer.as_ref(),
-                    request_headers.get(RANGE),
-                )
-            };
-            let Ok(upstream) = request.send().await else {
-                continue;
-            };
-            let status = upstream.status();
-            let has_more_candidates = offset + 1 < urls.len();
-            if should_failover_status(status) && has_more_candidates {
-                continue;
+                chosen = Some((idx, upstream));
+                break 'outer;
             }
-            chosen = Some((idx, upstream));
             break;
         }
         let Some((winning_idx, upstream)) = chosen else {
@@ -1075,7 +1209,7 @@ async fn serve_media(
             builder = builder.header(CONTENT_RANGE, value);
         }
         return builder
-            .body(Body::from_stream(upstream.bytes_stream()))
+            .body(remote_body_stream(upstream, net_rx))
             .expect("valid proxy response");
     }
     let mut file = match &entry.source {
@@ -1826,5 +1960,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(oversized_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn reset_network_connections_aborts_stalled_remote_stream_and_retries_stalled_send() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        // Case 1: upstream stalls before sending response headers; network reset
+        // aborts the stalled attempt immediately and retries on a fresh socket.
+        let send_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let send_addr = send_listener.local_addr().unwrap();
+        let first_connected = Arc::new(Notify::new());
+        let first_connected_srv = Arc::clone(&first_connected);
+        let hold_first = Arc::new(Notify::new());
+        let hold_first_srv = Arc::clone(&hold_first);
+        tokio::spawn(async move {
+            if let Ok((mut s1, _)) = send_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf).await;
+                first_connected_srv.notify_one();
+                tokio::spawn(async move {
+                    hold_first_srv.notified().await;
+                    drop(s1);
+                });
+            }
+            if let Ok((mut s2, _)) = send_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s2.read(&mut buf).await;
+                let _ = s2
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered")
+                    .await;
+            }
+        });
+
+        // Case 2: upstream sends headers + partial body then hangs; network reset
+        // immediately terminates the proxied body stream instead of waiting for read timeout.
+        let body_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let body_addr = body_listener.local_addr().unwrap();
+        let body_started = Arc::new(Notify::new());
+        let body_started_srv = Arc::clone(&body_started);
+        let hold_body = Arc::new(Notify::new());
+        let hold_body_srv = Arc::clone(&hold_body);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = body_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+                    .await;
+                body_started_srv.notify_one();
+                hold_body_srv.notified().await;
+                drop(s);
+            }
+        });
+
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let send_url = gateway
+            .register_remote_headers(
+                &format!("http://{send_addr}/media.bin"),
+                "application/octet-stream",
+                HeaderMap::new(),
+            )
+            .unwrap();
+        let body_url = gateway
+            .register_remote_headers(
+                &format!("http://{body_addr}/stream.mp4"),
+                "video/mp4",
+                HeaderMap::new(),
+            )
+            .unwrap();
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        // Exercise Case 1: stalled send() recovers seamlessly after reset_network_connections().
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req_fut = tokio::spawn({
+            let client = client.clone();
+            async move { client.get(&send_url).send().await.unwrap().text().await.unwrap() }
+        });
+        tokio::time::timeout(Duration::from_secs(2), first_connected.notified())
+            .await
+            .expect("first upstream connection arrived");
+        gateway.reset_network_connections();
+        let text = tokio::time::timeout(Duration::from_secs(2), req_fut)
+            .await
+            .expect("retry after network reset must finish promptly")
+            .unwrap();
+        assert_eq!(text, "recovered");
+        hold_first.notify_one();
+
+        // Exercise Case 2: stalled streaming body terminates promptly after reset_network_connections().
+        let mut resp = client.get(&body_url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(2), body_started.notified())
+            .await
+            .expect("streaming upstream sent initial chunk");
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_chunk.as_ref(), b"part");
+
+        gateway.reset_network_connections();
+        let next = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("stalled body must cancel immediately on network change");
+        assert!(next.is_err(), "expected reset error on cancelled stream, got {next:?}");
+        hold_body.notify_one();
     }
 }

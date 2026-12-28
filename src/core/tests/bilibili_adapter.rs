@@ -9251,3 +9251,69 @@ async fn live_smoke_sprint25_readonly() {
         .unwrap();
     assert!(!users.items.is_empty(), "expected verified music users");
 }
+
+#[tokio::test]
+async fn bilibili_client_reset_network_connections_preserves_session_cookies_and_opens_fresh_socket() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        let body = r#"{"code":0,"message":"0","data":{"isLogin":true,"mid":42,"uname":"Miao","face":"https://i0.hdslb.com/face.jpg"}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        );
+        while let Ok((mut socket, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                            assert!(
+                                req.contains("sessdata=keepme") && req.contains("bili_jct=csrf123"),
+                                "session cookies must survive reset: {req}"
+                            );
+                            if socket.write_all(reply.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let client = BilibiliClient::for_test_with_session(
+        format!("http://{addr}"),
+        Some("SESSDATA=keepme; bili_jct=csrf123"),
+    )
+    .unwrap();
+
+    let first = client.current_user().await.unwrap().unwrap();
+    assert_eq!(first.id, "42");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Reuses pooled socket before reset.
+    let second = client.current_user().await.unwrap().unwrap();
+    assert_eq!(second.name, "Miao");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Resets connection pool while retaining the shared cookie jar.
+    client.reset_network_connections();
+    let third = client.current_user().await.unwrap().unwrap();
+    assert_eq!(third.id, "42");
+    assert_eq!(client.csrf_token().as_deref(), Some("csrf123"));
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+}

@@ -238,6 +238,10 @@ pub enum PlatformEvent {
         focused: bool,
     },
     ImageMemoryPressure(lim_image::ImageCachePressure),
+    NetworkChanged {
+        available: bool,
+        unmetered: bool,
+    },
 }
 
 /// Result of dispatching an MBX 2 extension command across platforms.

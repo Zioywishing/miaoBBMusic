@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use miaobb_native_core::infrastructure::http::webpki_client_builder;
+use miaobb_native_core::infrastructure::http::{ResettableClient, webpki_client_builder};
 use miaobb_native_core::infrastructure::media_gateway::{
     permits_bilibili_cookie, permits_secure_media_url,
 };
@@ -185,7 +185,7 @@ pub struct OfflineDownloadManager {
     media_dir: PathBuf,
     semaphore: Arc<Semaphore>,
     active: Arc<Mutex<HashMap<String, ActiveDownloadHandle>>>,
-    http_client: reqwest::Client,
+    http_client: ResettableClient,
     #[cfg(test)]
     allow_insecure_for_test: bool,
 }
@@ -194,18 +194,22 @@ impl OfflineDownloadManager {
     pub(crate) fn new(data_dir: &Path) -> Result<Self, std::io::Error> {
         let media_dir = data_dir.join("offline_media");
         std::fs::create_dir_all(&media_dir)?;
-        let http_client = webpki_client_builder()
-            .user_agent(CHROME_USER_AGENT)
-            .referer(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .build()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let http_client = ResettableClient::new(|| {
+            webpki_client_builder()
+                .user_agent(CHROME_USER_AGENT)
+                .referer(true)
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+                .build()
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Self {
             media_dir,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
@@ -214,6 +218,10 @@ impl OfflineDownloadManager {
             #[cfg(test)]
             allow_insecure_for_test: false,
         })
+    }
+
+    pub fn reset_network_connections(&self) {
+        let _ = self.http_client.reset();
     }
 
     pub fn entry_dir(&self, safe_id: &str) -> PathBuf {

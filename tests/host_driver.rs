@@ -1060,3 +1060,35 @@ fn android_occluded_preserves_native_editor_composing_text() {
     h.driver.on_close_requested();
     assert_eq!(h.driver.engine().slot_count(), 0);
 }
+
+#[test]
+fn android_network_changed_event_resets_pools_and_stays_healthy() {
+    let mut h = Harness::new_android([412, 915], 2.0, true);
+    h.settle();
+
+    // Simulate Wi-Fi drop followed by cellular network coming online.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        assert!(!app.push_platform_event(
+            engine,
+            PlatformEvent::NetworkChanged {
+                available: false,
+                unmetered: false,
+            },
+        ));
+    }
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        assert!(app.push_platform_event(
+            engine,
+            PlatformEvent::NetworkChanged {
+                available: true,
+                unmetered: false,
+            },
+        ));
+    }
+    h.settle();
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
