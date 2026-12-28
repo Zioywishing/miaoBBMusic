@@ -9,10 +9,20 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
     } else {
         "comments.list"
     };
-    let (data, core, blocked) = tokio::join!(
+    let first_page = p["next"].is_null() && p["offset"].is_null() && num(&p["page"]) <= 1;
+    let (data, core, blocked, emotes) = tokio::join!(
         call(host, method, p.clone()),
         call(host, "app.getCoreSnapshot", json!({})),
-        Blocklist::read(host)
+        Blocklist::read(host),
+        async {
+            if first_page {
+                call(host, "comments.emotePanel", json!({"business":"reply"}))
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        }
     );
     let mut data = data?;
     let core = core?;
@@ -49,30 +59,24 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
         controls.push(
             Button::new(
                 if show { "收起表情" } else { "表情" },
-                replace(route, json!({"emotes":!show})),
+                Action::Run("ui.params", json!({"emotes":!show})),
             )
             .active(show),
         );
         out.blocks.push(Block::Buttons(controls));
-        if show {
-            match call(host, "comments.emotePanel", json!({"business":"reply"})).await {
-                Ok(panel) => {
-                    for package in items(&panel["packages"]) {
-                        let choices: Vec<_> = items(&package["emotes"])
-                            .iter()
-                            .filter_map(|item| {
-                                let text = s(&item["text"]);
-                                (!text.is_empty())
-                                    .then(|| Button::new(text, ctx.compose(root, "", text)))
-                            })
-                            .collect();
-                        if !choices.is_empty() {
-                            out.blocks.push(Block::Section(s(&package["name"]).into()));
-                            out.blocks.push(Block::Buttons(choices));
-                        }
-                    }
+        if show && let Some(panel) = &emotes {
+            for package in items(&panel["packages"]) {
+                let choices: Vec<_> = items(&package["emotes"])
+                    .iter()
+                    .filter_map(|item| {
+                        let text = s(&item["text"]);
+                        (!text.is_empty()).then(|| Button::new(text, ctx.compose(root, "", text)))
+                    })
+                    .collect();
+                if !choices.is_empty() {
+                    out.blocks.push(Block::Section(s(&package["name"]).into()));
+                    out.blocks.push(Block::Buttons(choices));
                 }
-                Err(error) => unavailable(&mut out, "表情", error),
             }
         }
     }
@@ -103,14 +107,23 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
                 "comments",
                 merge(p, json!({"next":next,"offset":offset,"emotes":null})),
             );
-            out.next = Some(target.clone());
+            out.next = Some(target);
             out.blocks.push(Block::Buttons(vec![Button::new(
                 "更多评论",
-                Action::Go(target),
+                Action::Run("ui.append", Value::Null),
             )]));
         }
     }
-    out.extra = json!({"comments":data,"settings":core["settings"],"auth":core["auth"]});
+    let emote_packages = emotes
+        .as_ref()
+        .map(|panel| panel["packages"].clone())
+        .unwrap_or(Value::Null);
+    out.extra = json!({
+        "comments": data,
+        "settings": core["settings"],
+        "auth": core["auth"],
+        "emotePackages": emote_packages,
+    });
     Ok(out)
 }
 

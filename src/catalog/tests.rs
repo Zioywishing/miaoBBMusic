@@ -325,7 +325,9 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     run(&host, method, merge(payload, json!({"message":"测试回复"})))
         .await
         .unwrap();
-    let feed = load(&host, &Route::root("following")).await.unwrap();
+    let feed = load(&host, &Route::new("following", json!({"feedType":"all"})))
+        .await
+        .unwrap();
     let entry = route(action(&feed, "评论 45"));
     assert_eq!(entry.params["oidStr"], "1029384756192837466");
     let comments = load(&host, entry).await.unwrap();
@@ -345,9 +347,12 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
 #[tokio::test]
 async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     let (_dir, host) = fixture().await;
-    let feed = load(&host, &Route::new("following", json!({"hostMid":"19001"})))
-        .await
-        .unwrap();
+    let feed = load(
+        &host,
+        &Route::new("following", json!({"feedType":"all","hostMid":"19001"})),
+    )
+    .await
+    .unwrap();
     let article = load(&host, route(action(&feed, "阅读全文"))).await.unwrap();
     assert!(
         article
@@ -468,9 +473,25 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     let assign = route(action(&special, "设置分组"));
     let selected = load(&host, assign).await.unwrap();
     assert_eq!(selected.extra["tagIds"], json!([-10, 101]));
-    let toggled = load(&host, route(action(&selected, "音乐现场")))
-        .await
-        .unwrap();
+    // Group checkbox toggles must emit local ui.params (never Action::Replace)
+    // so checking a box updates immediately without a blank screen or RPC.
+    let Action::Run("ui.params", toggled_params) = action(&selected, "音乐现场") else {
+        panic!(
+            "expected ui.params toggle, got {:?}",
+            action(&selected, "音乐现场")
+        );
+    };
+    assert_eq!(toggled_params["selectedTagIds"], json!([-10]));
+    let toggled = load(
+        &host,
+        &Route::new(assign.name, merge(&assign.params, toggled_params.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        action(&toggled, "取消"),
+        &Action::Run("ui.params", json!({"selectedTagIds":null}))
+    );
     let save = action(&toggled, "保存");
     assert!(
         matches!(save,Action::Run("relation.setUserTags",payload) if payload["tagIds"] == json!([-10]))
@@ -478,9 +499,19 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     execute(&host, save).await;
     let updated = load(&host, assign).await.unwrap();
     assert_eq!(updated.extra["tagIds"], json!([-10]));
-    let reset = load(&host, route(action(&updated, "默认分组")))
-        .await
-        .unwrap();
+    let Action::Run("ui.params", reset_params) = action(&updated, "默认分组") else {
+        panic!(
+            "expected ui.params reset, got {:?}",
+            action(&updated, "默认分组")
+        );
+    };
+    assert_eq!(reset_params["selectedTagIds"], json!([]));
+    let reset = load(
+        &host,
+        &Route::new(assign.name, merge(&assign.params, reset_params.clone())),
+    )
+    .await
+    .unwrap();
     execute(&host, action(&reset, "保存")).await;
     assert_eq!(
         load(&host, assign).await.unwrap().extra["tagIds"],
@@ -667,4 +698,36 @@ fn comment_retry_is_bounded_to_transient_network_errors() {
     ] {
         assert!(!transient_page_error(e));
     }
+}
+
+#[tokio::test]
+async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
+    let (_dir, host) = fixture().await;
+    let comments = load(
+        &host,
+        &Route::new("comments", json!({"videoId":"BV1FIXTURE001"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        action(&comments, "表情"),
+        &Action::Run("ui.params", json!({"emotes":true}))
+    );
+    let live = load(
+        &host,
+        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
+    )
+    .await
+    .unwrap();
+    let followed = route(action(&live, "我的关注"));
+    assert_eq!(followed.params["tab"], "followed");
+    assert!(followed.params["parentAreaId"].is_null());
+    assert!(followed.params["areaId"].is_null());
+    assert!(
+        load(&host, &Route::root("image"))
+            .await
+            .unwrap()
+            .blocks
+            .is_empty()
+    );
 }

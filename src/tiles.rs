@@ -6,9 +6,8 @@ use crate::ui::Ui;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 use skia_safe::{
-    BlurStyle, Color, Color4f, FontStyle, MaskFilter, Paint, RRect, Rect, TileMode,
+    Color, FontStyle, Paint, RRect, Rect,
     font_style::{Slant, Width},
-    gradient,
     textlayout::{
         Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderStyle, TextDecoration, TextStyle,
     },
@@ -429,14 +428,29 @@ impl<'a> Wrapped<'a> {
 fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
     let radius = 16.;
     let (x, y, w, h) = (cover.left, cover.top, cover.width(), cover.height());
+    let prev_slots = ui.scene.cover_slots.len();
     ui.cover(card, x, y, w, h, radius);
+    // Attach progress bar, duration badge, and 1px border inside the same
+    // press/hover transform parent created by ui.cover so the entire cover
+    // visual scales together without badge or border detachment.
+    let cover_parent = (ui.scene.cover_slots.len() > prev_slots)
+        .then(|| ui.scene.cover_slots.last().copied())
+        .flatten()
+        .and_then(|(idx, _)| ui.engine.parent(ui.scene.images[idx].node).ok().flatten());
+    let saved_parent = ui.parent;
+    let (ox, oy) = if let Some(node) = cover_parent {
+        ui.parent = node;
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    };
     let progress = item["progressPercent"]
         .as_f64()
         .unwrap_or_default()
         .clamp(0.0, 100.0) as f32;
     if progress > 0.0 {
         let accent = ui.p.accent;
-        ui.paint(x, y, w, h, |canvas| {
+        ui.paint(ox, oy, w, h, |canvas| {
             let bounds = Rect::from_xywh(0.0, 0.0, w, h);
             let mut paint = Paint::default();
             canvas.save();
@@ -457,8 +471,8 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
         let mut label = Label::new(ui, &badge, &style);
         let bw = label.width.min(w - 24.0) + 12.0;
         let bh = label.height + 4.0;
-        let bx = cover.right - 6.0 - bw;
-        let by = cover.bottom - if progress > 0.0 { 9.0 } else { 6.0 } - bh;
+        let bx = ox + w - 6.0 - bw;
+        let by = oy + h - if progress > 0.0 { 9.0 } else { 6.0 } - bh;
         ui.rect(bx, by, bw, bh, 6.0, Color::from_argb(199, 14, 15, 18));
         let (dx, dy) = text_offset(cover);
         label.draw(ui, bx + 6.0 + dx, by + dy, bw - 12.0, bh);
@@ -468,7 +482,8 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
     } else {
         Color::from_rgb(15, 23, 42)
     };
-    ui.border(x, y, w, h, radius, border.with_a(20));
+    ui.border(ox, oy, w, h, radius, border.with_a(20));
+    ui.parent = saved_parent;
 }
 
 struct Caption<'a> {
@@ -678,10 +693,16 @@ impl<'a> Tile<'a> {
         let meta = Rect::from_xywh(
             x,
             meta_y,
-            (w - if menu.is_some() { 30. } else { 0. }).max(1.),
+            (w - menu.map_or(0.0, |r| if r.width() >= 44.0 { 34.0 } else { 30.0 })).max(1.),
             meta_h,
         );
-        let menu = menu.map(|_| Rect::from_xywh(x + w - 34., meta_y + meta_h / 2. - 22., 44., 44.));
+        // Preserve the pointer-sized menu geometry (44x44 touch, 30x30 desktop
+        // with 40x40 safe hit area via menu_hit) bounded inside the card's right edge.
+        let menu = menu.map(|rect| {
+            let size = rect.width();
+            let left = (x + w - size).max(x);
+            Rect::from_xywh(left, meta_y + meta_h * 0.5 - size * 0.5, size, size)
+        });
         let note = string(&item["editorialNote"]);
         let note = (w > 0.0 && rank.is_some() && !note.is_empty()).then(|| {
             let top = meta.bottom + CAPTION_GAP + layout_px(2.4);
@@ -825,15 +846,29 @@ pub fn grid(ui: &mut Ui<'_>, cards: &[Card], x: f32, y: f32, w: f32) -> f32 {
     draw_grid(ui, cards.iter(), x, y, layout) + layout.row_gap
 }
 
-fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, layout: Grid) -> f32 {
-    let count = if ui.route.name == "search" && ui.route.params["tab"] != "live" {
-        6
-    } else {
-        8
-    };
+fn placeholder_count(columns: usize, count: usize) -> usize {
+    let cols = columns.max(1);
+    count.max(cols).div_ceil(cols) * cols
+}
+
+fn placeholder_caption_height(viewport: f32, ranking_style: bool) -> f32 {
+    let base = if viewport <= MOBILE { 54.0 } else { 58.0 };
+    if ranking_style { base + 32.0 } else { base }
+}
+
+fn draw_placeholders(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    layout: Grid,
+    count: usize,
+    ranking_style: bool,
+) -> f32 {
+    let total = placeholder_count(layout.columns, count);
+    let caption_h = placeholder_caption_height(ui.w, ranking_style);
     let mut top = y;
     let mut bottom = y;
-    for i in 0..count {
+    for i in 0..total {
         let col = i % layout.columns;
         if col == 0 && i != 0 {
             top = bottom + layout.row_gap;
@@ -842,9 +877,7 @@ fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, layout: Grid) -> f32 {
         let bounds = TileBox::new(ui.w, left, top, width, true);
         let cover = bounds.cover;
         let (cx, cy, cw) = (bounds.caption_x, bounds.caption_y, bounds.caption_w);
-        let line = layout_px(12.8);
-        let next = cy + line + layout_px(10.4);
-        bottom = bottom.max(cover.bottom).max(next + line);
+        bottom = bottom.max(cover.bottom).max(cy + caption_h);
         if !ui.visible_band(top, bottom - top) {
             continue;
         }
@@ -856,10 +889,58 @@ fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, layout: Grid) -> f32 {
             16.0,
             ui.p.soft,
         );
-        ui.rect(cx, cy, cw, line, 6.0, ui.p.soft);
-        ui.rect(cx, next, layout_px(cw * 0.65), line, 6.0, ui.p.soft);
+        let title_line = layout_px(12.8);
+        let meta_line = layout_px(11.2);
+        ui.rect(cx, cy + 2.0, cw, title_line, 6.0, ui.p.soft);
+        ui.rect(
+            cx,
+            cy + 20.0,
+            layout_px(cw * 0.72),
+            title_line,
+            6.0,
+            ui.p.soft,
+        );
+        ui.rect(
+            cx,
+            cy + 39.0,
+            layout_px(cw * 0.48),
+            meta_line,
+            5.5,
+            ui.p.soft,
+        );
+        if ranking_style {
+            let note_top = cy + placeholder_caption_height(ui.w, false) + 4.0;
+            ui.rect(cx, note_top, layout_px(cw * 0.90), 11.0, 5.5, ui.p.soft);
+            ui.rect(
+                cx,
+                note_top + 15.0,
+                layout_px(cw * 0.58),
+                11.0,
+                5.5,
+                ui.p.soft,
+            );
+        }
     }
     bottom - y
+}
+
+pub fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, count: usize) -> f32 {
+    placeholders_for(ui, x, y, w, count, false)
+}
+
+pub fn placeholders_for(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    count: usize,
+    ranking_style: bool,
+) -> f32 {
+    if w <= 0.0 {
+        return 0.0;
+    }
+    let layout = Grid::new(ui.route.name, ui.w, w);
+    draw_placeholders(ui, x, y, layout, count, ranking_style) + layout.row_gap
 }
 
 // Only used before the catalog request resolves. Once loaded the catalog
@@ -921,52 +1002,7 @@ fn tabs<'a>(page: &'a Page, route: &Route, settings: &Value, ranked: bool) -> Co
     )
 }
 
-fn shadow(ui: &mut Ui<'_>, rect: Rect, radius: f32) {
-    let dark = ui.p.dark;
-    ui.paint(
-        rect.left - 5.0,
-        rect.top - 4.0,
-        rect.width() + 10.0,
-        rect.height() + 10.0,
-        |canvas| {
-            let shape = Rect::from_xywh(5.0, 5.0, rect.width(), rect.height());
-            let mut paint = Paint::default();
-            let mut layer = |sigma, color: Color| {
-                paint
-                    .set_color(color)
-                    .set_anti_alias(true)
-                    .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, true));
-                canvas.draw_round_rect(shape, radius, radius, &paint);
-            };
-            if dark {
-                layer(1.0, Color::from_argb(71, 0, 0, 0));
-            } else {
-                layer(1.5, Color::from_argb(10, 15, 23, 42));
-                layer(0.5, Color::from_argb(5, 15, 23, 42));
-            }
-        },
-    );
-}
-
-fn fade(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, color: Color, left: bool) {
-    ui.paint(x, y, w, h, |canvas| {
-        let colors = [Color4f::from(color), Color4f::from(color.with_a(0))];
-        let gradient = gradient::Gradient::new(
-            gradient::Colors::new_evenly_spaced(&colors, TileMode::Clamp, None),
-            gradient::Interpolation::default(),
-        );
-        let ends = if left { (0.0, w) } else { (w, 0.0) };
-        if let Some(shader) =
-            gradient::shaders::linear_gradient(((ends.0, 0.0), (ends.1, 0.0)), &gradient, None)
-        {
-            let mut paint = Paint::default();
-            paint.set_shader(shader);
-            canvas.draw_rect(Rect::from_xywh(0.0, 0.0, w, h), &paint);
-        }
-    });
-}
-
-// EditorialTabs is a single horizontally scrollable row, including on phones.
+// Shared horizontal pill strip with 160 ms sliding active capsule and edge fades.
 fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
     let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
     if w <= 0.0 {
@@ -977,84 +1013,18 @@ fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
     } else {
         "home.categories"
     };
-    let compact = ui.w <= 640.0;
-    let (gap, padding, size, inset) = if !ranked {
-        (META_GAP, 15.0, 13.0, layout_px(2.4))
-    } else if compact {
-        (4.0, 12.0, 13.12, 0.0)
+    let font = if !ranked {
+        13.0
+    } else if ui.w <= 640.0 {
+        13.12
     } else {
-        (4.0, 14.0, 13.44, 0.0)
+        13.44
     };
-    let tab_h = h - 2.0 * inset;
-    let outer_fade = if ranked { 32.0 } else { 28.0 };
-    let mut content = 0.0;
-    ui.hscroll(id, x, y, w, h, |ui| {
-        let mut selected_end = 0.0;
-        for (i, button) in buttons.iter().enumerate() {
-            if i > 0 {
-                content += gap;
-            }
-            // Four featured boards, divider, then partition boards.
-            if ranked && i == 4 {
-                let divider = layout_px(15.2);
-                ui.rect(
-                    content + 4.0,
-                    (h - divider) * 0.5,
-                    1.0,
-                    divider,
-                    0.0,
-                    ui.p.line,
-                );
-                content += 4.0 + 1.0 + 4.0 + gap;
-            }
-            let (weight, color) = if button.active {
-                (600, ink(ui))
-            } else {
-                (500, muted(ui))
-            };
-            let leading = if ranked { 1.5 } else { 1.3 };
-            let mut label =
-                Label::new(ui, &button.label, &text_style(size, leading, weight, color));
-            let bw = label.width + 2.0 * padding;
-            let cell = crate::tabs::TabItem::new(
-                Rect::from_xywh(content, inset, bw, tab_h),
-                button.active,
-            );
-            let radius = tab_h * 0.5;
-            if button.active {
-                selected_end = content + bw;
-                let bg = match (ranked, ui.p.dark) {
-                    (true, true) => Color::from_rgb(39, 41, 50),
-                    (false, false) => ui.p.surface,
-                    _ => ui.p.soft,
-                };
-                if !ranked && !ui.p.dark {
-                    shadow(ui, Rect::from_xywh(content, inset, bw, tab_h), radius);
-                }
-                cell.pill(ui, bg, (!ranked || ui.p.dark).then_some(ui.p.line));
-            }
-            label.draw(ui, content + padding, inset, label.width, tab_h);
-            cell.hit(ui, || button.action.clone());
-            content += bw;
-        }
-        // Initialize a restored category just inside the fade. A subsequent
-        // window remount keeps the user's existing horizontal offset.
-        ui.rail_offset(id, (selected_end + outer_fade - w).max(0.0), content, w);
-        content
-    });
-    let offset = ui.scroll_x(id);
-    let threshold = if ranked { 1.0 } else { 2.0 };
-    let left = offset > threshold;
-    let right = offset + w < content - threshold;
-    let edge = if left && right { 24.0 } else { outer_fade };
-    let edge = edge.min(w * 0.5);
-    let bg = if ranked { ui.p.surface } else { ui.p.bg };
-    if left {
-        fade(ui, x, y, edge, h, bg, true);
-    }
-    if right {
-        fade(ui, x + w - edge, y, edge, h, bg, false);
-    }
+    let entries: Vec<_> = buttons
+        .iter()
+        .map(|b| crate::tabs::Entry::new(&b.label, b.active, b.action.clone()))
+        .collect();
+    crate::tabs::pill_strip(ui, id, id, x, y, w, h, &entries, font);
 }
 
 fn home_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, gap: f32) -> f32 {
@@ -1066,52 +1036,64 @@ fn home_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, gap: f32) -
         return 0.0;
     }
     let categories = tabs(page, ui.route, ui.settings, false);
-    let height = if large_controls(ui) { 40.0 } else { 34.0 };
+    let height = if large_controls(ui) { 44.0 } else { 34.0 };
     let h = height + 2.0 * layout_px(2.4);
-    tab_strip(ui, &categories, Rect::from_xywh(x, y, w, h), false);
+    tab_strip(
+        ui,
+        &categories,
+        Rect::from_xywh(x, y + layout_px(2.4), w, height),
+        false,
+    );
     h + gap
 }
 
-fn ranking_bar(ui: &mut Ui<'_>, boards: &[Button], play: bool, x: f32, y: f32, w: f32) -> f32 {
+fn ranking_bar(
+    ui: &mut Ui<'_>,
+    boards: &[Button],
+    reserve_play: bool,
+    play_enabled: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
     let stacked = ui.w <= 640.0;
-    let (inset, radius, h) = if stacked {
-        (9.0, 12.0, 40.0)
+    let h = if stacked { 44.0 } else { 36.0 };
+    let total = h + if stacked && reserve_play {
+        8.0 + h
     } else {
-        (11.0, 16.0, 36.0)
+        0.0
     };
-    let total = 18.0 + h + if stacked && play { 8.0 + h } else { 0.0 };
-    let inner = (w - 2.0 * inset).max(0.0);
-    shadow(ui, Rect::from_xywh(x, y, w, total), radius);
-    ui.rect(x, y, w, total, radius, ui.p.surface);
-    ui.border(x, y, w, total, radius, ui.p.line);
-    let mut strip = inner;
-    if play {
+    let mut strip = w;
+    if reserve_play {
         let mut label = Label::new(ui, "播放榜单", &text_style(13.12, 1.25, 550, ui.p.on_cta));
         let icon = layout_px(17.6);
         let text_start = icon + layout_px(7.2);
         let content = text_start + label.width;
         let bw = if stacked {
-            inner
+            w
         } else {
-            (content + 2.0 * layout_px(17.8)).min(inner)
+            (content + 2.0 * layout_px(17.8)).min(w)
         };
-        let bx = x + w - inset - bw;
-        let by = y + 9.0 + if stacked { h + 8.0 } else { 0.0 };
+        let bx = x + w - bw;
+        let by = y + if stacked { h + 8.0 } else { 0.0 };
         if !stacked {
-            strip -= bw + 12.0;
+            strip = (strip - bw - 12.0).max(0.0);
         }
-        ui.rect(bx, by, bw, h, h * 0.5, ui.p.cta);
-        let icon_x = bx + (bw - content) * 0.5;
-        ui.icon("play", icon_x, by + (h - icon) * 0.5, icon, ui.p.on_cta);
-        label.draw(ui, icon_x + text_start, by, label.width, h);
-        ui.hit(bx, by, bw, h, Action::Run("ui.playChart", json!({})));
+        let rect = Rect::from_xywh(bx, by, bw, h);
+        if play_enabled {
+            if !ui.p.dark {
+                crate::components::panel_shadow(ui, bx, by, bw, h, h * 0.5, false);
+            }
+            crate::components::pill(ui, rect, ui.p.cta, None);
+            let icon_x = bx + (bw - content) * 0.5;
+            ui.icon("play", icon_x, by + (h - icon) * 0.5, icon, ui.p.on_cta);
+            label.draw(ui, icon_x + text_start, by, label.width, h);
+            ui.hit(bx, by, bw, h, Action::Run("ui.playChart", json!({})));
+        } else {
+            crate::components::pill(ui, rect, ui.p.soft, None);
+        }
     }
-    tab_strip(
-        ui,
-        boards,
-        Rect::from_xywh(x + inset, y + 9.0, strip, h),
-        true,
-    );
+    tab_strip(ui, boards, Rect::from_xywh(x, y, strip, h), true);
     total
 }
 
@@ -1133,6 +1115,89 @@ fn summary(label: &str, count: usize) -> String {
     }
 }
 
+fn cached_weekly_choices(page: &Page, route: &Route) -> Option<(Vec<Button>, String)> {
+    let issues = page.extra["weeklyIssues"].as_array()?;
+    if issues.is_empty() {
+        return None;
+    }
+    let selected = route.params["weeklyNumber"]
+        .as_u64()
+        .or_else(|| string(&route.params["weeklyNumber"]).parse().ok())
+        .unwrap_or(0);
+    let mut active_name = string(&page.extra["weeklyName"]).to_owned();
+    let mut choices = Vec::with_capacity(issues.len());
+    for (i, item) in issues.iter().enumerate() {
+        let n = item["number"]
+            .as_u64()
+            .or_else(|| string(&item["number"]).parse().ok())
+            .unwrap_or(0);
+        let active = if selected == 0 { i == 0 } else { selected == n };
+        let subject = {
+            let s = string(&item["subject"]);
+            if s.is_empty() {
+                string(&item["name"])
+            } else {
+                s
+            }
+        };
+        let label = if subject.is_empty() {
+            format!("第 {n} 期")
+        } else {
+            format!("第 {n} 期 · {subject}")
+        };
+        if active && active_name.is_empty() {
+            active_name = string(&item["name"]).to_owned();
+        }
+        choices.push(
+            Button::new(
+                label,
+                Action::Replace(Route::new(
+                    "ranking",
+                    json!({"board":"weekly","weeklyNumber":n,"weeklyName":item["name"]}),
+                )),
+            )
+            .active(active),
+        );
+    }
+    Some((choices, active_name))
+}
+
+fn weekly_picker_height(viewport: f32) -> f32 {
+    let mobile = viewport <= MOBILE;
+    let h = 40.0;
+    if mobile {
+        h + META_GAP + layout_px(12.48 * 1.5)
+    } else {
+        h
+    }
+}
+
+fn weekly_picker_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let mobile = ui.w <= MOBILE;
+    let h = 40.0;
+    let bw = if mobile { w } else { w.min(260.0) };
+    crate::components::pill(ui, Rect::from_xywh(x, y, bw, h), ui.p.soft, None);
+    let meta_h = layout_px(12.48 * 1.5);
+    if mobile {
+        ui.rect(
+            x,
+            y + h + META_GAP + 2.0,
+            w.min(180.0),
+            14.0,
+            6.0,
+            ui.p.soft,
+        );
+        h + META_GAP + meta_h
+    } else {
+        let dx = bw + layout_px(10.4);
+        let mw = (w - dx).clamp(0.0, 160.0);
+        if mw > 24.0 {
+            ui.rect(x + dx, y + (h - 14.0) * 0.5, mw, 14.0, 6.0, ui.p.soft);
+        }
+        h
+    }
+}
+
 fn weekly_picker(ui: &mut Ui<'_>, choices: &[Button], meta: &str, x: f32, y: f32, w: f32) -> f32 {
     let label = choices
         .iter()
@@ -1144,47 +1209,50 @@ fn weekly_picker(ui: &mut Ui<'_>, choices: &[Button], meta: &str, x: f32, y: f32
     // UiSelect trigger, including its 1px border, padding, gap and chevron.
     let inset = layout_px(13.8);
     let horizontal_gap = layout_px(10.4);
-    let decoration = 2.0 * inset + horizontal_gap + layout_px(6.72) + 2.0 * layout_px(2.4);
+    let icon_size = 14.0;
+    let decoration = 2.0 * inset + horizontal_gap + icon_size;
     let mut label = Label::new(ui, label, &numeric_style(13.0, 1.5, 500, ink(ui)));
     let bw = if mobile {
         w
     } else {
         (label.width + decoration).clamp(184.0, 352.0).min(w)
     };
-    let h = if mobile { 40.0 } else { 34.0 };
-    ui.rect(x, y, bw, h, h * 0.5, ui.p.soft);
-    ui.border(x, y, bw, h, h * 0.5, ui.p.line);
-    label.draw(ui, x + inset, y, bw - decoration, h);
-    let arrow = muted(ui);
-    ui.paint(
-        x + bw - inset - 10.76,
-        y + (h - 10.0) * 0.5 - 1.28,
-        10.0,
-        10.0,
-        |canvas| {
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true).set_color(arrow);
-            canvas.save();
-            canvas.rotate(45.0, Some((5.0, 5.0).into()));
-            canvas.draw_rect(Rect::from_xywh(6.86, 1.64, 1.5, 6.72), &paint);
-            canvas.draw_rect(Rect::from_xywh(1.64, 6.86, 5.22, 1.5), &paint);
-            canvas.restore();
+    let h = 40.0;
+    if !ui.p.dark {
+        crate::components::panel_shadow(ui, x, y, bw, h, h * 0.5, false);
+    }
+    crate::components::pill(
+        ui,
+        Rect::from_xywh(x, y, bw, h),
+        if ui.p.dark {
+            ui.p.surface_elevated
+        } else {
+            ui.p.surface
         },
+        Some(ui.p.line),
+    );
+    label.draw(ui, x + inset, y, (bw - decoration).max(0.0), h);
+    ui.icon(
+        "down",
+        x + bw - inset - icon_size,
+        y + (h - icon_size) * 0.5,
+        icon_size,
+        muted(ui),
     );
     ui.hit(x, y, bw, h, Action::Menu(choices.to_vec()));
+    let total_h = weekly_picker_height(ui.w);
     if meta.is_empty() {
-        return h;
+        return total_h;
     }
     let mut meta = Label::new(ui, meta, &numeric_style(12.48, 1.5, 400, muted(ui)));
     let meta_h = meta.height;
-    let wrap = mobile || bw + horizontal_gap + meta.width > w;
-    let (dx, dy) = if wrap {
-        (0.0, h + if mobile { META_GAP } else { layout_px(7.2) })
+    let (dx, dy) = if mobile {
+        (0.0, h + META_GAP)
     } else {
         (bw + horizontal_gap, (h - meta_h) * 0.5)
     };
-    meta.draw(ui, x + dx, y + dy, w - dx, meta_h);
-    h.max(dy + meta_h)
+    meta.draw(ui, x + dx, y + dy, (w - dx).max(0.0), meta_h);
+    total_h
 }
 
 fn ranking_header(
@@ -1197,17 +1265,32 @@ fn ranking_header(
     gap: f32,
 ) -> f32 {
     let boards = tabs(page, ui.route, ui.settings, true);
-    let top = ranking_bar(ui, &boards, count > 0, x, y, w) + gap;
+    let reserve_play = count > 0 || ui.loading || page.blocks.is_empty();
+    let top = ranking_bar(ui, &boards, reserve_play, count > 0, x, y, w) + gap;
     let x = x + layout_px(3.2);
     let w = (w - 2.0 * layout_px(3.2)).max(0.0);
     let weekly = ui.route.params["board"] == "weekly";
-    let h = if weekly
-        && let Some(Block::Buttons(choices)) = page.blocks.get(1)
-        && !choices.is_empty()
-        && choices.iter().any(|b| b.active)
-    {
-        let span = weekly_span(string(&page.extra["weeklyName"]));
-        weekly_picker(ui, choices, &summary(&span, count), x, y + top, w)
+    let h = if weekly {
+        if let Some(Block::Buttons(choices)) = page.blocks.get(1)
+            && !choices.is_empty()
+            && choices.iter().any(|b| b.active)
+        {
+            let span = weekly_span(string(&page.extra["weeklyName"]));
+            weekly_picker(ui, choices, &summary(&span, count), x, y + top, w)
+        } else if let Some((choices, name)) = cached_weekly_choices(page, ui.route) {
+            let span = weekly_span(&name);
+            weekly_picker(ui, &choices, &summary(&span, count), x, y + top, w)
+        } else if ui.loading || page.blocks.is_empty() {
+            weekly_picker_skeleton(ui, x, y + top, w)
+        } else {
+            let mut label = Label::new(
+                ui,
+                &summary("每周必看", count),
+                &numeric_style(12.8, 1.5, 400, muted(ui)),
+            );
+            label.draw(ui, x, y + top, w, label.height);
+            label.height
+        }
     } else {
         let mut label = string(&page.extra["chartLabel"]);
         if label.is_empty() {
@@ -1218,13 +1301,10 @@ fn ranking_header(
         }
         let text = summary(label, count);
         let mut label = Label::new(ui, &text, &numeric_style(12.8, 1.5, 400, muted(ui)));
-        if label.width > w {
-            ui.text(&text, x, y + top, w, 12.8, false, muted(ui), 2);
-            label.height * 2.0
-        } else {
-            label.draw(ui, x, y + top, w, label.height);
-            label.height
-        }
+        // Always stay single-line with ellipsis so loading -> loaded count
+        // suffix never wraps onto a second line and shifts the video grid.
+        label.draw(ui, x, y + top, w, label.height);
+        label.height
     };
     top + h + gap
 }
@@ -1257,47 +1337,56 @@ fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f
     } else {
         home_header(ui, page, x, y, w, gap)
     };
-    for block in &page.blocks {
-        if let Block::Row { .. } = block {
-            used += ui.block(block, x, y + used, w);
+    let key = if ranked {
+        "ranking.boards"
+    } else {
+        "home.categories"
+    };
+    crate::tabs::route_body(ui, key, |ui| {
+        for block in &page.blocks {
+            if let Block::Row { .. } = block {
+                used += ui.block(block, x, y + used, w);
+            }
         }
-    }
-    if count == 0 {
-        if ui.loading || page.blocks.is_empty() {
-            return used + placeholders(ui, x, y + used, layout) + gap;
+        if count == 0 {
+            if ui.loading || page.blocks.is_empty() {
+                used += draw_placeholders(ui, x, y + used, layout, 8, ranked) + gap;
+                return;
+            }
+            let (message, h) = if ranked {
+                ("该榜单暂无数据", 224.0)
+            } else {
+                ("当前暂无内容，下拉可刷新", 256.0)
+            };
+            ui.center(
+                message,
+                x + 16.0,
+                y + used,
+                (w - 32.0).max(0.0),
+                h,
+                13.76,
+                false,
+                muted(ui),
+            );
+            used += h + gap;
+            return;
         }
-        let (message, h) = if ranked {
-            ("该榜单暂无数据", 224.0)
-        } else {
-            ("当前暂无内容，下拉可刷新", 256.0)
-        };
-        ui.center(
-            message,
-            x + 16.0,
-            y + used,
-            (w - 32.0).max(0.0),
-            h,
-            13.76,
-            false,
-            muted(ui),
-        );
-        return used + h + gap;
-    }
-    used += draw_grid(ui, cards, x, y + used, layout) + gap;
-    // The shell owns pagination and pull-to-refresh. The ranking page always
-    // includes its 1px sentinel, while Home swaps it for the end label.
-    if ranked || page.next.is_some() {
-        used += 1.0 + gap;
-    }
-    if page.next.is_none() {
-        let top = y + used + 24.0;
-        if ui.visible_band(top, 18.0) {
-            let mut label =
-                Label::new(ui, "已浏览全部内容", &text_style(12.0, 1.5, 400, muted(ui)));
-            label.draw(ui, x + (w - label.width).max(0.0) * 0.5, top, w, 18.0);
+        used += draw_grid(ui, cards, x, y + used, layout) + gap;
+        // The shell owns pagination and pull-to-refresh. The ranking page always
+        // includes its 1px sentinel, while Home swaps it for the end label.
+        if ranked || page.next.is_some() {
+            used += 1.0 + gap;
         }
-        used += 24.0 + 18.0 + 8.0 + gap;
-    }
+        if page.next.is_none() {
+            let top = y + used + 24.0;
+            if ui.visible_band(top, 18.0) {
+                let mut label =
+                    Label::new(ui, "已浏览全部内容", &text_style(12.0, 1.5, 400, muted(ui)));
+                label.draw(ui, x + (w - label.width).max(0.0) * 0.5, top, w, 18.0);
+            }
+            used += 24.0 + 18.0 + 8.0 + gap;
+        }
+    });
     used
 }
 
@@ -1317,8 +1406,12 @@ pub fn skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
         "home" => home(ui, &Page::default(), x, y, w),
         "ranking" => ranking(ui, &Page::default(), x, y, w),
         name => {
-            let layout = Grid::new(name, ui.w, w);
-            placeholders(ui, x, y, layout) + layout.row_gap
+            let count = if name == "search" && ui.route.params["tab"] != "live" {
+                6
+            } else {
+                8
+            };
+            placeholders_for(ui, x, y, w, count, false)
         }
     }
 }
@@ -1432,5 +1525,24 @@ mod tests {
         assert_eq!(menu["bvid"], "BV123");
         assert_eq!(menu["durationMs"], 3901000);
         assert_eq!(menu["anchorRect"]["right"].as_f64(), Some(384.0));
+    }
+
+    #[test]
+    fn placeholders_round_to_full_rows_and_match_caption_heights() {
+        assert_eq!(placeholder_count(2, 6), 6);
+        assert_eq!(placeholder_count(4, 6), 8);
+        assert_eq!(placeholder_count(5, 8), 10);
+        assert_eq!(placeholder_count(5, 6), 10);
+        assert_eq!(placeholder_count(4, 8), 8);
+        let mobile_normal = placeholder_caption_height(390.0, false);
+        let mobile_rank = placeholder_caption_height(390.0, true);
+        let desktop_normal = placeholder_caption_height(1280.0, false);
+        let desktop_rank = placeholder_caption_height(1280.0, true);
+        assert!((52.0..=60.0).contains(&mobile_normal));
+        assert!((82.0..=94.0).contains(&mobile_rank));
+        assert!((54.0..=62.0).contains(&desktop_normal));
+        assert!((86.0..=96.0).contains(&desktop_rank));
+        assert_eq!(weekly_picker_height(1280.0), 40.0);
+        assert!((weekly_picker_height(390.0) - 64.3).abs() < 0.5);
     }
 }

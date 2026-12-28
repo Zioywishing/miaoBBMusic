@@ -18,7 +18,7 @@ pub(crate) async fn following_portal(host: &Host) -> Result<Value> {
 pub(super) async fn following(host: &Host, route: &Route) -> Result<Page> {
     let mut out = page("关注动态");
     let p = &route.params;
-    let kind = s(&p["feedType"]).if_empty("all");
+    let kind = s(&p["feedType"]).if_empty("video");
     let payload = json!({"feedType":kind,"offset":p["offset"],"hostMid":p["hostMid"]});
     let (feed, blocked) =
         tokio::join!(call(host, "following.feed", payload), Blocklist::read(host));
@@ -26,7 +26,7 @@ pub(super) async fn following(host: &Host, route: &Route) -> Result<Page> {
     out.blocks.push(tabs(
         route,
         "feedType",
-        &[("all", "全部动态"), ("video", "视频"), ("draw", "图文")],
+        &[("video", "视频"), ("all", "全部动态"), ("draw", "图文")],
     ));
     match feed {
         Ok(data) => {
@@ -272,8 +272,15 @@ pub(super) async fn space(host: &Host, route: &Route) -> Result<Page> {
         "followers" => "space.followers",
         _ => "space.videos",
     };
+    let skip_profile = yes(&p["_skipProfile"]);
     let (profile, data, blocked, core) = tokio::join!(
-        call(host, "space.profile", json!({"mid":mid})),
+        async {
+            if skip_profile || p["_profile"].is_object() {
+                Ok(p["_profile"].clone())
+            } else {
+                call(host, "space.profile", json!({"mid":mid})).await
+            }
+        },
         call(host, method, p.clone()),
         Blocklist::read(host),
         call(host, "app.getCoreSnapshot", json!({})),
@@ -281,7 +288,7 @@ pub(super) async fn space(host: &Host, route: &Route) -> Result<Page> {
     let blocked = blocked?;
     let mut out = page("个人空间");
     match profile {
-        Ok(user) => {
+        Ok(user) if user.is_object() => {
             out.extra["profile"] = user.clone();
             let mut actions = Vec::new();
             if core
@@ -324,6 +331,7 @@ pub(super) async fn space(host: &Host, route: &Route) -> Result<Page> {
                 out.blocks.push(Block::Text(s(&user["sign"]).into()));
             }
         }
+        Ok(_) => {}
         Err(error) => unavailable(&mut out, "个人资料", error),
     }
     out.blocks.push(Block::Buttons(
