@@ -9,6 +9,7 @@
 
 use crate::{
     icons,
+    image_view::{ImageFade, ImageRole, ImageStage},
     images::Images,
     model::{Action, Card},
     script::Script,
@@ -114,12 +115,15 @@ pub struct Lane {
 pub struct ImageRef {
     pub node: NodeId,
     pub url: String,
-    pub qr: bool,
+    pub role: ImageRole,
     pub slot: Slot<Option<sk::Image>>,
+    pub alpha: Slot<f32>,
+    pub fade: ImageFade,
     pub preview: Option<crate::thumbs::Binding>,
     pub w: f32,
     pub h: f32,
-    pub bound: bool,
+    pub stage: ImageStage,
+    pub awaiting: bool,
     pub card: Option<Card>,
 }
 
@@ -631,6 +635,7 @@ impl Scene {
         }
         for i in self.images.drain(..) {
             engine.destroy_slot(i.slot)?;
+            engine.destroy_slot(i.alpha)?;
             if let Some(preview) = i.preview {
                 preview.destroy(engine)?;
             }
@@ -895,52 +900,93 @@ impl Scene {
         dirty
     }
 
+    pub fn images_animating(&self) -> bool {
+        self.images.iter().any(|i| i.fade.active())
+    }
+
+    pub fn animate_images(&mut self, engine: &mut UiEngine, now: Instant) -> bool {
+        let mut dirty = false;
+        let reduced = self.reduced;
+        for image in &mut self.images {
+            if image.fade.active() {
+                match image.fade.tick(engine, image.alpha, now, reduced) {
+                    Ok(changed) => dirty |= changed,
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+        dirty
+    }
+
     /// Use one spatial snapshot for all culling, then update the prebound
-    /// image slots. Each change invalidates only that slot's dependants.
+    /// image slots progressively. Each change invalidates only that slot's dependants.
     pub fn visible_images(
         &mut self,
         engine: &mut UiEngine,
         images: &mut Images,
         w: f32,
         h: f32,
+        dpr: f32,
     ) -> Result<bool> {
         let _scope = lim_ui_core::profile::scope("Images");
-        if self.images.iter().all(|i| i.bound) {
+        if self.images.iter().all(|i| i.stage.is_full()) {
             return Ok(false);
         }
         let viewport = Rect::from_wh(w, h);
         let preload = Rect::from_xywh(0., -h * 0.6, w, h * 2.2);
         let snapshot = engine.spatial_snapshot(self.viewport)?;
-        let mut ready = Vec::new();
+        let mut onscreen = Vec::new();
         let mut next = Vec::new();
         for (idx, i) in self.images.iter().enumerate() {
-            if i.bound || i.url.is_empty() {
+            if i.stage.is_full() || i.url.is_empty() {
                 continue;
             }
             let Ok(rect) = snapshot.map_rect(Some(i.node), None, Rect::from_wh(i.w, i.h)) else {
                 continue;
             };
-            // Give onscreen covers the available fetches before offscreen
+            // Give onscreen images the available fetches before offscreen
             // rows. Map each node once, retaining the same preload distance.
             if viewport.intersects(rect) {
-                if let Some(img) = images.request(&i.url, i.qr) {
-                    ready.push((idx, img));
-                }
+                onscreen.push(idx);
             } else if preload.intersects(rect) {
                 next.push(idx);
             }
         }
-        for idx in next {
+        let mut ready = Vec::new();
+        let mut awaiting_indices = Vec::new();
+        for idx in onscreen.into_iter().chain(next) {
             let i = &self.images[idx];
-            if let Some(img) = images.request(&i.url, i.qr) {
-                ready.push((idx, img));
+            let tier = i.role.target_tier(i.w, i.h, dpr);
+            if let Some(resolved) = images.request_progressive(&i.url, i.role, tier, i.stage) {
+                ready.push((idx, resolved));
+            } else if !i.stage.has_visual() {
+                awaiting_indices.push(idx);
             }
         }
+        for idx in awaiting_indices {
+            self.images[idx].awaiting = true;
+        }
         let changed = !ready.is_empty();
-        for (idx, img) in ready {
+        let reduced = self.reduced;
+        for (idx, resolved) in ready {
             let i = &mut self.images[idx];
-            engine.set_slot(i.slot, Some(img))?;
-            i.bound = true;
+            let from_empty = !i.stage.has_visual();
+            // Synchronous cache/remount hits on first visibility pass reveal at alpha=1.0
+            // with zero flash; images arriving after an async wait fade in over 160 ms.
+            let cached = !i.awaiting;
+            engine.set_slot(i.slot, Some(resolved.image))?;
+            i.stage = resolved.stage;
+            i.fade.reveal(
+                engine,
+                i.alpha,
+                from_empty,
+                cached,
+                i.role.policy().fade_in,
+                reduced,
+            )?;
+            if i.stage.is_full() {
+                i.awaiting = false;
+            }
         }
         Ok(changed)
     }

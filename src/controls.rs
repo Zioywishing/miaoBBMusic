@@ -1158,7 +1158,7 @@ impl Stage<'_> {
                 ui.rect(px, py, tw, th, 10., alpha(HUD, 0.94));
                 ui.border(px, py, tw, th, 10., alpha(Color::WHITE, 0.16));
                 if let Some(url) = tile {
-                    ui.image(url, px + 5., py + 5., frame_w, frame_h, 7.);
+                    ui.scrub_image(url, px + 5., py + 5., frame_w, frame_h, 7.);
                 }
                 center(
                     ui,
@@ -1668,7 +1668,7 @@ impl Stage<'_> {
                     let top = cy - height / 2.;
                     hud_panel(ui, [left, top, width, height], false);
                     if h > 195. {
-                        ui.image(url, left + 7., top + 7., fw, fh, r);
+                        ui.scrub_image(url, left + 7., top + 7., fw, fh, r);
                         ui.border(left + 7., top + 7., fw, fh, r, alpha(Color::WHITE, 0.08));
                     }
                     let row = top + if h <= 195. { 8.2 } else { fh + 14.2 };
@@ -2015,7 +2015,15 @@ pub(crate) fn mini(
             palette.muted,
         );
     } else {
-        ui.image(cover, cover_x, cover_y, l.cover_w, l.cover_h, r);
+        ui.image_layer_with_role(
+            cover,
+            crate::image_view::ImageRole::Cover,
+            cover_x,
+            cover_y,
+            l.cover_w,
+            l.cover_h,
+            r,
+        );
     }
     let inner = if palette.dark {
         Color::WHITE

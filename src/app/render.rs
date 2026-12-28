@@ -1629,7 +1629,9 @@ impl App {
         engine.set_slot(self.scene.search_text_shift, text_motion)?;
         engine.set_slot(self.scene.search_body_shift, body_motion)?;
         if self.scan {
-            let scan = self.scene.visible_images(engine, &mut self.images, w, h);
+            let scan = self
+                .scene
+                .visible_images(engine, &mut self.images, w, h, self.dpr);
             self.images.finish_remount();
             scan?;
             self.scan = false;

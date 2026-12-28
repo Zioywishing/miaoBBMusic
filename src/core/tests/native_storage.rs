@@ -552,3 +552,33 @@ fn persists_caps_sanitizes_recovers_and_clears_saved_queue_in_sqlite() {
     assert!(!reopened.clear_saved_queue().unwrap());
     assert!(reopened.load_saved_queue().unwrap().items.is_empty());
 }
+
+#[test]
+fn thumbhash_persists_across_reopen_and_clears_cleanly() {
+    use miaobb_native_core::infrastructure::image_variants::canonical_image_hash;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("thumbhash.sqlite3");
+    let url_hash = canonical_image_hash("https://i0.hdslb.com/bfs/archive/demo.jpg");
+    let sample_hash = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+    {
+        let store = SqliteUserDataStore::open(&db_path).unwrap();
+        assert_eq!(store.load_thumbhash(&url_hash).unwrap(), None);
+        store.save_thumbhash(&url_hash, &sample_hash).unwrap();
+        assert_eq!(
+            store.load_thumbhash(&url_hash).unwrap().as_deref(),
+            Some(sample_hash.as_slice())
+        );
+        // Invalid keys / payloads are rejected cleanly.
+        assert!(store.save_thumbhash("short", &sample_hash).is_err());
+        assert!(store.save_thumbhash(&url_hash, &[1, 2, 3]).is_err());
+    }
+
+    let reopened = SqliteUserDataStore::open(&db_path).unwrap();
+    let recent = reopened.load_recent_thumbhashes(64).unwrap();
+    assert_eq!(recent.get(&url_hash), Some(&sample_hash));
+
+    reopened.clear_thumbhashes().unwrap();
+    assert!(reopened.load_recent_thumbhashes(64).unwrap().is_empty());
+}

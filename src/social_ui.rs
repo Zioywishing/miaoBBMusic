@@ -1141,7 +1141,7 @@ impl Rich {
                 continue;
             }
             match item {
-                Inline::Emote(url, d) => ui.image(
+                Inline::Emote(url, d) => ui.emote_image(
                     url,
                     a.x + r.center_x() - d / 2.,
                     top + r.center_y() - d / 2.,
@@ -1869,9 +1869,7 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
                 p.muted,
             );
             if !image.is_empty() {
-                with_image_background(ui, Color::TRANSPARENT, |ui| {
-                    ui.image(image, a.x + 1., a.y + 1., aw - 2., 38., aw / 2.)
-                });
+                ui.avatar_image(image, a.x + 1., a.y + 1., aw - 2., 38., aw / 2.);
             }
             cell.edge(ui, 40., aw / 2., p.line);
         }
@@ -4781,49 +4779,27 @@ impl PhotoFrame {
         parent: lim_ui_core::NodeId,
         url: &str,
     ) {
-        use lim_ui_core::{
-            BoundsPolicy, ClipScope, DrawOp, ImageSource, NodeShape, Reactive, VisualSpec,
-        };
+        use crate::image_view::CustomImageGeometry;
+        use lim_ui_core::{NodeShape, Reactive};
         let (w, h) = (self.w + 2. * self.pan(), self.stage_h + 2. * self.pan());
-        let slot = engine.create_slot(None::<skia_safe::Image>);
-        let shape = Reactive::dynamic([slot.into()], move |ctx| {
-            let dst = self.image_bounds(ctx.read(slot)?);
-            let r = if self.zoomed { 20. } else { 10. };
-            Ok(NodeShape::RRect(skia_safe::RRect::new_rect_xy(dst, r, r)))
-        });
-        let dst = Reactive::dynamic([slot.into()], move |ctx| {
-            Ok(self.image_bounds(ctx.read(slot)?))
-        });
-        let visual = VisualSpec {
-            shape,
-            clip: ClipScope::Content,
-            content: vec![DrawOp::Image {
-                image: ImageSource::Slot(slot),
-                src: None,
-                dst: Some(dst),
-                sampling: skia_safe::SamplingOptions::new(
-                    skia_safe::FilterMode::Linear,
-                    skia_safe::MipmapMode::None,
-                ),
-                paint: None,
-                bounds: BoundsPolicy::Auto,
-            }],
-            ..Default::default()
-        };
-        let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
-        // A tap on the photo is inert. Only the surrounding backdrop closes.
-        scene.actions.insert(node, Action::None);
-        scene.images.push(crate::scene::ImageRef {
-            node,
-            slot,
-            url: url.into(),
-            qr: false,
-            card: None,
-            w,
-            h,
-            bound: false,
-            preview: None,
-        });
+        if let Some(node) = crate::ui::mount_viewer_image(engine, scene, parent, url, w, h, move |slot| {
+            let shape = Reactive::dynamic([slot.into()], move |ctx| {
+                let dst = self.image_bounds(ctx.read(slot)?);
+                let r = if self.zoomed { 20. } else { 10. };
+                Ok(NodeShape::RRect(skia_safe::RRect::new_rect_xy(dst, r, r)))
+            });
+            let dst = Reactive::dynamic([slot.into()], move |ctx| {
+                Ok(self.image_bounds(ctx.read(slot)?))
+            });
+            CustomImageGeometry {
+                shape,
+                dst,
+                auto_bounds: true,
+            }
+        }) {
+            // A tap on the photo is inert. Only the surrounding backdrop closes.
+            scene.actions.insert(node, Action::None);
+        }
     }
     fn draw(self, ui: &mut Ui<'_>, a: Area, url: &str) {
         if self.stage_h <= 0. {

@@ -320,6 +320,7 @@ Available routes include {ROUTES}."
             import_mbx: opts.mbx,
             raster_color_type: Some(ColorType::N32),
             renderer_is_gpu: cfg!(all(target_os = "macos", feature = "macos-metal")),
+            avif_decoder: None,
         };
         match opts.screenshot {
             Some(path) => screenshot(launch, &path, opts.size.unwrap_or((1280, 800)), opts.wait),

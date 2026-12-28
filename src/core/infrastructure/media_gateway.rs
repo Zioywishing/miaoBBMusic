@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::body::{Body, HttpBody};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH, CONTENT_RANGE,
@@ -13,6 +13,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::routing::get;
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
@@ -20,6 +21,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::infrastructure::http::webpki_client_builder;
+use crate::infrastructure::image_variants::{
+    CompositeImageResolver, ImageFormatPref, ImageTier, ImageVariantResolver,
+};
 
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 const LIVE_HLS_MAX_SESSIONS: usize = 64;
@@ -246,6 +250,7 @@ pub struct NativeMediaGateway {
     registry: RwLock<MediaRegistry>,
     live_hls: RwLock<LiveHlsRegistry>,
     remote_client: reqwest::Client,
+    image_resolver: RwLock<CompositeImageResolver>,
 }
 
 impl NativeMediaGateway {
@@ -275,7 +280,16 @@ impl NativeMediaGateway {
                 }))
                 .build()
                 .expect("valid media proxy client"),
+            image_resolver: RwLock::new(CompositeImageResolver::new()),
         })
+    }
+
+    /// Registers an additional pluggable CDN image variant resolver.
+    pub fn push_image_resolver(&self, resolver: Box<dyn ImageVariantResolver>) {
+        self.image_resolver
+            .write()
+            .expect("image resolver lock poisoned")
+            .push_resolver(resolver);
     }
 
     pub fn origin(&self) -> &str {
@@ -321,8 +335,9 @@ impl NativeMediaGateway {
 
     /// Resolve a gateway proxy URL back to its original remote HTTPS URL if registered.
     pub fn remote_url_for(&self, resource_url: &str) -> Option<String> {
+        let base = resource_url.split('?').next()?;
         let prefix = format!("{}/media/", self.origin);
-        let token = resource_url.strip_prefix(&prefix)?;
+        let token = base.strip_prefix(&prefix)?;
         let registry = self.registry.read().expect("media registry poisoned");
         let entry = registry.entries.get(token)?;
         match &entry.source {
@@ -648,6 +663,10 @@ fn should_failover_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 403 | 404 | 410 | 412) || status.is_server_error()
 }
 
+fn should_failover_variant_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 400 || should_failover_status(status)
+}
+
 fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
@@ -966,9 +985,17 @@ async fn cors_preflight() -> Response<Body> {
     response(StatusCode::NO_CONTENT, Body::empty(), &[], None)
 }
 
+#[derive(Default, Deserialize)]
+struct MediaQuery {
+    tier: Option<String>,
+    fmt: Option<String>,
+    anim: Option<u8>,
+}
+
 async fn serve_media(
     State(gateway): State<Arc<NativeMediaGateway>>,
     Path(token): Path<String>,
+    Query(query): Query<MediaQuery>,
     request_headers: HeaderMap,
 ) -> Response<Body> {
     let entry = gateway
@@ -993,10 +1020,46 @@ async fn serve_media(
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         }
         let start_idx = active_index.load(Ordering::Relaxed) % urls.len();
-        let mut chosen: Option<(usize, reqwest::Response)> = None;
+        let variant_spec = request_headers
+            .get(RANGE)
+            .is_none()
+            .then(|| {
+                let tier = query.tier.as_deref().and_then(ImageTier::parse)?;
+                (tier != ImageTier::Original).then(|| {
+                    let fmt = query
+                        .fmt
+                        .as_deref()
+                        .and_then(ImageFormatPref::parse)
+                        .unwrap_or(ImageFormatPref::Webp);
+                    let preserve_animation = query.anim.unwrap_or(0) != 0;
+                    (tier, fmt, preserve_animation)
+                })
+            })
+            .flatten();
+
+        // Build ordered (source_idx, candidate_url, is_variant) attempt list.
+        // Variant candidates always end with the unmodified base URL fallback.
+        let mut attempts: Vec<(usize, String, bool)> = Vec::with_capacity(urls.len() * 2);
         for offset in 0..urls.len() {
             let idx = (start_idx + offset) % urls.len();
-            let candidate_url = &urls[idx];
+            let base_url = &urls[idx];
+            if let Some((tier, fmt, preserve_animation)) = variant_spec {
+                let candidates = gateway
+                    .image_resolver
+                    .read()
+                    .expect("image resolver lock poisoned")
+                    .resolve(base_url, tier, fmt, preserve_animation);
+                for candidate in candidates {
+                    let is_variant = candidate != *base_url;
+                    attempts.push((idx, candidate, is_variant));
+                }
+            } else {
+                attempts.push((idx, base_url.clone(), false));
+            }
+        }
+
+        let mut chosen: Option<(usize, reqwest::Response)> = None;
+        for (attempt_idx, (source_idx, candidate_url, is_variant)) in attempts.iter().enumerate() {
             let request = if let Some(headers) = headers {
                 let mut headers = headers.clone();
                 if let Some(range) = request_headers.get(RANGE) {
@@ -1015,11 +1078,16 @@ async fn serve_media(
                 continue;
             };
             let status = upstream.status();
-            let has_more_candidates = offset + 1 < urls.len();
-            if should_failover_status(status) && has_more_candidates {
+            let has_more_candidates = attempt_idx + 1 < attempts.len();
+            let should_retry = if *is_variant {
+                should_failover_variant_status(status)
+            } else {
+                should_failover_status(status)
+            };
+            if should_retry && has_more_candidates {
                 continue;
             }
-            chosen = Some((idx, upstream));
+            chosen = Some((*source_idx, upstream));
             break;
         }
         let Some((winning_idx, upstream)) = chosen else {

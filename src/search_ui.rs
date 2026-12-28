@@ -2212,7 +2212,7 @@ fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
     if !ui.image_failed(avatar) {
         let ty = top + layout_px((anchor_h - 18.) / 2.);
         ui.rect(left, ty, 18., 18., 9., p.soft);
-        ui.image_layer(avatar, left + 1., ty + 1., 16., 16., 8.);
+        ui.avatar_image(avatar, left + 1., ty + 1., 16., 16., 8.);
         ui.border(left, ty, 18., 18., 9., p.line);
         anchor_x += 24.;
     }

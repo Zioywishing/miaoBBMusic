@@ -14,7 +14,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, ensure};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JFloatArray, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JString, JValue},
     sys::{jboolean, jdouble, jfloat, jint, jlong},
 };
 #[cfg(feature = "fixtures")]
@@ -37,8 +37,11 @@ use serde_json::{Value, json};
 
 use crate::{
     app::{App, LaunchOptions, MiaoBiliHostApp, vendor_keys},
+    image_view::ImageRole,
+    images::AvifDecoder,
     platform::{AndroidBridgePlatform, AndroidMediaSnapshot, PlatformCommand, PlatformEvent},
 };
+use miaobb_native_core::infrastructure::image_variants::ImageTier;
 
 #[path = "android_documents.rs"]
 pub(crate) mod documents;
@@ -390,7 +393,9 @@ fn collect_presentation_and_session(
                 let Some(url) = item["url"].as_str() else {
                     continue;
                 };
-                if let Some(image) = app.images.request(url, false)
+                if let Some(image) =
+                    app.images
+                        .request_for_role(url, ImageRole::Emote, ImageTier::Small)
                     && let Some(data) = image.encode(None, sk::EncodedImageFormat::PNG, 100)
                 {
                     out.push(PlatformCommand::DecorateComment {
@@ -456,7 +461,11 @@ fn collect_presentation_and_session(
         }
         if !state.artwork_sent
             && !state.last_artwork_cover.is_empty()
-            && let Some(cover) = app.images.request(&state.last_artwork_cover, false)
+            && let Some(cover) = app.images.request_for_role(
+                &state.last_artwork_cover,
+                ImageRole::Artwork,
+                ImageTier::Medium,
+            )
             && let Some(png_bytes) = encode_artwork_256(&cover)
         {
             out.push(PlatformCommand::MediaArtwork {
@@ -897,6 +906,54 @@ fn key_event_from_android(
     })
 }
 
+fn build_android_avif_decoder(env: &mut JNIEnv, vm: &Arc<JavaVM>) -> Option<AvifDecoder> {
+    let class = env.find_class("com/miaobili/lim/LimImageDecoder").ok()?;
+    let supported = env
+        .call_static_method(&class, "supportsAvif", "()Z", &[])
+        .ok()
+        .and_then(|v| v.z().ok())
+        .unwrap_or(false);
+    if !supported {
+        return None;
+    }
+    let class_ref = env.new_global_ref(class).ok()?;
+    let vm = Arc::clone(vm);
+    Some(AvifDecoder::new(move |bytes, max_edge| {
+        let mut env = vm
+            .attach_current_thread_as_daemon()
+            .map_err(|e| anyhow!("attach JVM for AVIF decode failed: {e}"))?;
+        let packed = env
+            .with_local_frame(16, |env| -> Result<Vec<u8>> {
+                let input = env
+                    .byte_array_from_slice(bytes)
+                    .map_err(|e| anyhow!("JNI byte array alloc failed: {e}"))?;
+                let jclass: &JClass = class_ref.as_obj().into();
+                let res = env
+                    .call_static_method(
+                        jclass,
+                        "decodeAvif",
+                        "([BI)[B",
+                        &[JValue::Object(&input), JValue::Int(max_edge as jint)],
+                    )
+                    .map_err(|e| {
+                        let _ = env.exception_clear();
+                        anyhow!("LimImageDecoder.decodeAvif failed: {e}")
+                    })?
+                    .l()
+                    .map_err(|e| anyhow!("LimImageDecoder.decodeAvif returned non-object: {e}"))?;
+                ensure!(!res.is_null(), "LimImageDecoder.decodeAvif returned null");
+                let out_arr = JByteArray::from(res);
+                env.convert_byte_array(out_arr)
+                    .map_err(|e| anyhow!("convert AVIF RGBA array failed: {e}"))
+            })?;
+        ensure!(packed.len() > 8, "truncated AVIF pixel payload");
+        let width = u32::from_be_bytes([packed[0], packed[1], packed[2], packed[3]]);
+        let height = u32::from_be_bytes([packed[4], packed[5], packed[6], packed[7]]);
+        let rgba = &packed[8..];
+        Ok(lim_image::image_from_rgba8888(width, height, true, rgba)?)
+    }))
+}
+
 // --- 1. 生命周期与表面 ---
 
 #[unsafe(no_mangle)]
@@ -918,6 +975,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
         ensure!(!bridge.is_null(), "LimHostBridge must not be null");
         let vm = Arc::new(env.get_java_vm()?);
         let bridge_ref = env.new_global_ref(&bridge)?;
+        let avif_decoder = build_android_avif_decoder(env, &vm);
 
         // Drop any prior state cleanly before re-initializing.
         // Abandon DirectContext BEFORE dropping gl_importer's Skia GPU staging_surface.
@@ -937,6 +995,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
             import_mbx: None,
             raster_color_type: None,
             renderer_is_gpu: true,
+            avif_decoder,
         };
         let host_app = MiaoBiliHostApp::new(options, Box::new(AndroidBridgePlatform::new()));
         // use_offscreen_fallback = false avoids GLSurfaceView unconditional eglSwapBuffers()

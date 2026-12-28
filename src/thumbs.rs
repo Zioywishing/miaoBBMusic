@@ -437,7 +437,9 @@ impl Cache {
         let mut active = false;
         for image in images {
             let preview = match &target {
-                Some(target) if image.bound => self.lookup(engine, image, target, &mut budget)?,
+                Some(target) if image.stage.is_full() && !image.fade.active() => {
+                    self.lookup(engine, image, target, &mut budget)?
+                }
                 _ => None,
             };
             if let Some(binding) = &mut image.preview {
@@ -548,7 +550,17 @@ mod tests {
         let rect = Rect::from_xywh(18.25, TOP - 8., 120., 67.5);
         let (w, h) = (rect.width(), rect.height());
         let image = engine.create_slot(Some(source()));
-        let mut visual = image_visual(image, w, h, 8., false, false);
+        let alpha = engine.create_slot(1.0_f32);
+        let mut visual = image_visual(
+            image,
+            alpha,
+            w,
+            h,
+            8.,
+            crate::image_view::ImageRole::Cover.policy(),
+            false,
+            None,
+        );
         let preview = Binding::attach(&mut engine, &mut visual, w, h, 8.);
         let cover = scene.add(&mut engine, node, rect, visual);
         let action = Action::Go(Route::new("detail", json!({"videoId":"BV1"})));
@@ -557,11 +569,14 @@ mod tests {
         scene.images.push(ImageRef {
             node: cover,
             slot: image,
+            alpha,
+            fade: Default::default(),
             preview: Some(preview),
             w,
             h,
-            bound: true,
-            qr: false,
+            stage: crate::image_view::ImageStage::Full,
+            awaiting: false,
+            role: crate::image_view::ImageRole::Cover,
             url: "fixture".into(),
             card: Some(Card {
                 title: String::new(),
@@ -718,13 +733,13 @@ mod tests {
         let slot = scene.images[0].slot;
         let mut surface = raster();
         let bg = sk::Color::WHITE;
-        scene.images[0].bound = false;
+        scene.images[0].stage = crate::image_view::ImageStage::Empty;
         engine.set_slot(slot, None)?;
         present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
         assert_eq!(*engine.get_slot(scroll)?, logical);
 
         let original = source();
-        scene.images[0].bound = true;
+        scene.images[0].stage = crate::image_view::ImageStage::Full;
         engine.set_slot(slot, Some(original.clone()))?;
         present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
         assert_ne!(*engine.get_slot(scroll)?, logical);

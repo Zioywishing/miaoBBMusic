@@ -99,6 +99,7 @@ pub struct LaunchOptions {
     pub import_mbx: Option<PathBuf>,
     pub raster_color_type: Option<sk::ColorType>,
     pub renderer_is_gpu: bool,
+    pub avif_decoder: Option<crate::images::AvifDecoder>,
 }
 
 impl Default for LaunchOptions {
@@ -113,6 +114,7 @@ impl Default for LaunchOptions {
             import_mbx: None,
             raster_color_type: Some(sk::ColorType::N32),
             renderer_is_gpu: false,
+            avif_decoder: None,
         }
     }
 }
@@ -698,6 +700,8 @@ impl App {
         let now = Instant::now();
         let scene = Scene::new_at(engine, view.viewport, now)?;
         let mut images = Images::new(handle.clone())?;
+        images.attach_host(host.clone());
+        images.set_avif_decoder(options.avif_decoder.clone());
         images.set_wakeup(wake.clone());
         let mut player = Playback::new(host.clone(), handle.clone());
         player.set_wakeup(wake.clone());
@@ -854,6 +858,7 @@ impl App {
             import_mbx: None,
             raster_color_type: Some(sk::ColorType::RGBA8888),
             renderer_is_gpu: false,
+            avif_decoder: None,
         };
         Self::mount(
             engine,
@@ -1296,6 +1301,7 @@ impl App {
             && !self.scene.script.animating()
             && self.media.transition.is_none()
             && !self.images.pending()
+            && !self.scene.images_animating()
             && !self.rebuild
     }
     pub fn set_coarse(&mut self, value: bool) {
@@ -1367,6 +1373,7 @@ impl App {
             || self.overlays.active()
             || self.scene.script.animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
+            || self.scene.images_animating()
             || self.media.transition.is_some()
             || self.previous.is_some();
         let status = &self.player.status;
@@ -1578,6 +1585,9 @@ impl App {
         }
         if self.scene.animate(engine, dt) {
             self.moved()
+        }
+        if self.scene.animate_images(engine, sample) {
+            self.dirty = true;
         }
         if self.navigation.active() || self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true

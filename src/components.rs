@@ -207,7 +207,7 @@ pub fn avatar(ui: &mut Ui<'_>, x: f32, y: f32, d: f32, url: &str, style: Avatar<
     }
     if !url.is_empty() {
         let pad = if profile { 0. } else { 1. };
-        ui.image_layer(url, x + pad, y + pad, d - pad * 2., d - pad * 2., r - pad);
+        ui.avatar_image(url, x + pad, y + pad, d - pad * 2., d - pad * 2., r - pad);
     }
     if !profile {
         let color = if matches!(style, Avatar::Initial(..)) {
