@@ -462,9 +462,6 @@ impl Ui<'_> {
         self.scene.actions.insert(id, Action::None);
         self.scene.sliders.insert(id, Rc::new(f));
     }
-    pub fn scroll_x(&self, id: &'static str) -> f32 {
-        self.offsets.get(id).map_or(0., |p| p[0])
-    }
     pub fn rail_offset(&mut self, id: &'static str, desired: f32, total: f32, view: f32) -> f32 {
         let value = self.offsets.entry(id).or_insert([desired, 0.]);
         value[0] = value[0].clamp(0., (total - view).max(0.));

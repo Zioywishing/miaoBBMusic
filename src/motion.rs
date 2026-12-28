@@ -9,6 +9,7 @@ use std::{
 /// Unified duration tiers (seconds) per `docs/motion-guidelines.md`.
 pub(crate) const MICRO: f32 = 0.120;
 pub(crate) const STANDARD: f32 = 0.160;
+#[allow(dead_code)]
 pub(crate) const NAV: f32 = 0.240;
 pub(crate) const SEARCH: f32 = 0.280;
 pub(crate) const SPATIAL: f32 = 0.320;
@@ -36,6 +37,7 @@ pub(crate) fn elapsed(start: &Instant) -> Duration {
 
 /// Named easing curves shared by all native UI surfaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Curve {
     Ease,
     Smooth,

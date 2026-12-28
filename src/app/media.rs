@@ -434,7 +434,7 @@ impl App {
             let start = match t {
                 Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
             };
-            if crate::motion::elapsed(&start) >= Duration::from_millis(320) {
+            if crate::motion::elapsed(&start) >= Duration::from_secs_f32(crate::motion::SPATIAL) {
                 if matches!(t, Transition::Cover { reverse: true, .. }) {
                     self.return_page = None;
                 }

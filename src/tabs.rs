@@ -6,9 +6,7 @@ use crate::{
     ui::Ui,
 };
 use anyhow::Result;
-use lim_ui_core::{
-    BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, UiEngine, VisualSpec,
-};
+use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, UiEngine, VisualSpec};
 use skia_safe::{Color, Rect};
 use std::collections::HashMap;
 
@@ -229,9 +227,6 @@ impl TabItem {
         if !self.selected && r.width() > 0. && r.height() > 0. {
             ui.hit(r.left, r.top, r.width(), r.height(), action());
         }
-    }
-    pub fn pill(self, ui: &mut Ui<'_>, bg: skia_safe::Color, border: Option<skia_safe::Color>) {
-        crate::components::pill(ui, self.rect, bg, border);
     }
     pub fn label(self, ui: &mut Ui<'_>, text: &str, font: f32, top: f32, margin: f32) {
         let r = self.rect;
@@ -580,10 +575,10 @@ pub(crate) fn pill_strip(
     let p = ui.p;
     let draw = |ui: &mut Ui<'_>, ox: f32, oy: f32| {
         if let Some((_, left, pw)) = active_bounds {
-            let slot = ui
-                .scene
-                .tab_line
-                .select(ui.engine, key, total, [left, pw], ui.scene.reduced);
+            let slot =
+                ui.scene
+                    .tab_line
+                    .select(ui.engine, key, total, [left, pw], ui.scene.reduced);
             capsule(
                 ui,
                 ox,
@@ -591,7 +586,11 @@ pub(crate) fn pill_strip(
                 total,
                 h,
                 [left, pw],
-                if p.dark { p.surface_elevated } else { p.surface },
+                if p.dark {
+                    p.surface_elevated
+                } else {
+                    p.surface
+                },
                 Some(p.line),
                 !p.dark,
                 slot,
@@ -649,13 +648,25 @@ mod tests {
         let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
         let line = &mut scene.tab_line;
 
-        assert!(line.select(&mut engine, "search", 300., [4., 22.], false).is_none());
-        assert!(line.select(&mut engine, "space.order", 240., [0., 60.], false).is_none());
+        assert!(
+            line.select(&mut engine, "search", 300., [4., 22.], false)
+                .is_none()
+        );
+        assert!(
+            line.select(&mut engine, "space.order", 240., [0., 60.], false)
+                .is_none()
+        );
         assert!(!line.active());
 
         line.remount(&mut engine).unwrap();
-        assert!(line.select(&mut engine, "search", 300., [56., 22.], false).is_some());
-        assert!(line.select(&mut engine, "space.order", 240., [66., 60.], false).is_some());
+        assert!(
+            line.select(&mut engine, "search", 300., [56., 22.], false)
+                .is_some()
+        );
+        assert!(
+            line.select(&mut engine, "space.order", 240., [66., 60.], false)
+                .is_some()
+        );
         line.sample(&mut engine, false).unwrap();
         assert!(line.active());
 

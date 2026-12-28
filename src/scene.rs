@@ -684,6 +684,9 @@ impl Scene {
                     self.focus_from = target;
                     self.focus_to = target;
                     self.focus_rect_t.snap(1.);
+                    if !reduced {
+                        self.focus_alpha.snap(0.12);
+                    }
                 } else if self.focus_to != target {
                     let t = self.focus_rect_t.value;
                     let cur = std::array::from_fn(|i| {

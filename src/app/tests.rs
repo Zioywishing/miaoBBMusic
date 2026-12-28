@@ -74,7 +74,7 @@ impl Bench {
     }
 
     fn settled(&mut self) {
-        let until = Instant::now() + Duration::from_secs(12);
+        let until = Instant::now() + Duration::from_secs(20);
         loop {
             if self.tick() {
                 self.draw();

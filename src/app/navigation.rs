@@ -414,6 +414,10 @@ fn append_page(page: &mut Page, mut more: Page) {
 }
 impl App {
     pub(super) fn load(&mut self, retain: bool) {
+        self.load_with_hints(retain, false);
+    }
+
+    fn load_with_hints(&mut self, retain: bool, reuse_shared: bool) {
         let mut route = self.screen.route.clone();
         if route.name == "player" {
             route = self
@@ -421,6 +425,60 @@ impl App {
                 .route
                 .clone()
                 .unwrap_or_else(|| Route::root("home"));
+        }
+        if reuse_shared {
+            let old = &self.screen.page.extra;
+            match route.name {
+                "space"
+                    if old["profile"].is_object()
+                        && num(&old["profile"]["mid"]) == num(&route.params["mid"]) =>
+                {
+                    route.params["_profile"] = old["profile"].clone();
+                }
+                "live"
+                    if route.params["roomId"].is_null()
+                        && route.params["tab"] != "followed"
+                        && old["areas"].is_array() =>
+                {
+                    route.params["_areas"] = old["areas"].clone();
+                }
+                "ranking"
+                    if route.params["board"] == "weekly" && old["weeklyIssues"].is_array() =>
+                {
+                    route.params["_weeklyIssues"] = old["weeklyIssues"].clone();
+                }
+                "favorites"
+                    if route.params["tab"] == "cloud"
+                        && num(&route.params["folderId"]) > 0
+                        && s(&route.params["pick"]).is_empty()
+                        && num(&route.params["srcFolderId"]) == 0
+                        && old["folders"].is_array() =>
+                {
+                    route.params["_keepFolders"] = json!(true);
+                    if let Some(folder) = old["folders"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|f| f["id"] == route.params["folderId"]))
+                    {
+                        let subscribed = folder["ownership"] == "collected";
+                        if route.params["readOnly"].is_null() {
+                            route.params["readOnly"] = json!(subscribed);
+                        }
+                        if route.params["subscribed"].is_null() {
+                            route.params["subscribed"] = json!(subscribed);
+                        }
+                    }
+                }
+                "messages" if route.params["cursorId"].is_null() && old["unread"].is_object() => {
+                    route.params["unread"] = old["unread"].clone();
+                }
+                "detail" if old["supplemented"] == true => {
+                    route.params["_keepSupplement"] = json!(true);
+                }
+                "search" if route.params["_skipHistory"].is_null() => {
+                    route.params["_skipHistory"] = json!(true);
+                }
+                _ => {}
+            }
         }
         self.cancel_requests();
         if route.name == "following" {
@@ -656,6 +714,12 @@ impl App {
                                     }
                                 }
                                 carried_supplement = true;
+                            }
+                            if name == "favorites"
+                                && page.extra["folders"].is_null()
+                                && self.screen.page.extra["folders"].is_array()
+                            {
+                                page.extra["folders"] = self.screen.page.extra["folders"].clone();
                             }
                             self.screen.page = page.into();
                             self.screen.stale = false;
@@ -1931,7 +1995,7 @@ impl App {
             self.focus = None;
             self.hover = None;
             self.retry = None;
-            self.load(true);
+            self.load_with_hints(true, true);
             return true;
         }
 
@@ -2022,7 +2086,7 @@ impl App {
         self.screen.page = Rc::new(transitional);
         self.screen.stale = true;
         self.offsets = Some(next_offsets);
-        self.load(false);
+        self.load_with_hints(false, true);
         true
     }
 

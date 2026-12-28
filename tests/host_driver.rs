@@ -32,7 +32,9 @@ fn write_test_fixture_cover(dir: &std::path::Path) {
         return;
     }
     let mut surface = sk::surfaces::raster_n32_premul((1, 1)).expect("1x1 surface");
-    surface.canvas().clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
+    surface
+        .canvas()
+        .clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
     let jpeg = surface
         .image_snapshot()
         .encode(None, sk::EncodedImageFormat::JPEG, 80)
@@ -53,7 +55,15 @@ impl Harness {
     fn new(size: [u32; 2], dpr: f32, buffer_count: usize, reduced_motion: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let platform: Box<dyn PlatformBridge> = Box::new(HeadlessPlatform::new(dir.path()));
-        Self::with_platform(dir, size, dpr, buffer_count, reduced_motion, false, platform)
+        Self::with_platform(
+            dir,
+            size,
+            dpr,
+            buffer_count,
+            reduced_motion,
+            false,
+            platform,
+        )
     }
 
     fn new_android(size: [u32; 2], dpr: f32, reduced_motion: bool) -> Self {
@@ -126,7 +136,9 @@ impl Harness {
         self.last_frame_ns = now_ns;
         self.driver.step_frame_at(now_ns).expect("step_frame_at");
         let mut gpu = GpuImportContext::raster(self.host.pump().gpu_generation());
-        self.driver.run_gpu_import(&mut gpu).expect("run_gpu_import");
+        self.driver
+            .run_gpu_import(&mut gpu)
+            .expect("run_gpu_import");
         let bg = self.driver.background();
         self.host
             .draw_frame(self.driver.engine_mut(), bg)
@@ -242,7 +254,10 @@ fn cold_start_settles_to_idle_with_zero_polling_and_tears_down_cleanly() {
     h.settle();
 
     let hint = h.driver.schedule_hint();
-    assert!(!hint.continuous_redraw, "idle app must not request continuous redraw");
+    assert!(
+        !hint.continuous_redraw,
+        "idle app must not request continuous redraw"
+    );
     assert!(!hint.has_ready_work, "settled app must have no ready work");
     if let Some(deadline_ns) = hint.next_deadline_ns {
         let delay = Duration::from_nanos(deadline_ns.saturating_sub(h.now_ns()));
@@ -262,7 +277,10 @@ fn cold_start_settles_to_idle_with_zero_polling_and_tears_down_cleanly() {
 
     let rgba = h.host.read_presented_rgba().expect("read rgba");
     assert_eq!(rgba.len(), 1280 * 800 * 4);
-    assert!(has_non_uniform_pixels(&rgba), "home frame must not be blank");
+    assert!(
+        has_non_uniform_pixels(&rgba),
+        "home frame must not be blank"
+    );
 
     h.driver.on_close_requested();
     assert!(!h.driver.is_initialized());
@@ -336,7 +354,11 @@ fn partial_repaint_matches_full_repaint_pixel_for_pixel() {
     // Force a full repaint on the exact same engine state and compare pixels 1:1.
     let metrics = h.host.metrics();
     let _ = h.host.recreate_view(metrics).expect("recreate_view");
-    let full_stats = h.draw_once();
+    let bg = h.driver.background();
+    let full_stats = h
+        .host
+        .draw_frame(h.driver.engine_mut(), bg)
+        .expect("full draw_frame");
     assert!(
         full_stats.repaint_full,
         "expected full repaint, got {full_stats:?}"
@@ -381,7 +403,11 @@ fn offscreen_capture_abort_frame_preserves_partial_repaint_parity() {
 
     let metrics = h.host.metrics();
     let _ = h.host.recreate_view(metrics).expect("recreate_view");
-    let full_stats = h.draw_once();
+    let bg = h.driver.background();
+    let full_stats = h
+        .host
+        .draw_frame(h.driver.engine_mut(), bg)
+        .expect("full draw_frame");
     assert!(
         full_stats.repaint_full,
         "expected full repaint, got {full_stats:?}"
@@ -968,7 +994,10 @@ fn desktop_focused_false_strips_uncommitted_ime_and_releases_right_boost() {
             },
         })
         .expect("ime preedit");
-    assert_eq!(h.driver.app().app().unwrap().input_text(), Some("现场nihao"));
+    assert_eq!(
+        h.driver.app().app().unwrap().input_text(),
+        Some("现场nihao")
+    );
 
     h.driver
         .on_event(HostEvent::Focused(false))
@@ -1022,7 +1051,10 @@ fn android_occluded_preserves_native_editor_composing_text() {
             },
         );
     }
-    assert_eq!(h.driver.app().app().unwrap().input_text(), Some("测试nihao"));
+    assert_eq!(
+        h.driver.app().app().unwrap().input_text(),
+        Some("测试nihao")
+    );
 
     // Activity.onPause() delivers Occluded(true); native LimEditText stays intact.
     h.driver
