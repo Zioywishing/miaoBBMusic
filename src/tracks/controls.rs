@@ -273,25 +273,9 @@ impl Tracks {
             controls.push(page(&format!("逐句查看 · {}", cues.lines.len()), Some(0)));
         }
         out.push(Block::Buttons(controls));
-        if let Some(index) = self.line_page {
-            let mut navigation = Vec::new();
-            if index > 0 {
-                navigation.push(page("上一页", Some(index - 1)))
-            }
-            if (index + 1) * PAGE_SIZE < cues.lines.len() {
-                navigation.push(page("下一页", Some(index + 1)));
-            }
-            if !navigation.is_empty() {
-                out.push(Block::Buttons(navigation));
-            }
+        if self.line_page.is_some() {
             let secondary = self.cues(self.secondary);
-            for (n, line) in cues
-                .lines
-                .iter()
-                .enumerate()
-                .skip(index * PAGE_SIZE)
-                .take(PAGE_SIZE)
-            {
+            for (n, line) in cues.lines.iter().enumerate() {
                 let ms = line.from_ms.saturating_add_signed(self.offset_ms);
                 let end = line.to_ms.saturating_add_signed(self.offset_ms);
                 let translation = secondary.map_or("", |track| track.paired_text(line));
@@ -378,9 +362,6 @@ impl Tracks {
             "tracks.subtitles" => {
                 let active = enabled(self.subtitle_override.unwrap_or(prefs.subtitles))?;
                 self.subtitle_override = Some(active);
-                if !active {
-                    self.reset_selection();
-                }
             }
             "tracks.chapters" => {
                 self.chapter_override =

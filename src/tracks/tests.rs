@@ -244,9 +244,12 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
     press(&mut t, "弹幕设置");
     press(&mut t, "滚动");
     assert!(t.danmaku(1500).is_empty());
-    assert_eq!(t.danmaku(8200)[0].3, 0xd9fb7299);
+    // Fixed top comments fade in over 120 ms from their start time (8200 ms).
+    assert_eq!(t.danmaku(8200)[0].3 & 0x00ff_ffff, 0x00fb_7299);
+    assert_eq!(t.danmaku(8200)[0].3 >> 24, 0);
+    assert_eq!(t.danmaku(8320)[0].3, 0xd9fb7299);
     press(&mut t, "弹幕");
-    assert!(t.danmaku(8200).is_empty());
+    assert!(t.danmaku(8320).is_empty());
     t.clear();
     assert!(t.poll() && !t.poll());
     assert!(t.blocks().is_empty() && t.subtitle(0).is_empty());
@@ -386,7 +389,12 @@ async fn local_caption_choices_survive_unrelated_snapshots_and_never_change_feat
     assert!(!t.danmaku_enabled());
     t.handle("tracks.subtitles", json!({"enabled":false}))
         .unwrap();
-    assert_eq!((t.primary, t.secondary, t.offset_ms), (None, None, 0));
+    // Toggling subtitles off preserves primary/secondary tracks and offset for when turned back on.
+    assert_eq!(
+        (t.primary, t.secondary, t.offset_ms),
+        (Some(Choice::Online(0)), Some(Choice::Online(1)), 500)
+    );
+    assert!(t.subtitle(500).is_empty());
     let update = call(
         &t.host,
         "settings.update",
@@ -839,4 +847,112 @@ async fn stale_dialog_cannot_write_another_part_or_overwrite_newer_native_data()
             .any(|b| matches!(b, Block::Text(message) if message.contains("更改")))
     );
     assert_eq!(t.local().unwrap().primary.at(0), "乙");
+}
+
+#[tokio::test]
+async fn subtitle_toggle_preserves_track_selection_and_offset() {
+    let (_dir, mut t) = fixture(json!({"showSubtitles": true})).await;
+    t.open("BV1FIXTURE001", "1000");
+    settle(&mut t).await;
+    t.handle("tracks.primary", json!({"track": 1})).unwrap();
+    t.handle("tracks.secondary", json!({"track": 0})).unwrap();
+    t.handle("tracks.offset", json!({"ms": 500})).unwrap();
+    let active_text = t.subtitle(600);
+    assert!(!active_text.is_empty());
+
+    t.handle("tracks.subtitles", json!({"enabled": false}))
+        .unwrap();
+    assert!(!t.subtitles_enabled());
+    assert!(t.subtitle(600).is_empty());
+    assert_eq!(t.primary, Some(Choice::Online(1)));
+    assert_eq!(t.secondary, Some(Choice::Online(0)));
+    assert_eq!(t.offset_ms, 500);
+
+    t.handle("tracks.subtitles", json!({"enabled": true}))
+        .unwrap();
+    assert!(t.subtitles_enabled());
+    assert_eq!(t.primary, Some(Choice::Online(1)));
+    assert_eq!(t.secondary, Some(Choice::Online(0)));
+    assert_eq!(t.offset_ms, 500);
+    assert_eq!(t.subtitle(600), active_text);
+}
+
+#[tokio::test]
+async fn subtitle_lines_emit_all_cues_for_full_search() {
+    let (_dir, mut t) = fixture(json!({"showSubtitles": true})).await;
+    t.open("BV1FIXTURE001", "1000");
+    settle(&mut t).await;
+    let mut lrc = String::new();
+    for i in 0..25 {
+        lrc.push_str(&format!("[00:{:02}.00]第{}句台词\n", i * 2, i + 1));
+    }
+    enter(&mut t, "粘贴歌词", &lrc).await;
+    t.handle("tracks.lines", json!({"page": 0})).unwrap();
+    let blocks = t.blocks();
+    let rows: Vec<_> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Row {
+                title,
+                action: Action::Run("player.seek", _),
+                ..
+            } => Some(title.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 25);
+    assert_eq!(rows[0], "第1句台词");
+    assert_eq!(rows[24], "第25句台词");
+}
+
+#[test]
+fn scrolling_danmaku_enters_and_exits_fully_outside_edges_and_fixed_fades() {
+    let page = json!({
+        "items": [
+            {"timeMs": 1000, "mode": 1, "color": "#ffffff", "text": "这是一条足够长的滚动弹幕"},
+            {"timeMs": 1000, "mode": 6, "color": "#66ccff", "text": "逆向弹幕测试"},
+            {"timeMs": 2000, "mode": 5, "color": "#fb7299", "text": "顶部固定弹幕"}
+        ]
+    });
+    let mut stream = danmaku::Stream::parse(&page, &json!([])).unwrap();
+    let style = danmaku::Style::read(&json!({
+        "opacity": 0.85, "speed": 1.0, "fontSize": 20.0, "area": 1.0
+    }));
+    stream.layout(style, false);
+
+    // At exact start (age == 0), scroll enters completely past right edge
+    // (> 1.0 + half_width) and reverse enters completely past left edge (< -half_width).
+    // "这是一条足够长的滚动弹幕" = 12 CJK chars -> half_width = 0.30.
+    // "逆向弹幕测试" = 6 CJK chars -> half_width = 0.15.
+    let start = stream.at(1000);
+    let scroll_start = start.iter().find(|d| d.0.contains("滚动弹幕")).unwrap();
+    assert!(scroll_start.1 > 1.30, "scroll start x={}", scroll_start.1);
+    let rev_start = start.iter().find(|d| d.0.contains("逆向弹幕")).unwrap();
+    assert!(rev_start.1 < -0.15, "reverse start x={}", rev_start.1);
+
+    // Right before scroll_ms (7500 ms), scroll has exited completely past left edge
+    // (< -half_width) and reverse has exited completely past right edge (> 1.0 + half_width).
+    let end = stream.at(8499);
+    let scroll_end = end.iter().find(|d| d.0.contains("滚动弹幕")).unwrap();
+    assert!(scroll_end.1 < -0.30, "scroll end x={}", scroll_end.1);
+    let rev_end = end.iter().find(|d| d.0.contains("逆向弹幕")).unwrap();
+    assert!(rev_end.1 > 1.15, "reverse end x={}", rev_end.1);
+
+    // Top fixed comment fades in over 120 ms and fades out over the final 120 ms of its 4000 ms life.
+    let top_alpha = |at: u64| {
+        stream
+            .at(at)
+            .into_iter()
+            .find(|d| d.0 == "顶部固定弹幕")
+            .map(|d| d.3 >> 24)
+    };
+    let a0 = top_alpha(2000).unwrap();
+    let a_mid_in = top_alpha(2060).unwrap();
+    let a_full = top_alpha(2120).unwrap();
+    let a_mid_out = top_alpha(5940).unwrap();
+    assert_eq!(a0, 0);
+    assert!(a_mid_in > 0 && a_mid_in < a_full);
+    assert_eq!(a_full, 0xd9);
+    assert!(a_mid_out > 0 && a_mid_out < a_full);
+    assert!(top_alpha(6000).is_none());
 }

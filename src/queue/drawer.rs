@@ -147,6 +147,7 @@ impl Queue {
     pub fn extra(&self) -> Value {
         let prefs = self.prefs();
         let mut data = self.player_ui();
+        data["ready"] = json!(self.ready);
         data["items"] = json!(self.list.items);
         data["currentItem"] = json!(self.list.current.map(|i| &self.list.items[i]));
         data["currentIndex"] = json!(self.list.current.map_or(-1, |i| i as i64));

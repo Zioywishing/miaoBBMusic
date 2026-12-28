@@ -2,8 +2,9 @@
 //! several progress layers (including markers between the fill and thumb),
 //! but only one elapsed-time label.
 use super::{Bounds, INK, alpha, clock_seconds, paragraph, progress_ratio};
-use crate::{playback::Status, ui::Ui};
+use crate::{motion, playback::Status, ui::Ui};
 use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NativeDraw, NodeId, UiEngine, VisualSpec};
+use serde_json::Value;
 use skia_safe::{
     AutoCanvasRestore, BlurStyle, Canvas, ClipOp, Color, MaskFilter, RRect, Rect,
     textlayout::{FontCollection, Paragraph, TextAlign},
@@ -14,8 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MINI_FILL: Duration = Duration::from_millis(120);
-const HOVER: Duration = Duration::from_millis(140);
+const MINI_FILL: Duration = Duration::from_millis(260);
+const MINI_REBASE: Duration = Duration::from_millis(245);
+const HOVER: Duration = Duration::from_millis((motion::MICRO * 1000.) as u64);
 
 #[derive(Default, Clone, Copy)]
 struct Tween {
@@ -47,7 +49,7 @@ impl Tween {
         }
         let t = dt.as_secs_f32() / duration.as_secs_f32();
         let t = if eased {
-            crate::chrome::ease(160. * t)
+            motion::Curve::Ease.eval(t)
         } else {
             t
         };
@@ -60,6 +62,7 @@ impl Tween {
 pub(super) struct MiniProgress {
     pub(super) duration_ms: u64,
     value: Cell<f32>,
+    target_ms: Cell<u64>,
     motion: Cell<Tween>,
 }
 
@@ -69,6 +72,7 @@ impl MiniProgress {
         Self {
             duration_ms: status.duration_ms,
             value: Cell::new(ratio),
+            target_ms: Cell::new(status.position_ms),
             motion: Cell::new(Tween {
                 to: ratio,
                 ..Default::default()
@@ -79,16 +83,26 @@ impl MiniProgress {
     fn update(&self, ms: u64, now: Instant, reduced: bool, remounted: bool) -> bool {
         let mut tween = self.motion.get();
         let target = progress_ratio(ms, self.duration_ms);
+        let elapsed = tween
+            .start
+            .map_or(Duration::MAX, |start| now.saturating_duration_since(start));
         let running = tween.start.is_some();
         let mut value = tween.sample(now, MINI_FILL, false);
         if reduced {
             tween.snap(target);
+            self.target_ms.set(ms);
             value = target;
-        } else if target != tween.to && (!running || remounted) {
-            // A frame requested by the tween also polls the decoder. Do not
-            // chase those samples forever. Only a new external tick (or a
-            // remount for a seek/session event) starts the next 120 ms run.
-            tween.start(value, target, now);
+        } else if target != tween.to {
+            // A 260 ms glide window overlaps the 250 ms playback tick cadence so
+            // consecutive ticks chain seamlessly with zero freeze. Mid-window
+            // decoder reads are ignored until the next cadence boundary unless
+            // a seek/remount happens.
+            let jumped = target < tween.to || ms.abs_diff(self.target_ms.get()) > 1000;
+            let next_cadence = running && elapsed >= MINI_REBASE && elapsed < MINI_FILL;
+            if !running || remounted || jumped || next_cadence {
+                tween.start(value, target, now);
+                self.target_ms.set(ms);
+            }
         }
         self.motion.set(tween);
         self.value.replace(value) != value
@@ -149,6 +163,21 @@ struct Rail {
     fraction: Rc<Cell<f32>>,
 }
 
+/// Last-rendered snapshots for transient non-bar player overlays so they can
+/// complete symmetric 120 ms fade-outs after their backing state clears.
+#[derive(Default)]
+pub(super) struct OverlayCache {
+    pub toast: String,
+    pub live_notice: Option<(String, bool)>,
+    pub gesture: Value,
+    pub scrub_preview: Option<(u64, String, Option<String>)>,
+    pub spinner_reason: String,
+    pub error: Option<String>,
+    pub auto_next: Option<(String, u64)>,
+    pub sleep_label: String,
+    pub loop_pill: Option<(u64, Option<u64>, Option<u64>)>,
+}
+
 #[derive(Default)]
 pub struct TransportClock {
     rails: Vec<Rail>,
@@ -161,6 +190,7 @@ pub struct TransportClock {
     // Keep the last paragraph across rebuilds for scrubs, hover and motion.
     // The node itself is always detached by clear().
     text: Option<Rc<TimeText>>,
+    pub(super) overlays: OverlayCache,
 }
 
 impl TransportClock {
@@ -497,14 +527,20 @@ mod tests {
         clock.advance_at(1000, &mut engine, start)?;
         assert!(!clock.active());
         // Decoder position keeps changing while animation frames are requested.
-        for (tick, expected) in [(0, 0.25), (30, 0.375), (60, 0.5), (90, 0.625), (120, 0.75)] {
+        for (tick, expected) in [
+            (0, 0.25),
+            (65, 0.375),
+            (130, 0.5),
+            (195, 0.625),
+            (260, 0.75),
+        ] {
             clock.advance_at(
                 3000 + tick,
                 &mut engine,
                 start + Duration::from_millis(tick),
             )?;
-            assert_eq!(progress.value.get(), expected);
-            assert_eq!(clock.active(), tick < 120);
+            assert!((progress.value.get() - expected).abs() < 1e-4);
+            assert_eq!(clock.active(), tick < 260);
         }
         clock.mini.as_mut().unwrap().loading = true;
         assert!(clock.active());
@@ -544,10 +580,10 @@ mod tests {
         clock.timeline_hover(true);
         clock.advance_at(3200, &mut engine, start)?;
         assert!(clock.active());
-        let middle = start + Duration::from_micros(38500);
-        clock.advance_at(3238, &mut engine, middle)?;
-        assert!((intensity.get() - 0.8).abs() < 0.001);
-        clock.advance_at(3340, &mut engine, start + HOVER)?;
+        let middle = start + Duration::from_millis(33);
+        clock.advance_at(3233, &mut engine, middle)?;
+        assert!((intensity.get() - 0.8).abs() < 0.01);
+        clock.advance_at(3320, &mut engine, start + HOVER)?;
         assert_eq!(intensity.get(), 1.);
         assert!(!clock.active());
         clock.timeline_hover(false);
@@ -619,6 +655,67 @@ mod tests {
         clock.advance(2500, &mut engine)?;
         assert_eq!(fraction.get(), 0.);
         assert_eq!(text.second.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mini_progress_glides_continuously_across_250ms_playback_ticks() -> anyhow::Result<()> {
+        let mut engine = UiEngine::new();
+        let node =
+            engine.create_viewport(VP, skia_safe::Size::new(200., 2.), 1., Default::default())?;
+        let progress = Rc::new(MiniProgress::new(&Status {
+            duration_ms: 10_000,
+            position_ms: 1000,
+            ..Default::default()
+        }));
+        let mut clock = TransportClock {
+            mini: Some(MiniRail {
+                node,
+                progress: progress.clone(),
+                reduced: false,
+                loading: false,
+                remounted: true,
+            }),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        clock.advance_at(1000, &mut engine, t0)?;
+        assert!(!clock.active());
+
+        // First 250 ms playback tick arrives at t0 and initiates the 260 ms glide.
+        clock.advance_at(1250, &mut engine, t0)?;
+        assert!(clock.active());
+
+        // Simulate 250 ms decoder ticks sampled every 50 ms across multiple
+        // cadences: the bar glides monotonically with zero mid-cadence freeze.
+        let mut prev = progress.value.get();
+        for step in 1..=15_u64 {
+            let elapsed_ms = step * 50;
+            let decoded_ms = 1250 + (elapsed_ms / 250) * 250;
+            clock.advance_at(
+                decoded_ms,
+                &mut engine,
+                t0 + Duration::from_millis(elapsed_ms),
+            )?;
+            let val = progress.value.get();
+            assert!(
+                val > prev,
+                "stalled at {elapsed_ms} ms: prev={prev}, val={val}"
+            );
+            assert!(clock.active(), "dropped active at {elapsed_ms} ms");
+            prev = val;
+        }
+        // Once playback pauses (position stops advancing), the tween settles cleanly.
+        let paused_pos = 2000;
+        let t_pause = t0 + Duration::from_millis(750);
+        clock.advance_at(paused_pos, &mut engine, t_pause)?;
+        clock.advance_at(
+            paused_pos,
+            &mut engine,
+            t_pause + Duration::from_millis(260),
+        )?;
+        assert!((progress.value.get() - 0.2).abs() < 1e-4);
+        assert!(!clock.active());
         Ok(())
     }
 }
