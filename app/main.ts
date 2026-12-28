@@ -70,11 +70,12 @@ function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
 // loads that leave existing content on screen, without intercepting input.
 function Activity(ui: Shell) {
   return Show({
-    when: ui.loading,
+    when: () => ui.loading() || ui.loadingVisible(),
     children: (scope) => {
       const offset = createDerivedSlot(scope, SlotKind.Matrix, () =>
         skia().Matrix.translate(ui.reduced() ? 0 : ui.width() * (1.3 * ui.loadingPhase() - 0.3), 0),
       );
+      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.loadingAlpha());
       return LimNode({
         style: () => ({
           position: t.Position.Absolute,
@@ -83,6 +84,7 @@ function Activity(ui: Shell) {
         }),
         visual: () => ({
           transform: offset.handle,
+          layer: { opacity: opacity.handle },
           hit: HitMode.IgnoreSubtree,
           content: [
             { op: 'shape', paint: { color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f') } },
@@ -97,9 +99,13 @@ function Toast(ui: Shell) {
   const size = signal({ width: 0, height: 0 });
   let card: NodeHandle | undefined;
   const node = Show({
-    when: ui.toast,
-    children: (scope, text) =>
-      LimNode(
+    when: ui.toastDisplay,
+    children: (scope, text) => {
+      const shift = createDerivedSlot(scope, SlotKind.Matrix, () =>
+        skia().Matrix.translate(0, ui.toastDy()),
+      );
+      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.toastAlpha());
+      return LimNode(
         {
           style: () => ({
             ...screen,
@@ -117,20 +123,32 @@ function Toast(ui: Shell) {
             },
             onUnmountNode: () => {
               card = undefined;
+              size({ width: 0, height: 0 });
             },
             style: fixed({
               padding: { left: pad(16), right: pad(16), top: pad(10), bottom: pad(10) },
             }),
-            visual: () => ({
-              hit: HitMode.IgnoreSubtree,
-              shape: { kind: 'RRect', rect: { x: 0, y: 0, ...size() }, radius: 10 },
-              underlay: [
-                {
-                  op: 'shape',
-                  paint: { color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'), antiAlias: true },
-                },
-              ],
-            }),
+            visual: () => {
+              const s = size();
+              return {
+                hit: HitMode.IgnoreSubtree,
+                transform: shift.handle,
+                layer: { opacity: opacity.handle },
+                shape:
+                  s.width > 0 && s.height > 0
+                    ? { kind: 'RRect', rect: { x: 0, y: 0, ...s }, radius: 10 }
+                    : { kind: 'SelfBox' },
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: {
+                      color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'),
+                      antiAlias: true,
+                    },
+                  },
+                ],
+              };
+            },
           },
           LimText(scope, {
             text,
@@ -143,15 +161,25 @@ function Toast(ui: Shell) {
             color: () => hexColor4f(ui.dark() ? '#0e0f12' : '#fff'),
           }),
         ),
-      ),
+      );
+    },
   });
   // Size the rounded background from SkParagraph's actual wrapped layout.
-  function measure() {
-    if (!card) return;
+  // Read layout inside `withSpatial` (read-only phase) and commit the signal
+  // update afterwards so UiEngine is never mutated during `SpatialQuery`.
+  function readLayout() {
+    if (!card) return undefined;
     const { width, height } = engine().layout(card);
-    size({ width, height });
+    return { width, height };
   }
-  return { node, measure };
+  function applyLayout(box: { width: number; height: number } | undefined) {
+    if (!box) return false;
+    const prev = size();
+    if (prev.width === box.width && prev.height === box.height) return false;
+    size(box);
+    return true;
+  }
+  return { node, readLayout, applyLayout };
 }
 
 function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
@@ -279,12 +307,17 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
     const frame = ui.frame();
-    const message = ui.toast();
+    const message = ui.toastDisplay();
+    let toastBox: { width: number; height: number } | undefined;
     if (measuredFrame !== frame || (message && measuredToast !== message)) {
       // PageFrame starts at (0, 0). Its child's local box also preserves
       // the non-empty axis when a window is temporarily shorter than chrome.
-      rect = engine().withSpatial(viewport, () => engine().layout(content));
-      toast.measure();
+      rect = engine().withSpatial(viewport, () => {
+        const measured = engine().layout(content);
+        toastBox = toast.readLayout();
+        return measured;
+      });
+      if (toast.applyLayout(toastBox)) flushAll();
       measuredFrame = frame;
     }
     measuredToast = message;

@@ -751,40 +751,56 @@ impl Ui<'_> {
         let clear = !self.draft.is_empty();
         let submit = clear && self.editing;
         let trailing = crate::search_ui::trailing(clear, self.editing);
-        crate::controls::layer(self, Some(self.scene.search_text_shift), None, true, |ui| {
-            ui.field(
-                x + 44.,
-                y,
-                (w - 44. - trailing).max(1.),
-                h,
-                "搜索视频、UP 主或粘贴链接",
-                16.,
-            );
-        });
-        if clear {
-            self.icon(
-                "close",
-                x + w - trailing + 14.,
-                y + h / 2. - 8.,
-                16.,
-                p.muted,
-            );
-            self.hit(
-                x + w - trailing,
-                y,
-                44.,
-                h,
-                Action::Run("ui.clear", Value::Null),
-            );
-        }
-        if submit {
-            self.icon("arrow-right", x + w - 34., y + h / 2. - 10., 20., p.ink);
-            self.hit(
-                x + w - 44.,
-                y,
-                44.,
-                h,
-                Action::Run("ui.submit", Value::Null),
+        crate::controls::layer(
+            self,
+            Some(self.scene.search_text_shift),
+            Some(self.scene.search_chrome_alpha),
+            true,
+            |ui| {
+                ui.field(
+                    x + 44.,
+                    y,
+                    (w - 44. - trailing).max(1.),
+                    h,
+                    "搜索视频、UP 主或粘贴链接",
+                    16.,
+                );
+            },
+        );
+        if clear || submit {
+            crate::controls::layer(
+                self,
+                Some(self.scene.search_shift),
+                Some(self.scene.search_chrome_alpha),
+                true,
+                |ui| {
+                    if clear {
+                        ui.icon(
+                            "close",
+                            x + w - trailing + 14.,
+                            y + h / 2. - 8.,
+                            16.,
+                            p.muted,
+                        );
+                        ui.hit(
+                            x + w - trailing,
+                            y,
+                            44.,
+                            h,
+                            Action::Run("ui.clear", Value::Null),
+                        );
+                    }
+                    if submit {
+                        ui.icon("arrow-right", x + w - 34., y + h / 2. - 10., 20., p.ink);
+                        ui.hit(
+                            x + w - 44.,
+                            y,
+                            44.,
+                            h,
+                            Action::Run("ui.submit", Value::Null),
+                        );
+                    }
+                },
             );
         }
     }

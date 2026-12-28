@@ -363,6 +363,7 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
     plate.light = light;
     let size = plate.size;
     let shift = plate.translation;
+    let dark = ui.p.dark;
     let shape = Reactive::dynamic([size.into()], move |ctx| {
         let [w, h] = *ctx.read(size)?;
         let radius = w.min(h) * 0.5;
@@ -377,15 +378,59 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
         paint: Reactive::Static(brush),
         bounds: BoundsPolicy::Auto,
     };
-    let mut shadow = crate::scene::fill(Color::BLACK.with_a(if light { 23 } else { 56 }));
-    shadow.set_mask_filter(sk::MaskFilter::blur(
-        sk::BlurStyle::Outer,
-        7. * space.0,
-        true,
-    ));
+    // Match `controls::theme_shadow(..., false)` (used by NavigationBar) so
+    // returning from search to the dock search button has zero shadow pop.
+    let s = space.0;
+    let shadow_pic = Reactive::dynamic([size.into()], move |ctx| {
+        let [w, h] = *ctx.read(size)?;
+        let radius = w.min(h) * 0.5;
+        let tint = if dark {
+            Color::BLACK
+        } else {
+            Color::new(0xff0f172a)
+        };
+        let layers: [(f32, f32, f32); 2] = if dark {
+            [(8., 24., 0.44), (1., 2., 0.28)]
+        } else {
+            [(8., 24., 0.08), (2., 6., 0.04)]
+        };
+        let pad = 44. * s;
+        let mut recorder = sk::PictureRecorder::new();
+        let canvas = recorder.begin_recording(
+            Rect::from_xywh(-pad, -pad, w + 2. * pad, h + 2. * pad),
+            false,
+        );
+        canvas.save();
+        let base = Rect::from_wh(w, h);
+        canvas.clip_rrect(
+            sk::RRect::new_rect_xy(base, radius, radius),
+            sk::ClipOp::Difference,
+            true,
+        );
+        let mut brush = sk::Paint::default();
+        brush.set_anti_alias(true);
+        for &(dy, blur, alpha) in layers.iter().rev() {
+            let color = tint.with_a((tint.a() as f32 * alpha).round() as u8);
+            brush.set_color(color).set_mask_filter(sk::MaskFilter::blur(
+                sk::BlurStyle::Normal,
+                blur * 0.5 * s,
+                true,
+            ));
+            canvas.draw_round_rect(Rect::from_xywh(0., dy * s, w, h), radius, radius, &brush);
+        }
+        canvas.restore();
+        recorder.finish_recording_as_picture(None).ok_or(
+            lim_ui_core::ResolveError::InvalidSkiaObject("search_shadow"),
+        )
+    });
     let mut edge = crate::scene::fill(Color::WHITE.with_a(if light { 202 } else { 110 }));
     edge.set_stroke(true).set_stroke_width(space.0);
-    let mut underlay = vec![paint(shadow)];
+    let mut underlay = vec![DrawOp::Picture {
+        picture: shadow_pic,
+        matrix: None,
+        paint: None,
+        bounds: space.bounds(envelope.with_outset((44., 44.))),
+    }];
     if let Some(filter) = filter {
         underlay.push(DrawOp::Backdrop {
             filter,
@@ -416,6 +461,7 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
 /// physical pixel coordinates uniformly on all platforms without PixelCopy.
 pub(crate) struct PausePlate {
     radius: Slot<f32>,
+    alpha: Slot<f32>,
     size: f32,
     half: f32,
     lens: Option<GlassBackdropSlots>,
@@ -424,6 +470,7 @@ impl PausePlate {
     pub fn new(engine: &mut UiEngine) -> Self {
         Self {
             radius: engine.create_slot(1.),
+            alpha: engine.create_slot(1.),
             size: 0.,
             half: 0.,
             lens: None,
@@ -431,6 +478,7 @@ impl PausePlate {
     }
     pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
         engine.destroy_slot(self.radius)?;
+        engine.destroy_slot(self.alpha)?;
         self.lens = None;
         self.size = 0.;
         Ok(())
@@ -457,23 +505,19 @@ impl PausePlate {
         } = material(ui, r, [0.; 4], false, None, env);
         self.lens = slots;
         let radius = self.radius;
+        let alpha = self.alpha;
         let c = self.half * space.0;
-        let shape = Reactive::dynamic([radius.into()], move |ctx| {
-            let rad = *ctx.read(radius)? * space.0;
-            Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
-                Rect::new(c - rad, c - rad, c + rad, c + rad),
-                rad,
-                rad,
-            )))
-        });
+        let make_shape = || {
+            Reactive::dynamic([radius.into()], move |ctx| {
+                let rad = *ctx.read(radius)? * space.0;
+                Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
+                    Rect::new(c - rad, c - rad, c + rad, c + rad),
+                    rad,
+                    rad,
+                )))
+            })
+        };
         let mut content = Vec::new();
-        if let Some(filter) = filter {
-            content.push(DrawOp::Backdrop {
-                filter,
-                tile_mode: sk::TileMode::Clamp,
-                bounds: space.bounds(env),
-            });
-        }
         let mut edge = crate::scene::fill(Color::WHITE.with_a(110));
         edge.set_stroke(true).set_stroke_width(2. * space.0);
         for paint in [crate::scene::fill(tint(tier, false)), edge] {
@@ -483,26 +527,48 @@ impl PausePlate {
                 bounds: BoundsPolicy::Auto,
             });
         }
-        ui.scene.add(
+        // Clip on the outer device-space wrapper first so the inner SaveLayer's
+        // backdrop samples live video pixels inside the animated circle, then
+        // composites backdrop + tint + rim back with smooth opacity modulation.
+        let clip_node = ui.scene.add(
             ui.engine,
             ui.parent,
             r,
             VisualSpec {
                 hit: HitMode::IgnoreSubtree,
                 transform: Prop::Static(space.transform(r, r)),
-                shape,
+                shape: make_shape(),
+                clip: lim_ui_core::ClipScope::Children,
+                ..Default::default()
+            },
+        );
+        ui.scene.add(
+            ui.engine,
+            clip_node,
+            Rect::from_wh(r.width(), r.height()),
+            VisualSpec {
+                hit: HitMode::IgnoreSubtree,
+                shape: make_shape(),
                 clip: lim_ui_core::ClipScope::Content,
+                layer: Some(lim_ui_core::SaveLayerSpec {
+                    opacity: Prop::Slot(alpha),
+                    backdrop: filter,
+                    backdrop_tile_mode: sk::TileMode::Clamp,
+                    bounds: space.bounds(env),
+                    ..Default::default()
+                }),
                 content,
                 ..Default::default()
             },
         );
     }
-    pub fn sample(&self, engine: &mut UiEngine, scale: f32) -> anyhow::Result<()> {
+    pub fn sample(&self, engine: &mut UiEngine, scale: f32, alpha: f32) -> anyhow::Result<()> {
         if self.size <= 0. {
             return Ok(());
         }
         let rad = self.size * 0.5 * scale;
         engine.set_slot(self.radius, rad)?;
+        engine.set_slot(self.alpha, alpha.clamp(0., 1.))?;
         if let Some(lens) = self.lens {
             let r = (rad - 0.45).max(0.5);
             let (a, b) = optics(r);

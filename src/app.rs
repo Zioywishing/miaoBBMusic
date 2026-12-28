@@ -560,6 +560,7 @@ pub struct App {
     dialog_motion: popup::DialogMotion,
     outgoing: Option<sk::Picture>,
     search_background: Option<(sk::Picture, bool)>,
+    leaving_search_bg: Option<(sk::Picture, bool)>,
     search_bg_draw: render::PictureHandle,
     search_bg_node: Option<NodeId>,
     pending_search_soften: Option<render::PendingSearchSoften>,
@@ -573,6 +574,9 @@ pub struct App {
     last_leave: Option<Instant>,
     fills: u8,
     navigation: crate::chrome::NavigationBar,
+    tab_cache: navigation::TabCache,
+    need_snapshot: bool,
+    detail_part_switch: bool,
     generation: u64,
     loading: bool,
     fetching: bool,
@@ -583,6 +587,7 @@ pub struct App {
     refresh: Option<Instant>,
     drawer_parent: Option<(String, Offsets)>,
     notice: Option<Notice>,
+    closing_notice: Option<Notice>,
     error: Option<String>,
     retry: Option<Action>,
     toast: Option<(String, Instant)>,
@@ -737,6 +742,7 @@ impl App {
             leaving_dialog: None,
             outgoing: None,
             search_background: None,
+            leaving_search_bg: None,
             search_bg_draw: render::PictureHandle::default(),
             search_bg_node: None,
             pending_search_soften: None,
@@ -749,6 +755,9 @@ impl App {
             search_flight: None,
             last_leave: None,
             fills: 0,
+            tab_cache: navigation::TabCache::default(),
+            need_snapshot: false,
+            detail_part_switch: false,
             generation: 0,
             loading: true,
             fetching: false,
@@ -759,6 +768,7 @@ impl App {
             refresh: None,
             drawer_parent: None,
             notice: None,
+            closing_notice: None,
             error: None,
             retry: None,
             toast: None,
@@ -883,11 +893,8 @@ impl App {
         let base = match self.clock_base_ns {
             Some(base) => base,
             None => {
-                let elapsed_ns = self
-                    .clock_origin
-                    .elapsed()
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
+                let elapsed_ns =
+                    self.clock_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 let base = now_ns.saturating_sub(elapsed_ns);
                 self.clock_base_ns = Some(base);
                 self.last_clock_ns = now_ns;
@@ -953,14 +960,19 @@ impl App {
         self.host_io.set_metrics(*metrics);
         let [w, h] = metrics.logical_size();
         #[cfg(target_os = "android")]
-        let rotated = (self.w - w).abs() > 1e-3 || (self.dpr - metrics.device_pixel_ratio).abs() > 1e-3;
+        let rotated =
+            (self.w - w).abs() > 1e-3 || (self.dpr - metrics.device_pixel_ratio).abs() > 1e-3;
         self.resize(engine, w, h, metrics.device_pixel_ratio);
         let pad = metrics.view_padding;
         self.set_safe_area(engine, pad.top, pad.right, pad.bottom, pad.left);
         #[cfg(target_os = "android")]
         {
             if self.keyboard.update(metrics.view_insets.bottom, h, rotated) {
-                self.invalidate();
+                if self.screen.route.name == "search" || self.modal.is_some() {
+                    self.invalidate();
+                } else {
+                    self.dirty = true;
+                }
             }
             if self.keyboard.height > 0.0 {
                 self.discussion.waiting_ime = None;
@@ -976,7 +988,11 @@ impl App {
             }
             if (ime_height - prev_ime).abs() > 1e-3 {
                 self.discussion.waiting_ime = None;
-                self.invalidate();
+                if self.screen.route.name == "search" || self.modal.is_some() {
+                    self.invalidate();
+                } else {
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -1016,8 +1032,8 @@ impl App {
                     let live = snap.live();
                     let video_ready = snap.video_ready();
                     let audio_only = snap.audio_only();
-                    let error = (snap.error_code != 0)
-                        .then(|| format!("播放失败 ({})", snap.error_code));
+                    let error =
+                        (snap.error_code != 0).then(|| format!("播放失败 ({})", snap.error_code));
                     let changed = st.position_ms != pos
                         || st.duration_ms != dur
                         || st.paused != paused
@@ -1100,7 +1116,7 @@ impl App {
                 true
             }
             PlatformEvent::ExtensionReply { seq, method, reply } => {
-                self.on_extension_reply(seq, method, reply);
+                self.on_extension_reply(engine, seq, method, reply);
                 true
             }
             PlatformEvent::EditorSnapshot {
@@ -1169,6 +1185,7 @@ impl App {
         self.animation = None;
         self.outgoing = None;
         self.search_background = None;
+        self.leaving_search_bg = None;
         self.pending_search_soften = None;
         self.pending_freeze_outgoing = None;
         self.pending_composite = None;
@@ -1197,16 +1214,29 @@ impl App {
         lifetime: u64,
     ) {
         self.toast = None;
+        self.closing_notice = None;
         self.notice = Some(Notice {
             text: text.into(),
             label,
             action,
             expires: crate::motion::now() + Duration::from_millis(lifetime),
         });
+        self.scene.sync_notice(true);
         self.invalidate()
     }
+    fn dismiss_notice(&mut self) {
+        if let Some(old) = self.notice.take() {
+            if !self.reduced {
+                self.closing_notice = Some(old);
+            } else {
+                self.closing_notice = None;
+            }
+            self.scene.sync_notice(false);
+            self.invalidate();
+        }
+    }
     fn notify(&mut self, text: impl Into<String>) {
-        self.notice = None;
+        self.dismiss_notice();
         self.toast = Some((text.into(), crate::motion::now() + Duration::from_secs(3)));
         self.invalidate()
     }
@@ -1236,6 +1266,7 @@ impl App {
             });
         if self.w != w || self.dpr != dpr {
             self.search_background = None;
+            self.leaving_search_bg = None;
         }
         if self.w != w {
             self.keyboard.last = self.keyboard.height;
@@ -1250,11 +1281,29 @@ impl App {
         // search and dock clock through height-only changes.
         if !keyboard_resize {
             self.previous = None;
+            self.leaving_search_bg = None;
         }
         self.leaving_dialog = None;
-        self.animation = None;
+        // Preserve in-flight fullscreen transitions across OS fullscreen /
+        // orientation resizes instead of abruptly aborting them.
+        if let Some(media::Transition::Full { from, .. }) = &mut self.media.transition {
+            if let Some(rect) = self.animation.as_ref().and_then(|a| a.motion.rect) {
+                *from = rect;
+            }
+            if !self.media.fullscreen {
+                *from = [0., 0., w, h];
+            } else {
+                from[0] = from[0].clamp(0., (w - 1.).max(0.));
+                from[1] = from[1].clamp(0., (h - 1.).max(0.));
+                from[2] = from[2].clamp(1., (w - from[0]).max(1.));
+                from[3] = from[3].clamp(1., (h - from[1]).max(1.));
+            }
+            self.animation = None;
+        } else {
+            self.animation = None;
+            self.media.transition = None;
+        }
         self.pointer_cancel(engine);
-        self.media.transition = None;
         if let Err(e) = engine.set_viewport_size(self.scene.viewport, sk::Size::new(w, h), dpr) {
             self.scene.error = Some(e.into())
         }
@@ -1316,7 +1365,8 @@ impl App {
         self.pip = on;
         self.media.fullscreen = false;
         self.media.transition = None;
-        self.modal = None;
+        self.drawer_parent = None;
+        self.close_modal(true);
         self.media.show();
         self.invalidate()
     }
@@ -1333,8 +1383,11 @@ impl App {
     pub fn set_reduced_motion(&mut self, value: bool) {
         if self.reduced != value {
             self.reduced = value;
+            self.scene.reduced = value;
             self.return_page = None;
             self.leaving_dialog = None;
+            self.leaving_search_bg = None;
+            self.closing_notice = None;
             self.previous = None;
             self.animation = None;
             self.outgoing = None;
@@ -1375,9 +1428,8 @@ impl App {
         // SurfaceTexture.OnFrameAvailableListener, so regular 24/30fps playback
         // must not force continuous 120Hz redraws when no UI animation is active.
         let desktop_video = self.platform.platform_id() != "android" && status.video_ready;
-        let continuous = playing
-            && self.in_stage()
-            && (self.media.moving_comments || desktop_video);
+        let continuous =
+            playing && self.in_stage() && (self.media.moving_comments || desktop_video);
         fast || continuous
     }
 
@@ -1386,9 +1438,9 @@ impl App {
         let status = &self.player.status;
         let playing_non_continuous =
             self.media.playing() && !status.paused && !status.ended && !continuous;
-        let hide = self
-            .can_auto_hide_controls()
-            .then(|| self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 }));
+        let hide = self.can_auto_hide_controls().then(|| {
+            self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 })
+        });
         let refresh = (!self.fetching && self.mutation.is_none() && self.modal.is_none())
             .then_some(self.refresh)
             .flatten();
@@ -1477,8 +1529,7 @@ impl App {
             self.invalidate();
         }
         if self.notice.as_ref().is_some_and(|n| now >= n.expires) {
-            self.notice = None;
-            self.invalidate()
+            self.dismiss_notice();
         }
         if self.toast.as_ref().is_some_and(|t| now >= t.1) {
             self.toast = None;
@@ -1546,6 +1597,9 @@ impl App {
             | self.discussion.tabs.finish()
             | self.discussion.panel.finish()
         {
+            if !self.scene.notice_visible() {
+                self.closing_notice = None;
+            }
             self.invalidate()
         } else if self.scene.ui_motions_active()
             || self.following.transition.active()
@@ -1566,6 +1620,9 @@ impl App {
         let closing = self.popup.closing().is_some();
         if self.popup.finished() {
             self.discussion.closing = None;
+            if self.discussion.composer.is_none() {
+                self.discussion.grid = false;
+            }
             if closing {
                 self.invalidate()
             } else {
@@ -1597,6 +1654,7 @@ impl App {
                 self.search_flight = None;
                 self.previous = None;
                 self.leaving_dialog = None;
+                self.leaving_search_bg = None;
                 self.outgoing = None;
                 self.animation = None;
                 self.invalidate();

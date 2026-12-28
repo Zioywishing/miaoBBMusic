@@ -104,34 +104,86 @@ describe('PageFrame', () => {
     expect(ui.frame()).toMatchObject({ side: 0, top: 61, bottom: 20 });
   });
 
-  test('source changes select the right width without triggering navigation', () => {
+  test('source changes keep consistent wide width without triggering navigation', () => {
     for (const route of ['history', 'favorites']) {
       const ui = createShell(state({ route }), false);
-      expect(ui.frame().limit).toBe(route === 'favorites' ? 1248 : 832);
+      expect(ui.frame().limit).toBe(1248);
       ui.update(state({ route, params: { tab: 'cloud' } }), 1);
       expect(ui.frame().limit).toBe(1248);
       expect(ui.animating()).toBeFalse();
       ui.update(state({ route, params: { tab: 'local' } }), 2);
-      expect(ui.frame().limit).toBe(route === 'favorites' ? 1248 : 832);
+      expect(ui.frame().limit).toBe(1248);
     }
     expect(createShell(state({ route: 'later' }), true).frame().limit).toBe(1248);
     expect(createShell(state({ route: 'settings' }), true).frame().limit).toBe(832);
   });
 
-  test('unrelated updates leave Taffy styles stable and update the toast and activity', () => {
+  test('unrelated updates leave Taffy styles stable and animate toast and debounced loading bar', () => {
     const ui = createShell(state(), false);
     const frame = ui.frame();
+    // Loading starts at t=240: debounced for 120 ms, toast starts 120 ms enter.
     ui.update(state({ loading: true, toast: '下载中' }), 240);
     expect(ui.frame()).toBe(frame);
     expect(ui.toast()).toBe('下载中');
-    expect(ui.loadingPhase()).toBe(0.25);
+    expect(ui.toastDisplay()).toBe('下载中');
+    expect(ui.toastAlpha()).toBe(0);
+    expect(ui.toastDy()).toBe(8);
+    expect(ui.loadingVisible()).toBeFalse();
+    expect(ui.loadingPhase()).toBe(0);
     expect(ui.animating()).toBeTrue();
-    ui.update(state({ loading: true, reduced: true }), 250);
+    // At t=300 (60 ms): toast mid-enter; loading still within 120 ms debounce.
+    ui.update(state({ loading: true, toast: '下载中' }), 300);
+    expect(ui.toastAlpha()).toBeGreaterThan(0);
+    expect(ui.toastAlpha()).toBeLessThan(1);
+    expect(ui.toastDy()).toBeGreaterThan(0);
+    expect(ui.loadingVisible()).toBeFalse();
+    // At t=360 (120 ms): toast settled; loading bar appears at phase 0 and starts fading in.
+    ui.update(state({ loading: true, toast: '下载中' }), 360);
+    expect(ui.toastAlpha()).toBe(1);
+    expect(ui.toastDy()).toBe(0);
+    expect(ui.loadingVisible()).toBeTrue();
+    expect(ui.loadingPhase()).toBe(0);
+    expect(ui.loadingAlpha()).toBe(0);
+    // At t=600 (240 ms after bar origin 360): phase anchored to bar start = 240 / 960 = 0.25.
+    ui.update(state({ loading: true, toast: '下载中' }), 600);
+    expect(ui.loadingPhase()).toBe(0.25);
+    expect(ui.loadingAlpha()).toBe(1);
+    // Clearing loading & toast fades both out over 120 ms.
+    ui.update(state({ loading: false }), 600);
+    expect(ui.loadingVisible()).toBeTrue();
+    expect(ui.toastDisplay()).toBe('下载中');
+    expect(ui.animating()).toBeTrue();
+    ui.update(state({ loading: false }), 660);
+    expect(ui.loadingAlpha()).toBeGreaterThan(0);
+    expect(ui.loadingAlpha()).toBeLessThan(1);
+    expect(ui.toastAlpha()).toBeGreaterThan(0);
+    expect(ui.toastAlpha()).toBeLessThan(1);
+    ui.update(state({ loading: false }), 720);
+    expect(ui.loadingVisible()).toBeFalse();
+    expect(ui.toastDisplay()).toBeFalse();
+    expect(ui.animating()).toBeFalse();
+    // Reduced motion settles immediately.
+    ui.update(state({ loading: true, reduced: true }), 750);
     expect(ui.loading()).toBeTrue();
+    expect(ui.loadingVisible()).toBeTrue();
+    expect(ui.loadingAlpha()).toBe(1);
     expect(ui.animating()).toBeFalse();
     expect(ui.toast()).toBeFalse();
-    ui.update(state({ fullscreen: true, loading: true }), 260);
+    ui.update(state({ fullscreen: true, loading: true, reduced: true }), 760);
     expect(ui.loading()).toBeFalse();
+    expect(ui.loadingVisible()).toBeFalse();
+  });
+
+  test('short local loads under 120 ms never flash the loading bar', () => {
+    const ui = createShell(state(), false);
+    ui.update(state({ loading: true }), 100);
+    expect(ui.loadingVisible()).toBeFalse();
+    ui.update(state({ loading: true }), 200);
+    expect(ui.loadingVisible()).toBeFalse();
+    ui.update(state({ loading: false }), 210);
+    expect(ui.loadingVisible()).toBeFalse();
+    expect(ui.loadingAlpha()).toBe(0);
+    expect(ui.animating()).toBeFalse();
   });
 });
 

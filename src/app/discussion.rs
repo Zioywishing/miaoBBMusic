@@ -484,15 +484,15 @@ impl App {
                 d.last = None;
             }
         }
-        d.grid = false;
+        if d.closing.is_none() {
+            d.grid = false;
+            self.popup.cancel();
+        }
         d.waiting_ime = None;
         d.failed = false;
         d.sending = false;
         self.modal = None;
         d.panel.stop();
-        if d.closing.is_none() {
-            self.popup.cancel();
-        }
         self.close_input_session();
         self.editor = Editor::default();
         self.focus = None;
@@ -574,6 +574,10 @@ impl App {
         }
         // Recover via a fresh server page if a receipt did not include a
         // renderable comment or arrived after its target was unloaded.
+        if self.screen.route.name == "comments" {
+            self.load(true);
+            return;
+        }
         if self.discussion.thread.is_some() {
             self.request_replies(false);
         }

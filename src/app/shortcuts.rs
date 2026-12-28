@@ -66,9 +66,7 @@ pub(crate) fn shortcut_binding(
                 _ => {}
             }
         }
-    } else if !editing
-        && let Some(ch) = key.as_char()
-    {
+    } else if !editing && let Some(ch) = key.as_char() {
         let shortcut = match ch {
             'k' | 'K' => Player("player.toggle"),
             'j' | 'J' => Seek(-10_000),
@@ -628,7 +626,7 @@ impl App {
         match action {
             Action::Menu(items) => self.open_shortcut_menu(engine, items),
             Action::Go(ref route) if *route == Route::root("search") => {
-                self.modal = None;
+                self.close_modal(true);
                 self.key(engine, Key::Search);
             }
             _ => self.dispatch(engine, action),
@@ -1202,7 +1200,9 @@ mod tests {
         assert!(app.wants_text());
         app.preedit("dong");
         keys.sync(&mut app, &mut engine);
-        assert!(matches!(&app.modal, Some(Modal::Menu(items, _)) if items[0].label.contains("dong")));
+        assert!(
+            matches!(&app.modal, Some(Modal::Menu(items, _)) if items[0].label.contains("dong"))
+        );
         app.text("动态");
         keys.sync(&mut app, &mut engine);
         assert!(

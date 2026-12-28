@@ -202,6 +202,10 @@ impl OverlayMotion {
         self.mini.shown || self.mini.start.is_some()
     }
 
+    pub(super) fn bars_alpha_value(&self) -> f32 {
+        self.bars.value(crate::motion::now()).clamp(0., 1.)
+    }
+
     pub(super) fn finished(&mut self) -> bool {
         self.finish_at(crate::motion::now())
     }
@@ -255,9 +259,10 @@ impl OverlayMotion {
                 (scale, scale),
                 ((x + w * 0.5) * (1. - scale), (y + h * 0.5) * (1. - scale)),
             );
-            self.pause_plate.sample(engine, scale)?;
+            let alpha = (a * 3.).min(1.);
+            self.pause_plate.sample(engine, scale, alpha)?;
             engine.set_slot(self.pause_matrix, matrix)?;
-            engine.set_slot(self.pause_alpha, (a * 3.).min(1.))?;
+            engine.set_slot(self.pause_alpha, alpha)?;
         }
         let a = self.mini.value(now);
         engine.set_slot(self.mini_alpha, a)?;
@@ -380,9 +385,13 @@ impl OverlayMotion {
             moving.then_some(self.mini_alpha),
             self.mini.shown,
             |ui| {
-                controls::layer(ui, Some(ui.scene.mini_shift), None, true, |ui| {
-                    controls::mini(ui, data, !self.mini.shown, self.drag_matrix)
-                })
+                controls::layer(
+                    ui,
+                    self.mini.shown.then_some(ui.scene.mini_shift),
+                    None,
+                    true,
+                    |ui| controls::mini(ui, data, !self.mini.shown, self.drag_matrix),
+                )
             },
         );
     }
