@@ -99,6 +99,7 @@ fn run(w: u32, h: u32, dpr: f32, coarse: bool) {
         import_mbx: None,
         raster_color_type: Some(ColorType::RGBA8888),
         renderer_is_gpu: false,
+        avif_decoder: None,
     };
     let platform = Box::new(HeadlessPlatform::new(&dir));
     let mut host = HeadlessHost::new(vp, metrics, 2).unwrap();

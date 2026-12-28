@@ -1,7 +1,13 @@
 //! MiaoBili's native widgets. Geometry is logical, relative to the current LIM parent.
 //! Each interaction is a real node in the engine's spatial index.
 #![allow(clippy::too_many_arguments)]
-use crate::{icons, model::*, scene::*, tiles};
+use crate::{
+    icons,
+    image_view::{CustomImageGeometry, ImageFade, ImagePolicy, ImageRole, ImageSpec, ImageStage},
+    model::*,
+    scene::*,
+    tiles,
+};
 use lim_text::{
     ParagraphLayout,
     textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
@@ -147,38 +153,104 @@ pub fn paragraph(
 }
 pub(crate) fn image_visual(
     slot: lim_ui_core::Slot<Option<sk::Image>>,
+    alpha: lim_ui_core::Slot<f32>,
     w: f32,
     h: f32,
     radius: f32,
-    qr: bool,
+    policy: ImagePolicy,
     contain: bool,
+    custom: Option<CustomImageGeometry>,
 ) -> VisualSpec {
     let bounds = Rect::from_wh(w, h);
-    let dst = Reactive::dynamic([slot.into()], move |ctx| {
-        Ok(ctx
-            .read(slot)?
-            .as_ref()
-            .map_or(bounds, |img| crop(w, h, img, qr || contain)))
-    });
-    let filter = if qr {
+    let is_custom = custom.is_some();
+    let (visual_shape, dst, bounds_policy) = match custom {
+        Some(geometry) => (
+            geometry.shape,
+            geometry.dst,
+            if geometry.auto_bounds {
+                BoundsPolicy::Auto
+            } else {
+                BoundsPolicy::Envelope(bounds)
+            },
+        ),
+        None => (
+            shape(w, h, radius),
+            Reactive::dynamic([slot.into()], move |ctx| {
+                Ok(ctx
+                    .read(slot)?
+                    .as_ref()
+                    .map_or(bounds, |img| crop(w, h, img, contain)))
+            }),
+            BoundsPolicy::Envelope(bounds),
+        ),
+    };
+    let filter = if policy.nearest_sampling {
         sk::FilterMode::Nearest
     } else {
         sk::FilterMode::Linear
     };
+    let paint = policy.fade_in.then(|| {
+        Reactive::dynamic([alpha.into()], move |ctx| {
+            let a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
+            let mut p = sk::Paint::default();
+            p.set_alpha_f(a);
+            Ok(p)
+        })
+    });
     VisualSpec {
-        shape: shape(w, h, radius),
+        shape: visual_shape,
         clip: ClipScope::Content,
-        hit: HitMode::IgnoreSubtree,
+        hit: if is_custom {
+            HitMode::default()
+        } else {
+            HitMode::IgnoreSubtree
+        },
         content: vec![DrawOp::Image {
             image: ImageSource::Slot(slot),
             src: None,
             dst: Some(dst),
             sampling: sk::SamplingOptions::new(filter, sk::MipmapMode::None),
-            paint: None,
-            bounds: BoundsPolicy::Envelope(bounds),
+            paint,
+            bounds: bounds_policy,
         }],
         ..Default::default()
     }
+}
+
+/// Mounts a fullscreen/zoomable viewer image directly onto a parent node using
+/// the single unified image slot/fade pipeline.
+pub(crate) fn mount_viewer_image(
+    engine: &mut UiEngine,
+    scene: &mut Scene,
+    parent: NodeId,
+    url: &str,
+    w: f32,
+    h: f32,
+    geometry: impl FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
+) -> Option<NodeId> {
+    if w <= 0. || h <= 0. || url.is_empty() {
+        return None;
+    }
+    let policy = ImageRole::Viewer.policy();
+    let slot = engine.create_slot(None::<sk::Image>);
+    let alpha = engine.create_slot(1.0_f32);
+    let visual = image_visual(slot, alpha, w, h, 0., policy, true, Some(geometry(slot)));
+    let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
+    scene.images.push(ImageRef {
+        node,
+        slot,
+        alpha,
+        fade: ImageFade::default(),
+        url: url.into(),
+        role: ImageRole::Viewer,
+        card: None,
+        w,
+        h,
+        stage: ImageStage::Empty,
+        awaiting: false,
+        preview: None,
+    });
+    Some(node)
 }
 
 impl Ui<'_> {
@@ -339,110 +411,217 @@ impl Ui<'_> {
         );
         height
     }
-    fn img(
+    /// Single internal constructor for every retained `ImageRef` node in the app.
+    fn mount_image_node(
         &mut self,
         url: &str,
+        role: ImageRole,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
-        r: f32,
-        qr: bool,
+        radius: f32,
+        contain: bool,
         card: Option<Card>,
-    ) {
-        if w <= 0. || h <= 0. {
-            return;
+        custom: Option<Box<dyn FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry>>,
+    ) -> Option<NodeId> {
+        if w <= 0. || h <= 0. || (url.is_empty() && card.is_none()) {
+            return None;
         }
-        if qr || card.is_some() || r * 2. < w.min(h) {
-            let stage = card.is_some()
-                && r == 0.
-                && matches!(self.route.name, "detail" | "live" | "player");
-            self.rect(
-                x,
-                y,
-                w,
-                h,
-                r,
-                if qr {
-                    Color::WHITE
-                } else if stage {
-                    Color::BLACK
-                } else {
-                    self.p.soft
-                },
-            );
-        }
-        self.bind_image(url, x, y, w, h, r, qr, card)
-    }
-    pub fn image_layer(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        if w > 0. && h > 0. {
-            self.bind_image(url, x, y, w, h, r, false, None)
-        }
-    }
-    fn bind_image(
-        &mut self,
-        url: &str,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        qr: bool,
-        card: Option<Card>,
-    ) {
-        if url.is_empty() && card.is_none() {
-            return;
-        }
+        let policy = role.policy();
         let slot = self.engine.create_slot(None::<sk::Image>);
-        let stage =
-            card.is_some() && r == 0. && matches!(self.route.name, "detail" | "live" | "player");
-        let mut visual = image_visual(slot, w, h, r, qr, stage);
-        let preview = (matches!(self.window, Some(("page", _, _)))
+        let alpha = self.engine.create_slot(1.0_f32);
+        let geometry = custom.map(|build| build(slot));
+        let mut visual = image_visual(slot, alpha, w, h, radius, policy, contain, geometry);
+        let preview = (policy.allow_thumb_preview
+            && matches!(self.window, Some(("page", _, _)))
             && matches!(self.route.name, "home" | "ranking")
             && card.is_some()
-            && !qr
-            && r > 0.
+            && radius > 0.
             && (80.0..=360.0).contains(&w))
-        .then(|| crate::thumbs::Binding::attach(self.engine, &mut visual, w, h, r));
+        .then(|| crate::thumbs::Binding::attach(self.engine, &mut visual, w, h, radius));
         let node = self.visual(x, y, w, h, visual);
         self.scene.images.push(ImageRef {
             node,
             slot,
+            alpha,
+            fade: ImageFade::default(),
             url: url.into(),
-            qr,
+            role,
             card,
             w,
             h,
-            bound: false,
+            stage: ImageStage::Empty,
+            awaiting: false,
             preview,
         });
+        Some(node)
     }
-    pub fn image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        self.img(url, x, y, w, h, r, false, None)
-    }
-    pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        if w <= 0. || h <= 0. {
-            return;
-        }
-        if !matches!(card.action, Action::Go(_) | Action::Replace(_)) {
-            return self.img(&card.cover, x, y, w, h, r, false, Some(card.clone()));
-        }
-        let slot = self.engine.create_slot(sk::Matrix::new_identity());
-        self.scene.cover_slots.push((self.scene.images.len(), slot));
-        let parent = self.parent;
-        self.parent = self.visual(
+
+    /// Single unified UI entrypoint for all image surfaces across the app.
+    ///
+    /// Handles backdrop placeholders, press-scale wrappers, progressive image
+    /// slot creation, 160 ms fade-in wiring, and feed CPU-scroll preview binding.
+    pub fn image_view(&mut self, spec: ImageSpec<'_>) -> Option<NodeId> {
+        let ImageSpec {
+            url,
+            role,
             x,
             y,
             w,
             h,
-            VisualSpec {
-                transform: lim_ui_core::Prop::Slot(slot),
-                hit: HitMode::IgnoreSubtree,
-                ..Default::default()
-            },
+            radius,
+            backdrop,
+            contain,
+            card,
+            press_scale,
+            custom_geometry,
+        } = spec;
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        let policy = role.policy();
+        let stage = card.is_some()
+            && radius == 0.
+            && matches!(self.route.name, "detail" | "live" | "player");
+        let fit_contain = contain.unwrap_or(policy.contain || stage);
+        let draw_backdrop = backdrop.or_else(|| {
+            if custom_geometry.is_some() {
+                return None;
+            }
+            if policy.is_qr {
+                Some(Color::WHITE)
+            } else if stage {
+                Some(Color::BLACK)
+            } else if matches!(role, ImageRole::Cover | ImageRole::Photo)
+                && (card.is_some() || radius * 2. < w.min(h))
+            {
+                Some(self.p.soft)
+            } else {
+                None
+            }
+        });
+
+        let saved_parent = if press_scale {
+            let slot = self.engine.create_slot(sk::Matrix::new_identity());
+            self.scene.cover_slots.push((self.scene.images.len(), slot));
+            let old = self.parent;
+            self.parent = self.visual(
+                x,
+                y,
+                w,
+                h,
+                VisualSpec {
+                    transform: lim_ui_core::Prop::Slot(slot),
+                    hit: HitMode::IgnoreSubtree,
+                    ..Default::default()
+                },
+            );
+            Some(old)
+        } else {
+            None
+        };
+
+        let (lx, ly) = if saved_parent.is_some() {
+            (0., 0.)
+        } else {
+            (x, y)
+        };
+
+        if let Some(bg) = draw_backdrop {
+            self.rect(lx, ly, w, h, radius, bg);
+        }
+
+        let node = self.mount_image_node(
+            url,
+            role,
+            lx,
+            ly,
+            w,
+            h,
+            radius,
+            fit_contain,
+            card,
+            custom_geometry.map(|g| {
+                Box::new(move |_| g)
+                    as Box<dyn FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry>
+            }),
         );
-        self.img(&card.cover, 0., 0., w, h, r, false, Some(card.clone()));
-        self.parent = parent;
+
+        if let Some(old) = saved_parent {
+            self.parent = old;
+        }
+        node
+    }
+
+    /// Mounts a fullscreen/zoomable image viewer through the single unified
+    /// image pipeline while letting the viewer supply aspect-fitted geometry.
+    #[allow(dead_code)]
+    pub fn viewer_image(
+        &mut self,
+        url: &str,
+        w: f32,
+        h: f32,
+        geometry: impl FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
+    ) -> Option<NodeId> {
+        mount_viewer_image(self.engine, self.scene, self.parent, url, w, h, geometry)
+    }
+
+    /// Role-specific image without an automatic backdrop rectangle.
+    pub fn image_layer_with_role(
+        &mut self,
+        url: &str,
+        role: ImageRole,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+    ) {
+        self.mount_image_node(url, role, x, y, w, h, r, role.policy().contain, None, None);
+    }
+
+    pub fn image_layer(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let role = if url.starts_with("emote:") {
+            ImageRole::Emote
+        } else {
+            ImageRole::Cover
+        };
+        self.image_layer_with_role(url, role, x, y, w, h, r);
+    }
+
+    pub fn image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let role = if url.starts_with("emote:") {
+            ImageRole::Emote
+        } else {
+            ImageRole::Photo
+        };
+        let mut spec = ImageSpec::new(url, role, x, y, w, h, r);
+        if role == ImageRole::Photo && r * 2. < w.min(h) {
+            spec.backdrop = Some(self.p.soft);
+        }
+        self.image_view(spec);
+    }
+
+    pub fn avatar_image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.image_layer_with_role(url, ImageRole::Avatar, x, y, w, h, r);
+    }
+
+    pub fn emote_image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.image_layer_with_role(url, ImageRole::Emote, x, y, w, h, r);
+    }
+
+    pub fn scrub_image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.image_view(ImageSpec::new(url, ImageRole::Scrub, x, y, w, h, r).with_backdrop(self.p.soft));
+    }
+
+    pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let press_scale = matches!(card.action, Action::Go(_) | Action::Replace(_));
+        self.image_view(
+            ImageSpec::new(&card.cover, ImageRole::Cover, x, y, w, h, r)
+                .with_card(card.clone())
+                .with_press_scale(press_scale),
+        );
     }
     pub fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
         if w <= 0. || h <= 0. {
@@ -623,7 +802,15 @@ impl Ui<'_> {
             Block::Buttons(btns) => self.buttons(btns, x, y, w) + 14.,
             Block::Qr(url) => {
                 let d = w.min(168.);
-                self.img(url, x + (w - d) / 2., y, d, d, 0., true, None);
+                self.image_view(ImageSpec::new(
+                    url,
+                    ImageRole::Qr,
+                    x + (w - d) / 2.,
+                    y,
+                    d,
+                    d,
+                    0.,
+                ));
                 d
             }
             Block::Empty(s) => {

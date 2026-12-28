@@ -4,6 +4,7 @@ pub mod platform;
 pub mod wakeup;
 
 mod icons;
+mod image_view;
 mod images;
 mod library;
 mod motion;

@@ -14,6 +14,7 @@ const MAX_WATCH_HISTORY_ITEMS: usize = 200;
 const MAX_SEARCH_HISTORY_ITEMS: usize = 30;
 const MAX_BOOKMARKS_PER_SCOPE: usize = 50;
 const MAX_BOOKMARK_LABEL_CHARS: usize = 40;
+const MAX_THUMBHASH_ENTRIES: usize = 4096;
 
 pub const MAX_BACKUP_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_BACKUP_TREE_DEPTH: usize = 10;
@@ -402,7 +403,14 @@ impl SqliteUserDataStore {
                state_key TEXT PRIMARY KEY NOT NULL,
                state_json TEXT NOT NULL,
                updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS image_thumbhashes (
+               url_hash TEXT PRIMARY KEY NOT NULL,
+               thumbhash BLOB NOT NULL,
+               updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE INDEX IF NOT EXISTS idx_image_thumbhashes_updated
+               ON image_thumbhashes(updated_at);",
         )?;
         Ok(Self { connection })
     }
@@ -1316,6 +1324,79 @@ impl SqliteUserDataStore {
             audio_scenes,
             local_lyrics,
         })
+    }
+
+    pub fn load_thumbhash(&self, url_hash: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT thumbhash FROM image_thumbhashes WHERE url_hash = ?1",
+                params![url_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn load_recent_thumbhashes(
+        &self,
+        limit: usize,
+    ) -> Result<HashMap<String, Vec<u8>>, StorageError> {
+        let capped = limit.min(MAX_THUMBHASH_ENTRIES) as i64;
+        let mut statement = self.connection.prepare(
+            "SELECT url_hash, thumbhash
+             FROM image_thumbhashes
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![capped], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (hash, bytes) = row?;
+            if (5..=64).contains(&bytes.len()) {
+                out.insert(hash, bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_thumbhash(&self, url_hash: &str, thumbhash: &[u8]) -> Result<(), StorageError> {
+        if url_hash.len() != 64 || !(5..=64).contains(&thumbhash.len()) {
+            return Err(StorageError::InvalidInput("invalid thumbhash entry".into()));
+        }
+        self.connection.execute(
+            "INSERT INTO image_thumbhashes(url_hash, thumbhash, updated_at)
+             VALUES (?1, ?2, unixepoch())
+             ON CONFLICT(url_hash) DO UPDATE SET
+               thumbhash = excluded.thumbhash,
+               updated_at = excluded.updated_at",
+            params![url_hash, thumbhash],
+        )?;
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM image_thumbhashes",
+            [],
+            |row| row.get(0),
+        )?;
+        if count > MAX_THUMBHASH_ENTRIES as i64 {
+            let excess = count - MAX_THUMBHASH_ENTRIES as i64;
+            self.connection.execute(
+                "DELETE FROM image_thumbhashes
+                 WHERE url_hash IN (
+                   SELECT url_hash FROM image_thumbhashes
+                   ORDER BY updated_at ASC
+                   LIMIT ?1
+                 )",
+                params![excess],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_thumbhashes(&self) -> Result<(), StorageError> {
+        self.connection.execute("DELETE FROM image_thumbhashes", [])?;
+        Ok(())
     }
 
     fn load_json<T: for<'de> Deserialize<'de>>(

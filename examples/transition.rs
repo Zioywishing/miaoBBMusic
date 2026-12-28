@@ -51,6 +51,7 @@ fn main() {
             import_mbx: None,
             raster_color_type: Some(ColorType::RGBA8888),
             renderer_is_gpu: false,
+            avif_decoder: None,
         };
         let platform = Box::new(HeadlessPlatform::new(data.path()));
         let mut host = HeadlessHost::new(vp, metrics, 2).unwrap();

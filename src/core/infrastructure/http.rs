@@ -29,9 +29,12 @@ fn webpki_roots_store() -> Arc<RootCertStore> {
 /// keeps certificate and hostname verification enabled without that private
 /// platform dependency.
 pub fn webpki_client_builder() -> reqwest::ClientBuilder {
-    let tls = ClientConfig::builder()
+    let mut tls = ClientConfig::builder()
         .with_root_certificates(webpki_roots_store())
         .with_no_client_auth();
+    // Advertise HTTP/2 via ALPN so CDN image/API fetches multiplex over one
+    // connection while falling back cleanly to HTTP/1.1 when unsupported.
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)

@@ -1042,7 +1042,7 @@ impl Rich {
                 continue;
             }
             match item {
-                Inline::Emote(url, d) => ui.image(
+                Inline::Emote(url, d) => ui.emote_image(
                     url,
                     a.x + r.center_x() - d / 2.,
                     top + r.center_y() - d / 2.,
@@ -5002,11 +5002,13 @@ impl PhotoFrame {
         slide_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
         loaded: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     ) {
+        use crate::image_view::{ImageFade, ImageRole, ImageStage};
         use lim_ui_core::{
             BoundsPolicy, ClipScope, DrawOp, ImageSource, NodeShape, Reactive, VisualSpec,
         };
         let (w, h) = (self.w + 2. * self.pan(), self.stage_h + 2. * self.pan());
         let slot = engine.create_slot(None::<skia_safe::Image>);
+        let alpha = engine.create_slot(1.0_f32);
         let mut deps = vec![slot.into()];
         if let Some(zs) = zoom_slot {
             deps.push(zs.into());
@@ -5056,15 +5058,22 @@ impl PhotoFrame {
             let slide_val = slide_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
             Ok(animated_rect(self.image_bounds(img), zoom_val, slide_val))
         });
-        let paint = slide_slot.map(|ss| {
-            Reactive::dynamic([ss.into()], move |ctx| {
+        let paint = match slide_slot {
+            Some(ss) => Some(Reactive::dynamic([alpha.into(), ss.into()], move |ctx| {
+                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
                 let cur = ctx.read(ss)?[0];
                 let dist = (index as f32 - cur).abs().min(1.);
                 let mut p = Paint::default();
-                p.set_alpha_f(0.25 + 0.75 * (1. - dist));
+                p.set_alpha_f(fade_a * (0.25 + 0.75 * (1. - dist)));
                 Ok(p)
-            })
-        });
+            })),
+            None => Some(Reactive::dynamic([alpha.into()], move |ctx| {
+                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
+                let mut p = Paint::default();
+                p.set_alpha_f(fade_a);
+                Ok(p)
+            })),
+        };
         let visual = VisualSpec {
             shape,
             clip: ClipScope::Content,
@@ -5087,12 +5096,15 @@ impl PhotoFrame {
         scene.images.push(crate::scene::ImageRef {
             node,
             slot,
+            alpha,
+            fade: ImageFade::default(),
             url: url.into(),
-            qr: false,
+            role: ImageRole::Viewer,
             card: None,
             w,
             h,
-            bound: false,
+            stage: ImageStage::Empty,
+            awaiting: false,
             preview: None,
         });
     }

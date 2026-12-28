@@ -94,6 +94,7 @@ impl Harness {
             import_mbx: None,
             raster_color_type: Some(ColorType::RGBA8888),
             renderer_is_gpu: false,
+            avif_decoder: None,
         };
         let host = HeadlessHost::new(vp, metrics, buffer_count).expect("HeadlessHost");
         let mut driver = HostDriver::new(vp, MiaoBiliHostApp::new(opts, platform));

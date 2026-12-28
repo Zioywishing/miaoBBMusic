@@ -2071,7 +2071,7 @@ impl<'a> Rich<'a> {
             let (left, top, width, height) = (x + r.left, y + r.top, r.width(), r.height());
             match span {
                 Inline::Emote { url, side, .. } => {
-                    ui.image_layer(
+                    ui.emote_image(
                         url,
                         left + (width - side) * 0.5,
                         top + (height - side) * 0.5,

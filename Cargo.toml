@@ -40,7 +40,7 @@ lim-liquid-glass = { path = "lim/plugins/portable/lim-liquid-glass" }
 skia-safe = { version = "=0.158.0", features = ["gl", "textlayout"] }
 miaobb-native-host = { path = "src/host" }
 miaobb-native-core = { path = "src/core" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }

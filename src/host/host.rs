@@ -4,7 +4,7 @@ use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
 use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,DynamicFeedItem,DynamicOriginItem,LiveRoomSummary,MessageItem,MessagesPage,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
 use crate::offline_downloads::{OfflineDownloadManager,OfflineDownloadRecord,offline_entry_id};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,image_cache::ImageDiskCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value,json};
@@ -62,7 +62,7 @@ pub struct NativeHost {
     session_health: crate::session_health::SessionHealth,
     native_sources:Mutex<HashMap<String,NativeSource>>,
     live_sources:Mutex<HashMap<String,Vec<String>>>,
-    config:HostConfig,source:Arc<dyn SourceAdapter>,store:Arc<Mutex<SqliteUserDataStore>>,downloads:OfflineDownloadManager,cache:Arc<NativeFileCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
+    config:HostConfig,source:Arc<dyn SourceAdapter>,store:Arc<Mutex<SqliteUserDataStore>>,downloads:OfflineDownloadManager,cache:Arc<NativeFileCache>,image_cache:Arc<ImageDiskCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
 }
 impl NativeHost {
     pub async fn new(config:HostConfig)->Result<Arc<Self>,HostError> {
@@ -80,14 +80,37 @@ impl NativeHost {
         let directory_lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(config.data_dir.join(".runtime.lock")).map_err(|e|HostError::Storage(e.to_string()))?;
         lock_runtime_directory(&directory_lock)?;
         let cache=Arc::new(NativeFileCache::new(&config.data_dir.join("cache")).map_err(|e|HostError::Storage(e.to_string()))?);
+        let image_cache=Arc::new(ImageDiskCache::new(&config.data_dir.join("cache").join("images-v1")).map_err(|e|HostError::Storage(e.to_string()))?);
         let gateway=Arc::new(NativeMediaGateway::bind_local().await.map_err(|e|HostError::Media(e.to_string()))?);
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
         let downloads=OfflineDownloadManager::new(&config.data_dir).map_err(|e|HostError::Storage(e.to_string()))?;
         let _=downloads.recover_on_startup(&store);
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
-        let host=Arc::new(Self {session_health:Default::default(),native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),config,source,store:Arc::new(Mutex::new(store)),downloads,cache,gateway,
+        let host=Arc::new(Self {session_health:Default::default(),native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),config,source,store:Arc::new(Mutex::new(store)),downloads,cache,image_cache,gateway,
             state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),cloud_folder_meta:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
+    }
+
+    pub fn canonical_media_url(&self, resource_url: &str) -> Option<String> {
+        self.gateway.remote_url_for(resource_url)
+    }
+
+    pub fn image_disk_cache(&self) -> Arc<ImageDiskCache> {
+        Arc::clone(&self.image_cache)
+    }
+
+    pub fn load_recent_thumbhashes(&self, limit: usize) -> HashMap<String, Vec<u8>> {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|store| store.load_recent_thumbhashes(limit).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_thumbhash(&self, url_hash: &str, thumbhash: &[u8]) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.save_thumbhash(url_hash, thumbhash);
+        }
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;}}
     pub fn set_platform_conditions(&self,charging:bool,unmetered:bool,idle:bool) {self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));}
@@ -494,7 +517,8 @@ impl NativeHost {
     }
 
     fn storage_usage(&self)->Result<Value,HostError> {
-        let bytes=self.cache.size_bytes().map_err(|e|HostError::Storage(e.to_string()))?;
+        let bytes=self.cache.size_bytes().map_err(|e|HostError::Storage(e.to_string()))?
+            .saturating_add(self.image_cache.size_bytes().unwrap_or(0));
         Ok(json!({"mediaCacheBytes":bytes,"totalBytes":bytes}))
     }
     async fn start_login(&self) -> Result<Value, HostError> {
@@ -5026,7 +5050,11 @@ impl NativeHost {
     async fn diagnostics_summary(&self) -> Result<Value, HostError> {
         // Strictly allowlisted privacy-safe summary: NEVER includes cookies, SESSDATA, tokens,
         // user IDs, nicknames, raw User-Agent, or filesystem paths.
-        let storage_bytes = self.cache.size_bytes().unwrap_or(0);
+        let storage_bytes = self
+            .cache
+            .size_bytes()
+            .unwrap_or(0)
+            .saturating_add(self.image_cache.size_bytes().unwrap_or(0));
         let counts = self
             .store
             .lock()
@@ -5228,7 +5256,13 @@ impl NativeHost {
     }
 
     fn clear_cache(&self)->Result<Value,HostError> {
-        let bytes=self.cache.clear().map_err(|e|HostError::Storage(e.to_string()))?;self.next_revision();Ok(json!({"clearedBytes":bytes}))
+        let bytes=self.cache.clear().map_err(|e|HostError::Storage(e.to_string()))?
+            .saturating_add(self.image_cache.clear().unwrap_or(0));
+        if let Ok(store) = self.store.lock() {
+            let _ = store.clear_thumbhashes();
+        }
+        self.next_revision();
+        Ok(json!({"clearedBytes":bytes}))
     }
     fn next_revision(&self) -> String {
         let mut state = self.state.lock().expect("state lock poisoned");

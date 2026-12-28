@@ -11,7 +11,7 @@ fn cell(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, width: f32, h: f32) {
     let text = s(&item["text"]);
     if !url.is_empty() && !ui.image_failed(url) {
         let side = if n(&item["size"]) > 1 { 40. } else { 30. };
-        ui.image_layer(
+        ui.emote_image(
             url,
             x + (width - side) / 2.,
             y + (h - side) / 2.,
@@ -116,7 +116,7 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32) {
             }
             let url = s(&pack["iconUrl"]);
             if !url.is_empty() && !ui.image_failed(url) {
-                ui.image_layer(url, left + 11., 13., 26., 26., 0.);
+                ui.emote_image(url, left + 11., 13., 26., 26., 0.);
             } else {
                 ui.center(
                     s(&pack["name"]),
@@ -414,7 +414,7 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
                 continue;
             }
             if let Some(url) = url {
-                ui.image_layer(&url, tx + b.left, field_y + b.top - dy, 21., 21., 0.);
+                ui.emote_image(&url, tx + b.left, field_y + b.top - dy, 21., 21., 0.);
             } else if ui.editing {
                 ui.rect(tx + b.left, field_y + b.top - dy, 1.5, 19., 0., p.ink);
             }

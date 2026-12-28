@@ -961,6 +961,9 @@ impl App {
                 }
                 match result {
                     Ok(msg) => {
+                        if method == "cache.clear" {
+                            self.images.clear_persistent_memory();
+                        }
                         if let Some((_, payload)) = prev.as_ref() {
                             crate::tile_menu::changed(&self.host, method, payload)
                         }
