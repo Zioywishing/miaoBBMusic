@@ -107,6 +107,34 @@ impl Pull {
 const PULL_SLOP: f32 = 12.;
 const PULL_TRIGGER: f32 = 120.;
 const PULL_CANCEL: f32 = 90.;
+const VIDEO_GESTURE_SLOP: f32 = 12.;
+
+#[derive(Clone, Copy, Default)]
+struct EdgeZone {
+    top: bool,
+    right: bool,
+    bottom: bool,
+    left: bool,
+}
+
+impl EdgeZone {
+    fn any(self) -> bool {
+        self.top || self.right || self.bottom || self.left
+    }
+
+    fn inward(self, axis: gesture::Axis, dx: f32, dy: f32) -> bool {
+        match axis {
+            gesture::Axis::Vertical => (self.top && dy > 0.) || (self.bottom && dy < 0.),
+            gesture::Axis::Horizontal => (self.left && dx > 0.) || (self.right && dx < 0.),
+            gesture::Axis::Any => {
+                (self.top && dy > 0.)
+                    || (self.bottom && dy < 0.)
+                    || (self.left && dx > 0.)
+                    || (self.right && dx < 0.)
+            }
+        }
+    }
+}
 
 pub(super) struct Pointer {
     start: (f32, f32),
@@ -120,11 +148,17 @@ pub(super) struct Pointer {
     horizontal: Option<&'static str>,
     lane: Option<&'static str>,
     pull: Pull,
+    edge: EdgeZone,
+    edge_blocked: bool,
     video: bool,
+    video_active: bool,
     mini: Option<bool>,
     boost: Option<f64>,
     time: u64,
     volume: f32,
+    start_brightness: f32,
+    mutated_volume: bool,
+    mutated_brightness: bool,
 }
 impl Pointer {
     // While pulling, a reversal retracts the indicator first. Only motion
@@ -195,6 +229,7 @@ impl App {
         self.editor = Editor::from_route(&self.screen.route);
         self.pip = false;
         self.media.fullscreen = false;
+        self.media.locked = false;
         self.media.rect = None;
     }
     pub(super) fn focus_search(&mut self) {
@@ -790,9 +825,21 @@ impl App {
         };
         let vertical = lane(false);
         let horizontal = lane(true);
+        let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
+        let edge = if self.coarse {
+            EdgeZone {
+                top: g_top > 0. && y < g_top,
+                right: g_right > 0. && x > self.w - g_right,
+                bottom: g_bottom > 0. && y > self.h - g_bottom,
+                left: g_left > 0. && x < g_left,
+            }
+        } else {
+            EdgeZone::default()
+        };
         let pull = match (vertical, self.screen.route.name) {
             (Some("page"), "home" | "following")
-                if !self.fetching
+                if !edge.top
+                    && !self.fetching
                     && self
                         .scene
                         .lanes
@@ -803,15 +850,21 @@ impl App {
             }
             _ => Pull::Inactive,
         };
-        let video = matches!(
-            target.as_ref().map(|t| &t.action),
-            Some(Action::Run("player.controls", _))
-        ) && self.settings["enablePlayerGestures"] != false;
+        let video = !self.media.locked
+            && matches!(
+                target.as_ref().map(|t| &t.action),
+                Some(Action::Run("player.controls", _))
+            )
+            && self.settings["enablePlayerGestures"] != false;
+        let is_scrub = target
+            .as_ref()
+            .is_some_and(|t| matches!(t.action, Action::Run("player.scrub", _)));
+        let is_slider = target.as_ref().is_some_and(|t| t.slider.is_some());
         // Let LIM pick the axis before writing a value. A vertical gesture
-        // starting on a parameter should scroll its containing pane.
-        let defer_slider = self.coarse
-            && vertical.is_some()
-            && target.as_ref().is_some_and(|t| t.slider.is_some());
+        // starting on a parameter should scroll its containing pane, and a
+        // touch inside a system gesture strip must prove it is not an edge swipe.
+        let defer_slider = (self.coarse && vertical.is_some() && is_slider)
+            || (edge.any() && (is_slider || is_scrub));
         if !defer_slider && let Some(t) = &target {
             self.slide(engine, t, &mapping, x, y, false);
         }
@@ -821,12 +874,14 @@ impl App {
         {
             self.navigation.down(target.node, x, y);
         }
+        let side_left = g_left.max(28.);
+        let side_right = g_right.max(28.);
         let now = crate::motion::now();
         self.pointer = Some(Pointer {
             start: (x, y),
             last: (x, y),
             at: now,
-            gesture: gesture::Gesture::down(x, y, now, video),
+            gesture: gesture::Gesture::down(x, y, now, video && !edge.any()),
             target: target.clone(),
             mapping,
             defer_slider,
@@ -834,10 +889,13 @@ impl App {
             horizontal,
             lane: None,
             pull,
+            edge,
+            edge_blocked: false,
             video,
+            video_active: false,
             mini: (self.modal.is_none()
-                && x >= 28.
-                && x <= self.w - 28.
+                && x >= side_left
+                && x <= self.w - side_right
                 && self.media.playing()
                 && !self.in_stage()
                 && self.overlays.mini_visible()
@@ -849,6 +907,9 @@ impl App {
             boost: None,
             time: self.player.status.position_ms,
             volume: self.player.status.volume,
+            start_brightness: self.media.brightness,
+            mutated_volume: false,
+            mutated_brightness: false,
         });
         self.hover = target;
         self.dirty = true;
@@ -927,23 +988,55 @@ impl App {
         let now = crate::motion::now();
         self.scene
             .route(engine, Contact::touch_move(0, sk::Point::new(x, y)));
-        if self.navigation.tracking() {
-            p.gesture.moved(x, y, now);
-            self.navigation.drag(x, y);
-            self.dirty = true;
+        if p.edge_blocked {
+            p.last = (x, y);
+            p.at = now;
             self.pointer = Some(p);
             return;
         }
         let (dx, dy) = (x - p.start.0, y - p.start.1);
+        if self.navigation.tracking() {
+            let axis = p.gesture.moved(x, y, now);
+            if axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
+                p.edge_blocked = true;
+                self.navigation.cancel();
+                self.dirty = true;
+                p.last = (x, y);
+                p.at = now;
+                self.pointer = Some(p);
+                return;
+            }
+            self.navigation.drag(x, y);
+            self.dirty = true;
+            p.last = (x, y);
+            p.at = now;
+            self.pointer = Some(p);
+            return;
+        }
         if !p.defer_slider
             && let Some(t) = &p.target
             && self.slide(engine, t, &p.mapping, x, y, false)
         {
+            p.last = (x, y);
+            p.at = now;
             self.pointer = Some(p);
             return;
         }
         let first = p.gesture.axis().is_none();
         let axis = p.gesture.moved(x, y, now);
+        if first && axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
+            p.edge_blocked = true;
+            p.pull = Pull::Inactive;
+            if p.mini == Some(true) {
+                self.overlays.mini_drag(0.);
+            }
+            p.mini = None;
+            p.last = (x, y);
+            p.at = now;
+            self.dirty = true;
+            self.pointer = Some(p);
+            return;
+        }
         if let Some(locked) = &mut p.mini {
             // Wait for intent on the metadata strip. Keep system back edges,
             // transport buttons and the dormant queue preview independent.
@@ -959,6 +1052,8 @@ impl App {
                     self.overlays.mini_drag((dx * 0.4).round().clamp(-36., 36.));
                 }
                 self.dirty = true;
+                p.last = (x, y);
+                p.at = now;
                 self.pointer = Some(p);
                 return;
             }
@@ -968,6 +1063,8 @@ impl App {
             && let Some(t) = &p.target
         {
             self.slide(engine, t, &p.mapping, x, y, false);
+            p.last = (x, y);
+            p.at = now;
             self.pointer = Some(p);
             return;
         }
@@ -992,25 +1089,42 @@ impl App {
         }
         if let Some(axis) = axis
             && p.video
+            && !self.media.locked
         {
-            let [left, _, width, height] = self.media.rect.unwrap_or([0., 0., self.w, self.h]);
-            if axis == gesture::Axis::Horizontal && !self.player.status.live {
-                let ms = (p.time as f64 + dx as f64 / width as f64 * 120000.)
-                    .clamp(0., self.player.status.duration_ms as f64)
-                    as u64;
-                self.media.scrub = Some(ms);
-                self.media.gesture =
-                    json!({"mode":"seek","targetMs":ms,"deltaMs":ms as i64-p.time as i64});
-            } else if p.start.0 > left + width * 0.5 {
-                let v = (p.volume - dy / height).clamp(0., 1.);
-                self.player.set_volume(v);
-                self.media.gesture = json!({"mode":"volume","value":v});
-            } else {
-                self.media.brightness =
-                    (self.media.brightness + (p.last.1 - y) / height).clamp(0.1, 1.);
-                self.media.gesture = json!({"mode":"brightness","value":self.media.brightness});
+            let threshold = if self.coarse { VIDEO_GESTURE_SLOP } else { 0. };
+            if !p.video_active && dx.hypot(dy) >= threshold {
+                p.video_active = true;
             }
-            self.invalidate()
+            if p.video_active {
+                let [left, _, width, height] = self.media.rect.unwrap_or([0., 0., self.w, self.h]);
+                if axis == gesture::Axis::Horizontal {
+                    if !self.player.status.live {
+                        let ms = (p.time as f64 + dx as f64 / width as f64 * 120000.)
+                            .clamp(0., self.player.status.duration_ms as f64)
+                            as u64;
+                        self.media.scrub = Some(ms);
+                        self.media.gesture = json!({
+                            "mode": "seek",
+                            "targetMs": ms,
+                            "deltaMs": ms as i64 - p.time as i64
+                        });
+                        self.invalidate();
+                    }
+                } else if self.fullscreen() {
+                    if p.start.0 > left + width * 0.5 {
+                        let v = (p.volume - dy / height).clamp(0., 1.);
+                        self.player.set_volume(v);
+                        p.mutated_volume = true;
+                        self.media.gesture = json!({"mode":"volume","value":v});
+                    } else {
+                        self.media.brightness = (p.start_brightness - dy / height).clamp(0.1, 1.);
+                        p.mutated_brightness = true;
+                        self.media.gesture =
+                            json!({"mode":"brightness","value":self.media.brightness});
+                    }
+                    self.invalidate();
+                }
+            }
         } else if let Some(id) = p.lane {
             let dt = now
                 .saturating_duration_since(p.at)
@@ -1042,6 +1156,9 @@ impl App {
             .route(engine, Contact::touch_up(0, sk::Point::new(x, y)));
         self.mouse = (x, y);
         self.dirty = true;
+        if p.edge_blocked {
+            return;
+        }
         if self.navigation.tracking() {
             self.hover = None;
             if self.modal.is_some() || !crate::chrome::primary(&self.screen.route) {
@@ -1119,11 +1236,13 @@ impl App {
             return;
         }
         if let gesture::End::Drag(_) = end {
+            let side_left = self.gesture_insets[3].max(28.);
+            let side_right = self.gesture_insets[1].max(28.);
             if self.modal.is_none()
                 && self.screen.route.name == "image"
                 && self.screen.route.params["zoomed"] != true
-                && p.start.0 >= 28.
-                && p.start.0 <= self.w - 28.
+                && p.start.0 >= side_left
+                && p.start.0 <= self.w - side_right
             {
                 let dx = x - p.start.0;
                 if dx.abs() >= 48. && dx.abs() > 1.3 * (y - p.start.1).abs() {
@@ -1185,15 +1304,33 @@ impl App {
             if let Some(v) = p.boost {
                 self.player.set_speed(v)
             }
+            let rollback = p.mutated_volume
+                || p.mutated_brightness
+                || self.media.boost
+                || self.media.scrub.is_some()
+                || !self.media.gesture.is_null();
+            if p.mutated_volume {
+                self.player.set_volume(p.volume);
+            }
+            if p.mutated_brightness {
+                self.media.brightness = p.start_brightness;
+            }
             self.media.boost = false;
             self.media.gesture = Value::Null;
             self.media.scrub = None;
-            self.dirty = true;
+            if rollback {
+                self.invalidate();
+            } else {
+                self.dirty = true;
+            }
         }
     }
     pub(super) fn pointer_boost_deadline(&self) -> Option<Instant> {
         let p = self.pointer.as_ref()?;
         if p.video
+            && !self.media.locked
+            && !p.edge.any()
+            && !p.edge_blocked
             && p.boost.is_none()
             && !self.player.status.live
             && !self.player.status.paused
@@ -1207,6 +1344,9 @@ impl App {
     pub(super) fn poll_input(&mut self, now: Instant) {
         if let Some(p) = &mut self.pointer
             && p.video
+            && !self.media.locked
+            && !p.edge.any()
+            && !p.edge_blocked
             && p.boost.is_none()
             && !self.player.status.live
             && !self.player.status.paused

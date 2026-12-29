@@ -362,6 +362,7 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
     assert_eq!(settings.extra["settings"]["showHomeCategories"], false);
     assert_eq!(settings.extra["settings"]["glassMode"], "auto");
     assert_eq!(settings.extra["settings"]["enablePlayerGestures"], true);
+    assert_eq!(settings.extra["settings"]["autoRotateFullscreen"], true);
     assert_eq!(settings.extra["settings"]["syncCloudHistory"], true);
     assert!(settings.extra["blocklist"]["keywords"].is_array());
     // Hub skips disk scan, downloads list, and diagnostics summary.

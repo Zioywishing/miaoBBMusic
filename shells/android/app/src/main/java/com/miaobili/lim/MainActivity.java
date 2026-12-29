@@ -11,18 +11,22 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Region;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 import android.view.DisplayCutout;
 import android.view.KeyEvent;
+import android.view.OrientationEventListener;
 import android.view.Surface;
 import android.view.View;
 import android.view.Window;
@@ -54,9 +58,17 @@ public final class MainActivity extends Activity {
     private static final int IMAGE_BACKGROUND = 2;
     private static final int IMAGE_CRITICAL = 3;
 
+    private static final int OVERRIDE_NONE = 0;
+    private static final int OVERRIDE_FORCE_FULLSCREEN = 1;
+    private static final int OVERRIDE_FORCE_INLINE = 2;
+    private static final int BUCKET_UNKNOWN = 0;
+    private static final int BUCKET_PORTRAIT = 1;
+    private static final int BUCKET_LANDSCAPE = 2;
+    private static final long ORIENTATION_DEBOUNCE_MS = 300L;
+
     private final LimDocuments documents = new LimDocuments(this);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Runnable restoreBars = this::immersive;
+    private final Runnable restoreBars = this::applySystemBars;
 
     private FrameLayout root;
     private LimGlView glView;
@@ -66,15 +78,34 @@ public final class MainActivity extends Activity {
     private LimExtensions extensions;
     private HostCommandDispatcher dispatcher;
     private NetworkMonitor networkMonitor;
+    private OrientationEventListener orientationListener;
 
     private OnBackInvokedCallback backCallback;
     private boolean keyboardVisible;
     private boolean imeAnimating;
     private boolean playerFullscreen;
+    private boolean inStage;
+    private boolean autoRotateFullscreen;
+    private boolean portraitVideo;
+    private boolean screenLocked;
+    private boolean lightStatusBar;
+    private boolean lightNavBar;
+    private int manualOverride = OVERRIDE_NONE;
+    private int pendingAutoFullscreen = -1;
+    private int pendingOrientationBucket = BUCKET_UNKNOWN;
+    private int stableOrientationBucket = BUCKET_UNKNOWN;
     private boolean keepScreenOnWanted;
     private boolean traceFrames;
     private volatile boolean paused;
     private volatile boolean closed;
+
+    private final Runnable commitOrientationBucket = () -> {
+        if (paused || closed) return;
+        int bucket = pendingOrientationBucket;
+        if (bucket == BUCKET_UNKNOWN || bucket == stableOrientationBucket) return;
+        stableOrientationBucket = bucket;
+        onStableOrientationChanged(bucket == BUCKET_LANDSCAPE);
+    };
 
     private final Runnable recheckMemory = () -> {
         if (!paused && !closed) reportImageMemory(0);
@@ -159,6 +190,17 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false);
         }
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        boolean initDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        lightStatusBar = !initDark;
+        lightNavBar = !initDark;
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams attributes = window.getAttributes();
@@ -167,6 +209,7 @@ public final class MainActivity extends Activity {
                     : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             window.setAttributes(attributes);
         }
+        initOrientationListener();
 
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         traceFrames = debuggable && new File(getFilesDir(), "trace-frames").isFile();
@@ -341,7 +384,7 @@ public final class MainActivity extends Activity {
                             }
                         }
                         if (!keyboardVisible && !paused && !closed) {
-                            immersive();
+                            applySystemBars();
                         }
                     }
                 }
@@ -359,7 +402,7 @@ public final class MainActivity extends Activity {
 
         // Own initial focus so the first hardware D-pad event reaches the app.
         glView.requestFocus();
-        immersive();
+        applySystemBars();
         root.requestApplyInsets();
     }
 
@@ -367,19 +410,36 @@ public final class MainActivity extends Activity {
     private void applyWindowInsets(WindowInsets insets, boolean fromAnimation) {
         if (closed || glView == null || dispatcher == null) return;
         int left = 0, top = 0, right = 0, bottom = 0, ime;
+        int gestLeft = 0, gestTop = 0, gestRight = 0, gestBottom = 0;
         if (Build.VERSION.SDK_INT >= 30) {
             Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
-            Insets gestures = insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures());
-            left = Math.max(cutout.left, gestures.left);
-            // In immersive mode the status-bar swipe strip remains reserved for gestures
-            // even on displays with no cutout; only avoid the physical cutout at the top.
-            top = cutout.top;
-            right = Math.max(cutout.right, gestures.right);
-            bottom = Math.max(cutout.bottom, gestures.bottom);
+            Insets status = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars());
+            Insets nav = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars());
+            Insets mandatory = insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures());
+            Insets sysGest = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures());
+            if (playerFullscreen) {
+                left = Math.max(cutout.left, mandatory.left);
+                top = cutout.top;
+                right = Math.max(cutout.right, mandatory.right);
+                bottom = Math.max(cutout.bottom, mandatory.bottom);
+            } else {
+                left = Math.max(cutout.left, Math.max(nav.left, mandatory.left));
+                top = Math.max(cutout.top, status.top);
+                right = Math.max(cutout.right, Math.max(nav.right, mandatory.right));
+                bottom = Math.max(cutout.bottom, Math.max(nav.bottom, mandatory.bottom));
+            }
+            gestTop = Math.max(status.top, Math.max(sysGest.top, mandatory.top));
+            gestRight = Math.max(sysGest.right, mandatory.right);
+            gestBottom = Math.max(nav.bottom, Math.max(sysGest.bottom, mandatory.bottom));
+            gestLeft = Math.max(sysGest.left, mandatory.left);
             ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
         } else {
             int visible = insets.getSystemWindowInsetBottom();
-            ime = visible > insets.getStableInsetBottom() ? visible : 0;
+            int stableBottom = insets.getStableInsetBottom();
+            ime = visible > stableBottom ? visible : 0;
+            int stableTop = insets.getStableInsetTop();
+            int stableLeft = insets.getStableInsetLeft();
+            int stableRight = insets.getStableInsetRight();
             if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
                 DisplayCutout cutout = insets.getDisplayCutout();
                 left = cutout.getSafeInsetLeft();
@@ -387,22 +447,41 @@ public final class MainActivity extends Activity {
                 right = cutout.getSafeInsetRight();
                 bottom = cutout.getSafeInsetBottom();
             }
+            if (!playerFullscreen) {
+                left = Math.max(left, stableLeft);
+                top = Math.max(top, stableTop);
+                right = Math.max(right, stableRight);
+                bottom = Math.max(bottom, stableBottom);
+            }
+            gestTop = stableTop;
+            gestBottom = stableBottom;
             if (Build.VERSION.SDK_INT >= 29) {
-                Insets gestures = insets.getMandatorySystemGestureInsets();
-                left = Math.max(left, gestures.left);
-                right = Math.max(right, gestures.right);
-                bottom = Math.max(bottom, gestures.bottom);
+                Insets mandatory = insets.getMandatorySystemGestureInsets();
+                Insets sysGest = insets.getSystemGestureInsets();
+                left = Math.max(left, mandatory.left);
+                right = Math.max(right, mandatory.right);
+                bottom = Math.max(bottom, mandatory.bottom);
+                gestTop = Math.max(gestTop, Math.max(sysGest.top, mandatory.top));
+                gestRight = Math.max(sysGest.right, mandatory.right);
+                gestBottom = Math.max(gestBottom, Math.max(sysGest.bottom, mandatory.bottom));
+                gestLeft = Math.max(sysGest.left, mandatory.left);
             }
         }
         float dpr = getResources().getDisplayMetrics().density;
         if (dpr <= 0f || !Float.isFinite(dpr)) dpr = 1f;
+        float gestTopDp = Math.max(gestTop / dpr, 24f);
+        float gestRightDp = Math.max(gestRight / dpr, 24f);
+        float gestBottomDp = Math.max(gestBottom / dpr, 20f);
+        float gestLeftDp = Math.max(gestLeft / dpr, 24f);
         if (fromAnimation) {
             glView.updateImeInset(ime / dpr);
             dispatcher.setKeyboardInsetPx(ime);
         } else if (imeAnimating) {
-            glView.updateSafeArea(top / dpr, right / dpr, bottom / dpr, left / dpr);
+            glView.updateSafeArea(top / dpr, right / dpr, bottom / dpr, left / dpr,
+                    gestTopDp, gestRightDp, gestBottomDp, gestLeftDp);
         } else {
-            glView.updateInsets(top / dpr, right / dpr, bottom / dpr, left / dpr, ime / dpr);
+            glView.updateInsets(top / dpr, right / dpr, bottom / dpr, left / dpr, ime / dpr,
+                    gestTopDp, gestRightDp, gestBottomDp, gestLeftDp);
             dispatcher.setKeyboardInsetPx(ime);
         }
         if (!fromAnimation && keyboardVisible != (ime > 0)) {
@@ -410,7 +489,7 @@ public final class MainActivity extends Activity {
             mainHandler.removeCallbacks(restoreBars);
             if (!keyboardVisible) {
                 dispatcher.onKeyboardHidden();
-                immersive();
+                applySystemBars();
                 mainHandler.postDelayed(restoreBars, 160L);
             }
         }
@@ -471,14 +550,163 @@ public final class MainActivity extends Activity {
         startActivity(new Intent(Intent.ACTION_VIEW, target).addCategory(Intent.CATEGORY_BROWSABLE));
     }
 
-    void playerFullscreen(boolean fullscreen) {
-        if (playerFullscreen == fullscreen) return;
-        playerFullscreen = fullscreen;
-        // Respect rotation lock and portrait video. Rotate the same activity,
-        // including reverse landscape, without recreating the decoder or EGL context.
-        setRequestedOrientation(fullscreen ? ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-        immersive();
+    private boolean isPhoneFormFactor() {
+        return getResources().getConfiguration().smallestScreenWidthDp < 600
+                && !isInMultiWindowMode();
+    }
+
+    private boolean isSystemAutoRotateEnabled() {
+        return Settings.System.getInt(getContentResolver(),
+                Settings.System.ACCELEROMETER_ROTATION, 0) == 1;
+    }
+
+    private void initOrientationListener() {
+        orientationListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_UI) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                if (paused || closed) return;
+                if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) {
+                    mainHandler.removeCallbacks(commitOrientationBucket);
+                    pendingOrientationBucket = BUCKET_UNKNOWN;
+                    return;
+                }
+                int bucket = BUCKET_UNKNOWN;
+                if (orientation <= 20 || orientation >= 340) {
+                    bucket = BUCKET_PORTRAIT;
+                } else if ((orientation >= 70 && orientation <= 110)
+                        || (orientation >= 250 && orientation <= 290)) {
+                    bucket = BUCKET_LANDSCAPE;
+                }
+                if (bucket == BUCKET_UNKNOWN) {
+                    mainHandler.removeCallbacks(commitOrientationBucket);
+                    pendingOrientationBucket = BUCKET_UNKNOWN;
+                    return;
+                }
+                if (bucket == pendingOrientationBucket) return;
+                pendingOrientationBucket = bucket;
+                mainHandler.removeCallbacks(commitOrientationBucket);
+                mainHandler.postDelayed(commitOrientationBucket, ORIENTATION_DEBOUNCE_MS);
+            }
+        };
+    }
+
+    private void updateOrientationListenerState() {
+        if (orientationListener == null) return;
+        boolean want = !paused && !closed && isPhoneFormFactor() && inStage
+                && !screenLocked && !portraitVideo && orientationListener.canDetectOrientation();
+        if (want) {
+            orientationListener.enable();
+        } else {
+            orientationListener.disable();
+            mainHandler.removeCallbacks(commitOrientationBucket);
+            pendingOrientationBucket = BUCKET_UNKNOWN;
+            stableOrientationBucket = BUCKET_UNKNOWN;
+        }
+    }
+
+    private void onStableOrientationChanged(boolean landscape) {
+        if (!isPhoneFormFactor() || !inStage || !autoRotateFullscreen || portraitVideo
+                || screenLocked || !isSystemAutoRotateEnabled() || glView == null) {
+            return;
+        }
+        if (manualOverride == OVERRIDE_FORCE_FULLSCREEN) {
+            if (landscape) {
+                manualOverride = OVERRIDE_NONE;
+            }
+            return;
+        }
+        if (manualOverride == OVERRIDE_FORCE_INLINE) {
+            if (!landscape) {
+                manualOverride = OVERRIDE_NONE;
+            }
+            return;
+        }
+        if (landscape && !playerFullscreen) {
+            pendingAutoFullscreen = 1;
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            glView.sendAutoFullscreen(true);
+        } else if (!landscape && playerFullscreen) {
+            pendingAutoFullscreen = 0;
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+            glView.sendAutoFullscreen(false);
+        }
+    }
+
+    private void syncRequestedOrientation() {
+        if (!isPhoneFormFactor()) {
+            if (playerFullscreen) {
+                setRequestedOrientation(screenLocked
+                        ? ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                        : ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
+            } else {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+            return;
+        }
+        if (playerFullscreen) {
+            if (screenLocked) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+            } else if (portraitVideo) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+            } else {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            }
+        } else if (inStage && !portraitVideo
+                && (autoRotateFullscreen || manualOverride == OVERRIDE_FORCE_INLINE)) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+    }
+
+    void presentWindow(boolean fullscreen, boolean inStage, boolean autoRotateFullscreen,
+                       boolean portraitVideo, boolean screenLocked,
+                       boolean lightStatusBar, boolean lightNavBar) {
+        boolean fullscreenChanged = this.playerFullscreen != fullscreen;
+        boolean stageChanged = this.inStage != inStage;
+        boolean barsChanged = fullscreenChanged
+                || this.lightStatusBar != lightStatusBar
+                || this.lightNavBar != lightNavBar;
+        boolean orientationChanged = fullscreenChanged
+                || stageChanged
+                || this.autoRotateFullscreen != autoRotateFullscreen
+                || this.portraitVideo != portraitVideo
+                || this.screenLocked != screenLocked;
+
+        if (fullscreenChanged) {
+            if (pendingAutoFullscreen == (fullscreen ? 1 : 0)) {
+                pendingAutoFullscreen = -1;
+            } else if (isPhoneFormFactor() && inStage && !portraitVideo) {
+                manualOverride = fullscreen ? OVERRIDE_FORCE_FULLSCREEN : OVERRIDE_FORCE_INLINE;
+            }
+        }
+        if (!inStage) {
+            manualOverride = OVERRIDE_NONE;
+            pendingAutoFullscreen = -1;
+        }
+
+        this.playerFullscreen = fullscreen;
+        this.inStage = inStage;
+        this.autoRotateFullscreen = autoRotateFullscreen;
+        this.portraitVideo = portraitVideo;
+        this.screenLocked = screenLocked;
+        this.lightStatusBar = lightStatusBar;
+        this.lightNavBar = lightNavBar;
+
+        if (orientationChanged) {
+            syncRequestedOrientation();
+            updateOrientationListenerState();
+        }
+        if (barsChanged) {
+            applySystemBars();
+            if (fullscreenChanged && root != null) {
+                WindowInsets current = root.getRootWindowInsets();
+                if (current != null) {
+                    applyWindowInsets(current, false);
+                }
+                root.requestApplyInsets();
+            }
+        }
     }
 
     void setKeepScreenOnWanted(boolean wanted) {
@@ -627,35 +855,74 @@ public final class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
-    private void immersive() {
+    private void applySystemBars() {
         Window window = getWindow();
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                controller.hide(WindowInsets.Type.systemBars());
+                if (playerFullscreen) {
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else {
+                    controller.show(WindowInsets.Type.systemBars());
+                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    int appearance = (lightStatusBar
+                            ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0)
+                            | (lightNavBar
+                            ? WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS : 0);
+                    controller.setSystemBarsAppearance(appearance, mask);
+                }
             }
         } else {
-            window.getDecorView().setSystemUiVisibility(
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (playerFullscreen) {
+                flags |= View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            } else {
+                if (Build.VERSION.SDK_INT >= 23 && lightStatusBar) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                }
+                if (Build.VERSION.SDK_INT >= 26 && lightNavBar) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            window.getDecorView().setSystemUiVisibility(flags);
         }
     }
 
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused) immersive();
+        if (glView != null) {
+            glView.sendWindowFocusChanged(focused);
+        }
+        if (focused) applySystemBars();
     }
 
     @Override
     public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
-        immersive();
+        applySystemBars();
+        syncRequestedOrientation();
+        updateOrientationListenerState();
         pushSettingsAndRefreshRate();
         if (root != null) root.requestApplyInsets();
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
+        if (isInMultiWindowMode) {
+            manualOverride = OVERRIDE_NONE;
+            pendingAutoFullscreen = -1;
+        }
+        syncRequestedOrientation();
+        updateOrientationListenerState();
     }
 
     // On Android 13+, let the system own root-level predictive back when the app does not consume back.
@@ -741,7 +1008,8 @@ public final class MainActivity extends Activity {
         super.onResume();
         paused = false;
         if (dispatcher != null) dispatcher.setPaused(false);
-        immersive();
+        applySystemBars();
+        updateOrientationListenerState();
         LimPlaybackService.onAppResumed();
         pushSettingsAndRefreshRate();
         if (glView != null) {
@@ -760,6 +1028,8 @@ public final class MainActivity extends Activity {
         paused = true;
         mainHandler.removeCallbacks(restoreBars);
         mainHandler.removeCallbacks(recheckMemory);
+        mainHandler.removeCallbacks(commitOrientationBucket);
+        updateOrientationListenerState();
         clearRefreshHintNow();
 
         // Strict pause order:
@@ -823,6 +1093,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         closed = true;
         setCanBack(false);
+        if (orientationListener != null) orientationListener.disable();
         mainHandler.removeCallbacksAndMessages(null);
         if (vsyncClock != null) vsyncClock.close();
         if (networkMonitor != null) networkMonitor.close();

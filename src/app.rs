@@ -635,6 +635,7 @@ pub struct App {
     editor: Editor,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
+    gesture_insets: [f32; 4],
     live_chat: crate::live_chat::LiveChat,
     player: Playback,
     tracks: Tracks,
@@ -813,6 +814,7 @@ impl App {
             editor: Editor::default(),
             suggest_at: None,
             safe: [0.; 4],
+            gesture_insets: [0.; 4],
             live_chat,
             player,
             tracks,
@@ -972,6 +974,8 @@ impl App {
         self.resize(engine, w, h, metrics.device_pixel_ratio);
         let pad = metrics.view_padding;
         self.set_safe_area(engine, pad.top, pad.right, pad.bottom, pad.left);
+        let gest = metrics.system_gesture_insets;
+        self.set_gesture_insets(gest.top, gest.right, gest.bottom, gest.left);
         #[cfg(target_os = "android")]
         {
             if self.keyboard.update(metrics.view_insets.bottom, h, rotated) {
@@ -1323,6 +1327,10 @@ impl App {
         }
         self.invalidate();
     }
+    pub fn set_gesture_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
+        let clamp = |v: f32| if v.is_finite() { v.max(0.) } else { 0. };
+        self.gesture_insets = [clamp(top), clamp(right), clamp(bottom), clamp(left)];
+    }
     pub fn set_safe_area(
         &mut self,
         engine: &mut UiEngine,
@@ -1379,6 +1387,7 @@ impl App {
         }
         self.pip = on;
         self.media.fullscreen = false;
+        self.media.locked = false;
         self.media.transition = None;
         self.drawer_parent = None;
         self.close_modal(true);

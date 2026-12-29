@@ -595,11 +595,13 @@ pub(crate) fn layer(
 
 pub(crate) fn shown(ui: &Ui<'_>, status: &Status, visible: bool) -> bool {
     let props = &ui.route.params["playerUi"];
+    if props["screenLocked"] == true {
+        return visible;
+    }
     visible
         || paused(status)
         || props["sidebar"].is_boolean()
-        || (!status.live
-            && (status.loading || status.error.as_ref().is_some_and(|s| !s.is_empty())))
+        || (!status.live && status.error.as_ref().is_some_and(|s| !s.is_empty()))
 }
 
 pub(crate) fn render(
@@ -649,7 +651,20 @@ pub(crate) fn render(
     }
     let reduced =
         ui.scene.reduced || props["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
-    let boost = props["boostActive"] == true && !status.live;
+    let locked = fullscreen && !pip && props["screenLocked"] == true;
+    let boost = !locked && props["boostActive"] == true && !status.live;
+    if locked {
+        let _ = overlay_fade(ui, "player.overlay.header", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.error", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.spinner", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.autoNext", false, reduced);
+        if mounted {
+            layer(ui, None, opacity, shown, |ui| {
+                stage.lock_button(ui, true);
+            });
+        }
+        return;
+    }
     let header_allowed = mounted && (fullscreen || !drawer_open);
     let (header_keep, header_fade) = overlay_fade(ui, "player.overlay.header", !boost, reduced);
     if header_allowed && header_keep {
@@ -709,11 +724,42 @@ pub(crate) fn render(
             } else {
                 stage.vod_bar(ui, reduced);
             }
+            if fullscreen && !pip && !boost && !drawer_open {
+                stage.lock_button(ui, false);
+            }
         });
     }
 }
 
 impl Stage<'_> {
+    fn lock_button(&self, ui: &mut Ui<'_>, locked: bool) {
+        let [x, y, w, h] = self.rect;
+        if !self.fullscreen || self.pip || w < 160. || h < 140. {
+            return;
+        }
+        let safe_left = self.props["safeLeft"].as_f64().unwrap_or(0.) as f32;
+        let d = 44.;
+        let bx = x + safe_left.max(16.);
+        let min_y = y + 56.;
+        let max_y = (y + h - 104.).max(min_y);
+        let by = (y + (h - d) * 0.5).clamp(min_y, max_y);
+        let bounds = [bx, by, d, d];
+        shadow(ui, bounds, d / 2., &[(4., 16., alpha(Color::BLACK, 0.34))]);
+        let (bg, border, fg) = if locked {
+            (alpha(PANEL, 0.86), 0.24, CTA)
+        } else {
+            (alpha(BASE, 0.58), 0.16, INK)
+        };
+        capsule(ui, bounds, bg, border);
+        ui.icon(
+            if locked { "lock" } else { "unlock" },
+            bx + (d - 18.) / 2.,
+            by + (d - 18.) / 2.,
+            18.,
+            fg,
+        );
+        ui.hit(bx, by, d, d, run("player.lock"));
+    }
     fn header(&self, ui: &mut Ui<'_>, title: &str, reduced: bool) {
         let [x, y, w, _] = self.rect;
         let p = self.props;
@@ -1394,8 +1440,9 @@ impl Stage<'_> {
                 40.
             };
             let bw = 54. + ui.measure("退出全屏", 13., false);
+            let safe_top = self.props["safeTop"].as_f64().unwrap_or(0.) as f32;
             let sx = x + (self.props["safeLeft"].as_f64().unwrap_or(0.) as f32).max(12.);
-            let sy = y + (self.props["safeTop"].as_f64().unwrap_or(0.) as f32).max(12.);
+            let sy = y.max(safe_top) + 12.;
             let bounds = [sx, sy, bw, d];
             shadow(ui, bounds, d / 2., &[(6., 20., alpha(Color::BLACK, 0.38))]);
             capsule(ui, bounds, alpha(PANEL, 0.88), 0.18);
@@ -1717,7 +1764,7 @@ impl Stage<'_> {
             layer(ui, None, boost_fade, false, |ui| {
                 let label = "2.0× 快进中";
                 let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
-                let top = y + safe.max(13.6);
+                let top = y.max(safe) + 13.6;
                 let inset = 14.6;
                 let extra = ui.measure("▸▸", 13., true) + 5.6;
                 let width = (ui.measure(label, 13., true) + inset * 2. + extra).min(w - 24.);
@@ -1766,7 +1813,7 @@ impl Stage<'_> {
         if !toast_text.is_empty() {
             layer(ui, None, toast_fade, false, |ui| {
                 let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
-                let top = y + safe.max(16.);
+                let top = y.max(safe) + 16.;
                 let inset = 15.4;
                 let width = (ui.measure(&toast_text, 13., false) + inset * 2.).min(w - 24.);
                 let bounds = [cx - width / 2., top, width, 32.7];

@@ -937,6 +937,11 @@ const PLAYBACK: &[Setting] = &[
         Toggle("enablePlayerGestures"),
     ),
     (
+        "旋转屏幕自动全屏",
+        "横屏视频随手机旋转自动切换全屏，竖屏视频保持竖屏",
+        Toggle("autoRotateFullscreen"),
+    ),
+    (
         "断点续播",
         "打开已看视频时自动从上次播放位置继续",
         Toggle("resumePlayback"),
@@ -991,6 +996,7 @@ fn setting_on(settings: &Value, key: &str) -> bool {
         | "showRelated"
         | "enableMiniPlayer"
         | "enablePlayerGestures"
+        | "autoRotateFullscreen"
         | "resumePlayback"
         | "syncCloudHistory" => true,
         _ => false,
@@ -2694,7 +2700,7 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(toggles.len(), 16);
+        assert_eq!(toggles.len(), 17);
         assert_eq!(
             toggles
                 .iter()
@@ -2707,6 +2713,7 @@ mod tests {
                 "showRelated",
                 "enableMiniPlayer",
                 "enablePlayerGestures",
+                "autoRotateFullscreen",
                 "resumePlayback",
                 "syncCloudHistory"
             ]

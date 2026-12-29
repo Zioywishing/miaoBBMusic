@@ -294,7 +294,9 @@ impl OverlayMotion {
             self.bars = self.bars_before_sync;
             self.bars.sync(shown, self.reduced, crate::motion::now());
         }
-        let paused = status.paused
+        let locked = full && ui.route.params["playerUi"]["screenLocked"] == true;
+        let paused = !locked
+            && status.paused
             && !status.ended
             && !status.live
             && !status.loading

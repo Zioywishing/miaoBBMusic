@@ -298,9 +298,67 @@ fn glyph(
         draw(xx, yy, false, selected, amount);
     }
 }
+/// Soft vertical fade scrim blending scrolled content cleanly into the
+/// status bar or fixed top bar background with zero offscreen SaveLayer.
+pub fn fade_mask(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, solid_h: f32, fade_h: f32, color: Color) {
+    let total = (solid_h + fade_h).max(0.);
+    if w <= 0. || total <= 0. {
+        return;
+    }
+    let solid = solid_h.clamp(0., total);
+    let fade = (total - solid).max(0.);
+    ui.paint(x, y, w, total, |c| {
+        use sk::gradient::{Colors, Gradient, Interpolation, shaders};
+        let stop = |t: f32| (solid + fade * t) / total;
+        let alpha = |a: f32| color.with_a((color.a() as f32 * a).round() as u8).into();
+        let (colors, positions): (Vec<sk::Color4f>, Vec<f32>) = if fade <= 0.01 {
+            (vec![alpha(1.), alpha(1.)], vec![0., 1.])
+        } else if solid <= 0.01 {
+            (
+                vec![alpha(1.), alpha(0.76), alpha(0.36), alpha(0.08), alpha(0.)],
+                vec![0., 0.25, 0.56, 0.84, 1.],
+            )
+        } else {
+            (
+                vec![
+                    alpha(1.),
+                    alpha(1.),
+                    alpha(0.78),
+                    alpha(0.36),
+                    alpha(0.08),
+                    alpha(0.),
+                ],
+                vec![0., stop(0.), stop(0.28), stop(0.58), stop(0.84), 1.],
+            )
+        };
+        let gradient = Gradient::new(
+            Colors::new(&colors, Some(&positions), sk::TileMode::Clamp, None),
+            Interpolation::default(),
+        );
+        let mut paint = sk::Paint::default();
+        paint.set_shader(shaders::linear_gradient(
+            ((0., 0.), (0., total)),
+            &gradient,
+            None,
+        ));
+        c.draw_rect(Rect::from_wh(w, total), &paint);
+    });
+}
+
 pub fn render(ui: &mut Ui<'_>, content_x: f32) {
     let top = inset(ui.settings, "safeAreaInsetTop");
-    if metrics(ui.w, ui.h, ui.route, ui.settings).0 > 0. {
+    let bar_h = metrics(ui.w, ui.h, ui.route, ui.settings).0;
+    let stage = matches!(ui.route.name, "player" | "detail")
+        || (ui.route.name == "live" && !ui.route.params["roomId"].is_null());
+    let idle_search = ui.route.name == "search"
+        && ui.route.params["query"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+    if bar_h > 0. {
+        fade_mask(ui, 0., 0., ui.w, top + bar_h, 16., ui.p.bg);
+        ui.hit(0., 0., ui.w, top + bar_h, Action::None);
         let safe = crate::components::window(ui, false);
         let left = (content_x - 10.).max(safe.left);
         let bar = crate::components::TopBar::layout(
@@ -319,6 +377,9 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
             ui.p.ink,
             1,
         );
+    } else if !stage && !idle_search && top > 0. {
+        fade_mask(ui, 0., 0., ui.w, top * 0.55, top * 0.45 + 18., ui.p.bg);
+        ui.hit(0., 0., ui.w, top, Action::None);
     }
     let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;
     ui.scene.sync_session_banner(expired);

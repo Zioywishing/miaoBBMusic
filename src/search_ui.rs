@@ -581,12 +581,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let field_w = w.min(640.);
     let field_x = x + (w - field_w) * 0.5;
     let field_h = if idle { 52. } else { 48. };
-    let top = ui.settings["safeAreaInsetTop"].as_f64().unwrap_or(0.) as f32;
-    let field_y = y + if idle {
-        idle_padding(ui.h, top + y)
-    } else {
-        0.
-    };
+    let field_y = y + if idle { idle_padding(ui.h, y) } else { 0. };
     let [leading, rect, _, trailing] = crate::components::row(
         Rect::from_xywh(field_x, field_y, field_w, field_h),
         [
@@ -1284,14 +1279,7 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     discovery_inner(ui, page, x, y, w, true)
 }
 
-fn discovery_inner(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    x: f32,
-    y: f32,
-    w: f32,
-    interactive: bool,
-) -> f32 {
+fn discovery_inner(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, interactive: bool) -> f32 {
     let p = ui.p;
     let mobile = ui.w <= 600.;
     let mut bottom = y;

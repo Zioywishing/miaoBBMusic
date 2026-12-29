@@ -105,7 +105,7 @@ fn screen(
     ui: &mut Ui<'_>,
     layout: &Layout,
     page: &Page,
-    top: f32,
+    _top: f32,
     bottom: f32,
     error: Option<(&str, Action)>,
     playing: bool,
@@ -119,8 +119,9 @@ fn screen(
     if layout.view == "watch" {
         return crate::watch::render(ui, page, x, y, w, h, playing).1;
     }
-    // Keep the first card below the cutout, but let it scroll behind it.
-    let viewport_top = if layout.view == "home" { 0. } else { top };
+    // Keep initial content below the status bar / top bar while letting
+    // scrolled rows pass smoothly underneath the top fade mask.
+    let viewport_top = 0.;
     let window_height = ui.h;
     let mut bottom = bottom;
     if layout.view == "search" {
@@ -142,6 +143,16 @@ fn screen(
         social_ui::render(ui, page, x, y, w);
         return Some(stage);
     }
+    let fixed_following = if ui.route.name == "following" {
+        social_ui::following_header_height(ui, page)
+    } else {
+        0.
+    };
+    let fixed_messages = if ui.route.name == "messages" {
+        crate::library_ui::messages_header_height(ui, page)
+    } else {
+        0.
+    };
     ui.scroll("page", 0., viewport_top, ui.w, height, |ui| {
         let y = y - viewport_top;
         let mut range = y;
@@ -151,6 +162,10 @@ fn screen(
                 "ranking" => crate::tiles::ranking(ui, page, x, y, w),
                 "search" => crate::search_ui::render(ui, page, x, y, w),
                 "library" if ui.route.name == "me" => crate::me::render(ui, page, x, y, w),
+                "library" if fixed_messages > 0. => {
+                    let body_top = fixed_messages + 8.;
+                    body_top + crate::library_ui::messages_content(ui, page, x, y + body_top, w)
+                }
                 "library" => crate::library_ui::render(ui, page, x, y, w),
                 "settings"
                     if ui.route.name == "plugins"
@@ -159,6 +174,15 @@ fn screen(
                     extensions.page(ui, x, y, w, dpr, audible, attached)
                 }
                 "settings" => crate::settings_ui::render(ui, page, x, y, w),
+                "social" if fixed_following > 0. => {
+                    let gap = if ui.w <= chrome::NARROW {
+                        16.
+                    } else {
+                        18.390625
+                    };
+                    let body_top = fixed_following + gap;
+                    body_top + social_ui::following_content(ui, page, x, y + body_top, w)
+                }
                 "social" => social_ui::render(ui, page, x, y, w),
                 _ => {
                     let mut py = y;
@@ -205,6 +229,17 @@ fn screen(
         }
         range + bottom + chrome::edge(ui.w)
     });
+    if fixed_following > 0. {
+        let solid = y + fixed_following + 4.;
+        chrome::fade_mask(ui, 0., 0., ui.w, solid, 16., ui.p.bg);
+        ui.hit(0., 0., ui.w, solid, Action::None);
+        social_ui::following_header(ui, x, y, w);
+    } else if fixed_messages > 0. {
+        let solid = y + fixed_messages + 4.;
+        chrome::fade_mask(ui, 0., 0., ui.w, solid, 16., ui.p.bg);
+        ui.hit(0., 0., ui.w, solid, Action::None);
+        crate::library_ui::messages_header(ui, page, x, y, w);
+    }
     ui.h = window_height;
     None
 }
@@ -623,17 +658,19 @@ fn stage_picture(
 
 impl App {
     pub(super) fn page_viewport(&self) -> Rect {
-        let (top, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
-        Rect::new(
-            0.,
-            if self.screen.route.name == "home" {
-                0.
-            } else {
-                top + self.safe[0]
-            },
-            self.w,
-            self.h - bottom,
-        )
+        let (bar_h, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
+        let top = if bar_h > 0. {
+            bar_h + self.safe[0]
+        } else if self.screen.route.name == "following" && self.auth["status"] == "authenticated" {
+            let mobile = self.w <= chrome::NARROW;
+            let side = if mobile { 44. } else { 48. };
+            let gap = if mobile { 16. } else { 18.390625 };
+            let up_h = 8.78125 + side + 6.390625 + 24.;
+            self.safe[0] + chrome::edge(self.w) + up_h + gap + 44.
+        } else {
+            0.
+        };
+        Rect::new(0., top, self.w, self.h - bottom)
     }
     pub(super) fn freeze_page(&mut self, engine: &mut UiEngine) {
         self.outgoing = None;
@@ -1113,9 +1150,7 @@ impl App {
                 && s(&route.params["query"]).is_empty()
                 && self.previous.is_some()
                 && self.search_flight.is_some();
-            if opening_idle_search
-                && let Some(sharp) = &self.outgoing
-            {
+            if opening_idle_search && let Some(sharp) = &self.outgoing {
                 // Paint the frozen sharp source page directly beneath the
                 // fading blurred backdrop so opening search crossfades cleanly
                 // from sharp Home -> frosted blur instead of flashing empty bg.
@@ -1189,10 +1224,7 @@ impl App {
                     .lanes
                     .get("page")
                     .map_or(0., |l| l.state.offset()[1]);
-                ui.scene.search_rect = ui
-                    .scene
-                    .search_rect
-                    .map(|r| r.with_offset((0., top - scroll)));
+                ui.scene.search_rect = ui.scene.search_rect.map(|r| r.with_offset((0., -scroll)));
             }
             let stage = slot;
             if !in_stage {
@@ -1229,18 +1261,14 @@ impl App {
                         start,
                         snapshot,
                     } => {
+                        let bar_h = chrome::metrics(w, h, &route, &settings).0;
                         let to = if *reverse {
                             ui.engine.spatial_snapshot(ui.scene.viewport)?;
                             ui.scene
                                 .visible_media(
                                     ui.engine,
                                     key,
-                                    Rect::new(
-                                        0.,
-                                        if route.name == "home" { 0. } else { top },
-                                        w,
-                                        h - bottom,
-                                    ),
+                                    Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                 )
                                 .map(|(rect, _, _)| xywh(rect))
                         } else {
@@ -1274,12 +1302,7 @@ impl App {
                             ui.parent = ui.scene.layer(ui.engine, layout.body, w, h);
                             ui.paint(0., 0., w, h, |canvas| {
                                 canvas.clip_rect(
-                                    Rect::new(
-                                        0.,
-                                        if route.name == "home" { 0. } else { top },
-                                        w,
-                                        h - bottom,
-                                    ),
+                                    Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                     sk::ClipOp::Intersect,
                                     false,
                                 );

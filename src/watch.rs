@@ -147,7 +147,13 @@ struct Layout {
     stage: [f32; 4],
 }
 impl Layout {
+    #[cfg(test)]
     fn new(w: f32, h: f32) -> Self {
+        Self::with_safe_top(w, h, 0.)
+    }
+
+    fn with_safe_top(w: f32, h: f32, safe_top: f32) -> Self {
+        let safe_top = safe_top.max(0.);
         let wide = w > DESKTOP;
         let rail = if wide {
             crate::chrome::rail_width(w)
@@ -155,18 +161,23 @@ impl Layout {
             0.
         };
         let main = (w - rail).max(1.);
+        let avail_h = (h - safe_top).max(1.);
         let stage_h = if wide {
-            h
+            avail_h
         } else {
-            (w * 9. / 16.).min(h * 0.52)
+            (w * 9. / 16.).min(avail_h * 0.52)
         };
         Self {
             left: if wide { main } else { 0. },
-            top: if wide { 0. } else { stage_h },
+            top: if wide { safe_top } else { safe_top + stage_h },
             main,
             rail,
-            height: if wide { h } else { h - stage_h },
-            stage: [0., 0., main, stage_h],
+            height: if wide {
+                avail_h
+            } else {
+                (avail_h - stage_h).max(1.)
+            },
+            stage: [0., safe_top, main, stage_h],
         }
     }
 }
@@ -305,7 +316,11 @@ pub fn render(
         return (h.max(0.), None);
     }
     let watch = Watch::new(ui, page, playing);
-    let layout = Layout::new(ui.w, ui.h);
+    let safe_top = ui.settings["safeAreaInsetTop"]
+        .as_f64()
+        .unwrap_or_default()
+        .max(0.) as f32;
+    let layout = Layout::with_safe_top(ui.w, ui.h, safe_top);
     let p = ui.p;
     if watch.hero.is_none() && !watch.loading {
         let safe = crate::components::window(ui, false);
@@ -324,6 +339,9 @@ pub fn render(
     }
 
     let [sx, sy, sw, sh] = layout.stage;
+    if layout.rail <= 0. && safe_top > 0. {
+        ui.rect(0., 0., ui.w, safe_top, 0., Color::BLACK);
+    }
     let radius = 0.;
     if let Some(hero) = watch.hero {
         // Keep the transition anchor even if the network artwork is missing.
@@ -862,12 +880,8 @@ impl Watch<'_> {
         } else {
             selected(&tabs, chosen)
         };
-        let top = layout.top
-            + if wide {
-                ui.settings["safeAreaInsetTop"].as_f64().unwrap_or_default() as f32
-            } else {
-                0.
-            };
+        let safe_top = if wide { layout.top } else { 0. };
+        let top = layout.top;
         let bottom = ui.settings["safeAreaInsetBottom"]
             .as_f64()
             .unwrap_or_default() as f32;
@@ -880,7 +894,7 @@ impl Watch<'_> {
             24.
         };
         let inner = (width - 2. * pad).max(1.);
-        let room = (layout.height - (top - layout.top) - bottom).max(1.);
+        let room = (layout.height - bottom).max(1.);
         ui.scene.watch.remember(ui.offsets);
         let closed = s(&self.extra["commentsError"]).contains("关闭评论区")
             || s(&self.extra["commentsError"]).contains("评论区已不存在");
@@ -913,8 +927,14 @@ impl Watch<'_> {
                 ui.p.surface
             },
         );
+        let scroll_top = if wide { 0. } else { top };
+        let scroll_h = if wide {
+            (safe_top + room - foot).max(1.)
+        } else {
+            (room - foot).max(1.)
+        };
         let mut subtitle_scroll: Option<f32> = None;
-        ui.scroll(id, layout.left, top, width, room - foot, |ui| {
+        ui.scroll(id, layout.left, scroll_top, width, scroll_h, |ui| {
             let parent = ui.parent;
             // Record the information once, then insert its measured background below.
             let bg = ui.p.bg;
@@ -922,7 +942,7 @@ impl Watch<'_> {
             ui.scene.add(
                 ui.engine,
                 parent,
-                Rect::from_wh(width, room),
+                Rect::from_wh(width, scroll_h),
                 lim_ui_core::VisualSpec {
                     hit: lim_ui_core::HitMode::IgnoreSubtree,
                     shape: lim_ui_core::Reactive::dynamic([header.into()], move |ctx| {
@@ -942,13 +962,13 @@ impl Watch<'_> {
             ui.parent = ui.scene.add(
                 ui.engine,
                 parent,
-                Rect::from_xywh(pad, 0., inner, room),
+                Rect::from_xywh(pad, 0., inner, scroll_h),
                 lim_ui_core::VisualSpec {
                     hit: lim_ui_core::HitMode::PassThroughSelf,
                     ..Default::default()
                 },
             );
-            let y = self.info(ui, if wide { 20. } else { 16. }, inner, wide) + 10.;
+            let y = self.info(ui, if wide { safe_top + 20. } else { 16. }, inner, wide) + 10.;
             ui.parent = parent;
             if let Err(e) = ui.engine.set_slot(header, y) {
                 ui.scene.error = Some(e.into());
@@ -956,7 +976,8 @@ impl Watch<'_> {
             if tabs.is_empty() {
                 return y + 24.;
             }
-            let pos = ui.scene.watch.mount(ui.offsets, id, active, y);
+            let fold = (y - safe_top).max(0.);
+            let pos = ui.scene.watch.mount(ui.offsets, id, active, fold);
             if let Some((_, dy, _)) = ui.window.as_mut() {
                 *dy = pos;
             }
@@ -965,15 +986,33 @@ impl Watch<'_> {
                 end = match active {
                     "comments" => self.comment_list(ui, pad, end, inner),
                     "queue" => self.queue_panel(ui, pad, end + 6., inner),
-                    "subtitles" => {
-                        self.subtitle_panel(ui, pad, end + 6., inner, id, y, &mut subtitle_scroll)
-                    }
+                    "subtitles" => self.subtitle_panel(
+                        ui,
+                        pad,
+                        end + 6.,
+                        inner,
+                        id,
+                        fold,
+                        &mut subtitle_scroll,
+                    ),
                     _ => self.related_list(ui, pad, end + 8., inner),
                 };
             });
             self.tabs_header(ui, &tabs, active, y, pad, inner);
             (end + 24.).max(y + room - foot)
         });
+        if wide && safe_top > 0. {
+            crate::chrome::fade_mask(
+                ui,
+                layout.left,
+                0.,
+                width,
+                safe_top * 0.55,
+                safe_top * 0.45,
+                ui.p.bg,
+            );
+            ui.hit(layout.left, 0., width, safe_top, Action::None);
+        }
         if let Some(target_y) = subtitle_scroll {
             let reduced = ui.scene.reduced || ui.settings["reducedMotion"] == true;
             ui.scene.scroll(ui.engine, id, |state| {
@@ -4794,6 +4833,15 @@ mod tests {
     fn stage_clamps_only_on_short_narrow_windows() {
         near(Layout::new(600., 300.).stage[3], 156.);
         near(Layout::new(844., 390.).stage[3], 390.);
+        let phone_safe = Layout::with_safe_top(390., 844., 44.);
+        near(phone_safe.stage[1], 44.);
+        near(phone_safe.stage[3], 390. * 9. / 16.);
+        near(phone_safe.top, 44. + 390. * 9. / 16.);
+        let wide_safe = Layout::with_safe_top(1138., 711., 32.);
+        near(wide_safe.stage[1], 32.);
+        near(wide_safe.stage[3], 679.);
+        near(wide_safe.top, 32.);
+        near(Layout::with_safe_top(390., 844., 0.).stage[1], 0.);
     }
 
     #[test]

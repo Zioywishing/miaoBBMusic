@@ -1,16 +1,29 @@
-use std::collections::{HashMap,HashSet,VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc,Mutex};
-use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,DynamicFeedItem,DynamicOriginItem,LiveRoomSummary,MessageItem,MessagesPage,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
-use crate::offline_downloads::{OfflineDownloadManager,OfflineDownloadRecord,offline_entry_id};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,image_cache::ImageDiskCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
-use qrcode::{QrCode,render::svg};
+use crate::offline_downloads::{OfflineDownloadManager, OfflineDownloadRecord, offline_entry_id};
+use crate::source::{BilibiliSource, LoginState, SourceAdapter, SourceError, SourceUser};
+use miaobb_contracts::generated::{HybridErrorDto, HybridRequestEnvelope, HybridResponseEnvelope};
+use miaobb_native_core::domain::catalog::{
+    CommentItem, DanmakuSendRequest, DynamicFeedItem, DynamicOriginItem, LiveRoomSummary,
+    MessageItem, MessagesPage, SubtitleCue, VideoChapter, VideoDetail, VideoSummary,
+};
+use miaobb_native_core::infrastructure::{
+    bilibili::{BilibiliError, normalize_image_url, normalize_subtitle_fetch_url},
+    cache::NativeFileCache,
+    image_cache::ImageDiskCache,
+    media_gateway::NativeMediaGateway,
+    storage::sqlite::{
+        AppSettings, AudioSceneSaveInput, LibraryImportMode, LocalLyricsSaveInput, SavedQueueState,
+        SqliteUserDataStore, StorageError, StoredFavoriteVideo, StoredLoopBookmark,
+        StoredWatchHistoryItem,
+    },
+};
+use qrcode::{QrCode, render::svg};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value,json};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
-use crate::source::{BilibiliSource,LoginState,SourceAdapter,SourceError,SourceUser};
 fn lock_runtime_directory(file: &std::fs::File) -> Result<(), HostError> {
     // Rust 1.91's std file locks explicitly exclude Android. Bionic supports
     // flock, with the same open-file lifetime semantics used on Linux.
@@ -35,59 +48,159 @@ fn lock_runtime_directory(file: &std::fs::File) -> Result<(), HostError> {
     })
 }
 
-#[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="camelCase")]
-pub struct HostConfig {pub platform:String,pub data_dir:PathBuf,#[serde(default)]pub source_mode:Option<String>}
-#[derive(Debug,Error)]
-pub enum HostError {
-    #[error("invalid hybrid request: {0}")]InvalidRequest(#[from]serde_json::Error),
-    #[error(transparent)]Source(#[from]SourceError),
-    #[error("native storage failed: {0}")]Storage(String),
-    #[error("native media failed: {0}")]Media(String),
-    #[error("favorite operation failed: {0}")]Favorite(String),
-    #[error("a QR login has not been started")]LoginNotStarted,
-    #[error("video not loaded")]VideoNotLoaded,
-    #[error("comment not found")]CommentNotFound,
-    #[error("原动态或评论区已不存在")]CommentAreaNotFound,
-    #[error("该内容已关闭评论区")]CommentsDisabled,
-    #[error("method not found")]MethodNotFound,
-    #[error("task still running")]TaskRunning,
-    #[error("invalid payload")]InvalidPayload,
-    #[error("{0}")]InvalidInput(String),
-    #[error("invalid backup format: {0}")]InvalidBackupFormat(String),
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostConfig {
+    pub platform: String,
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub source_mode: Option<String>,
 }
-struct NativeSource {urls:Vec<String>}
-struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,cloud_folder_meta:HashMap<u64,(String,bool)>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
+#[derive(Debug, Error)]
+pub enum HostError {
+    #[error("invalid hybrid request: {0}")]
+    InvalidRequest(#[from] serde_json::Error),
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    #[error("native storage failed: {0}")]
+    Storage(String),
+    #[error("native media failed: {0}")]
+    Media(String),
+    #[error("favorite operation failed: {0}")]
+    Favorite(String),
+    #[error("a QR login has not been started")]
+    LoginNotStarted,
+    #[error("video not loaded")]
+    VideoNotLoaded,
+    #[error("comment not found")]
+    CommentNotFound,
+    #[error("原动态或评论区已不存在")]
+    CommentAreaNotFound,
+    #[error("该内容已关闭评论区")]
+    CommentsDisabled,
+    #[error("method not found")]
+    MethodNotFound,
+    #[error("task still running")]
+    TaskRunning,
+    #[error("invalid payload")]
+    InvalidPayload,
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("invalid backup format: {0}")]
+    InvalidBackupFormat(String),
+}
+struct NativeSource {
+    urls: Vec<String>,
+}
+struct HostState {
+    auth: Option<SourceUser>,
+    qr_key: Option<String>,
+    revision: u64,
+    videos: HashMap<String, VideoDetail>,
+    video_summaries: HashMap<String, VideoSummary>,
+    video_aids: HashMap<String, u64>,
+    cover_urls: HashMap<String, String>,
+    cloud_folder_meta: HashMap<u64, (String, bool)>,
+    subtitle_cache: HashMap<String, Vec<SubtitleCue>>,
+    subtitle_cache_order: VecDeque<String>,
+    conditions: Value,
+}
 pub struct NativeHost {
     session_health: crate::session_health::SessionHealth,
-    native_sources:Mutex<HashMap<String,NativeSource>>,
-    live_sources:Mutex<HashMap<String,Vec<String>>>,
-    config:HostConfig,source:Arc<dyn SourceAdapter>,store:Arc<Mutex<SqliteUserDataStore>>,downloads:OfflineDownloadManager,cache:Arc<NativeFileCache>,image_cache:Arc<ImageDiskCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
+    native_sources: Mutex<HashMap<String, NativeSource>>,
+    live_sources: Mutex<HashMap<String, Vec<String>>>,
+    config: HostConfig,
+    source: Arc<dyn SourceAdapter>,
+    store: Arc<Mutex<SqliteUserDataStore>>,
+    downloads: OfflineDownloadManager,
+    cache: Arc<NativeFileCache>,
+    image_cache: Arc<ImageDiskCache>,
+    gateway: Arc<NativeMediaGateway>,
+    state: Arc<Mutex<HostState>>,
+    _directory_lock: std::fs::File,
 }
 impl NativeHost {
-    pub async fn new(config:HostConfig)->Result<Arc<Self>,HostError> {
-        std::fs::create_dir_all(&config.data_dir).map_err(|e|HostError::Storage(e.to_string()))?;
-        let store=SqliteUserDataStore::open(&config.data_dir.join("user-data.sqlite3")).map_err(|e|HostError::Storage(e.to_string()))?;
-        let session=store.load_session().map_err(|e|HostError::Storage(e.to_string()))?;
-        let source:Arc<dyn SourceAdapter>=match config.source_mode.as_deref() {
-            #[cfg(feature="test-fixtures")]Some("fixture")=>crate::fixture::source_at(&config.data_dir),
-            None|Some("bilibili")=>Arc::new(BilibiliSource::new(session.as_deref())?),_=>return Err(HostError::InvalidPayload),
+    pub async fn new(config: HostConfig) -> Result<Arc<Self>, HostError> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| HostError::Storage(e.to_string()))?;
+        let store = SqliteUserDataStore::open(&config.data_dir.join("user-data.sqlite3"))
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        let session = store
+            .load_session()
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        let source: Arc<dyn SourceAdapter> = match config.source_mode.as_deref() {
+            #[cfg(feature = "test-fixtures")]
+            Some("fixture") => crate::fixture::source_at(&config.data_dir),
+            None | Some("bilibili") => Arc::new(BilibiliSource::new(session.as_deref())?),
+            _ => return Err(HostError::InvalidPayload),
         };
-        Self::with_parts(config,store,source).await
+        Self::with_parts(config, store, source).await
     }
-    pub async fn with_parts(config:HostConfig,store:SqliteUserDataStore,source:Arc<dyn SourceAdapter>)->Result<Arc<Self>,HostError> {
-        std::fs::create_dir_all(&config.data_dir).map_err(|e|HostError::Storage(e.to_string()))?;
-        let directory_lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(config.data_dir.join(".runtime.lock")).map_err(|e|HostError::Storage(e.to_string()))?;
+    pub async fn with_parts(
+        config: HostConfig,
+        store: SqliteUserDataStore,
+        source: Arc<dyn SourceAdapter>,
+    ) -> Result<Arc<Self>, HostError> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| HostError::Storage(e.to_string()))?;
+        let directory_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(config.data_dir.join(".runtime.lock"))
+            .map_err(|e| HostError::Storage(e.to_string()))?;
         lock_runtime_directory(&directory_lock)?;
-        let cache=Arc::new(NativeFileCache::new(&config.data_dir.join("cache")).map_err(|e|HostError::Storage(e.to_string()))?);
-        let image_cache=Arc::new(ImageDiskCache::new(&config.data_dir.join("cache").join("images-v1")).map_err(|e|HostError::Storage(e.to_string()))?);
-        let gateway=Arc::new(NativeMediaGateway::bind_local().await.map_err(|e|HostError::Media(e.to_string()))?);
-        let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
-        let downloads=OfflineDownloadManager::new(&config.data_dir).map_err(|e|HostError::Storage(e.to_string()))?;
-        let _=downloads.recover_on_startup(&store);
-        let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
-        let host=Arc::new(Self {session_health:Default::default(),native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),config,source,store:Arc::new(Mutex::new(store)),downloads,cache,image_cache,gateway,
-            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),cloud_folder_meta:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
+        let cache = Arc::new(
+            NativeFileCache::new(&config.data_dir.join("cache"))
+                .map_err(|e| HostError::Storage(e.to_string()))?,
+        );
+        let image_cache = Arc::new(
+            ImageDiskCache::new(&config.data_dir.join("cache").join("images-v1"))
+                .map_err(|e| HostError::Storage(e.to_string()))?,
+        );
+        let gateway = Arc::new(
+            NativeMediaGateway::bind_local()
+                .await
+                .map_err(|e| HostError::Media(e.to_string()))?,
+        );
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+        let downloads = OfflineDownloadManager::new(&config.data_dir)
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        let _ = downloads.recover_on_startup(&store);
+        let auth = source.current_user().await.unwrap_or(None).map(|mut user| {
+            user.avatar_url = gateway
+                .register_remote(&user.avatar_url, "image/jpeg", source.session().as_deref())
+                .unwrap_or_default();
+            user
+        });
+        let host = Arc::new(Self {
+            session_health: Default::default(),
+            native_sources: Mutex::new(HashMap::new()),
+            live_sources: Mutex::new(HashMap::new()),
+            config,
+            source,
+            store: Arc::new(Mutex::new(store)),
+            downloads,
+            cache,
+            image_cache,
+            gateway,
+            state: Arc::new(Mutex::new(HostState {
+                auth,
+                qr_key: None,
+                revision: 1,
+                videos: HashMap::new(),
+                video_summaries: HashMap::new(),
+                video_aids: HashMap::new(),
+                cover_urls: HashMap::new(),
+                cloud_folder_meta: HashMap::new(),
+                subtitle_cache: HashMap::new(),
+                subtitle_cache_order: VecDeque::new(),
+                conditions: json!({"charging":false,"unmetered":false,"idle":false}),
+            })),
+            _directory_lock: directory_lock,
+        });
         Ok(host)
     }
 
@@ -112,8 +225,18 @@ impl NativeHost {
             let _ = store.save_thumbhash(url_hash, thumbhash);
         }
     }
-    pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;}}
-    pub fn set_platform_conditions(&self,charging:bool,unmetered:bool,idle:bool) {self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));}
+    pub fn update_platform_state(&self, value: Value) {
+        if value.is_object() {
+            let mut state = self.state.lock().unwrap();
+            if state.conditions == value {
+                return;
+            }
+            state.conditions = value;
+        }
+    }
+    pub fn set_platform_conditions(&self, charging: bool, unmetered: bool, idle: bool) {
+        self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));
+    }
     /// Evicts stale pooled HTTP sockets across Bilibili API, local media
     /// gateway, and offline downloads after a network transition (e.g. Wi-Fi <-> cellular).
     pub fn on_network_changed(&self, unmetered: Option<bool>) {
@@ -171,9 +294,13 @@ impl NativeHost {
         serde_json::to_string(&response).expect("response envelope serialization")
     }
 
-    pub(crate) async fn prepare_source(&self,payload:&Value)->Result<Value,HostError> {
-        let video_id=payload["videoId"].as_str().ok_or(HostError::InvalidPayload)?;
-        let part_id=payload["partId"].as_str().ok_or(HostError::InvalidPayload)?;
+    pub(crate) async fn prepare_source(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = payload["videoId"]
+            .as_str()
+            .ok_or(HostError::InvalidPayload)?;
+        let part_id = payload["partId"]
+            .as_str()
+            .ok_or(HostError::InvalidPayload)?;
         // Seamless offline playback: serve verified local files with 0 network calls!
         let completed_offline = {
             let store = self.store.lock().expect("store lock poisoned");
@@ -267,38 +394,103 @@ impl NativeHost {
                 "isPreview": false,
             }));
         }
-        let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
-        let audio_quality=payload["audioQuality"].as_u64().map(|v|v as u32);
-        let allow_flac=payload["allowFlac"].as_bool().unwrap_or(true);
-        let allow_hevc=payload.get("allowHevc").or_else(||payload.get("allow_hevc")).and_then(Value::as_bool).unwrap_or(true);
-        let ep_id=optional_u64_field(payload,"epId").or_else(||optional_u64_field(payload,"ep_id")).filter(|&v|v>0);
-        let streams=self.source.playback_sources_for_request(video_id,part_id,quality,audio_quality,allow_flac,allow_hevc,ep_id).await?;
-        let cached=self.state.lock().expect("state lock poisoned").videos.get(video_id).cloned();
-        let detail=match cached {Some(detail)=>detail,None=>self.source.detail(video_id).await?};
-        let duration=detail.parts.iter().find(|p|p.cid.to_string()==part_id).map(|p|p.duration_ms).unwrap_or(detail.summary.duration_ms);
-        let register=|stream:crate::source::PlayableStream| {
+        let quality = payload["quality"].as_u64().unwrap_or(80) as u32;
+        let audio_quality = payload["audioQuality"].as_u64().map(|v| v as u32);
+        let allow_flac = payload["allowFlac"].as_bool().unwrap_or(true);
+        let allow_hevc = payload
+            .get("allowHevc")
+            .or_else(|| payload.get("allow_hevc"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let ep_id = optional_u64_field(payload, "epId")
+            .or_else(|| optional_u64_field(payload, "ep_id"))
+            .filter(|&v| v > 0);
+        let streams = self
+            .source
+            .playback_sources_for_request(
+                video_id,
+                part_id,
+                quality,
+                audio_quality,
+                allow_flac,
+                allow_hevc,
+                ep_id,
+            )
+            .await?;
+        let cached = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .videos
+            .get(video_id)
+            .cloned();
+        let detail = match cached {
+            Some(detail) => detail,
+            None => self.source.detail(video_id).await?,
+        };
+        let duration = detail
+            .parts
+            .iter()
+            .find(|p| p.cid.to_string() == part_id)
+            .map(|p| p.duration_ms)
+            .unwrap_or(detail.summary.duration_ms);
+        let register = |stream: crate::source::PlayableStream| {
             match stream.bytes {
-                Some(bytes)=>self.gateway.register_bytes(bytes,&stream.content_type),
-                None=>{
-                    let mut urls=Vec::with_capacity(1+stream.backup_urls.len());
+                Some(bytes) => self.gateway.register_bytes(bytes, &stream.content_type),
+                None => {
+                    let mut urls = Vec::with_capacity(1 + stream.backup_urls.len());
                     urls.push(stream.url);
                     urls.extend(stream.backup_urls);
-                    self.gateway.register_remote_with_options(&urls,&stream.content_type,stream.cookie_header.as_deref(),stream.referer.as_deref())
+                    self.gateway.register_remote_with_options(
+                        &urls,
+                        &stream.content_type,
+                        stream.cookie_header.as_deref(),
+                        stream.referer.as_deref(),
+                    )
                 }
             }
-            .map_err(|e|HostError::Media(e.to_string()))
+            .map_err(|e| HostError::Media(e.to_string()))
         };
-        let descriptor=|stream:&crate::source::PlayableStream|json!({"path":reqwest::Url::parse(&stream.url).ok().map(|url|url.path().to_owned()),"codecIdentity":"source-path","verification":"unverified"});
-        let upstream=json!({"video":descriptor(&streams.video),"audio":streams.audio.as_ref().map(&descriptor)});
+        let descriptor = |stream: &crate::source::PlayableStream| json!({"path":reqwest::Url::parse(&stream.url).ok().map(|url|url.path().to_owned()),"codecIdentity":"source-path","verification":"unverified"});
+        let upstream = json!({"video":descriptor(&streams.video),"audio":streams.audio.as_ref().map(&descriptor)});
 
-        let video=register(streams.video)?;
-        let audio=match streams.audio {Some(stream)=>match register(stream) {Ok(url)=>url,Err(error)=>{self.gateway.unregister(&video);return Err(error);}},None=>video.clone()};
-        let id=uuid::Uuid::new_v4().to_string();
-        self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]}});
-        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"offline":false,"audioOnly":false,"isPreview":streams.is_preview,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
+        let video = register(streams.video)?;
+        let audio = match streams.audio {
+            Some(stream) => match register(stream) {
+                Ok(url) => url,
+                Err(error) => {
+                    self.gateway.unregister(&video);
+                    return Err(error);
+                }
+            },
+            None => video.clone(),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        self.native_sources
+            .lock()
+            .expect("sources lock poisoned")
+            .insert(
+                id.clone(),
+                NativeSource {
+                    urls: if audio == video {
+                        vec![video.clone()]
+                    } else {
+                        vec![video.clone(), audio.clone()]
+                    },
+                },
+            );
+        Ok(
+            json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"offline":false,"audioOnly":false,"isPreview":streams.is_preview,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}),
+        )
     }
 
-    pub(crate) fn release_source(&self,id:&str) {if let Some(source)=self.native_sources.lock().unwrap().remove(id) {for url in source.urls {self.gateway.unregister(&url);}}}
+    pub(crate) fn release_source(&self, id: &str) {
+        if let Some(source) = self.native_sources.lock().unwrap().remove(id) {
+            for url in source.urls {
+                self.gateway.unregister(&url);
+            }
+        }
+    }
 
     /// A stable identifier for the current session's auth rejection, if any.
     /// The consumer decides whether it had an authenticated user to notify.
@@ -306,9 +498,9 @@ impl NativeHost {
         self.session_health.rejection()
     }
 
-    pub async fn dispatch(&self,method:&str,payload:Value)->Result<Value,HostError> {
+    pub async fn dispatch(&self, method: &str, payload: Value) -> Result<Value, HostError> {
         let session = self.session_health.revision();
-        let result=self.dispatch_inner(method,payload).await;
+        let result = self.dispatch_inner(method, payload).await;
         if let Err(error) = &result {
             self.session_health.observe(session, error);
         }
@@ -316,16 +508,34 @@ impl NativeHost {
     }
     async fn dispatch_inner(&self, method: &str, payload: Value) -> Result<Value, HostError> {
         match method {
-            "app.getRawSnapshot"=>self.raw_snapshot(),
-            "app.getStoredState"=>{let key=payload["key"].as_str().ok_or(HostError::InvalidPayload)?;Ok(json!({"key":key,"value":self.store.lock().unwrap().read_state(key).map_err(|e|HostError::Storage(e.to_string()))?}))},
-            "system.getEnvironment"=>Ok(json!({"platform":self.config.platform,"dataDirectory":self.config.data_dir,"conditions":self.state.lock().unwrap().conditions})),
+            "app.getRawSnapshot" => self.raw_snapshot(),
+            "app.getStoredState" => {
+                let key = payload["key"].as_str().ok_or(HostError::InvalidPayload)?;
+                Ok(
+                    json!({"key":key,"value":self.store.lock().unwrap().read_state(key).map_err(|e|HostError::Storage(e.to_string()))?}),
+                )
+            }
+            "system.getEnvironment" => Ok(
+                json!({"platform":self.config.platform,"dataDirectory":self.config.data_dir,"conditions":self.state.lock().unwrap().conditions}),
+            ),
             "media.resolve" => self.prepare_source(&payload).await,
-            "media.getSourceIdentity"=>{let id=payload["sourceId"].as_str().ok_or(HostError::InvalidPayload)?;let sources=self.native_sources.lock().unwrap();let source=sources.get(id).ok_or(HostError::InvalidPayload)?;Ok(json!({"resources":source.urls.iter().map(|url|json!({"url":url,"identity":self.gateway.resource_identity(url)})).collect::<Vec<_>>()}))},
+            "media.getSourceIdentity" => {
+                let id = payload["sourceId"]
+                    .as_str()
+                    .ok_or(HostError::InvalidPayload)?;
+                let sources = self.native_sources.lock().unwrap();
+                let source = sources.get(id).ok_or(HostError::InvalidPayload)?;
+                Ok(
+                    json!({"resources":source.urls.iter().map(|url|json!({"url":url,"identity":self.gateway.resource_identity(url)})).collect::<Vec<_>>()}),
+                )
+            }
             "media.release" => {
-                let id=payload["sourceId"].as_str().ok_or(HostError::InvalidPayload)?;
+                let id = payload["sourceId"]
+                    .as_str()
+                    .ok_or(HostError::InvalidPayload)?;
                 self.release_source(id);
                 Ok(json!({"released":true}))
-            },
+            }
             "accounts.getCredentials" => Ok(json!({
                 "provider": "bilibili",
                 "session": self.store.lock().expect("store lock poisoned").load_session().map_err(|e|HostError::Storage(e.to_string()))?,
@@ -403,7 +613,9 @@ impl NativeHost {
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
             "pgc.followList" => self.pgc_follow_list(&payload).await,
-            "pgc.followStatusUpdate" | "pgc.updateFollowStatus" => self.pgc_follow_status_update(&payload).await,
+            "pgc.followStatusUpdate" | "pgc.updateFollowStatus" => {
+                self.pgc_follow_status_update(&payload).await
+            }
             "pgc.timeline" => self.pgc_timeline(&payload).await,
             "relation.tags" => self.relation_tags().await,
             "relation.tagMembers" => self.relation_tag_members(&payload).await,
@@ -412,17 +624,35 @@ impl NativeHost {
             "relation.createTag" => self.relation_create_tag(&payload).await,
             "relation.renameTag" => self.relation_rename_tag(&payload).await,
             "relation.deleteTag" => self.relation_delete_tag(&payload).await,
-            "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
-            "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
+            "cloudFavorites.folders" | "fav.cloud.folders" => {
+                self.cloud_favorites_folders(&payload).await
+            }
+            "cloudFavorites.resources" | "fav.cloud.resources" => {
+                self.cloud_favorites_resources(&payload).await
+            }
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
-            "cloudFavorites.create" | "fav.cloud.create" => self.cloud_favorites_create(&payload).await,
+            "cloudFavorites.create" | "fav.cloud.create" => {
+                self.cloud_favorites_create(&payload).await
+            }
             "cloudFavorites.edit" | "fav.cloud.edit" => self.cloud_favorites_edit(&payload).await,
-            "cloudFavorites.delete" | "fav.cloud.delete" => self.cloud_favorites_delete(&payload).await,
-            "cloudFavorites.subscribe" | "fav.cloud.subscribe" => self.cloud_favorites_subscribe(&payload).await,
-            "cloudFavorites.unsubscribe" | "fav.cloud.unsubscribe" => self.cloud_favorites_unsubscribe(&payload).await,
-            "cloudFavorites.cleanInvalid" | "fav.cloud.cleanInvalid" => self.cloud_favorites_clean_invalid(&payload).await,
-            "cloudFavorites.moveResources" | "fav.cloud.moveResources" => self.cloud_favorites_move_resources(&payload).await,
-            "cloudFavorites.copyResources" | "fav.cloud.copyResources" => self.cloud_favorites_copy_resources(&payload).await,
+            "cloudFavorites.delete" | "fav.cloud.delete" => {
+                self.cloud_favorites_delete(&payload).await
+            }
+            "cloudFavorites.subscribe" | "fav.cloud.subscribe" => {
+                self.cloud_favorites_subscribe(&payload).await
+            }
+            "cloudFavorites.unsubscribe" | "fav.cloud.unsubscribe" => {
+                self.cloud_favorites_unsubscribe(&payload).await
+            }
+            "cloudFavorites.cleanInvalid" | "fav.cloud.cleanInvalid" => {
+                self.cloud_favorites_clean_invalid(&payload).await
+            }
+            "cloudFavorites.moveResources" | "fav.cloud.moveResources" => {
+                self.cloud_favorites_move_resources(&payload).await
+            }
+            "cloudFavorites.copyResources" | "fav.cloud.copyResources" => {
+                self.cloud_favorites_copy_resources(&payload).await
+            }
             "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
             "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
             "subtitles.local.get" => self.subtitles_local_get(&payload),
@@ -451,14 +681,24 @@ impl NativeHost {
             "watchLater.list" | "toview.list" => self.watch_later_list().await,
             "watchLater.add" | "toview.add" => self.watch_later_add(&payload).await,
             "watchLater.remove" | "toview.remove" => self.watch_later_remove(&payload).await,
-            "watchLater.clearViewed" | "toview.clearWatched" => self.watch_later_clear_viewed().await,
+            "watchLater.clearViewed" | "toview.clearWatched" => {
+                self.watch_later_clear_viewed().await
+            }
             "watchLater.clearAll" | "toview.clearAll" => self.watch_later_clear_all().await,
             "history.cloudList" | "history.cloud.list" => self.history_cloud_list(&payload).await,
-            "history.cloudSearch" | "history.cloud.search" => self.history_cloud_search(&payload).await,
-            "history.cloudRemove" | "history.cloud.remove" => self.history_cloud_remove(&payload).await,
+            "history.cloudSearch" | "history.cloud.search" => {
+                self.history_cloud_search(&payload).await
+            }
+            "history.cloudRemove" | "history.cloud.remove" => {
+                self.history_cloud_remove(&payload).await
+            }
             "history.cloudClear" | "history.cloud.clear" => self.history_cloud_clear().await,
-            "history.cloudShadowGet" | "history.cloud.shadowGet" => self.history_cloud_shadow_get().await,
-            "history.cloudShadowSet" | "history.cloud.shadowSet" => self.history_cloud_shadow_set(&payload).await,
+            "history.cloudShadowGet" | "history.cloud.shadowGet" => {
+                self.history_cloud_shadow_get().await
+            }
+            "history.cloudShadowSet" | "history.cloud.shadowSet" => {
+                self.history_cloud_shadow_set(&payload).await
+            }
             "history.list" => self.history_list(),
             "history.upsert" => self.history_upsert(&payload),
             "history.remove" => self.history_remove(&payload),
@@ -484,12 +724,24 @@ impl NativeHost {
         }
     }
 
-    fn raw_snapshot(&self)->Result<Value,HostError> {
-        let stored=self.store.lock().unwrap().read_all_state().map_err(|error|HostError::Storage(error.to_string()))?;
-        let state=self.state.lock().unwrap();let cached=state.videos.iter().map(|(id,detail)|json!({"id":id,"summary":{"videoId":detail.summary.bvid,"title":detail.summary.title,"creator":detail.summary.creator,"durationMs":detail.summary.duration_ms,"playCount":detail.summary.play_count,"coverUrl":detail.summary.cover_url},"description":detail.description,"parts":detail.parts.iter().map(|part|json!({"id":part.cid,"page":part.page,"title":part.title,"durationMs":part.duration_ms})).collect::<Vec<_>>()})).collect::<Vec<_>>();
-        Ok(json!({"stored":stored,"environment":{"platform":self.config.platform,"dataDirectory":self.config.data_dir},"volatile":{"conditions":state.conditions,"qrLoginKey":state.qr_key,"cachedVideos":cached}}))
+    fn raw_snapshot(&self) -> Result<Value, HostError> {
+        let stored = self
+            .store
+            .lock()
+            .unwrap()
+            .read_all_state()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        let state = self.state.lock().unwrap();
+        let cached=state.videos.iter().map(|(id,detail)|json!({"id":id,"summary":{"videoId":detail.summary.bvid,"title":detail.summary.title,"creator":detail.summary.creator,"durationMs":detail.summary.duration_ms,"playCount":detail.summary.play_count,"coverUrl":detail.summary.cover_url},"description":detail.description,"parts":detail.parts.iter().map(|part|json!({"id":part.cid,"page":part.page,"title":part.title,"durationMs":part.duration_ms})).collect::<Vec<_>>()})).collect::<Vec<_>>();
+        Ok(
+            json!({"stored":stored,"environment":{"platform":self.config.platform,"dataDirectory":self.config.data_dir},"volatile":{"conditions":state.conditions,"qrLoginKey":state.qr_key,"cachedVideos":cached}}),
+        )
     }
-    fn bootstrap(&self)->Result<Value,HostError> {let mut snapshot=self.core_snapshot()?;snapshot["storage"]=self.storage_usage()?;Ok(snapshot)}
+    fn bootstrap(&self) -> Result<Value, HostError> {
+        let mut snapshot = self.core_snapshot()?;
+        snapshot["storage"] = self.storage_usage()?;
+        Ok(snapshot)
+    }
     fn core_snapshot(&self) -> Result<Value, HostError> {
         let store = self.store.lock().expect("storage lock poisoned");
         let favorites = store
@@ -516,8 +768,11 @@ impl NativeHost {
         }))
     }
 
-    fn storage_usage(&self)->Result<Value,HostError> {
-        let bytes=self.cache.size_bytes().map_err(|e|HostError::Storage(e.to_string()))?
+    fn storage_usage(&self) -> Result<Value, HostError> {
+        let bytes = self
+            .cache
+            .size_bytes()
+            .map_err(|e| HostError::Storage(e.to_string()))?
             .saturating_add(self.image_cache.size_bytes().unwrap_or(0));
         Ok(json!({"mediaCacheBytes":bytes,"totalBytes":bytes}))
     }
@@ -546,13 +801,29 @@ impl NativeHost {
             .ok_or(HostError::LoginNotStarted)?;
         let login = self.source.poll_login(&key).await?;
         match login {
-            LoginState::Waiting|LoginState::Scanned=>Ok(auth_dto(None,true)),
-            LoginState::Expired=>{let mut state=self.state.lock().unwrap();state.qr_key=None;bump(&mut state);Ok(json!({"status":"expired","user":null}))},
-            LoginState::Authenticated(mut user)=>{
-                user.avatar_url=self.proxy_image(&user.avatar_url);
-                if let Some(session)=self.source.session() {self.store.lock().unwrap().save_session(&session).map_err(|error|HostError::Storage(error.to_string()))?;}
-                let mut state=self.state.lock().unwrap();state.auth=Some(user);self.session_health.replaced();state.qr_key=None;bump(&mut state);Ok(auth_dto(state.auth.as_ref(),false))
-            },
+            LoginState::Waiting | LoginState::Scanned => Ok(auth_dto(None, true)),
+            LoginState::Expired => {
+                let mut state = self.state.lock().unwrap();
+                state.qr_key = None;
+                bump(&mut state);
+                Ok(json!({"status":"expired","user":null}))
+            }
+            LoginState::Authenticated(mut user) => {
+                user.avatar_url = self.proxy_image(&user.avatar_url);
+                if let Some(session) = self.source.session() {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .save_session(&session)
+                        .map_err(|error| HostError::Storage(error.to_string()))?;
+                }
+                let mut state = self.state.lock().unwrap();
+                state.auth = Some(user);
+                self.session_health.replaced();
+                state.qr_key = None;
+                bump(&mut state);
+                Ok(auth_dto(state.auth.as_ref(), false))
+            }
         }
     }
 
@@ -634,9 +905,10 @@ impl NativeHost {
             state
                 .cover_urls
                 .insert(video_id.to_owned(), detail.summary.cover_url.clone());
-            state
-                .cover_urls
-                .insert(detail.summary.bvid.clone(), detail.summary.cover_url.clone());
+            state.cover_urls.insert(
+                detail.summary.bvid.clone(),
+                detail.summary.cover_url.clone(),
+            );
         }
         if let Some(season) = detail.season.as_ref() {
             for section in &season.sections {
@@ -646,7 +918,9 @@ impl NativeHost {
                             state.video_aids.insert(ep.bvid.clone(), ep.aid);
                         }
                         if !ep.cover_url.is_empty() {
-                            state.cover_urls.insert(ep.bvid.clone(), ep.cover_url.clone());
+                            state
+                                .cover_urls
+                                .insert(ep.bvid.clone(), ep.cover_url.clone());
                         }
                     }
                 }
@@ -709,8 +983,7 @@ impl NativeHost {
         let duration = optional_u64_field(payload, "duration")
             .filter(|&value| value <= 4)
             .map(|value| value as u8);
-        let tid = optional_u64_field(payload, "tid")
-            .and_then(|value| u32::try_from(value).ok());
+        let tid = optional_u64_field(payload, "tid").and_then(|value| u32::try_from(value).ok());
         let pubtime_range = payload
             .get("pubtimeRange")
             .or_else(|| payload.get("pubtime_range"))
@@ -820,7 +1093,10 @@ impl NativeHost {
         Err(HostError::Source(SourceError::NotAuthenticated))
     }
 
-    fn cloud_folder_dto(&self, folder: miaobb_native_core::domain::catalog::CloudFavoriteFolder) -> Value {
+    fn cloud_folder_dto(
+        &self,
+        folder: miaobb_native_core::domain::catalog::CloudFavoriteFolder,
+    ) -> Value {
         let cover = self.proxy_opt_image(folder.cover_url.as_deref());
         json!({
             "id": folder.id,
@@ -944,8 +1220,7 @@ impl NativeHost {
             .or_else(|| optional_u64_field(payload, "season_id"))
             .filter(|&v| v > 0)
             .ok_or(HostError::InvalidPayload)?;
-        let status = optional_u64_field(payload, "status")
-            .ok_or(HostError::InvalidPayload)?;
+        let status = optional_u64_field(payload, "status").ok_or(HostError::InvalidPayload)?;
         if !matches!(status, 1 | 2 | 3) {
             return Err(HostError::InvalidInput(
                 "追番状态仅支持 1（想看）、2（在看）或 3（看过）".into(),
@@ -1489,9 +1764,7 @@ impl NativeHost {
             }
         }
         if aids.is_empty() || aids.len() > 50 {
-            return Err(HostError::InvalidInput(
-                "请选择 1 至 50 个有效视频".into(),
-            ));
+            return Err(HostError::InvalidInput("请选择 1 至 50 个有效视频".into()));
         }
         Ok((src_folder_id, target_folder_id, aids))
     }
@@ -1513,8 +1786,7 @@ impl NativeHost {
     }
 
     async fn space_favorites(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
         let page_size = optional_u64_field(payload, "pageSize")
             .unwrap_or(20)
@@ -1538,8 +1810,7 @@ impl NativeHost {
     }
 
     async fn space_coined_videos(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let result = self.source.space_coined_videos(&mid).await?;
         self.remember_summaries(&result.items);
         let items = result
@@ -1555,8 +1826,7 @@ impl NativeHost {
     }
 
     async fn space_liked_videos(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let result = self.source.space_liked_videos(&mid).await?;
         self.remember_summaries(&result.items);
         let items = result
@@ -1906,9 +2176,8 @@ impl NativeHost {
             .unwrap_or("")
             .to_owned();
         let format = string_field(payload, "format")?.to_owned();
-        let cues = parse_local_lyrics_cue_array(
-            payload.get("cues").ok_or(HostError::InvalidPayload)?,
-        )?;
+        let cues =
+            parse_local_lyrics_cue_array(payload.get("cues").ok_or(HostError::InvalidPayload)?)?;
         let secondary_cues = match payload.get("secondaryCues") {
             None | Some(Value::Null) => Vec::new(),
             Some(value) => parse_local_lyrics_cue_array(value)?,
@@ -2111,7 +2380,9 @@ impl NativeHost {
         let rpid = optional_u64_field(payload, "rpid")
             .filter(|&value| value > 0)
             .ok_or(HostError::InvalidPayload)?;
-        self.source.delete_comment_typed(oid, reply_type, rpid).await?;
+        self.source
+            .delete_comment_typed(oid, reply_type, rpid)
+            .await?;
         Ok(json!({
             "aid": oid,
             "oidStr": oid.to_string(),
@@ -2187,11 +2458,8 @@ impl NativeHost {
             .source
             .following_feed(offset, host_mid.as_deref())
             .await?;
-        let summaries: Vec<VideoSummary> = page
-            .items
-            .iter()
-            .map(|item| item.summary.clone())
-            .collect();
+        let summaries: Vec<VideoSummary> =
+            page.items.iter().map(|item| item.summary.clone()).collect();
         self.remember_summaries(&summaries);
         let items = page
             .items
@@ -2245,8 +2513,8 @@ impl NativeHost {
     }
 
     async fn dynamic_like(&self, payload: &Value) -> Result<Value, HostError> {
-        let dynamic_id = optional_string_or_u64(payload, "dynamicId")
-            .ok_or(HostError::InvalidPayload)?;
+        let dynamic_id =
+            optional_string_or_u64(payload, "dynamicId").ok_or(HostError::InvalidPayload)?;
         let like = payload
             .get("like")
             .and_then(Value::as_bool)
@@ -2300,7 +2568,14 @@ impl NativeHost {
             .filter(|c| *c > 0)
             .ok_or(HostError::InvalidPayload)?;
         let user = optional_string_or_u64(payload, "userId").ok_or(HostError::InvalidPayload)?;
-        if !self.state.lock().expect("state lock poisoned").auth.as_ref().is_some_and(|u| u.id == user) {
+        if !self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .auth
+            .as_ref()
+            .is_some_and(|u| u.id == user)
+        {
             return Err(SourceError::NotAuthenticated.into());
         }
         self.source.messages_read_system(cursor).await?;
@@ -2371,8 +2646,7 @@ impl NativeHost {
         store: &SqliteUserDataStore,
         blocklist: &ContentBlocklist,
     ) -> Result<(), HostError> {
-        let val = serde_json::to_value(blocklist)
-            .map_err(|e| HostError::Storage(e.to_string()))?;
+        let val = serde_json::to_value(blocklist).map_err(|e| HostError::Storage(e.to_string()))?;
         store
             .write_state(CONTENT_BLOCKLIST_STATE_KEY, &val)
             .map_err(|e| HostError::Storage(e.to_string()))
@@ -2437,8 +2711,7 @@ impl NativeHost {
     }
 
     fn blocklist_add_up(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let name = payload
             .get("name")
             .and_then(Value::as_str)
@@ -2475,8 +2748,7 @@ impl NativeHost {
     }
 
     fn blocklist_remove_up(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let store = self.store.lock().expect("storage lock poisoned");
         let mut list = self.load_blocklist(&store)?;
         let before = list.ups.len();
@@ -2585,7 +2857,10 @@ impl NativeHost {
         Ok(json!({ "cleared": true }))
     }
 
-    fn cloud_history_item_dto(&self, item: &miaobb_native_core::domain::catalog::CloudHistoryItem) -> Value {
+    fn cloud_history_item_dto(
+        &self,
+        item: &miaobb_native_core::domain::catalog::CloudHistoryItem,
+    ) -> Value {
         let cover = self.proxy_image(&item.cover_url);
         let business = if item.business.trim().is_empty() {
             "archive"
@@ -2625,7 +2900,10 @@ impl NativeHost {
         })
     }
 
-    fn cache_cloud_history_items(&self, items: &[miaobb_native_core::domain::catalog::CloudHistoryItem]) {
+    fn cache_cloud_history_items(
+        &self,
+        items: &[miaobb_native_core::domain::catalog::CloudHistoryItem],
+    ) {
         let mut state = self.state.lock().expect("state lock poisoned");
         if state.video_aids.len() > 2048 {
             state.video_aids.clear();
@@ -2797,7 +3075,10 @@ impl NativeHost {
         }))
     }
 
-    fn space_relations_page_dto(&self, page: miaobb_native_core::domain::catalog::SpaceRelationsPage) -> Value {
+    fn space_relations_page_dto(
+        &self,
+        page: miaobb_native_core::domain::catalog::SpaceRelationsPage,
+    ) -> Value {
         let items: Vec<Value> = page
             .items
             .into_iter()
@@ -2826,8 +3107,7 @@ impl NativeHost {
     }
 
     async fn space_followings(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
         let page_size = optional_u64_field(payload, "pageSize")
             .unwrap_or(20)
@@ -2846,16 +3126,12 @@ impl NativeHost {
     }
 
     async fn space_followers(&self, payload: &Value) -> Result<Value, HostError> {
-        let mid = optional_string_or_u64(payload, "mid")
-            .ok_or(HostError::InvalidPayload)?;
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
         let page_size = optional_u64_field(payload, "pageSize")
             .unwrap_or(20)
             .clamp(1, 50) as u32;
-        let result = self
-            .source
-            .space_followers(&mid, page, page_size)
-            .await?;
+        let result = self.source.space_followers(&mid, page, page_size).await?;
         Ok(self.space_relations_page_dto(result))
     }
 
@@ -2954,7 +3230,10 @@ impl NativeHost {
         let fresh_idx = optional_u64_field(payload, "freshIdx")
             .unwrap_or(u64::from(page))
             .max(1) as u32;
-        let feed = self.source.recommended_feed(category, page, fresh_idx).await?;
+        let feed = self
+            .source
+            .recommended_feed(category, page, fresh_idx)
+            .await?;
         self.remember_summaries(&feed.items);
         let items = feed
             .items
@@ -2992,10 +3271,7 @@ impl NativeHost {
 
     async fn comments_list(&self, payload: &Value) -> Result<Value, HostError> {
         let (oid, reply_type) = self.resolve_comment_target(payload).await?;
-        let sort = payload
-            .get("sort")
-            .and_then(Value::as_str)
-            .unwrap_or("hot");
+        let sort = payload.get("sort").and_then(Value::as_str).unwrap_or("hot");
         let next = optional_u64_field(payload, "next").unwrap_or(0);
         let offset = payload.get("offset").and_then(Value::as_str);
         let page = self
@@ -3004,8 +3280,7 @@ impl NativeHost {
             .await
             .map_err(|err| match err {
                 SourceError::Bilibili(BilibiliError::Api {
-                    code: -404 | 12022,
-                    ..
+                    code: -404 | 12022, ..
                 }) => HostError::CommentAreaNotFound,
                 SourceError::Bilibili(BilibiliError::Api {
                     code: 12002 | 12051 | 12052,
@@ -3130,12 +3405,20 @@ impl NativeHost {
                     .expect("state lock poisoned")
                     .videos
                     .get(vid)
-                    .and_then(|detail| detail.author_id.clone().or(detail.summary.author_id.clone()));
+                    .and_then(|detail| {
+                        detail
+                            .author_id
+                            .clone()
+                            .or(detail.summary.author_id.clone())
+                    });
                 target_mid = match cached_mid {
                     Some(mid) => Some(mid),
                     None => {
                         let detail = self.source.detail(vid).await?;
-                        let mid = detail.author_id.clone().or(detail.summary.author_id.clone());
+                        let mid = detail
+                            .author_id
+                            .clone()
+                            .or(detail.summary.author_id.clone());
                         self.remember_detail(vid, detail);
                         mid
                     }
@@ -3353,11 +3636,13 @@ impl NativeHost {
             .iter()
             .filter_map(|img| {
                 let url = self.proxy_image(&img.url);
-                (!url.is_empty()).then(|| json!({
-                    "url": url,
-                    "width": img.width,
-                    "height": img.height,
-                }))
+                (!url.is_empty()).then(|| {
+                    json!({
+                        "url": url,
+                        "width": img.width,
+                        "height": img.height,
+                    })
+                })
             })
             .collect();
         let video = orig
@@ -3365,8 +3650,14 @@ impl NativeHost {
             .as_ref()
             .map(|v| self.video_summary_dto(v))
             .transpose()?;
-        let live = orig.live.as_ref().map(|card| self.dynamic_live_card_dto(card));
-        let pgc = orig.pgc.as_ref().map(|card| self.dynamic_pgc_card_dto(card));
+        let live = orig
+            .live
+            .as_ref()
+            .map(|card| self.dynamic_live_card_dto(card));
+        let pgc = orig
+            .pgc
+            .as_ref()
+            .map(|card| self.dynamic_pgc_card_dto(card));
         Ok(json!({
             "deleted": orig.deleted,
             "deletedReason": orig.deleted_reason,
@@ -3384,7 +3675,10 @@ impl NativeHost {
         }))
     }
 
-    fn dynamic_live_card_dto(&self, card: &miaobb_native_core::domain::catalog::DynamicLiveCard) -> Value {
+    fn dynamic_live_card_dto(
+        &self,
+        card: &miaobb_native_core::domain::catalog::DynamicLiveCard,
+    ) -> Value {
         let cover = self.proxy_image(&card.cover_url);
         json!({
             "roomId": card.room_id,
@@ -3397,7 +3691,10 @@ impl NativeHost {
         })
     }
 
-    fn dynamic_pgc_card_dto(&self, card: &miaobb_native_core::domain::catalog::DynamicPgcCard) -> Value {
+    fn dynamic_pgc_card_dto(
+        &self,
+        card: &miaobb_native_core::domain::catalog::DynamicPgcCard,
+    ) -> Value {
         let cover = self.proxy_image(&card.cover_url);
         json!({
             "epId": card.ep_id,
@@ -3469,11 +3766,13 @@ impl NativeHost {
             .iter()
             .filter_map(|img| {
                 let url = self.proxy_image(&img.url);
-                (!url.is_empty()).then(|| json!({
-                    "url": url,
-                    "width": img.width,
-                    "height": img.height,
-                }))
+                (!url.is_empty()).then(|| {
+                    json!({
+                        "url": url,
+                        "width": img.width,
+                        "height": img.height,
+                    })
+                })
             })
             .collect();
         let video = item
@@ -3481,8 +3780,14 @@ impl NativeHost {
             .as_ref()
             .map(|v| self.video_summary_dto(v))
             .transpose()?;
-        let live = item.live.as_ref().map(|card| self.dynamic_live_card_dto(card));
-        let pgc = item.pgc.as_ref().map(|card| self.dynamic_pgc_card_dto(card));
+        let live = item
+            .live
+            .as_ref()
+            .map(|card| self.dynamic_live_card_dto(card));
+        let pgc = item
+            .pgc
+            .as_ref()
+            .map(|card| self.dynamic_pgc_card_dto(card));
         let orig = item
             .orig
             .as_deref()
@@ -3611,11 +3916,9 @@ impl NativeHost {
             .unwrap_or_default();
         let author_id = optional_string_or_u64(payload, "authorId")
             .or_else(|| {
-                cached_detail.as_ref().and_then(|d| {
-                    d.author_id
-                        .clone()
-                        .or_else(|| d.summary.author_id.clone())
-                })
+                cached_detail
+                    .as_ref()
+                    .and_then(|d| d.author_id.clone().or_else(|| d.summary.author_id.clone()))
             })
             .or_else(|| existing.as_ref().and_then(|item| item.author_id.clone()));
         let part_id = optional_string_or_u64(payload, "partId")
@@ -4037,7 +4340,11 @@ impl NativeHost {
         #[cfg(feature = "test-fixtures")]
         if crate::fixture::android_live::enabled(&self.config) {
             return crate::fixture::android_live::play_info(
-                &self.config.data_dir, &self.gateway, &self.live_sources, room_id, qn,
+                &self.config.data_dir,
+                &self.gateway,
+                &self.live_sources,
+                room_id,
+                qn,
             );
         }
         let info = self.source.live_play_info(room_id, qn).await?;
@@ -4165,19 +4472,20 @@ impl NativeHost {
             }));
         }
 
-        let (source_id, stream_url) = if let Some((first_sid, first_url)) = line_registrations.first() {
-            let mut guard = self
-                .live_sources
-                .lock()
-                .expect("live_sources lock poisoned");
-            guard.insert(first_sid.clone(), all_proxied.clone());
-            for (line_sid, proxied) in line_registrations.iter().skip(1) {
-                guard.insert(line_sid.clone(), vec![proxied.clone()]);
-            }
-            (first_sid.clone(), first_url.clone())
-        } else {
-            (String::new(), String::new())
-        };
+        let (source_id, stream_url) =
+            if let Some((first_sid, first_url)) = line_registrations.first() {
+                let mut guard = self
+                    .live_sources
+                    .lock()
+                    .expect("live_sources lock poisoned");
+                guard.insert(first_sid.clone(), all_proxied.clone());
+                for (line_sid, proxied) in line_registrations.iter().skip(1) {
+                    guard.insert(line_sid.clone(), vec![proxied.clone()]);
+                }
+                (first_sid.clone(), first_url.clone())
+            } else {
+                (String::new(), String::new())
+            };
 
         Ok(json!({
             "sourceId": source_id,
@@ -4395,24 +4703,21 @@ impl NativeHost {
             .videos
             .get(&video_id)
             .cloned();
-        let detail = if part_id.is_empty()
-            || title.is_empty()
-            || duration_ms == 0
-            || cover_url.is_empty()
-        {
-            match cached_detail {
-                Some(d) => Some(d),
-                None => match self.source.detail(&video_id).await {
-                    Ok(d) => {
-                        self.remember_detail(&video_id, d.clone());
-                        Some(d)
-                    }
-                    Err(_) => None,
-                },
-            }
-        } else {
-            cached_detail
-        };
+        let detail =
+            if part_id.is_empty() || title.is_empty() || duration_ms == 0 || cover_url.is_empty() {
+                match cached_detail {
+                    Some(d) => Some(d),
+                    None => match self.source.detail(&video_id).await {
+                        Ok(d) => {
+                            self.remember_detail(&video_id, d.clone());
+                            Some(d)
+                        }
+                        Err(_) => None,
+                    },
+                }
+            } else {
+                cached_detail
+            };
         if let Some(d) = detail {
             if part_id.is_empty()
                 && let Some(first_part) = d.parts.first()
@@ -4424,8 +4729,7 @@ impl NativeHost {
                 if duration_ms == 0 {
                     duration_ms = first_part.duration_ms;
                 }
-            } else if let Some(found_part) = d.parts.iter().find(|p| p.cid.to_string() == part_id)
-            {
+            } else if let Some(found_part) = d.parts.iter().find(|p| p.cid.to_string() == part_id) {
                 if part_title.is_empty() {
                     part_title = found_part.title.clone();
                 }
@@ -4549,8 +4853,8 @@ impl NativeHost {
     }
 
     fn downloads_set_quota(&self, payload: &Value) -> Result<Value, HostError> {
-        let quota_bytes = optional_u64_field(payload, "quotaBytes")
-            .ok_or(HostError::InvalidPayload)?;
+        let quota_bytes =
+            optional_u64_field(payload, "quotaBytes").ok_or(HostError::InvalidPayload)?;
         let state = {
             let store = self.store.lock().expect("store lock poisoned");
             self.downloads
@@ -4583,7 +4887,12 @@ impl NativeHost {
         object.insert("aid".into(), json!(detail.aid.or(detail.summary.aid)));
         object.insert(
             "authorId".into(),
-            json!(detail.author_id.as_deref().or(detail.summary.author_id.as_deref())),
+            json!(
+                detail
+                    .author_id
+                    .as_deref()
+                    .or(detail.summary.author_id.as_deref())
+            ),
         );
         object.insert("authorAvatar".into(), json!(author_avatar));
         object.insert(
@@ -5128,7 +5437,10 @@ impl NativeHost {
                         settings.extra.insert(key.to_owned(), json!(category));
                     }
                 } else if key == "glassMode" {
-                    if matches!(value.as_str(), Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")) {
+                    if matches!(
+                        value.as_str(),
+                        Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")
+                    ) {
                         settings.extra.insert(key.to_owned(), value.clone());
                     }
                 } else if key == "mobileNavPosition" {
@@ -5255,8 +5567,11 @@ impl NativeHost {
         Ok(settings_dto(&settings))
     }
 
-    fn clear_cache(&self)->Result<Value,HostError> {
-        let bytes=self.cache.clear().map_err(|e|HostError::Storage(e.to_string()))?
+    fn clear_cache(&self) -> Result<Value, HostError> {
+        let bytes = self
+            .cache
+            .clear()
+            .map_err(|e| HostError::Storage(e.to_string()))?
             .saturating_add(self.image_cache.clear().unwrap_or(0));
         if let Ok(store) = self.store.lock() {
             let _ = store.clear_thumbhashes();
@@ -5312,6 +5627,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showDownloadsNav", false),
     ("syncCloudHistory", true),
     ("enablePlayerGestures", true),
+    ("autoRotateFullscreen", true),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -5347,6 +5663,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showDownloadsNav",
     "syncCloudHistory",
     "enablePlayerGestures",
+    "autoRotateFullscreen",
 ];
 
 fn is_valid_feed_category(value: &str) -> bool {
@@ -5380,7 +5697,10 @@ fn is_valid_mobile_nav_position(value: &str) -> bool {
 }
 
 fn is_valid_video_quality_pref(value: &str) -> bool {
-    matches!(value, "auto" | "2160p" | "1080p60" | "1080p" | "720p" | "480p")
+    matches!(
+        value,
+        "auto" | "2160p" | "1080p60" | "1080p" | "720p" | "480p"
+    )
 }
 
 fn is_valid_audio_quality_pref(value: &str) -> bool {
@@ -5418,7 +5738,10 @@ fn settings_dto(settings: &AppSettings) -> Value {
                     object.insert(key.to_owned(), json!(category));
                 }
             } else if key == "glassMode" {
-                if matches!(value.as_str(), Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")) {
+                if matches!(
+                    value.as_str(),
+                    Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")
+                ) {
                     object.insert(key.to_owned(), value.clone());
                 }
             } else if key == "mobileNavPosition" {
@@ -5452,9 +5775,13 @@ fn settings_dto(settings: &AppSettings) -> Value {
             .entry("showSearchHistory".to_owned())
             .or_insert(json!(false));
     }
-    object
-        .entry("glassMode".to_owned())
-        .or_insert_with(|| json!(if cfg!(target_os = "android") { "liquid" } else { "auto" }));
+    object.entry("glassMode".to_owned()).or_insert_with(|| {
+        json!(if cfg!(target_os = "android") {
+            "liquid"
+        } else {
+            "auto"
+        })
+    });
     object
         .entry("mobileNavPosition".to_owned())
         .or_insert_with(|| json!("auto"));
@@ -5511,41 +5838,113 @@ fn retain_referenced_videos(
     videos.retain(|video| referenced.contains(&video.id));
 }
 
-fn error_dto(error:&HostError)->HybridErrorDto {
-    let (code,category,retryable,action)=match error {
-        HostError::InvalidRequest(_)|HostError::InvalidPayload|HostError::InvalidInput(_)=> ("INVALID_REQUEST","validation",false,None),
-        HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
-        HostError::CommentAreaNotFound=>("COMMENT_AREA_NOT_FOUND","not_found",false,None),
-        HostError::CommentsDisabled|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12002 | 12051 | 12052, .. }))=>("COMMENTS_DISABLED","permission",false,None),
-        HostError::CommentNotFound|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12006 | 12022, .. }))=>("COMMENT_NOT_FOUND","not_found",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. }))=>("RELATION_PRIVACY_RESTRICTED","permission",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11201, .. }))=>("FAV_ALREADY_EXISTS","conflict",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11202, .. }))=>("FAV_LIMIT_EXCEEDED","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 90001 | 90003, .. }))=>("WATCH_LATER_FULL","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22101, .. }))=>("RELATION_TAG_NOT_FOUND","not_found",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22102 | 22106, .. }))=>("RELATION_TAG_DUPLICATE","conflict",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22103, .. }))=>("RELATION_TAG_LIMIT_EXCEEDED","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22104, .. }))=>("RELATION_TAG_INVALID_NAME","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 53013 | 53014 | 53015 | 53001 | 53002, .. }))=>("SPACE_PRIVACY_RESTRICTED","permission",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl | BilibiliError::InvalidShortLink(_) | BilibiliError::InvalidInput(_)))=> ("INVALID_REQUEST","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_CHEESE_UNSUPPORTED")=>("PLAYBACK_CHEESE_UNSUPPORTED","playback",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_PGC_UNSUPPORTED")=>("PLAYBACK_PGC_UNSUPPORTED","playback",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED")=>("PLAYBACK_VIP_OR_CHARGING_REQUIRED","playback",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_REGION_RESTRICTED")=>("PLAYBACK_REGION_RESTRICTED","playback",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIDEO_UNAVAILABLE")=>("PLAYBACK_VIDEO_UNAVAILABLE","playback",false,None),
-        HostError::Source(_)=>("SOURCE_ERROR","source",true,Some("retry")),
-        HostError::Storage(_)|HostError::Favorite(_)=>("STORAGE_ERROR","storage",false,None),
-        HostError::Media(_)=>("MEDIA_ERROR","media",true,Some("retry")),
-        HostError::LoginNotStarted=>("LOGIN_NOT_STARTED","auth",false,Some("login")),
-        HostError::VideoNotLoaded=>("VIDEO_NOT_FOUND","source",false,None),
-        HostError::MethodNotFound=>("METHOD_NOT_FOUND","validation",false,None),
-        HostError::TaskRunning=>("TASK_RUNNING","resource",true,Some("retry")),
-        HostError::InvalidBackupFormat(_)=> ("INVALID_BACKUP_FORMAT","validation",false,None),
+fn error_dto(error: &HostError) -> HybridErrorDto {
+    let (code, category, retryable, action) = match error {
+        HostError::InvalidRequest(_) | HostError::InvalidPayload | HostError::InvalidInput(_) => {
+            ("INVALID_REQUEST", "validation", false, None)
+        }
+        HostError::Source(SourceError::NotAuthenticated)
+        | HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated)) => {
+            ("AUTH_REQUIRED", "auth", false, Some("login"))
+        }
+        HostError::CommentAreaNotFound => ("COMMENT_AREA_NOT_FOUND", "not_found", false, None),
+        HostError::CommentsDisabled
+        | HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 12002 | 12051 | 12052,
+            ..
+        })) => ("COMMENTS_DISABLED", "permission", false, None),
+        HostError::CommentNotFound
+        | HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 12006 | 12022,
+            ..
+        })) => ("COMMENT_NOT_FOUND", "not_found", false, None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. })) => {
+            ("RELATION_PRIVACY_RESTRICTED", "permission", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11201, .. })) => {
+            ("FAV_ALREADY_EXISTS", "conflict", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11202, .. })) => {
+            ("FAV_LIMIT_EXCEEDED", "validation", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 90001 | 90003,
+            ..
+        })) => ("WATCH_LATER_FULL", "validation", false, None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22101, .. })) => {
+            ("RELATION_TAG_NOT_FOUND", "not_found", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 22102 | 22106,
+            ..
+        })) => ("RELATION_TAG_DUPLICATE", "conflict", false, None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22103, .. })) => {
+            ("RELATION_TAG_LIMIT_EXCEEDED", "validation", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22104, .. })) => {
+            ("RELATION_TAG_INVALID_NAME", "validation", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 53013 | 53014 | 53015 | 53001 | 53002,
+            ..
+        })) => ("SPACE_PRIVACY_RESTRICTED", "permission", false, None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. })) => {
+            ("RATE_LIMITED", "rate_limit", true, Some("retry"))
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. })) => {
+            ("DANMAKU_DISABLED", "validation", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api {
+            code: 36701 | 36702,
+            ..
+        })) => ("INVALID_REQUEST", "validation", false, None),
+        HostError::Source(SourceError::Bilibili(
+            BilibiliError::InvalidSubtitleUrl
+            | BilibiliError::InvalidShortLink(_)
+            | BilibiliError::InvalidInput(_),
+        )) => ("INVALID_REQUEST", "validation", false, None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. }))
+            if message.starts_with("PLAYBACK_CHEESE_UNSUPPORTED") =>
+        {
+            ("PLAYBACK_CHEESE_UNSUPPORTED", "playback", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. }))
+            if message.starts_with("PLAYBACK_PGC_UNSUPPORTED") =>
+        {
+            ("PLAYBACK_PGC_UNSUPPORTED", "playback", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. }))
+            if message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED") =>
+        {
+            ("PLAYBACK_VIP_OR_CHARGING_REQUIRED", "playback", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. }))
+            if message.starts_with("PLAYBACK_REGION_RESTRICTED") =>
+        {
+            ("PLAYBACK_REGION_RESTRICTED", "playback", false, None)
+        }
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. }))
+            if message.starts_with("PLAYBACK_VIDEO_UNAVAILABLE") =>
+        {
+            ("PLAYBACK_VIDEO_UNAVAILABLE", "playback", false, None)
+        }
+        HostError::Source(_) => ("SOURCE_ERROR", "source", true, Some("retry")),
+        HostError::Storage(_) | HostError::Favorite(_) => ("STORAGE_ERROR", "storage", false, None),
+        HostError::Media(_) => ("MEDIA_ERROR", "media", true, Some("retry")),
+        HostError::LoginNotStarted => ("LOGIN_NOT_STARTED", "auth", false, Some("login")),
+        HostError::VideoNotLoaded => ("VIDEO_NOT_FOUND", "source", false, None),
+        HostError::MethodNotFound => ("METHOD_NOT_FOUND", "validation", false, None),
+        HostError::TaskRunning => ("TASK_RUNNING", "resource", true, Some("retry")),
+        HostError::InvalidBackupFormat(_) => ("INVALID_BACKUP_FORMAT", "validation", false, None),
     };
-    HybridErrorDto {message:Some(error.to_string()),code:code.into(),category:category.into(),retryable,user_action:action.map(str::to_owned),trace_id:format!("native-{}",Uuid::new_v4())}
+    HybridErrorDto {
+        message: Some(error.to_string()),
+        code: code.into(),
+        category: category.into(),
+        retryable,
+        user_action: action.map(str::to_owned),
+        trace_id: format!("native-{}", Uuid::new_v4()),
+    }
 }
 fn string_field<'a>(payload: &'a Value, name: &str) -> Result<&'a str, HostError> {
     payload
@@ -5564,7 +5963,6 @@ fn cursor_page(cursor: &str) -> u32 {
 fn bump(state: &mut HostState) {
     state.revision += 1;
 }
-
 
 fn optional_u64_field(payload: &Value, name: &str) -> Option<u64> {
     let value = payload.get(name)?;
@@ -5648,7 +6046,12 @@ fn parse_danmaku_color(value: Option<&Value>) -> u32 {
     0x00FF_FFFF
 }
 
-fn now_ms()->u64 {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 fn subtitle_fetch_dto(url: &str, cues: &[SubtitleCue]) -> Value {
     let cue_dtos: Vec<Value> = cues
@@ -5688,11 +6091,23 @@ fn parse_local_lyrics_cue_array(value: &Value) -> Result<Vec<SubtitleCue>, HostE
         let obj = item.as_object().ok_or(HostError::InvalidPayload)?;
         let from_ms = obj
             .get("fromMs")
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
+            .and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            })
             .ok_or(HostError::InvalidPayload)?;
         let to_ms = obj
             .get("toMs")
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
+            .and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            })
             .ok_or(HostError::InvalidPayload)?;
         let text = obj
             .get("text")
@@ -5756,17 +6171,45 @@ fn sanitize_danmaku_object(raw: &serde_json::Map<String, Value>) -> Value {
     if let Some(v) = raw.get("enabled").and_then(Value::as_bool) {
         out.insert("enabled".into(), json!(v));
     }
-    if let Some(v) = raw.get("opacity").and_then(Value::as_f64).filter(|v| v.is_finite()) {
-        out.insert("opacity".into(), json!((v.clamp(0.2, 1.0) * 100.0).round() / 100.0));
+    if let Some(v) = raw
+        .get("opacity")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        out.insert(
+            "opacity".into(),
+            json!((v.clamp(0.2, 1.0) * 100.0).round() / 100.0),
+        );
     }
-    if let Some(v) = raw.get("area").and_then(Value::as_f64).filter(|v| v.is_finite()) {
-        out.insert("area".into(), json!((v.clamp(0.25, 1.0) * 100.0).round() / 100.0));
+    if let Some(v) = raw
+        .get("area")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        out.insert(
+            "area".into(),
+            json!((v.clamp(0.25, 1.0) * 100.0).round() / 100.0),
+        );
     }
-    if let Some(v) = raw.get("fontSize").and_then(Value::as_f64).filter(|v| v.is_finite()) {
-        out.insert("fontSize".into(), json!((v.clamp(14.0, 28.0) * 10.0).round() / 10.0));
+    if let Some(v) = raw
+        .get("fontSize")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        out.insert(
+            "fontSize".into(),
+            json!((v.clamp(14.0, 28.0) * 10.0).round() / 10.0),
+        );
     }
-    if let Some(v) = raw.get("speed").and_then(Value::as_f64).filter(|v| v.is_finite()) {
-        out.insert("speed".into(), json!((v.clamp(0.6, 1.6) * 100.0).round() / 100.0));
+    if let Some(v) = raw
+        .get("speed")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        out.insert(
+            "speed".into(),
+            json!((v.clamp(0.6, 1.6) * 100.0).round() / 100.0),
+        );
     }
     for key in ["blockTop", "blockBottom", "blockScroll"] {
         if let Some(v) = raw.get(key).and_then(Value::as_bool) {
@@ -5784,7 +6227,9 @@ fn sanitize_danmaku_object(raw: &serde_json::Map<String, Value>) -> Value {
 fn validate_blocklist_pattern(raw: &str, is_regex: bool) -> Result<String, HostError> {
     let pattern = raw.trim();
     if pattern.is_empty() {
-        return Err(HostError::InvalidInput("keyword pattern cannot be empty".into()));
+        return Err(HostError::InvalidInput(
+            "keyword pattern cannot be empty".into(),
+        ));
     }
     if pattern.chars().count() > MAX_KEYWORD_LEN {
         return Err(HostError::InvalidInput(format!(
@@ -5842,9 +6287,8 @@ fn validate_safe_regex(pattern: &str) -> Result<(), HostError> {
                 }
                 if i + 2 < len && chars[i + 1] == '?' {
                     let lookahead = matches!(chars[i + 2], '=' | '!');
-                    let lookbehind = i + 3 < len
-                        && chars[i + 2] == '<'
-                        && matches!(chars[i + 3], '=' | '!');
+                    let lookbehind =
+                        i + 3 < len && chars[i + 2] == '<' && matches!(chars[i + 3], '=' | '!');
                     if lookahead || lookbehind {
                         return Err(HostError::InvalidInput(
                             "regex lookarounds are not allowed".into(),
@@ -5865,9 +6309,7 @@ fn validate_safe_regex(pattern: &str) -> Result<(), HostError> {
                         "regex group quantifiers ()+ / ()* / (){} are not allowed".into(),
                     ));
                 }
-                if inner_quant
-                    && let Some(parent) = group_has_quantifier.last_mut()
-                {
+                if inner_quant && let Some(parent) = group_has_quantifier.last_mut() {
                     *parent = true;
                 }
                 i += 1;
@@ -5912,14 +6354,10 @@ fn validate_safe_regex(pattern: &str) -> Result<(), HostError> {
     Ok(())
 }
 
-
-
 fn validate_cloud_folder_input(title: &str, intro: Option<&str>) -> Result<(), HostError> {
     let title_len = title.trim().chars().count();
     if !(1..=20).contains(&title_len) {
-        return Err(HostError::InvalidInput(
-            "收藏夹名称需为 1–20 个字符".into(),
-        ));
+        return Err(HostError::InvalidInput("收藏夹名称需为 1–20 个字符".into()));
     }
     let intro_len = intro.unwrap_or("").trim().chars().count();
     if intro_len > 200 {

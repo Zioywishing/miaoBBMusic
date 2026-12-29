@@ -4897,6 +4897,34 @@ impl<'a> Message<'a> {
     }
 }
 
+pub fn messages_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
+    if is_gate(ui, page, true)
+        || (!ui.loading && page.extra.is_null() && !is_gate(ui, page, false))
+        || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
+    {
+        return 0.;
+    }
+    44.
+}
+
+pub fn messages_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let b = Strip { x, y, w }.limit(976.);
+    let active = MESSAGE_TABS
+        .iter()
+        .position(|(key, _, _)| ui.route.params["tab"] == *key)
+        .unwrap_or(0);
+    message_tabs(ui, b, page, active)
+}
+
+pub fn messages_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let b = Strip { x, y, w }.limit(976.);
+    let active = MESSAGE_TABS
+        .iter()
+        .position(|(key, _, _)| ui.route.params["tab"] == *key)
+        .unwrap_or(0);
+    messages_body(ui, b, page, active) + 16.
+}
+
 fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     if is_gate(ui, page, true) {
         let ctl = control(ui);
@@ -4935,7 +4963,12 @@ fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         .iter()
         .position(|(key, _, _)| ui.route.params["tab"] == *key)
         .unwrap_or(0);
-    let mut top = message_tabs(ui, b, page, active) + 8.;
+    let top = message_tabs(ui, b, page, active) + 8.;
+    top + messages_body(ui, b.down(top), page, active)
+}
+
+fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
+    let mut top = 0.;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "messages", |ui| {
         if ui.route.params["messageNotice"] == "unsupported" {

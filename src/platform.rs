@@ -170,6 +170,12 @@ pub enum PlatformCommand {
         hand: bool,
         fullscreen: bool,
         keep_screen_on: bool,
+        in_stage: bool,
+        auto_rotate_fullscreen: bool,
+        portrait_video: bool,
+        screen_locked: bool,
+        light_status_bar: bool,
+        light_nav_bar: bool,
     },
     PositionEditor {
         id: u64,
@@ -672,10 +678,19 @@ mod tests {
 
         let cmds = bridge.drain_commands();
         assert_eq!(cmds.len(), 4);
-        assert!(matches!(cmds[0], PlatformCommand::ExtensionCommand { seq: 1, .. }));
+        assert!(matches!(
+            cmds[0],
+            PlatformCommand::ExtensionCommand { seq: 1, .. }
+        ));
         assert!(matches!(cmds[1], PlatformCommand::OpenExternalUrl(_)));
-        assert!(matches!(cmds[2], PlatformCommand::OpenDocument { request_id: 7, .. }));
-        assert!(matches!(cmds[3], PlatformCommand::SaveDocument { request_id: 8, .. }));
+        assert!(matches!(
+            cmds[2],
+            PlatformCommand::OpenDocument { request_id: 7, .. }
+        ));
+        assert!(matches!(
+            cmds[3],
+            PlatformCommand::SaveDocument { request_id: 8, .. }
+        ));
         assert!(bridge.drain_commands().is_empty());
     }
 }
