@@ -1,6 +1,5 @@
 """Additional Android checks on a new fixture session with default settings."""
-from probe import adb, ACTIVITY, check, focused, hits, key, read, record, start, tap
-from probe import hold_tile
+from probe import adb, ACTIVITY, check, focused, hits, hold_tile, key, read, record, start, tap
 from suite import nav, play_paused, ready_sec
 
 

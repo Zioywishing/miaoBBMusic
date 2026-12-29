@@ -115,8 +115,6 @@ impl TileBox {
             caption_w: w,
         }
     }
-
-
 }
 
 fn string(v: &Value) -> &str {
@@ -459,10 +457,10 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
     }
     let badge = duration(card, item, ui.route.name == "search");
     let style = numeric_style(11., 1.35, 550, Color::WHITE);
-    let (dx,dy) = text_offset(cover);
+    let (dx, dy) = text_offset(cover);
     let base = oy + h - if progress > 0. { 9. } else { 6. };
     let mut free = w - 12.;
-    let shade = Color::from_argb(184, 14,15,18);
+    let shade = Color::from_argb(184, 14, 15, 18);
     if !badge.is_empty() && free > 12. {
         let mut label = Label::new(ui, &badge, &style);
         let bw = (label.width + 12.).min(free);
@@ -472,14 +470,16 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
         label.draw(ui, bx + 6. + dx, base - bh + dy, bw - 12., bh);
         free -= bw + 4.;
     }
-    if let Some(plays) = item["playCount"].as_u64() && free > 30. {
+    if let Some(plays) = item["playCount"].as_u64()
+        && free > 30.
+    {
         let mut label = Label::new(ui, &count_label(plays), &style);
         let bw = (label.width + 23.).min(free);
         let bh = label.height + 4.;
         let bx = ox + 6.;
         ui.rect(bx, base - bh, bw, bh, 6., shade);
         ui.icon("play", bx + 4., base - (bh + 12.) * 0.5, 12., Color::WHITE);
-        label.draw(ui,bx+17.+dx,base-bh+dy,bw-23.,bh);
+        label.draw(ui, bx + 17. + dx, base - bh + dy, bw - 23., bh);
     }
     let border = if ui.p.dark {
         Color::WHITE
@@ -493,14 +493,25 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
 fn publication(item: &Value) -> Option<NaiveDate> {
     let ts = ["pubdate", "pubTs"].iter().find_map(|key| {
         let v = &item[*key];
-        v.as_i64().or_else(|| string(v).parse().ok()).filter(|&n| n > 0)
+        v.as_i64()
+            .or_else(|| string(v).parse().ok())
+            .filter(|&n| n > 0)
     })?;
-    let seconds = if ts >= 1_000_000_000_000 { ts / 1000 } else { ts };
+    let seconds = if ts >= 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    };
     DateTime::from_timestamp(seconds, 0).map(|dt| dt.with_timezone(&Local).date_naive())
 }
 
 fn short_date(date: NaiveDate, year: i32) -> String {
-    date.format(if date.year() == year { "%m-%d" } else { "%y-%m-%d" }).to_string()
+    date.format(if date.year() == year {
+        "%m-%d"
+    } else {
+        "%y-%m-%d"
+    })
+    .to_string()
 }
 
 struct Caption<'a> {
@@ -512,7 +523,9 @@ struct Caption<'a> {
 impl<'a> Caption<'a> {
     fn from_card(route: &Route, card: &'a Card, item: &'a Value) -> Self {
         let space = route.name == "space" && matches!(string(&route.params["tab"]), "" | "videos");
-        let selected = route.name == "following" && !route.params["hostMid"].is_null() && route.params["hostMid"] != 0;
+        let selected = route.name == "following"
+            && !route.params["hostMid"].is_null()
+            && route.params["hostMid"] != 0;
         let author = if !item.is_object() {
             card.meta.as_str()
         } else if space || selected {
@@ -520,39 +533,69 @@ impl<'a> Caption<'a> {
         } else {
             string(&item["creator"])
         };
-        let mid = item["authorId"].as_u64()
-            .or_else(|| string(&item["authorId"]).parse().ok()).filter(|n| *n != 0);
-        Self { author, published: publication(item), mid }
+        let mid = item["authorId"]
+            .as_u64()
+            .or_else(|| string(&item["authorId"]).parse().ok())
+            .filter(|n| *n != 0);
+        Self {
+            author,
+            published: publication(item),
+            mid,
+        }
     }
     fn height(&self, viewport: f32) -> f32 {
-        if self.author.is_empty() && self.published.is_none() { return 0.; }
-        layout_px(if viewport <= MOBILE { 12. * 1.4 } else { 13. * 1.4 })
-    }
-    fn draw(&self, ui: &mut Ui<'_>, rect: Rect, (dx,dy):(f32,f32), year: i32, controls: &mut Vec<(Rect,Action)>) {
-        let (x,y,w,height)=(rect.left,rect.top,rect.width(),rect.height());
-        if w<=0. || height<=0. {return;}
-        let size=if ui.w<=MOBILE {11.5} else {13.};
-        let mut available=w;
-        if let Some(date) = self.published {
-            let mut label = Label::new(ui,&short_date(date,year), &numeric_style(size,1.4,400,muted(ui)));
-            let width = label.width.min(w);
-            label.draw(ui,rect.right-width+dx,y+dy,width,height);
-            available -= width+6.;
+        if self.author.is_empty() && self.published.is_none() {
+            return 0.;
         }
-        if self.author.is_empty() || available <= 0. { return; }
-        let mut style = text_style(size,1.4,400,muted(ui));
-        let mut name=Label::new(ui,self.author,&style);
-        let aw=name.width.min(available);
-        if let Some(mid)=self.mid {
-            if !coarse_pointer(ui) && ui.hovered(x,y,aw,height) {
+        layout_px(if viewport <= MOBILE {
+            12. * 1.4
+        } else {
+            13. * 1.4
+        })
+    }
+    fn draw(
+        &self,
+        ui: &mut Ui<'_>,
+        rect: Rect,
+        (dx, dy): (f32, f32),
+        year: i32,
+        controls: &mut Vec<(Rect, Action)>,
+    ) {
+        let (x, y, w, height) = (rect.left, rect.top, rect.width(), rect.height());
+        if w <= 0. || height <= 0. {
+            return;
+        }
+        let size = if ui.w <= MOBILE { 11.5 } else { 13. };
+        let mut available = w;
+        if let Some(date) = self.published {
+            let mut label = Label::new(
+                ui,
+                &short_date(date, year),
+                &numeric_style(size, 1.4, 400, muted(ui)),
+            );
+            let width = label.width.min(w);
+            label.draw(ui, rect.right - width + dx, y + dy, width, height);
+            available -= width + 6.;
+        }
+        if self.author.is_empty() || available <= 0. {
+            return;
+        }
+        let mut style = text_style(size, 1.4, 400, muted(ui));
+        let mut name = Label::new(ui, self.author, &style);
+        let aw = name.width.min(available);
+        if let Some(mid) = self.mid {
+            if !coarse_pointer(ui) && ui.hovered(x, y, aw, height) {
                 style.set_color(ink(ui));
                 style.set_decoration_type(TextDecoration::UNDERLINE);
                 style.set_decoration_color(ink(ui));
-                name=Label::new(ui,self.author,&style);
+                name = Label::new(ui, self.author, &style);
             }
-            controls.push((Rect::from_xywh(x,y,aw,height),Action::Go(Route::new("space",json!({"mid":mid})))));
+            controls.push((
+                Rect::from_xywh(x, y, aw, height),
+                Action::Go(Route::new("space", json!({"mid":mid}))),
+            ));
         }
-        name.draw(ui,x+dx,y+dy,aw,height);
+        name.draw(ui, x + dx, y + dy, aw, height);
     }
 }
 
@@ -655,7 +698,8 @@ impl<'a> Tile<'a> {
             note.draw(ui, offset);
         }
         if !matches!(self.card.action, Action::None) {
-            let menu = (!string(&self.params["videoId"]).is_empty()).then(|| menu_action(self.card, self.params, article));
+            let menu = (!string(&self.params["videoId"]).is_empty())
+                .then(|| menu_action(self.card, self.params, article));
             ui.context_hit(article, self.card.action.clone(), menu);
         }
     }
@@ -698,7 +742,8 @@ fn draw_grid<'a>(
             tile.draw(
                 ui,
                 Rect::from_xywh(left, top, width, bottom - top),
-                year, &mut controls,
+                year,
+                &mut controls,
             );
         }
         for (rect, action) in controls.drain(..) {
@@ -1326,11 +1371,14 @@ mod tests {
 
     #[test]
     fn compact_publication_dates_and_fractional_text_origin() {
-        let date=NaiveDate::from_ymd_opt(2025,1,5).unwrap();
-        assert_eq!(short_date(date,2025),"01-05");
-        assert_eq!(short_date(date,2026),"25-01-05");
-        assert_eq!(publication(&json!({"pubdate":0})),None);
-        assert_eq!(publication(&json!({"pubdate":1725171234000i64})),publication(&json!({"pubTs":"1725171234"})));
+        let date = NaiveDate::from_ymd_opt(2025, 1, 5).unwrap();
+        assert_eq!(short_date(date, 2025), "01-05");
+        assert_eq!(short_date(date, 2026), "25-01-05");
+        assert_eq!(publication(&json!({"pubdate":0})), None);
+        assert_eq!(
+            publication(&json!({"pubdate":1725171234000i64})),
+            publication(&json!({"pubTs":"1725171234"}))
+        );
         let next = TileBox::new(1138.0, 304.5, 182.1875, 255.0, false);
         assert_eq!(text_offset(next.cover), (0.5, -0.1875));
         assert_eq!(next.caption_y, 333.625);

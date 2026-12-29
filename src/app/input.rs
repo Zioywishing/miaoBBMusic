@@ -572,6 +572,13 @@ impl App {
             Key::Refresh => self.dispatch(engine, Action::Refresh),
             Key::Fullscreen => self.set_fullscreen(!self.fullscreen()),
             Key::Space if self.media.playing() => self.dispatch(engine, run("player.toggle")),
+            Key::Left | Key::Right if self.screen.route.name == "image" && self.modal.is_none() => {
+                let delta = if key == Key::Left { -1 } else { 1 };
+                self.dispatch(
+                    engine,
+                    crate::social_ui::image_step(&self.screen.route, delta),
+                )
+            }
             Key::Left | Key::Right if self.in_stage() => self.dispatch(
                 engine,
                 run(if key == Key::Left {
@@ -608,7 +615,7 @@ impl App {
                 matches!(id, "comment.packs" | "comment.emotes")
             }
             Some(_) => false,
-            None => true,
+            None => self.screen.route.name != "image",
         }
     }
     pub fn wheel(&mut self, engine: &mut UiEngine, dy: f32) {
@@ -689,6 +696,76 @@ impl App {
         }
         false
     }
+    fn gallery_pointer(&mut self, engine: &mut UiEngine, ev: &PointerEvent) -> bool {
+        use crate::gallery::{Frame, Intent};
+        use lim_gestures::{PointerEventKind as Kind, PointerId, PointerSample};
+        if self.screen.route.name != "image"
+            || self.modal.is_some()
+            || self.active_contact.is_some()
+        {
+            return false;
+        }
+        let kind = match ev.phase {
+            PointerPhase::Down
+                if ev.kind != PointerKind::Mouse || ev.buttons & pointer_buttons::PRIMARY != 0 =>
+            {
+                Kind::Down
+            }
+            PointerPhase::Move => Kind::Move,
+            PointerPhase::Up => Kind::Up,
+            PointerPhase::Cancel => Kind::Cancel,
+            _ => return false,
+        };
+        let [x, y] = ev.position.map(|v| v as f32);
+        let stage = self.scene.viewer.stage;
+        let mut backdrop = false;
+        if !self.scene.viewer.tracking() {
+            if kind != Kind::Down || y < stage.top {
+                return false;
+            }
+            match self.scene.hit(engine, x, y).map(|t| t.action) {
+                Some(Action::Back) => backdrop = true,
+                Some(Action::None) => {}
+                _ => return false,
+            }
+        }
+        let edge =
+            x < self.gesture_insets[3].max(28.) || x > self.w - self.gesture_insets[1].max(28.);
+        let sample = PointerSample {
+            pointer: PointerId(ev.pointer as u32),
+            kind,
+            position: [x, y],
+            timestamp_ns: ev.timestamp_ns,
+        };
+        let image = self
+            .scene
+            .images
+            .iter()
+            .rev()
+            .find(|i| i.role == crate::image_view::ImageRole::Viewer)
+            .and_then(|i| engine.get_slot(i.slot).ok()?.as_ref());
+        let base = Frame {
+            stage,
+            intrinsic: [0., 0.],
+        }
+        .bounds(image);
+        self.mouse = (x, y);
+        match self
+            .scene
+            .viewer
+            .input(sample, base, backdrop, edge, self.reduced)
+        {
+            Intent::Step(delta) => self.dispatch(
+                engine,
+                crate::social_ui::image_step(&self.screen.route, delta),
+            ),
+            Intent::Dismiss => self.dispatch(engine, Action::Back),
+            Intent::None => {}
+        }
+        self.dirty = true;
+        true
+    }
+
     pub(super) fn handle_pointer_event(
         &mut self,
         engine: &mut UiEngine,
@@ -708,6 +785,9 @@ impl App {
             }
             return EventResult::IGNORED;
         }
+        if self.gallery_pointer(engine, &ev) {
+            return EventResult::HANDLED_REDRAW;
+        }
         let contact = (ev.device, ev.contact);
         match ev.phase {
             PointerPhase::Down => {
@@ -719,12 +799,13 @@ impl App {
                     };
                 }
                 if ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::SECONDARY != 0 {
-                    if self.modal.is_none() && self.active_contact.is_none()
-                        && let Some(target) = self.scene.hit(engine,x,y)
+                    if self.modal.is_none()
+                        && self.active_contact.is_none()
+                        && let Some(target) = self.scene.hit(engine, x, y)
                         && let Some(action) = self.scene.context_actions.get(&target.node).cloned()
                     {
-                        self.mouse = (x,y);
-                        self.dispatch(engine,action);
+                        self.mouse = (x, y);
+                        self.dispatch(engine, action);
                         return EventResult::HANDLED_REDRAW;
                     }
                     return EventResult::IGNORED;
@@ -889,11 +970,12 @@ impl App {
         let side_left = g_left.max(28.);
         let side_right = g_right.max(28.);
         let now = crate::motion::now();
-        let context = target.as_ref()
+        let context = target
+            .as_ref()
             .filter(|_| !edge.any() && self.modal.is_none())
-            .and_then(|t| self.scene.context_actions.get(&t.node)).cloned();
+            .and_then(|t| self.scene.context_actions.get(&t.node))
+            .cloned();
         self.pointer = Some(Pointer {
-
             start: (x, y),
             last: (x, y),
             at: now,
@@ -964,7 +1046,10 @@ impl App {
                         ..
                     }) => true,
                     Action::Go(Route { name: "detail", .. }) => {
-                        matches!(self.screen.route.name, "search" | "favorites" | "history" | "later" | "collection")
+                        matches!(
+                            self.screen.route.name,
+                            "search" | "favorites" | "history" | "later" | "collection"
+                        )
                     }
                     _ => false,
                 };
@@ -1241,25 +1326,6 @@ impl App {
             return;
         }
         if let gesture::End::Drag(_) = end {
-            let side_left = self.gesture_insets[3].max(28.);
-            let side_right = self.gesture_insets[1].max(28.);
-            if self.modal.is_none()
-                && self.screen.route.name == "image"
-                && self.screen.route.params["zoomed"] != true
-                && p.start.0 >= side_left
-                && p.start.0 <= self.w - side_right
-            {
-                let dx = x - p.start.0;
-                if dx.abs() >= 48. && dx.abs() > 1.3 * (y - p.start.1).abs() {
-                    self.dispatch(
-                        engine,
-                        crate::social_ui::image_step(
-                            &self.screen.route,
-                            if dx < 0. { 1 } else { -1 },
-                        ),
-                    );
-                }
-            }
             if let Some(ms) = self.media.scrub.take() {
                 self.player.seek(ms)
             }
@@ -1293,6 +1359,9 @@ impl App {
         }
     }
     pub fn pointer_cancel(&mut self, engine: &mut UiEngine) {
+        if self.scene.viewer.tracking() {
+            self.scene.viewer.cancel(self.reduced);
+        }
         self.navigation.cancel();
         if let Some(mut p) = self.pointer.take() {
             self.scene.route(engine, Contact::Cancel { pointer_id: 0 });
@@ -1332,7 +1401,9 @@ impl App {
     }
     pub(super) fn pointer_hold_deadline(&self) -> Option<Instant> {
         let p = self.pointer.as_ref()?;
-        if p.context.is_some() { return p.gesture.hold_deadline(); }
+        if p.context.is_some() {
+            return p.gesture.hold_deadline();
+        }
         if p.video
             && !self.media.locked
             && !p.edge.any()
@@ -1352,13 +1423,16 @@ impl App {
             && p.context.is_some()
             && p.gesture.tick(now)
         {
-            let action=p.context.take();
-            let (x,y)=p.start;
-            let still_here = self.modal.is_none() && self.scene.hit(engine,x,y)
-                .is_some_and(|t| self.scene.context_actions.get(&t.node)==action.as_ref());
+            let action = p.context.take();
+            let (x, y) = p.start;
+            let still_here = self.modal.is_none()
+                && self
+                    .scene
+                    .hit(engine, x, y)
+                    .is_some_and(|t| self.scene.context_actions.get(&t.node) == action.as_ref());
             self.pointer_cancel(engine);
-            if still_here && let Some(action)=action {
-                self.dispatch(engine,action);
+            if still_here && let Some(action) = action {
+                self.dispatch(engine, action);
             }
         }
         if let Some(p) = &mut self.pointer

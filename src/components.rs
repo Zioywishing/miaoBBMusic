@@ -129,10 +129,19 @@ pub fn icon_button(ui: &mut Ui<'_>, r: Rect, name: &str, size: f32, color: Color
 /// A single glass surface for floating tools. Apply opacity to the plate
 /// and glyph separately, so the backdrop still sees the underlying pixels.
 pub(crate) fn glass_icon_button(
-    ui: &mut Ui<'_>, r: Rect, name: &str, light: bool, alpha: Option<Slot<f32>>, action: Action,
+    ui: &mut Ui<'_>,
+    r: Rect,
+    name: &str,
+    light: bool,
+    alpha: Option<Slot<f32>>,
+    action: Action,
 ) {
     crate::glass::plate(ui, r, [0.; 4], light, alpha);
-    let ink = if light { Color::from_rgb(23,25,31) } else { Color::WHITE };
+    let ink = if light {
+        Color::from_rgb(23, 25, 31)
+    } else {
+        Color::WHITE
+    };
     crate::controls::layer(ui, None, alpha, action != Action::None, |ui| {
         icon_button(ui, r, name, 20., ink, action);
     });

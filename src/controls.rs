@@ -546,12 +546,20 @@ impl VodLayout {
         let [play, _, next, _, time, _, volume, dm, cc, speed, end] = crate::components::row(
             area,
             [
-                Some(d), Some(gap), track(pip && next, d), Some(if pip { 4. } else { 6.4 }),
-                None, Some(gap),
-                track(!pip && w > 520., volume_width(d, if w > 860. {72.} else {0.})),
+                Some(d),
+                Some(gap),
+                track(pip && next, d),
+                Some(if pip { 4. } else { 6.4 }),
+                None,
+                Some(gap),
+                track(
+                    !pip && w > 520.,
+                    volume_width(d, if w > 860. { 72. } else { 0. }),
+                ),
                 track(!pip && danmaku, d),
                 track(!pip && cc && w > 639., d),
-                track(!pip, d), Some(d),
+                track(!pip, d),
+                Some(d),
             ],
         );
         [play, next, time, volume, dm, cc, speed, end]
@@ -1076,47 +1084,86 @@ impl Stage<'_> {
             reduced,
         );
         let [play, next, time, volume, dm, cc, speed, end] = l.row(
-            strip, w, self.pip, p["canNext"] == true,
-            ui.settings["showSubtitles"] == true, ui.settings["showDanmaku"] == true,
+            strip,
+            w,
+            self.pip,
+            p["canNext"] == true,
+            ui.settings["showSubtitles"] == true,
+            ui.settings["showDanmaku"] == true,
         );
         let size = if self.pip { 16. } else { 18. };
         let bounds = |r: Rect| [r.left, r.top, d, d];
-        button(ui, bounds(play), toggle_icon(s), size, INK, run("player.toggle"));
+        button(
+            ui,
+            bounds(play),
+            toggle_icon(s),
+            size,
+            INK,
+            run("player.toggle"),
+        );
         if next.width() > 0. {
             button(ui, bounds(next), "next", size, INK, run("player.next"));
         }
-        self.motion.follow(ui, |[_, _, w, _]| (w, 0.), |ui| {
-            if self.pip {
-                button(ui, bounds(end), volume_icon(s.volume), size, INK, run("player.volume"));
-                return;
-            }
-            let expand = if self.fullscreen { "shrink" } else { "expand" };
-            button(ui, bounds(end), expand, size, INK, run("player.fullscreen"));
-            let rate = if (s.speed - 1.).abs() < 0.001 {
-                "倍速".to_string()
-            } else {
-                format!("{}×", s.speed)
-            };
-            center(ui, bounds(speed), (&rate, 13., 550, INK));
-            ui.hit(speed.left, row, d, d, more("speed"));
-            if cc.width() > 0. {
-                let active = p["subtitleActive"] == true;
-                button(ui, bounds(cc), "cc", size, alpha(INK, if active { 1. } else { 0.72 }), run("player.subtitles"));
-                if active {
-                    ui.rect(cc.left + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
+        self.motion.follow(
+            ui,
+            |[_, _, w, _]| (w, 0.),
+            |ui| {
+                if self.pip {
+                    button(
+                        ui,
+                        bounds(end),
+                        volume_icon(s.volume),
+                        size,
+                        INK,
+                        run("player.volume"),
+                    );
+                    return;
                 }
-            }
-            if dm.width() > 0. {
-                self.comments_button(ui, bounds(dm), size);
-            }
-            if volume.width() > 0. {
-                self.volume(ui, volume.left, row, d, if w > 860. { 72. } else { 0. });
-            }
-        });
+                let expand = if self.fullscreen { "shrink" } else { "expand" };
+                button(ui, bounds(end), expand, size, INK, run("player.fullscreen"));
+                let rate = if (s.speed - 1.).abs() < 0.001 {
+                    "倍速".to_string()
+                } else {
+                    format!("{}×", s.speed)
+                };
+                center(ui, bounds(speed), (&rate, 13., 550, INK));
+                ui.hit(speed.left, row, d, d, more("speed"));
+                if cc.width() > 0. {
+                    let active = p["subtitleActive"] == true;
+                    button(
+                        ui,
+                        bounds(cc),
+                        "cc",
+                        size,
+                        alpha(INK, if active { 1. } else { 0.72 }),
+                        run("player.subtitles"),
+                    );
+                    if active {
+                        ui.rect(cc.left + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
+                    }
+                }
+                if dm.width() > 0. {
+                    self.comments_button(ui, bounds(dm), size);
+                }
+                if volume.width() > 0. {
+                    self.volume(ui, volume.left, row, d, if w > 860. { 72. } else { 0. });
+                }
+            },
+        );
         let width = time.width();
-        self.motion.clip_text(ui, time, move |r| width + r[2] - w, |ui| {
-            playhead.label(ui, [time.left, row, width, d], w > 319. || self.pip, self.pip);
-        });
+        self.motion.clip_text(
+            ui,
+            time,
+            move |r| width + r[2] - w,
+            |ui| {
+                playhead.label(
+                    ui,
+                    [time.left, row, width, d],
+                    w > 319. || self.pip,
+                    self.pip,
+                );
+            },
+        );
     }
 
     fn comments_button(&self, ui: &mut Ui<'_>, bounds: Bounds, size: f32) {
@@ -2547,16 +2594,19 @@ mod tests {
     #[test]
     fn vod_tracks_give_all_spare_space_to_time_and_only_offer_next_in_pip() {
         for w in [320., 360., 520., 640., 861., 1280.] {
-            for pip in [false,true] {
+            for pip in [false, true] {
                 let l = VodLayout::new(w, w, 0., pip);
-                let area = Rect::from_xywh(l.pad,0.,w-2.*l.pad,l.button);
-                let [play,next,time,_,dm,cc,_,end] = l.row(area,w,pip,true,true,true);
-                close(play.left,area.left);
-                close(end.right,area.right);
-                assert_eq!(next.width()>0.,pip);
-                assert!(time.width()>0. && time.right<=end.left);
-                let disabled = l.row(area,w,pip,false,false,false);
-                close(disabled[2].width(),time.width()+dm.width()+cc.width()+next.width());
+                let area = Rect::from_xywh(l.pad, 0., w - 2. * l.pad, l.button);
+                let [play, next, time, _, dm, cc, _, end] = l.row(area, w, pip, true, true, true);
+                close(play.left, area.left);
+                close(end.right, area.right);
+                assert_eq!(next.width() > 0., pip);
+                assert!(time.width() > 0. && time.right <= end.left);
+                let disabled = l.row(area, w, pip, false, false, false);
+                close(
+                    disabled[2].width(),
+                    time.width() + dm.width() + cc.width() + next.width(),
+                );
             }
         }
     }

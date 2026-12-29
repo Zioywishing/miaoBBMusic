@@ -84,7 +84,6 @@ fn safe_props(v: &Value) -> Value {
         "expandedInfo",
         "aspectRatio",
         "mirrorHorizontal",
-        "zoomed",
         "index",
         "startMs",
         "enabled",
@@ -255,7 +254,7 @@ pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
         Some(Action::Play { part_id, .. }) => Some(part_id),
         _ => None,
     };
-    json!({"unread":app.inbox.counts,"portalEpoch":app.following.epoch,"navigation":app.navigation.inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&app.screen.route.params),
+    let mut state = json!({"unread":app.inbox.counts,"portalEpoch":app.following.epoch,"navigation":app.navigation.inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&app.screen.route.params),
         "modal":modal,"focus":focus,"ready":app.settled(),"busy":app.loading||app.mutation.is_some(),
         "error":app.error.is_some(),"auth":app.auth["status"]=="authenticated","settings":safe_props(&app.settings),
         "suggestions":app.screen.route.params["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.editor.text.chars().count(),
@@ -264,7 +263,11 @@ pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
         "position":p.position_ms,"duration":p.duration_ms,"speed":p.speed,"volume":p.volume,"audioOnly":p.audio_only,
         "quality":p.quality,"line":p.line,"playerError":p.error.is_some(),
         "queue":app.queue.extra()["items"].as_array().map_or(0,Vec::len),
-        "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.bound).count(),
+        "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.stage.has_visual()).count(),
         "width":(app.w*dpr).round(),"height":((app.h - app.keyboard.height).max(0.) * dpr).round(),
-        "extensions":ext,"scroll":scroll,"targets":targets})
+        "extensions":ext,"scroll":scroll,"targets":targets});
+    if app.screen.route.name == "image" {
+        state["galleryZoom"] = json!(app.scene.viewer.zoom());
+    }
+    state
 }

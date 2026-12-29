@@ -452,7 +452,7 @@ pub fn render(
         drawer_extent
     });
     if section == "queue" {
-        ui.scene.reveal_episode(ui.engine,"drawer",0.);
+        ui.scene.reveal_episode(ui.engine, "drawer", 0.);
     }
     if let Some((cue_idx, cue_y, cue_h)) = active_cue_scroll {
         let changed = LAST_DRAWER_CUE.with(|c| {
@@ -3466,7 +3466,11 @@ impl Drawer<'_> {
                     f.row(61.6, |ui, b @ [x, y, w, h]| {
                         let on = extra["currentIndex"] == i;
                         if on && !reorder {
-                            ui.scene.watch.drawer_episode.mark(("queue", &extra["items"][i]["videoId"], i),y,h);
+                            ui.scene.watch.drawer_episode.mark(
+                                ("queue", &extra["items"][i]["videoId"], i),
+                                y,
+                                h,
+                            );
                         }
                         let size = if self.touch { 44. } else { 36. };
                         let row = &extra["items"][i];

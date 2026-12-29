@@ -348,7 +348,10 @@ pub fn fade_mask(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, solid_h: f32, fade_h: 
 /// The scrolling lane and its fixed header are siblings on the same page
 /// layer. They share the shell's transform, opacity and outgoing capture.
 pub(crate) fn page_scaffold(
-    ui: &mut Ui<'_>, content_x: f32, height: f32, body: impl FnOnce(&mut Ui<'_>) -> f32,
+    ui: &mut Ui<'_>,
+    content_x: f32,
+    height: f32,
+    body: impl FnOnce(&mut Ui<'_>) -> f32,
 ) {
     ui.scroll("page", 0., 0., ui.w, height, body);
     let top = inset(ui.settings, "safeAreaInsetTop");

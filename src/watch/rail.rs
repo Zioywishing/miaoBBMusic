@@ -314,30 +314,50 @@ impl EpisodeFocus {
         self.row.get_or_insert((fingerprint(identity), y, h));
     }
     fn take(&mut self) -> Option<(f32, f32)> {
-        let (key,y,h) = self.row.take()?;
-        (self.previous.replace(key) != Some(key)).then_some((y,h))
+        let (key, y, h) = self.row.take()?;
+        (self.previous.replace(key) != Some(key)).then_some((y, h))
     }
 }
 
-fn reveal_offset(y: f32, h: f32, offset: f32, pinned: f32, viewport: f32, limit: f32) -> Option<f32> {
+fn reveal_offset(
+    y: f32,
+    h: f32,
+    offset: f32,
+    pinned: f32,
+    viewport: f32,
+    limit: f32,
+) -> Option<f32> {
     if y >= offset + pinned && y + h <= offset + viewport {
         return None;
     }
     let room = (viewport - pinned - h).max(0.);
-    Some((y - pinned - room * 0.4).clamp(0.,limit))
+    Some((y - pinned - room * 0.4).clamp(0., limit))
 }
 
 impl crate::scene::Scene {
     pub fn reveal_episode(&mut self, engine: &mut UiEngine, id: &'static str, pinned: f32) {
-        let focus = if id == "drawer" { &mut self.watch.drawer_episode } else { &mut self.watch.inline_episode };
-        let Some((y,h)) = focus.take() else {return};
+        let focus = if id == "drawer" {
+            &mut self.watch.drawer_episode
+        } else {
+            &mut self.watch.inline_episode
+        };
+        let Some((y, h)) = focus.take() else { return };
         let reduced = self.reduced;
-        self.scroll(engine,id,|state|{
-            if !state.is_dragging() && let Some(target) = reveal_offset(y,h,state.offset()[1],pinned,state.viewport_size()[1],state.max_offset()[1]) {
+        self.scroll(engine, id, |state| {
+            if !state.is_dragging()
+                && let Some(target) = reveal_offset(
+                    y,
+                    h,
+                    state.offset()[1],
+                    pinned,
+                    state.viewport_size()[1],
+                    state.max_offset()[1],
+                )
+            {
                 if reduced {
-                    state.jump_to([0.,target])?;
+                    state.jump_to([0., target])?;
                 } else {
-                    state.animate_to([0.,target],180.,27.)?;
+                    state.animate_to([0., target], 180., 27.)?;
                 }
             }
             Ok(())
@@ -347,16 +367,19 @@ impl crate::scene::Scene {
 
 #[test]
 fn episode_reveal_is_bounded_and_never_fights_reading() {
-    assert_eq!(reveal_offset(150.,48.,90.,52.,400.,1500.),None);
-    assert_eq!(reveal_offset(120.,48.,90.,52.,400.,1500.),Some(0.));
-    assert_eq!(reveal_offset(900.,48.,90.,52.,400.,1500.),Some(728.));
-    assert_eq!(reveal_offset(1800.,48.,90.,52.,400.,1500.),Some(1500.));
-    let mut focus=EpisodeFocus::default();
-    for (id,expected) in [(1,true),(1,false),(2,true)] {
-        focus.mark(("season",id),700.,44.);
-        assert_eq!(focus.take().is_some(),expected);
+    assert_eq!(reveal_offset(150., 48., 90., 52., 400., 1500.), None);
+    assert_eq!(reveal_offset(120., 48., 90., 52., 400., 1500.), Some(0.));
+    assert_eq!(reveal_offset(900., 48., 90., 52., 400., 1500.), Some(728.));
+    assert_eq!(
+        reveal_offset(1800., 48., 90., 52., 400., 1500.),
+        Some(1500.)
+    );
+    let mut focus = EpisodeFocus::default();
+    for (id, expected) in [(1, true), (1, false), (2, true)] {
+        focus.mark(("season", id), 700., 44.);
+        assert_eq!(focus.take().is_some(), expected);
     }
     focus.reset();
-    focus.mark(("season",2),700.,44.);
+    focus.mark(("season", 2), 700., 44.);
     assert!(focus.take().is_some());
 }

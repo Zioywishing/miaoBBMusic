@@ -600,8 +600,14 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         // Backdrop samples the real blurred background instead of an empty
         // offscreen layer, while still fading and scaling in lockstep.
         crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
-            crate::components::glass_icon_button(ui, trailing, "close", !ui.p.dark,
-                Some(ui.scene.search_chrome_alpha), cancel);
+            crate::components::glass_icon_button(
+                ui,
+                trailing,
+                "close",
+                !ui.p.dark,
+                Some(ui.scene.search_chrome_alpha),
+                cancel,
+            );
         });
     } else {
         crate::controls::layer(
@@ -1239,8 +1245,14 @@ pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
     let trailing = Rect::from_xywh(rect.right + 12., rect.top, field_h, field_h);
     let field_w = rect.width() + 12. + field_h;
     crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, false, |ui| {
-        crate::components::glass_icon_button(ui, trailing, "close", !ui.p.dark,
-            Some(ui.scene.search_chrome_alpha), Action::None);
+        crate::components::glass_icon_button(
+            ui,
+            trailing,
+            "close",
+            !ui.p.dark,
+            Some(ui.scene.search_chrome_alpha),
+            Action::None,
+        );
     });
     crate::controls::layer(
         ui,
@@ -2715,6 +2727,12 @@ mod tests {
                 None,
             );
             assert!(surf.read_pixels(&info, &mut px, 4, (32, 32)));
+            if !flat {
+                // Blend 70% of the source against an opaque themed base.
+                for (actual, expected) in px[..3].iter().zip([96u8, 120, 165]) {
+                    assert!(actual.abs_diff(expected) <= 1, "incorrect veil {px:?}");
+                }
+            }
             assert_eq!(
                 px[3], 255,
                 "softened backdrop (flat={flat}) must be fully opaque so live home never punches through"

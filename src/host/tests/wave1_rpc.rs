@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage, FollowingFeedPage, FollowingUp, WatchLaterPage, CommentEmote,
-    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest, DynamicImage,
     DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUsersPage,
     SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
@@ -173,7 +173,11 @@ impl SourceAdapter for MockSource {
                     url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
                     size: 1,
                 }],
-                pictures: vec!["https://i0.hdslb.com/bfs/new_dyn/pic.webp".into()],
+                pictures: vec![DynamicImage {
+                    url: "https://i0.hdslb.com/bfs/new_dyn/pic.webp".into(),
+                    width: 540,
+                    height: 720,
+                }],
                 mentions: Default::default(),
                 like_count: 99,
                 liked: false,
@@ -556,6 +560,7 @@ async fn wave1_rpc_methods_proxy_media_resolve_aid_and_persist_history_across_re
     assert_eq!(comments["nextOffset"], "next-cur");
     assert!(comments["items"][0]["memberAvatar"].as_str().unwrap().starts_with("http://127.0.0.1:"));
     assert!(comments["items"][0]["emotes"][0]["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    assert_eq!(comments["items"][0]["pictureMeta"], serde_json::json!([{"width":540,"height":720}]));
     assert!(comments["items"][0]["pictures"][0].as_str().unwrap().starts_with("http://127.0.0.1:"));
 
     let replies = rpc(

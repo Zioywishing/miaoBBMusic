@@ -1,6 +1,6 @@
 //! One LIM arena per primary contact. App owns hit testing, scroll physics and
 //! playback actions; only recognizer events can start or complete a gesture.
-use std::time::{Instant, Duration};
+use std::time::{Duration, Instant};
 
 pub(super) use lim_gestures::DragAxis as Axis;
 use lim_gestures::{

@@ -1,7 +1,6 @@
 """Interaction groups for the tablet acceptance suite. No route injection."""
 import time
-from probe import (check, describe, hits, key, point, read, send, swipe, tap, text, wait)
-from probe import hold_tile
+from probe import (check, describe, hits, hold_tile, key, point, read, send, swipe, tap, text, wait)
 from suite import nav, play_paused, ready_sec
 
 

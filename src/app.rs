@@ -1673,7 +1673,14 @@ impl App {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
-            let done = if let Some(flight) = &self.search_flight {
+            let gallery = self.screen.route.name == "image"
+                || self
+                    .leaving_dialog
+                    .as_ref()
+                    .is_some_and(|v| v.route.name == "image");
+            let done = if gallery && self.scene.viewer.anchored() {
+                !self.scene.viewer.transitioning()
+            } else if let Some(flight) = &self.search_flight {
                 flight.finished() || crate::motion::elapsed(at) > Duration::from_millis(700)
             } else {
                 crate::motion::elapsed(at).as_millis()

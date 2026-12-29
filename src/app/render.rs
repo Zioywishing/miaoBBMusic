@@ -1789,16 +1789,34 @@ impl App {
             let t = chrome::ease(crate::motion::elapsed(start).as_secs_f32() * 1000.);
             let enter_gallery = self.screen.route.name == "image";
             if social_ui::is_drawer(&self.screen.route) && self.leaving_dialog.is_none() {
-                self.dialog_motion
-                    .sample_entering(engine, w, h, t, enter_gallery)?;
+                self.dialog_motion.sample_entering(
+                    engine,
+                    w,
+                    h,
+                    if enter_gallery && self.scene.viewer.anchored() {
+                        1.
+                    } else {
+                        t
+                    },
+                    enter_gallery,
+                )?;
             } else {
                 self.dialog_motion
                     .sample_entering(engine, w, h, 1., enter_gallery)?;
             }
             if let Some(leaving) = &self.leaving_dialog {
                 let leave_gallery = leaving.route.name == "image";
-                self.dialog_motion
-                    .sample_leaving(engine, w, h, 1. - t, leave_gallery)?;
+                self.dialog_motion.sample_leaving(
+                    engine,
+                    w,
+                    h,
+                    if leave_gallery && self.scene.viewer.anchored() {
+                        1.
+                    } else {
+                        1. - t
+                    },
+                    leave_gallery,
+                )?;
             }
         }
         self.navigation
