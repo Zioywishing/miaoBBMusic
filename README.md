@@ -1,6 +1,32 @@
-# MiaoBili
+<p align="center">
+  <img src="assets/brand/miaobbmusic-test-icon.svg" width="96" alt="bilimili beta · 双瞳" />
+</p>
 
-基于 LIM `template/ts-signals` 的 Linux 和 Android 客户端。仓库根目录就是应用目录。页面使用 Rust、Taffy 和 Skia，TypeScript Signals 负责根节点、布局和转场。插件使用 [MBX 2](extensions/README.md)。
+<h1 align="center">MiaoBili · Beta</h1>
+
+<p align="center">
+  基于 <a href="https://github.com/Zioywishing/lim">LIM</a> <code>template/ts-signals</code> 的 Linux 与 Android 原生客户端（Beta 预览通道）<br />
+  <a href="https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest">下载最新 Beta APK</a> ·
+  <a href="https://github.com/Zioywishing/miaoBBMusic/tree/main">切换至正式版分支 main</a> ·
+  <a href="https://github.com/Zioywishing/lim">LIM 框架仓库</a> ·
+  <a href="docs/ui-guidelines.md">UI 规范</a>
+</p>
+
+仓库根目录就是应用目录。页面使用 Rust、Taffy 和 Skia，TypeScript Signals 负责根节点、布局和转场。应用内插件使用 [MBX 2](extensions/README.md)。
+
+## 发布渠道与共存
+
+| 渠道 | 分支 | 应用名与图标 | 包名 | 签名与数据 | 下载 |
+| --- | --- | --- | --- | --- | --- |
+| **正式版** | [`main`](https://github.com/Zioywishing/miaoBBMusic/tree/main) | <img src="assets/brand/miaobbmusic-app-icon.svg" width="20" valign="middle" alt="bilimili" /> `bilimili` | `com.miaobili.lim` | 正式签名，数据独立 | [Releases](https://github.com/Zioywishing/miaoBBMusic/releases) |
+| **测试版（当前）** | [`beta`](https://github.com/Zioywishing/miaoBBMusic/tree/beta) | <img src="assets/brand/miaobbmusic-test-icon.svg" width="20" valign="middle" alt="bilimili beta" /> `bilimili beta` | `com.miaobili.lim.beta` | 独立 Beta 签名，与正式版共存隔离 | [beta-latest](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest) |
+
+## 当前 Beta 预览特性
+
+- **透明系统栏与 6 dp 顶部羽化**：非全屏页面保留透明状态栏与导航条（自适应深浅图标），内容滚入状态栏或固定顶栏下沿时通过紧致 6 dp 底色渐变平滑淡出；关注（动态）与消息页固定顶部导航。
+- **非全屏播放体验**：手机竖屏存在顶部安全区时与视频无缝纯黑融合（无安全区不额外加黑边）；非全屏播放态控制栏默认隐藏，点按显隐并在 2.4 s（直播 2.5 s）后自动淡出。
+- **四边系统手势防护**：状态栏下拉、底部导航上滑与左右侧滑返回按方向屏蔽向内滑动与边缘长按，不拦截靠边按钮点按，失焦或系统取消手势时自动回滚音量/亮度调节。
+- **横屏全屏锁屏与自动旋转**：横屏全屏左侧提供 44 × 44 dp 无边框半透明纯黑圆角方形锁屏按钮（竖屏不显示、静默切换无 Toast）；手机横屏视频支持随方向自动切全屏（带手动覆写锁与设置开关，竖屏视频不自动切横屏）。
 
 ## 从源码运行
 
@@ -15,6 +41,9 @@
 | `just check-mbx` | 验证插件包、原生服务、音频图和视频处理 |
 | `just apk` | 构建 Android ARM64 调试包 |
 | `just apk fixtures` | 构建带合成媒体、独立数据库和独立包名的测试版 |
+| `just apk beta` | 构建 R8 裁剪压缩的未签名 Beta 包（`com.miaobili.lim.beta`） |
+| `just sign-beta` | 使用本机 Beta 独立密钥签名并归档（覆写同版本可加 `--force`） |
+| `just verify-beta 文件.apk` | 检查 Beta 包签名、版本、包名与 16 KiB 对齐 |
 | `just apk release` | 构建未签名正式包 |
 | `just sign` | 使用本机正式密钥签名并归档，禁止覆盖已有版本 |
 | `just verify 文件.apk` | 检查正式包签名、版本、包名与对齐 |
@@ -22,7 +51,12 @@
 
 离屏回归默认使用封面占位图。要检查图片加载和转场，把测试图放到 `artifacts/fixtures/fixture-cover.jpg`，再运行 `just headless artifacts/home.png --data-dir artifacts/fixtures`。也可以在同一数据目录下创建 `fixture-covers/`，按文件名顺序轮用前 16 张 JPEG 或 PNG。
 
-请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。正式包与普通调试包使用相同包名，签名不同的设备请选用 `fixtures`。
+请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。
+
+## CI/CD 自动构建与发布
+
+- [build.yml](.github/workflows/build.yml)：监听 `main` / `beta` 的 push 与 PR，执行 `just check`、`just headless` 和 ARM64 R8 打包；推送 `beta` 时自动完成独立 Beta 签名验签并滚动更新 [`beta-latest`](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest)。
+- [release.yml](.github/workflows/release.yml)：推送 `vX.Y.Z` 签发正式版 GitHub Release，推送 `vX.Y.Z-beta[.N]` 签发 Beta Prerelease，也支持 Actions 页手动触发。
 
 ## 代码分工
 
@@ -32,7 +66,7 @@
 | [src/script.rs](src/script.rs)、[src/scene.rs](src/scene.rs)、[src/ui.rs](src/ui.rs) | 把 TS 层与 LIM 视口连接，在页面节点下挂载 Rust 控件。维护可复用的图片槽、滚动区域、命中测试、文本和绘制。 |
 | [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 路由、编辑和手势、播放与队列状态、异步结果校验、数据查询与写入。首页、搜索、详情、设置等具体页面主要由 Rust 绘制。 |
 | [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、标准不透明 `GLSurfaceView`、JNI、原生文本编辑、系统文件选择器、屏幕旋转、硬件视频纹理导入和 Media3。 |
-| [lim](lim) | 随库固定的 Signals 发行版与对应的 Rust 核心、绑定、插件源码。来源与本地改动见[版本说明](lim/README.md)。 |
+| [lim](lim) | 随库固定的 [LIM 框架](https://github.com/Zioywishing/lim)源码（Rust 核心、绑定与插件）。说明见 [lim/README.md](lim/README.md)。 |
 | [src/core](src/core)、[src/host](src/host)、[src/contracts](src/contracts) | 数据源、离线存储、宿主请求与 Rust 协议类型 |
 | [extensions](extensions) | MBX 运行时、SDK、打包器、示例和验证工具 |
 | [tests](tests) | 离屏截图、帧分析和设备测试 |
@@ -47,7 +81,7 @@
 
 ### 图片缓存
 
-应用共享一份 [lim-image 解码缓存](lim/README.md#解码图片缓存)，以 256 MiB 为起始预算，按需增长到 384 和 512 MiB。启动时不预分配这部分内存。Android 在前后台切换和系统内存告警时调整预算。可见封面先于屏外预取，滚动重建时允许同一来源复用上轮的原图。登录二维码独立处理。缓存只统计解码后的图片，不含播放缓冲和 GPU 纹理。
+应用共享一份 [lim-image 解码缓存](lim/README.md#缓存和分析)，以 256 MiB 为起始预算，按需增长到 384 和 512 MiB。启动时不预分配这部分内存。Android 在前后台切换和系统内存告警时调整预算。可见封面先于屏外预取，滚动重建时允许同一来源复用上轮的原图。登录二维码独立处理。缓存只统计解码后的图片，不含播放缓冲和 GPU 纹理。
 
 ## 应用插件
 
