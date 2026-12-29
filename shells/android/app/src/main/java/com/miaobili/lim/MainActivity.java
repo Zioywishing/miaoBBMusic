@@ -496,7 +496,9 @@ public final class MainActivity extends Activity {
     }
 
     private String prepareDataDirectory(boolean fixtures) {
-        if (fixtures ? !fixturePackage() : !"com.miaobili.lim".equals(getPackageName())) {
+        String pkg = getPackageName();
+        if (fixtures ? !fixturePackage()
+                : !("com.miaobili.lim".equals(pkg) || "com.miaobili.lim.beta".equals(pkg))) {
             throw new IllegalStateException("Native build variant mismatch");
         }
         File directory = new File(getFilesDir(), fixtures ? "fixtures" : "native");

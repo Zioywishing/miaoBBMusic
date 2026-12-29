@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare the private native loader and a reproducible, independently loadable MBX.
 set -euo pipefail
-case "${1:?debug, release, fixtures or mbxlab}" in debug|release|fixtures|mbxlab) variant="$1";; *) exit 2;; esac
+case "${1:?debug, release, beta, fixtures or mbxlab}" in debug|release|beta|fixtures|mbxlab) variant="$1";; *) exit 2;; esac
 sdk=$(cd -- "$(dirname -- "$0")" && pwd)
 app=$(realpath "$sdk/../../shells/android/app")
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/28.2.13676358"}

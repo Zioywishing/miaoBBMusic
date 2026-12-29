@@ -15,7 +15,9 @@ pub fn test_branding(fixture: bool) -> bool {
 }
 
 pub fn app_name(fixture: bool) -> &'static str {
-    if test_branding(fixture) {
+    if option_env!("MIAOBILI_ANDROID_VARIANT") == Some("beta") {
+        "bilimili beta"
+    } else if test_branding(fixture) {
         "bilimili test"
     } else {
         "bilimili"
