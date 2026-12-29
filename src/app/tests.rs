@@ -3069,14 +3069,29 @@ fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
     assert!(b.app.media.scrub.is_none());
     b.app.pointer_up(&mut b.engine, 200., 400.);
 
-    // Tapping the left-edge lock button (inside the 24 dp left gesture strip) still activates.
+    // Portrait fullscreen does not mount the lock button.
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.lock", _))),
+        "portrait fullscreen must not show lock button"
+    );
+
+    // Switch to landscape fullscreen: tapping the left-edge lock button (inside the
+    // 24 dp left gesture strip) still activates.
+    b.resize(844., 390., 1.);
+    b.app.set_gesture_insets(24., 24., 20., 24.);
+    b.app.media.visible = true;
+    b.draw();
     let lock_node = b
         .app
         .scene
         .actions
         .iter()
         .find_map(|(&node, act)| matches!(act, Action::Run("player.lock", _)).then_some(node))
-        .expect("fullscreen lock button must be mounted");
+        .expect("landscape fullscreen lock button must be mounted");
     let lock_rect = b
         .app
         .scene
@@ -3273,9 +3288,11 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
     b.app.player.status.volume = 0.6;
     b.app.media.brightness = 0.8;
     b.app.set_fullscreen(true);
+    b.app.toast = None;
     b.app.dispatch(&mut b.engine, run("player.lock"));
     b.draw();
     assert!(b.app.media.locked);
+    assert!(b.app.toast.is_none());
     assert!(b.app.can_auto_hide_controls());
     assert!(
         !b.app
@@ -3285,10 +3302,11 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
             .any(|a| matches!(a, Action::Run("player.toggle", _)))
     );
 
-    // Back stays in fullscreen while locked and reveals the unlock control.
+    // Back stays in fullscreen while locked and silently reveals the unlock control.
     b.app.media.visible = false;
     assert!(b.app.back(&mut b.engine));
     assert!(b.app.fullscreen() && b.app.media.locked && b.app.media.visible);
+    assert!(b.app.toast.is_none());
 
     // Video gestures are blocked while locked.
     b.app.pointer_down(&mut b.engine, 620., 200.);
@@ -3301,7 +3319,25 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
     b.app.pointer_up(&mut b.engine, 560., 200.);
     assert!(b.app.media.scrub.is_none());
 
-    // Unlock restores Back exit and controls.
+    // Unlock silently restores Back exit and controls.
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    assert!(!b.app.media.locked);
+    assert!(b.app.toast.is_none());
+
+    // Re-lock in landscape, then resize to portrait: lock clears automatically and
+    // cannot be engaged while in portrait fullscreen.
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    assert!(b.app.media.locked);
+    b.resize(390., 844., 1.);
+    b.draw();
+    assert!(!b.app.media.locked);
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.lock", _)))
+    );
     b.app.dispatch(&mut b.engine, run("player.lock"));
     assert!(!b.app.media.locked);
     assert!(b.app.back(&mut b.engine));

@@ -1409,7 +1409,6 @@ impl App {
         if self.fullscreen() {
             if self.media.locked {
                 self.media.show();
-                self.notify("屏幕已锁定，点击左侧锁图标解锁");
                 self.invalidate();
                 return true;
             }

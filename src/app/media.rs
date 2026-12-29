@@ -614,14 +614,11 @@ impl App {
             "player.pip" => self.set_pip(!self.pip),
             "player.fullscreen" => self.set_fullscreen(!self.fullscreen()),
             "player.lock" => {
-                if self.fullscreen() && !self.pip {
+                if self.fullscreen() && !self.pip && self.w > self.h {
                     self.media.locked = !self.media.locked;
                     if self.media.locked {
                         self.drawer_parent = None;
                         self.close_modal(true);
-                        self.notify("屏幕已锁定，点击左侧锁图标解锁");
-                    } else {
-                        self.notify("屏幕已解锁");
                     }
                 }
             }

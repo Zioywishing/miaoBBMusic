@@ -315,20 +315,20 @@ pub fn fade_mask(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, solid_h: f32, fade_h: 
             (vec![alpha(1.), alpha(1.)], vec![0., 1.])
         } else if solid <= 0.01 {
             (
-                vec![alpha(1.), alpha(0.76), alpha(0.36), alpha(0.08), alpha(0.)],
-                vec![0., 0.25, 0.56, 0.84, 1.],
+                vec![alpha(1.), alpha(0.70), alpha(0.26), alpha(0.04), alpha(0.)],
+                vec![0., 0.26, 0.58, 0.84, 1.],
             )
         } else {
             (
                 vec![
                     alpha(1.),
                     alpha(1.),
-                    alpha(0.78),
-                    alpha(0.36),
-                    alpha(0.08),
+                    alpha(0.70),
+                    alpha(0.26),
+                    alpha(0.04),
                     alpha(0.),
                 ],
-                vec![0., stop(0.), stop(0.28), stop(0.58), stop(0.84), 1.],
+                vec![0., stop(0.), stop(0.26), stop(0.58), stop(0.84), 1.],
             )
         };
         let gradient = Gradient::new(
@@ -357,7 +357,7 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
             .trim()
             .is_empty();
     if bar_h > 0. {
-        fade_mask(ui, 0., 0., ui.w, top + bar_h, 16., ui.p.bg);
+        fade_mask(ui, 0., 0., ui.w, top + bar_h, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, top + bar_h, Action::None);
         let safe = crate::components::window(ui, false);
         let left = (content_x - 10.).max(safe.left);
@@ -378,7 +378,8 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
             1,
         );
     } else if !stage && !idle_search && top > 0. {
-        fade_mask(ui, 0., 0., ui.w, top * 0.55, top * 0.45 + 18., ui.p.bg);
+        let fade = top.min(6.);
+        fade_mask(ui, 0., 0., ui.w, (top - fade).max(0.), fade, ui.p.bg);
         ui.hit(0., 0., ui.w, top, Action::None);
     }
     let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;

@@ -1292,6 +1292,9 @@ impl App {
         self.w = w;
         self.h = h;
         self.dpr = dpr;
+        if self.w <= self.h {
+            self.media.locked = false;
+        }
         self.return_page = None;
         self.outgoing = None;
         // A host resize can coincide with editing or split view. Keep the

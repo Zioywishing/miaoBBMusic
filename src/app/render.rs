@@ -230,13 +230,13 @@ fn screen(
         range + bottom + chrome::edge(ui.w)
     });
     if fixed_following > 0. {
-        let solid = y + fixed_following + 4.;
-        chrome::fade_mask(ui, 0., 0., ui.w, solid, 16., ui.p.bg);
+        let solid = y + fixed_following;
+        chrome::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
         social_ui::following_header(ui, x, y, w);
     } else if fixed_messages > 0. {
-        let solid = y + fixed_messages + 4.;
-        chrome::fade_mask(ui, 0., 0., ui.w, solid, 16., ui.p.bg);
+        let solid = y + fixed_messages;
+        chrome::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
         crate::library_ui::messages_header(ui, page, x, y, w);
     }

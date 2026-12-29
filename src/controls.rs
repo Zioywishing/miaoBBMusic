@@ -651,7 +651,8 @@ pub(crate) fn render(
     }
     let reduced =
         ui.scene.reduced || props["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
-    let locked = fullscreen && !pip && props["screenLocked"] == true;
+    let landscape = w > h;
+    let locked = fullscreen && !pip && landscape && props["screenLocked"] == true;
     let boost = !locked && props["boostActive"] == true && !status.live;
     if locked {
         let _ = overlay_fade(ui, "player.overlay.header", false, reduced);
@@ -724,7 +725,7 @@ pub(crate) fn render(
             } else {
                 stage.vod_bar(ui, reduced);
             }
-            if fullscreen && !pip && !boost && !drawer_open {
+            if fullscreen && !pip && landscape && !boost && !drawer_open {
                 stage.lock_button(ui, false);
             }
         });
@@ -734,23 +735,25 @@ pub(crate) fn render(
 impl Stage<'_> {
     fn lock_button(&self, ui: &mut Ui<'_>, locked: bool) {
         let [x, y, w, h] = self.rect;
-        if !self.fullscreen || self.pip || w < 160. || h < 140. {
+        if !self.fullscreen || self.pip || w <= h || w < 160. || h < 140. {
             return;
         }
         let safe_left = self.props["safeLeft"].as_f64().unwrap_or(0.) as f32;
         let d = 44.;
+        let r = 12.;
         let bx = x + safe_left.max(16.);
         let min_y = y + 56.;
         let max_y = (y + h - 104.).max(min_y);
         let by = (y + (h - d) * 0.5).clamp(min_y, max_y);
         let bounds = [bx, by, d, d];
-        shadow(ui, bounds, d / 2., &[(4., 16., alpha(Color::BLACK, 0.34))]);
+        shadow(ui, bounds, r, &[(4., 16., alpha(Color::BLACK, 0.34))]);
         let (bg, border, fg) = if locked {
             (alpha(PANEL, 0.86), 0.24, CTA)
         } else {
             (alpha(BASE, 0.58), 0.16, INK)
         };
-        capsule(ui, bounds, bg, border);
+        ui.rect(bx, by, d, d, r, bg);
+        ui.border(bx, by, d, d, r, alpha(Color::WHITE, border));
         ui.icon(
             if locked { "lock" } else { "unlock" },
             bx + (d - 18.) / 2.,

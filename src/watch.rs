@@ -1002,13 +1002,14 @@ impl Watch<'_> {
             (end + 24.).max(y + room - foot)
         });
         if wide && safe_top > 0. {
+            let fade = safe_top.min(6.);
             crate::chrome::fade_mask(
                 ui,
                 layout.left,
                 0.,
                 width,
-                safe_top * 0.55,
-                safe_top * 0.45,
+                (safe_top - fade).max(0.),
+                fade,
                 ui.p.bg,
             );
             ui.hit(layout.left, 0., width, safe_top, Action::None);
