@@ -38,7 +38,11 @@ use crate::{
     app::{App, LaunchOptions, MiaoBiliHostApp, vendor_keys},
     image_view::ImageRole,
     images::AvifDecoder,
-    platform::{AndroidBridgePlatform, AndroidMediaSnapshot, PlatformCommand, PlatformEvent},
+    platform::{
+        AndroidBridgePlatform, AndroidMediaSnapshot, InstallApkStatus, PlatformCommand,
+        PlatformEvent,
+    },
+    updater::BuildInfo,
 };
 use miaobb_native_core::infrastructure::image_variants::ImageTier;
 
@@ -795,6 +799,14 @@ fn serialize_commands(commands: Vec<PlatformCommand>) -> (String, Vec<Vec<u8>>) 
                 "path": source_path.to_string_lossy(),
                 "name": display_name,
             }),
+            PlatformCommand::InstallApk {
+                request_id,
+                apk_path,
+            } => json!({
+                "op": "installApk",
+                "id": request_id,
+                "path": apk_path.to_string_lossy(),
+            }),
             PlatformCommand::ExtensionCommand {
                 seq,
                 method,
@@ -1064,6 +1076,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
     data_dir: JString,
     fixtures: jboolean,
     trace_frames: jboolean,
+    package_name: JString,
+    version_name: JString,
+    version_code: jlong,
+    debuggable: jboolean,
     bridge: JObject,
 ) {
     entry(env, |env| {
@@ -1073,6 +1089,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
             "Native build variant mismatch"
         );
         let dir = PathBuf::from(String::from(env.get_string(&data_dir)?));
+        let pkg = jstring_opt(env, &package_name)?.unwrap_or_default();
+        let ver_name = jstring_opt(env, &version_name)?.unwrap_or_default();
+        let ver_code = version_code.max(0) as u64;
+        let is_debuggable = debuggable != 0;
         ensure!(!bridge.is_null(), "LimHostBridge must not be null");
         let vm = Arc::new(env.get_java_vm()?);
         let bridge_ref = env.new_global_ref(&bridge)?;
@@ -1097,6 +1117,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
             raster_color_type: None,
             renderer_is_gpu: true,
             avif_decoder,
+            build_info: BuildInfo::android(&pkg, &ver_name, ver_code, is_debuggable),
         };
         let host_app = MiaoBiliHostApp::new(options, Box::new(AndroidBridgePlatform::new()));
         // use_offscreen_fallback = false avoids GLSurfaceView unconditional eglSwapBuffers()
@@ -1983,6 +2004,41 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDocumentResult(
             let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
             let _ = app
                 .push_platform_event(engine, PlatformEvent::DocumentResult { request_id, result });
+            flush_commands(env, state, false, false)?;
+            Ok(pack_status(state))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInstallApkResult(
+    env: JNIEnv,
+    _: JClass,
+    request_id: jlong,
+    status: jint,
+    message_or_null: JString,
+) -> jlong {
+    entry(env, |env| {
+        let status = match status {
+            0 => InstallApkStatus::Launched,
+            1 => InstallApkStatus::NeedsPermission,
+            2 => InstallApkStatus::Cancelled,
+            _ => InstallApkStatus::Failed,
+        };
+        let message = jstring_opt(env, &message_or_null)?;
+        with_host(|state| {
+            if !state.driver.driver().is_initialized() {
+                return Ok(0);
+            }
+            let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
+            let _ = app.push_platform_event(
+                engine,
+                PlatformEvent::InstallApkResult {
+                    request_id: request_id.max(0) as u64,
+                    status,
+                    message,
+                },
+            );
             flush_commands(env, state, false, false)?;
             Ok(pack_status(state))
         })

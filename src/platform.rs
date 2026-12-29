@@ -95,6 +95,10 @@ pub enum PlatformCommand {
         source_path: PathBuf,
         display_name: String,
     },
+    InstallApk {
+        request_id: u64,
+        apk_path: PathBuf,
+    },
 
     MediaOpen {
         epoch: u64,
@@ -211,12 +215,30 @@ pub enum PlatformCommand {
     },
 }
 
+/// Asynchronous outcome of an Android in-app APK installation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallApkStatus {
+    /// System installer confirmation UI was launched.
+    Launched,
+    /// Unknown-sources permission is missing; system settings screen was opened.
+    NeedsPermission,
+    /// User cancelled the system installer confirmation.
+    Cancelled,
+    /// Pre-check or system PackageInstaller failed.
+    Failed,
+}
+
 /// Host-to-engine asynchronous inbound events (see `INTERFACE_CONTRACT.md` §1.3).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlatformEvent {
     DocumentResult {
         request_id: i64,
         result: Result<Option<PathBuf>, String>,
+    },
+    InstallApkResult {
+        request_id: u64,
+        status: InstallApkStatus,
+        message: Option<String>,
     },
     MediaSnapshot(AndroidMediaSnapshot),
     MediaSessionAction {
@@ -267,14 +289,20 @@ pub enum ExtensionOutcome {
 pub fn validate_external_url(url: &str) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or_default();
+    let allowed_bilibili =
+        matches!(host, "bilibili.com" | "b23.tv" | "www.b23.tv") || host.ends_with(".bilibili.com");
+    let allowed_release = host == "github.com"
+        && (parsed.path() == "/Zioywishing/miaoBBMusic/releases"
+            || parsed
+                .path()
+                .starts_with("/Zioywishing/miaoBBMusic/releases/"));
     if parsed.scheme() != "https"
-        || !(matches!(host, "bilibili.com" | "b23.tv" | "www.b23.tv")
-            || host.ends_with(".bilibili.com"))
+        || !(allowed_bilibili || allowed_release)
         || parsed.port().is_some()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
-        return Err("仅支持 B 站 HTTPS 链接".into());
+        return Err("仅支持 B 站或官方发布页 HTTPS 链接".into());
     }
     Ok(parsed.into())
 }
@@ -330,6 +358,11 @@ pub trait PlatformBridge {
         _display_name: &str,
     ) -> Result<(), String> {
         Err("当前平台不支持系统文件保存器".into())
+    }
+
+    /// Requests installing a verified local APK package (Android in-app update).
+    fn install_apk(&mut self, _request_id: u64, _apk_path: &Path) -> Result<(), String> {
+        Err("当前平台不支持应用内安装".into())
     }
 
     /// Enqueues an outbound asynchronous platform command (used by Android bridge).
@@ -627,6 +660,14 @@ impl PlatformBridge for AndroidBridgePlatform {
         Ok(())
     }
 
+    fn install_apk(&mut self, request_id: u64, apk_path: &Path) -> Result<(), String> {
+        self.outbox.push(PlatformCommand::InstallApk {
+            request_id,
+            apk_path: apk_path.to_path_buf(),
+        });
+        Ok(())
+    }
+
     fn push_command(&mut self, command: PlatformCommand) {
         self.outbox.push(command);
     }
@@ -642,15 +683,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn url_validation_permits_only_bilibili_https() {
+    fn url_validation_permits_only_bilibili_and_official_releases_https() {
         assert!(validate_external_url("https://www.bilibili.com/video/BV1xx411c7mD").is_ok());
         assert!(validate_external_url("https://b23.tv/abc123").is_ok());
         assert!(validate_external_url("https://live.bilibili.com/123").is_ok());
+        assert!(
+            validate_external_url("https://github.com/Zioywishing/miaoBBMusic/releases").is_ok()
+        );
+        assert!(
+            validate_external_url(
+                "https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3"
+            )
+            .is_ok()
+        );
         for bad in [
             "http://www.bilibili.com/video/BV1",
             "https://evil.example.com/bilibili.com",
             "https://user:pass@www.bilibili.com/",
             "https://www.bilibili.com:8443/",
+            "https://github.com/other/repo/releases/tag/v1.0.0",
+            "https://github.com/Zioywishing/miaoBBMusic/releases/../issues",
+            "https://github.com/Zioywishing/miaoBBMusic/issues/1",
             "javascript:alert(1)",
         ] {
             assert!(validate_external_url(bad).is_err(), "{bad}");

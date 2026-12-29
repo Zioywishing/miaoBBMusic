@@ -218,6 +218,7 @@ pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
         Some(Modal::Confirm(_, _)) => "confirm".into(),
         Some(Modal::Menu(_, _)) => "menu".into(),
         Some(Modal::Drawer(s)) => format!("drawer.{s}"),
+        Some(Modal::Update(_)) => "update".into(),
         None => String::new(),
     };
     let scroll: serde_json::Map<_, _> = app

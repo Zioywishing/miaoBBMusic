@@ -305,6 +305,7 @@ pub(super) enum Modal {
     Confirm(String, Action),
     Menu(Vec<Button>, (f32, f32)),
     Drawer(String),
+    Update(update::UpdateDialog),
 }
 impl Modal {
     pub(super) fn split(&self, full: bool, w: f32, live: bool) -> bool {
@@ -329,6 +330,9 @@ pub(super) enum Event {
     Portal(u64, crate::model::Result<Value>),
     Unread(u64, crate::model::Result<Value>),
     Suggested(u64, String, Value),
+    UpdateChecked(u64, Result<crate::updater::CheckOutcome, String>),
+    UpdateProgress(u64, u64, u64),
+    UpdateDownloaded(u64, Result<PathBuf, String>),
     #[cfg(target_os = "android")]
     ScreenshotSaved(PathBuf, crate::model::Result<()>),
 }
@@ -957,6 +961,11 @@ impl App {
                 self.screen.route.params["_suggestions"] = v;
                 self.invalidate();
             }
+            Event::UpdateChecked(id, result) => self.handle_update_checked(id, result),
+            Event::UpdateProgress(id, downloaded, total) => {
+                self.handle_update_progress(id, downloaded, total)
+            }
+            Event::UpdateDownloaded(id, result) => self.handle_update_downloaded(id, result),
             Event::Mutated(id, method, result) => {
                 let prev = self.mutation.take();
                 self.invalidate();
@@ -1627,7 +1636,7 @@ impl App {
         self.live_chat.reconnect(&self.host, self.runtime.handle());
         true
     }
-    fn open_prompt(&mut self, modal: Modal) {
+    pub(super) fn open_prompt(&mut self, modal: Modal) {
         if let Some(Modal::Drawer(section)) = &self.modal {
             let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());
             self.drawer_parent = Some((section.clone(), positions));
@@ -1656,6 +1665,9 @@ impl App {
             }
             return;
         };
+        if matches!(old, Modal::Update(_)) {
+            self.updater.abort_download();
+        }
         if let Some((section, offsets)) = self.drawer_parent.take()
             && self.media.playing()
         {
@@ -1829,6 +1841,10 @@ impl App {
                 }
                 "ui.dismiss" => self.dismiss(),
                 "ui.submit" => self.submit(engine),
+                "ui.update.check" => self.check_update(),
+                "ui.update.start" => self.start_update_action(),
+                "ui.update.browser" => self.open_update_in_browser(),
+                "ui.update.cancel" => self.close_modal(true),
                 "ui.focus" => self.focus_search(),
                 "ui.cancelSearch" => {
                     self.blur();
