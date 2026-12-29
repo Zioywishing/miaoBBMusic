@@ -747,13 +747,12 @@ impl Stage<'_> {
         let by = (y + (h - d) * 0.5).clamp(min_y, max_y);
         let bounds = [bx, by, d, d];
         shadow(ui, bounds, r, &[(4., 16., alpha(Color::BLACK, 0.34))]);
-        let (bg, border, fg) = if locked {
-            (alpha(PANEL, 0.86), 0.24, CTA)
+        let (bg, fg) = if locked {
+            (alpha(Color::BLACK, 0.68), CTA)
         } else {
-            (alpha(BASE, 0.58), 0.16, INK)
+            (alpha(Color::BLACK, 0.52), INK)
         };
         ui.rect(bx, by, d, d, r, bg);
-        ui.border(bx, by, d, d, r, alpha(Color::WHITE, border));
         ui.icon(
             if locked { "lock" } else { "unlock" },
             bx + (d - 18.) / 2.,
