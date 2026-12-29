@@ -1323,8 +1323,9 @@ impl App {
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
-            if let Some((rect, img, card)) = self.scene.visible_media(engine, id, viewport) {
-                let mut hero = card;
+            if let Some(hit) = self.scene.visible_media(engine, id, viewport) {
+                let anchor = hit.anchor;
+                let mut hero = hit.card;
                 hero.action = Action::Play {
                     video_id: id.into(),
                     part_id: String::new(),
@@ -1335,12 +1336,12 @@ impl App {
                 std::rc::Rc::make_mut(&mut new.page)
                     .blocks
                     .push(Block::Hero(hero));
-                if changes_view && let Some(img) = img {
+                if changes_view && let Some(img) = hit.image {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
                         |((mut page, _), (palette, _))| {
                             let c = page.canvas();
                             c.scale((self.dpr, self.dpr));
-                            c.draw_rect(rect, &crate::scene::fill(palette.bg));
+                            anchor.erase(c, palette.bg, self.dpr);
                             page.image_snapshot()
                         },
                     );
@@ -1352,13 +1353,20 @@ impl App {
                     {
                         self.return_page = Some(cover::ReturnPage {
                             page: std::rc::Rc::downgrade(&self.screen.page),
-                            anchor: rect,
+                            anchor,
                             image: image.clone(),
                             background: p.bg,
                         });
                     }
-                    self.media
-                        .expand(id.to_owned(), rect, img, false, false, snapshot)
+                    self.media.expand(
+                        id.to_owned(),
+                        anchor,
+                        img,
+                        media::CoverSource::Card {
+                            scale: hit.scale,
+                            snapshot,
+                        },
+                    )
                 }
             }
         }
@@ -1442,7 +1450,24 @@ impl App {
         let Some(prev) = self.stack.pop() else {
             return false;
         };
-        let changes_view = self.begin_change(&prev.route);
+        // Only a pop back to the origin of this exact cover can reverse.
+        // Other interruptions still go through the normal navigation veto.
+        let id = s(&self.screen.route.params["videoId"]).to_owned();
+        let reversing = !self.reduced
+            && !prev.stale
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|(route, _)| *route == prev.route)
+            && matches!(&self.media.transition,
+                Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
+                    if key == &id);
+        let resume = if reversing && let Some(animation) = self.animation.as_mut() {
+            animation.interrupt_cover(engine, &mut self.scene)
+        } else {
+            None
+        };
+        let changes_view = self.begin_change(&prev.route) || resume.is_some();
         if self.screen.route.name == "image" {
             let anchor = self.scene.thumbnail_bounds(
                 engine,
@@ -1459,7 +1484,6 @@ impl App {
         let stop = on_stage && self.settings["enableMiniPlayer"] == false;
         let live =
             on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
-        let id = s(&self.screen.route.params["videoId"]).to_owned();
         // A detail page can have a poster before autoplay, with autoplay
         // disabled, or while a different part is playing in the mini bar.
         let cover = if changes_view
@@ -1468,16 +1492,15 @@ impl App {
         {
             let viewport = self.page_viewport();
             let hero = self.scene.visible_media(engine, &id, viewport);
-            let poster = hero
-                .as_ref()
-                .and_then(|x| x.1.clone())
-                .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten());
-            hero.map(|x| x.0)
-                .or_else(|| {
-                    self.media
-                        .stage
-                        .map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h))
-                })
+            let poster = if resume.is_some() {
+                self.media.poster.clone()
+            } else {
+                hero.as_ref()
+                    .and_then(|hit| hit.image.clone())
+                    .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten())
+            };
+            hero.map(|hit| hit.anchor)
+                .or_else(|| self.media.stage.map(CoverAnchor::stage))
                 .zip(poster)
         } else {
             None
@@ -1492,8 +1515,9 @@ impl App {
         if stop {
             self.stop_media()
         }
-        if let Some((rect, img)) = cover {
-            self.media.expand(id, rect, img, true, live, None);
+        if let Some((anchor, img)) = cover {
+            self.media
+                .expand(id, anchor, img, media::CoverSource::Stage { live, resume });
         } else {
             self.return_page = None;
         }

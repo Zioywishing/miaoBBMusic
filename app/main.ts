@@ -211,7 +211,16 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       const shape = computed<NodeShape>(() => {
         const hole = hidden();
         if (!hole) return { kind: 'SelfBox' };
-        const [x, y, width, height] = hole;
+        const [x, y, width, height] = hole.rect;
+        // Cover a full physical pixel of antialiasing on the page copy
+        // only. The moving shape keeps the measured radius and bounds.
+        const bleed = hole.radius > 0 ? ui.pixelSize() : 0;
+        const rect = {
+          x: x - bleed,
+          y: y - bleed,
+          width: width + 2 * bleed,
+          height: height + 2 * bleed,
+        };
         // Mask just the static endpoint without altering any native child
         // or permanently cutting a hole in the fallback page picture.
         return {
@@ -219,7 +228,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
           fillType: 'evenOdd',
           commands: [
             { op: 'addRect', rect: { x: 0, y: 0, width: ui.width(), height: ui.height() } },
-            { op: 'addRect', rect: { x, y, width, height } },
+            hole.radius > 0
+              ? { op: 'addRRect', rect, radius: hole.radius + bleed }
+              : { op: 'addRect', rect },
           ],
         };
       });

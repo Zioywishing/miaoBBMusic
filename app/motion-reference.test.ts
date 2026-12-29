@@ -32,10 +32,19 @@ const expand = {
   kind: 'cover-in',
   key: 'BV1FIXTURE001',
   from: card,
+  fromRadius: 16,
+  toRadius: 0,
   to: entry,
   image: [640, 360],
 } as const;
-const shrink = { ...expand, kind: 'cover-out', from: entry, to: card } as const;
+const shrink = {
+  ...expand,
+  kind: 'cover-out',
+  from: entry,
+  to: card,
+  fromRadius: 0,
+  toRadius: 16,
+} as const;
 const off = { kind: 'none' } as const;
 
 function seek(ui: Shell, page: ShellState, move: Omit<Transition, 'elapsedMs'>, ms: number) {
@@ -238,15 +247,15 @@ describe('recorded page and media motion', () => {
         expect(m.outgoingFrameAlpha).toBeCloseTo(reverse ? leaving : 1, 6);
         expect(m).toMatchObject({
           clip: [0, 57, 1138, 654],
-          radius: 12,
           alpha: 1,
           incomingDx: 0,
           outgoingDx: 0,
         });
         box(m.rect, reverse ? close : open);
         box(m.image, reverse ? close : open);
-        expect(ui.hiddenSource()).toEqual(move.from);
-        expect(ui.hiddenTarget()).toEqual(move.to);
+        expect(m.radius).toBeCloseTo((16 * (entry[2] - m.rect![2])) / (entry[2] - card[2]), 5);
+        expect(ui.hiddenSource()).toEqual({ rect: move.from, radius: move.fromRadius });
+        expect(ui.hiddenTarget()).toEqual({ rect: move.to, radius: move.toRadius });
         expect(ui.frame()).toBe(frame);
       }
       seek(ui, target, move, 320);
@@ -307,7 +316,7 @@ describe('recorded page and media motion', () => {
     const ui = createShell(list, true);
     const open = seek(ui, watch, { ...expand, from, to }, 80);
     box(open.rect, [3.2985, 180.7125, 326.3865, 183.5924]);
-    expect(open.radius).toBe(0);
+    expect(open.radius).toBeCloseTo((16 * (390 - 326.3865)) / 270, 4);
     const enter = { kind: 'fullscreen-in', from: stage, to: screen } as const;
     const exit = { kind: 'fullscreen-out', from: screen, to: stage } as const;
     for (const [move, target, samples] of [
@@ -343,7 +352,7 @@ describe('recorded page and media motion', () => {
     }
     const close = seek(ui, list, { ...shrink, from: to, to: from }, 80);
     box(close.rect, [10.7015, 347.975, 183.6136, 103.2826]);
-    expect(close.radius).toBe(8);
+    expect(close.radius).toBeCloseTo((16 * (390 - 183.6136)) / 270, 4);
   });
 
   test('1138×711 fullscreen interpolates all four stage lengths at 1/64px precision', () => {
@@ -369,27 +378,27 @@ describe('Vue mediaTransition.ts visibility and cancellation', () => {
     // Geometry alone uses the 37 sampled keyframes.
     const fade = seek(ui, detail, arrive, 80);
     expect(fade.alpha).toBeCloseTo(0.78378427, 5);
-    expect(fade.radius).toBe(12);
-    expect(ui.hiddenSource()).toEqual(card);
-    expect(ui.hiddenTarget()).toBeNull();
+    expect(fade.radius).toBeCloseTo((16 * (wide[2] - fade.rect![2])) / (wide[2] - card[2]), 5);
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
+    expect(ui.hiddenTarget()).toEqual({ rect: wide, radius: 0 });
     const start = seek(ui, search, leave, 0);
     box(start.image, [56, 113, 768, 432]);
     expect(start.alpha).toBe(0);
-    expect(ui.hiddenSource()).toBeNull();
-    expect(ui.hiddenTarget()).toEqual(card);
+    expect(ui.hiddenSource()).toEqual({ rect: wide, radius: 0 });
+    expect(ui.hiddenTarget()).toEqual({ rect: card, radius: 16 });
     expect(seek(ui, search, leave, 20).alpha).toBeCloseTo(0.88165478, 5);
     expect(seek(ui, search, leave, 40).alpha).toBe(1);
     const player = createShell(tablet('player'), true);
     const contained = seek(player, search, { ...shrink, from: wide }, 0);
     box(contained.image, [56, 113, 768, 432]);
-    expect(player.hiddenSource()).toBeNull();
+    expect(player.hiddenSource()).toEqual({ rect: wide, radius: 0 });
     expect(contained.alpha).toBe(0);
   });
 
   test('the native rapid-navigation veto clears both masks and leaves the next page usable', () => {
     const ui = createShell(search, true);
     seek(ui, detail, expand, 40);
-    expect(ui.hiddenSource()).toEqual(card);
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
     seek(ui, search, off, 55);
     settled(ui);
     seek(ui, tablet('home'), off, 170);

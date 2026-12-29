@@ -1,13 +1,22 @@
 use super::*;
+pub(super) enum CoverSource {
+    Card {
+        scale: f32,
+        snapshot: Option<sk::Image>,
+    },
+    Stage {
+        live: bool,
+        resume: Option<Value>,
+    },
+}
+
 pub(super) enum Transition {
     Cover {
         key: String,
-        from: Rect,
+        from: CoverAnchor,
         img: sk::Image,
-        reverse: bool,
-        from_live: bool,
+        source: CoverSource,
         start: Instant,
-        snapshot: Option<sk::Image>,
     },
     Full {
         from: [f32; 4],
@@ -108,24 +117,14 @@ impl Media {
         self.last = crate::motion::now();
         self.visible = true
     }
-    pub fn expand(
-        &mut self,
-        key: String,
-        from: Rect,
-        img: sk::Image,
-        reverse: bool,
-        from_live: bool,
-        snapshot: Option<sk::Image>,
-    ) {
+    pub fn expand(&mut self, key: String, from: CoverAnchor, img: sk::Image, source: CoverSource) {
         self.poster = Some(img.clone());
         self.transition = Some(Transition::Cover {
             key,
             from,
             img,
-            reverse,
-            from_live,
+            source,
             start: crate::motion::now(),
-            snapshot,
         })
     }
     pub fn same(&self, a: &Action) -> bool {
@@ -242,7 +241,10 @@ impl App {
             self.media.frame = None;
             if !matches!(
                 self.media.transition,
-                Some(Transition::Cover { reverse: false, .. })
+                Some(Transition::Cover {
+                    source: CoverSource::Card { .. },
+                    ..
+                })
             ) {
                 self.media.poster = None
             }
@@ -469,7 +471,13 @@ impl App {
                 Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
             };
             if crate::motion::elapsed(&start) >= Duration::from_secs_f32(crate::motion::SPATIAL) {
-                if matches!(t, Transition::Cover { reverse: true, .. }) {
+                if matches!(
+                    t,
+                    Transition::Cover {
+                        source: CoverSource::Stage { .. },
+                        ..
+                    }
+                ) {
                     self.return_page = None;
                 }
                 self.media.transition = None;
