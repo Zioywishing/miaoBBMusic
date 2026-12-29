@@ -585,7 +585,7 @@ impl ApplicationHandler<WinitWake> for WinitHostRunner {
 #[derive(PartialEq)]
 enum ActivePointer {
     Mouse,
-    Touch(u64),
+    Touch(std::collections::HashSet<u64>),
 }
 
 #[derive(PartialEq)]
@@ -1175,7 +1175,7 @@ impl WinitView {
             }
             WindowEvent::MouseInput {
                 state,
-                button: MouseButton::Left,
+                button: button @ (MouseButton::Left | MouseButton::Right),
                 ..
             } => {
                 let Some(position) = self.cursor else {
@@ -1183,7 +1183,9 @@ impl WinitView {
                 };
                 match state {
                     ElementState::Pressed if self.pointer.is_none() => {
-                        if let Some(drag) = self.pip_drag() {
+                        if button == MouseButton::Left
+                            && let Some(drag) = self.pip_drag()
+                        {
                             let result = match drag {
                                 PipDrag::Move => self.window.drag_window(),
                                 PipDrag::Resize(direction) => {
@@ -1196,7 +1198,11 @@ impl WinitView {
                             return Ok(());
                         }
                         self.pointer = Some(ActivePointer::Mouse);
-                        self.mouse_buttons = pointer_buttons::PRIMARY;
+                        self.mouse_buttons = if button == MouseButton::Right {
+                            pointer_buttons::SECONDARY
+                        } else {
+                            pointer_buttons::PRIMARY
+                        };
                         let datum = PointerData::new(
                             now_ns,
                             1,
@@ -1262,24 +1268,36 @@ impl WinitView {
                 request_redraw = res.needs_redraw;
             }
             WindowEvent::Touch(touch) => {
-                let id = Some(ActivePointer::Touch(touch.id));
+                // Forward every contact. The app chooses single-contact routing
+                // or the gallery arena, while emulated mouse events stay gated.
+                if self.pointer.is_none() && touch.phase == TouchPhase::Started {
+                    self.pointer = Some(ActivePointer::Touch(Default::default()));
+                }
+                let Some(ActivePointer::Touch(ids)) = self.pointer.as_mut() else {
+                    return Ok(());
+                };
                 let (phase, buttons) = match touch.phase {
-                    TouchPhase::Started if self.pointer.is_none() => {
+                    TouchPhase::Started if ids.insert(touch.id) => {
                         self.cursor = None;
-                        self.pointer = id;
                         (PointerPhase::Down, pointer_buttons::PRIMARY)
                     }
-                    _ if self.pointer != id => return Ok(()),
+                    _ if !ids.contains(&touch.id) => return Ok(()),
                     TouchPhase::Moved => (PointerPhase::Move, pointer_buttons::PRIMARY),
-                    TouchPhase::Ended => {
-                        self.pointer = None;
-                        (PointerPhase::Up, 0)
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        ids.remove(&touch.id);
+                        if ids.is_empty() {
+                            self.pointer = None;
+                        }
+                        (
+                            if touch.phase == TouchPhase::Ended {
+                                PointerPhase::Up
+                            } else {
+                                PointerPhase::Cancel
+                            },
+                            0,
+                        )
                     }
-                    TouchPhase::Cancelled => {
-                        self.pointer = None;
-                        (PointerPhase::Cancel, 0)
-                    }
-                    TouchPhase::Started => return Ok(()),
+                    _ => return Ok(()),
                 };
                 let datum = PointerData::new(
                     now_ns,

@@ -1014,6 +1014,11 @@ impl Watch<'_> {
             );
             ui.hit(layout.left, 0., width, safe_top, Action::None);
         }
+        if active == "queue" {
+            ui.scene.reveal_episode(ui.engine, id, safe_top + 52.);
+        } else {
+            ui.scene.watch.inline_episode.reset();
+        }
         if let Some(target_y) = subtitle_scroll {
             let reduced = ui.scene.reduced || ui.settings["reducedMotion"] == true;
             ui.scene.scroll(ui.engine, id, |state| {
@@ -2733,14 +2738,32 @@ impl Watch<'_> {
                 if ui.hovered(left - 8., y, w - pad * 2. + 16., 83.5) {
                     ui.rect(left - 8., y, w - pad * 2. + 16., 83.5, 10., p.soft);
                 }
-                ui.cover(&card, left, top, 120., 67.5, 12.);
-                ui.border(left - 1., top - 1., 122., 69.5, 13., p.line.with_a(20));
                 let bw = advance(ui, &card.badge, 11., false) + 11.2;
                 let bh = 11. * 1.3 + 2.56;
-                let bx = left + 120. - 4.8 - bw;
-                let by = top + 67.5 - 4.8 - bh;
-                ui.rect(bx, by, bw, bh, 5., Color::from_argb(199, 14, 15, 18));
-                ui.center(&card.badge, bx, by, bw, bh, 11., false, Color::WHITE);
+                let mut text =
+                    crate::ui::paragraph(&ui.fonts, &card.badge, 11., false, Color::WHITE, 1, true);
+                let right = crate::scene::CoverBadge::new(
+                    (bw, bh),
+                    (4.8, 4.8),
+                    5.,
+                    Color::from_argb(199, 14, 15, 18),
+                    |canvas| {
+                        if let Ok(pic) = text.layout_and_record(bw.ceil()) {
+                            canvas.translate((0., (bh - text.paragraph().height()) * 0.5));
+                            canvas.draw_picture(&pic, None, None);
+                        }
+                    },
+                );
+                ui.decorated_cover(
+                    &card,
+                    Rect::from_xywh(left, top, 120., 67.5),
+                    12.,
+                    crate::scene::CoverDecor {
+                        right,
+                        border: p.line.with_a(20),
+                        ..Default::default()
+                    },
+                );
                 paint_lines(ui, &title, text_x, top, text_w, 13. * 1.42);
                 let inset = if large { 4. } else { 2.4 };
                 let meta_y = top + title_h + 4.48;
@@ -3462,7 +3485,11 @@ fn episode_id(ep: &Value) -> String {
 impl Watch<'_> {
     fn current_episode(&self, ep: &Value) -> bool {
         let id = n(&self.detail["pgc"]["epId"]);
-        (id > 0 && id == n(&ep["epId"])) || episode_id(ep) == s(&self.extra["videoId"])
+        if id > 0 && n(&ep["epId"]) > 0 {
+            return id == n(&ep["epId"]);
+        }
+        let vid = s(&self.extra["videoId"]);
+        !vid.is_empty() && (episode_id(ep) == vid || ep["videoId"] == vid)
     }
 
     fn queue_panel(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
@@ -3506,7 +3533,16 @@ impl Watch<'_> {
                 items.len().to_string(),
             ));
         }
-        let active = selected(&tabs, s(&ui.route.params["watchQueue"]));
+        let preferred = s(&ui.route.params["watchQueue"]);
+        let active = if tabs.iter().any(|tab| tab.id == preferred) {
+            preferred
+        } else if self.season {
+            "season"
+        } else if self.parts.len() > 1 {
+            "parts"
+        } else {
+            selected(&tabs, preferred)
+        };
         let progress = format!(
             "{}/{}",
             queue["currentIndex"].as_i64().unwrap_or(-1) + 1,
@@ -3653,7 +3689,9 @@ impl Watch<'_> {
                         queue_action("queue.play", item, i),
                     ),
                     _ => {
-                        let same = item["id"] == self.extra["partId"];
+                        let current = &self.extra["partId"];
+                        let same = (!s(current).is_empty() && item["id"] == *current)
+                            || (n(current) > 0 && n(&item["id"]) == n(current));
                         let params = json!({"partId":item["id"],"partNumber":null,"startMs":0,"summaryClosed":false});
                         (same, detail_change(ui.route, params))
                     }
@@ -3675,6 +3713,18 @@ impl Watch<'_> {
                         }
                     }
                 };
+                if on && active != "chapters" && query.is_empty() {
+                    ui.scene.watch.inline_episode.mark(
+                        (
+                            active,
+                            s(&self.extra["videoId"]),
+                            n(&self.extra["partId"]),
+                            i,
+                        ),
+                        y,
+                        h,
+                    );
+                }
                 let hover = ui.hovered(x, y, w, h);
                 if on || hover {
                     ui.rect(x, y, w, h, 10., p.soft);
@@ -3855,7 +3905,10 @@ impl Watch<'_> {
         let section = self
             .sections
             .iter()
-            .find(|section| section["sectionId"] == ui.route.params["watchSection"])
+            .find(|section| {
+                !ui.route.params["watchSection"].is_null()
+                    && section["sectionId"] == ui.route.params["watchSection"]
+            })
             .or_else(|| {
                 self.sections.iter().find(|section| {
                     rows(&section["episodes"])
@@ -4571,31 +4624,7 @@ impl Watch<'_> {
             }
         }
         y += height;
-        let pictures = rows(&item["pictures"]);
-        if !pictures.is_empty() {
-            y += 7.2;
-            let size = 84_f32.min(width);
-            let mut offset = 0.;
-            for url in pictures.iter().filter_map(Value::as_str) {
-                if offset + size > width {
-                    offset = 0.;
-                    y += size + 7.2;
-                }
-                if band.visible(ui, y, size) {
-                    ui.image(url, left + offset, y, size, size, 8.);
-                    ui.border(left + offset, y, size, size, 8., p.line.with_a(20));
-                    ui.hit(
-                        left + offset,
-                        y,
-                        size,
-                        size,
-                        Action::Go(Route::new("image", json!({"url":url,"caption":name}))),
-                    );
-                }
-                offset += size + 7.2;
-            }
-            y += size;
-        }
+        y += crate::social_ui::comment_pictures(ui, item, left, y, width, band.before);
         if item["upLiked"] == true {
             y += 5.6;
             if band.visible(ui, y, 19.392) {

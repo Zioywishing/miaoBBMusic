@@ -305,6 +305,7 @@ pub(super) enum Modal {
     Confirm(String, Action),
     Menu(Vec<Button>, (f32, f32)),
     Drawer(String),
+    Update(update::UpdateDialog),
 }
 impl Modal {
     pub(super) fn split(&self, full: bool, w: f32, live: bool) -> bool {
@@ -329,6 +330,9 @@ pub(super) enum Event {
     Portal(u64, crate::model::Result<Value>),
     Unread(u64, crate::model::Result<Value>),
     Suggested(u64, String, Value),
+    UpdateChecked(u64, Result<crate::updater::CheckOutcome, String>),
+    UpdateProgress(u64, u64, u64),
+    UpdateDownloaded(u64, Result<PathBuf, String>),
     #[cfg(target_os = "android")]
     ScreenshotSaved(PathBuf, crate::model::Result<()>),
 }
@@ -957,6 +961,11 @@ impl App {
                 self.screen.route.params["_suggestions"] = v;
                 self.invalidate();
             }
+            Event::UpdateChecked(id, result) => self.handle_update_checked(id, result),
+            Event::UpdateProgress(id, downloaded, total) => {
+                self.handle_update_progress(id, downloaded, total)
+            }
+            Event::UpdateDownloaded(id, result) => self.handle_update_downloaded(id, result),
             Event::Mutated(id, method, result) => {
                 let prev = self.mutation.take();
                 self.invalidate();
@@ -1141,8 +1150,10 @@ impl App {
     fn begin_change(&mut self, next: &Route) -> bool {
         let now = crate::motion::now();
         let changed = changes_page(&self.screen.route, next);
-        if self.screen.route.params["videoId"] != next.params["videoId"]
-            || !matches!(next.name, "detail" | "player")
+        let gallery = self.screen.route.name == "image" || next.name == "image";
+        if !gallery
+            && (self.screen.route.params["videoId"] != next.params["videoId"]
+                || !matches!(next.name, "detail" | "player"))
         {
             self.discussion.leave()
         }
@@ -1157,7 +1168,7 @@ impl App {
                 .last_leave
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
         self.last_leave = Some(now);
-        let animate = !self.reduced && !interrupted;
+        let animate = !self.reduced && (!interrupted || gallery);
         let leaving_idle_search = self.screen.route.name == "search"
             && s(&self.screen.route.params["query"]).is_empty()
             && (next.name != "search" || !s(&next.params["query"]).is_empty());
@@ -1268,6 +1279,15 @@ impl App {
             );
         }
         let changes_view = self.begin_change(&route);
+        if route.name == "image" && self.screen.route.name != "image" {
+            let anchor = self.scene.thumbnail_bounds(
+                engine,
+                s(&route.params["url"]),
+                Rect::from_wh(self.w, self.h),
+                self.mouse,
+            );
+            self.scene.viewer.open(anchor, changes_view);
+        }
         self.return_page = None;
         let mut new = Screen::new(route);
         // Seed `profile` when opening a `space` relations drawer from the same
@@ -1312,8 +1332,9 @@ impl App {
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
-            if let Some((rect, img, card)) = self.scene.visible_media(engine, id, viewport) {
-                let mut hero = card;
+            if let Some(hit) = self.scene.visible_media(engine, id, viewport) {
+                let anchor = hit.anchor;
+                let mut hero = hit.card;
                 hero.action = Action::Play {
                     video_id: id.into(),
                     part_id: String::new(),
@@ -1324,12 +1345,12 @@ impl App {
                 std::rc::Rc::make_mut(&mut new.page)
                     .blocks
                     .push(Block::Hero(hero));
-                if changes_view && let Some(img) = img {
+                if changes_view && let Some(img) = hit.image {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
                         |((mut page, _), (palette, _))| {
                             let c = page.canvas();
                             c.scale((self.dpr, self.dpr));
-                            c.draw_rect(rect, &crate::scene::fill(palette.bg));
+                            anchor.erase(c, palette.bg, self.dpr);
                             page.image_snapshot()
                         },
                     );
@@ -1341,13 +1362,21 @@ impl App {
                     {
                         self.return_page = Some(cover::ReturnPage {
                             page: std::rc::Rc::downgrade(&self.screen.page),
-                            anchor: rect,
+                            anchor,
                             image: image.clone(),
                             background: p.bg,
                         });
                     }
-                    self.media
-                        .expand(id.to_owned(), rect, img, false, false, snapshot)
+                    self.media.expand(
+                        id.to_owned(),
+                        anchor,
+                        img,
+                        media::CoverSource::Card {
+                            decor: hit.decor,
+                            scale: hit.scale,
+                            snapshot,
+                        },
+                    )
                 }
             }
         }
@@ -1424,14 +1453,40 @@ impl App {
             self.set_fullscreen(false);
             return true;
         }
-        if self.discussion.thread.is_some() {
+        if self.screen.route.name != "image" && self.discussion.thread.is_some() {
             self.thread_back();
             return true;
         }
         let Some(prev) = self.stack.pop() else {
             return false;
         };
-        let changes_view = self.begin_change(&prev.route);
+        // Only a pop back to the origin of this exact cover can reverse.
+        // Other interruptions still go through the normal navigation veto.
+        let id = s(&self.screen.route.params["videoId"]).to_owned();
+        let reversing = !self.reduced
+            && !prev.stale
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|(route, _)| *route == prev.route)
+            && matches!(&self.media.transition,
+                Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
+                    if key == &id);
+        let resume = if reversing && let Some(animation) = self.animation.as_mut() {
+            animation.interrupt_cover(engine, &mut self.scene)
+        } else {
+            None
+        };
+        let changes_view = self.begin_change(&prev.route) || resume.is_some();
+        if self.screen.route.name == "image" {
+            let anchor = self.scene.thumbnail_bounds(
+                engine,
+                s(&self.screen.route.params["url"]),
+                Rect::from_wh(self.w, self.h),
+                self.mouse,
+            );
+            self.scene.viewer.close(anchor, changes_view);
+        }
         if !changes_view || prev.stale || prev.route.name != "home" {
             self.return_page = None;
         }
@@ -1439,7 +1494,6 @@ impl App {
         let stop = on_stage && self.settings["enableMiniPlayer"] == false;
         let live =
             on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
-        let id = s(&self.screen.route.params["videoId"]).to_owned();
         // A detail page can have a poster before autoplay, with autoplay
         // disabled, or while a different part is playing in the mini bar.
         let cover = if changes_view
@@ -1448,16 +1502,15 @@ impl App {
         {
             let viewport = self.page_viewport();
             let hero = self.scene.visible_media(engine, &id, viewport);
-            let poster = hero
-                .as_ref()
-                .and_then(|x| x.1.clone())
-                .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten());
-            hero.map(|x| x.0)
-                .or_else(|| {
-                    self.media
-                        .stage
-                        .map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h))
-                })
+            let poster = if resume.is_some() {
+                self.media.poster.clone()
+            } else {
+                hero.as_ref()
+                    .and_then(|hit| hit.image.clone())
+                    .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten())
+            };
+            hero.map(|hit| hit.anchor)
+                .or_else(|| self.media.stage.map(CoverAnchor::stage))
                 .zip(poster)
         } else {
             None
@@ -1472,8 +1525,9 @@ impl App {
         if stop {
             self.stop_media()
         }
-        if let Some((rect, img)) = cover {
-            self.media.expand(id, rect, img, true, live, None);
+        if let Some((anchor, img)) = cover {
+            self.media
+                .expand(id, anchor, img, media::CoverSource::Stage { live, resume });
         } else {
             self.return_page = None;
         }
@@ -1582,7 +1636,7 @@ impl App {
         self.live_chat.reconnect(&self.host, self.runtime.handle());
         true
     }
-    fn open_prompt(&mut self, modal: Modal) {
+    pub(super) fn open_prompt(&mut self, modal: Modal) {
         if let Some(Modal::Drawer(section)) = &self.modal {
             let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());
             self.drawer_parent = Some((section.clone(), positions));
@@ -1611,6 +1665,9 @@ impl App {
             }
             return;
         };
+        if matches!(old, Modal::Update(_)) {
+            self.updater.abort_download();
+        }
         if let Some((section, offsets)) = self.drawer_parent.take()
             && self.media.playing()
         {
@@ -1784,6 +1841,10 @@ impl App {
                 }
                 "ui.dismiss" => self.dismiss(),
                 "ui.submit" => self.submit(engine),
+                "ui.update.check" => self.check_update(),
+                "ui.update.start" => self.start_update_action(),
+                "ui.update.browser" => self.open_update_in_browser(),
+                "ui.update.cancel" => self.close_modal(true),
                 "ui.focus" => self.focus_search(),
                 "ui.cancelSearch" => {
                     self.blur();
@@ -1829,6 +1890,17 @@ impl App {
                         let mut pos = self.scene.offsets();
                         pos.remove("watch.read.comments");
                         self.offsets = Some(pos);
+                    }
+                    if v.get("watchQueue").is_some() {
+                        if v["watchQueue"] == "season"
+                            && let Some(params) = self.screen.route.params.as_object_mut()
+                        {
+                            params.remove("watchSection");
+                        }
+                        self.scene.watch.inline_episode.reset();
+                    }
+                    if v.get("drawerQueueTab").is_some() {
+                        self.scene.watch.drawer_episode.reset();
                     }
                     let comments = v.get("commentSort").is_some()
                         || v.get("commentOffset").is_some()

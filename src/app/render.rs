@@ -12,7 +12,7 @@ use lim_host::GpuImportContext;
 use lim_ui_core::{
     BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, SaveLayerSpec, UiEngine, VisualSpec,
 };
-use media::Transition;
+use media::{CoverSource, Transition};
 use std::{cell::RefCell, rc::Rc};
 
 /// Dynamic `NativeDraw` wrapper for the softened search backdrop picture.
@@ -84,11 +84,39 @@ pub(super) struct LeavingSearchOverlay {
 /// existing layers in LIM without rebuilding Taffy nodes, captions or hits.
 pub(super) struct Animation {
     state: Value,
+    decor: Option<Rc<crate::scene::CoverDecor>>,
     composite: Option<super::cover::CompositeDraw>,
     pub(super) start: Instant,
     pub(super) motion: crate::script::Motion,
 }
 impl Animation {
+    /// Save the last presented sample, then unmask the detail page before
+    /// freeze_page. Never bake the flying poster or blended feed into a pop.
+    pub(super) fn interrupt_cover(
+        &mut self,
+        engine: &mut UiEngine,
+        scene: &mut Scene,
+    ) -> Option<Value> {
+        if self.motion.kind != "cover-in" || self.motion.image.is_none() {
+            return None;
+        }
+        self.state["transition"] = json!({"kind": "none", "elapsedMs": 0});
+        scene
+            .script
+            .update(engine, scene.viewport, scene.root, &self.state)
+            .ok()?;
+        if let Some(composite) = &self.composite {
+            composite.set_frame(None);
+        }
+        let m = &self.motion;
+        Some(json!({
+            "rect": m.rect, "image": m.image, "radius": m.radius, "alpha": m.alpha,
+            "decorAlpha": m.decor_alpha, "decorScale": m.decor_scale,
+            "back": m.back, "incomingAlpha": m.incoming_alpha, "outgoingAlpha": m.outgoing_alpha,
+            "incomingFrameAlpha": m.incoming_frame_alpha, "outgoingFrameAlpha": m.outgoing_frame_alpha,
+        }))
+    }
+
     fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
         self.state["transition"]["elapsedMs"] =
             json!(crate::motion::elapsed(&self.start).as_secs_f64() * 1000.);
@@ -121,7 +149,6 @@ fn screen(
     }
     // Keep initial content below the status bar / top bar while letting
     // scrolled rows pass smoothly underneath the top fade mask.
-    let viewport_top = 0.;
     let window_height = ui.h;
     let mut bottom = bottom;
     if layout.view == "search" {
@@ -136,7 +163,7 @@ fn screen(
             bottom = (bottom - inset).max(0.);
         }
     }
-    let height = (ui.h - viewport_top).max(1.);
+    let height = ui.h.max(1.);
     let live = ui.route.name == "live" && ui.route.params["roomId"].as_u64().is_some_and(|n| n > 0);
     if live {
         let stage = social_ui::live_stage(ui, x, y, w);
@@ -153,8 +180,7 @@ fn screen(
     } else {
         0.
     };
-    ui.scroll("page", 0., viewport_top, ui.w, height, |ui| {
-        let y = y - viewport_top;
+    chrome::page_scaffold(ui, x, height, |ui| {
         let mut range = y;
         if error.is_none() || page.blocks.iter().any(|b| !matches!(b, Block::Text(_))) {
             range += match layout.view.as_str() {
@@ -248,6 +274,10 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
     let p = ui.p;
     let (w, h) = (ui.w, ui.h);
     ui.hit(0., 0., w, h, run("ui.dismiss"));
+    if matches!(dialog, Modal::Update(u) if u.is_busy()) {
+        // Prevent accidental backdrop taps from cancelling an active APK download.
+        ui.hit(0., 0., w, h, Action::None);
+    }
     if matches!(dialog, Modal::Input(_, Action::Run("watch.send", _)))
         && let Some(d) = ui.discussion
         && (d.composer.is_some() || d.closing.is_some())
@@ -272,7 +302,10 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
         crate::watch::comment_editor(ui);
         return;
     }
-    let dialog_window = matches!(dialog, Modal::Input(..) | Modal::Confirm(..));
+    let dialog_window = matches!(
+        dialog,
+        Modal::Input(..) | Modal::Confirm(..) | Modal::Update(..)
+    );
     if dialog_window {
         popup.scrim(ui, p.scrim);
     }
@@ -436,7 +469,185 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
                 ui.hit(bx, by - 3., bw, 44., run(action));
             }
         }
+        Modal::Update(dialog) => {
+            render_update_modal(ui, dialog);
+        }
         Modal::Drawer(_) => {}
+    }
+}
+
+fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
+    let p = ui.p;
+    let safe = crate::components::window(ui, true);
+    let width = 416f32.min((safe.width() - 32.).max(1.));
+    let pad = if width < 340. { 18. } else { 24. };
+    let inner = (width - pad * 2.).max(1.);
+    let has_status = !matches!(dialog.stage, update::UpdateStage::Available);
+    let status_h = match &dialog.stage {
+        update::UpdateStage::Available => 0.,
+        update::UpdateStage::Downloading { .. } => 44.,
+        update::UpdateStage::Installing { .. } => 30.,
+        update::UpdateStage::ReadyToInstall { .. } | update::UpdateStage::Failed { .. } => 44.,
+    };
+    let notes_h = ((safe.height() - 230. - status_h).clamp(84., 156.)).max(64.);
+    let footer_h = 44.;
+    let height = (pad + 28. + 22. + 14. + notes_h + if has_status { 12. + status_h } else { 0. } + 16. + footer_h + pad)
+        .min((safe.height() - 24.).max(220.));
+    let x = safe.center_x() - width * 0.5;
+    let y = safe.center_y() - height * 0.5;
+
+    ui.rect(x, y, width, height, 28., p.surface);
+    ui.border(x, y, width, height, 28., p.line);
+    ui.hit(x, y, width, height, Action::None);
+
+    let m = &dialog.manifest;
+    let title = if m.version.contains("-beta") && !m.commit.is_empty() {
+        format!("发现新版本 v{} ({})", m.version, m.commit)
+    } else {
+        format!("发现新版本 v{}", m.version)
+    };
+    let meta = if dialog.can_install {
+        format!("安装包 {} · ARM64", crate::updater::format_bytes(m.apk_size))
+    } else {
+        format!(
+            "安装包 {} · 前往浏览器下载",
+            crate::updater::format_bytes(m.apk_size)
+        )
+    };
+
+    let mut top = y + pad;
+    ui.text(&title, x + pad, top, inner, 18., true, p.ink, 1);
+    top += 28.;
+    ui.text(&meta, x + pad, top, inner, 13., false, p.muted, 1);
+    top += 22. + 14.;
+
+    let notes_text = if m.notes.is_empty() {
+        "本次更新包含问题修复与体验改进。"
+    } else {
+        m.notes.as_str()
+    };
+    let avail_notes_h = (y + height - pad - footer_h - 16. - if has_status { 12. + status_h } else { 0. } - top)
+        .max(48.);
+    ui.rect(x + pad, top, inner, avail_notes_h, 12., p.soft);
+    ui.scroll("update.notes", x + pad, top, inner, avail_notes_h, |ui| {
+        let th = ui.text(notes_text, 12., 10., (inner - 24.).max(1.), 13., false, p.ink, 0);
+        th + 20.
+    });
+    top += avail_notes_h;
+
+    if has_status {
+        top += 12.;
+        match &dialog.stage {
+            update::UpdateStage::Available => {}
+            update::UpdateStage::Downloading { downloaded, total } => {
+                let denom = (*total).max(*downloaded).max(1);
+                let frac = (*downloaded as f32 / denom as f32).clamp(0., 1.);
+                let pct = (frac * 100.0).round() as u32;
+                let progress_label = format!(
+                    "{} / {} ({pct}%)",
+                    crate::updater::format_bytes(*downloaded),
+                    crate::updater::format_bytes(denom)
+                );
+                let right_w = ui.measure(&progress_label, 12., false).min(inner * 0.65);
+                ui.text(
+                    "正在下载安装包…",
+                    x + pad,
+                    top,
+                    (inner - right_w - 8.).max(1.),
+                    12.,
+                    false,
+                    p.muted,
+                    1,
+                );
+                ui.text(
+                    &progress_label,
+                    x + pad + inner - right_w,
+                    top,
+                    right_w,
+                    12.,
+                    false,
+                    p.ink,
+                    1,
+                );
+                let bar_y = top + 24.;
+                ui.rect(x + pad, bar_y, inner, 6., 3., p.soft);
+                let fill_w = (inner * frac).max(if *downloaded > 0 { 6. } else { 0. });
+                if fill_w > 0. {
+                    ui.rect(x + pad, bar_y, fill_w, 6., 3., p.cta);
+                }
+            }
+            update::UpdateStage::Installing { .. } => {
+                ui.text(
+                    "正在校验并拉起系统安装界面…",
+                    x + pad,
+                    top + 4.,
+                    inner,
+                    13.,
+                    false,
+                    p.muted,
+                    2,
+                );
+            }
+            update::UpdateStage::ReadyToInstall { hint, .. } => {
+                let text = hint.as_deref().unwrap_or("安装包已就绪，点击继续安装");
+                ui.text(text, x + pad, top, inner, 13., false, p.muted, 2);
+            }
+            update::UpdateStage::Failed { message } => {
+                ui.text(message, x + pad, top, inner, 13., false, p.danger, 2);
+            }
+        }
+    }
+
+    let by = y + height - pad - 40.;
+    let primary_label = match &dialog.stage {
+        update::UpdateStage::Downloading { .. } | update::UpdateStage::Installing { .. } => None,
+        update::UpdateStage::ReadyToInstall { .. } => Some("继续安装"),
+        update::UpdateStage::Failed { .. } => Some("重试"),
+        update::UpdateStage::Available => {
+            Some(if dialog.can_install { "立即更新" } else { "前往下载" })
+        }
+    };
+    let cancel_label = if dialog.can_install || dialog.is_busy() {
+        "取消"
+    } else {
+        "关闭"
+    };
+    let cancel_w = (ui.measure(cancel_label, 14., true) + 32.).clamp(72., 96.);
+    let primary_w = primary_label
+        .map(|l| (ui.measure(l, 14., true) + 36.).clamp(88., 116.))
+        .unwrap_or(0.);
+
+    if dialog.can_install {
+        let link_label = "浏览器打开";
+        let link_w = ui.measure(link_label, 13., false) + 12.;
+        let max_link_w = inner - cancel_w - if primary_w > 0. { primary_w + 8. } else { 0. } - 8.;
+        if max_link_w >= link_w {
+            ui.center(link_label, x + pad, by, link_w, 40., 13., false, p.muted);
+            ui.hit(
+                x + pad,
+                by - 2.,
+                link_w.max(44.),
+                44.,
+                run("ui.update.browser"),
+            );
+        }
+    }
+
+    if let Some(label) = primary_label {
+        let px = x + pad + inner - primary_w;
+        let cx = px - 8. - cancel_w;
+        crate::components::pill(ui, Rect::from_xywh(cx, by, cancel_w, 40.), p.soft, None);
+        ui.center(cancel_label, cx, by, cancel_w, 40., 14., true, p.ink);
+        ui.hit(cx, by - 2., cancel_w, 44., run("ui.update.cancel"));
+
+        crate::components::pill(ui, Rect::from_xywh(px, by, primary_w, 40.), p.cta, None);
+        ui.center(label, px, by, primary_w, 40., 14., true, p.on_cta);
+        ui.hit(px, by - 2., primary_w, 44., run("ui.update.start"));
+    } else {
+        let cx = x + pad + inner - cancel_w;
+        crate::components::pill(ui, Rect::from_xywh(cx, by, cancel_w, 40.), p.soft, None);
+        ui.center(cancel_label, cx, by, cancel_w, 40., 14., true, p.ink);
+        ui.hit(cx, by - 2., cancel_w, 44., run("ui.update.cancel"));
     }
 }
 
@@ -680,8 +891,8 @@ impl App {
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(self.w, self.h), false);
         c.save();
-        c.clip_rect(self.page_viewport(), sk::ClipOp::Intersect, false);
-
+        // page_viewport excludes occluded covers for hit/anchor selection.
+        // An outgoing page must include its fixed header and safe-area mask.
         c.scale((1. / self.dpr, 1. / self.dpr));
         // An idle Ganesh pass may already have frozen the exact physical
         // pixels. Reuse those pixels for every exit frame. A shared cover
@@ -724,6 +935,16 @@ impl App {
             && !self.scene.needs_window();
         if keep_cover && self.in_stage() {
             self.media.rect = self.media.stage;
+            // Media readiness need not remount the watch page. Hand off
+            // through the existing overlay only when a texture can be drawn.
+            if let Some(a) = &mut self.animation
+                && a.motion.kind == "cover-in"
+            {
+                a.state["transition"]["toLive"] = (self.player.status.video_ready
+                    && !self.player.status.paused
+                    && self.media.frame.is_some())
+                .into();
+            }
         }
         if (!self.rebuild || keep_cover)
             && let Some((palette, top)) = self.retained
@@ -805,6 +1026,8 @@ impl App {
                     )
                     .collect(),
             );
+            settings["updateChecking"] = json!(self.updater.checking());
+            settings["buildInfo"] = self.build_info.to_json();
         }
         let mut route = current.route.clone();
         let in_stage = self.stage_matches(current);
@@ -1235,9 +1458,9 @@ impl App {
                 .sync(in_stage && self.media.visible, mini, self.reduced);
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
-            let mut pending_composite: Option<(sk::Picture, Rect, Option<sk::Image>)> = None;
+            let mut decor = None;
+            let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
             let mut fallback = false;
-            let mut live_target = false;
             let mut live_source = None;
             if let Some(transition) = transition {
                 clock = Some(match transition {
@@ -1257,13 +1480,25 @@ impl App {
                         key,
                         from,
                         img,
-                        reverse,
-                        from_live,
+                        source,
                         start,
-                        snapshot,
                     } => {
+                        let reverse = matches!(source, CoverSource::Stage { .. });
+                        let (scale, snapshot, from_live, resume) = match source {
+                            CoverSource::Card {
+                                scale,
+                                snapshot,
+                                decor: card_decor,
+                            } => {
+                                decor = card_decor.clone();
+                                (*scale, snapshot.clone(), false, None)
+                            }
+                            CoverSource::Stage { live, resume } => {
+                                (1., None, *live, resume.as_ref())
+                            }
+                        };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
-                        let to = if *reverse {
+                        let to = if reverse {
                             ui.engine.spatial_snapshot(ui.scene.viewport)?;
                             ui.scene
                                 .visible_media(
@@ -1271,16 +1506,19 @@ impl App {
                                     key,
                                     Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                 )
-                                .map(|(rect, _, _)| xywh(rect))
+                                .map(|hit| {
+                                    decor = hit.decor;
+                                    hit.anchor
+                                })
                         } else {
-                            slot
+                            slot.map(CoverAnchor::stage)
                         };
                         fallback = to.is_none();
-                        if *reverse
+                        if reverse
                             && let Some(target) = to
                             && let Some(cache) = &self.return_page
                             && cache.background == p.bg
-                            && xywh(cache.anchor) == target
+                            && cache.anchor == target
                             && cache.page.ptr_eq(&std::rc::Rc::downgrade(&current.page))
                             && self.pointer.is_none()
                             && !current.stale
@@ -1311,18 +1549,18 @@ impl App {
                                 canvas.draw_image(&cache.image, (0., 0.), None);
                             });
                         }
-                        live_target = !*reverse
+                        let live_target = !reverse
                             && in_stage
                             && self.player.status.video_ready
                             && !self.player.status.paused;
-                        if *from_live && !fallback {
-                            live_source = Some(xywh(*from));
+                        if from_live && !fallback {
+                            live_source = Some(xywh(from.rect));
                         }
                         let [pw, ph] = physical_size;
                         if !self.composite_failed
                             && !fallback
                             && !live_target
-                            && !*from_live
+                            && !from_live
                             && !mini
                             && !self.overlays.mini_visible()
                             && w > 750.
@@ -1333,7 +1571,7 @@ impl App {
                             && let Some(pic) = self.outgoing.as_ref()
                         {
                             composite_handle = Some(super::cover::CompositeDraw::default());
-                            pending_composite = Some((pic.clone(), *from, snapshot.clone()));
+                            pending_composite = Some((pic.clone(), *from, snapshot));
                             state["compositeCover"] = true.into();
                         }
                         if fallback {
@@ -1346,13 +1584,17 @@ impl App {
                             })
                         } else {
                             json!({
-                                "kind": if *reverse { "cover-out" } else { "cover-in" },
+                                "kind": if reverse { "cover-out" } else { "cover-in" },
                                 "key": key,
                                 "fromLive": from_live,
                                 "toLive": live_target,
                                 "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.,
-                                "from": xywh(*from),
-                                "to": to,
+                                "from": xywh(from.rect),
+                                "fromScale": scale,
+                                "fromRadius": from.radius,
+                                "to": to.map(|a| xywh(a.rect)),
+                                "toRadius": to.map(|a| a.radius),
+                                "resume": resume,
                                 "image": [img.width(), img.height()]
                             })
                         }
@@ -1389,6 +1631,7 @@ impl App {
                 });
             }
             self.animation = clock.map(|start| Animation {
+                decor,
                 state,
                 start,
                 motion: motion.clone(),
@@ -1441,7 +1684,7 @@ impl App {
                 None
             };
             if !full && !flat {
-                chrome::render(&mut ui, layout.x);
+                chrome::render_session(&mut ui);
             }
             ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
             let split = self
@@ -1459,7 +1702,7 @@ impl App {
                 if rw > 0. && rh > 0. {
                     self.media.rect = Some(rect);
                     // Avoid flashing a static stage layer beneath a moving cover.
-                    if motion.image.is_none() || live_target {
+                    if motion.image.is_none() {
                         let bounds = if flight.is_some() {
                             Rect::from_wh(w, h)
                         } else {
@@ -1692,11 +1935,9 @@ impl App {
     }
 
     fn update_stage_picture(&mut self, engine: &mut UiEngine) -> Result<()> {
-        let (Some(id), Some([_, _, rw, rh])) = (self.media.video_node, self.media.rect) else {
-            return Ok(());
-        };
         #[cfg(not(target_os = "android"))]
-        if let Some(frame) = &self.player.frame
+        if self.media.rect.is_some()
+            && let Some(frame) = &self.player.frame
             && self.media.serial != Some(frame.serial)
         {
             self.media.frame = Some(lim_image::image_from_rgba8888(
@@ -1707,6 +1948,9 @@ impl App {
             )?);
             self.media.serial = Some(frame.serial);
         }
+        let (Some(id), Some([_, _, rw, rh])) = (self.media.video_node, self.media.rect) else {
+            return Ok(());
+        };
         if self.media.frame.is_none()
             && self.media.poster.is_none()
             && !self.media.cover.is_empty()
@@ -1791,16 +2035,34 @@ impl App {
             let t = chrome::ease(crate::motion::elapsed(start).as_secs_f32() * 1000.);
             let enter_gallery = self.screen.route.name == "image";
             if social_ui::is_drawer(&self.screen.route) && self.leaving_dialog.is_none() {
-                self.dialog_motion
-                    .sample_entering(engine, w, h, t, enter_gallery)?;
+                self.dialog_motion.sample_entering(
+                    engine,
+                    w,
+                    h,
+                    if enter_gallery && self.scene.viewer.anchored() {
+                        1.
+                    } else {
+                        t
+                    },
+                    enter_gallery,
+                )?;
             } else {
                 self.dialog_motion
                     .sample_entering(engine, w, h, 1., enter_gallery)?;
             }
             if let Some(leaving) = &self.leaving_dialog {
                 let leave_gallery = leaving.route.name == "image";
-                self.dialog_motion
-                    .sample_leaving(engine, w, h, 1. - t, leave_gallery)?;
+                self.dialog_motion.sample_leaving(
+                    engine,
+                    w,
+                    h,
+                    if leave_gallery && self.scene.viewer.anchored() {
+                        1.
+                    } else {
+                        1. - t
+                    },
+                    leave_gallery,
+                )?;
             }
         }
         self.navigation
@@ -2029,7 +2291,20 @@ impl App {
             && let Some(Transition::Cover { img, .. }) = &self.media.transition
             && let Some(a) = &self.animation
         {
+            // Use the normal video renderer, including its aspect and color
+            // settings. Only the shared poster node owns the moving clip.
+            let live = if a.motion.alpha < 1.
+                && self.player.status.video_ready
+                && self.media.frame.is_some()
+                && let Some([_, _, w, h]) = a.motion.rect
+            {
+                Some(stage_picture(self, w, h, 0., None)?)
+            } else {
+                None
+            };
             Some(PosterOverlay {
+                decor: a.decor.clone(),
+                live,
                 image: img.clone(),
                 motion: a.motion.clone(),
             })

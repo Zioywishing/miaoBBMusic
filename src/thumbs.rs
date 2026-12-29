@@ -568,6 +568,7 @@ mod tests {
         let hit = scene.add(&mut engine, node, rect, VisualSpec::default());
         scene.actions.insert(hit, action.clone());
         scene.images.push(ImageRef {
+            decor: None,
             node: cover,
             slot: image,
             alpha,
@@ -575,6 +576,8 @@ mod tests {
             preview: Some(preview),
             w,
             h,
+            radius: 8.,
+            tier: crate::image_view::ImageTier::Original,
             stage: crate::image_view::ImageStage::Full,
             awaiting: false,
             role: crate::image_view::ImageRole::Cover,

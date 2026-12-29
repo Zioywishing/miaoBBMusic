@@ -6,7 +6,8 @@
 use crate::model::Card;
 use crate::motion::FrameClock;
 use lim_ui_core::{NodeShape, Reactive, Slot, UiEngine};
-use miaobb_native_core::infrastructure::image_variants::{ImageSourcePolicy, ImageTier};
+use miaobb_native_core::infrastructure::image_variants::ImageSourcePolicy;
+pub(crate) use miaobb_native_core::infrastructure::image_variants::ImageTier;
 use skia_safe::{Color, Rect};
 use std::time::Instant;
 
@@ -48,6 +49,8 @@ pub enum ImageRole {
     Cover,
     /// Dynamic gallery tiles, reply attachments, and article illustrations.
     Photo,
+    /// Comment thumbnails and adjacent gallery slides never request an original.
+    Thumbnail,
     /// Fullscreen zoomable image viewer: opens with any cached lower tier and upgrades to Original.
     Viewer,
     /// User / creator avatars: small tier, skips LQIP roundtrip, preserves backdrop.
@@ -90,7 +93,7 @@ impl ImageRole {
                 nearest_sampling: false,
                 is_qr: false,
             },
-            Self::Photo => ImagePolicy {
+            Self::Photo | Self::Thumbnail => ImagePolicy {
                 source: ImageSourcePolicy::Negotiated,
                 progressive: true,
                 fade_in: true,
@@ -174,7 +177,7 @@ impl ImageRole {
         let max_px = w.max(h).max(0.0) * scale;
         match self {
             Self::Qr | Self::Viewer | Self::Scrub => ImageTier::Original,
-            Self::Emote | Self::Avatar => ImageTier::Small,
+            Self::Emote | Self::Avatar | Self::Thumbnail => ImageTier::Small,
             Self::Artwork => ImageTier::Medium,
             Self::Cover | Self::Photo => ImageTier::from_physical_edge(max_px),
         }
@@ -259,6 +262,7 @@ impl<'a> ImageSpec<'a> {
 #[derive(Default)]
 pub struct ImageFade {
     clock: Option<FrameClock>,
+    pub(crate) underlay: Option<Slot<Option<skia_safe::Image>>>,
 }
 
 impl ImageFade {
@@ -304,15 +308,17 @@ impl ImageFade {
         let Some(clock) = self.clock.as_mut() else {
             return Ok(false);
         };
-        if reduced_motion {
-            self.clock = None;
-            engine.set_slot(alpha_slot, 1.0)?;
-            return Ok(true);
-        }
-        let t = clock.advance(now, FADE_IN_SECONDS);
+        let t = if reduced_motion {
+            1.
+        } else {
+            clock.advance(now, FADE_IN_SECONDS)
+        };
         let eased = t * (2.0 - t);
         engine.set_slot(alpha_slot, eased)?;
-        if clock.finished() {
+        if reduced_motion || clock.finished() {
+            if let Some(slot) = self.underlay {
+                engine.set_slot(slot, None)?;
+            }
             self.clock = None;
         }
         Ok(true)
@@ -352,9 +358,22 @@ mod tests {
         assert!(ImageRole::Qr.policy().nearest_sampling);
         assert!(ImageRole::Qr.policy().is_qr);
 
-        assert_eq!(ImageRole::Qr.target_tier(200., 200., 2.), ImageTier::Original);
-        assert_eq!(ImageRole::Viewer.target_tier(800., 600., 2.), ImageTier::Original);
-        assert_eq!(ImageRole::Avatar.target_tier(48., 48., 3.), ImageTier::Small);
+        assert_eq!(
+            ImageRole::Thumbnail.target_tier(420., 760., 4.),
+            ImageTier::Small
+        );
+        assert_eq!(
+            ImageRole::Qr.target_tier(200., 200., 2.),
+            ImageTier::Original
+        );
+        assert_eq!(
+            ImageRole::Viewer.target_tier(800., 600., 2.),
+            ImageTier::Original
+        );
+        assert_eq!(
+            ImageRole::Avatar.target_tier(48., 48., 3.),
+            ImageTier::Small
+        );
         assert_eq!(ImageRole::Emote.target_tier(24., 24., 2.), ImageTier::Small);
         assert_eq!(ImageRole::Cover.target_tier(220., 124., 2.), ImageTier::Medium);
         assert_eq!(ImageRole::Cover.target_tier(640., 360., 2.), ImageTier::Large);

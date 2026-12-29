@@ -5,6 +5,7 @@ import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
+import android.util.SparseArray;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
@@ -30,7 +31,9 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     // 1. 生命周期与表面
-    static native void nativeInit(String dataDir, boolean fixtures, boolean traceFrames, LimHostBridge bridge);
+    static native void nativeInit(String dataDir, boolean fixtures, boolean traceFrames,
+                                  String packageName, String versionName, long versionCode,
+                                  boolean debuggable, LimHostBridge bridge);
     static native void nativeSurfaceCreated();
     static native void nativeResize(int w, int h, float dpr, boolean dark, boolean reduced,
                                     float padTop, float padRight, float padBottom, float padLeft, float imeBottom,
@@ -66,6 +69,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeExtensionsState(String json);
     static native long nativeExtensionReply(long seq, String method, String json, String error);
     static native long nativeDocumentResult(long requestId, String pathOrNull, String errorOrNull);
+    static native long nativeInstallApkResult(long requestId, int status, String messageOrNull);
     static native void nativeImageMemory(int pressure);
     static native long nativeNetworkChanged(boolean available, boolean unmetered, boolean initial);
 
@@ -90,6 +94,10 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final String dataDir;
     private final boolean fixtures;
     private final boolean traceFrames;
+    private final String packageName;
+    private final String versionName;
+    private final long versionCode;
+    private final boolean debuggable;
     private final LimHostBridge bridge;
     private final VsyncClock vsyncClock;
     private final HostCallbacks callbacks;
@@ -121,20 +129,30 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private volatile boolean awaitSwap;
 
     // UI-thread-only touch/input state.
+    private static final int DOWN = 0, UP = 1, MOVE = 2, CANCEL = 3;
+
+    private static final class Contact {
+        int kind;
+        float x, y;
+    }
+    private final SparseArray<Contact> contacts = new SparseArray<>(2);
     private float tapSlopSquared;
     private float wheelStep;
-    private int primaryPointer = MotionEvent.INVALID_POINTER_ID;
-    private boolean pointerActive;
     private float downX, downY;
     private boolean tapCandidate;
     private boolean handCursor;
 
     LimGlView(Context context, String dataDir, boolean fixtures, boolean traceFrames,
+              String packageName, String versionName, long versionCode, boolean debuggable,
               LimHostBridge bridge, VsyncClock vsyncClock, HostCallbacks callbacks) {
         super(context);
         this.dataDir = dataDir;
         this.fixtures = fixtures;
         this.traceFrames = traceFrames;
+        this.packageName = packageName;
+        this.versionName = versionName;
+        this.versionCode = versionCode;
+        this.debuggable = debuggable;
         this.bridge = bridge;
         this.vsyncClock = vsyncClock;
         this.callbacks = callbacks;
@@ -500,6 +518,21 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         return true;
     }
 
+    void sendInstallApkResult(long requestId, int statusCode, String messageOrNull) {
+        if (closed) return;
+        queueEvent(() -> {
+            if (closed) return;
+            ensureNativeInitializedOnGl();
+            if (!nativeInitialized) return;
+            try {
+                long status = nativeInstallApkResult(requestId, statusCode, messageOrNull);
+                applyStatus(status, false);
+            } catch (RuntimeException failure) {
+                reportFailure(failure);
+            }
+        });
+    }
+
     void sendImageMemory(int pressure) {
         if (closed) return;
         queueEvent(() -> {
@@ -726,7 +759,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glThread = Thread.currentThread();
         if (nativeInitialized || closed) return;
         try {
-            nativeInit(dataDir, fixtures, traceFrames, bridge);
+            nativeInit(dataDir, fixtures, traceFrames, packageName, versionName, versionCode, debuggable, bridge);
             nativeInitialized = true;
         } catch (RuntimeException failure) {
             reportFailure(failure);
@@ -776,22 +809,27 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     private void cancelPointerOnUi() {
-        if (!pointerActive) return;
-        int id = primaryPointer != MotionEvent.INVALID_POINTER_ID ? primaryPointer : 0;
-        pointerActive = false;
-        primaryPointer = MotionEvent.INVALID_POINTER_ID;
         tapCandidate = false;
-        if (closed) return;
-        double timeMs = SystemClock.uptimeMillis();
-        queueEvent(() -> {
-            if (closed || !nativeInitialized) return;
-            try {
-                long status = nativePointer(3, 0, id, 0.0, 0.0, timeMs);
-                applyStatus(status, false);
-            } catch (RuntimeException failure) {
-                reportFailure(failure);
-            }
-        });
+        if (contacts.size() == 0) return;
+        long now = SystemClock.uptimeMillis();
+        for (int i = 0; i < contacts.size(); i++) {
+            Contact p = contacts.valueAt(i);
+            dispatchPointer(CANCEL, p.kind, contacts.keyAt(i), p.x, p.y, now);
+        }
+        contacts.clear();
+    }
+
+    // Some streams resume with fewer contacts and no intervening POINTER_UP.
+    // Release the missing finger at its last position before moving the others.
+    private void reconcileContacts(MotionEvent event) {
+        for (int i = contacts.size() - 1; i >= 0; i--) {
+            int id = contacts.keyAt(i);
+            if (event.findPointerIndex(id) >= 0) continue;
+            Contact p = contacts.valueAt(i);
+            dispatchPointer(UP, p.kind, id, p.x, p.y, event.getEventTime());
+            contacts.removeAt(i);
+            tapCandidate = false;
+        }
     }
 
     private static int toolKind(MotionEvent event, int index) {
@@ -818,9 +856,23 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private void dispatchPointerSample(MotionEvent event, int index, int phase) {
         int kind = toolKind(event, index);
         int id = event.getPointerId(index);
-        double x = event.getX(index);
-        double y = event.getY(index);
-        double timeMs = event.getEventTime();
+        float x = event.getX(index);
+        float y = event.getY(index);
+        if (phase == DOWN || phase == MOVE) {
+            Contact p = contacts.get(id);
+            if (p == null) {
+                p = new Contact();
+                contacts.put(id, p);
+            }
+            p.kind = kind;
+            p.x = x;
+            p.y = y;
+        }
+        dispatchPointer(phase, kind, id, x, y, event.getEventTime());
+    }
+
+    private void dispatchPointer(int phase, int kind, int id, float x, float y, long timeMs) {
+        if (closed) return;
         queueEvent(() -> {
             if (closed || !nativeInitialized) return;
             try {
@@ -845,65 +897,52 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         // Flush active LimEditText BEFORE queuing pointer events to preserve FIFO causal order.
         callbacks.onFlushEditor();
 
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_CANCEL) {
+            cancelPointerOnUi();
+            if (action == MotionEvent.ACTION_CANCEL) return true;
+        } else if (contacts.size() > 1) {
+            reconcileContacts(event);
+        }
+
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 callbacks.onRequestHighRefresh();
-                primaryPointer = event.getPointerId(0);
-                pointerActive = true;
                 downX = event.getX(0);
                 downY = event.getY(0);
                 tapCandidate = true;
-                dispatchPointerSample(event, 0, 0);
+                dispatchPointerSample(event, 0, DOWN);
                 return true;
             }
             case MotionEvent.ACTION_POINTER_DOWN: {
                 tapCandidate = false;
-                dispatchPointerSample(event, event.getActionIndex(), 0);
+                dispatchPointerSample(event, event.getActionIndex(), DOWN);
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
                 int count = event.getPointerCount();
+                if (count > 1) tapCandidate = false;
                 for (int i = 0; i < count; i++) {
-                    if (tapCandidate && event.getPointerId(i) == primaryPointer) {
+                    if (tapCandidate) {
                         float dx = event.getX(i) - downX;
                         float dy = event.getY(i) - downY;
                         if (dx * dx + dy * dy > tapSlopSquared) {
                             tapCandidate = false;
                         }
                     }
-                    dispatchPointerSample(event, i, 2);
+                    dispatchPointerSample(event, i, MOVE);
                 }
                 return true;
             }
+            case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_UP: {
                 boolean cancelled = Build.VERSION.SDK_INT >= 33
                         && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
-                dispatchPointerSample(event, event.getActionIndex(), cancelled ? 3 : 1);
-                if (tapCandidate && !cancelled) {
+                int index = event.getActionIndex();
+                dispatchPointerSample(event, index, cancelled ? CANCEL : UP);
+                if (action == MotionEvent.ACTION_UP && tapCandidate && !cancelled) {
                     performClick();
                 }
-                pointerActive = false;
-                primaryPointer = MotionEvent.INVALID_POINTER_ID;
-                tapCandidate = false;
-                return true;
-            }
-            case MotionEvent.ACTION_POINTER_UP: {
-                boolean cancelled = Build.VERSION.SDK_INT >= 33
-                        && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
-                int index = event.getActionIndex();
-                dispatchPointerSample(event, index, cancelled ? 3 : 1);
-                if (event.getPointerId(index) == primaryPointer) {
-                    tapCandidate = false;
-                }
-                return true;
-            }
-            case MotionEvent.ACTION_CANCEL: {
-                int count = event.getPointerCount();
-                for (int i = 0; i < count; i++) {
-                    dispatchPointerSample(event, i, 3);
-                }
-                pointerActive = false;
-                primaryPointer = MotionEvent.INVALID_POINTER_ID;
+                contacts.remove(event.getPointerId(index));
                 tapCandidate = false;
                 return true;
             }
@@ -915,7 +954,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override
     public boolean performClick() {
         boolean handled = super.performClick();
-        if (pointerActive || handled) return true;
+        if (contacts.size() > 0 || handled) return true;
         // Keyboard or accessibility activation triggers the focused control.
         sendKey(KeyEvent.KEYCODE_ENTER, 0, 0, 0);
         return true;
@@ -923,7 +962,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override
     public boolean onHoverEvent(MotionEvent event) {
-        if (!running || closed || pointerActive) return false;
+        if (!running || closed || contacts.size() > 0) return false;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE) {
             dispatchPointerSample(event, 0, 4);

@@ -199,7 +199,24 @@ export interface Transition {
   /** Same media is docked and actually playing at the corresponding end. */
   fromLive?: boolean;
   toLive?: boolean;
-  radius?: number;
+  fromRadius?: number;
+  toRadius?: number;
+  /** Only the moving thumbnail carries active press/hover feedback. */
+  fromScale?: number;
+  resume?: Pick<
+    Motion,
+    | 'rect'
+    | 'image'
+    | 'radius'
+    | 'alpha'
+    | 'decorAlpha'
+    | 'decorScale'
+    | 'back'
+    | 'incomingAlpha'
+    | 'outgoingAlpha'
+    | 'incomingFrameAlpha'
+    | 'outgoingFrameAlpha'
+  > | null;
 }
 
 export interface Motion {
@@ -219,6 +236,8 @@ export interface Motion {
   clip: Rect | null;
   radius: number;
   alpha: number;
+  decorAlpha: number;
+  decorScale: number;
 }
 
 const still: Motion = {
@@ -237,6 +256,8 @@ const still: Motion = {
   clip: null,
   radius: 0,
   alpha: 0,
+  decorAlpha: 0,
+  decorScale: 1,
 };
 
 // Durations and translations from the reference home-to-search and media traces.
@@ -276,6 +297,12 @@ const coverStops = Array.from({ length: 32 }, (_, i) => {
 // Match the original 16 bisections for the precomputed tail offsets.
 for (const time of [0.65, 0.78, 0.88, 0.95, 1]) coverStops.push({ time, p: ease(time, true, 16) });
 
+// Same smoothstep as Curve::Smooth in motion.rs.
+function smooth(t: number) {
+  const p = Math.min(1, Math.max(0, t));
+  return p * p * (3 - 2 * p);
+}
+
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
 function interpolate(a: Rect, b: Rect, t: number): Rect {
@@ -293,7 +320,7 @@ function coverGeometry(
   to: Rect,
   image: readonly [number, number],
   time: number,
-  entering: boolean,
+  request: Transition,
 ) {
   let i = 1;
   while (coverStops[i]!.time < time) i++;
@@ -301,18 +328,28 @@ function coverGeometry(
   const b = coverStops[i]!;
   const fraction = (time - a.time) / (b.time - a.time);
   const progress = mix(a.p, b.p, fraction);
-  const rect = interpolate(from, to, progress);
+  const { resume, fromScale = 1, fromRadius = 0, toRadius = 0 } = request;
+  const entering = request.kind === 'cover-in';
+  const [x, y, w, h] = from;
+  const start: Rect = resume?.rect ?? [
+    x + (w * (1 - fromScale)) / 2,
+    y + (h * (1 - fromScale)) / 2,
+    w * fromScale,
+    h * fromScale,
+  ];
 
-  // Preserve the measured frame path. Match the feed thumbnail crop at one
-  // end and the player's centered, aspect-preserving poster at the other.
+  // Fit only at the endpoints. A reversal can start partway between cover
+  // and contain, so preserve its displayed crop along with the outer shape.
   const [iw, ih] = image;
-  const start = (entering ? Math.max : Math.min)(from[2] / iw, from[3] / ih);
-  const end = (entering ? Math.min : Math.max)(to[2] / iw, to[3] / ih);
-  const scale = mix(start, end, progress);
-  const w = iw * scale;
-  const h = ih * scale;
-  const poster: Rect = [rect[0] + (rect[2] - w) / 2, rect[1] + (rect[3] - h) / 2, w, h];
-  return { rect, image: poster };
+  function fit([x, y, w, h]: Rect, cover: boolean): Rect {
+    const scale = (cover ? Math.max : Math.min)(w / iw, h / ih);
+    return [x + (w - iw * scale) / 2, y + (h - ih * scale) / 2, iw * scale, ih * scale];
+  }
+  return {
+    rect: interpolate(start, to, progress),
+    image: interpolate(resume?.image ?? fit(start, entering), fit(to, !entering), progress),
+    radius: mix(resume?.radius ?? fromRadius * fromScale, toRadius, progress),
+  };
 }
 
 function sampleMotion(state: ShellState, request: Transition, origin: Origin | undefined): Motion {
@@ -366,21 +403,35 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
     const fromLive = fromPlayer || !!request.fromLive;
     const toLive = toPlayer || !!request.toLive;
     const fade = fromLive || toLive ? ease(time, true) : 0;
-    const radius = kind === 'cover-out' ? (w <= 600 ? 8 : 12) : w <= 750 ? 0 : 12;
+    const resume = request.resume;
+    const receding = resume ? !resume.back : back;
+    // Only the card owns badges. They must match it at both handoffs,
+    // regardless of the page's stacking direction or video readiness.
+    const entering = kind === 'cover-in';
+    const release = smooth(elapsed / motion.micro);
+    const restore = smooth((elapsed - (mediaDuration - motion.micro)) / motion.micro);
     return {
       ...still,
       kind,
-      back,
+      back: receding,
       fromLive,
       toLive,
-      incomingAlpha: back ? 1 : p,
-      outgoingAlpha: 1 - p,
-      incomingFrameAlpha: back ? 1 : Math.min(1, p / 0.65),
-      outgoingFrameAlpha: back ? 1 - p : 1,
-      ...coverGeometry(from, to, image, time, kind === 'cover-in'),
-      alpha: Math.min(1, fromLive ? fade / 0.3 : 1, toLive ? (1 - fade) / 0.3 : 1),
+      incomingAlpha: mix(resume?.outgoingAlpha ?? (receding ? 1 : 0), 1, p),
+      outgoingAlpha: (resume?.incomingAlpha ?? 1) * (1 - p),
+      incomingFrameAlpha: mix(
+        resume?.outgoingFrameAlpha ?? (receding ? 1 : 0),
+        1,
+        Math.min(1, p / 0.65),
+      ),
+      outgoingFrameAlpha: receding ? (resume?.incomingFrameAlpha ?? 1) * (1 - p) : 1,
+      ...coverGeometry(from, to, image, time, request),
+      decorAlpha: entering ? 1 - release : mix(resume?.decorAlpha ?? 0, 1, restore),
+      decorScale: mix(resume?.decorScale ?? request.fromScale ?? 1, 1, release),
+      alpha: Math.min(
+        fromLive ? mix(resume?.alpha ?? 0, 1, Math.min(1, fade / 0.3)) : 1,
+        toLive ? (1 - fade) / 0.3 : 1,
+      ),
       clip: [0, clipTop, w, h - clipTop],
-      radius: toPlayer ? 0 : (request.radius ?? radius),
     };
   }
 
@@ -426,16 +477,18 @@ export function createShell(initial: ShellState, _touch: boolean) {
       : f;
   });
   const animation = signal<Motion>(still);
-  // While the shared poster is in flight, only the composite should show
-  // this artwork. Keep live surfaces visible for the poster crossfade.
+  // The poster and live frame share one rounded overlay. Both page copies
+  // must stay hidden, including during the video crossfade.
   function hiddenAnchor(leaving: boolean) {
-    return computed<Rect | null>((last) => {
+    return computed<{ rect: Rect; radius: number } | null>((last) => {
       const request = state().transition;
-      const sample = animation();
-      if (!sample.image || !request || (leaving ? sample.fromLive : sample.toLive)) return null;
-      const anchor = leaving ? request.from : request.to;
-      if (!anchor) return null;
-      return last && anchor.every((value, i) => last[i] === value) ? last : anchor;
+      if (!animation().image || !request) return null;
+      const rect = leaving ? request.from : request.to;
+      if (!rect) return null;
+      const radius = (leaving ? request.fromRadius : request.toRadius) ?? 0;
+      return last && last.radius === radius && rect.every((value, i) => last.rect[i] === value)
+        ? last
+        : { rect, radius };
     });
   }
   const shift = computed(() => animation().incomingDx);
@@ -670,6 +723,7 @@ export function createShell(initial: ShellState, _touch: boolean) {
     dark,
     animation,
     compositeCover: computed(() => Boolean(state().compositeCover && animation().image)),
+    pixelSize: computed(() => 1 / state().dpr),
     hiddenSource: hiddenAnchor(true),
     hiddenTarget: hiddenAnchor(false),
     shift,

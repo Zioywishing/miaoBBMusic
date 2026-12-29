@@ -233,26 +233,43 @@ pub(crate) fn mount_viewer_image(
     url: &str,
     w: f32,
     h: f32,
-    geometry: impl FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
+    role: ImageRole,
+    geometry: impl Fn(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
 ) -> Option<NodeId> {
     if w <= 0. || h <= 0. || url.is_empty() {
         return None;
     }
-    let policy = ImageRole::Viewer.policy();
+    let policy = role.policy();
     let slot = engine.create_slot(None::<sk::Image>);
     let alpha = engine.create_slot(1.0_f32);
-    let visual = image_visual(slot, alpha, w, h, 0., policy, true, Some(geometry(slot)));
+    let mut visual = image_visual(slot, alpha, w, h, 0., policy, true, Some(geometry(slot)));
+    let mut fade = ImageFade::default();
+    if role == ImageRole::Viewer {
+        // Both layers use the same destination, even mid-pinch. Drop the
+        // preview at the end of the existing image fade.
+        let low = engine.create_slot(None::<sk::Image>);
+        let opaque = ImagePolicy {
+            fade_in: false,
+            ..policy
+        };
+        let preview = image_visual(low, alpha, w, h, 0., opaque, true, Some(geometry(slot)));
+        visual.content.splice(0..0, preview.content);
+        fade.underlay = Some(low);
+    }
     let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
     scene.images.push(ImageRef {
+        decor: None,
         node,
         slot,
         alpha,
-        fade: ImageFade::default(),
+        fade,
         url: url.into(),
-        role: ImageRole::Viewer,
+        role,
         card: None,
         w,
         h,
+        radius: 0.,
+        tier: crate::image_view::ImageTier::Lqip,
         stage: ImageStage::Empty,
         awaiting: false,
         preview: None,
@@ -307,16 +324,7 @@ impl Ui<'_> {
         );
     }
     pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
-        self.paint(x, y, w, h, |c| {
-            let mut p = fill(color);
-            p.set_stroke(true).set_stroke_width(1.);
-            c.draw_round_rect(
-                Rect::from_xywh(0.5, 0.5, w - 1., h - 1.),
-                (r - 0.5).max(0.),
-                (r - 0.5).max(0.),
-                &p,
-            );
-        });
+        self.paint(x, y, w, h, |c| border(c, w, h, r, color));
     }
     pub fn icon(&mut self, name: &str, x: f32, y: f32, size: f32, color: Color) {
         self.paint(x, y, size, size, |c| {
@@ -449,6 +457,7 @@ impl Ui<'_> {
         .then(|| crate::thumbs::Binding::attach(self.engine, &mut visual, w, h, radius));
         let node = self.visual(x, y, w, h, visual);
         self.scene.images.push(ImageRef {
+            decor: None,
             node,
             slot,
             alpha,
@@ -458,6 +467,8 @@ impl Ui<'_> {
             card,
             w,
             h,
+            radius,
+            tier: crate::image_view::ImageTier::Lqip,
             stage: ImageStage::Empty,
             awaiting: false,
             preview,
@@ -563,15 +574,24 @@ impl Ui<'_> {
 
     /// Mounts a fullscreen/zoomable image viewer through the single unified
     /// image pipeline while letting the viewer supply aspect-fitted geometry.
-    #[allow(dead_code)]
     pub fn viewer_image(
         &mut self,
         url: &str,
         w: f32,
         h: f32,
-        geometry: impl FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
+        role: ImageRole,
+        geometry: impl Fn(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
     ) -> Option<NodeId> {
-        mount_viewer_image(self.engine, self.scene, self.parent, url, w, h, geometry)
+        mount_viewer_image(
+            self.engine,
+            self.scene,
+            self.parent,
+            url,
+            w,
+            h,
+            role,
+            geometry,
+        )
     }
 
     /// Role-specific image without an automatic backdrop rectangle.
@@ -622,6 +642,28 @@ impl Ui<'_> {
         self.image_view(ImageSpec::new(url, ImageRole::Scrub, x, y, w, h, r).with_backdrop(self.p.soft));
     }
 
+    pub fn decorated_cover(&mut self, card: &Card, rect: Rect, radius: f32, decor: CoverDecor) {
+        let (x, y, w, h) = (rect.left, rect.top, rect.width(), rect.height());
+        let index = self.scene.images.len();
+        self.cover(card, x, y, w, h, radius);
+        let Some(image) = self.scene.images.get_mut(index) else {
+            return;
+        };
+        let decor = Rc::new(decor);
+        image.decor = Some(decor.clone());
+        // The same press parent owns both the image and all its decorations.
+        let original = self.parent;
+        let (x, y) = if let Ok(Some(parent)) = self.engine.parent(image.node)
+            && parent != original
+        {
+            self.parent = parent;
+            (0., 0.)
+        } else {
+            (x, y)
+        };
+        self.paint(x, y, w, h, |c| decor.draw(c, w, h, radius, 1.));
+        self.parent = original;
+    }
     pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
         let press_scale = matches!(card.action, Action::Go(_) | Action::Replace(_));
         self.image_view(
@@ -634,7 +676,19 @@ impl Ui<'_> {
         if w <= 0. || h <= 0. {
             return;
         }
-        let node = self.visual(x, y, w, h, VisualSpec::default());
+        self.context_hit(Rect::from_xywh(x, y, w, h), action, None)
+    }
+    pub fn context_hit(&mut self, rect: Rect, action: Action, menu: Option<Action>) {
+        let node = self.visual(
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            VisualSpec::default(),
+        );
+        if let Some(menu) = menu {
+            self.scene.context_actions.insert(node, menu);
+        }
         if action != Action::None {
             self.scene.order.push(node)
         }

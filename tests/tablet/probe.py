@@ -95,6 +95,11 @@ def tap(name, match=None, i=0, delay=.26):
     send("tap", x, y, delay=delay, label=name)
 
 
+def hold_tile(i=0):
+    _, _, x, y, _, _ = point("go.detail", i=i)
+    swipe(x, y, x, y, 650)
+
+
 def key(code="BACK", delay=.28):
     send("keyevent", "KEYCODE_" + code, delay=delay)
 

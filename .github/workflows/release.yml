@@ -257,6 +257,49 @@ jobs:
             cp artifacts/miaobili-mbx-sdk.tar.gz "$upload/"
           fi
 
+          badging="$("${ANDROID_HOME}/build-tools/35.0.0/aapt" dump badging "$signed_apk")"
+          version_code="$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<<"$badging" | head -n 1)"
+          apk_size="$(stat -c%s "$signed_apk")"
+          apk_sha256="$(awk '{print $1}' "$release_dir/SHA256SUMS")"
+          commit_time="$(git show -s --format=%ct HEAD)"
+          commit_subject="$(git show -s --format=%s HEAD)"
+          tag_notes="$(git tag -l --format='%(contents)' "$tag" 2>/dev/null | sed '/^$/d' || true)"
+          update_notes="${tag_notes:-$commit_subject}"
+
+          python3 - \
+            "$upload/update.json" \
+            "$version" \
+            "$version_code" \
+            "${GITHUB_SHA::7}" \
+            "$commit_time" \
+            "$apk_name" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${apk_name}" \
+            "$apk_size" \
+            "$apk_sha256" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
+            "$update_notes" <<'PY'
+          import json, sys
+          (
+              out_path, version, version_code, commit, built_at,
+              apk_name, apk_url, apk_size, sha256, release_url, notes
+          ) = sys.argv[1:]
+          payload = {
+              "version": version,
+              "versionCode": int(version_code),
+              "commit": commit,
+              "builtAt": int(built_at),
+              "apkName": apk_name,
+              "apkUrl": apk_url,
+              "apkSize": int(apk_size),
+              "sha256": sha256,
+              "releaseUrl": release_url,
+              "notes": notes,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -289,6 +332,7 @@ jobs:
             release_flags=(--latest)
           fi
 
+          compact_manifest="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), ensure_ascii=False, separators=(",", ":")))' "$RUNNER_TEMP/release-assets/update.json")"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           - Channel: **${channel_desc}**
           - Version: \`${VERSION}\` (\`${GITHUB_SHA::7}\`)
@@ -298,6 +342,8 @@ jobs:
           \`\`\`
           ${checksum}
           \`\`\`
+
+          <!-- miaobili-update:${compact_manifest} -->
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -81,6 +81,7 @@ final class LimPlayer implements Player.Listener {
                               String streamInfoJson);
         void onVideoSizeChanged(int width, int height);
         void onVideoColorMatrix(float[] matrix20OrNull);
+        void onVideoFrameCleared();
     }
 
     private final Context context;
@@ -395,10 +396,17 @@ final class LimPlayer implements Player.Listener {
             setAudioOnly(false);
             return;
         }
+        boolean wasAudioOnly = audioOnly;
         if (audioTrack || videoTrack) audioOnly = audioTrack && (listenOnly || !videoTrack);
         if (audioOnly) {
             renderedTexture = null;
             renderedExternalFrame = false;
+            if (!wasAudioOnly && container == null && player != null) {
+                player.clearVideoSurface();
+                if (listener != null && !released) {
+                    listener.onVideoFrameCleared();
+                }
+            }
         }
         unsupportedTrack = (videoTrack && !listenOnly && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
                 || (audioTrack && !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO));
@@ -434,6 +442,9 @@ final class LimPlayer implements Player.Listener {
         if (container == null) {
             if (audioOnly) {
                 player.clearVideoSurface();
+                if (listener != null && !released) {
+                    listener.onVideoFrameCleared();
+                }
             } else if (!background && externalSurface != null && externalSurface.isValid() && hasActiveMedia()) {
                 notifyCachedVideoSize();
                 player.setVideoSurface(externalSurface);
@@ -662,6 +673,9 @@ final class LimPlayer implements Player.Listener {
         listenOnly = false;
         aspect = 0;
         video.setVideoActive(false);
+        if (listener != null && !released) {
+            listener.onVideoFrameCleared();
+        }
     }
 
     private final Runnable heartbeat = new Runnable() {

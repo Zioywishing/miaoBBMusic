@@ -224,6 +224,8 @@ describe('reference motion', () => {
     kind: 'cover-in',
     key: 'BV1',
     from: card,
+    fromRadius: 16,
+    toRadius: 0,
     to: entry,
     image: [640, 360],
     elapsedMs: 40,
@@ -274,15 +276,15 @@ describe('reference motion', () => {
     ui.update({ ...watch, transition: shared }, 100);
     const a = ui.animation();
     expect(a.kind).toBe('cover-in');
-    expect(ui.hiddenSource()).toEqual(card);
-    expect(ui.hiddenTarget()).toEqual(entry);
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
+    expect(ui.hiddenTarget()).toEqual({ rect: entry, radius: 0 });
     expect(a.incomingDx).toBe(0);
     expect(a.outgoingDx).toBe(0);
     near(a.rect, [39.7757, 272.8241, 539.7017, 290.5785]);
     near(a.image, [51.3345, 272.8241, 516.584, 290.5785]);
     near([a.incomingAlpha, a.incomingFrameAlpha, a.outgoingAlpha], [0.483573, 0.743958, 0.516427]);
     expect(a.clip).toEqual([0, 61, 1280, 739]);
-    expect(a.radius).toBe(12);
+    expect(a.radius).toBeCloseTo((16 * (816 - 539.7017)) / (816 - 283), 4);
     ui.update({ ...watch, transition: { ...shared, elapsedMs: 240 } }, 101);
     near(ui.animation().rect, [32.058, 114.1925, 813.9385, 430.9448]);
     ui.update({ ...watch, transition: { ...shared, elapsedMs: 320 } }, 102);
@@ -292,28 +294,110 @@ describe('reference motion', () => {
     expect(ui.hiddenTarget()).toBeNull();
   });
 
-  test('live endpoints stay visible for the poster crossfade', () => {
+  test('press scaling only affects the moving poster and a reversal retains its exact crop', () => {
+    const ui = createShell(state(), false);
+    const enter = { ...shared, fromScale: 0.984, elapsedMs: 0 };
+    ui.update({ ...watch, transition: enter }, 0);
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
+    expect(ui.animation().radius).toBeCloseTo(16 * 0.984, 5);
+    expect(ui.animation().rect![2]).toBeCloseTo(card[2] * 0.984, 5);
+    ui.update({ ...watch, transition: { ...enter, elapsedMs: 40 } }, 40);
+    const resume = ui.animation();
+    const leave: Transition = {
+      ...shared,
+      kind: 'cover-out',
+      from: entry,
+      to: card,
+      fromRadius: 0,
+      toRadius: 16,
+      resume,
+      elapsedMs: 0,
+    };
+    ui.update(state({ transition: leave }), 40);
+    const reversed = ui.animation();
+    expect(reversed).toMatchObject({
+      rect: resume.rect,
+      image: resume.image,
+      radius: resume.radius,
+      incomingAlpha: resume.outgoingAlpha,
+      outgoingAlpha: resume.incomingAlpha,
+      outgoingFrameAlpha: resume.incomingFrameAlpha,
+    });
+    expect(ui.hiddenSource()).toEqual({ rect: entry, radius: 0 });
+    ui.update(state({ transition: { ...leave, elapsedMs: 319.99 } }), 360);
+    expect(ui.animation().radius).toBeCloseTo(16, 4);
+    near(ui.animation().rect, card);
+  });
+
+  test('card badges match both endpoints, fade smoothly and carry their opacity through back', () => {
+    const ui = createShell(state(), false);
+    const enter = (elapsedMs: number) => {
+      ui.update({ ...watch, transition: { ...shared, elapsedMs } }, elapsedMs);
+      return ui.animation();
+    };
+    expect(enter(0).decorAlpha).toBe(1);
+    expect(enter(1).decorAlpha).toBeGreaterThan(0.999);
+    const resume = enter(motion.micro / 2);
+    expect(resume.decorAlpha).toBeCloseTo(0.5, 6);
+    const leave: Transition = {
+      ...shared,
+      kind: 'cover-out',
+      from: entry,
+      to: card,
+      fromRadius: 0,
+      toRadius: 16,
+      elapsedMs: 0,
+      resume,
+    };
+    ui.update(state({ transition: leave }), 60);
+    expect(ui.animation().decorAlpha).toBe(resume.decorAlpha);
+    expect(enter(motion.micro).decorAlpha).toBe(0);
+    expect(enter(319).decorAlpha).toBe(0);
+    for (const [ms, opacity] of [
+      [0, 0],
+      [200, 0],
+      [260, 0.5],
+      [319.99, 1],
+    ] as const) {
+      ui.update(state({ transition: { ...leave, resume: null, elapsedMs: ms } }), 320 + ms);
+      expect(ui.animation().decorAlpha).toBeCloseTo(opacity, 6);
+    }
+    ui.update(state({ transition: { ...leave, resume: null, elapsedMs: 320 } }), 640);
+    expect(ui.hiddenTarget()).toBeNull();
+  });
+
+  test('live endpoints share the moving clip during the poster crossfade', () => {
     const ui = createShell(state(), false);
     ui.update({ ...watch, transition: { ...shared, toLive: true, elapsedMs: 240 } }, 240);
-    expect(ui.hiddenSource()).toEqual(card);
-    expect(ui.hiddenTarget()).toBeNull();
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
+    expect(ui.hiddenTarget()).toEqual({ rect: entry, radius: 0 });
     expect(ui.animation().alpha).toBeLessThan(0.05);
     const reverse = {
       ...shared,
       kind: 'cover-out',
       from: entry,
       to: card,
+      fromRadius: 0,
+      toRadius: 16,
       fromLive: true,
     } as const;
     ui.update(state({ transition: { ...reverse, elapsedMs: 0 } }), 340);
-    expect(ui.hiddenSource()).toBeNull();
-    expect(ui.hiddenTarget()).toEqual(card);
+    expect(ui.hiddenSource()).toEqual({ rect: entry, radius: 0 });
+    expect(ui.hiddenTarget()).toEqual({ rect: card, radius: 16 });
     expect(ui.animation().alpha).toBe(0);
   });
 
   test('return keeps the destination opaque and recedes to a visible card', () => {
     const ui = createShell(watch, false);
-    const reverse = { ...shared, kind: 'cover-out', from: entry, to: card, elapsedMs: 80 } as const;
+    const reverse = {
+      ...shared,
+      kind: 'cover-out',
+      from: entry,
+      to: card,
+      fromRadius: 0,
+      toRadius: 16,
+      elapsedMs: 80,
+    } as const;
     ui.update(state({ route: 'search', transition: reverse }), 80);
     const a = ui.animation();
     expect(a.back).toBeTrue();
@@ -336,9 +420,9 @@ describe('reference motion', () => {
     const hero = [0, 106.1875, 390, 219.375] as const;
     const stage = [0, 106.1875, 390, 218.375] as const;
     const screen = [0, 0, 390, 844] as const;
-    ui.update({ ...phone, transition: { ...shared, from: preview, to: hero } }, 40);
+    ui.update({ ...phone, transition: { ...shared, from: preview, to: hero, fromRadius: 12 } }, 40);
     near(ui.animation().rect, [7.2574, 270.1586, 250.0365, 140.6455]);
-    expect(ui.animation().radius).toBe(0);
+    expect(ui.animation().radius).toBeCloseTo((12 * (390 - 250.0365)) / 270, 4);
     ui.update(
       {
         ...phone,
@@ -361,11 +445,18 @@ describe('reference motion', () => {
       {
         ...phone,
         route: 'search',
-        transition: { ...shared, kind: 'cover-out', from: hero, to: preview },
+        transition: {
+          ...shared,
+          kind: 'cover-out',
+          from: hero,
+          to: preview,
+          fromRadius: 0,
+          toRadius: 12,
+        },
       },
       200,
     );
-    expect(ui.animation().radius).toBe(8);
+    expect(ui.animation().radius).toBeCloseTo((12 * (250.0365 - 120)) / 270, 4);
   });
 
   test('resize and reduced motion cancel pending layers even if the old clock continues', () => {

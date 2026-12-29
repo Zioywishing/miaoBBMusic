@@ -27,6 +27,9 @@ use lim_ui_core::{
 use skia_safe::{self as sk, Color, Rect};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
 
+mod cover_decor;
+pub use cover_decor::{CoverBadge, CoverDecor, border};
+
 pub type Offsets = HashMap<&'static str, [f32; 2]>;
 pub type Slider = Rc<dyn Fn(f32) -> Action>;
 
@@ -54,6 +57,8 @@ fn vec4_to_color([r, g, b, a]: [f32; 4]) -> Color {
 
 #[derive(Clone)]
 pub struct PosterOverlay {
+    pub decor: Option<Rc<CoverDecor>>,
+    pub live: Option<sk::Picture>,
     pub image: sk::Image,
     pub motion: crate::script::Motion,
 }
@@ -76,22 +81,31 @@ impl NativeDraw for PosterDraw {
             if let Some([a, b, l, t]) = motion.clip {
                 canvas.clip_rect(Rect::from_xywh(a, b, l, t), sk::ClipOp::Intersect, false);
             }
+            canvas.save();
             canvas.clip_rrect(
                 sk::RRect::new_rect_xy(Rect::from_xywh(x, y, cw, ch), motion.radius, motion.radius),
                 sk::ClipOp::Intersect,
                 true,
             );
+            // A "ready" notification can precede texture import. Keep the
+            // poster opaque until a video picture is actually available.
+            let alpha = if let Some(live) = &overlay.live {
+                canvas.draw_picture(live, Some(&sk::Matrix::translate((x, y))), None);
+                motion.alpha.clamp(0., 1.)
+            } else {
+                1.
+            };
             let poster = Rect::from_xywh(ix, iy, iw, ih);
             if iw < cw || ih < ch {
                 // Only fill the bars. The live video must remain visible under
                 // the poster during the existing alpha handoff.
                 canvas.save();
                 canvas.clip_rect(poster, sk::ClipOp::Difference, false);
-                canvas.draw_paint(fill(Color::BLACK).set_alpha_f(motion.alpha));
+                canvas.draw_paint(fill(Color::BLACK).set_alpha_f(alpha));
                 canvas.restore();
             }
             let mut paint = fill(Color::WHITE);
-            paint.set_alpha_f(motion.alpha.clamp(0., 1.));
+            paint.set_alpha_f(alpha);
             canvas.draw_image_rect_with_sampling_options(
                 &overlay.image,
                 None,
@@ -99,6 +113,22 @@ impl NativeDraw for PosterDraw {
                 sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
                 &paint,
             );
+            canvas.restore();
+            if let Some(decor) = &overlay.decor
+                && motion.decor_alpha > 0.
+            {
+                // Apply press feedback only, never the poster's expansion.
+                let s = motion.decor_scale;
+                canvas.translate((x, y));
+                canvas.scale((s, s));
+                decor.draw(
+                    canvas,
+                    cw / s,
+                    ch / s,
+                    motion.radius / s,
+                    motion.decor_alpha,
+                );
+            }
             canvas.restore();
         }
     }
@@ -115,7 +145,42 @@ pub struct Lane {
     pub slot: Slot<[f32; 2]>,
 }
 
+/// Static silhouette shared by the page mask and the GPU snapshot. Page
+/// capture removes press feedback, so the flying poster applies it separately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverAnchor {
+    pub rect: Rect,
+    pub radius: f32,
+}
+
+impl CoverAnchor {
+    pub fn stage([x, y, w, h]: [f32; 4]) -> Self {
+        Self {
+            rect: Rect::from_xywh(x, y, w, h),
+            radius: 0.,
+        }
+    }
+
+    pub fn erase(self, canvas: &sk::Canvas, bg: Color, dpr: f32) {
+        // Match the static hole in pageLayer. An identical AA edge would
+        // blend the original edge twice, leaving a thin ghost on the page.
+        let bleed = if self.radius > 0. { 1. / dpr } else { 0. };
+        let rect = self.rect.with_outset((bleed, bleed));
+        let radius = self.radius + bleed;
+        canvas.draw_rrect(sk::RRect::new_rect_xy(rect, radius, radius), &fill(bg));
+    }
+}
+
+pub struct MediaHit {
+    pub decor: Option<Rc<CoverDecor>>,
+    pub anchor: CoverAnchor,
+    pub scale: f32,
+    pub image: Option<sk::Image>,
+    pub card: Card,
+}
+
 pub struct ImageRef {
+    pub decor: Option<Rc<CoverDecor>>,
     pub node: NodeId,
     pub url: String,
     pub role: ImageRole,
@@ -125,6 +190,8 @@ pub struct ImageRef {
     pub preview: Option<crate::thumbs::Binding>,
     pub w: f32,
     pub h: f32,
+    pub radius: f32,
+    pub tier: crate::image_view::ImageTier,
     pub stage: ImageStage,
     pub awaiting: bool,
     pub card: Option<Card>,
@@ -179,6 +246,7 @@ pub struct Scene {
     pub glass_notice: Option<&'static str>,
     pub glass_warned: bool,
     pub watch: crate::watch::Rail,
+    pub viewer: crate::gallery::Viewer,
     pub clock: crate::controls::TransportClock,
     pub occluded: Slot<f32>,
     pub glass: crate::glass::Materials,
@@ -239,6 +307,7 @@ pub struct Scene {
     pub root: NodeId,
     pub layers: Vec<NodeId>,
     pub actions: HashMap<NodeId, Action>,
+    pub context_actions: HashMap<NodeId, Action>,
     pub order: Vec<NodeId>,
     // Line / quality triggers, in window coordinates. Avoid forcing a spatial
     // snapshot between building the controls and attaching the popup.
@@ -346,6 +415,7 @@ impl Scene {
             glass_notice: None,
             glass_warned: false,
             watch: crate::watch::Rail::new(engine),
+            viewer: crate::gallery::Viewer::new(engine),
             clock: Default::default(),
             tile_captions: lim_text::LayoutCache::new(96, 512),
             tile_labels: lim_text::LayoutCache::new(144, 160),
@@ -411,6 +481,7 @@ impl Scene {
             order: vec![],
             live_anchors: [None; 2],
             actions: HashMap::new(),
+            context_actions: HashMap::new(),
             lanes: HashMap::new(),
             windows: Default::default(),
             momentum: HashMap::new(),
@@ -664,6 +735,10 @@ impl Scene {
             (Some(_), None) | (None, Some(_)) => true,
             (Some(old), Some(new)) => {
                 old.image.unique_id() != new.image.unique_id()
+                    || (old.motion.decor_alpha - new.motion.decor_alpha).abs() > 1e-5
+                    || (old.motion.decor_scale - new.motion.decor_scale).abs() > 1e-5
+                    || old.live.is_some()
+                    || new.live.is_some()
                     || old.motion.rect != new.motion.rect
                     || old.motion.image != new.motion.image
                     || old.motion.clip != new.motion.clip
@@ -838,6 +913,9 @@ impl Scene {
         for i in self.images.drain(..) {
             engine.destroy_slot(i.slot)?;
             engine.destroy_slot(i.alpha)?;
+            if let Some(slot) = i.fade.underlay {
+                engine.destroy_slot(slot)?;
+            }
             if let Some(preview) = i.preview {
                 preview.destroy(engine)?;
             }
@@ -847,6 +925,7 @@ impl Scene {
         }
         self.windows.get_mut().clear();
         self.actions.clear();
+        self.context_actions.clear();
         self.order.clear();
         self.live_anchors.fill(None);
         self.sliders.clear();
@@ -869,6 +948,7 @@ impl Scene {
         self.switches.teardown(engine)?;
         self.disclosures.teardown(engine)?;
         self.watch.teardown(engine)?;
+        self.viewer.teardown(engine)?;
         for slot in [
             self.bottom_shift,
             self.search_shift,
@@ -926,7 +1006,8 @@ impl Scene {
     }
 
     pub fn ui_motions_active(&self) -> bool {
-        self.tab_line.active()
+        self.viewer.active()
+            || self.tab_line.active()
             || self.switches.active()
             || self.disclosures.active()
             || self.cover_tweens.iter().any(|t| t.motion.active())
@@ -962,6 +1043,7 @@ impl Scene {
     }
 
     pub fn sample_ui_motions(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
+        self.viewer.sample(engine, reduced)?;
         self.tab_line.sample(engine, reduced)?;
         self.switches.sample(engine, reduced)?;
         self.disclosures.sample(engine, reduced)?;
@@ -1313,13 +1395,19 @@ impl Scene {
             // Synchronous cache/remount hits on first visibility pass reveal at alpha=1.0
             // with zero flash; images arriving after an async wait fade in over 160 ms.
             let cached = !i.awaiting;
+            let upgrade =
+                !from_empty && resolved.stage.is_full() && !reduced && i.fade.underlay.is_some();
+            if upgrade && let Some(low) = i.fade.underlay {
+                engine.set_slot(low, engine.get_slot(i.slot)?.clone())?;
+            }
             engine.set_slot(i.slot, Some(resolved.image))?;
+            i.tier = resolved.tier;
             i.stage = resolved.stage;
             i.fade.reveal(
                 engine,
                 i.alpha,
-                from_empty,
-                cached,
+                from_empty || upgrade,
+                cached && !upgrade,
                 i.role.policy().fade_in,
                 reduced,
             )?;
@@ -1345,6 +1433,47 @@ impl Scene {
         key: &str,
     ) -> Option<(Rect, Option<sk::Image>, Card)> {
         self.visible_media(engine, key, Rect::from_wh(100000., 100000.))
+            .map(|hit| (hit.anchor.rect, hit.image, hit.card))
+    }
+
+    pub fn thumbnail_bounds(
+        &mut self,
+        engine: &mut UiEngine,
+        url: &str,
+        viewport: Rect,
+        point: (f32, f32),
+    ) -> Option<Rect> {
+        // The viewer and its preloaded neighbours follow the backing page.
+        // Ignore those nodes, including when navigating to a different slide.
+        let ids: Vec<_> = self
+            .images
+            .iter()
+            .take_while(|i| i.role != ImageRole::Viewer)
+            .filter(|i| i.url == url && matches!(i.role, ImageRole::Photo | ImageRole::Thumbnail))
+            .map(|i| i.node)
+            .collect();
+        ids.into_iter()
+            .rev()
+            .filter_map(|node| {
+                let bounds = self.bounds(engine, node)?;
+                if !viewport.intersects(bounds) {
+                    return None;
+                }
+                let mut parent = engine.parent(node).ok().flatten();
+                while let Some(id) = parent {
+                    if self.lanes.values().any(|l| l.node == id)
+                        && !self.bounds(engine, id)?.intersects(bounds)
+                    {
+                        return None;
+                    }
+                    parent = engine.parent(id).ok().flatten();
+                }
+                Some(bounds)
+            })
+            .min_by(|a, b| {
+                let distance = |r: &Rect| (point.0 - r.center_x()).hypot(point.1 - r.center_y());
+                distance(a).total_cmp(&distance(b))
+            })
     }
 
     pub fn visible_media(
@@ -1352,7 +1481,7 @@ impl Scene {
         engine: &mut UiEngine,
         key: &str,
         viewport: Rect,
-    ) -> Option<(Rect, Option<sk::Image>, Card)> {
+    ) -> Option<MediaHit> {
         // A related item and the hero (or two feed pages) can share a BV.
         // Never animate to an off-screen duplicate merely because it came first.
         for index in 0..self.images.len() {
@@ -1364,7 +1493,7 @@ impl Scene {
                 continue;
             }
             if let Some(found) = self.media_at(engine, index)
-                && viewport.intersects(found.0)
+                && viewport.intersects(found.anchor.rect)
             {
                 return Some(found);
             }
@@ -1372,14 +1501,18 @@ impl Scene {
         None
     }
 
-    fn media_at(
-        &mut self,
-        engine: &mut UiEngine,
-        index: usize,
-    ) -> Option<(Rect, Option<sk::Image>, Card)> {
+    fn media_at(&mut self, engine: &mut UiEngine, index: usize) -> Option<MediaHit> {
         let image = &self.images[index];
         let node = image.node;
         let card = image.card.clone()?;
+        let radius = image.radius;
+        let decor = image.decor.clone();
+        let scale = self
+            .cover_slots
+            .iter()
+            .find(|(i, _)| *i == index)
+            .and_then(|(_, slot)| engine.get_slot(*slot).ok())
+            .map_or(1., |m| m.scale_x());
         let source = image
             .preview
             .as_ref()
@@ -1389,18 +1522,33 @@ impl Scene {
 
         // Query shared endpoints at exactly the same offset as freeze_page.
         // Restore the presented slot even when the node has no usable bounds.
-        if image.preview.is_some()
+        let bounds = if image.preview.is_some()
             && let Some(lane) = self.lanes.get("page").filter(|lane| lane.card_feed)
         {
             let slot = lane.slot;
             let shown = *engine.get_slot(slot).ok()?;
-            if engine.set_slot(slot, lane.state.offset()).ok()? {
-                let bounds = self.bounds(engine, node);
+            let changed = engine.set_slot(slot, lane.state.offset()).ok()?;
+            let bounds = self.bounds(engine, node);
+            if changed {
                 engine.set_slot(slot, shown).ok()?;
-                return Some((bounds?, source, card));
             }
+            bounds?
+        } else {
+            self.bounds(engine, node)?
+        };
+        let mut rect = bounds;
+        if scale != 1. {
+            // Undo the centered cover_matrix just as capture_page_offscreen does.
+            let inset = (1. - scale.recip()) * 0.5;
+            rect.inset((bounds.width() * inset, bounds.height() * inset));
         }
-        Some((self.bounds(engine, node)?, source, card))
+        Some(MediaHit {
+            decor,
+            anchor: CoverAnchor { rect, radius },
+            scale,
+            image: source,
+            card,
+        })
     }
 }
 

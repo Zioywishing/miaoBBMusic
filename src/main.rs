@@ -321,6 +321,7 @@ Available routes include {ROUTES}."
             raster_color_type: Some(ColorType::N32),
             renderer_is_gpu: cfg!(all(target_os = "macos", feature = "macos-metal")),
             avif_decoder: None,
+            build_info: miaobili_lim::updater::BuildInfo::desktop(),
         };
         match opts.screenshot {
             Some(path) => screenshot(launch, &path, opts.size.unwrap_or((1280, 800)), opts.wait),

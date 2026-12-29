@@ -1,6 +1,7 @@
 //! FollowingPageView, DynamicFeedCard, LivePageView, SpacePageView and
 //! their drawers. Dimensions below are CSS border boxes at the 16px root.
-//! All view state belongs to the route. The catalog owns IO and filtering.
+//! Routes select content. The scene owns transient motion and gestures.
+use crate::image_view::{ImageRole, ImageSpec};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
@@ -303,8 +304,6 @@ fn glyph(ui: &mut Ui<'_>, name: &str, x: f32, y: f32, size: f32, color: Color) {
     let delegate = match name {
         "like" => Some("thumb-up"),
         "queue" => Some("list-plus"),
-        "photo-prev" => Some("chevron-left"),
-        "photo-next" => Some("chevron"),
         "user-plus" | "user-check" | "heart" | "smile" | "send" | "down" | "up" => Some(name),
         _ => None,
     };
@@ -334,8 +333,6 @@ fn glyph(ui: &mut Ui<'_>, name: &str, x: f32, y: f32, size: f32, color: Color) {
         "lock" => {
             "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z"
         }
-        "photo-zoom" => "M21 21l-4.34-4.34 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M10 7v6 M7 10h6",
-        "photo-restore" => "M21 21l-4.34-4.34 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M7 10h6",
         "arrow-down" => "M12 5v14 M19 12l-7 7-7-7",
         "send-diagonal" => {
             "M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.178a2 2 0 0 1 1.114 1.114z M21.854 2.147l-10.94 10.939"
@@ -1092,8 +1089,60 @@ fn image_url(image: &Value) -> &str {
     }
 }
 
-// The watch view may pass one URL. Dynamic, article and comment thumbnails
-// share the URL list contract and keep per-slide metadata in the same order.
+/// Keep wrapping, hit geometry and gallery ordering identical across watch,
+/// nested threads and social replies. Decoding never changes the row height.
+pub(crate) fn comment_pictures(
+    ui: &mut Ui<'_>,
+    item: &Value,
+    x: f32,
+    y: f32,
+    width: f32,
+    before: f32,
+) -> f32 {
+    const H: f32 = 84.;
+    const GAP: f32 = 8.;
+    let pics = list(&item["pictures"]);
+    let meta = |i: usize| {
+        if pics[i].is_object() {
+            &pics[i]
+        } else {
+            &item["pictureMeta"][i]
+        }
+    };
+    let mut gallery = None;
+    let (mut dx, mut h) = (0., 0.);
+    for (i, pic) in pics.iter().enumerate() {
+        let url = image_url(pic);
+        if url.is_empty() || width <= 0. {
+            continue;
+        }
+        let [iw, ih] = Photo::new(url, meta(i)).size;
+        let ratio = if iw > 0. && ih > 0. {
+            (iw / ih).clamp(2. / 3., 16. / 9.)
+        } else {
+            1.
+        };
+        let w = (H * ratio).min(width);
+        if dx == 0. || dx + w > width {
+            h += GAP + H;
+            dx = 0.;
+        }
+        if y + h < before && ui.visible_band(y + h - H, H) {
+            let images = gallery.get_or_insert_with(|| pics.iter().enumerate().map(|(j, v)| {
+                let m = meta(j);
+                json!({"url":image_url(v),"caption":item["memberName"],"width":m["width"],"height":m["height"],"originalUrl":m["originalUrl"]})
+            }).collect::<Vec<_>>());
+            ui.image_view(
+                ImageSpec::new(url, ImageRole::Thumbnail, x + dx, y + h - H, w, H, 12.)
+                    .with_backdrop(ui.p.soft),
+            );
+            ui.hit(x + dx, y + h - H, w, H, image_link(images, i, &Value::Null));
+        }
+        dx += w + GAP;
+    }
+    h
+}
+
 fn image_link(images: &[Value], selected: usize, dynamic_id: &Value) -> Action {
     let Some(item) = images.get(selected) else {
         return Action::None;
@@ -1151,7 +1200,6 @@ impl<'a> Photo<'a> {
 struct Lightbox<'a> {
     photos: Vec<Photo<'a>>,
     index: usize,
-    zoomed: bool,
     dynamic_id: u64,
 }
 impl<'a> Lightbox<'a> {
@@ -1192,7 +1240,6 @@ impl<'a> Lightbox<'a> {
         Some(Self {
             photos,
             index,
-            zoomed: params["zoomed"] == true,
             dynamic_id: n(&params["dynamicId"]),
         })
     }
@@ -1208,7 +1255,7 @@ impl<'a> Lightbox<'a> {
         };
         local(
             json!({"index":index,"url":photo.url,"caption":photo.caption,
-            "originalUrl":photo.original,"zoomed":false}),
+            "originalUrl":photo.original}),
         )
     }
     fn links(&self) -> Vec<Button> {
@@ -1240,13 +1287,6 @@ pub fn image_step(route: &Route, delta: isize) -> Action {
     }
     Lightbox::new(&route.params).map_or(Action::None, |gallery| gallery.step(delta))
 }
-pub fn image_zoom(route: &Route) -> Action {
-    if route.name != "image" {
-        return Action::None;
-    }
-    local(json!({"zoomed":route.params["zoomed"]!=true}))
-}
-
 fn comment_link(v: &Value, article: bool) -> Action {
     let video = &v["video"];
     let id = first(video, &["bvid", "id", "videoId"]);
@@ -2183,7 +2223,7 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
             .filter(|(v, _)| v["video"].is_object())
             .map(|(v, _)| {
                 let mut item = v["video"].clone();
-                item["pubTimeLabel"] = v["pubTimeLabel"].clone();
+                item["pubTs"] = v["pubTs"].clone();
                 item["dynamicId"] = v["id"].clone();
                 clip(&item)
             })
@@ -2884,19 +2924,7 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             return;
         }
         let draw_videos = |ui: &mut Ui<'_>, h: &mut f32| {
-            let clips: Vec<_> = cards(page)
-                .cloned()
-                .map(|mut c| {
-                    if tab == "videos"
-                        && let Action::Go(r) = &mut c.action
-                        && r.params["tile"].is_object()
-                    {
-                        let label = date(&r.params["tile"]["pubdate"], "%Y-%m-%d");
-                        r.params["tile"]["pubdateLabel"] = json!(label);
-                    }
-                    c
-                })
-                .collect();
+            let clips: Vec<_> = cards(page).cloned().collect();
             let row_gap = if ui.w <= crate::chrome::NARROW {
                 20.
             } else {
@@ -4803,19 +4831,7 @@ impl<'a> Comments<'a> {
         );
         rich.draw(ui, b.down(h));
         h += rich.body.height;
-        let pics = list(&item["pictures"]);
-        if !pics.is_empty() {
-            let width = b.w.min(84.);
-            let per_row = ((b.w + 7.2) / (width + 7.2)).floor().max(1.) as usize;
-            for (i, pic) in pics.iter().enumerate() {
-                if i % per_row == 0 {
-                    h += 7.2 + width;
-                }
-                let rect = b.at((i % per_row) as f32 * (width + 7.2), h - width, width);
-                rect.photo(ui, image_url(pic), width, 8.);
-                rect.hit(ui, width, image_link(pics, i, &Value::Null));
-            }
-        }
+        h += comment_pictures(ui, item, b.x, b.y + h, b.w, f32::INFINITY);
         if item["upLiked"] == true {
             let label = "UP 觉得很赞";
             let size = inline_width(ui, label, 11.52, false);
@@ -4985,419 +5001,130 @@ impl<'a> Comments<'a> {
     }
 }
 
-// ImageGalleryLightbox.vue. Keep the intrinsic aspect ratio when the
-// gateway completes a request after this retained scene has been built.
-#[derive(Clone, Copy)]
-struct PhotoFrame {
-    w: f32,
-    h: f32,
-    stage_h: f32,
-    bottom: f32,
-    intrinsic: [f32; 2],
-    zoomed: bool,
-}
-impl PhotoFrame {
-    const PAN: f32 = 320.;
-    fn pan(self) -> f32 {
-        if self.zoomed { Self::PAN } else { 0. }
-    }
-    fn bounds(self, decoded: [f32; 2]) -> Rect {
-        // Original dimensions survive the image cache's edge-size cap.
-        let [iw, ih] = if decoded.iter().all(|v| *v > 0.) {
-            // Use the loaded raster's aspect ratio even if its metadata was stale.
-            let original_edge = self.intrinsic[0].max(self.intrinsic[1]);
-            let factor = (original_edge / decoded[0].max(decoded[1])).max(1.);
-            [decoded[0] * factor, decoded[1] * factor]
-        } else {
-            self.intrinsic
-        };
-        if iw <= 0. || ih <= 0. {
-            return Rect::from_wh(0., 0.);
-        }
-        let max_w = (self.w * 0.94).min(1088.);
-        let max_h = (self.h - 88.).max(1.);
-        let scale = (max_w / iw).min(max_h / ih).min(1.) * if self.zoomed { 2. } else { 1. };
-        let (w, h) = (iw * scale, ih * scale);
-        Rect::from_xywh(
-            self.pan() + (self.w - w) / 2.,
-            self.pan() + (self.stage_h + 8. - self.bottom - h) / 2.,
-            w,
-            h,
-        )
-    }
-    fn image_bounds(self, image: &Option<skia_safe::Image>) -> Rect {
-        let decoded = image
-            .as_ref()
-            .map_or([0., 0.], |i| [i.width() as f32, i.height() as f32]);
-        self.bounds(decoded)
-    }
-    #[cfg(test)]
-    fn bind(
-        self,
-        engine: &mut lim_ui_core::UiEngine,
-        scene: &mut crate::scene::Scene,
-        parent: lim_ui_core::NodeId,
-        url: &str,
-    ) {
-        self.bind_animated(engine, scene, parent, url, 0, None, None, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_animated(
-        self,
-        engine: &mut lim_ui_core::UiEngine,
-        scene: &mut crate::scene::Scene,
-        parent: lim_ui_core::NodeId,
-        url: &str,
-        index: usize,
-        zoom_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
-        slide_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
-        loaded: Option<std::rc::Rc<std::cell::Cell<bool>>>,
-    ) {
-        use crate::image_view::{ImageFade, ImageRole, ImageStage};
-        use lim_ui_core::{
-            BoundsPolicy, ClipScope, DrawOp, ImageSource, NodeShape, Reactive, VisualSpec,
-        };
-        let (w, h) = (self.w + 2. * self.pan(), self.stage_h + 2. * self.pan());
-        let slot = engine.create_slot(None::<skia_safe::Image>);
-        let alpha = engine.create_slot(1.0_f32);
-        let mut deps = vec![slot.into()];
-        if let Some(zs) = zoom_slot {
-            deps.push(zs.into());
-        }
-        if let Some(ss) = slide_slot {
-            deps.push(ss.into());
-        }
-        let animated_rect =
-            move |base: Rect, zoom_val: Option<f32>, slide_val: Option<f32>| -> Rect {
-                if base.is_empty() {
-                    return base;
-                }
-                let mut rect = base;
-                if let Some(scale) = zoom_val {
-                    let target = if self.zoomed { 2. } else { 1. };
-                    let ratio = (scale / target).clamp(0.5, 2.0);
-                    let cx = rect.center_x();
-                    let cy = rect.center_y();
-                    let nw = rect.width() * ratio;
-                    let nh = rect.height() * ratio;
-                    rect = Rect::from_xywh(cx - nw * 0.5, cy - nh * 0.5, nw, nh);
-                }
-                if let Some(cur) = slide_val {
-                    let dx = (index as f32 - cur).clamp(-1., 1.) * self.w.min(120.);
-                    rect = rect.with_offset((dx, 0.));
-                }
-                rect
-            };
-        let loaded_flag = loaded.clone();
-        let shape = Reactive::dynamic(deps.clone(), move |ctx| {
-            let img = ctx.read(slot)?;
-            if let Some(flag) = &loaded_flag {
-                flag.set(img.is_some());
-            }
-            let zoom_val = zoom_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
-            let slide_val = slide_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
-            let dst = animated_rect(self.image_bounds(img), zoom_val, slide_val);
-            let r = if self.zoomed { 20. } else { 10. };
-            Ok(NodeShape::RRect(skia_safe::RRect::new_rect_xy(dst, r, r)))
-        });
-        let dst = Reactive::dynamic(deps, move |ctx| {
-            let img = ctx.read(slot)?;
-            if let Some(flag) = &loaded {
-                flag.set(img.is_some());
-            }
-            let zoom_val = zoom_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
-            let slide_val = slide_slot.and_then(|s| ctx.read(s).ok().map(|v| v[0]));
-            Ok(animated_rect(self.image_bounds(img), zoom_val, slide_val))
-        });
-        let paint = match slide_slot {
-            Some(ss) => Some(Reactive::dynamic([alpha.into(), ss.into()], move |ctx| {
-                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
-                let cur = ctx.read(ss)?[0];
-                let dist = (index as f32 - cur).abs().min(1.);
-                let mut p = Paint::default();
-                p.set_alpha_f(fade_a * (0.25 + 0.75 * (1. - dist)));
-                Ok(p)
-            })),
-            None => Some(Reactive::dynamic([alpha.into()], move |ctx| {
-                let fade_a = (*ctx.read(alpha)?).clamp(0.0, 1.0);
-                let mut p = Paint::default();
-                p.set_alpha_f(fade_a);
-                Ok(p)
-            })),
-        };
-        let visual = VisualSpec {
-            shape,
-            clip: ClipScope::Content,
-            content: vec![DrawOp::Image {
-                image: ImageSource::Slot(slot),
-                src: None,
-                dst: Some(dst),
-                sampling: skia_safe::SamplingOptions::new(
-                    skia_safe::FilterMode::Linear,
-                    skia_safe::MipmapMode::None,
-                ),
-                paint,
-                bounds: BoundsPolicy::Auto,
-            }],
-            ..Default::default()
-        };
-        let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
-        // A tap on the photo is inert. Only the surrounding backdrop closes.
-        scene.actions.insert(node, Action::None);
-        scene.images.push(crate::scene::ImageRef {
-            node,
-            slot,
-            alpha,
-            fade: ImageFade::default(),
-            url: url.into(),
-            role: ImageRole::Viewer,
-            card: None,
-            w,
-            h,
-            stage: ImageStage::Empty,
-            awaiting: false,
-            preview: None,
-        });
-    }
-    fn draw(
-        self,
-        ui: &mut Ui<'_>,
-        a: Area,
-        url: &str,
-        index: usize,
-        zoom_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
-        slide_slot: Option<lim_ui_core::Slot<[f32; 2]>>,
-        loaded: Option<std::rc::Rc<std::cell::Cell<bool>>>,
-    ) {
-        if self.stage_h <= 0. {
-            return;
-        }
-        if self.zoomed {
-            let pan = self.pan();
-            ui.offsets.entry("image.pan-y").or_insert([0., pan]);
-            ui.offsets.entry("image.pan-x").or_insert([pan, 0.]);
-            ui.scroll("image.pan-y", a.x, a.y, self.w, self.stage_h, |ui| {
-                let h = self.stage_h + 2. * pan;
-                ui.hscroll("image.pan-x", 0., 0., self.w, h, |ui| {
-                    self.bind_animated(
-                        ui.engine, ui.scene, ui.parent, url, index, zoom_slot, slide_slot, loaded,
-                    );
-                    self.w + 2. * pan
-                });
-                h
-            });
-        } else {
-            // This fixed stage also keeps wheel and drag events off the feed.
-            ui.scroll("image.stage", a.x, a.y, self.w, self.stage_h, |ui| {
-                self.bind_animated(
-                    ui.engine, ui.scene, ui.parent, url, index, zoom_slot, slide_slot, loaded,
-                );
-                self.stage_h
-            });
-        }
-    }
-}
-
-fn photo_button(ui: &mut Ui<'_>, a: Area, icon: &str, action: Action) {
-    let nav = matches!(icon, "photo-prev" | "photo-next");
-    let enabled = action != Action::None;
-    let hover = enabled && !touch(ui) && ui.hovered(a.x, a.y, a.w, a.w);
-    let (fill, edge, ink) = match (nav, hover) {
-        (true, true) => (56, 61, 255),
-        (true, false) => (31, 31, 230),
-        (false, true) => (46, 56, 255),
-        (false, false) => (26, 31, 235),
-    };
-    let alpha = |v: u8| {
-        if enabled {
-            v
-        } else {
-            (v as f32 * 0.24).round() as u8
-        }
-    };
-    a.fill(ui, a.w, a.w / 2., Color::WHITE.with_a(alpha(fill)));
-    a.edge(ui, a.w, a.w / 2., Color::WHITE.with_a(alpha(edge)));
-    let d = if nav { 20. } else { 18. };
-    let off = (a.w - d) / 2.;
-    let color = if hover {
-        Color::WHITE
-    } else {
-        Color::from_rgb(242, 243, 245)
-    };
-    glyph(ui, icon, a.x + off, a.y + off, d, color.with_a(alpha(ink)));
-    // Even disabled arrows must intercept the dismissible backdrop.
-    ui.hit(a.x, a.y, a.w, a.w, action);
-}
-
 fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
+    use crate::components::glass_icon_button;
     let h = (ui.h - a.y).max(0.);
     let ink = Color::from_rgb(242, 243, 245);
-    let top = (ui.settings["safeAreaInsetTop"].as_f64().unwrap_or(0.) as f32).max(13.59375);
+    let top = (ui.settings["safeAreaInsetTop"].as_f64().unwrap_or(0.) as f32).max(14.);
     let bottom = (ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32).max(16.);
     let size = if touch(ui) { 44. } else { 40. };
-    let toolbar_h = top + size + 8.;
-    let stage = a.down(toolbar_h);
-    let stage_h = (h - toolbar_h).max(0.);
-    a.fill(ui, h, 0., Color::from_argb(235, 8, 9, 12));
+    let toolbar = top + size + 8.;
+    let stage = Rect::from_xywh(a.x, a.y + toolbar, a.w, (h - toolbar - bottom).max(1.));
+    let alpha = Some(ui.scene.viewer.alpha);
+    crate::controls::layer(ui, None, alpha, false, |ui| {
+        a.fill(ui, h, 0., Color::from_argb(235, 8, 9, 12));
+    });
     ui.hit(a.x, a.y, a.w, h, Action::Back);
-    ui.hit(a.x, a.y, a.w, toolbar_h, Action::None);
-    // Keep Tab navigation inside the modal while retaining the route below.
     ui.scene.order.clear();
-    let close = a.at(a.w - 16. - size, top, size);
-    let route = ui.route;
-    let Some(gallery) = Lightbox::new(&route.params) else {
-        photo_button(ui, close, "close", Action::Back);
-        stage.center(ui, "图片不可用", stage_h, 14., false, ink);
+    let close = Rect::from_xywh(a.x + a.w - 16. - size, a.y + top, size, size);
+    let Some(gallery) = Lightbox::new(&ui.route.params) else {
+        glass_icon_button(ui, close, "close", false, alpha, Action::Back);
+        a.center(ui, "图片不可用", h, 14., false, ink);
         return h;
     };
+    let index = gallery.index;
+    let count = gallery.photos.len();
+    ui.scene.viewer.mount(stage, index, count, ui.scene.reduced);
     let photo = gallery.current();
-    let failed = ui.image_failed(photo.url);
-    let multi = gallery.photos.len() > 1;
-    let nav = multi && ui.w > 639. && !touch(ui);
-    let previous = gallery.step(-1);
-    let next = gallery.step(1);
-    let mut menu = gallery.links();
-    if multi && !nav {
-        // The Vue touch layout omits the side arrows. Also expose both
-        // steps in the overflow menu for devices without swipe input.
-        if previous != Action::None {
-            menu.push(Button::new("上一张图片", previous.clone()));
-        }
-        if next != Action::None {
-            menu.push(Button::new("下一张图片", next.clone()));
-        }
-    }
-    let zoom = close.at(-size - 8., 0., size);
-    let more = zoom.at(-size - 8., 0., size);
-    if multi {
-        let label = format!("{} / {}", gallery.index + 1, gallery.photos.len());
-        let right = if menu.is_empty() { zoom.x } else { more.x };
-        let width = (inline_width(ui, &label, 13., false) + 26.).min((right - a.x - 28.).max(0.));
-        let badge = a.at(16., top + (size - 29.5) / 2., width);
-        badge.fill(ui, 29.5, 14.75, Color::WHITE.with_a(26));
-        badge.edge(ui, 29.5, 14.75, Color::WHITE.with_a(31));
-        let counter = CopyBlock::new(
-            ui,
-            &label,
-            (width - 24.).max(1.),
-            13.,
-            1.5,
-            500,
-            ink,
-            Some(1),
-        );
-        counter.draw(ui, badge.inset(12., 5.));
-        if !nav {
-            badge.hit(ui, 29.5, Action::Menu(menu.clone()));
-        }
-    }
-    if !menu.is_empty() {
-        photo_button(ui, more, "more", Action::Menu(menu));
-    }
-    let toggle = if failed {
-        Action::None
-    } else {
-        image_zoom(ui.route)
-    };
-    photo_button(
-        ui,
-        zoom,
-        if gallery.zoomed {
-            "photo-restore"
+    let failed = ui.images.original_failed(photo.url);
+    // Current first in the fetch queue, at most one Small neighbour per
+    // side. All three slides follow the same retained pose slot.
+    for i in [Some(index), index.checked_sub(1), Some(index + 1)]
+        .into_iter()
+        .flatten()
+    {
+        let Some(p) = gallery.photos.get(i) else {
+            continue;
+        };
+        let slide = ui.scene.viewer.slide(p.size, i);
+        let role = if i == index {
+            ImageRole::Viewer
         } else {
-            "photo-zoom"
-        },
-        toggle,
-    );
-    photo_button(ui, close, "close", Action::Back);
-
-    if failed {
-        let retry = photo.url.starts_with("http://127.0.0.1:");
-        let y = (stage_h - if retry { 76. } else { 24. }) / 2.;
-        stage
-            .down(y)
-            .center(ui, "图片加载失败", 24., 14., false, ink);
-        if retry {
-            let button = stage.down(y + 36.).limit(88.);
-            button.fill(ui, 40., 20., Color::WHITE.with_a(26));
-            button.edge(ui, 40., 20., Color::WHITE.with_a(31));
-            button.center(ui, "重试", 40., 14., false, ink);
-            button.hit(ui, 40., Action::Refresh);
-        }
-    } else {
-        let target_scale = if gallery.zoomed { 2.0 } else { 1.0 };
-        let zoom_slot = ui.scene.tab_line.select(
-            ui.engine,
-            "image.zoom",
-            a.w,
-            [target_scale, 0.],
-            ui.scene.reduced,
-        );
-        let slide_slot = ui.scene.tab_line.select(
-            ui.engine,
-            "image.slide",
-            a.w,
-            [gallery.index as f32, 0.],
-            ui.scene.reduced,
-        );
-        let loaded = std::rc::Rc::new(std::cell::Cell::new(false));
-        if ui.images.pending() {
-            static LIGHTBOX_SPIN: std::sync::OnceLock<std::time::Instant> =
-                std::sync::OnceLock::new();
-            let flag = std::rc::Rc::clone(&loaded);
-            let reduced = ui.scene.reduced;
-            let spin = move |canvas: &skia_safe::Canvas| {
-                if flag.get() {
-                    return;
-                }
-                let deg = if reduced {
-                    0.
-                } else {
-                    let t = crate::motion::elapsed(LIGHTBOX_SPIN.get_or_init(crate::motion::now))
-                        .as_secs_f64();
-                    (t % 0.96 / 0.96 * 360.) as f32
-                };
-                let mut paint = Paint::default();
-                paint
-                    .set_anti_alias(true)
-                    .set_style(PaintStyle::Stroke)
-                    .set_stroke_cap(PaintCap::Round)
-                    .set_stroke_width(2.)
-                    .set_color(ink.with_a(180));
-                canvas.draw_arc(Rect::from_xywh(2., 2., 24., 24.), deg, 240., false, &paint);
-            };
-            let sx = stage.x + (a.w - 28.) * 0.5;
-            let sy = stage.y + (stage_h - 28.) * 0.5;
-            if reduced {
-                ui.paint(sx, sy, 28., 28., spin);
-            } else {
-                crate::controls::indicator(ui, [sx, sy, 28., 28.], spin);
+            ImageRole::Thumbnail
+        };
+        if let Some(node) = ui.viewer_image(p.url, a.w, h, role, move |slot| slide.geometry(slot)) {
+            ui.scene.actions.insert(node, Action::None);
+            if i == index && !failed {
+                // Hide the loading label as soon as any pixels are available.
+                let slot = ui.scene.images.last().unwrap().slot;
+                let parent = ui.parent;
+                ui.parent = ui.scene.add(
+                    ui.engine,
+                    parent,
+                    Rect::from_wh(a.w, h),
+                    lim_ui_core::VisualSpec {
+                        shape: lim_ui_core::Reactive::dynamic([slot.into()], move |ctx| {
+                            Ok(lim_ui_core::NodeShape::Rect(if ctx.read(slot)?.is_none() {
+                                Rect::from_wh(stage.width(), h)
+                            } else {
+                                Rect::default()
+                            }))
+                        }),
+                        clip: lim_ui_core::ClipScope::Children,
+                        hit: lim_ui_core::HitMode::IgnoreSubtree,
+                        ..Default::default()
+                    },
+                );
+                a.down(toolbar)
+                    .center(ui, "图片加载中…", stage.height(), 14., false, ink);
+                ui.parent = parent;
             }
         }
-        PhotoFrame {
-            w: a.w,
-            h,
-            stage_h,
-            bottom,
-            intrinsic: photo.size,
-            zoomed: gallery.zoomed,
+    }
+    ui.hit(a.x, a.y, a.w, toolbar, Action::None);
+    let nav = count > 1 && ui.w > 639. && !touch(ui);
+    let mut menu = gallery.links();
+    if count > 1 {
+        for (delta, title, icon, x) in [
+            (-1, "上一张图片", "chevron-left", 16.),
+            (1, "下一张图片", "chevron", a.w - 60.),
+        ] {
+            let action = gallery.step(delta);
+            if action == Action::None {
+                continue;
+            }
+            if nav {
+                glass_icon_button(
+                    ui,
+                    Rect::from_xywh(x, stage.center_y() - 22., 44., 44.),
+                    icon,
+                    false,
+                    alpha,
+                    action,
+                );
+            } else {
+                menu.push(Button::new(title, action));
+            }
         }
-        .draw(
+        let label = format!("{} / {}", index + 1, count);
+        crate::controls::layer(ui, None, alpha, true, |ui| {
+            let width =
+                (inline_width(ui, &label, 13., false) + 26.).min((close.left - size - 36.).max(0.));
+            let badge = a.at(16., top, width);
+            badge.center(ui, &label, size, 13., false, ink);
+            if !nav {
+                badge.hit(ui, size, Action::Menu(menu.clone()));
+            }
+        });
+    }
+    if failed {
+        crate::controls::layer(ui, None, alpha, true, |ui| {
+            let retry = a.down(stage.bottom - 44.).limit(162.);
+            retry.center(ui, "原图加载失败 · 重试", 44., 14., false, ink);
+            retry.hit(ui, 44., Action::Refresh);
+        });
+    }
+    if !menu.is_empty() {
+        glass_icon_button(
             ui,
-            stage,
-            photo.url,
-            gallery.index,
-            zoom_slot,
-            slide_slot,
-            Some(loaded),
+            Rect::from_xywh(close.left - size - 8., close.top, size, size),
+            "more",
+            false,
+            alpha,
+            Action::Menu(menu),
         );
     }
-    if nav {
-        let mid = (stage_h - 44.) / 2.;
-        photo_button(ui, stage.at(16., mid, 44.), "photo-prev", previous);
-        photo_button(ui, stage.at(a.w - 60., mid, 44.), "photo-next", next);
-    }
+    glass_icon_button(ui, close, "close", false, alpha, Action::Back);
     h
 }
 
@@ -6056,14 +5783,11 @@ mod tests {
         assert_eq!(gallery.current().caption, "中场");
         assert_eq!(gallery.current().size, [900., 1600.]);
         assert_eq!(gallery.dynamic_id, 9876543210123456789u64);
-        let zoom = image_zoom(&route);
-        apply_image_action(&mut route, zoom);
-        assert!(Lightbox::new(&route.params).unwrap().zoomed);
         let next = image_step(&route, 1);
         apply_image_action(&mut route, next);
         assert_eq!(route.params["index"], 2);
         assert_eq!(route.params["caption"], "返场");
-        assert_eq!(route.params["zoomed"], false);
+        assert!(route.params.get("zoomed").is_none());
         assert_eq!(image_step(&route, 1), Action::None);
         for _ in 0..2 {
             let previous = image_step(&route, -1);
@@ -6184,15 +5908,20 @@ mod tests {
             Default::default(),
         );
         scene.actions.insert(backdrop, Action::Back);
-        let frame = PhotoFrame {
-            w: 800.,
-            h: 600.,
-            stage_h: 540.,
-            bottom: 16.,
-            intrinsic: [0., 0.],
-            zoomed: false,
-        };
-        frame.bind(&mut engine, &mut scene, layer, "fixture");
+        scene.viewer.mount(Rect::from_wh(800., 540.), 0, 1, true);
+        let slide = scene.viewer.slide([0.; 2], 0);
+        let node = crate::ui::mount_viewer_image(
+            &mut engine,
+            &mut scene,
+            layer,
+            "fixture",
+            800.,
+            600.,
+            ImageRole::Viewer,
+            move |slot| slide.geometry(slot),
+        )
+        .unwrap();
+        scene.actions.insert(node, Action::None);
         let slot = scene.images[0].slot;
         let mut wide = surfaces::raster_n32_premul((320, 180)).unwrap();
         engine.set_slot(slot, Some(wide.image_snapshot()))?;
@@ -6201,17 +5930,17 @@ mod tests {
             Action::None
         );
         assert_eq!(
-            scene.hit(&mut engine, 530., 266.).unwrap().action,
+            scene.hit(&mut engine, 585., 266.).unwrap().action,
             Action::None
         );
         assert_eq!(
-            scene.hit(&mut engine, 400., 136.).unwrap().action,
+            scene.hit(&mut engine, 400., 40.).unwrap().action,
             Action::Back
         );
         let mut tall = surfaces::raster_n32_premul((180, 320)).unwrap();
         engine.set_slot(slot, Some(tall.image_snapshot()))?;
         assert_eq!(
-            scene.hit(&mut engine, 530., 266.).unwrap().action,
+            scene.hit(&mut engine, 585., 266.).unwrap().action,
             Action::Back
         );
         assert_eq!(
@@ -6220,43 +5949,6 @@ mod tests {
         );
         scene.teardown(&mut engine)?;
         Ok(())
-    }
-
-    #[test]
-    fn gallery_contains_both_orientations_and_zoom_keeps_the_center() {
-        let frame = PhotoFrame {
-            w: 1280.,
-            h: 800.,
-            stage_h: 738.40625,
-            bottom: 16.,
-            intrinsic: [1600., 800.],
-            zoomed: false,
-        };
-        let wide = frame.bounds([960., 480.]);
-        assert_eq!(wide.width(), 1088.);
-        assert_eq!(wide.height(), 544.);
-        let portrait = PhotoFrame {
-            intrinsic: [0., 0.],
-            ..frame
-        }
-        .bounds([480., 960.]);
-        assert_eq!(portrait.width(), 356.);
-        assert_eq!(portrait.height(), 712.);
-        let zoom = PhotoFrame {
-            zoomed: true,
-            ..frame
-        }
-        .bounds([960., 480.]);
-        assert_eq!(zoom.width(), wide.width() * 2.);
-        assert_eq!(zoom.center_x() - PhotoFrame::PAN, wide.center_x());
-        assert_eq!(zoom.center_y() - PhotoFrame::PAN, wide.center_y());
-        let phone = PhotoFrame {
-            w: 390.,
-            h: 844.,
-            stage_h: 778.40625,
-            ..frame
-        };
-        assert!((phone.bounds([960., 480.]).width() - 366.6).abs() < 0.01);
     }
 
     #[test]

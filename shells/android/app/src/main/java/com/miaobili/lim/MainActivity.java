@@ -10,6 +10,8 @@ import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -67,6 +69,7 @@ public final class MainActivity extends Activity {
     private static final long ORIENTATION_DEBOUNCE_MS = 300L;
 
     private final LimDocuments documents = new LimDocuments(this);
+    private final LimUpdater updater = new LimUpdater(this);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable restoreBars = this::applySystemBars;
 
@@ -158,6 +161,11 @@ public final class MainActivity extends Activity {
             setRefreshHint(0f, 0);
         }
     };
+
+    @SuppressWarnings("deprecation")
+    private static long readVersionCode(PackageInfo info) {
+        return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+    }
 
     private boolean fixturePackage() {
         String name = getPackageName();
@@ -276,10 +284,17 @@ public final class MainActivity extends Activity {
                     glView.sendVideoColorMatrix(matrix20OrNull);
                 }
             }
+
+            @Override
+            public void onVideoFrameCleared() {
+                if (glView != null && !closed) {
+                    glView.clearVideoFrame();
+                }
+            }
         });
 
         extensions = new LimExtensions(this, player);
-        dispatcher = new HostCommandDispatcher(this, editorOverlay, player, extensions, documents);
+        dispatcher = new HostCommandDispatcher(this, editorOverlay, player, extensions, documents, updater);
 
         LimHostBridge bridge = new LimHostBridge() {
             @Override
@@ -336,7 +351,18 @@ public final class MainActivity extends Activity {
             }
         };
 
-        glView = new LimGlView(this, dataDir, fixtures, traceFrames, bridge, vsyncClock, glCallbacks);
+        String appVersionName = "";
+        long appVersionCode = 0L;
+        try {
+            PackageInfo pkgInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pkgInfo.versionName != null) appVersionName = pkgInfo.versionName;
+            appVersionCode = readVersionCode(pkgInfo);
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+
+        glView = new LimGlView(this, dataDir, fixtures, traceFrames,
+                getPackageName(), appVersionName, appVersionCode, debuggable,
+                bridge, vsyncClock, glCallbacks);
         dispatcher.attachGlView(glView);
         extensions.attachGlView(glView, traceExtensions);
         if (!fixtures) {
@@ -528,6 +554,12 @@ public final class MainActivity extends Activity {
         return !closed && glView != null && glView.sendDocumentResult(requestId, pathOrNull, errorOrNull);
     }
 
+    void deliverInstallApkResult(long requestId, int status, String messageOrNull) {
+        if (!closed && glView != null) {
+            glView.sendInstallApkResult(requestId, status, messageOrNull);
+        }
+    }
+
     void copyText(String text) {
         try {
             ClipboardManager manager = getSystemService(ClipboardManager.class);
@@ -542,11 +574,18 @@ public final class MainActivity extends Activity {
     void openUrl(String url) {
         Uri target = Uri.parse(url);
         String host = target.getHost();
+        String path = target.getPath();
+        boolean allowedBilibili = host != null
+                && (host.equals("bilibili.com") || host.endsWith(".bilibili.com")
+                    || host.equals("b23.tv") || host.equals("www.b23.tv"));
+        boolean allowedRelease = "github.com".equals(host) && path != null
+                && (path.equals("/Zioywishing/miaoBBMusic/releases")
+                    || path.startsWith("/Zioywishing/miaoBBMusic/releases/"))
+                && !path.contains("..");
         // Reject any authority that Android interpreted differently from Rust.
         if (!"https".equals(target.getScheme()) || host == null
                 || !host.equals(target.getEncodedAuthority())
-                || !(host.equals("bilibili.com") || host.endsWith(".bilibili.com")
-                    || host.equals("b23.tv") || host.equals("www.b23.tv"))) {
+                || !(allowedBilibili || allowedRelease)) {
             throw new IllegalArgumentException("Unsupported link");
         }
         startActivity(new Intent(Intent.ACTION_VIEW, target).addCategory(Intent.CATEGORY_BROWSABLE));
@@ -1101,6 +1140,7 @@ public final class MainActivity extends Activity {
         if (networkMonitor != null) networkMonitor.close();
         if (dispatcher != null) dispatcher.close();
         documents.close();
+        updater.close();
         if (extensions != null) extensions.close();
         if (glView != null) LimPlaybackService.detach(glView);
         if (player != null) player.release();

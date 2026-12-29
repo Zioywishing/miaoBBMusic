@@ -196,7 +196,8 @@ pub struct CommentItem {
     pub is_pinned: bool,
     pub message: String,
     pub emotes: Vec<CommentEmote>,
-    pub pictures: Vec<String>,
+    #[serde(default, deserialize_with = "comment_pictures")]
+    pub pictures: Vec<DynamicImage>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mentions: BTreeMap<String, String>,
     pub like_count: u64,
@@ -207,6 +208,26 @@ pub struct CommentItem {
     pub ctime: u64,
     pub location: Option<String>,
     pub replies_preview: Vec<CommentItem>,
+}
+
+// Cached comments used to contain only the source URL.
+fn comment_pictures<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DynamicImage>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Picture {
+        Url(String),
+        Image(DynamicImage),
+    }
+    Ok(Vec::<Picture>::deserialize(d)?
+        .into_iter()
+        .map(|p| match p {
+            Picture::Url(url) => DynamicImage {
+                url,
+                ..Default::default()
+            },
+            Picture::Image(image) => image,
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

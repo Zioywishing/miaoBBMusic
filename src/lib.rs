@@ -1,6 +1,7 @@
 mod catalog;
 pub mod model;
 pub mod platform;
+pub mod updater;
 pub mod wakeup;
 
 mod icons;
@@ -19,6 +20,7 @@ mod components;
 mod controls;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
+mod gallery;
 mod glass;
 mod library_ui;
 mod me;

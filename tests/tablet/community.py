@@ -1,5 +1,6 @@
 """Self profile, relations, collection, article and photo interaction tests."""
 from flows import change
+from gallery import browse
 from probe import check, hits, key, read, record, start, swipe, tap, text
 from suite import nav
 
@@ -39,17 +40,7 @@ def community():
     change("space", "tab", "dynamics")
     scroll_to_post()
     check("post-with-media", "space", has="go.image", shot=True)
-    tap("go.image", {"index": 0}, delay=.5)
-    check("gallery", "image", has="ui.params", shot=True)
-    swipe(1630, 765, 931, 751)
-    check("gallery-next", "image", pred=lambda s: s["params"]["index"] == 1)
-    swipe(1000, 780, 1598, 762)
-    check("gallery-back", "image", pred=lambda s: s["params"]["index"] == 0)
-    tap("ui.params", {"zoomed": True})
-    check("gallery-zoom", "image", pred=lambda s: s["params"]["zoomed"], shot=True)
-    swipe(1260, 830, 1510, 720)
-    check("gallery-pan", "image", pred=lambda s: s["params"]["zoomed"] and s["params"]["index"] == 0)
-    tap("ui.params", {"zoomed": False})
+    browse()
     key(delay=.55)
     check("post-restored", "space", has="go.dynamic")
     tap("go.dynamic", delay=.48)

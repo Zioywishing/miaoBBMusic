@@ -25,6 +25,7 @@ mod overlay_motion;
 pub(crate) mod popup;
 mod render;
 pub(crate) mod shortcuts;
+mod update;
 
 use crate::{
     catalog,
@@ -34,7 +35,7 @@ use crate::{
     platform::{PlatformBridge, PlatformCommand, PlatformEvent},
     playback::Playback,
     queue::Queue,
-    scene::{Offsets, Scene, Target, media_key},
+    scene::{CoverAnchor, Offsets, Scene, Target, media_key},
     tracks::Tracks,
     ui::{Palette, Ui},
     wakeup::WakeupHub,
@@ -100,6 +101,7 @@ pub struct LaunchOptions {
     pub raster_color_type: Option<sk::ColorType>,
     pub renderer_is_gpu: bool,
     pub avif_decoder: Option<crate::images::AvifDecoder>,
+    pub build_info: crate::updater::BuildInfo,
 }
 
 impl Default for LaunchOptions {
@@ -115,6 +117,7 @@ impl Default for LaunchOptions {
             raster_color_type: Some(sk::ColorType::N32),
             renderer_is_gpu: false,
             avif_decoder: None,
+            build_info: crate::updater::BuildInfo::desktop(),
         }
     }
 }
@@ -595,6 +598,9 @@ pub struct App {
     retry: Option<Action>,
     toast: Option<(String, Instant)>,
     modal: Option<Modal>,
+    build_info: crate::updater::BuildInfo,
+    fixture: bool,
+    updater: update::UpdateController,
     settings: Value,
     auth: Value,
     dismissed_session: Option<u64>,
@@ -780,6 +786,9 @@ impl App {
             retry: None,
             toast: None,
             modal: None,
+            build_info: options.build_info,
+            fixture: options.fixture,
+            updater: update::UpdateController::default(),
             settings,
             auth: snapshot["auth"].clone(),
             dismissed_session: None,
@@ -843,6 +852,12 @@ impl App {
             }
             false
         };
+        if !options.fixture {
+            let dir = app.path.clone();
+            app.runtime.spawn_blocking(move || {
+                crate::updater::cleanup_stale_updates(&dir);
+            });
+        }
         app.apply_platform_settings(platform_settings);
         app.apply_metrics(engine, metrics);
         if let Some(route) = options.initial_route {
@@ -873,6 +888,7 @@ impl App {
             raster_color_type: Some(sk::ColorType::RGBA8888),
             renderer_is_gpu: false,
             avif_decoder: None,
+            build_info: crate::updater::BuildInfo::desktop(),
         };
         Self::mount(
             engine,
@@ -1021,6 +1037,14 @@ impl App {
         match event {
             PlatformEvent::DocumentResult { request_id, result } => {
                 self.document_result(engine, request_id, result);
+                true
+            }
+            PlatformEvent::InstallApkResult {
+                request_id,
+                status,
+                message,
+            } => {
+                self.handle_install_apk_result(request_id, status, message);
                 true
             }
             PlatformEvent::MediaSnapshot(snap) => {
@@ -1194,6 +1218,7 @@ impl App {
         if let Some(task) = self.extras.take() {
             task.abort();
         }
+        self.updater.abort_all();
         self.player.stop();
         self.live_chat.disconnect();
         self.prepared_page = None;
@@ -1491,7 +1516,7 @@ impl App {
             self.discussion.waiting_ime,
             self.notice.as_ref().map(|n| n.expires),
             self.toast.as_ref().map(|t| t.1),
-            self.pointer_boost_deadline(),
+            self.pointer_hold_deadline(),
             hide,
             self.media.timer,
             self.controllers.next_due(self.current_instant()),
@@ -1586,7 +1611,7 @@ impl App {
         ) {
             self.invalidate()
         }
-        self.poll_input(now);
+        self.poll_input(engine, now);
         self.poll_media(engine, now);
         let playing_non_continuous = {
             let status = &self.player.status;
@@ -1673,7 +1698,14 @@ impl App {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
-            let done = if let Some(flight) = &self.search_flight {
+            let gallery = self.screen.route.name == "image"
+                || self
+                    .leaving_dialog
+                    .as_ref()
+                    .is_some_and(|v| v.route.name == "image");
+            let done = if gallery && self.scene.viewer.anchored() {
+                !self.scene.viewer.transitioning()
+            } else if let Some(flight) = &self.search_flight {
                 flight.finished() || crate::motion::elapsed(at) > Duration::from_millis(700)
             } else {
                 crate::motion::elapsed(at).as_millis()
@@ -1727,6 +1759,7 @@ impl Drop for App {
         if let Some(task) = self.extras.take() {
             task.abort()
         }
+        self.updater.abort_all();
         self.player.stop()
     }
 }

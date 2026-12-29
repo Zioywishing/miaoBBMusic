@@ -1,6 +1,6 @@
 //! One LIM arena per primary contact. App owns hit testing, scroll physics and
 //! playback actions; only recognizer events can start or complete a gesture.
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) use lim_gestures::DragAxis as Axis;
 use lim_gestures::{
@@ -36,11 +36,11 @@ struct Contact {
 }
 
 impl Gesture {
-    pub(super) fn down(x: f32, y: f32, now: Instant, video: bool) -> Self {
+    pub(super) fn down(x: f32, y: f32, now: Instant, allow_hold: bool) -> Self {
         let mut arena = GestureArenaManager::new();
         let tap = TapRecognizer::new(arena.register_recognizer(), TapConfig { max_slop: SLOP })
             .expect("valid tap slop");
-        let hold = video.then(|| {
+        let hold = allow_hold.then(|| {
             LongPressRecognizer::new(
                 arena.register_recognizer(),
                 LongPressConfig {
@@ -48,7 +48,7 @@ impl Gesture {
                     ..Default::default()
                 },
             )
-            .expect("valid video hold configuration")
+            .expect("valid hold configuration")
         });
         // LIM drag uses >= while tap allows the exact slop boundary.
         let slop = SLOP.next_up();
@@ -98,8 +98,18 @@ impl Gesture {
         self.axis()
     }
 
-    /// Called by the existing input clock only when video boost is eligible.
+    pub(super) fn hold_deadline(&self) -> Option<Instant> {
+        let contact = self.0.as_ref()?;
+        let ns = contact.hold.as_ref()?.next_deadline_ns()?;
+        Some(contact.start + Duration::from_nanos(ns))
+    }
+
     pub(super) fn tick(&mut self, now: Instant) -> bool {
+        let Some(c) = &self.0 else { return false };
+        self.tick_elapsed(elapsed_ns(c.start, now))
+    }
+
+    pub(super) fn tick_elapsed(&mut self, ns: u64) -> bool {
         let Some(c) = &mut self.0 else { return false };
         let Some(hold) = &mut c.hold else {
             return false;
@@ -107,7 +117,7 @@ impl Gesture {
         if !hold.is_pending() {
             return false;
         }
-        let mut events = hold.tick(elapsed_ns(c.start, now), &mut c.arena);
+        let mut events = hold.tick(ns, &mut c.arena);
         for outcome in c.arena.drain_outcomes() {
             // Only the hold recognizer can claim victory on a clock tick.
             c.tap.on_arena_outcome(outcome);
