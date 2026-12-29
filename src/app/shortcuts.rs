@@ -1230,6 +1230,16 @@ mod tests {
     #[test]
     fn alt_arrows_only_move_a_focused_queue_row_and_follow_it() {
         let (_dir, mut engine, mut app, mut keys) = fixture();
+        app.runtime
+            .block_on(app.host.dispatch("settings.update", json!({"enablePlayQueue": true})))
+            .unwrap();
+        let _ = app.queue.handle("queue.refresh", Value::Null, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.queue.extra()["enabled"] != true && Instant::now() < deadline {
+            app.queue.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.queue.extra()["enabled"], true);
         stage(&mut app);
         app.queue.enqueue(
             vec![json!({"videoId":"BV1FIXTURE002","partId":"1000","title":"下一条"})],

@@ -27,7 +27,7 @@ final class NetworkMonitor {
     private static final long COALESCE_AVAILABLE_MS = 150L;
 
     interface Listener {
-        void onNetworkChanged(boolean available, boolean unmetered);
+        void onNetworkChanged(boolean available, boolean unmetered, boolean initial);
     }
 
     private final ConnectivityManager connectivity;
@@ -53,7 +53,7 @@ final class NetworkMonitor {
     private void emitPendingOnMain() {
         pendingNotify = false;
         if (closed) return;
-        listener.onNetworkChanged(pendingAvailable, pendingUnmetered);
+        listener.onNetworkChanged(pendingAvailable, pendingUnmetered, false);
     }
 
     private final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
@@ -103,6 +103,7 @@ final class NetworkMonitor {
     void start() {
         if (closed || registered || connectivity == null) return;
         seedBaseline();
+        listener.onNetworkChanged(activeAvailable, activeUnmetered, true);
         try {
             connectivity.registerDefaultNetworkCallback(callback);
             registered = true;
@@ -126,7 +127,7 @@ final class NetworkMonitor {
                 activeTransports = 0;
                 activeUnmetered = false;
                 activeRouteSignature = null;
-                emitImmediate(false, false);
+                emitImmediate(false, false, false);
             }
             return;
         }
@@ -141,6 +142,7 @@ final class NetworkMonitor {
                 || handle != activeHandle
                 || (hasCaps && hasActiveTransports && transports != activeTransports)
                 || (sig != null && activeRouteSignature != null && !sig.equals(activeRouteSignature));
+        boolean unmeteredChanged = hasCaps && hasActiveTransports && unmetered != activeUnmetered;
         activeAvailable = true;
         activeHandle = handle;
         if (hasCaps) {
@@ -152,7 +154,9 @@ final class NetworkMonitor {
             activeRouteSignature = sig;
         }
         if (changed) {
-            emitImmediate(true, activeUnmetered);
+            emitImmediate(true, activeUnmetered, false);
+        } else if (unmeteredChanged) {
+            emitImmediate(true, activeUnmetered, true);
         }
     }
 
@@ -235,13 +239,14 @@ final class NetworkMonitor {
         activeTransports = 0;
         activeUnmetered = false;
         activeRouteSignature = null;
-        emitImmediate(false, false);
+        emitImmediate(false, false, false);
     }
 
     private void handleCapabilities(long handle, int transports, boolean unmetered) {
         if (closed) return;
         boolean newNetwork = !activeAvailable || handle != activeHandle;
         boolean transportChanged = !newNetwork && hasActiveTransports && transports != activeTransports;
+        boolean unmeteredChanged = !newNetwork && hasActiveTransports && unmetered != activeUnmetered;
         activeAvailable = true;
         activeHandle = handle;
         hasActiveTransports = true;
@@ -254,6 +259,8 @@ final class NetworkMonitor {
             scheduleAvailable(unmetered);
         } else if (pendingNotify && pendingAvailable) {
             pendingUnmetered = unmetered;
+        } else if (unmeteredChanged) {
+            listener.onNetworkChanged(true, unmetered, true);
         }
     }
 
@@ -287,11 +294,11 @@ final class NetworkMonitor {
         }
     }
 
-    private void emitImmediate(boolean available, boolean unmetered) {
+    private void emitImmediate(boolean available, boolean unmetered, boolean initial) {
         pendingNotify = false;
         main.removeCallbacks(emitPending);
         if (!closed) {
-            listener.onNetworkChanged(available, unmetered);
+            listener.onNetworkChanged(available, unmetered, initial);
         }
     }
 
@@ -330,7 +337,8 @@ final class NetworkMonitor {
     }
 
     private static boolean isUnmetered(NetworkCapabilities caps) {
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
     }
 
     private static String routeSignature(LinkProperties lp) {

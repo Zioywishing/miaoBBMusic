@@ -102,27 +102,28 @@ pub fn buttons(item: &Value, state: Option<&Value>) -> Vec<Button> {
             .or(cached.0)
             .unwrap_or(false);
     let name = text(item, &["authorName", "creator"]);
-    // Queue::item consumes coverId, whereas ui.tile carries coverUrl. Keep
-    // only queue fields here, especially when the caller attached auth.
-    let queued = json!({
-        "videoId": video.id,
-        "partId": item["partId"],
-        "title": item["title"],
-        "authorName": name,
-        "authorId": mid,
-        "coverId": text(item, &["coverUrl", "coverId", "coverResourceId"]),
-        "durationMs": item["durationMs"].as_u64().unwrap_or_default(),
-    });
-    let mut buttons = vec![
-        Button::new(
+    let mut buttons = Vec::new();
+    if item["enablePlayQueue"] == true {
+        // Queue::item consumes coverId, whereas ui.tile carries coverUrl. Keep
+        // only queue fields here, especially when the caller attached auth.
+        let queued = json!({
+            "videoId": video.id,
+            "partId": item["partId"],
+            "title": item["title"],
+            "authorName": name,
+            "authorId": mid,
+            "coverId": text(item, &["coverUrl", "coverId", "coverResourceId"]),
+            "durationMs": item["durationMs"].as_u64().unwrap_or_default(),
+        });
+        buttons.push(Button::new(
             "下一个播放",
             Action::Run("queue.insertNext", queued.clone()),
-        ),
-        Button::new(
+        ));
+        buttons.push(Button::new(
             "加入播放队列",
             Action::Run("ui.enqueueAll", json!({"items":[queued]})),
-        ),
-    ];
+        ));
+    }
     let aid = video
         .aid
         .or_else(|| state.and_then(|s| positive(&s["aid"])))
@@ -448,9 +449,24 @@ mod tests {
         })
     }
 
+    fn tile_with_queue() -> Value {
+        let mut item = tile();
+        item["enablePlayQueue"] = json!(true);
+        item
+    }
+
     #[test]
     fn first_open_preserves_queue_metadata_and_original_command_order() {
-        let menu = buttons(&tile(), None);
+        let default_menu = buttons(&tile(), None);
+        assert_eq!(
+            default_menu
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>(),
+            ["加入稍后再看", "前往 UP 主空间", "屏蔽此 UP 主"]
+        );
+
+        let menu = buttons(&tile_with_queue(), None);
         assert_eq!(
             menu.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
             [
@@ -485,7 +501,7 @@ mod tests {
 
     #[test]
     fn guest_can_use_local_actions_and_missing_author_hides_only_author_group() {
-        let mut item = tile();
+        let mut item = tile_with_queue();
         item["auth"] = json!({"status":"anonymous"});
         item["authorName"] = json!("  ");
         let menu = buttons(&item, None);
@@ -502,7 +518,7 @@ mod tests {
 
     #[test]
     fn stale_responses_cannot_switch_another_tiles_actions_to_remove() {
-        let mut item = tile();
+        let mut item = tile_with_queue();
         item["aid"] = json!(100001);
         let current = json!({"videoId":"BV1FIXTURE001","authorId":10001,"aid":100001,
             "userId":"unit-cold-user","authenticated":true,"inWatchLater":true,"isAuthorBlocked":true});
@@ -530,7 +546,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut item = tile();
+        let mut item = tile_with_queue();
         item["auth"] = Value::Null;
         let mut other = item.clone();
         other["videoId"] = json!("BV1FIXTURE003");

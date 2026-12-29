@@ -199,7 +199,8 @@ fn choices(p: &mut Page, title: &str, key: &str, current: &str, options: &[(&str
 fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)]) {
     p.blocks.push(Block::Section(title.into()));
     for &(key, label) in options {
-        let disabled = key == "showCommentBadges" && settings["showComments"] != true;
+        let disabled = (key == "showCommentBadges" && settings["showComments"] != true)
+            || (key == "restoreQueueOnLaunch" && settings["enablePlayQueue"] != true);
         let value = settings[key] == true;
         let action = if disabled {
             Action::None
@@ -216,6 +217,7 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
             "showCommentBadges" => "在评论中显示用户等级与 IP 属地",
             "showRelated" => "在播放页展示相关视频推荐",
             "showVideoChapters" => "在带章节的长视频上显示进度条刻度与章节目录",
+            "enablePlayQueue" => "启用会话内播放队列与加入队列入口；关闭后仅按当前视频的分 P、合集或推荐播放",
             "restoreQueueOnLaunch" => "仅恢复列表与位置，不会自动播放声音。关闭后立即清除本地记录",
             "showDanmaku" => "在视频画面上显示弹幕及快捷开关",
             "showSubtitles" => "在视频画面上显示字幕浮层与字幕列表",
@@ -234,19 +236,31 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
 
 fn playback(p: &mut Page, settings: &Value) {
     p.blocks.push(Block::Section("播放体验".into()));
+    let video_options = [
+        ("highest", "最高画质"),
+        ("1080p60", "1080P60"),
+        ("1080p+", "1080P 高码率"),
+        ("1080p", "1080P"),
+        ("720p", "720P"),
+        ("480p", "480P"),
+    ];
     choices(
         p,
-        "首选画质",
-        "preferredVideoQuality",
-        s(&settings["preferredVideoQuality"]),
-        &[
-            ("auto", "自动"),
-            ("2160p", "4K"),
-            ("1080p60", "1080P60"),
-            ("1080p", "1080P"),
-            ("720p", "720P"),
-            ("480p", "480P"),
-        ],
+        "Wi-Fi 默认画质",
+        "preferredVideoQualityWifi",
+        settings["preferredVideoQualityWifi"]
+            .as_str()
+            .unwrap_or("highest"),
+        &video_options,
+    );
+    choices(
+        p,
+        "流量默认画质",
+        "preferredVideoQualityCellular",
+        settings["preferredVideoQualityCellular"]
+            .as_str()
+            .unwrap_or("720p"),
+        &video_options,
     );
     choices(
         p,
@@ -287,6 +301,7 @@ fn playback(p: &mut Page, settings: &Value) {
         settings,
         "播放偏好",
         &[
+            ("enablePlayQueue", "本地播放队列"),
             ("restoreQueueOnLaunch", "启动时恢复上次播放队列"),
             ("showDanmaku", "弹幕显示"),
             ("showSubtitles", "视频字幕"),

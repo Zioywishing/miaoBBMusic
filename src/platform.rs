@@ -247,6 +247,7 @@ pub enum PlatformEvent {
     NetworkChanged {
         available: bool,
         unmetered: bool,
+        initial: bool,
     },
 }
 

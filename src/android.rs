@@ -2021,6 +2021,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeNetworkChanged(
     _: JClass,
     available: jboolean,
     unmetered: jboolean,
+    initial: jboolean,
 ) -> jlong {
     entry(env, |env| {
         with_host(|state| {
@@ -2033,6 +2034,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeNetworkChanged(
                 PlatformEvent::NetworkChanged {
                     available: available != 0,
                     unmetered: unmetered != 0,
+                    initial: initial != 0,
                 },
             );
             flush_commands(env, state, false, false)?;

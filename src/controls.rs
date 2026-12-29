@@ -2034,12 +2034,13 @@ struct MiniLayout {
     compact: bool,
     show_next: bool,
     show_sleep: bool,
+    show_queue: bool,
     button: f32,
     button_gap: f32,
 }
 
 impl MiniLayout {
-    fn new(viewport: f32, height: f32, touch: bool, _dormant: bool) -> Self {
+    fn new(viewport: f32, height: f32, touch: bool, _dormant: bool, show_queue: bool) -> Self {
         let mobile = viewport <= crate::chrome::NARROW;
         let cover = (height / 2. + 8.).clamp(36., 44.);
         Self {
@@ -2053,13 +2054,17 @@ impl MiniLayout {
             compact: mobile,
             show_next: !mobile,
             show_sleep: !mobile,
+            show_queue,
             button: if mobile || touch { 44. } else { 36. },
             button_gap: if mobile { 0. } else { 4. },
         }
     }
 
     fn controls_width(&self) -> f32 {
-        let count = 3 + usize::from(self.show_next) + usize::from(self.show_sleep);
+        let count = 2
+            + usize::from(self.show_next)
+            + usize::from(self.show_sleep)
+            + usize::from(self.show_queue);
         count as f32 * (self.button + self.button_gap) - self.button_gap
     }
 }
@@ -2077,6 +2082,7 @@ pub(crate) struct MiniSnapshot {
     sleep_label: String,
     error: bool,
     can_next: bool,
+    show_queue: bool,
     toggle: &'static str,
     animate: bool,
     reduced: bool,
@@ -2126,6 +2132,7 @@ impl MiniSnapshot {
             sleep_label: sleep_label.to_owned(),
             error: !dormant && status.error.as_ref().is_some_and(|s| !s.is_empty()),
             can_next: p["canNext"] == true,
+            show_queue: ui.settings["enablePlayQueue"] == true,
             toggle: toggle_icon(status),
             animate: status.loading && !reduced,
             reduced,
@@ -2148,7 +2155,7 @@ pub(crate) fn mini(
     let title = data.title.as_str();
     let cover = data.cover.as_str();
     let dormant = data.dormant;
-    let l = MiniLayout::new(ui.w, h, data.coarse, dormant);
+    let l = MiniLayout::new(ui.w, h, data.coarse, dormant, data.show_queue);
     let palette = ui.p;
     let surface = if palette.dark {
         Color::new(0xff272932)
@@ -2354,7 +2361,7 @@ pub(crate) fn mini(
         (true, data.toggle, "player.toggle"),
         (l.show_next, "next", "player.next"),
         (l.show_sleep, "history", "player.sleep"),
-        (true, "queue", "player.queue"),
+        (l.show_queue, "queue", "player.queue"),
         (true, "close", "player.close"),
     ] {
         if !present {
@@ -2431,22 +2438,27 @@ mod tests {
     #[test]
     fn mini_bar_visibility_and_touch_targets() {
         for (viewport, h) in [(320., 56.), (390., 72.), (750., 64.)] {
-            let m = MiniLayout::new(viewport, h, true, false);
+            let m = MiniLayout::new(viewport, h, true, false, true);
             close(m.radius, h / 2.);
             close(m.cover_w, m.cover_h);
             close(m.button, 44.);
             close(m.controls_width(), 132.);
-            assert!(!m.show_next && !m.show_sleep);
+            assert!(!m.show_next && !m.show_sleep && m.show_queue);
+            let no_queue = MiniLayout::new(viewport, h, true, false, false);
+            close(no_queue.controls_width(), 88.);
+            assert!(!no_queue.show_queue);
         }
-        let tablet = MiniLayout::new(1138., 64., true, false);
+        let tablet = MiniLayout::new(1138., 64., true, false, true);
         assert!(tablet.show_next && tablet.show_sleep);
         close(tablet.button, 44.);
-        let desktop = MiniLayout::new(1280., 64., false, false);
+        let desktop = MiniLayout::new(1280., 64., false, false, true);
         close(desktop.controls_width(), 196.);
         close(
             48. + 1184. - desktop.border - desktop.pad_right - desktop.controls_width(),
             1023.,
         );
+        let desktop_no_queue = MiniLayout::new(1280., 64., false, false, false);
+        close(desktop_no_queue.controls_width(), 156.);
     }
 
     #[test]

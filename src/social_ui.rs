@@ -3235,9 +3235,14 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let caption = format!("共 {total} 集");
     let title = fallback(s(&folder["title"]), &page.title);
     let desc = s(&folder["description"]);
+    let queue_enabled = ui.settings["enablePlayQueue"] == true;
     let action_h = if small { 44. } else { 38. };
     let button_w = 114.8;
-    let actions_w = button_w + 8.8 + 103.6;
+    let actions_w = if queue_enabled {
+        button_w + 8.8 + 103.6
+    } else {
+        button_w
+    };
     let stacked = small || a.w < 42. + 224. + 20. + actions_w;
     let tw = a.w - 42. - if stacked { 0. } else { actions_w + 20. };
     let heading = CopyBlock::new(ui, title, tw, 16.8, 1.35, 600, p.ink, None);
@@ -3288,15 +3293,17 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         true,
         queue_action("ui.playAll"),
     );
-    icon_button(
-        ui,
-        actions.at(button_w + 8.8, 0., 103.6),
-        action_h,
-        "加入队列",
-        "queue",
-        false,
-        queue_action("ui.enqueueAll"),
-    );
+    if queue_enabled {
+        icon_button(
+            ui,
+            actions.at(button_w + 8.8, 0., 103.6),
+            action_h,
+            "加入队列",
+            "queue",
+            false,
+            queue_action("ui.enqueueAll"),
+        );
+    }
     h += head_h + 16.;
     if episodes.is_empty() {
         if ui.loading {

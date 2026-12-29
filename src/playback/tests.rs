@@ -38,16 +38,32 @@ async fn until(playback: &mut Playback, predicate: impl Fn(&Playback) -> bool) {
 fn preferences_respect_explicit_quality_and_pgc_identity() {
     let settings = json!({"preferredVideoQuality":"1080p60","preferredAudioQuality":"high","preferredLiveQuality":400});
     let mut req = json!({"videoId":"ep1024"});
-    preferences(&mut req, &settings, false);
+    preferences(&mut req, &settings, true, false);
     assert_eq!(
         req,
         json!({"videoId":"ep1024","epId":1024,"quality":116,"audioQuality":30280})
     );
-    let mut req = json!({"quality":64,"audioQuality":30232});
-    preferences(&mut req, &settings, false);
-    assert_eq!(req, json!({"quality":64,"audioQuality":30232}));
+    let mut req = json!({"videoId":"BV1WIFI001"});
+    preferences(&mut req, &json!({}), true, false);
+    assert_eq!(req["quality"], 120);
+    let mut req = json!({"videoId":"BV1CELL001"});
+    preferences(&mut req, &json!({}), false, false);
+    assert_eq!(req["quality"], 64);
+    let net_settings = json!({
+        "preferredVideoQualityWifi": "1080p+",
+        "preferredVideoQualityCellular": "480p",
+    });
+    let mut wifi_req = json!({"videoId":"BV1WIFI002"});
+    preferences(&mut wifi_req, &net_settings, true, false);
+    assert_eq!(wifi_req["quality"], 112);
+    let mut cell_req = json!({"videoId":"BV1CELL002"});
+    preferences(&mut cell_req, &net_settings, false, false);
+    assert_eq!(cell_req["quality"], 32);
+    let mut req = json!({"quality":127,"audioQuality":30232});
+    preferences(&mut req, &settings, false, false);
+    assert_eq!(req, json!({"quality":127,"audioQuality":30232}));
     let mut live = json!({"roomId":42});
-    preferences(&mut live, &settings, true);
+    preferences(&mut live, &settings, true, true);
     assert_eq!(live["qn"], 400);
     assert_eq!(
         quality_ids(&json!([{"qn":10000},{"qn":250}])),

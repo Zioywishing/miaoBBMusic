@@ -340,9 +340,9 @@ public final class MainActivity extends Activity {
         dispatcher.attachGlView(glView);
         extensions.attachGlView(glView, traceExtensions);
         if (!fixtures) {
-            networkMonitor = new NetworkMonitor(this, (available, unmetered) -> {
+            networkMonitor = new NetworkMonitor(this, (available, unmetered, initial) -> {
                 if (!closed && glView != null) {
-                    glView.sendNetworkChanged(available, unmetered);
+                    glView.sendNetworkChanged(available, unmetered, initial);
                 }
             });
             networkMonitor.start();

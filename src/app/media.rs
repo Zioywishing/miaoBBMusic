@@ -762,6 +762,10 @@ impl App {
                 }
             }
             "ui.enqueueAll" | "ui.playAll" | "ui.playChart" | "ui.queueAdd" => {
+                let play = matches!(key, "ui.playAll" | "ui.playChart");
+                if !play && self.settings["enablePlayQueue"] != true {
+                    return;
+                }
                 let mut items = v["items"].as_array().cloned().unwrap_or_default();
                 if key == "ui.playChart" {
                     for block in &self.screen.page.blocks {
@@ -774,7 +778,6 @@ impl App {
                 } else if key == "ui.queueAdd" {
                     items.push(self.screen.page.extra["detail"].clone())
                 }
-                let play = matches!(key, "ui.playAll" | "ui.playChart");
                 self.queue.enqueue(items, play);
                 if !play {
                     self.notify("已加入播放队列")

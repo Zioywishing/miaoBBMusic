@@ -232,7 +232,10 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
         .await
         .unwrap();
     assert_eq!(boot["settings"]["preferredVideoQuality"], "auto");
+    assert_eq!(boot["settings"]["preferredVideoQualityWifi"], "highest");
+    assert_eq!(boot["settings"]["preferredVideoQualityCellular"], "720p");
     assert_eq!(boot["settings"]["preferredAudioQuality"], "auto");
+    assert_eq!(boot["settings"]["enablePlayQueue"], false);
     assert_eq!(boot["settings"]["restoreQueueOnLaunch"], false);
 
     // 2. Invalid preference strings are ignored; valid ones persist
@@ -241,15 +244,26 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
             "settings.update",
             json!({
                 "preferredVideoQuality": "8k-bogus",
+                "preferredVideoQualityWifi": "8k-bogus",
+                "preferredVideoQualityCellular": "16k-bogus",
                 "preferredAudioQuality": "dolby-atmos"
             }),
         )
         .await
         .unwrap();
     assert_eq!(invalid_update["preferredVideoQuality"], "auto");
+    assert_eq!(invalid_update["preferredVideoQualityWifi"], "highest");
+    assert_eq!(invalid_update["preferredVideoQualityCellular"], "720p");
     assert_eq!(invalid_update["preferredAudioQuality"], "auto");
 
-    // 3. Law 5 zero-persistence invariant: while restoreQueueOnLaunch == false, queue.save writes NOTHING!
+    // 3. Law 5 zero-persistence invariant: while enablePlayQueue / restoreQueueOnLaunch are OFF, queue.save writes NOTHING!
+    let refused_restore_without_queue = host
+        .dispatch("settings.update", json!({ "restoreQueueOnLaunch": true }))
+        .await
+        .unwrap();
+    assert_eq!(refused_restore_without_queue["enablePlayQueue"], false);
+    assert_eq!(refused_restore_without_queue["restoreQueueOnLaunch"], false);
+
     let refused = host
         .dispatch(
             "queue.save",
@@ -274,7 +288,7 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
         .unwrap();
     assert!(raw_off["value"].is_null());
 
-    // 4. Enable restoreQueueOnLaunch + set preferred qualities; save 110 items -> capped at 100
+    // 4. Enable enablePlayQueue + restoreQueueOnLaunch + set preferred qualities; save 110 items -> capped at 100
     let detail = host
         .dispatch("video.getDetail", json!({ "videoId": "BV1S7HIRES" }))
         .await
@@ -287,14 +301,20 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
             "settings.update",
             json!({
                 "preferredVideoQuality": "2160p",
+                "preferredVideoQualityWifi": "1080p60",
+                "preferredVideoQualityCellular": "480p",
                 "preferredAudioQuality": "flac",
+                "enablePlayQueue": true,
                 "restoreQueueOnLaunch": true
             }),
         )
         .await
         .unwrap();
     assert_eq!(enabled["preferredVideoQuality"], "2160p");
+    assert_eq!(enabled["preferredVideoQualityWifi"], "1080p60");
+    assert_eq!(enabled["preferredVideoQualityCellular"], "480p");
     assert_eq!(enabled["preferredAudioQuality"], "flac");
+    assert_eq!(enabled["enablePlayQueue"], true);
     assert_eq!(enabled["restoreQueueOnLaunch"], true);
 
     let mut queue_items: Vec<Value> = Vec::new();
@@ -330,7 +350,10 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
         .await
         .unwrap();
     assert_eq!(boot2["settings"]["preferredVideoQuality"], "2160p");
+    assert_eq!(boot2["settings"]["preferredVideoQualityWifi"], "1080p60");
+    assert_eq!(boot2["settings"]["preferredVideoQualityCellular"], "480p");
     assert_eq!(boot2["settings"]["preferredAudioQuality"], "flac");
+    assert_eq!(boot2["settings"]["enablePlayQueue"], true);
     assert_eq!(boot2["settings"]["restoreQueueOnLaunch"], true);
 
     let restored = reopened.dispatch("queue.getSaved", json!({})).await.unwrap();
@@ -389,6 +412,101 @@ async fn sprint7_settings_quality_prefs_and_law5_queue_persistence_with_autoclea
         .await
         .unwrap();
     assert_eq!(clr_present["cleared"], true);
+
+    // 8. Disabling enablePlayQueue clears restoreQueueOnLaunch and purges saved queue
+    reopened
+        .dispatch(
+            "queue.save",
+            json!({
+                "items": [{ "videoId": "BV1TWO", "partId": "2", "title": "第二首", "authorName": "UP" }],
+                "currentIndex": 0,
+                "playMode": "order"
+            }),
+        )
+        .await
+        .unwrap();
+    let queue_off = reopened
+        .dispatch("settings.update", json!({ "enablePlayQueue": false }))
+        .await
+        .unwrap();
+    assert_eq!(queue_off["enablePlayQueue"], false);
+    assert_eq!(queue_off["restoreQueueOnLaunch"], false);
+    let purged = reopened.dispatch("queue.getSaved", json!({})).await.unwrap();
+    assert!(purged["items"].as_array().unwrap().is_empty());
+}
+
+#[cfg(feature = "test-fixtures")]
+#[tokio::test]
+async fn wifi_and_cellular_default_video_quality_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = NativeHost::new(HostConfig {
+        platform: "android".into(),
+        data_dir: temp.path().to_path_buf(),
+        source_mode: Some("fixture".into()),
+    })
+    .await
+    .unwrap();
+
+    // Unmetered Wi-Fi defaults to highest (capped at 4K = 120)
+    host.sync_network_conditions(true);
+    let wifi = host
+        .dispatch(
+            "media.resolve",
+            json!({ "videoId": "BV1FIXTURE001", "partId": "1000" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wifi["selection"]["videoQuality"], 120);
+
+    // Metered Wi-Fi / cellular defaults to 720P (64)
+    host.sync_network_conditions(false);
+    let cellular = host
+        .dispatch(
+            "media.resolve",
+            json!({ "videoId": "BV1FIXTURE001", "partId": "1000" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cellular["selection"]["videoQuality"], 64);
+
+    // Explicit manual quality overrides network default
+    let manual = host
+        .dispatch(
+            "media.resolve",
+            json!({ "videoId": "BV1FIXTURE001", "partId": "1000", "quality": 116 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual["selection"]["videoQuality"], 116);
+
+    // Custom Wi-Fi / cellular preferences take effect immediately
+    host.dispatch(
+        "settings.update",
+        json!({
+            "preferredVideoQualityWifi": "1080p",
+            "preferredVideoQualityCellular": "480p",
+        }),
+    )
+    .await
+    .unwrap();
+    let cellular_480 = host
+        .dispatch(
+            "media.resolve",
+            json!({ "videoId": "BV1FIXTURE001", "partId": "1000" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cellular_480["selection"]["videoQuality"], 32);
+
+    host.sync_network_conditions(true);
+    let wifi_1080 = host
+        .dispatch(
+            "media.resolve",
+            json!({ "videoId": "BV1FIXTURE001", "partId": "1000" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wifi_1080["selection"]["videoQuality"], 80);
 }
 
 #[cfg(feature = "test-fixtures")]

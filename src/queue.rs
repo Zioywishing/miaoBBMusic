@@ -28,7 +28,8 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 // Only a selected entry needs a detail lookup. A large playlist of tiles
 // must not fan out into hundreds of network requests.
 struct Lookup {
-    video_id: String,
+    target: Item,
+    queued: bool,
     result: oneshot::Receiver<Result<Value>>,
     task: AbortHandle,
 }
@@ -120,13 +121,18 @@ impl Queue {
         self.updates.iter().fold(self.settings, Settings::patch)
     }
 
+    pub(super) fn queue_enabled(&self) -> bool {
+        self.prefs().enabled
+    }
+
     fn current_or_first(&self) -> Option<usize> {
         let len = self.list.items.len();
         (len > 0).then(|| self.list.current.filter(|&i| i < len).unwrap_or(0))
     }
 
     fn dormant_entry(&self) -> Option<&Item> {
-        if self.live || self.playing.is_some() || !self.prefs().restore {
+        let prefs = self.prefs();
+        if self.live || self.playing.is_some() || !prefs.enabled || !prefs.restore {
             return None;
         }
         self.list.items.get(self.current_or_first()?)
@@ -150,7 +156,7 @@ impl Queue {
 
     fn persist(&mut self) {
         let prefs = self.prefs();
-        if self.save_at.take().is_some() && prefs.restore {
+        if self.save_at.take().is_some() && prefs.enabled && prefs.restore {
             self.store
                 .submit(Request::Save(self.list.snapshot(prefs.mode)));
         }
@@ -200,14 +206,23 @@ impl Queue {
         else {
             return;
         };
-        let index = self.list.upsert(entry);
-        self.list.current = Some(index);
-        self.changed();
-        if self.list.items[index].part_id.is_empty() {
-            self.select(index);
-            return;
+        if self.queue_enabled() {
+            let index = self.list.upsert(entry);
+            self.list.current = Some(index);
+            self.changed();
+            if self.list.items[index].part_id.is_empty() {
+                self.select(index);
+                return;
+            }
+            self.playing = Some(self.list.items[index].clone());
+        } else {
+            if entry.part_id.is_empty() {
+                self.select_item(entry);
+                return;
+            }
+            self.playing = Some(entry);
+            self.dirty = true;
         }
-        self.playing = Some(self.list.items[index].clone());
         self.started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -220,6 +235,12 @@ impl Queue {
     pub fn enqueue(&mut self, items: Vec<Value>, play: bool) {
         let mut valid = items.iter().filter_map(item).peekable();
         if valid.peek().is_none() {
+            return;
+        }
+        if !self.queue_enabled() {
+            if play && let Some(first) = valid.next() {
+                self.select_item(first);
+            }
             return;
         }
         if play {
@@ -249,12 +270,15 @@ impl Queue {
     }
 
     pub fn can_next(&self) -> bool {
-        !self.live && (self.list.can_step(self.prefs().mode, true) || self.fallback(true).is_some())
+        !self.live
+            && ((self.queue_enabled() && self.list.can_step(self.prefs().mode, true))
+                || self.fallback(true).is_some())
     }
 
     pub fn can_prev(&self) -> bool {
         !self.live
-            && (self.list.can_step(self.prefs().mode, false) || self.fallback(false).is_some())
+            && ((self.queue_enabled() && self.list.can_step(self.prefs().mode, false))
+                || self.fallback(false).is_some())
     }
 
     pub fn next(&mut self) {
@@ -300,7 +324,10 @@ impl Queue {
     }
 
     fn step(&mut self, forward: bool, automatic: bool) {
-        let index = self.list.step(self.prefs().mode, forward);
+        let index = self
+            .queue_enabled()
+            .then(|| self.list.step(self.prefs().mode, forward))
+            .flatten();
         let target = if let Some(i) = index {
             if !automatic {
                 self.select(i);
@@ -324,6 +351,8 @@ impl Queue {
                 seconds: 3,
             });
             self.dirty = true;
+        } else if !self.queue_enabled() {
+            self.select_item(target);
         } else {
             let i = index.unwrap_or_else(|| self.list.upsert(target));
             if !forward {
@@ -339,30 +368,24 @@ impl Queue {
 
     fn confirm_next(&mut self) {
         if let Some(next) = self.countdown.take() {
-            let i = self
-                .list
-                .items
-                .iter()
-                .position(|v| same(v, &next.target))
-                .unwrap_or_else(|| self.list.upsert(next.target));
-            self.select(i);
+            if self.queue_enabled() {
+                let i = self
+                    .list
+                    .items
+                    .iter()
+                    .position(|v| same(v, &next.target))
+                    .unwrap_or_else(|| self.list.upsert(next.target));
+                self.select(i);
+            } else {
+                self.select_item(next.target);
+            }
         }
         self.dirty = true;
     }
 
-    fn select(&mut self, index: usize) {
-        self.cancel_selection();
-        self.list.current = Some(index);
-        self.changed();
-        let target = &self.list.items[index];
-        if !target.part_id.is_empty() {
-            self.action = Some(self.play_action(target));
-            return;
-        }
-
+    fn start_lookup(&mut self, target: Item, queued: bool) {
         let host = self.host.clone();
-        let video_id = target.video_id.clone();
-        let payload = json!({"videoId":video_id});
+        let payload = json!({"videoId": target.video_id});
         let wake = self.wake.clone();
         let (send, result) = oneshot::channel();
         let task = self.runtime.spawn(async move {
@@ -374,10 +397,33 @@ impl Queue {
             wake.wake();
         });
         self.lookup = Some(Lookup {
-            video_id,
+            target,
+            queued,
             result,
             task: task.abort_handle(),
         });
+    }
+
+    fn select_item(&mut self, target: Item) {
+        self.cancel_selection();
+        self.dirty = true;
+        if !target.part_id.is_empty() {
+            self.action = Some(self.play_action(&target));
+            return;
+        }
+        self.start_lookup(target, false);
+    }
+
+    fn select(&mut self, index: usize) {
+        self.cancel_selection();
+        self.list.current = Some(index);
+        self.changed();
+        let target = self.list.items[index].clone();
+        if !target.part_id.is_empty() {
+            self.action = Some(self.play_action(&target));
+            return;
+        }
+        self.start_lookup(target, true);
     }
 
     fn progress(&self, id: &str) -> Option<&Progress> {
@@ -408,35 +454,53 @@ impl Queue {
             Err(_) => Err("未能获取视频详情".into()),
         };
         self.dirty = true;
-        let index = self
-            .list
-            .current
-            .filter(|&i| self.list.items[i].video_id == lookup.video_id);
-        self.lookup = None;
-        let Some(index) = index else {
+        let lookup = self.lookup.take().unwrap();
+        if lookup.queued && self.queue_enabled() {
+            let Some(index) = self
+                .list
+                .current
+                .filter(|&i| self.list.items[i].video_id == lookup.target.video_id)
+            else {
+                return;
+            };
+            let target = self.list.items[index].clone();
+            let resolved = result.and_then(|detail| {
+                let resume_part = self.progress(&target.video_id).map(|p| p.part.as_str());
+                let entry = list::resolve(target, &detail, resume_part)?;
+                self.context = Context::new(&entry, &detail, &Value::Null);
+                Ok(entry)
+            });
+            match resolved {
+                Ok(entry) => {
+                    self.list.items[index] = entry;
+                    self.list.current = Some(index);
+                    self.action = Some(self.play_action(&self.list.items[index]));
+                    self.changed();
+                }
+                Err(error) => {
+                    self.error = Some((error, self.row_action("queue.play", index)));
+                    self.list.current = self
+                        .playing
+                        .as_ref()
+                        .and_then(|active| self.list.items.iter().position(|v| same(v, active)));
+                    self.changed();
+                }
+            }
             return;
-        };
-        let target = self.list.items[index].clone();
+        }
+        let target = lookup.target.clone();
         let resolved = result.and_then(|detail| {
             let resume_part = self.progress(&target.video_id).map(|p| p.part.as_str());
-            let entry = list::resolve(target, &detail, resume_part)?;
+            let entry = list::resolve(target.clone(), &detail, resume_part)?;
             self.context = Context::new(&entry, &detail, &Value::Null);
             Ok(entry)
         });
         match resolved {
             Ok(entry) => {
-                self.list.items[index] = entry;
-                self.list.current = Some(index);
-                self.action = Some(self.play_action(&self.list.items[index]));
-                self.changed();
+                self.action = Some(self.play_action(&entry));
             }
             Err(error) => {
-                self.error = Some((error, self.row_action("queue.play", index)));
-                self.list.current = self
-                    .playing
-                    .as_ref()
-                    .and_then(|active| self.list.items.iter().position(|v| same(v, active)));
-                self.changed();
+                self.error = Some((error, play(&target, 0)));
             }
         }
     }
@@ -549,13 +613,25 @@ impl Queue {
                     Ok(mut value) => {
                         if !self.ready
                             || writing
+                            || value.enabled != self.settings.enabled
                             || value.auto != self.settings.auto
                             || value.restore != self.settings.restore
                         {
                             self.dirty = true;
                         }
+                        if !value.enabled {
+                            if !self.list.items.is_empty() || self.list.current.is_some() {
+                                self.list = List::default();
+                                self.dirty = true;
+                            }
+                            self.save_at = None;
+                            if value.mode != Mode::Single {
+                                value.mode = Mode::Order;
+                            }
+                        }
                         let previous_mode = std::mem::replace(&mut self.stored_mode, value.mode);
                         if self.ready
+                            && value.enabled
                             && value.mode == previous_mode
                             && !patch.as_ref().is_some_and(|v| v["playMode"].is_string())
                         {
@@ -565,10 +641,13 @@ impl Queue {
                         if self.ready && self.settings.mode != value.mode {
                             self.dirty = true;
                             self.countdown = None;
-                            self.save_at = Some(Instant::now() + SAVE_DELAY);
+                            if value.enabled {
+                                self.save_at = Some(Instant::now() + SAVE_DELAY);
+                            }
                         }
                         if self.ready
-                            && !self.settings.restore
+                            && value.enabled
+                            && (!self.settings.restore || !self.settings.enabled)
                             && value.restore
                             && !self.list.items.is_empty()
                         {
@@ -590,7 +669,10 @@ impl Queue {
                 }
             }
             Event::Restored(Ok(saved))
-                if !self.edited && self.prefs().restore && !saved.items.is_empty() =>
+                if !self.edited
+                    && self.prefs().enabled
+                    && self.prefs().restore
+                    && !saved.items.is_empty() =>
             {
                 self.settings.mode = Mode::parse(&saved.play_mode).unwrap_or_default();
                 self.list = List::restored(saved);
