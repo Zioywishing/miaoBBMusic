@@ -108,6 +108,15 @@ impl ImageFormatPref {
     }
 }
 
+/// How to fetch the encoded bytes. The decode and cache size always comes
+/// from the requested tier, even when the first request uses the source URL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageSourcePolicy {
+    #[default]
+    Negotiated,
+    OriginalFirst,
+}
+
 /// Runtime decoder capabilities declared by the active platform host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageCapabilities {
@@ -125,6 +134,26 @@ impl Default for ImageCapabilities {
 }
 
 impl ImageCapabilities {
+    /// Primary format and at most one fallback after a fetch or decode error.
+    /// A failed original may use a smaller alpha-capable variant, never JPEG.
+    /// Preview requests always stay tiny, regardless of the main image policy.
+    #[must_use]
+    pub fn request_formats(
+        self,
+        tier: ImageTier,
+        policy: ImageSourcePolicy,
+    ) -> (ImageFormatPref, Option<ImageFormatPref>) {
+        use ImageFormatPref::{Avif, Jpeg, Original, Webp};
+        if policy == ImageSourcePolicy::OriginalFirst
+            && !matches!(tier, ImageTier::Lqip | ImageTier::Original)
+        {
+            return (Original, self.webp.then_some(Webp));
+        }
+        let preferred = self.preferred_format(tier);
+        let fallback = (preferred == Avif).then_some(if self.webp { Webp } else { Jpeg });
+        (preferred, fallback)
+    }
+
     /// Selects the highest-priority format supported by the host for `tier`.
     #[must_use]
     pub const fn preferred_format(self, tier: ImageTier) -> ImageFormatPref {
@@ -331,6 +360,25 @@ impl CompositeImageResolver {
             .is_some_and(|first| first != base_url)
     }
 
+    /// A fallback after an original has already failed must not revisit the
+    /// original, or silently select a lossy fallback with no alpha channel.
+    #[must_use]
+    pub fn resolve_attempt(
+        &self,
+        base_url: &str,
+        tier: ImageTier,
+        fmt: ImageFormatPref,
+        preserve_animation: bool,
+        variant_only: bool,
+    ) -> Vec<String> {
+        let mut candidates = self.resolve(base_url, tier, fmt, preserve_animation);
+        if variant_only {
+            candidates.truncate(1);
+            candidates.retain(|url| url != base_url);
+        }
+        candidates
+    }
+
     /// Resolves ordered candidate URLs, always ending with `base_url`.
     #[must_use]
     pub fn resolve(
@@ -360,6 +408,52 @@ impl CompositeImageResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_first_is_independent_of_display_size_and_cdn_path() {
+        use ImageFormatPref::{Avif, Jpeg, Original, Webp};
+        use ImageSourcePolicy::{Negotiated, OriginalFirst};
+        let caps = ImageCapabilities {
+            avif: true,
+            webp: true,
+        };
+        let resolver = CompositeImageResolver::new();
+        let url = "https://i1.hdslb.com/bfs/archive/icon.png";
+        for tier in [ImageTier::Small, ImageTier::Medium] {
+            let (first, fallback) = caps.request_formats(tier, OriginalFirst);
+            assert_eq!((first, fallback), (Original, Some(Webp)));
+            assert_eq!(
+                resolver.resolve_attempt(url, tier, first, false, false),
+                [url]
+            );
+            let width = tier.max_edge_px().unwrap();
+            assert_eq!(
+                resolver.resolve_attempt(url, tier, fallback.unwrap(), false, true),
+                [format!("{url}@{width}w.webp")]
+            );
+            assert_eq!(caps.request_formats(tier, Negotiated), (Avif, Some(Webp)));
+        }
+        assert_eq!(
+            caps.request_formats(ImageTier::Original, OriginalFirst),
+            (Original, None)
+        );
+        assert_eq!(
+            caps.request_formats(ImageTier::Lqip, OriginalFirst),
+            (Jpeg, None)
+        );
+        for url in [
+            "https://i0.hdslb.com/bfs/emote/animated.gif",
+            "https://i0.hdslb.com/bfs/emote/animated.apng",
+            "https://i0.hdslb.com/bfs/emote/icon.png@80w.webp",
+            "https://assets.example.org/icon.png",
+        ] {
+            assert!(
+                resolver
+                    .resolve_attempt(url, ImageTier::Small, Webp, true, true)
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn bilibili_bfs_resolver_builds_ordered_fallback_chains() {

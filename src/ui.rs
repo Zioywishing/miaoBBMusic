@@ -91,6 +91,13 @@ impl Palette {
         }
     }
 }
+pub enum LaneLayout {
+    Vertical,
+    Horizontal,
+    ImageGrid { row_height: f32 },
+    IconStrip,
+}
+
 pub struct Ui<'a> {
     pub window: Option<(&'static str, f32, f32)>,
     pub images: &'a crate::images::Images,
@@ -655,7 +662,7 @@ impl Ui<'_> {
         h: f32,
         build: impl FnOnce(&mut Self) -> f32,
     ) {
-        self.lane(id, x, y, w, h, true, build)
+        self.lane(id, x, y, w, h, LaneLayout::Horizontal, build)
     }
     pub fn scroll(
         &mut self,
@@ -666,21 +673,27 @@ impl Ui<'_> {
         h: f32,
         build: impl FnOnce(&mut Self) -> f32,
     ) {
-        self.lane(id, x, y, w, h, false, build)
+        self.lane(id, x, y, w, h, LaneLayout::Vertical, build)
     }
-    fn lane(
+    pub fn lane(
         &mut self,
         id: &'static str,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
-        horizontal: bool,
+        layout: LaneLayout,
         build: impl FnOnce(&mut Self) -> f32,
     ) {
         if w <= 0. || h <= 0. {
             return;
         }
+        let (horizontal, image_margin) = match layout {
+            LaneLayout::Vertical => (false, None),
+            LaneLayout::Horizontal => (true, None),
+            LaneLayout::ImageGrid { row_height } => (false, Some(row_height)),
+            LaneLayout::IconStrip => (true, Some(0.)),
+        };
         let old = self.parent;
         let slot = self.engine.create_slot([0f32; 2]);
         let node = self.visual(
@@ -755,6 +768,8 @@ impl Ui<'_> {
                 slot,
                 horizontal,
                 card_feed,
+                image_window: image_margin
+                    .map(|margin| (first_image..self.scene.images.len(), margin)),
             },
         );
     }

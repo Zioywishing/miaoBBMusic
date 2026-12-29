@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt,
     io::Cursor,
     sync::Arc,
@@ -48,6 +48,7 @@ const MAX_ENTRIES: usize = 512;
 const MAX_FAILURES: usize = 4096;
 const MAX_MAIN_FETCHES: usize = 6;
 const MAX_LQIP_FETCHES: usize = 6;
+const MAX_PANEL_FETCHES: usize = 16;
 const MAX_COVER_BYTES: usize = 8 * MIB;
 const MAX_LQIP_BYTES: usize = 256 * 1024;
 const MAX_QR_BYTES: usize = 512 * 1024;
@@ -95,6 +96,11 @@ struct Source {
 }
 
 impl Source {
+    // Port zero is reserved for validated direct catalogue URLs.
+    fn is_panel(self) -> bool {
+        self.port == 0
+    }
+
     fn parse(url: &str, qr: bool) -> Option<Self> {
         // The reply catalogue is intentionally kept out of the host's finite
         // media registry. Only panel entries can opt into this CDN path.
@@ -178,6 +184,27 @@ struct VariantKey {
 enum JobChannel {
     Main,
     Lqip,
+    Panel,
+}
+
+impl JobChannel {
+    fn for_request(source: Source, tier: ImageTier) -> Self {
+        if tier == ImageTier::Lqip {
+            Self::Lqip
+        } else if source.is_panel() {
+            Self::Panel
+        } else {
+            Self::Main
+        }
+    }
+
+    fn limit(self, qr: bool) -> usize {
+        match self {
+            Self::Main => MAX_MAIN_FETCHES + usize::from(qr),
+            Self::Lqip => MAX_LQIP_FETCHES,
+            Self::Panel => MAX_PANEL_FETCHES,
+        }
+    }
 }
 
 struct ActiveJob {
@@ -216,12 +243,9 @@ pub struct Images {
     thumb_order: VecDeque<String>,
     jobs: JoinSet<Result<JobOutput>>,
     active: HashMap<Id, ActiveJob>,
-    active_main: usize,
-    active_lqip: usize,
     deferred: bool,
     qr: Option<AssetKey>,
     failed: HashMap<VariantKey, u64>,
-    failed_sources: HashSet<Source>,
     cache: DecodedImageCache,
     keys: HashMap<VariantKey, ImageCacheKey>,
     next_id: u64,
@@ -261,12 +285,9 @@ impl Images {
             thumb_order: VecDeque::new(),
             jobs: JoinSet::new(),
             active: HashMap::new(),
-            active_main: 0,
-            active_lqip: 0,
             deferred: false,
             qr: None,
             failed: HashMap::new(),
-            failed_sources: HashSet::new(),
             cache: DecodedImageCache::default(),
             keys: HashMap::new(),
             next_id: 0,
@@ -304,7 +325,6 @@ impl Images {
         self.thumb_images.clear();
         self.thumb_order.clear();
         self.failed.clear();
-        self.failed_sources.clear();
     }
 
     /// Preload synthetic covers before timing a transition. The fixture feed
@@ -374,7 +394,6 @@ impl Images {
         }
         self.fixture_covers = covers;
         self.failed.retain(|variant, _| variant.asset.is_qr());
-        self.failed_sources.retain(|source| source.qr);
         Ok(())
     }
 
@@ -562,7 +581,7 @@ impl Images {
         let source = Source::parse(url, policy.is_qr)?;
 
         #[cfg(any(test, feature = "fixtures"))]
-        if source.port != 0
+        if !source.is_panel()
             && !policy.is_qr
             && let Some(image) = self.fixture_covers.front().cloned()
         {
@@ -609,7 +628,7 @@ impl Images {
         // Fixture URLs (doge.png, miao.png) are synthetic. Keep this
         // package offline and exercise the same raster and native span path.
         #[cfg(any(test, feature = "fixtures"))]
-        if source.port == 0 && !self.fixture_covers.is_empty() {
+        if source.is_panel() && !self.fixture_covers.is_empty() {
             let mut surface = sk::surfaces::raster_n32_premul((88, 88))?;
             let canvas = surface.canvas();
             canvas.clear(sk::Color::TRANSPARENT);
@@ -680,14 +699,7 @@ impl Images {
             asset: asset.clone(),
             tier: target_tier,
         };
-        self.maybe_spawn_fetch(
-            url,
-            source,
-            main_key,
-            canonical_url.as_deref(),
-            role,
-            JobChannel::Main,
-        );
+        self.maybe_spawn_fetch(url, source, main_key, canonical_url.as_deref(), role);
 
         // 5. Schedule an independent ~1 KB LQIP fetch only when:
         //    - role opts into progressive loading,
@@ -710,14 +722,7 @@ impl Images {
                 asset,
                 tier: ImageTier::Lqip,
             };
-            self.maybe_spawn_fetch(
-                url,
-                source,
-                lqip_key,
-                Some(canon),
-                role,
-                JobChannel::Lqip,
-            );
+            self.maybe_spawn_fetch(url, source, lqip_key, Some(canon), role);
         }
 
         best_preview.filter(|resolved| resolved.stage > current_stage)
@@ -730,39 +735,33 @@ impl Images {
         variant: VariantKey,
         canonical_url: Option<&str>,
         role: ImageRole,
-        channel: JobChannel,
     ) {
-        if self.active.values().any(|job| job.variant == variant)
-            || self.failed.contains_key(&variant)
-        {
+        if self.failed.contains_key(&variant) {
             return;
         }
-        let policy = role.policy();
-        let at_limit = match channel {
-            JobChannel::Main => self.active_main >= MAX_MAIN_FETCHES + usize::from(policy.is_qr),
-            JobChannel::Lqip => self.active_lqip >= MAX_LQIP_FETCHES,
-        };
-        if at_limit {
+        let channel = JobChannel::for_request(source, variant.tier);
+        // Deduplicate across channels. The bounded active set also owns capacity,
+        // including when a network transition drops all jobs without polling.
+        let mut running = 0;
+        for job in self.active.values() {
+            if job.variant == variant {
+                return;
+            }
+            running += usize::from(job.channel == channel);
+        }
+        if running >= channel.limit(source.qr) {
             self.deferred = true;
             return;
         }
 
+        let policy = role.policy();
         let tier = variant.tier;
-        let preferred_fmt = self.capabilities.preferred_format(tier);
-        let fallback_fmt = if preferred_fmt == ImageFormatPref::Avif {
-            Some(if self.capabilities.webp {
-                ImageFormatPref::Webp
-            } else {
-                ImageFormatPref::Jpeg
-            })
-        } else {
-            None
-        };
+        let (preferred_fmt, fallback_fmt) = self.capabilities.request_formats(tier, policy.source);
         let byte_limit = if policy.is_qr {
             MAX_QR_BYTES
         } else if channel == JobChannel::Lqip {
             MAX_LQIP_BYTES
-        } else if source.port == 0 {
+        } else if source.is_panel() {
             MIB
         } else {
             MAX_COVER_BYTES
@@ -780,7 +779,6 @@ impl Images {
                 .url_hash()
                 .is_some_and(|h| !self.thumbhashes.contains_key(h));
         let url_hash = variant.asset.url_hash().map(str::to_owned);
-        let disk_key = canonical_url.map(|c| variant_cache_key(c, tier, preferred_fmt));
         let disk_cache = self.disk_cache.clone();
         let decode = self.decode.clone();
         let wake = self.wake.clone();
@@ -795,44 +793,51 @@ impl Images {
         let job = self.jobs.spawn_on(
             async move {
                 let res = async {
-                    // 1. Try persistent on-disk cache before touching the network.
-                    if !is_qr
-                        && let Some(cache) = disk_cache.as_ref()
-                        && let Some(key) = disk_key.as_deref()
-                    {
-                        let cache_read = cache.clone();
-                        let key_read = key.to_owned();
-                        if let Ok(Some(cached_bytes)) =
-                            tokio::task::spawn_blocking(move || cache_read.get(&key_read)).await
-                        {
-                            let permit = decode.clone().acquire_owned().await?;
-                            let dec_avif = avif_decoder.clone();
-                            let url_hash_inner = url_hash.clone();
-                            let decoded = tokio::task::spawn_blocking(move || {
+                    let formats = std::iter::once(preferred_fmt).chain(fallback_fmt);
+                    let decode_bytes = |bytes: Vec<u8>| {
+                        let decode = decode.clone();
+                        let avif = avif_decoder.clone();
+                        let hash = url_hash.clone();
+                        async move {
+                            let permit = decode.acquire_owned().await?;
+                            tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                let image = decode_cover(cached_bytes, max_edge, dec_avif.as_ref())?;
-                                let thumbhash = want_thumbhash
-                                    .then(|| {
-                                        url_hash_inner
-                                            .and_then(|h| compute_thumbhash(&image).map(|th| (h, th)))
-                                    })
-                                    .flatten();
+                                let image = if is_qr {
+                                    decode_qr(&bytes)?
+                                } else {
+                                    decode_cover(bytes, max_edge, avif.as_ref())?
+                                };
+                                let thumbhash = hash
+                                    .filter(|_| want_thumbhash)
+                                    .and_then(|h| compute_thumbhash(&image).map(|th| (h, th)));
                                 Ok::<_, anyhow::Error>(JobOutput { image, thumbhash })
                             })
-                            .await?;
-                            if let Ok(output) = decoded {
-                                return Ok(output);
-                            }
+                            .await?
+                        }
+                    };
+
+                    // Look up successful fallback formats too, in one blocking task.
+                    if let (Some(cache), Some(canonical)) = (&disk_cache, &canonical_owned) {
+                        let cache = cache.clone();
+                        let canonical = canonical.clone();
+                        let mut candidates = formats.clone();
+                        let cached = tokio::task::spawn_blocking(move || {
+                            candidates.find_map(|fmt| {
+                                cache.get(&variant_cache_key(&canonical, tier, fmt))
+                            })
+                        })
+                        .await?;
+                        if let Some(bytes) = cached
+                            && let Ok(output) = decode_bytes(bytes).await
+                        {
+                            return Ok(output);
                         }
                     }
 
-                    // 2. Network fetch with optional format fallback (e.g. if AVIF decode fails).
-                    let formats: Vec<ImageFormatPref> = std::iter::once(preferred_fmt)
-                        .chain(fallback_fmt)
-                        .collect();
-                    let mut last_err: Option<anyhow::Error> = None;
-
-                    for (attempt, fmt) in formats.into_iter().enumerate() {
+                    let mut last_err = None;
+                    for fmt in formats {
+                        let variant_only =
+                            preferred_fmt == ImageFormatPref::Original && fmt != preferred_fmt;
                         let bytes = match fetch_image_bytes(
                             &client,
                             &resolver,
@@ -841,7 +846,7 @@ impl Images {
                             tier,
                             fmt,
                             preserve_animation,
-                            is_qr,
+                            variant_only,
                             byte_limit,
                         )
                         .await
@@ -853,55 +858,25 @@ impl Images {
                             }
                         };
 
-                        let bytes_for_disk = if !is_qr && disk_cache.is_some() {
-                            Some((
-                                canonical_owned
-                                    .as_deref()
-                                    .map(|c| variant_cache_key(c, tier, fmt)),
-                                bytes.clone(),
-                            ))
-                        } else {
-                            None
-                        };
-
-                        let permit = decode.clone().acquire_owned().await?;
-                        let dec_avif = avif_decoder.clone();
-                        let url_hash_inner = url_hash.clone();
-                        let decoded = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            let image = if is_qr {
-                                decode_qr(&bytes)?
-                            } else {
-                                decode_cover(bytes, max_edge, dec_avif.as_ref())?
-                            };
-                            let thumbhash = want_thumbhash
-                                .then(|| {
-                                    url_hash_inner
-                                        .and_then(|h| compute_thumbhash(&image).map(|th| (h, th)))
-                                })
-                                .flatten();
-                            Ok::<_, anyhow::Error>(JobOutput { image, thumbhash })
-                        })
-                        .await?;
-
-                        match decoded {
+                        let write = disk_cache.as_ref().zip(canonical_owned.as_ref()).map(
+                            |(cache, url)| {
+                                (
+                                    cache.clone(),
+                                    variant_cache_key(url, tier, fmt),
+                                    bytes.clone(),
+                                )
+                            },
+                        );
+                        match decode_bytes(bytes).await {
                             Ok(output) => {
-                                if let (Some(cache), Some((Some(key), raw))) =
-                                    (disk_cache.clone(), bytes_for_disk)
-                                {
+                                if let Some((cache, key, raw)) = write {
                                     tokio::task::spawn_blocking(move || {
                                         let _ = cache.put(&key, &raw);
                                     });
                                 }
                                 return Ok(output);
                             }
-                            Err(err) => {
-                                last_err = Some(err);
-                                if attempt == 0 && fmt == ImageFormatPref::Avif {
-                                    continue;
-                                }
-                                break;
-                            }
+                            Err(err) => last_err = Some(err),
                         }
                     }
 
@@ -914,10 +889,6 @@ impl Images {
             &self.runtime,
         );
 
-        match channel {
-            JobChannel::Main => self.active_main += 1,
-            JobChannel::Lqip => self.active_lqip += 1,
-        }
         self.active.insert(
             job.id(),
             ActiveJob {
@@ -937,16 +908,12 @@ impl Images {
                 Err(err) => (err.id(), Err(err.into())),
             };
             let job = self.active.remove(&id).expect("registered image job");
-            match job.channel {
-                JobChannel::Main => self.active_main = self.active_main.saturating_sub(1),
-                JobChannel::Lqip => self.active_lqip = self.active_lqip.saturating_sub(1),
-            }
             changed |= std::mem::take(&mut self.deferred);
             #[cfg(any(test, feature = "fixtures"))]
-            if job.source.port != 0 && !job.source.qr && !self.fixture_covers.is_empty() {
+            if !job.source.is_panel() && !job.source.qr && !self.fixture_covers.is_empty() {
                 continue;
             }
-            if job.variant.asset.is_qr() && self.qr.as_ref() != Some(&job.variant.asset) {
+            if job.source.qr && self.qr.as_ref() != Some(&job.variant.asset) {
                 continue;
             }
             match result {
@@ -969,50 +936,58 @@ impl Images {
                             });
                         }
                     }
-                    match self.insert(job.variant, output.image) {
+                    match self.insert(job.variant.clone(), output.image) {
                         Ok(()) => changed = true,
-                        Err(error) => {
-                            self.record_failure(job.source, job.channel, None, error);
-                        }
+                        Err(error) => self.record_failure(job.variant, error),
                     }
                 }
-                Err(error) => {
-                    self.record_failure(job.source, job.channel, Some(job.variant), error);
-                }
+                Err(error) => self.record_failure(job.variant, error),
             }
         }
         changed
     }
 
-    fn record_failure(
-        &mut self,
-        source: Source,
-        channel: JobChannel,
-        variant: Option<VariantKey>,
-        error: anyhow::Error,
-    ) {
-        if let Some(vkey) = variant {
-            if self.failed.len() == MAX_FAILURES
-                && let Some((oldest, _)) = self
-                    .failed
-                    .iter()
-                    .min_by_key(|(_, id)| **id)
-                    .map(|(k, v)| (k.clone(), *v))
-            {
-                self.failed.remove(&oldest);
-            }
-            self.next_id += 1;
-            self.failed.insert(vkey, self.next_id);
+    fn record_failure(&mut self, variant: VariantKey, error: anyhow::Error) {
+        if self.failed.len() == MAX_FAILURES
+            && let Some((oldest, _)) = self
+                .failed
+                .iter()
+                .min_by_key(|(_, id)| **id)
+                .map(|(k, v)| (k.clone(), *v))
+        {
+            self.failed.remove(&oldest);
         }
-        if channel == JobChannel::Main {
-            self.failed_sources.insert(source);
-            let kind = if source.qr { "login QR" } else { "cover" };
+        if variant.tier != ImageTier::Lqip {
+            let kind = if variant.asset.is_qr() {
+                "login QR"
+            } else {
+                "image"
+            };
             eprintln!("LIM {kind} load failed: {error}");
         }
+        self.next_id += 1;
+        self.failed.insert(variant, self.next_id);
     }
 
     pub fn failed(&self, url: &str) -> bool {
-        Source::parse(url.trim(), false).is_none_or(|key| self.failed_sources.contains(&key))
+        let url = url.trim();
+        let Some(source) = Source::parse(url, false) else {
+            return true;
+        };
+        if self.failed.is_empty() {
+            return false;
+        }
+        // A gateway token and a panel URL can refer to the same asset. Use
+        // the same identity for text fallback and request suppression.
+        let (asset, _) = self.resolve_asset(url, source);
+        let mut key = VariantKey {
+            asset,
+            tier: ImageTier::Small,
+        };
+        TIERS_DESC.into_iter().any(|tier| {
+            key.tier = tier;
+            tier != ImageTier::Lqip && self.failed.contains_key(&key)
+        })
     }
 
     pub fn failure_stamp(&self) -> u64 {
@@ -1026,7 +1001,6 @@ impl Images {
     /// The next request retries only images still needed by the renderer.
     pub fn retry_failed(&mut self) {
         self.failed.clear();
-        self.failed_sources.clear();
     }
 
     /// Rebuilds the HTTP client, aborts stuck in-flight fetches from the old
@@ -1038,8 +1012,7 @@ impl Images {
         self.jobs = JoinSet::new();
         self.active.clear();
         self.deferred = false;
-        self.failed.clear();
-        self.failed_sources.clear();
+        self.retry_failed();
     }
 
     fn insert(&mut self, variant: VariantKey, image: sk::Image) -> Result<()> {
@@ -1084,11 +1057,11 @@ async fn fetch_image_bytes(
     tier: ImageTier,
     fmt: ImageFormatPref,
     preserve_animation: bool,
-    is_qr: bool,
+    variant_only: bool,
     limit: usize,
 ) -> Result<Vec<u8>> {
     if let Some(cdn) = raw_url.strip_prefix("emote:") {
-        let candidates = resolver.resolve(cdn, tier, fmt, preserve_animation);
+        let candidates = resolver.resolve_attempt(cdn, tier, fmt, preserve_animation, variant_only);
         let mut last_err = None;
         for candidate in candidates {
             let request = client
@@ -1102,18 +1075,23 @@ async fn fetch_image_bytes(
         return Err(last_err.unwrap_or_else(|| anyhow!("emote fetch failed")));
     }
 
-    let request_url = if !is_qr
-        && tier != ImageTier::Original
+    let request_url = if tier != ImageTier::Original
         && canonical_url.is_some_and(|c| resolver.supports_variant(c, tier, fmt, preserve_animation))
     {
         let sep = if raw_url.contains('?') { '&' } else { '?' };
         let anim = u8::from(preserve_animation);
+        let mode = if variant_only {
+            "&variant_only=true"
+        } else {
+            ""
+        };
         format!(
-            "{raw_url}{sep}tier={}&fmt={}&anim={anim}",
+            "{raw_url}{sep}tier={}&fmt={}&anim={anim}{mode}",
             tier.as_str(),
             fmt.as_str()
         )
     } else {
+        ensure!(!variant_only, "no smaller variant available");
         raw_url.to_owned()
     };
 
@@ -1818,7 +1796,13 @@ mod tests {
         let failed_url = format!("http://127.0.0.1:{port}/media/fedcba9876543210fedcba9876543210");
         let mut images = Images::new(Handle::current())?;
         let failed_source = Source::parse(&failed_url, false).unwrap();
-        images.failed_sources.insert(failed_source);
+        images.record_failure(
+            VariantKey {
+                asset: AssetKey::Local(failed_source),
+                tier: ImageTier::Original,
+            },
+            anyhow!("unavailable"),
+        );
         assert!(images.failed(&failed_url));
 
         assert!(images.request(&url, false).is_none());
@@ -1829,6 +1813,159 @@ mod tests {
         assert!(!images.failed(&failed_url));
         // Poll must remain panic-free after aborting in-flight jobs.
         assert!(!images.poll());
+        Ok(())
+    }
+
+    #[test]
+    fn panel_capacity_is_independent_and_all_channels_recover_after_handoff() -> Result<()> {
+        // Never drive the runtime. All the slots stay occupied until the reset.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut images = Images::new(rt.handle().clone())?;
+        for _ in 0..2 {
+            for i in 0..=MAX_MAIN_FETCHES.max(MAX_LQIP_FETCHES) {
+                let url = format!("http://127.0.0.1:12345/media/{i:032x}");
+                images.request(&url, false);
+                images.request_for_role(&url, ImageRole::Cover, ImageTier::Lqip);
+            }
+            for i in 0..=MAX_PANEL_FETCHES {
+                let url = format!("emote:https://i0.hdslb.com/bfs/emote/{i}.png");
+                for _ in 0..2 {
+                    images.request_for_role(&url, ImageRole::Emote, ImageTier::Small);
+                }
+            }
+            let count = |channel| {
+                images
+                    .active
+                    .values()
+                    .filter(|job| job.channel == channel)
+                    .count()
+            };
+            assert_eq!(count(JobChannel::Main), MAX_MAIN_FETCHES);
+            assert_eq!(count(JobChannel::Lqip), MAX_LQIP_FETCHES);
+            assert_eq!(count(JobChannel::Panel), MAX_PANEL_FETCHES);
+            assert!(images.deferred);
+            images.request(
+                "http://127.0.0.1:12345/media/00000000000000000000000000000001",
+                true,
+            );
+            assert_eq!(
+                images.jobs.len(),
+                MAX_MAIN_FETCHES + MAX_LQIP_FETCHES + MAX_PANEL_FETCHES + 1
+            );
+            images.on_network_changed();
+            assert!(!images.pending() && !images.deferred && images.active.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inline_and_panel_urls_share_jobs_and_text_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = NativeHost::new(HostConfig {
+            platform: "desktop".into(),
+            data_dir: dir.path().to_owned(),
+            source_mode: Some("fixture".into()),
+        })
+        .await?;
+        let comments = host
+            .dispatch("comments.list", serde_json::json!({"oid": 42}))
+            .await?;
+        let inline = comments["items"][0]["emotes"][0]["url"].as_str().unwrap();
+        let panel = "emote:https://i0.hdslb.com/bfs/emote/doge.png";
+        let mut images = Images::new(Handle::current())?;
+        images.attach_host(host);
+        for (first, second) in [(inline, panel), (panel, inline)] {
+            images.request_for_role(first, ImageRole::Emote, ImageTier::Small);
+            images.request_for_role(second, ImageRole::Emote, ImageTier::Small);
+            assert_eq!(images.active.len(), 1);
+            let variant = images.active.values().next().unwrap().variant.clone();
+            images.on_network_changed();
+            images.record_failure(variant, anyhow!("both paths use the same asset"));
+            assert!(images.failed(first) && images.failed(second));
+            images.request_for_role(second, ImageRole::Emote, ImageTier::Small);
+            assert!(!images.pending());
+            images.retry_failed();
+            assert!(!images.failed(first) && !images.failed(second));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn original_first_reads_small_original_and_fallback_cache_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(ImageDiskCache::new(dir.path())?);
+        let mut images = Images::new(Handle::current())?;
+        images.disk_cache = Some(cache.clone());
+        images.capabilities.avif = true;
+        for fmt in [ImageFormatPref::Original, ImageFormatPref::Webp] {
+            let cdn = format!("https://i0.hdslb.com/bfs/emote/{}.png", fmt.as_str());
+            let url = format!("emote:{cdn}");
+            let key = variant_cache_key(&cdn, ImageTier::Small, fmt);
+            let bytes = raster(512, 256).encode(None, PNG, 100).unwrap();
+            cache.put(&key, bytes.as_bytes())?;
+            let request = |images: &mut Images| {
+                images.request_for_role(&url, ImageRole::Emote, ImageTier::Small)
+            };
+            assert!(request(&mut images).is_none());
+            assert!(drain(&mut images).await);
+            let hit = request(&mut images).unwrap();
+            assert_eq!(hit.dimensions(), sk::ISize::new(240, 120));
+            assert!(!images.pending());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn original_first_retries_an_undecodable_gateway_image_with_one_variant() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let path = format!("/media/{:032x}", 1);
+        let url = format!("http://{}{path}", listener.local_addr()?);
+        let png = raster(16, 16).encode(None, PNG, 100).unwrap().to_vec();
+        let server = tokio::spawn(async move {
+            for (suffix, bytes) in [
+                ("", b"bad".to_vec()),
+                ("?tier=small&fmt=webp&anim=1&variant_only=true", png),
+            ] {
+                let (mut sock, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(sock.read_u8().await?);
+                }
+                assert!(
+                    String::from_utf8(request)?.starts_with(&format!("GET {path}{suffix} HTTP/"))
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                sock.write_all(head.as_bytes()).await?;
+                sock.write_all(&bytes).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut images = Images::new(Handle::current())?;
+        let source = Source::parse(&url, false).unwrap();
+        let key = VariantKey {
+            asset: AssetKey::Local(source),
+            tier: ImageTier::Small,
+        };
+        images.maybe_spawn_fetch(
+            &url,
+            source,
+            key,
+            Some("https://i0.hdslb.com/bfs/emote/test.png"),
+            ImageRole::Emote,
+        );
+        assert!(drain(&mut images).await);
+        tokio::time::timeout(Duration::from_secs(2), server).await???;
+        assert!(
+            images
+                .request_for_role(&url, ImageRole::Emote, ImageTier::Small)
+                .is_some()
+        );
         Ok(())
     }
 

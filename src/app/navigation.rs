@@ -1513,6 +1513,10 @@ impl App {
     /// OS network transition, and resumes stuck/errored loads once online.
     pub(super) fn on_network_changed(&mut self, available: bool, unmetered: bool) -> bool {
         self.host.on_network_changed(Some(unmetered));
+        // Text fallbacks have no image slot to rescan after clearing failures.
+        if self.images.failure_stamp() != 0 {
+            self.invalidate();
+        }
         self.images.on_network_changed();
         if !available {
             return false;

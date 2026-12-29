@@ -409,7 +409,7 @@ impl App {
                 .collect();
         }
         e.error = e.packages.is_empty();
-        if self.discussion.composer.is_some() {
+        if self.discussion.composer.is_some() && self.discussion.grid {
             self.invalidate()
         }
     }
@@ -452,6 +452,11 @@ impl App {
         self.discussion.composer = Some(target);
         self.discussion.failed = false;
         self.modal = Some(Modal::Input("发表评论".into(), run("watch.send")));
+        // Warm the catalogue while typing. Images are requested only when
+        // mounted, and opening the grid joins a pending load or retries it.
+        if !grid {
+            self.load_emotes();
+        }
         self.show_grid(grid);
     }
     pub(super) fn close_comment(&mut self, save: bool) {
