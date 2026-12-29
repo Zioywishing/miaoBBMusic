@@ -4111,6 +4111,9 @@ fn thread_gallery_reverses_midflight_and_keeps_the_reply_open() {
     b.settled();
     assert!(b.app.scene.lanes.contains_key("watch-thread"));
 
+    // The fixture has no movie. An asynchronous autoplay spinner can keep
+    // scheduling frames forever once animations are enabled for this test.
+    b.app.stop_media();
     b.app.set_reduced_motion(false);
     b.settled();
     let photo = b
