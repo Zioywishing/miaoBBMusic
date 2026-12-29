@@ -1457,6 +1457,7 @@ mod tests {
             preview: None,
             w: 1.,
             h: 1.,
+            radius: 0.,
             tier: ImageTier::Original,
             stage: ImageStage::Full,
             awaiting: false,

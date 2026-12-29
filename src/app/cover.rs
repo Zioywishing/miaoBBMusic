@@ -61,7 +61,7 @@ pub(super) fn frozen_picture_with_context(
 /// for the same unmodified feed and anchor. Resizing or losing GPU context drops it.
 pub(super) struct ReturnPage {
     pub page: std::rc::Weak<Page>,
-    pub anchor: Rect,
+    pub anchor: CoverAnchor,
     pub image: sk::Image,
     pub background: sk::Color,
 }
@@ -79,7 +79,7 @@ pub(super) struct CompositeFrame {
 /// Deferred offscreen capture queued during `on_frame` and executed in `on_gpu_import`.
 pub(super) struct PendingComposite {
     pub pic: sk::Picture,
-    pub anchor: Rect,
+    pub anchor: CoverAnchor,
     pub dpr: f32,
     pub bg: sk::Color,
     pub snapshot: Option<sk::Image>,
@@ -173,7 +173,7 @@ pub(super) fn build_and_capture(
         c.clear(pending.bg);
         c.scale((pending.dpr, pending.dpr));
         c.draw_picture(&pending.pic, None, None);
-        c.draw_rect(pending.anchor, &crate::scene::fill(pending.bg));
+        pending.anchor.erase(c, pending.bg, pending.dpr);
         previous.image_snapshot()
     };
 

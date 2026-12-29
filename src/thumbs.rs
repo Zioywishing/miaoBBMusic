@@ -575,6 +575,7 @@ mod tests {
             preview: Some(preview),
             w,
             h,
+            radius: 8.,
             tier: crate::image_view::ImageTier::Original,
             stage: crate::image_view::ImageStage::Full,
             awaiting: false,

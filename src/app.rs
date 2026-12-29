@@ -34,7 +34,7 @@ use crate::{
     platform::{PlatformBridge, PlatformCommand, PlatformEvent},
     playback::Playback,
     queue::Queue,
-    scene::{Offsets, Scene, Target, media_key},
+    scene::{CoverAnchor, Offsets, Scene, Target, media_key},
     tracks::Tracks,
     ui::{Palette, Ui},
     wakeup::WakeupHub,

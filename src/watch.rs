@@ -2738,8 +2738,9 @@ impl Watch<'_> {
                 if ui.hovered(left - 8., y, w - pad * 2. + 16., 83.5) {
                     ui.rect(left - 8., y, w - pad * 2. + 16., 83.5, 10., p.soft);
                 }
-                ui.cover(&card, left, top, 120., 67.5, 12.);
-                ui.border(left - 1., top - 1., 122., 69.5, 13., p.line.with_a(20));
+                let radius = 12.;
+                ui.cover(&card, left, top, 120., 67.5, radius);
+                ui.border(left, top, 120., 67.5, radius, p.line.with_a(20));
                 let bw = advance(ui, &card.badge, 11., false) + 11.2;
                 let bh = 11. * 1.3 + 2.56;
                 let bx = left + 120. - 4.8 - bw;

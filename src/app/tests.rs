@@ -423,6 +423,194 @@ fn cover_only_frames_reuse_the_same_page_and_plan() {
 }
 
 #[test]
+fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
+    // A square fixture also exercises the black bars as the crop changes.
+    for (w, h) in [(390., 844.), (1138., 711.)] {
+        let mut b = Bench::new();
+        b.resize(w, h, 1.);
+        b.app.set_coarse(true);
+        b.settled();
+        let (index, _) = b.app.scene.cover_slots[0];
+        let image = &b.app.scene.images[index];
+        let action = image.card.as_ref().unwrap().action.clone();
+        let origin = b.app.scene.bounds(&mut b.engine, image.node).unwrap();
+        let start = Instant::now();
+        {
+            let _at = crate::motion::Frame::at(start);
+            b.app.dispatch(&mut b.engine, action);
+        }
+        let mut last = 17.;
+        for ms in [0, 16, 32, 64, 112] {
+            b.draw_at(start + Duration::from_millis(ms));
+            let m = &b.app.animation.as_ref().unwrap().motion;
+            assert_eq!(m.kind, "cover-in");
+            let [x, y, width, height] = m.rect.unwrap();
+            let target = b.app.media.stage.unwrap()[2];
+            let expected = 16. * (target - width) / (target - origin.width());
+            assert!((m.radius - expected).abs() < 0.001 && m.radius < last);
+            last = m.radius;
+            if ms <= 16 {
+                let pixels = b.host.read_presented_rgba().unwrap();
+                // The corners travel over both blank page and adjacent tiles.
+                // Compare with the same frame replayed without the overlay.
+                let mut page = surfaces::raster_n32_premul((w as i32, h as i32)).unwrap();
+                b.app
+                    .scene
+                    .capture_page_offscreen(
+                        &mut b.engine,
+                        page.canvas(),
+                        b.app.retained.unwrap().0.bg,
+                    )
+                    .unwrap();
+                let page = page.image_snapshot();
+                let background = page.peek_pixels().unwrap();
+                if ms == 0 {
+                    let mut edge = 255;
+                    for i in 0..18 {
+                        for j in 0..18 {
+                            edge = edge.min(background.get_color((x as i32 + i, y as i32 + j)).r());
+                        }
+                    }
+                    let bg = b.app.retained.unwrap().0.bg.r();
+                    assert!(
+                        edge.abs_diff(bg) <= 1,
+                        "residual thumbnail outline at {w}: {edge} vs {bg}"
+                    );
+                }
+                for (left, dx) in [(x, 1.), (x + width, -1.)] {
+                    for (top, dy) in [(y, 1.), (y + height, -1.)] {
+                        let red = |inset: f32| {
+                            let j = (top + dy * inset) as usize;
+                            let i = (left + dx * inset) as usize;
+                            pixels[(j * w as usize + i) * 4]
+                        };
+                        let outside = ((left + dx) as i32, (top + dy) as i32);
+                        let bg = background.get_color(outside).r();
+                        assert!(
+                            red(1.).abs_diff(bg) <= 1,
+                            "{w} {ms} {outside:?}: {} != {bg}",
+                            red(1.)
+                        );
+                        assert!(red(8.) < 160);
+                    }
+                }
+            }
+        }
+        let turn = start + Duration::from_millis(112);
+        let before = b.app.animation.as_ref().unwrap().motion.clone();
+        {
+            let _at = crate::motion::Frame::at(turn);
+            assert!(b.app.back(&mut b.engine));
+        }
+        b.draw_at(turn);
+        let after = &b.app.animation.as_ref().unwrap().motion;
+        assert_eq!(after.kind, "cover-out");
+        assert_eq!(after.rect, before.rect);
+        assert_eq!(after.image, before.image);
+        assert_eq!(after.radius, before.radius);
+        assert_eq!(after.outgoing_frame_alpha, before.incoming_frame_alpha);
+        assert_eq!(after.incoming_alpha, before.outgoing_alpha);
+        for ms in [16, 80, 160, 319] {
+            b.draw_at(turn + Duration::from_millis(ms));
+            let m = &b.app.animation.as_ref().unwrap().motion;
+            assert!(m.radius > last);
+            last = m.radius;
+        }
+        assert!((last - 16.).abs() < 0.001);
+    }
+}
+
+#[test]
+fn cover_from_a_related_video_uses_its_own_radius_and_press_transform() {
+    let mut b = inline_video_bench();
+    b.resize(1138., 711., 1.);
+    b.app.screen.route.params["watchSide"] = json!("related");
+    b.app.screen.edit().extra = json!({
+        "detail":{"bvid":"BV1INLINE"},
+        "supplemented":true,
+        "related":[{
+            "bvid": "BV2RELATED",
+            "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
+        }]
+    });
+    b.app.set_reduced_motion(false);
+    b.draw();
+    let (index, slot) = b.app.scene.cover_slots[0];
+    let action = b.app.scene.images[index]
+        .card
+        .as_ref()
+        .unwrap()
+        .action
+        .clone();
+    let start = Instant::now();
+    let _press = crate::motion::Frame::at(start);
+    b.app
+        .scene
+        .feedback(&mut b.engine, Some(&action), 0.984)
+        .unwrap();
+    let now = start + Duration::from_millis(24);
+    let _release = crate::motion::Frame::at(now);
+    b.app
+        .scene
+        .sample_cover_tweens(&mut b.engine, false)
+        .unwrap();
+    let scale = b.engine.get_slot(slot).unwrap().scale_x();
+    assert!(scale > 0.984 && scale < 1.);
+    b.app.dispatch(&mut b.engine, action);
+    b.draw_at(now);
+    let sample = &b.app.animation.as_ref().unwrap().motion;
+    assert_eq!(sample.kind, "cover-in");
+    assert!((sample.radius - 12. * scale).abs() < 0.001);
+    assert!((sample.rect.unwrap()[2] - 120. * scale).abs() < 0.001);
+    let Some(media::Transition::Cover { from, .. }) = &b.app.media.transition else {
+        panic!("missing related cover")
+    };
+    assert!((from.rect.width() - 120.).abs() < 0.001);
+    assert_eq!(from.radius, 12.);
+}
+
+#[test]
+fn cover_uses_one_clip_when_video_arrives_midflight() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_coarse(true);
+    b.settled();
+    let start = Instant::now();
+    let _at = crate::motion::Frame::at(start);
+    b.tap(64., 80.);
+    b.draw_at(start);
+    let id = s(&b.app.screen.route.params["videoId"]).to_owned();
+    b.app.media.current = Some(Action::Play {
+        video_id: id,
+        part_id: String::new(),
+        title: String::new(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.draw_at(start + Duration::from_millis(80));
+    assert_eq!(b.app.animation.as_ref().unwrap().motion.alpha, 1.);
+    let mut video = surfaces::raster_n32_premul((320, 180)).unwrap();
+    video.canvas().clear(sk::Color::RED);
+    b.app.media.frame = Some(video.image_snapshot());
+    for ms in [96, 144, 240, 319] {
+        b.draw_at(start + Duration::from_millis(ms));
+        let m = &b.app.animation.as_ref().unwrap().motion;
+        assert!(m.alpha < 1. && m.radius >= 0.);
+        assert!(
+            b.app.media.video_node.is_none(),
+            "stationary video behind moving clip"
+        );
+        let [x, y, width, height] = m.rect.unwrap();
+        let center = (y + height / 2.) as usize * 390 + (x + width / 2.) as usize;
+        let pixels = b.host.read_presented_rgba().unwrap();
+        assert!(pixels[center * 4] > 155, "the actual video must be visible");
+    }
+    assert!(b.app.animation.as_ref().unwrap().motion.radius < 0.001);
+}
+
+#[test]
 fn menu_motion_is_retained_and_dismissible_during_entry() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
@@ -985,7 +1173,10 @@ fn poster_can_return_before_autoplay_and_missing_destination_falls_back() {
         assert!(b.app.back(&mut b.engine));
         assert!(matches!(
             b.app.media.transition,
-            Some(media::Transition::Cover { reverse: true, .. })
+            Some(media::Transition::Cover {
+                source: media::CoverSource::Stage { .. },
+                ..
+            })
         ));
         b.draw();
         let motion = &b.app.animation.as_ref().unwrap().motion;
@@ -1986,11 +2177,13 @@ fn home_insets_only_offset_initial_content_and_never_crop_a_cover_flight() {
     b.draw();
     let viewport = b.app.page_viewport();
     assert_eq!(viewport.top, 0.);
-    let (after, _, _) = b
+    let after = b
         .app
         .scene
         .visible_media(&mut b.engine, &key, viewport)
-        .unwrap();
+        .unwrap()
+        .anchor
+        .rect;
     assert!((after.top - 12.).abs() < 1., "{before:?} -> {after:?}");
     b.app.freeze_page(&mut b.engine);
     assert!(b.app.outgoing.is_some());
@@ -4111,6 +4304,9 @@ fn thread_gallery_reverses_midflight_and_keeps_the_reply_open() {
     b.settled();
     assert!(b.app.scene.lanes.contains_key("watch-thread"));
 
+    // The fixture has no movie. An asynchronous autoplay spinner can keep
+    // scheduling frames forever once animations are enabled for this test.
+    b.app.stop_media();
     b.app.set_reduced_motion(false);
     b.settled();
     let photo = b

@@ -12,7 +12,7 @@ use lim_host::GpuImportContext;
 use lim_ui_core::{
     BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, SaveLayerSpec, UiEngine, VisualSpec,
 };
-use media::Transition;
+use media::{CoverSource, Transition};
 use std::{cell::RefCell, rc::Rc};
 
 /// Dynamic `NativeDraw` wrapper for the softened search backdrop picture.
@@ -89,6 +89,32 @@ pub(super) struct Animation {
     pub(super) motion: crate::script::Motion,
 }
 impl Animation {
+    /// Save the last presented sample, then unmask the detail page before
+    /// freeze_page. Never bake the flying poster or blended feed into a pop.
+    pub(super) fn interrupt_cover(
+        &mut self,
+        engine: &mut UiEngine,
+        scene: &mut Scene,
+    ) -> Option<Value> {
+        if self.motion.kind != "cover-in" || self.motion.image.is_none() {
+            return None;
+        }
+        self.state["transition"] = json!({"kind": "none", "elapsedMs": 0});
+        scene
+            .script
+            .update(engine, scene.viewport, scene.root, &self.state)
+            .ok()?;
+        if let Some(composite) = &self.composite {
+            composite.set_frame(None);
+        }
+        let m = &self.motion;
+        Some(json!({
+            "rect": m.rect, "image": m.image, "radius": m.radius, "alpha": m.alpha,
+            "back": m.back, "incomingAlpha": m.incoming_alpha, "outgoingAlpha": m.outgoing_alpha,
+            "incomingFrameAlpha": m.incoming_frame_alpha, "outgoingFrameAlpha": m.outgoing_frame_alpha,
+        }))
+    }
+
     fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
         self.state["transition"]["elapsedMs"] =
             json!(crate::motion::elapsed(&self.start).as_secs_f64() * 1000.);
@@ -722,6 +748,16 @@ impl App {
             && !self.scene.needs_window();
         if keep_cover && self.in_stage() {
             self.media.rect = self.media.stage;
+            // Media readiness need not remount the watch page. Hand off
+            // through the existing overlay only when a texture can be drawn.
+            if let Some(a) = &mut self.animation
+                && a.motion.kind == "cover-in"
+            {
+                a.state["transition"]["toLive"] = (self.player.status.video_ready
+                    && !self.player.status.paused
+                    && self.media.frame.is_some())
+                .into();
+            }
         }
         if (!self.rebuild || keep_cover)
             && let Some((palette, top)) = self.retained
@@ -1233,9 +1269,8 @@ impl App {
                 .sync(in_stage && self.media.visible, mini, self.reduced);
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
-            let mut pending_composite: Option<(sk::Picture, Rect, Option<sk::Image>)> = None;
+            let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
             let mut fallback = false;
-            let mut live_target = false;
             let mut live_source = None;
             if let Some(transition) = transition {
                 clock = Some(match transition {
@@ -1255,13 +1290,20 @@ impl App {
                         key,
                         from,
                         img,
-                        reverse,
-                        from_live,
+                        source,
                         start,
-                        snapshot,
                     } => {
+                        let reverse = matches!(source, CoverSource::Stage { .. });
+                        let (scale, snapshot, from_live, resume) = match source {
+                            CoverSource::Card { scale, snapshot } => {
+                                (*scale, snapshot.clone(), false, None)
+                            }
+                            CoverSource::Stage { live, resume } => {
+                                (1., None, *live, resume.as_ref())
+                            }
+                        };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
-                        let to = if *reverse {
+                        let to = if reverse {
                             ui.engine.spatial_snapshot(ui.scene.viewport)?;
                             ui.scene
                                 .visible_media(
@@ -1269,16 +1311,16 @@ impl App {
                                     key,
                                     Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                 )
-                                .map(|(rect, _, _)| xywh(rect))
+                                .map(|hit| hit.anchor)
                         } else {
-                            slot
+                            slot.map(CoverAnchor::stage)
                         };
                         fallback = to.is_none();
-                        if *reverse
+                        if reverse
                             && let Some(target) = to
                             && let Some(cache) = &self.return_page
                             && cache.background == p.bg
-                            && xywh(cache.anchor) == target
+                            && cache.anchor == target
                             && cache.page.ptr_eq(&std::rc::Rc::downgrade(&current.page))
                             && self.pointer.is_none()
                             && !current.stale
@@ -1309,18 +1351,18 @@ impl App {
                                 canvas.draw_image(&cache.image, (0., 0.), None);
                             });
                         }
-                        live_target = !*reverse
+                        let live_target = !reverse
                             && in_stage
                             && self.player.status.video_ready
                             && !self.player.status.paused;
-                        if *from_live && !fallback {
-                            live_source = Some(xywh(*from));
+                        if from_live && !fallback {
+                            live_source = Some(xywh(from.rect));
                         }
                         let [pw, ph] = physical_size;
                         if !self.composite_failed
                             && !fallback
                             && !live_target
-                            && !*from_live
+                            && !from_live
                             && !mini
                             && !self.overlays.mini_visible()
                             && w > 750.
@@ -1331,7 +1373,7 @@ impl App {
                             && let Some(pic) = self.outgoing.as_ref()
                         {
                             composite_handle = Some(super::cover::CompositeDraw::default());
-                            pending_composite = Some((pic.clone(), *from, snapshot.clone()));
+                            pending_composite = Some((pic.clone(), *from, snapshot));
                             state["compositeCover"] = true.into();
                         }
                         if fallback {
@@ -1344,13 +1386,17 @@ impl App {
                             })
                         } else {
                             json!({
-                                "kind": if *reverse { "cover-out" } else { "cover-in" },
+                                "kind": if reverse { "cover-out" } else { "cover-in" },
                                 "key": key,
                                 "fromLive": from_live,
                                 "toLive": live_target,
                                 "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.,
-                                "from": xywh(*from),
-                                "to": to,
+                                "from": xywh(from.rect),
+                                "fromScale": scale,
+                                "fromRadius": from.radius,
+                                "to": to.map(|a| xywh(a.rect)),
+                                "toRadius": to.map(|a| a.radius),
+                                "resume": resume,
                                 "image": [img.width(), img.height()]
                             })
                         }
@@ -1457,7 +1503,7 @@ impl App {
                 if rw > 0. && rh > 0. {
                     self.media.rect = Some(rect);
                     // Avoid flashing a static stage layer beneath a moving cover.
-                    if motion.image.is_none() || live_target {
+                    if motion.image.is_none() {
                         let bounds = if flight.is_some() {
                             Rect::from_wh(w, h)
                         } else {
@@ -1690,11 +1736,9 @@ impl App {
     }
 
     fn update_stage_picture(&mut self, engine: &mut UiEngine) -> Result<()> {
-        let (Some(id), Some([_, _, rw, rh])) = (self.media.video_node, self.media.rect) else {
-            return Ok(());
-        };
         #[cfg(not(target_os = "android"))]
-        if let Some(frame) = &self.player.frame
+        if self.media.rect.is_some()
+            && let Some(frame) = &self.player.frame
             && self.media.serial != Some(frame.serial)
         {
             self.media.frame = Some(lim_image::image_from_rgba8888(
@@ -1705,6 +1749,9 @@ impl App {
             )?);
             self.media.serial = Some(frame.serial);
         }
+        let (Some(id), Some([_, _, rw, rh])) = (self.media.video_node, self.media.rect) else {
+            return Ok(());
+        };
         if self.media.frame.is_none()
             && self.media.poster.is_none()
             && !self.media.cover.is_empty()
@@ -2045,7 +2092,19 @@ impl App {
             && let Some(Transition::Cover { img, .. }) = &self.media.transition
             && let Some(a) = &self.animation
         {
+            // Use the normal video renderer, including its aspect and color
+            // settings. Only the shared poster node owns the moving clip.
+            let live = if a.motion.alpha < 1.
+                && self.player.status.video_ready
+                && self.media.frame.is_some()
+                && let Some([_, _, w, h]) = a.motion.rect
+            {
+                Some(stage_picture(self, w, h, 0., None)?)
+            } else {
+                None
+            };
             Some(PosterOverlay {
+                live,
                 image: img.clone(),
                 motion: a.motion.clone(),
             })
