@@ -4400,3 +4400,111 @@ fn thread_gallery_reverses_midflight_and_keeps_the_reply_open() {
     assert!(b.app.scene.lanes.contains_key("watch-thread"));
     assert!(b.app.discussion.thread.is_some());
 }
+
+#[test]
+fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
+    use crate::{
+        platform::InstallApkStatus,
+        updater::{BuildInfo, Channel, UpdateManifest},
+    };
+
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(false);
+    b.settled();
+
+    b.app.build_info = BuildInfo {
+        channel: Channel::Release,
+        version: "0.3.2".into(),
+        version_code: 10,
+        commit: "aaaaaaa".into(),
+        built_at: 1000,
+        is_android: true,
+    };
+    let manifest = UpdateManifest {
+        version: "0.3.3".into(),
+        version_code: 11,
+        commit: "bbbbbbb".into(),
+        built_at: 2000,
+        apk_name: "MiaoBili-LIM-0.3.3-arm64-v8a-release.apk".into(),
+        apk_url: "https://github.com/Zioywishing/miaoBBMusic/releases/download/v0.3.3/MiaoBili-LIM-0.3.3-arm64-v8a-release.apk".into(),
+        apk_size: 29_780_000,
+        sha256: "a".repeat(64),
+        release_url: "https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3".into(),
+        notes: "- 新增手动检查更新\n- 修复若干问题".into(),
+    };
+
+    // Open update dialog via real open_prompt path (Android installable).
+    b.app.open_prompt(Modal::Update(update::UpdateDialog {
+        manifest: manifest.clone(),
+        can_install: true,
+        stage: update::UpdateStage::Available,
+    }));
+    b.draw();
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("ui.update.start", _)))
+    );
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("ui.update.browser", _)))
+    );
+    assert!(b.app.scene.lanes.contains_key("update.notes"));
+
+    // Simulate download completion -> install handoff -> NeedsPermission -> Launched -> Cancelled.
+    let apk_path = b.app.path.join("updates").join(&manifest.apk_name);
+    if let Some(Modal::Update(d)) = b.app.modal.as_mut() {
+        d.stage = update::UpdateStage::Installing {
+            apk_path: apk_path.clone(),
+        };
+    }
+    b.app.updater.install_request = Some(42);
+    b.app.handle_platform_event(
+        &mut b.engine,
+        PlatformEvent::InstallApkResult {
+            request_id: 42,
+            status: InstallApkStatus::Launched,
+            message: None,
+        },
+    );
+    assert!(matches!(
+        &b.app.modal,
+        Some(Modal::Update(update::UpdateDialog {
+            stage: update::UpdateStage::ReadyToInstall { .. },
+            ..
+        }))
+    ));
+    // Subsequent Cancelled broadcast after Launched is still handled cleanly.
+    b.app.handle_platform_event(
+        &mut b.engine,
+        PlatformEvent::InstallApkResult {
+            request_id: 42,
+            status: InstallApkStatus::Cancelled,
+            message: None,
+        },
+    );
+    assert!(matches!(
+        &b.app.modal,
+        Some(Modal::Update(update::UpdateDialog {
+            stage: update::UpdateStage::ReadyToInstall { hint: Some(h), .. },
+            ..
+        })) if h.contains("已取消安装")
+    ));
+    b.draw();
+
+    // Cancel closes via unified popup.hide animation (motion invariant #2).
+    b.app.dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
+    assert!(b.app.modal.is_none());
+    assert!(
+        matches!(b.app.popup.closing(), Some(Modal::Update(_))),
+        "closing Modal::Update must animate out via popup.hide"
+    );
+    b.settled();
+    assert!(b.app.popup.closing().is_none());
+}

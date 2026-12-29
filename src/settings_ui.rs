@@ -2039,7 +2039,28 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
         "" | "MiaoMusic" => miaobb_native_host::app_name(false),
         name => name,
     };
-    let version = format!("{app} v{}", s(&data["appVersion"]));
+    let build = &ui.settings["buildInfo"];
+    let raw_version = build["version"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| s(&data["appVersion"]));
+    let commit = s(&build["commit"]);
+    let channel = s(&build["channel"]);
+    let mut version = format!("{app} v{raw_version}");
+    if !commit.is_empty() {
+        version.push_str(" · ");
+        version.push_str(commit);
+    }
+    if build["isAndroid"] == true && channel == "debug" {
+        version.push_str(" (debug)");
+    }
+    let checking = ui.settings["updateChecking"] == true;
+    let check_label = if checking { "检查中…" } else { "检查更新" };
+    let check_w = (intrinsic(ui, "检查更新", META, 500) + 2.0 * (1.0 + rem(0.75)))
+        .max(intrinsic(ui, "检查中…", META, 500) + SPINNER_WIDTH + 2.0 * (1.0 + rem(0.7)));
+    let touch = touch_controls(ui.w, ui.settings);
+    let check_h = if touch { 36.0 } else { 30.0 };
+    let check_min_row = if touch { 44.0 } else { check_h };
     let platform = match s(&data["platform"]).trim().to_ascii_lowercase().as_str() {
         "desktop" | "electron" | "linux" | "macos" | "windows" => "Desktop · LIM",
         "mobile" | "android" => "Android",
@@ -2091,7 +2112,13 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
     .into_iter()
     .enumerate()
     {
-        let width = if stacked {
+        let width = if i == 0 {
+            if stacked {
+                (w - 2.0 * pad - check_w - 12.0).max(60.0)
+            } else {
+                (w - 2.0 * pad - intrinsic(ui, title, META, 400) - 20.0 - check_w - 10.0).max(60.0)
+            }
+        } else if stacked {
             w - 2.0 * pad
         } else {
             w - 2.0 * pad - intrinsic(ui, title, META, 400) - 20.0
@@ -2112,28 +2139,140 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
         );
         let inset = if i == 0 { 0.0 } else { 1.0 };
         let label = if stacked { 19.5 + rem(0.2) } else { 0.0 };
-        let height = rem(2.35).max(2.0 * rem(0.45) + label + value.h + inset);
-        rows.push((title, value, inset, label, height));
+        let content_h = if i == 0 {
+            (label + value.h).max(check_min_row)
+        } else {
+            label + value.h
+        };
+        let height = rem(2.35).max(2.0 * rem(0.45) + content_h + inset);
+        rows.push((i, title, value, inset, label, height));
         h += height;
     }
     if draw {
         fill(ui, area(x, y, w, h), 12.0, ui.p.soft, None);
         let mut top = y + 4.0;
-        for (title, value, inset, label, height) in rows {
+        for (i, title, value, inset, label, height) in rows {
             if inset > 0.0 {
                 divider(ui, x + pad, top, w - 2.0 * pad);
             }
-            let ty = top + rem(0.45) + inset;
-            line(
-                ui,
-                title,
-                area(x + pad, ty, w - pad * 2.0, 19.5),
-                META,
-                400,
-                ui.p.muted,
-                TextAlign::Left,
-            );
-            value.draw(ui, x + w - pad - value.w, ty + label);
+            if i == 0 {
+                let btn_r = area(
+                    x + w - pad - check_w,
+                    top + (height - check_h) * 0.5,
+                    check_w,
+                    check_h,
+                );
+                if stacked {
+                    let text_block_h = label + value.h;
+                    let ty = top + (height - text_block_h) * 0.5;
+                    line(
+                        ui,
+                        title,
+                        area(x + pad, ty, value.w, 19.5),
+                        META,
+                        400,
+                        ui.p.muted,
+                        TextAlign::Left,
+                    );
+                    value.draw(ui, x + pad, ty + label);
+                } else {
+                    line(
+                        ui,
+                        title,
+                        area(x + pad, top + (height - 19.5) * 0.5, w - pad * 2.0, 19.5),
+                        META,
+                        400,
+                        ui.p.muted,
+                        TextAlign::Left,
+                    );
+                    value.draw(
+                        ui,
+                        btn_r.left - 10.0 - value.w,
+                        top + (height - value.h) * 0.5,
+                    );
+                }
+                let a = if checking { 0.55 } else { 1.0 };
+                crate::components::pill(
+                    ui,
+                    btn_r,
+                    opacity(ui.p.surface, a),
+                    Some(opacity(ui.p.line, a)),
+                );
+                let ink = opacity(ui.p.ink, a);
+                let text_r = if checking {
+                    let left = btn_r.center_x()
+                        - (intrinsic(ui, check_label, META, 500) + SPINNER_WIDTH) * 0.5;
+                    let reduced = ui.scene.reduced;
+                    crate::controls::indicator(
+                        ui,
+                        [left, btn_r.center_y() - 8.0, 16.0, 16.0],
+                        move |canvas| {
+                            let start = if reduced {
+                                135.0
+                            } else {
+                                (spinner_seconds() * 420.0 % 360.0) as f32
+                            };
+                            let mut paint = Paint::default();
+                            paint
+                                .set_anti_alias(true)
+                                .set_style(PaintStyle::Stroke)
+                                .set_stroke_width(2.0)
+                                .set_stroke_cap(PaintCap::Round)
+                                .set_color(ink);
+                            canvas.draw_arc(
+                                area(1.0, 1.0, 14.0, 14.0),
+                                start,
+                                270.0,
+                                false,
+                                &paint,
+                            );
+                        },
+                    );
+                    area(
+                        btn_r.left + SPINNER_WIDTH,
+                        btn_r.top,
+                        btn_r.width() - SPINNER_WIDTH,
+                        btn_r.height(),
+                    )
+                } else {
+                    btn_r
+                };
+                styled_line(
+                    ui,
+                    check_label,
+                    text_r,
+                    META,
+                    500,
+                    ink,
+                    TextAlign::Center,
+                    TextRole::Button,
+                );
+                if !checking {
+                    let hit_r = if touch {
+                        area(
+                            btn_r.left,
+                            btn_r.center_y() - 22.0,
+                            btn_r.width().max(44.0),
+                            44.0,
+                        )
+                    } else {
+                        btn_r
+                    };
+                    hit(ui, hit_r, Action::Run("ui.update.check", json!({})));
+                }
+            } else {
+                let ty = top + rem(0.45) + inset;
+                line(
+                    ui,
+                    title,
+                    area(x + pad, ty, w - pad * 2.0, 19.5),
+                    META,
+                    400,
+                    ui.p.muted,
+                    TextAlign::Left,
+                );
+                value.draw(ui, x + w - pad - value.w, ty + label);
+            }
             top += height;
         }
     }
@@ -3104,6 +3243,76 @@ mod tests {
                 .actions
                 .values()
                 .any(|a| matches!(a, Action::Input { submit, .. } if matches!(submit.as_ref(), Action::Run("library.importJson", _))))
+        );
+    }
+
+    #[test]
+    fn diagnostics_places_check_update_button_next_to_version_with_touch_target() {
+        let auth = json!({"status":"anonymous"});
+        let diag_page = Page {
+            extra: json!({
+                "diagnostics": {
+                    "appName": "bilimili",
+                    "appVersion": "0.3.2",
+                    "platform": "android",
+                    "storageBytes": 1024,
+                    "counts": {
+                        "folders": 1,
+                        "favoriteVideos": 2,
+                        "watchHistory": 3,
+                        "bookmarks": 0,
+                        "audioScenes": 0,
+                        "localLyrics": 0
+                    }
+                }
+            }),
+            ..Page::default()
+        };
+        let route = Route::new("settings", json!({"section":"diagnostics"}));
+
+        for (w, coarse) in [(390.0, true), (900.0, false)] {
+            let settings = json!({
+                "coarsePointer": coarse,
+                "updateChecking": false,
+                "buildInfo": {
+                    "channel": "beta",
+                    "version": "0.3.2-beta",
+                    "commit": "f33398a",
+                    "isAndroid": true
+                }
+            });
+            let (_, mut engine, mut scene) =
+                mount_settings(w, 800., &route, &diag_page, &auth, &settings, false);
+            let check_node = scene
+                .actions
+                .iter()
+                .find_map(|(&node, a)| {
+                    matches!(a, Action::Run("ui.update.check", _)).then_some(node)
+                })
+                .expect("diagnostics version row must expose ui.update.check");
+            let rect = scene.bounds(&mut engine, check_node).unwrap();
+            if coarse {
+                assert!(
+                    rect.width() >= 44.0 && rect.height() >= 44.0,
+                    "touch check-update button must be >= 44x44 dp at width {w}, got {rect:?}"
+                );
+            }
+        }
+
+        // Busy checking state disables re-entrant clicks without removing layout.
+        let busy_settings = json!({
+            "coarsePointer": true,
+            "updateChecking": true,
+            "buildInfo": {"channel": "release", "version": "0.3.2", "commit": "f33398a"}
+        });
+        let (_, _, busy_scene) =
+            mount_settings(390., 800., &route, &diag_page, &auth, &busy_settings, false);
+        assert!(
+            !busy_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("ui.update.check", _))),
+            "check-update button must be disabled while checking"
         );
     }
 }

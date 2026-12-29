@@ -1,6 +1,7 @@
 mod catalog;
 pub mod model;
 pub mod platform;
+pub mod updater;
 pub mod wakeup;
 
 mod icons;

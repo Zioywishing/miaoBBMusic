@@ -31,7 +31,9 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     // 1. 生命周期与表面
-    static native void nativeInit(String dataDir, boolean fixtures, boolean traceFrames, LimHostBridge bridge);
+    static native void nativeInit(String dataDir, boolean fixtures, boolean traceFrames,
+                                  String packageName, String versionName, long versionCode,
+                                  boolean debuggable, LimHostBridge bridge);
     static native void nativeSurfaceCreated();
     static native void nativeResize(int w, int h, float dpr, boolean dark, boolean reduced,
                                     float padTop, float padRight, float padBottom, float padLeft, float imeBottom,
@@ -67,6 +69,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeExtensionsState(String json);
     static native long nativeExtensionReply(long seq, String method, String json, String error);
     static native long nativeDocumentResult(long requestId, String pathOrNull, String errorOrNull);
+    static native long nativeInstallApkResult(long requestId, int status, String messageOrNull);
     static native void nativeImageMemory(int pressure);
     static native long nativeNetworkChanged(boolean available, boolean unmetered, boolean initial);
 
@@ -91,6 +94,10 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final String dataDir;
     private final boolean fixtures;
     private final boolean traceFrames;
+    private final String packageName;
+    private final String versionName;
+    private final long versionCode;
+    private final boolean debuggable;
     private final LimHostBridge bridge;
     private final VsyncClock vsyncClock;
     private final HostCallbacks callbacks;
@@ -136,11 +143,16 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private boolean handCursor;
 
     LimGlView(Context context, String dataDir, boolean fixtures, boolean traceFrames,
+              String packageName, String versionName, long versionCode, boolean debuggable,
               LimHostBridge bridge, VsyncClock vsyncClock, HostCallbacks callbacks) {
         super(context);
         this.dataDir = dataDir;
         this.fixtures = fixtures;
         this.traceFrames = traceFrames;
+        this.packageName = packageName;
+        this.versionName = versionName;
+        this.versionCode = versionCode;
+        this.debuggable = debuggable;
         this.bridge = bridge;
         this.vsyncClock = vsyncClock;
         this.callbacks = callbacks;
@@ -506,6 +518,21 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         return true;
     }
 
+    void sendInstallApkResult(long requestId, int statusCode, String messageOrNull) {
+        if (closed) return;
+        queueEvent(() -> {
+            if (closed) return;
+            ensureNativeInitializedOnGl();
+            if (!nativeInitialized) return;
+            try {
+                long status = nativeInstallApkResult(requestId, statusCode, messageOrNull);
+                applyStatus(status, false);
+            } catch (RuntimeException failure) {
+                reportFailure(failure);
+            }
+        });
+    }
+
     void sendImageMemory(int pressure) {
         if (closed) return;
         queueEvent(() -> {
@@ -732,7 +759,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         glThread = Thread.currentThread();
         if (nativeInitialized || closed) return;
         try {
-            nativeInit(dataDir, fixtures, traceFrames, bridge);
+            nativeInit(dataDir, fixtures, traceFrames, packageName, versionName, versionCode, debuggable, bridge);
             nativeInitialized = true;
         } catch (RuntimeException failure) {
             reportFailure(failure);

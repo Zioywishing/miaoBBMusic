@@ -615,6 +615,7 @@ impl App {
             Some(Modal::Input(..)) if self.discussion.composer.is_some() => {
                 matches!(id, "comment.packs" | "comment.emotes")
             }
+            Some(Modal::Update(_)) => id == "update.notes",
             Some(_) => false,
             None => self.screen.route.name != "image",
         }

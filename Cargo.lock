@@ -2016,6 +2016,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "serde_json",
+ "sha2",
  "skia-safe",
  "softbuffer",
  "taffy",

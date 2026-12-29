@@ -43,6 +43,7 @@ final class HostCommandDispatcher {
     private final LimPlayer player;
     private final LimExtensions extensions;
     private final LimDocuments documents;
+    private final LimUpdater updater;
     private final InputMethodManager keyboard;
 
     private LimGlView glView;
@@ -126,12 +127,14 @@ final class HostCommandDispatcher {
     };
 
     HostCommandDispatcher(MainActivity activity, FrameLayout editorOverlay,
-                          LimPlayer player, LimExtensions extensions, LimDocuments documents) {
+                          LimPlayer player, LimExtensions extensions, LimDocuments documents,
+                          LimUpdater updater) {
         this.activity = activity;
         this.editorOverlay = editorOverlay;
         this.player = player;
         this.extensions = extensions;
         this.documents = documents;
+        this.updater = updater;
         this.keyboard = activity.getSystemService(InputMethodManager.class);
         updateDensity();
     }
@@ -269,6 +272,9 @@ final class HostCommandDispatcher {
                 break;
             case "docSave":
                 handleDocSave(cmd);
+                break;
+            case "installApk":
+                updater.installApk(cmd.optLong("id", 0L), cmd.optString("path", ""));
                 break;
             case "extCmd":
                 handleExtCmd(cmd);
