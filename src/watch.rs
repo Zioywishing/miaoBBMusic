@@ -2738,15 +2738,32 @@ impl Watch<'_> {
                 if ui.hovered(left - 8., y, w - pad * 2. + 16., 83.5) {
                     ui.rect(left - 8., y, w - pad * 2. + 16., 83.5, 10., p.soft);
                 }
-                let radius = 12.;
-                ui.cover(&card, left, top, 120., 67.5, radius);
-                ui.border(left, top, 120., 67.5, radius, p.line.with_a(20));
                 let bw = advance(ui, &card.badge, 11., false) + 11.2;
                 let bh = 11. * 1.3 + 2.56;
-                let bx = left + 120. - 4.8 - bw;
-                let by = top + 67.5 - 4.8 - bh;
-                ui.rect(bx, by, bw, bh, 5., Color::from_argb(199, 14, 15, 18));
-                ui.center(&card.badge, bx, by, bw, bh, 11., false, Color::WHITE);
+                let mut text =
+                    crate::ui::paragraph(&ui.fonts, &card.badge, 11., false, Color::WHITE, 1, true);
+                let right = crate::scene::CoverBadge::new(
+                    (bw, bh),
+                    (4.8, 4.8),
+                    5.,
+                    Color::from_argb(199, 14, 15, 18),
+                    |canvas| {
+                        if let Ok(pic) = text.layout_and_record(bw.ceil()) {
+                            canvas.translate((0., (bh - text.paragraph().height()) * 0.5));
+                            canvas.draw_picture(&pic, None, None);
+                        }
+                    },
+                );
+                ui.decorated_cover(
+                    &card,
+                    Rect::from_xywh(left, top, 120., 67.5),
+                    12.,
+                    crate::scene::CoverDecor {
+                        right,
+                        border: p.line.with_a(20),
+                        ..Default::default()
+                    },
+                );
                 paint_lines(ui, &title, text_x, top, text_w, 13. * 1.42);
                 let inset = if large { 4. } else { 2.4 };
                 let meta_y = top + title_h + 4.48;

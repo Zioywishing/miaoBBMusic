@@ -57,6 +57,8 @@ pub struct Motion {
     pub clip: Option<[f32; 4]>,
     pub radius: f32,
     pub alpha: f32,
+    pub decor_alpha: f32,
+    pub decor_scale: f32,
 }
 
 /// Video, glass and transport controls use the same sample. The easing
@@ -101,6 +103,8 @@ impl Motion {
             clip: rect("clip")?,
             radius: value.get("radius")?,
             alpha: value.get("alpha")?,
+            decor_alpha: value.get("decorAlpha")?,
+            decor_scale: value.get("decorScale")?,
         })
     }
 }

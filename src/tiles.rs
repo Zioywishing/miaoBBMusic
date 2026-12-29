@@ -6,7 +6,7 @@ use crate::ui::Ui;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde_json::{Value, json};
 use skia_safe::{
-    Color, FontStyle, Paint, RRect, Rect,
+    Color, FontStyle, Rect,
     font_style::{Slant, Width},
     textlayout::{
         Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderStyle, TextDecoration, TextStyle,
@@ -239,10 +239,10 @@ impl Label {
         }
     }
 
-    fn draw(&mut self, ui: &mut Ui<'_>, x: f32, y: f32, max_w: f32, h: f32) {
+    fn layout(&self, ui: &Ui<'_>, max_w: f32, h: f32) -> Option<(Rc<Paragraph>, f32, f32)> {
         let w = self.width.min(max_w);
         if w <= 0.0 {
-            return;
+            return None;
         }
         let paragraph = if w < self.width {
             Self::shape(ui, &self.text, w, &self.style)
@@ -250,7 +250,13 @@ impl Label {
             self.paragraph.clone()
         };
         let dy = (h - self.height) * 0.5 + baseline_offset(&paragraph, self.height);
-        ui.paint(x, y, w, h, |canvas| paragraph.paint(canvas, (0.0, dy)));
+        Some((paragraph, w, dy))
+    }
+
+    fn draw(&mut self, ui: &mut Ui<'_>, x: f32, y: f32, max_w: f32, h: f32) {
+        if let Some((paragraph, w, dy)) = self.layout(ui, max_w, h) {
+            ui.paint(x, y, w, h, |canvas| paragraph.paint(canvas, (0.0, dy)));
+        }
     }
 }
 
@@ -416,78 +422,49 @@ impl<'a> Wrapped<'a> {
 }
 
 fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
-    let radius = 16.;
-    let (x, y, w, h) = (cover.left, cover.top, cover.width(), cover.height());
-    let prev_slots = ui.scene.cover_slots.len();
-    ui.cover(card, x, y, w, h, radius);
-    // Attach progress bar, duration badge, and 1px border inside the same
-    // press/hover transform parent created by ui.cover so the entire cover
-    // visual scales together without badge or border detachment.
-    let cover_parent = (ui.scene.cover_slots.len() > prev_slots)
-        .then(|| ui.scene.cover_slots.last().copied())
-        .flatten()
-        .and_then(|(idx, _)| ui.engine.parent(ui.scene.images[idx].node).ok().flatten());
-    let saved_parent = ui.parent;
-    let (ox, oy) = if let Some(node) = cover_parent {
-        ui.parent = node;
-        (0.0, 0.0)
-    } else {
-        (x, y)
-    };
+    use crate::scene::{CoverBadge, CoverDecor};
     let progress = item["progressPercent"]
         .as_f64()
         .unwrap_or_default()
-        .clamp(0.0, 100.0) as f32;
-    if progress > 0.0 {
-        let accent = ui.p.accent;
-        ui.paint(ox, oy, w, h, |canvas| {
-            let bounds = Rect::from_xywh(0.0, 0.0, w, h);
-            let mut paint = Paint::default();
-            canvas.save();
-            canvas.clip_rrect(RRect::new_rect_xy(bounds, radius, radius), None, true);
-            paint.set_color(Color::from_argb(148, 14, 15, 18));
-            canvas.draw_rect(Rect::from_xywh(0.0, h - 3.0, w, 3.0), &paint);
-            paint.set_color(accent);
-            canvas.draw_rect(
-                Rect::from_xywh(0.0, h - 3.0, w * progress / 100.0, 3.0),
-                &paint,
-            );
-            canvas.restore();
-        });
-    }
-    let badge = duration(card, item, ui.route.name == "search");
-    let style = numeric_style(11., 1.35, 550, Color::WHITE);
-    let (dx, dy) = text_offset(cover);
-    let base = oy + h - if progress > 0. { 9. } else { 6. };
-    let mut free = w - 12.;
-    let shade = Color::from_argb(184, 14, 15, 18);
-    if !badge.is_empty() && free > 12. {
-        let mut label = Label::new(ui, &badge, &style);
-        let bw = (label.width + 12.).min(free);
-        let bh = label.height + 4.;
-        let bx = ox + w - 6. - bw;
-        ui.rect(bx, base - bh, bw, bh, 6., shade);
-        label.draw(ui, bx + 6. + dx, base - bh + dy, bw - 12., bh);
-        free -= bw + 4.;
-    }
-    if let Some(plays) = item["playCount"].as_u64()
-        && free > 30.
-    {
-        let mut label = Label::new(ui, &count_label(plays), &style);
-        let bw = (label.width + 23.).min(free);
-        let bh = label.height + 4.;
-        let bx = ox + 6.;
-        ui.rect(bx, base - bh, bw, bh, 6., shade);
-        ui.icon("play", bx + 4., base - (bh + 12.) * 0.5, 12., Color::WHITE);
-        label.draw(ui, bx + 17. + dx, base - bh + dy, bw - 23., bh);
-    }
-    let border = if ui.p.dark {
+        .clamp(0., 100.) as f32
+        / 100.;
+    let ink = if ui.p.dark {
         Color::WHITE
     } else {
         Color::from_rgb(15, 23, 42)
     };
-    ui.border(ox, oy, w, h, radius, border.with_a(20));
-    ui.parent = saved_parent;
+    let mut decor = CoverDecor {
+        border: ink.with_a(20),
+        progress: (progress > 0.).then_some((progress, ui.p.accent)),
+        ..Default::default()
+    };
+    let style = numeric_style(11., 1.35, 550, Color::WHITE);
+    let (dx, dy) = text_offset(cover);
+    let bottom = if progress > 0. { 9. } else { 6. };
+    let shade = Color::from_argb(184, 14, 15, 18);
+    let mut free = cover.width() - 12.;
+    let mut badge = |text: &str, play: bool| {
+        let padding = if play { 23. } else { 12. };
+        if text.is_empty() || free <= if play { 30. } else { 12. } {
+            return None;
+        }
+        let label = Label::new(ui, text, &style);
+        let w = (label.width + padding).min(free);
+        let h = label.height + 4.;
+        let (paragraph, _, baseline) = label.layout(ui, w - padding, h)?;
+        free -= w + 4.;
+        CoverBadge::new((w, h), (6., bottom), 6., shade, |canvas| {
+            if play {
+                crate::icons::draw(canvas, "play", 4., (h - 12.) * 0.5, 12., Color::WHITE);
+            }
+            paragraph.paint(canvas, (padding - 6. + dx, baseline + dy));
+        })
+    };
+    decor.right = badge(&duration(card, item, ui.route.name == "search"), false);
+    decor.left = item["playCount"]
+        .as_u64()
+        .and_then(|n| badge(&count_label(n), true));
+    ui.decorated_cover(card, cover, 16., decor);
 }
 
 fn publication(item: &Value) -> Option<NaiveDate> {

@@ -84,6 +84,7 @@ pub(super) struct LeavingSearchOverlay {
 /// existing layers in LIM without rebuilding Taffy nodes, captions or hits.
 pub(super) struct Animation {
     state: Value,
+    decor: Option<Rc<crate::scene::CoverDecor>>,
     composite: Option<super::cover::CompositeDraw>,
     pub(super) start: Instant,
     pub(super) motion: crate::script::Motion,
@@ -110,6 +111,7 @@ impl Animation {
         let m = &self.motion;
         Some(json!({
             "rect": m.rect, "image": m.image, "radius": m.radius, "alpha": m.alpha,
+            "decorAlpha": m.decor_alpha, "decorScale": m.decor_scale,
             "back": m.back, "incomingAlpha": m.incoming_alpha, "outgoingAlpha": m.outgoing_alpha,
             "incomingFrameAlpha": m.incoming_frame_alpha, "outgoingFrameAlpha": m.outgoing_frame_alpha,
         }))
@@ -1269,6 +1271,7 @@ impl App {
                 .sync(in_stage && self.media.visible, mini, self.reduced);
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
+            let mut decor = None;
             let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
             let mut fallback = false;
             let mut live_source = None;
@@ -1295,7 +1298,12 @@ impl App {
                     } => {
                         let reverse = matches!(source, CoverSource::Stage { .. });
                         let (scale, snapshot, from_live, resume) = match source {
-                            CoverSource::Card { scale, snapshot } => {
+                            CoverSource::Card {
+                                scale,
+                                snapshot,
+                                decor: card_decor,
+                            } => {
+                                decor = card_decor.clone();
                                 (*scale, snapshot.clone(), false, None)
                             }
                             CoverSource::Stage { live, resume } => {
@@ -1311,7 +1319,10 @@ impl App {
                                     key,
                                     Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                 )
-                                .map(|hit| hit.anchor)
+                                .map(|hit| {
+                                    decor = hit.decor;
+                                    hit.anchor
+                                })
                         } else {
                             slot.map(CoverAnchor::stage)
                         };
@@ -1433,6 +1444,7 @@ impl App {
                 });
             }
             self.animation = clock.map(|start| Animation {
+                decor,
                 state,
                 start,
                 motion: motion.clone(),
@@ -2104,6 +2116,7 @@ impl App {
                 None
             };
             Some(PosterOverlay {
+                decor: a.decor.clone(),
                 live,
                 image: img.clone(),
                 motion: a.motion.clone(),

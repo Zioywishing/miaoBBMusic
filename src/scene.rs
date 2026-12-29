@@ -27,6 +27,9 @@ use lim_ui_core::{
 use skia_safe::{self as sk, Color, Rect};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
 
+mod cover_decor;
+pub use cover_decor::{CoverBadge, CoverDecor, border};
+
 pub type Offsets = HashMap<&'static str, [f32; 2]>;
 pub type Slider = Rc<dyn Fn(f32) -> Action>;
 
@@ -54,6 +57,7 @@ fn vec4_to_color([r, g, b, a]: [f32; 4]) -> Color {
 
 #[derive(Clone)]
 pub struct PosterOverlay {
+    pub decor: Option<Rc<CoverDecor>>,
     pub live: Option<sk::Picture>,
     pub image: sk::Image,
     pub motion: crate::script::Motion,
@@ -77,6 +81,7 @@ impl NativeDraw for PosterDraw {
             if let Some([a, b, l, t]) = motion.clip {
                 canvas.clip_rect(Rect::from_xywh(a, b, l, t), sk::ClipOp::Intersect, false);
             }
+            canvas.save();
             canvas.clip_rrect(
                 sk::RRect::new_rect_xy(Rect::from_xywh(x, y, cw, ch), motion.radius, motion.radius),
                 sk::ClipOp::Intersect,
@@ -108,6 +113,22 @@ impl NativeDraw for PosterDraw {
                 sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
                 &paint,
             );
+            canvas.restore();
+            if let Some(decor) = &overlay.decor
+                && motion.decor_alpha > 0.
+            {
+                // Apply press feedback only, never the poster's expansion.
+                let s = motion.decor_scale;
+                canvas.translate((x, y));
+                canvas.scale((s, s));
+                decor.draw(
+                    canvas,
+                    cw / s,
+                    ch / s,
+                    motion.radius / s,
+                    motion.decor_alpha,
+                );
+            }
             canvas.restore();
         }
     }
@@ -151,6 +172,7 @@ impl CoverAnchor {
 }
 
 pub struct MediaHit {
+    pub decor: Option<Rc<CoverDecor>>,
     pub anchor: CoverAnchor,
     pub scale: f32,
     pub image: Option<sk::Image>,
@@ -158,6 +180,7 @@ pub struct MediaHit {
 }
 
 pub struct ImageRef {
+    pub decor: Option<Rc<CoverDecor>>,
     pub node: NodeId,
     pub url: String,
     pub role: ImageRole,
@@ -712,6 +735,8 @@ impl Scene {
             (Some(_), None) | (None, Some(_)) => true,
             (Some(old), Some(new)) => {
                 old.image.unique_id() != new.image.unique_id()
+                    || (old.motion.decor_alpha - new.motion.decor_alpha).abs() > 1e-5
+                    || (old.motion.decor_scale - new.motion.decor_scale).abs() > 1e-5
                     || old.live.is_some()
                     || new.live.is_some()
                     || old.motion.rect != new.motion.rect
@@ -1481,6 +1506,7 @@ impl Scene {
         let node = image.node;
         let card = image.card.clone()?;
         let radius = image.radius;
+        let decor = image.decor.clone();
         let scale = self
             .cover_slots
             .iter()
@@ -1517,6 +1543,7 @@ impl Scene {
             rect.inset((bounds.width() * inset, bounds.height() * inset));
         }
         Some(MediaHit {
+            decor,
             anchor: CoverAnchor { rect, radius },
             scale,
             image: source,

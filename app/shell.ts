@@ -209,6 +209,8 @@ export interface Transition {
     | 'image'
     | 'radius'
     | 'alpha'
+    | 'decorAlpha'
+    | 'decorScale'
     | 'back'
     | 'incomingAlpha'
     | 'outgoingAlpha'
@@ -234,6 +236,8 @@ export interface Motion {
   clip: Rect | null;
   radius: number;
   alpha: number;
+  decorAlpha: number;
+  decorScale: number;
 }
 
 const still: Motion = {
@@ -252,6 +256,8 @@ const still: Motion = {
   clip: null,
   radius: 0,
   alpha: 0,
+  decorAlpha: 0,
+  decorScale: 1,
 };
 
 // Durations and translations from the reference home-to-search and media traces.
@@ -290,6 +296,12 @@ const coverStops = Array.from({ length: 32 }, (_, i) => {
 });
 // Match the original 16 bisections for the precomputed tail offsets.
 for (const time of [0.65, 0.78, 0.88, 0.95, 1]) coverStops.push({ time, p: ease(time, true, 16) });
+
+// Same smoothstep as Curve::Smooth in motion.rs.
+function smooth(t: number) {
+  const p = Math.min(1, Math.max(0, t));
+  return p * p * (3 - 2 * p);
+}
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
@@ -393,6 +405,11 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
     const fade = fromLive || toLive ? ease(time, true) : 0;
     const resume = request.resume;
     const receding = resume ? !resume.back : back;
+    // Only the card owns badges. They must match it at both handoffs,
+    // regardless of the page's stacking direction or video readiness.
+    const entering = kind === 'cover-in';
+    const release = smooth(elapsed / motion.micro);
+    const restore = smooth((elapsed - (mediaDuration - motion.micro)) / motion.micro);
     return {
       ...still,
       kind,
@@ -408,6 +425,8 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
       ),
       outgoingFrameAlpha: receding ? (resume?.incomingFrameAlpha ?? 1) * (1 - p) : 1,
       ...coverGeometry(from, to, image, time, request),
+      decorAlpha: entering ? 1 - release : mix(resume?.decorAlpha ?? 0, 1, restore),
+      decorScale: mix(resume?.decorScale ?? request.fromScale ?? 1, 1, release),
       alpha: Math.min(
         fromLive ? mix(resume?.alpha ?? 0, 1, Math.min(1, fade / 0.3)) : 1,
         toLive ? (1 - fade) / 0.3 : 1,
