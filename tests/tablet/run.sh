@@ -36,7 +36,7 @@ export PYTHONPATH=$here
 if (( $# == 0 )); then set -- accept gestures modes lifecycle; fi
 for group in "$@"; do
     case "$group" in
-      accept|gestures|modes|lifecycle|prism|vocals|fallback|community|links|ime|search-ime|home-refresh|navigation|following|watch) ;;
+      accept|gestures|modes|lifecycle|prism|vocals|fallback|community|links|ime|search-ime|home-refresh|navigation|following|watch|gallery) ;;
       *) echo "Unknown test: $group" >&2; exit 2 ;;
     esac
 done
@@ -96,7 +96,7 @@ run_group() (
             cat "$log"
             grep -qF 'LIM IME PASS 96 checks' "$log"
             ;;
-        community|links|watch) python3 -Bu "$here/$name.py" ;;
+        community|links|watch|gallery) python3 -Bu "$here/$name.py" ;;
         gestures) python3 -Bu -c 'from extra import gestures; gestures()' ;;
         modes) python3 -Bu "$here/extended.py" ;;
         lifecycle) python3 -Bu "$here/device.py" ;;
