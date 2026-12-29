@@ -500,9 +500,6 @@ final class HostCommandDispatcher {
     }
 
     private void handleMediaOpen(JSONObject cmd) {
-        if (glView != null) {
-            glView.clearVideoFrame();
-        }
         long epoch = cmd.optLong("epoch", 0L);
         String video = cmd.optString("video", "");
         String audio = cmd.optString("audio", "");
@@ -517,17 +514,11 @@ final class HostCommandDispatcher {
     }
 
     private void handleMediaStop(JSONObject cmd) {
-        if (glView != null) {
-            glView.clearVideoFrame();
-        }
         player.stopAsync(cmd.optLong("epoch", 0L));
     }
 
     private void handleMediaAudioOnly(JSONObject cmd) {
         boolean audioOnly = cmd.optBoolean("audioOnly", false);
-        if (audioOnly && glView != null) {
-            glView.clearVideoFrame();
-        }
         player.setAudioOnlyAsync(cmd.optLong("epoch", 0L), audioOnly);
     }
 

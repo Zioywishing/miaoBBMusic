@@ -284,6 +284,13 @@ public final class MainActivity extends Activity {
                     glView.sendVideoColorMatrix(matrix20OrNull);
                 }
             }
+
+            @Override
+            public void onVideoFrameCleared() {
+                if (glView != null && !closed) {
+                    glView.clearVideoFrame();
+                }
+            }
         });
 
         extensions = new LimExtensions(this, player);

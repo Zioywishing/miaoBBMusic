@@ -10,7 +10,7 @@ import android.os.HandlerThread;
 import android.util.Log;
 import android.view.Surface;
 
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * GL-thread Route B video importer: imports GL_TEXTURE_EXTERNAL_OES frames from Media3 / MbxFramePipe
@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class VideoGlImporter {
     private static final String TAG = "MiaoBiliVideoGL";
     private static final int RING_SIZE = 3;
+    private static final int MAX_DRAIN_FRAMES = 16;
     private static final long FENCE_WAIT_NS = 50_000_000L;
 
     // Oversized fullscreen triangle: p=(0,0) at bottom-left (-1,-1), p=(1,1) at top-right (+1,+1).
@@ -82,10 +83,10 @@ final class VideoGlImporter {
 
     // Leaf lock guarding only SurfaceTexture defaultBufferSize updates and surface ref lifecycle.
     private final Object surfaceLock = new Object();
-    private SurfaceTexture surfaceTexture;
+    private volatile SurfaceTexture surfaceTexture;
     private Surface surface;
 
-    private final AtomicBoolean framePending = new AtomicBoolean(false);
+    private final AtomicInteger pendingFrames = new AtomicInteger(0);
     private volatile int targetWidth;
     private volatile int targetHeight;
     private volatile boolean closed;
@@ -96,6 +97,9 @@ final class VideoGlImporter {
     private final int[] tmp = new int[1];
     private EGLContext ownerContext = EGL14.EGL_NO_CONTEXT;
     private boolean pendingGlReset;
+    private boolean hasAcquiredFrame;
+    private boolean awaitingNewFrameAfterClear;
+    private long clearedFrameTimestamp;
     private int surfaceGeneration;
     private int maxTextureSize = 4096;
     private int program;
@@ -170,8 +174,8 @@ final class VideoGlImporter {
         int initH = targetHeight > 0 ? targetHeight : 720;
         st.setDefaultBufferSize(initW, initH);
         st.setOnFrameAvailableListener(tex -> {
-            if (closed) return;
-            framePending.set(true);
+            if (closed || tex != surfaceTexture) return;
+            pendingFrames.incrementAndGet();
             onFrameAvailable.run();
         }, notifyHandler);
 
@@ -181,7 +185,10 @@ final class VideoGlImporter {
             surface = surf;
         }
 
-        framePending.set(false);
+        pendingFrames.set(0);
+        hasAcquiredFrame = false;
+        awaitingNewFrameAfterClear = false;
+        clearedFrameTimestamp = 0L;
         currentSlotIndex = -1;
         currentTexId = 0;
         currentW = 0;
@@ -211,20 +218,41 @@ final class VideoGlImporter {
         targetWidth = width;
         targetHeight = height;
         // If frame 0 arrived before onVideoSizeChanged delivered dimensions, trigger import now.
-        if (framePending.get() && !closed) {
+        if (pendingFrames.get() > 0 && !closed) {
             onFrameAvailable.run();
         }
     }
 
-    /** Called on the GL thread when playback stops or enters audio-only mode. */
+    /** Called on the GL thread when playback stops, switches media, or enters audio-only mode. */
     void clearFrameOnGlThread() {
-        framePending.set(false);
         targetWidth = 0;
         targetHeight = 0;
         currentSlotIndex = -1;
         currentTexId = 0;
         currentW = 0;
         currentH = 0;
+        int pending = pendingFrames.getAndSet(0);
+        SurfaceTexture st = surfaceTexture;
+        if (st != null && isOwnerContextCurrent()) {
+            // Drain any unconsumed buffer(s) already sitting in SurfaceTexture's BufferQueue.
+            // Clearing pendingFrames without calling updateTexImage() leaves mQueue non-empty,
+            // causing subsequent MediaCodec queueBuffer() calls on this SurfaceTexture to
+            // overwrite the queued slot (onFrameReplaced instead of onFrameAvailable), which
+            // Android's JNISurfaceTextureContext ignores — permanently starving frame delivery.
+            pendingGlReset = true;
+            try {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                drainSurfaceTexture(st, pending, true);
+                if (hasAcquiredFrame) {
+                    awaitingNewFrameAfterClear = true;
+                    clearedFrameTimestamp = st.getTimestamp();
+                }
+            } catch (RuntimeException failure) {
+                Log.w(TAG, "Video frame drain skipped", failure);
+            } finally {
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
+            }
+        }
     }
 
     /**
@@ -245,13 +273,24 @@ final class VideoGlImporter {
         int th = targetHeight;
         boolean updated = false;
 
-        // Short-circuit: if dimensions are not known yet, keep framePending=true until setVideoSize().
+        // Short-circuit: if dimensions are not known yet, keep pendingFrames > 0 until setVideoSize().
         if (tw > 0 && th > 0 && tw <= maxTextureSize && th <= maxTextureSize
-                && framePending.getAndSet(false)) {
+                && pendingFrames.get() > 0) {
+            int pending = pendingFrames.getAndSet(0);
             touchedGlState = true;
             try {
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                st.updateTexImage();
+                drainSurfaceTexture(st, pending, false);
+                if (awaitingNewFrameAfterClear) {
+                    if (st.getTimestamp() == clearedFrameTimestamp) {
+                        // Delayed onFrameAvailable from the outgoing track whose buffer was
+                        // already drained by clearFrameOnGlThread(): do not blit its stale OES frame.
+                        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
+                        out.set(currentTexId, currentW, currentH, surfaceGeneration, false, touchedGlState);
+                        return;
+                    }
+                    awaitingNewFrameAfterClear = false;
+                }
                 st.getTransformMatrix(stMatrix);
                 if (ensureRing(tw, th)) {
                     int nextIdx = (writeIndex + 1) % RING_SIZE;
@@ -265,6 +304,8 @@ final class VideoGlImporter {
                         currentH = th;
                         updated = true;
                     }
+                } else {
+                    resetGlBindings();
                 }
             } catch (RuntimeException failure) {
                 Log.w(TAG, "Video frame import skipped", failure);
@@ -286,8 +327,7 @@ final class VideoGlImporter {
         if (idx < 0 || idx >= RING_SIZE) return;
         Slot slot = ring[idx];
         if (slot.texId == 0) return;
-        EGLContext current = EGL14.eglGetCurrentContext();
-        if (current == null || current.equals(EGL14.EGL_NO_CONTEXT) || !current.equals(ownerContext)) {
+        if (!isOwnerContextCurrent()) {
             return;
         }
         if (slot.fence != 0L) {
@@ -302,8 +342,11 @@ final class VideoGlImporter {
      * detached, or replaced by a new context) and releases Java Surface/SurfaceTexture objects.
      */
     void abandonOnContextLost() {
-        framePending.set(false);
+        pendingFrames.set(0);
         pendingGlReset = false;
+        hasAcquiredFrame = false;
+        awaitingNewFrameAfterClear = false;
+        clearedFrameTimestamp = 0L;
         currentSlotIndex = -1;
         currentTexId = 0;
         currentW = 0;
@@ -327,16 +370,16 @@ final class VideoGlImporter {
 
     /** Called on the GL thread prior to EGL teardown (e.g. onPause while EGLContext is still current). */
     void releaseOnGlThread() {
-        EGLContext current = EGL14.eglGetCurrentContext();
-        if (current == null || current.equals(EGL14.EGL_NO_CONTEXT)
-                || ownerContext == null || ownerContext.equals(EGL14.EGL_NO_CONTEXT)
-                || !current.equals(ownerContext)) {
+        if (!isOwnerContextCurrent()) {
             abandonOnContextLost();
             return;
         }
 
-        framePending.set(false);
+        pendingFrames.set(0);
         pendingGlReset = false;
+        hasAcquiredFrame = false;
+        awaitingNewFrameAfterClear = false;
+        clearedFrameTimestamp = 0L;
         currentSlotIndex = -1;
         currentTexId = 0;
         currentW = 0;
@@ -367,6 +410,37 @@ final class VideoGlImporter {
         }
         ownerContext = EGL14.EGL_NO_CONTEXT;
         releaseJavaSurfaceObjects();
+    }
+
+    private boolean isOwnerContextCurrent() {
+        EGLContext current = EGL14.eglGetCurrentContext();
+        return current != null
+                && !current.equals(EGL14.EGL_NO_CONTEXT)
+                && ownerContext != null
+                && !ownerContext.equals(EGL14.EGL_NO_CONTEXT)
+                && current.equals(ownerContext);
+    }
+
+    /**
+     * Advances SurfaceTexture through queued buffers on GLThread with GL_TEXTURE0 active.
+     * When drainUntilIdle is true (clear path), keeps calling updateTexImage() until the
+     * timestamp stops changing so BufferQueue's mQueue is guaranteed empty even if an
+     * onFrameAvailable callback is still in flight on notifyHandler.
+     */
+    private void drainSurfaceTexture(SurfaceTexture st, int expectedCount, boolean drainUntilIdle) {
+        int minCalls = Math.min(Math.max(1, expectedCount), MAX_DRAIN_FRAMES);
+        int maxCalls = drainUntilIdle ? MAX_DRAIN_FRAMES : minCalls;
+        long prevTs = st.getTimestamp();
+        for (int i = 0; i < maxCalls; i++) {
+            st.updateTexImage();
+            long ts = st.getTimestamp();
+            if (ts != prevTs) {
+                hasAcquiredFrame = true;
+                prevTs = ts;
+            } else if (i + 1 >= minCalls) {
+                break;
+            }
+        }
     }
 
     private void releaseJavaSurfaceObjects() {
