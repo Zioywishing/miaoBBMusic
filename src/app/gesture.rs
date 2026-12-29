@@ -100,12 +100,16 @@ impl Gesture {
 
     pub(super) fn hold_deadline(&self) -> Option<Instant> {
         let contact = self.0.as_ref()?;
-        contact.hold.as_ref()?.is_pending().then(|| {
-            contact.start + Duration::from_nanos(LongPressConfig::default().hold_duration_ns)
-        })
+        let ns = contact.hold.as_ref()?.next_deadline_ns()?;
+        Some(contact.start + Duration::from_nanos(ns))
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {
+        let Some(c) = &self.0 else { return false };
+        self.tick_elapsed(elapsed_ns(c.start, now))
+    }
+
+    pub(super) fn tick_elapsed(&mut self, ns: u64) -> bool {
         let Some(c) = &mut self.0 else { return false };
         let Some(hold) = &mut c.hold else {
             return false;
@@ -113,7 +117,7 @@ impl Gesture {
         if !hold.is_pending() {
             return false;
         }
-        let mut events = hold.tick(elapsed_ns(c.start, now), &mut c.arena);
+        let mut events = hold.tick(ns, &mut c.arena);
         for outcome in c.arena.drain_outcomes() {
             // Only the hold recognizer can claim victory on a clock tick.
             c.tap.on_arena_outcome(outcome);
