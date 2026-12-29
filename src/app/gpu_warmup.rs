@@ -159,9 +159,8 @@ impl GpuWarmup {
 impl Pass {
     fn draw(self, canvas: &Canvas) {
         canvas.clear(Color::TRANSPARENT);
-        // overlay_motion::stage_matrix scales X and Y independently during
-        // fullscreen entry. Uniform scaling misses the ellipse programs.
-        canvas.scale((1.45, 1.24));
+        // The player translates its controls at a uniform device scale.
+        canvas.scale((1.45, 1.45));
         let mut paint = Paint::default();
         match self {
             Self::Shade | Self::ReturnShade => {

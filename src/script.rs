@@ -51,6 +51,7 @@ pub struct Motion {
     /// Round this card using radius. In fullscreen transitions this is
     /// the player surface itself, so use the existing player at this rect.
     pub rect: Option<[f32; 4]>,
+    fullscreen_progress: Option<f32>,
     /// Draw the poster here, clipped by both the rounded card and clip.
     pub image: Option<[f32; 4]>,
     pub clip: Option<[f32; 4]>,
@@ -58,7 +59,24 @@ pub struct Motion {
     pub alpha: f32,
 }
 
+/// Video, glass and transport controls use the same sample. The easing
+/// progress is available even when a rect dimension stays constant.
+#[derive(Clone, Copy)]
+pub(crate) struct FullscreenFrame {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub progress: f32,
+}
+
 impl Motion {
+    pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
+        Some(FullscreenFrame {
+            rect: self.rect?,
+            radius: self.radius,
+            progress: self.fullscreen_progress?,
+        })
+    }
+
     fn read(value: Object<'_>) -> rquickjs::Result<Self> {
         let rect = |name: &str| -> rquickjs::Result<Option<[f32; 4]>> {
             let Some(r) = value.get::<_, Option<Array>>(name)? else {
@@ -78,6 +96,7 @@ impl Motion {
             incoming_frame_alpha: value.get("incomingFrameAlpha")?,
             outgoing_frame_alpha: value.get("outgoingFrameAlpha")?,
             rect: rect("rect")?,
+            fullscreen_progress: value.get("fullscreenProgress")?,
             image: rect("image")?,
             clip: rect("clip")?,
             radius: value.get("radius")?,
@@ -491,6 +510,7 @@ mod tests {
         });
         let cover = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(cover.motion.kind, "cover-in");
+        assert_eq!(cover.motion.fullscreen_progress, None);
         assert_eq!(cover.motion.clip, Some([0., 51., 390., 793.]));
         let rect = cover.motion.rect.unwrap();
         assert!((rect[1] - 270.1586).abs() < 0.001);
@@ -504,10 +524,13 @@ mod tests {
         let stage = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(stage.body, initial.body);
         assert_eq!(stage.motion.rect, Some([0., 54.828125, 390., 520.90625]));
+        let progress = stage.motion.fullscreen_progress.unwrap();
+        assert!((progress - 0.4835725).abs() < 0.00001);
         assert!(stage.motion.image.is_none());
         state["reduced"] = json!(true);
         let instant = script.update(&mut engine, TEST_VP, root, &state)?;
         assert_eq!(instant.motion.rect, None);
+        assert_eq!(instant.motion.fullscreen_progress, None);
         assert!(!script.animating());
         script.unmount(&mut engine)?;
         Ok(())

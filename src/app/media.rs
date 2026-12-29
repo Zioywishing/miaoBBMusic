@@ -309,6 +309,7 @@ impl App {
             })
         };
         self.pip = false;
+        self.overlays.begin_fullscreen();
         // A fullscreen flight takes over the current stage, not the previous page.
         self.previous = None;
         self.outgoing = None;

@@ -89,8 +89,11 @@ pub(crate) fn window(ui: &Ui<'_>, avoid_ime: bool) -> Rect {
 }
 
 /// Intersect the window's unsafe edges with the actual video pane once.
-pub(crate) fn video_row(ui: &Ui<'_>, [x, y, w, h]: [f32; 4]) -> Rect {
-    let safe = window(ui, false);
+pub(crate) fn video_row(ui: &Ui<'_>, stage: [f32; 4]) -> Rect {
+    video_row_in(window(ui, false), stage)
+}
+
+pub(crate) fn video_row_in(safe: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
     let pad = if w <= 520. { 4. } else { 12. };
     let l = x.max(safe.left) + pad;
     let r = (x + w).min(safe.right) - pad;

@@ -155,6 +155,8 @@ struct Timeline {
     forced: bool,
     reduced: bool,
     amount: Rc<Cell<f32>>,
+    width: Rc<Cell<f32>>,
+    stage: Option<(lim_ui_core::Slot<Bounds>, f32)>,
 }
 
 struct Rail {
@@ -256,6 +258,12 @@ impl TransportClock {
                 tween.start(amount, target, now);
             }
             resized = timeline.amount.replace(amount) != amount;
+            // A paused playhead still travels as the stage widens. Change the
+            // actual rail length so its thumb, ticks and labels retain their dp.
+            if let Some((stage, padding)) = timeline.stage {
+                let width = (engine.get_slot(stage)?[2] - padding).max(1.);
+                resized |= timeline.width.replace(width) != width;
+            }
         } else {
             self.hover_motion.snap(0.);
         }
@@ -369,6 +377,7 @@ impl Playhead {
         self,
         ui: &mut Ui<'_>,
         bounds: Bounds,
+        stage: Option<(lim_ui_core::Slot<Bounds>, f32)>,
         buffered: f32,
         forced: bool,
         reduced: bool,
@@ -376,13 +385,14 @@ impl Playhead {
         ui.scene.clock.timeline = Some(Timeline {
             forced,
             reduced,
+            stage,
+            width: Rc::new(Cell::new(bounds[2])),
             ..Default::default()
         });
-        let width = bounds[2];
         let base = crate::scene::fill(alpha(Color::WHITE, 0.22));
         let buffer = crate::scene::fill(alpha(Color::WHITE, 0.34));
         let fill = crate::scene::fill(INK);
-        self.rail(ui, bounds, move |canvas, ratio, hover| {
+        self.rail(ui, bounds, move |canvas, ratio, hover, width| {
             let height = 3. + 2. * hover;
             let r = height * 0.5;
             for (fraction, paint) in [(1., &base), (buffered, &buffer), (ratio, &fill)] {
@@ -398,7 +408,7 @@ impl Playhead {
         self,
         ui: &mut Ui<'_>,
         bounds @ [_, _, w, h]: Bounds,
-        draw: impl Fn(&Canvas, f32, f32) + 'static,
+        draw: impl Fn(&Canvas, f32, f32, f32) + 'static,
     ) {
         if w <= 0. || h <= 0. {
             return;
@@ -406,11 +416,18 @@ impl Playhead {
         let initial = progress_ratio(self.position_ms, self.duration_ms);
         // A scrub freezes the fill and thumb position, but the track may
         // still be in the middle of expanding to 5dp.
-        let hover = ui.scene.clock.timeline.as_ref().unwrap().amount.clone();
+        let timeline = ui.scene.clock.timeline.as_ref().unwrap();
+        let hover = timeline.amount.clone();
+        let width = timeline.width.clone();
+        let mut bounds = bounds;
+        if timeline.stage.is_some() {
+            // The draw envelope includes the full travel up to the viewport edge.
+            bounds[2] += (ui.w - width.get()).max(0.);
+        }
         let fraction = Rc::new(Cell::new(initial));
         let value = fraction.clone();
         let node = mount(ui, bounds, move |canvas| {
-            draw(canvas, value.get(), hover.get())
+            draw(canvas, value.get(), hover.get(), width.get())
         });
         ui.scene.clock.rails.push(Rail {
             node,
@@ -431,13 +448,13 @@ impl Playhead {
         let mut shadow = crate::scene::fill(alpha(Color::BLACK, 0.48));
         shadow.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 2., true));
         let white = crate::scene::fill(Color::WHITE);
-        self.rail(ui, bounds, move |canvas, ratio, hover| {
+        self.rail(ui, bounds, move |canvas, ratio, hover, width| {
             let opacity = if coarse { 1. } else { hover };
             if opacity <= 0. {
                 return;
             }
             let canvas = AutoCanvasRestore::guard(canvas, true);
-            canvas.translate((travel * ratio, 0.));
+            canvas.translate(((width - 12.).max(0.) * ratio, 0.));
             let (mut tinted_shadow, mut tinted_white);
             let (shadow, white) = if opacity < 1. {
                 let scale = 0.85 + 0.15 * opacity;

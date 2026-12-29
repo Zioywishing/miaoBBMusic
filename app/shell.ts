@@ -214,6 +214,7 @@ export interface Motion {
   incomingFrameAlpha: number;
   outgoingFrameAlpha: number;
   rect: Rect | null;
+  fullscreenProgress?: number;
   image: Rect | null;
   clip: Rect | null;
   radius: number;
@@ -333,6 +334,7 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
       kind,
       back,
       alpha: 1,
+      fullscreenProgress: p,
       radius: 4 * (back ? p : 1 - p),
       rect: [unit(rect[0]), unit(rect[1]), unit(rect[2]), unit(rect[3])],
       clip: [0, 0, w, h],
