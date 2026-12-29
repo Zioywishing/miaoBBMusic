@@ -1142,22 +1142,9 @@ fn video_cover(
             },
         );
     } else {
-        ui.cover(&video.row.card(), b.x, b.y, b.w, h, r);
-        if progress > 0. {
-            let accent = ui.p.accent;
-            ui.paint(b.x, b.y, b.w, h, |canvas| {
-                let mut paint = Paint::default();
-                let frame = skia_safe::RRect::new_rect_xy(Rect::from_xywh(0., 0., b.w, h), r, r);
-                canvas.save();
-                canvas.clip_rrect(frame, None, true);
-                paint.set_color(Color::from_argb(148, 14, 15, 18));
-                canvas.draw_rect(Rect::from_xywh(0., h - 3., b.w, 3.), &paint);
-                paint.set_color(accent);
-                canvas.draw_rect(Rect::from_xywh(0., h - 3., dp(b.w * progress), 3.), &paint);
-                canvas.restore();
-            });
-        }
-        if !badge.is_empty() {
+        let right = if badge.is_empty() {
+            None
+        } else {
             let color = Color::from_rgb(242, 243, 245);
             let text = paragraph(
                 ui,
@@ -1172,14 +1159,32 @@ fn video_cover(
             );
             let w = text.longest_line() + 12.;
             let bh = dp(18.85);
-            let tag = b.at(
-                b.w - w - 6.,
-                h - bh - if progress > 0. { 9. } else { 6. },
-                w,
-            );
-            tag.fill(ui, bh, 6., Color::from_argb(199, 14, 15, 18));
-            tag.inset(6., (bh - text.height()) * 0.5).draw(ui, &text);
-        }
+            let bottom = if progress > 0. { 9. } else { 6. };
+            crate::scene::CoverBadge::new(
+                (w, bh),
+                (6., bottom),
+                6.,
+                Color::from_argb(199, 14, 15, 18),
+                |c| {
+                    text.layout
+                        .paint(c, (6., (bh - text.layout.height()) * 0.5));
+                },
+            )
+        };
+        ui.decorated_cover(
+            &video.row.card(),
+            Rect::from_xywh(b.x, b.y, b.w, h),
+            r,
+            crate::scene::CoverDecor {
+                right,
+                progress: (progress > 0.).then_some((progress, ui.p.accent)),
+                border: inner_color(ui),
+                tint: (source == Source::Later && video.item["watched"] == true)
+                    .then_some(ui.p.bg.with_a(71)),
+                ..Default::default()
+            },
+        );
+        return;
     }
     b.edge(ui, h, r, inner_color(ui));
     if source == Source::Later && video.item["watched"] == true {

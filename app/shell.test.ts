@@ -329,6 +329,43 @@ describe('reference motion', () => {
     near(ui.animation().rect, card);
   });
 
+  test('card badges match both endpoints, fade smoothly and carry their opacity through back', () => {
+    const ui = createShell(state(), false);
+    const enter = (elapsedMs: number) => {
+      ui.update({ ...watch, transition: { ...shared, elapsedMs } }, elapsedMs);
+      return ui.animation();
+    };
+    expect(enter(0).decorAlpha).toBe(1);
+    expect(enter(1).decorAlpha).toBeGreaterThan(0.999);
+    const resume = enter(motion.micro / 2);
+    expect(resume.decorAlpha).toBeCloseTo(0.5, 6);
+    const leave: Transition = {
+      ...shared,
+      kind: 'cover-out',
+      from: entry,
+      to: card,
+      fromRadius: 0,
+      toRadius: 16,
+      elapsedMs: 0,
+      resume,
+    };
+    ui.update(state({ transition: leave }), 60);
+    expect(ui.animation().decorAlpha).toBe(resume.decorAlpha);
+    expect(enter(motion.micro).decorAlpha).toBe(0);
+    expect(enter(319).decorAlpha).toBe(0);
+    for (const [ms, opacity] of [
+      [0, 0],
+      [200, 0],
+      [260, 0.5],
+      [319.99, 1],
+    ] as const) {
+      ui.update(state({ transition: { ...leave, resume: null, elapsedMs: ms } }), 320 + ms);
+      expect(ui.animation().decorAlpha).toBeCloseTo(opacity, 6);
+    }
+    ui.update(state({ transition: { ...leave, resume: null, elapsedMs: 320 } }), 640);
+    expect(ui.hiddenTarget()).toBeNull();
+  });
+
   test('live endpoints share the moving clip during the poster crossfade', () => {
     const ui = createShell(state(), false);
     ui.update({ ...watch, transition: { ...shared, toLive: true, elapsedMs: 240 } }, 240);

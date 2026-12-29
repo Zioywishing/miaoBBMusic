@@ -258,6 +258,7 @@ pub(crate) fn mount_viewer_image(
     }
     let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
     scene.images.push(ImageRef {
+        decor: None,
         node,
         slot,
         alpha,
@@ -323,16 +324,7 @@ impl Ui<'_> {
         );
     }
     pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
-        self.paint(x, y, w, h, |c| {
-            let mut p = fill(color);
-            p.set_stroke(true).set_stroke_width(1.);
-            c.draw_round_rect(
-                Rect::from_xywh(0.5, 0.5, w - 1., h - 1.),
-                (r - 0.5).max(0.),
-                (r - 0.5).max(0.),
-                &p,
-            );
-        });
+        self.paint(x, y, w, h, |c| border(c, w, h, r, color));
     }
     pub fn icon(&mut self, name: &str, x: f32, y: f32, size: f32, color: Color) {
         self.paint(x, y, size, size, |c| {
@@ -465,6 +457,7 @@ impl Ui<'_> {
         .then(|| crate::thumbs::Binding::attach(self.engine, &mut visual, w, h, radius));
         let node = self.visual(x, y, w, h, visual);
         self.scene.images.push(ImageRef {
+            decor: None,
             node,
             slot,
             alpha,
@@ -649,6 +642,28 @@ impl Ui<'_> {
         self.image_view(ImageSpec::new(url, ImageRole::Scrub, x, y, w, h, r).with_backdrop(self.p.soft));
     }
 
+    pub fn decorated_cover(&mut self, card: &Card, rect: Rect, radius: f32, decor: CoverDecor) {
+        let (x, y, w, h) = (rect.left, rect.top, rect.width(), rect.height());
+        let index = self.scene.images.len();
+        self.cover(card, x, y, w, h, radius);
+        let Some(image) = self.scene.images.get_mut(index) else {
+            return;
+        };
+        let decor = Rc::new(decor);
+        image.decor = Some(decor.clone());
+        // The same press parent owns both the image and all its decorations.
+        let original = self.parent;
+        let (x, y) = if let Ok(Some(parent)) = self.engine.parent(image.node)
+            && parent != original
+        {
+            self.parent = parent;
+            (0., 0.)
+        } else {
+            (x, y)
+        };
+        self.paint(x, y, w, h, |c| decor.draw(c, w, h, radius, 1.));
+        self.parent = original;
+    }
     pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
         let press_scale = matches!(card.action, Action::Go(_) | Action::Replace(_));
         self.image_view(

@@ -1,6 +1,7 @@
 use super::*;
 pub(super) enum CoverSource {
     Card {
+        decor: Option<std::rc::Rc<crate::scene::CoverDecor>>,
         scale: f32,
         snapshot: Option<sk::Image>,
     },

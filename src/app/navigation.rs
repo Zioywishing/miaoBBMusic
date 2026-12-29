@@ -1363,6 +1363,7 @@ impl App {
                         anchor,
                         img,
                         media::CoverSource::Card {
+                            decor: hit.decor,
                             scale: hit.scale,
                             snapshot,
                         },

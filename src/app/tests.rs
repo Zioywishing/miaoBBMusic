@@ -521,6 +521,69 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
 }
 
 #[test]
+fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
+    for (w, h) in [(390., 844.), (1138., 711.)] {
+        let mut b = Bench::new();
+        b.resize(w, h, 1.);
+        b.app.set_coarse(true);
+        b.settled();
+        let (index, _) = b.app.scene.cover_slots[0];
+        let image = &b.app.scene.images[index];
+        let action = image.card.as_ref().unwrap().action.clone();
+        let decor = image.decor.as_ref().unwrap();
+        assert!(decor.left.is_some() && decor.right.is_some());
+        let rect = b.app.scene.bounds(&mut b.engine, image.node).unwrap();
+        // Include both the dark chips and light glyphs. Compare against the
+        // mounted tile, independently of the animation's reported opacity.
+        let badges = |bench: &mut Bench| {
+            let pixels = bench.host.read_presented_rgba().unwrap();
+            [rect.left + 8., rect.right - 42.].map(|x| {
+                let mut region = Vec::new();
+                for j in 7..25 {
+                    let i = (rect.bottom as usize - j) * w as usize + x as usize;
+                    region.extend_from_slice(&pixels[4 * i..4 * (i + 34)]);
+                }
+                region
+            })
+        };
+        let same = |a: &[Vec<u8>; 2], b: &[Vec<u8>; 2]| {
+            for (left, right) in a.iter().zip(b) {
+                let delta: usize = left
+                    .iter()
+                    .zip(right)
+                    .map(|(a, b)| a.abs_diff(*b) as usize)
+                    .sum();
+                assert!(
+                    delta <= left.len(),
+                    "badge handoff at {w}: total error {delta}"
+                );
+            }
+        };
+        let before = badges(&mut b);
+        let start = Instant::now();
+        let _open = crate::motion::Frame::at(start);
+        b.app.dispatch(&mut b.engine, action);
+        b.draw_at(start);
+        same(&before, &badges(&mut b));
+        let turn = start + Duration::from_millis(60);
+        b.draw_at(turn);
+        let _pop = crate::motion::Frame::at(turn);
+        assert!(b.app.back(&mut b.engine));
+        b.draw_at(turn);
+        assert_eq!(b.app.animation.as_ref().unwrap().motion.decor_alpha, 0.5);
+        b.draw_at(turn + Duration::from_micros(319_999));
+        let landing = badges(&mut b);
+        same(&before, &landing);
+        let end = turn + Duration::from_millis(321);
+        let _end = crate::motion::Frame::at(end);
+        b.app.tick_frame(&mut b.engine, end);
+        b.draw_at(end);
+        assert!(b.app.media.transition.is_none());
+        same(&landing, &badges(&mut b));
+    }
+}
+
+#[test]
 fn cover_from_a_related_video_uses_its_own_radius_and_press_transform() {
     let mut b = inline_video_bench();
     b.resize(1138., 711., 1.);

@@ -568,6 +568,7 @@ mod tests {
         let hit = scene.add(&mut engine, node, rect, VisualSpec::default());
         scene.actions.insert(hit, action.clone());
         scene.images.push(ImageRef {
+            decor: None,
             node: cover,
             slot: image,
             alpha,

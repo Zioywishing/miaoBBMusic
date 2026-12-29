@@ -1448,6 +1448,7 @@ mod tests {
         let slot = engine.create_slot(Some(original.clone()));
         let alpha = engine.create_slot(1.0_f32);
         scene.images.push(crate::scene::ImageRef {
+            decor: None,
             node: scene.root,
             url: url.into(),
             role: ImageRole::Cover,
