@@ -239,6 +239,7 @@ pub struct Scene {
     pub root: NodeId,
     pub layers: Vec<NodeId>,
     pub actions: HashMap<NodeId, Action>,
+    pub context_actions: HashMap<NodeId, Action>,
     pub order: Vec<NodeId>,
     // Line / quality triggers, in window coordinates. Avoid forcing a spatial
     // snapshot between building the controls and attaching the popup.
@@ -411,6 +412,7 @@ impl Scene {
             order: vec![],
             live_anchors: [None; 2],
             actions: HashMap::new(),
+            context_actions: HashMap::new(),
             lanes: HashMap::new(),
             windows: Default::default(),
             momentum: HashMap::new(),
@@ -847,6 +849,7 @@ impl Scene {
         }
         self.windows.get_mut().clear();
         self.actions.clear();
+        self.context_actions.clear();
         self.order.clear();
         self.live_anchors.fill(None);
         self.sliders.clear();

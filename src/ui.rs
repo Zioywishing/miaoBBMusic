@@ -634,7 +634,11 @@ impl Ui<'_> {
         if w <= 0. || h <= 0. {
             return;
         }
-        let node = self.visual(x, y, w, h, VisualSpec::default());
+        self.context_hit(Rect::from_xywh(x,y,w,h), action, None)
+    }
+    pub fn context_hit(&mut self, rect: Rect, action: Action, menu: Option<Action>) {
+        let node = self.visual(rect.left, rect.top, rect.width(), rect.height(), VisualSpec::default());
+        if let Some(menu) = menu { self.scene.context_actions.insert(node, menu); }
         if action != Action::None {
             self.scene.order.push(node)
         }

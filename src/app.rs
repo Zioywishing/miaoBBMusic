@@ -1491,7 +1491,7 @@ impl App {
             self.discussion.waiting_ime,
             self.notice.as_ref().map(|n| n.expires),
             self.toast.as_ref().map(|t| t.1),
-            self.pointer_boost_deadline(),
+            self.pointer_hold_deadline(),
             hide,
             self.media.timer,
             self.controllers.next_due(self.current_instant()),
@@ -1586,7 +1586,7 @@ impl App {
         ) {
             self.invalidate()
         }
-        self.poll_input(now);
+        self.poll_input(engine, now);
         self.poll_media(engine, now);
         let playing_non_continuous = {
             let status = &self.player.status;

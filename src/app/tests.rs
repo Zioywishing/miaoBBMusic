@@ -3709,3 +3709,51 @@ fn following_and_messages_pin_top_headers_while_scrolling() {
     b.app.player.status.stream_info = json!({"videoWidth": 1080, "videoHeight": 1920});
     assert!(b.app.portrait_video());
 }
+
+#[test]
+fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
+    let mut b = Bench::new();
+    b.resize(390.,844.,1.);
+    b.app.set_safe_area(&mut b.engine,32.,0.,12.,0.);
+    b.settled();
+    for route in [Route::root("settings"),Route::new("settings",json!({"section":"appearance"}))] {
+        b.app.navigate(&mut b.engine,route,false);
+        b.draw();
+        let back = b.app.scene.actions.iter().find_map(|(&id,action)| (*action==Action::Back).then_some(id)).unwrap();
+        let lane = b.app.scene.lanes["page"].node;
+        assert_eq!(b.engine.parent(lane).unwrap(),b.engine.parent(back).unwrap());
+        let start = b.app.scene.bounds(&mut b.engine, back).unwrap();
+        b.settled();
+        let back = b.app.scene.actions.iter().find_map(|(&id,action)| (*action==Action::Back).then_some(id)).unwrap();
+        let end = b.app.scene.bounds(&mut b.engine,back).unwrap();
+        assert_eq!(start.top,end.top);
+        assert!(start.left > end.left, "{start:?} -> {end:?}");
+    }
+    assert!(b.app.back(&mut b.engine));
+    b.draw();
+    assert!(b.app.outgoing.is_some());
+    b.settled();
+    assert!(b.app.screen.route.params["section"].is_null());
+}
+
+#[test]
+fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
+    let mut b=Bench::new();
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.resize(390.,844.,1.);
+    b.settled();
+    let id = b.app.scene.order.iter().find(|id|b.app.scene.context_actions.contains_key(id)).copied().unwrap();
+    let pt=b.app.scene.bounds(&mut b.engine,id).unwrap().center();
+    assert!(!b.app.scene.actions.values().any(|a|matches!(a,Action::Run("ui.tile",_))));
+    b.app.pointer_down(&mut b.engine,pt.x,pt.y);
+    b.app.pointer_move(&mut b.engine,pt.x,pt.y-20.);
+    b.app.poll_input(&mut b.engine,Instant::now()+Duration::from_secs(1));
+    assert!(b.app.modal.is_none());
+    b.app.pointer_cancel(&mut b.engine);
+    b.app.pointer_down(&mut b.engine,pt.x,pt.y);
+    b.app.poll_input(&mut b.engine,Instant::now()+Duration::from_secs(1));
+    b.app.pointer_up(&mut b.engine,pt.x,pt.y);
+    assert!(matches!(b.app.modal,Some(Modal::Menu(..))));
+    assert_eq!(b.app.screen.route.name,"home");
+}

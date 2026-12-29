@@ -2183,7 +2183,7 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
             .filter(|(v, _)| v["video"].is_object())
             .map(|(v, _)| {
                 let mut item = v["video"].clone();
-                item["pubTimeLabel"] = v["pubTimeLabel"].clone();
+                item["pubTs"] = v["pubTs"].clone();
                 item["dynamicId"] = v["id"].clone();
                 clip(&item)
             })
@@ -2884,19 +2884,7 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             return;
         }
         let draw_videos = |ui: &mut Ui<'_>, h: &mut f32| {
-            let clips: Vec<_> = cards(page)
-                .cloned()
-                .map(|mut c| {
-                    if tab == "videos"
-                        && let Action::Go(r) = &mut c.action
-                        && r.params["tile"].is_object()
-                    {
-                        let label = date(&r.params["tile"]["pubdate"], "%Y-%m-%d");
-                        r.params["tile"]["pubdateLabel"] = json!(label);
-                    }
-                    c
-                })
-                .collect();
+            let clips: Vec<_> = cards(page).cloned().collect();
             let row_gap = if ui.w <= crate::chrome::NARROW {
                 20.
             } else {

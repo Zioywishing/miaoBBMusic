@@ -1,5 +1,6 @@
 """Additional Android checks on a new fixture session with default settings."""
 from probe import adb, ACTIVITY, check, focused, hits, key, read, record, start, tap
+from probe import hold_tile
 from suite import nav, play_paused, ready_sec
 
 
@@ -19,7 +20,7 @@ def burst():
     nav("search")
     check("fast-nav-search", "search", has="ui.focus", busy=False)
     nav("home")
-    check("fast-nav-return", "home", has="ui.tile", busy=False)
+    check("fast-nav-return", "home", has="go.detail", busy=False)
 
 
 def close_panel():
@@ -69,7 +70,7 @@ def media_modes():
     key(delay=.5)
     key(delay=.6)
     check("mini-before-enqueue", "home", has="go.player", queue=1)
-    tap("ui.tile", i=1)
+    hold_tile(i=1)
     tap("queue.insertNext")
     check("insert-next", "home", queue=2, has="go.player")
     tap("go.player", delay=.65)

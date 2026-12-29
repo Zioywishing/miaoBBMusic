@@ -151,6 +151,7 @@ pub(super) struct Pointer {
     edge: EdgeZone,
     edge_blocked: bool,
     video: bool,
+    context: Option<Action>,
     video_active: bool,
     mini: Option<bool>,
     boost: Option<f64>,
@@ -717,6 +718,17 @@ impl App {
                         needs_redraw: handled || self.dirty,
                     };
                 }
+                if ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::SECONDARY != 0 {
+                    if self.modal.is_none() && self.active_contact.is_none()
+                        && let Some(target) = self.scene.hit(engine,x,y)
+                        && let Some(action) = self.scene.context_actions.get(&target.node).cloned()
+                    {
+                        self.mouse = (x,y);
+                        self.dispatch(engine,action);
+                        return EventResult::HANDLED_REDRAW;
+                    }
+                    return EventResult::IGNORED;
+                }
                 if ev.kind == PointerKind::Mouse && (ev.buttons & pointer_buttons::PRIMARY) == 0 {
                     return EventResult::IGNORED;
                 }
@@ -877,11 +889,16 @@ impl App {
         let side_left = g_left.max(28.);
         let side_right = g_right.max(28.);
         let now = crate::motion::now();
+        let context = target.as_ref()
+            .filter(|_| !edge.any() && self.modal.is_none())
+            .and_then(|t| self.scene.context_actions.get(&t.node)).cloned();
         self.pointer = Some(Pointer {
+
             start: (x, y),
             last: (x, y),
             at: now,
-            gesture: gesture::Gesture::down(x, y, now, video && !edge.any()),
+            gesture: gesture::Gesture::down(x, y, now, (video || context.is_some()) && !edge.any()),
+            context,
             target: target.clone(),
             mapping,
             defer_slider,
@@ -947,19 +964,7 @@ impl App {
                         ..
                     }) => true,
                     Action::Go(Route { name: "detail", .. }) => {
-                        // Only rebuild routes that render hover-dependent chrome (draw_menu / result_panel);
-                        // routes with pure slot-driven Scene::feedback skip full rebuilds.
-                        matches!(
-                            self.screen.route.name,
-                            "home"
-                                | "ranking"
-                                | "search"
-                                | "favorites"
-                                | "history"
-                                | "later"
-                                | "space"
-                                | "collection"
-                        )
+                        matches!(self.screen.route.name, "search" | "favorites" | "history" | "later" | "collection")
                     }
                     _ => false,
                 };
@@ -1325,8 +1330,9 @@ impl App {
             }
         }
     }
-    pub(super) fn pointer_boost_deadline(&self) -> Option<Instant> {
+    pub(super) fn pointer_hold_deadline(&self) -> Option<Instant> {
         let p = self.pointer.as_ref()?;
+        if p.context.is_some() { return p.gesture.hold_deadline(); }
         if p.video
             && !self.media.locked
             && !p.edge.any()
@@ -1336,12 +1342,25 @@ impl App {
             && !self.player.status.paused
             && p.gesture.axis().is_none()
         {
-            Some(p.at + Duration::from_millis(450))
+            p.gesture.hold_deadline()
         } else {
             None
         }
     }
-    pub(super) fn poll_input(&mut self, now: Instant) {
+    pub(super) fn poll_input(&mut self, engine: &mut UiEngine, now: Instant) {
+        if let Some(p) = &mut self.pointer
+            && p.context.is_some()
+            && p.gesture.tick(now)
+        {
+            let action=p.context.take();
+            let (x,y)=p.start;
+            let still_here = self.modal.is_none() && self.scene.hit(engine,x,y)
+                .is_some_and(|t| self.scene.context_actions.get(&t.node)==action.as_ref());
+            self.pointer_cancel(engine);
+            if still_here && let Some(action)=action {
+                self.dispatch(engine,action);
+            }
+        }
         if let Some(p) = &mut self.pointer
             && p.video
             && !self.media.locked

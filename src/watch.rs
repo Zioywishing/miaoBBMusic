@@ -1014,6 +1014,11 @@ impl Watch<'_> {
             );
             ui.hit(layout.left, 0., width, safe_top, Action::None);
         }
+        if active == "queue" {
+            ui.scene.reveal_episode(ui.engine,id,safe_top+52.);
+        } else {
+            ui.scene.watch.inline_episode.reset();
+        }
         if let Some(target_y) = subtitle_scroll {
             let reduced = ui.scene.reduced || ui.settings["reducedMotion"] == true;
             ui.scene.scroll(ui.engine, id, |state| {
@@ -3462,7 +3467,11 @@ fn episode_id(ep: &Value) -> String {
 impl Watch<'_> {
     fn current_episode(&self, ep: &Value) -> bool {
         let id = n(&self.detail["pgc"]["epId"]);
-        (id > 0 && id == n(&ep["epId"])) || episode_id(ep) == s(&self.extra["videoId"])
+        if id > 0 && n(&ep["epId"]) > 0 {
+            return id == n(&ep["epId"]);
+        }
+        let vid = s(&self.extra["videoId"]);
+        !vid.is_empty() && (episode_id(ep) == vid || ep["videoId"] == vid)
     }
 
     fn queue_panel(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
@@ -3506,7 +3515,12 @@ impl Watch<'_> {
                 items.len().to_string(),
             ));
         }
-        let active = selected(&tabs, s(&ui.route.params["watchQueue"]));
+        let preferred = s(&ui.route.params["watchQueue"]);
+        let active = if tabs.iter().any(|tab|tab.id == preferred) {
+            preferred
+        } else if self.season { "season" }
+        else if self.parts.len() > 1 { "parts" }
+        else { selected(&tabs, preferred) };
         let progress = format!(
             "{}/{}",
             queue["currentIndex"].as_i64().unwrap_or(-1) + 1,
@@ -3653,7 +3667,7 @@ impl Watch<'_> {
                         queue_action("queue.play", item, i),
                     ),
                     _ => {
-                        let same = item["id"] == self.extra["partId"];
+                        let same = n(&item["id"]) > 0 && n(&item["id"]) == n(&self.extra["partId"]);
                         let params = json!({"partId":item["id"],"partNumber":null,"startMs":0,"summaryClosed":false});
                         (same, detail_change(ui.route, params))
                     }
@@ -3675,6 +3689,11 @@ impl Watch<'_> {
                         }
                     }
                 };
+                if on && active != "chapters" && query.is_empty() {
+                    ui.scene.watch.inline_episode.mark(
+                        (active, s(&self.extra["videoId"]), n(&self.extra["partId"]), i), y, h,
+                    );
+                }
                 let hover = ui.hovered(x, y, w, h);
                 if on || hover {
                     ui.rect(x, y, w, h, 10., p.soft);

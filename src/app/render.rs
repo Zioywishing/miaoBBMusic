@@ -121,7 +121,6 @@ fn screen(
     }
     // Keep initial content below the status bar / top bar while letting
     // scrolled rows pass smoothly underneath the top fade mask.
-    let viewport_top = 0.;
     let window_height = ui.h;
     let mut bottom = bottom;
     if layout.view == "search" {
@@ -136,7 +135,7 @@ fn screen(
             bottom = (bottom - inset).max(0.);
         }
     }
-    let height = (ui.h - viewport_top).max(1.);
+    let height = ui.h.max(1.);
     let live = ui.route.name == "live" && ui.route.params["roomId"].as_u64().is_some_and(|n| n > 0);
     if live {
         let stage = social_ui::live_stage(ui, x, y, w);
@@ -153,8 +152,7 @@ fn screen(
     } else {
         0.
     };
-    ui.scroll("page", 0., viewport_top, ui.w, height, |ui| {
-        let y = y - viewport_top;
+    chrome::page_scaffold(ui, x, height, |ui| {
         let mut range = y;
         if error.is_none() || page.blocks.iter().any(|b| !matches!(b, Block::Text(_))) {
             range += match layout.view.as_str() {
@@ -680,8 +678,8 @@ impl App {
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(self.w, self.h), false);
         c.save();
-        c.clip_rect(self.page_viewport(), sk::ClipOp::Intersect, false);
-
+        // page_viewport excludes occluded covers for hit/anchor selection.
+        // An outgoing page must include its fixed header and safe-area mask.
         c.scale((1. / self.dpr, 1. / self.dpr));
         // An idle Ganesh pass may already have frozen the exact physical
         // pixels. Reuse those pixels for every exit frame. A shared cover
@@ -1441,7 +1439,7 @@ impl App {
                 None
             };
             if !full && !flat {
-                chrome::render(&mut ui, layout.x);
+                chrome::render_session(&mut ui);
             }
             ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
             let split = self

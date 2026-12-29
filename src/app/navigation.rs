@@ -1830,6 +1830,12 @@ impl App {
                         pos.remove("watch.read.comments");
                         self.offsets = Some(pos);
                     }
+                    if v.get("watchQueue").is_some() {
+                        self.scene.watch.inline_episode.reset();
+                    }
+                    if v.get("drawerQueueTab").is_some() {
+                        self.scene.watch.drawer_episode.reset();
+                    }
                     let comments = v.get("commentSort").is_some()
                         || v.get("commentOffset").is_some()
                         || v.get("commentNext").is_some();

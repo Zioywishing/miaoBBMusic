@@ -1175,7 +1175,7 @@ impl WinitView {
             }
             WindowEvent::MouseInput {
                 state,
-                button: MouseButton::Left,
+                button: button @ (MouseButton::Left | MouseButton::Right),
                 ..
             } => {
                 let Some(position) = self.cursor else {
@@ -1183,7 +1183,7 @@ impl WinitView {
                 };
                 match state {
                     ElementState::Pressed if self.pointer.is_none() => {
-                        if let Some(drag) = self.pip_drag() {
+                        if button == MouseButton::Left && let Some(drag) = self.pip_drag() {
                             let result = match drag {
                                 PipDrag::Move => self.window.drag_window(),
                                 PipDrag::Resize(direction) => {
@@ -1196,7 +1196,7 @@ impl WinitView {
                             return Ok(());
                         }
                         self.pointer = Some(ActivePointer::Mouse);
-                        self.mouse_buttons = pointer_buttons::PRIMARY;
+                        self.mouse_buttons = if button == MouseButton::Right { pointer_buttons::SECONDARY } else {pointer_buttons::PRIMARY};
                         let datum = PointerData::new(
                             now_ns,
                             1,
