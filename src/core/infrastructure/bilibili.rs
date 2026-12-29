@@ -8540,6 +8540,14 @@ struct RawVideoTag {
 struct RawReplyPicture {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     img_src: String,
+    #[serde(default, alias = "width", deserialize_with = "deserialize_u32_lenient")]
+    img_width: u32,
+    #[serde(
+        default,
+        alias = "height",
+        deserialize_with = "deserialize_u32_lenient"
+    )]
+    img_height: u32,
 }
 
 #[derive(Deserialize)]
@@ -8762,12 +8770,16 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
                 })
                 .collect();
             emotes.sort_by(|a, b| a.text.cmp(&b.text));
-            let pictures: Vec<String> = content
+            let pictures: Vec<DynamicImage> = content
                 .pictures
                 .into_iter()
                 .filter_map(|pic| {
                     let url = normalize_image_url(pic.img_src);
-                    (!url.is_empty()).then_some(url)
+                    (!url.is_empty()).then(|| DynamicImage {
+                        url,
+                        width: pic.img_width,
+                        height: pic.img_height,
+                    })
                 })
                 .collect();
             let mut mentions = BTreeMap::new();

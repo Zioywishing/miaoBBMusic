@@ -1141,8 +1141,10 @@ impl App {
     fn begin_change(&mut self, next: &Route) -> bool {
         let now = crate::motion::now();
         let changed = changes_page(&self.screen.route, next);
-        if self.screen.route.params["videoId"] != next.params["videoId"]
-            || !matches!(next.name, "detail" | "player")
+        let gallery = self.screen.route.name == "image" || next.name == "image";
+        if !gallery
+            && (self.screen.route.params["videoId"] != next.params["videoId"]
+                || !matches!(next.name, "detail" | "player"))
         {
             self.discussion.leave()
         }
@@ -1157,7 +1159,7 @@ impl App {
                 .last_leave
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
         self.last_leave = Some(now);
-        let animate = !self.reduced && !interrupted;
+        let animate = !self.reduced && (!interrupted || gallery);
         let leaving_idle_search = self.screen.route.name == "search"
             && s(&self.screen.route.params["query"]).is_empty()
             && (next.name != "search" || !s(&next.params["query"]).is_empty());
@@ -1268,6 +1270,15 @@ impl App {
             );
         }
         let changes_view = self.begin_change(&route);
+        if route.name == "image" && self.screen.route.name != "image" {
+            let anchor = self.scene.thumbnail_bounds(
+                engine,
+                s(&route.params["url"]),
+                Rect::from_wh(self.w, self.h),
+                self.mouse,
+            );
+            self.scene.viewer.open(anchor, changes_view);
+        }
         self.return_page = None;
         let mut new = Screen::new(route);
         // Seed `profile` when opening a `space` relations drawer from the same
@@ -1424,7 +1435,7 @@ impl App {
             self.set_fullscreen(false);
             return true;
         }
-        if self.discussion.thread.is_some() {
+        if self.screen.route.name != "image" && self.discussion.thread.is_some() {
             self.thread_back();
             return true;
         }
@@ -1432,6 +1443,15 @@ impl App {
             return false;
         };
         let changes_view = self.begin_change(&prev.route);
+        if self.screen.route.name == "image" {
+            let anchor = self.scene.thumbnail_bounds(
+                engine,
+                s(&self.screen.route.params["url"]),
+                Rect::from_wh(self.w, self.h),
+                self.mouse,
+            );
+            self.scene.viewer.close(anchor, changes_view);
+        }
         if !changes_view || prev.stale || prev.route.name != "home" {
             self.return_page = None;
         }
@@ -1829,6 +1849,17 @@ impl App {
                         let mut pos = self.scene.offsets();
                         pos.remove("watch.read.comments");
                         self.offsets = Some(pos);
+                    }
+                    if v.get("watchQueue").is_some() {
+                        if v["watchQueue"] == "season"
+                            && let Some(params) = self.screen.route.params.as_object_mut()
+                        {
+                            params.remove("watchSection");
+                        }
+                        self.scene.watch.inline_episode.reset();
+                    }
+                    if v.get("drawerQueueTab").is_some() {
+                        self.scene.watch.drawer_episode.reset();
                     }
                     let comments = v.get("commentSort").is_some()
                         || v.get("commentOffset").is_some()

@@ -345,7 +345,15 @@ pub fn fade_mask(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, solid_h: f32, fade_h: 
     });
 }
 
-pub fn render(ui: &mut Ui<'_>, content_x: f32) {
+/// The scrolling lane and its fixed header are siblings on the same page
+/// layer. They share the shell's transform, opacity and outgoing capture.
+pub(crate) fn page_scaffold(
+    ui: &mut Ui<'_>,
+    content_x: f32,
+    height: f32,
+    body: impl FnOnce(&mut Ui<'_>) -> f32,
+) {
+    ui.scroll("page", 0., 0., ui.w, height, body);
     let top = inset(ui.settings, "safeAreaInsetTop");
     let bar_h = metrics(ui.w, ui.h, ui.route, ui.settings).0;
     let stage = matches!(ui.route.name, "player" | "detail")
@@ -382,6 +390,10 @@ pub fn render(ui: &mut Ui<'_>, content_x: f32) {
         fade_mask(ui, 0., 0., ui.w, (top - fade).max(0.), fade, ui.p.bg);
         ui.hit(0., 0., ui.w, top, Action::None);
     }
+}
+
+pub fn render_session(ui: &mut Ui<'_>) {
+    let top = inset(ui.settings, "safeAreaInsetTop");
     let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;
     ui.scene.sync_session_banner(expired);
     if primary(ui.route) && (expired || ui.scene.session_banner_visible()) {

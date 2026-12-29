@@ -273,6 +273,23 @@ fn videos() -> Vec<VideoSummary> {
         .collect()
 }
 
+fn fixture_pictures() -> Vec<miaobb_native_core::domain::catalog::DynamicImage> {
+    [(900, 1600), (1440, 960), (1000, 1000)]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(i, (width, height))| miaobb_native_core::domain::catalog::DynamicImage {
+                url: format!(
+                    "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-{}.jpg",
+                    i + 1
+                ),
+                width,
+                height,
+            },
+        )
+        .collect()
+}
+
 fn fixture_comment(rpid: u64, root: u64, message: &str, is_pinned: bool) -> CommentItem {
     CommentItem {
         rpid,
@@ -286,7 +303,11 @@ fn fixture_comment(rpid: u64, root: u64, message: &str, is_pinned: bool) -> Comm
         is_pinned,
         message: message.into(),
         emotes: Vec::new(),
-        pictures: Vec::new(),
+        pictures: if rpid == 900_002 {
+            fixture_pictures()
+        } else {
+            Vec::new()
+        },
         mentions: BTreeMap::new(),
         like_count: 42,
         liked: false,
@@ -1751,7 +1772,7 @@ impl SourceAdapter for FixtureSource {
             url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
             size: 1,
         }];
-        item.pictures = vec!["https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg".into()];
+        item.pictures = fixture_pictures();
         Ok(CommentsPage {
             aid: oid,
             oid_str: oid.to_string(),

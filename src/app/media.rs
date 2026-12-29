@@ -754,6 +754,13 @@ impl App {
                     Ok(())
                 });
                 self.drawer_parent = None;
+                if tab == "queue" {
+                    self.scene.watch.drawer_episode.reset();
+                    if let Some(p) = self.screen.route.params.as_object_mut() {
+                        p.remove("drawerSeason");
+                        p.remove("drawerQuery");
+                    }
+                }
                 self.modal = Some(Modal::Drawer(tab.into()));
                 if matches!(tab, "plugins" | "scenes" | "audioScenes") {
                     self.audio_scene("audioScenes.list", json!({}))

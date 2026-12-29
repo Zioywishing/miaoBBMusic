@@ -81,7 +81,9 @@ impl fmt::Debug for AvifDecoder {
 }
 
 /// Resolution result returned synchronously by [`Images::request_progressive`].
+#[derive(Clone)]
 pub struct ResolvedImage {
+    pub tier: ImageTier,
     pub image: sk::Image,
     pub stage: ImageStage,
 }
@@ -228,7 +230,7 @@ const TIERS_DESC: [ImageTier; 5] = [
 
 pub struct Images {
     // Shared raster handles retained across a single remount window.
-    remount: HashMap<AssetKey, (ImageStage, sk::Image)>,
+    remount: HashMap<AssetKey, ResolvedImage>,
     runtime: Handle,
     wake: crate::wakeup::WakeupHub,
     client: reqwest::Client,
@@ -420,7 +422,7 @@ impl Images {
         if evicted != 0 {
             self.keys.retain(|_, key| self.cache.peek(key).is_some());
         }
-        self.remount.retain(|_, (_, img)| !img.is_texture_backed());
+        self.remount.retain(|_, hit| !hit.image.is_texture_backed());
         evicted
     }
 
@@ -449,9 +451,16 @@ impl Images {
                 let replace = self
                     .remount
                     .get(&asset)
-                    .is_none_or(|(old_stage, _)| item.stage > *old_stage);
+                    .is_none_or(|old| (item.tier, item.stage) > (old.tier, old.stage));
                 if replace {
-                    self.remount.insert(asset, (item.stage, image.clone()));
+                    self.remount.insert(
+                        asset,
+                        ResolvedImage {
+                            tier: item.tier,
+                            stage: item.stage,
+                            image: image.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -486,7 +495,11 @@ impl Images {
         (AssetKey::Local(source), None)
     }
 
-    fn lookup_cached_at_or_above(&mut self, asset: &AssetKey, min_tier: ImageTier) -> Option<sk::Image> {
+    fn lookup_cached_at_or_above(
+        &mut self,
+        asset: &AssetKey,
+        min_tier: ImageTier,
+    ) -> Option<(ImageTier, sk::Image)> {
         for tier in TIERS_DESC {
             if tier < min_tier {
                 break;
@@ -498,13 +511,17 @@ impl Images {
             if let Some(cache_key) = self.keys.get(&vkey).copied()
                 && let Some(image) = self.cache.get(&cache_key)
             {
-                return Some(image);
+                return Some((tier, image));
             }
         }
         None
     }
 
-    fn lookup_cached_below(&mut self, asset: &AssetKey, target_tier: ImageTier) -> Option<sk::Image> {
+    fn lookup_cached_below(
+        &mut self,
+        asset: &AssetKey,
+        target_tier: ImageTier,
+    ) -> Option<(ImageTier, sk::Image)> {
         for tier in TIERS_DESC {
             if tier >= target_tier {
                 continue;
@@ -516,7 +533,7 @@ impl Images {
             if let Some(cache_key) = self.keys.get(&vkey).copied()
                 && let Some(image) = self.cache.get(&cache_key)
             {
-                return Some(image);
+                return Some((tier, image));
             }
         }
         None
@@ -587,6 +604,7 @@ impl Images {
         {
             self.fixture_covers.rotate_left(1);
             return Some(ResolvedImage {
+                tier: target_tier,
                 image,
                 stage: ImageStage::Full,
             });
@@ -608,20 +626,23 @@ impl Images {
         }
 
         // 1. Check in-memory cache for >= target_tier (instant Full hit).
-        if let Some(image) = self.lookup_cached_at_or_above(&asset, target_tier) {
+        if let Some((tier, image)) = self.lookup_cached_at_or_above(&asset, target_tier) {
             return Some(ResolvedImage {
+                tier,
                 image,
                 stage: ImageStage::Full,
             });
         }
 
-        // 2. Check single-remount retention (Full hit prevents flash on relayout/scroll).
-        if let Some((retained_stage, image)) = self.remount.get(&asset)
-            && retained_stage.is_full()
+        // Full is relative to the old node's request. A complete thumbnail is
+        // still only a preview when the very same asset enters the viewer.
+        if let Some(hit) = self.remount.get(&asset)
+            && hit.tier >= target_tier
+            && hit.stage != ImageStage::ThumbHash
         {
             return Some(ResolvedImage {
-                image: image.clone(),
                 stage: ImageStage::Full,
+                ..hit.clone()
             });
         }
 
@@ -664,6 +685,7 @@ impl Images {
             };
             self.insert(vkey, image.clone()).ok()?;
             return Some(ResolvedImage {
+                tier: target_tier,
                 image,
                 stage: ImageStage::Full,
             });
@@ -672,22 +694,25 @@ impl Images {
         // 3. Look for a cross-page lower-tier relay, remount preview, or T0 ThumbHash.
         let mut best_preview: Option<ResolvedImage> = None;
         if policy.progressive {
-            if let Some(lower) = self.lookup_cached_below(&asset, target_tier) {
-                best_preview = Some(ResolvedImage {
-                    image: lower,
-                    stage: ImageStage::Lqip,
-                });
-            } else if let Some((retained_stage, image)) = self.remount.get(&asset)
-                && retained_stage.has_visual()
+            let cached = self.lookup_cached_below(&asset, target_tier);
+            if let Some(hit) = self.remount.get(&asset)
+                && cached.as_ref().is_none_or(|(tier, _)| *tier < hit.tier)
             {
                 best_preview = Some(ResolvedImage {
-                    image: image.clone(),
-                    stage: *retained_stage,
+                    stage: hit.stage.min(ImageStage::Lqip),
+                    ..hit.clone()
+                });
+            } else if let Some((tier, image)) = cached {
+                best_preview = Some(ResolvedImage {
+                    tier,
+                    image,
+                    stage: ImageStage::Lqip,
                 });
             } else if let Some(url_hash) = asset.url_hash().map(str::to_owned)
                 && let Some(thumb) = self.get_or_decode_thumbhash(&url_hash)
             {
                 best_preview = Some(ResolvedImage {
+                    tier: ImageTier::Lqip,
                     image: thumb,
                     stage: ImageStage::ThumbHash,
                 });
@@ -967,6 +992,17 @@ impl Images {
         }
         self.next_id += 1;
         self.failed.insert(variant, self.next_id);
+    }
+
+    pub fn original_failed(&self, url: &str) -> bool {
+        let Some(source) = Source::parse(url, false) else {
+            return true;
+        };
+        let (asset, _) = self.resolve_asset(url, source);
+        self.failed.contains_key(&VariantKey {
+            asset,
+            tier: ImageTier::Original,
+        })
     }
 
     pub fn failed(&self, url: &str) -> bool {
@@ -1421,6 +1457,7 @@ mod tests {
             preview: None,
             w: 1.,
             h: 1.,
+            tier: ImageTier::Original,
             stage: ImageStage::Full,
             awaiting: false,
             card: None,
@@ -1727,6 +1764,130 @@ mod tests {
         });
         let decoded = decode_cover(fake_avif, 672, Some(&decoder))?;
         assert_eq!(decoded.dimensions(), sk::ISize::new(16, 9));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_keeps_preview_through_failure_and_releases_it_after_crossfade() -> Result<()> {
+        use lim_ui_core::{UiEngine, ViewportId};
+        let vp = ViewportId(0);
+        let mut engine = UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, vp)?;
+        let mut images = Images::new(Handle::current())?;
+        let url = "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef";
+        let asset = AssetKey::Local(Source::parse(url, false).unwrap());
+        let low = raster(120, 90);
+        let full = raster(800, 600);
+        let original = VariantKey {
+            asset: asset.clone(),
+            tier: ImageTier::Original,
+        };
+        images.insert(
+            VariantKey {
+                asset,
+                tier: ImageTier::Small,
+            },
+            low.clone(),
+        )?;
+        images.failed.insert(original.clone(), 1);
+        engine.set_viewport_size(vp, sk::Size::new(480., 640.), 1.)?;
+        let layer = scene.layer(&mut engine, scene.root, 480., 640.);
+        scene
+            .viewer
+            .mount(sk::Rect::from_wh(480., 640.), 0, 1, false);
+        let slide = scene.viewer.slide([800., 600.], 0);
+        crate::ui::mount_viewer_image(
+            &mut engine,
+            &mut scene,
+            layer,
+            url,
+            480.,
+            640.,
+            ImageRole::Viewer,
+            move |slot| slide.geometry(slot),
+        )
+        .unwrap();
+        let (slot, alpha, underlay) = {
+            let i = &scene.images[0];
+            (i.slot, i.alpha, i.fade.underlay.unwrap())
+        };
+        assert!(scene.visible_images(&mut engine, &mut images, 480., 640., 1.)?);
+        assert!(images.original_failed(url));
+        assert_eq!(
+            engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
+            low.unique_id()
+        );
+        assert_eq!(*engine.get_slot(alpha)?, 1.);
+        images.retry_failed();
+        images.insert(original, full.clone())?;
+        assert!(scene.visible_images(&mut engine, &mut images, 480., 640., 1.)?);
+        assert_eq!(
+            engine.get_slot(underlay)?.as_ref().unwrap().unique_id(),
+            low.unique_id()
+        );
+        assert_eq!(
+            engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
+            full.unique_id()
+        );
+        assert_eq!(*engine.get_slot(alpha)?, 0.);
+        let start = crate::motion::now();
+        for frame in 0..=12 {
+            scene.animate_images(
+                &mut engine,
+                start + std::time::Duration::from_millis(16 * frame),
+            );
+            if frame == 5 {
+                let a = *engine.get_slot(alpha)?;
+                assert!(a > 0. && a < 1.);
+                assert!(engine.get_slot(underlay)?.is_some());
+            }
+        }
+        assert_eq!(*engine.get_slot(alpha)?, 1.);
+        assert!(engine.get_slot(underlay)?.is_none());
+        scene.teardown(&mut engine)
+    }
+
+    #[tokio::test]
+    async fn complete_remounted_thumbnail_still_fetches_original() -> Result<()> {
+        let mut images = Images::new(Handle::current())?;
+        let url = "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef";
+        let asset = AssetKey::Local(Source::parse(url, false).unwrap());
+        images.remount.insert(
+            asset.clone(),
+            ResolvedImage {
+                image: raster(120, 90),
+                tier: ImageTier::Small,
+                stage: ImageStage::Full,
+            },
+        );
+        let preview = images
+            .request_progressive(
+                url,
+                ImageRole::Viewer,
+                ImageTier::Original,
+                ImageStage::Empty,
+            )
+            .unwrap();
+        assert_eq!(preview.stage, ImageStage::Lqip);
+        assert_eq!(preview.tier, ImageTier::Small);
+        assert!(images.active.values().any(|job| job.variant
+            == VariantKey {
+                asset: asset.clone(),
+                tier: ImageTier::Original
+            }));
+        let original = raster(800, 600);
+        images.insert(
+            VariantKey {
+                asset,
+                tier: ImageTier::Original,
+            },
+            original.clone(),
+        )?;
+        let full = images
+            .request_progressive(url, ImageRole::Viewer, ImageTier::Original, preview.stage)
+            .unwrap();
+        assert_eq!(full.stage, ImageStage::Full);
+        assert_eq!(full.image.unique_id(), original.unique_id());
         Ok(())
     }
 

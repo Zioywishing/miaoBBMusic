@@ -525,7 +525,7 @@ pub(crate) fn soften_image_with_context(
     f.clear(Color::TRANSPARENT);
     let mut paint = Paint::default();
     paint.set_image_filter(sk::image_filters::blur(
-        (11. * scale, 11. * scale),
+        (4. * scale, 4. * scale),
         TileMode::Clamp,
         None,
         None,
@@ -542,7 +542,7 @@ pub(crate) fn soften_image_with_context(
     dest.draw_rect(bounds, &base);
     dest.scale((1. / scale, 1. / scale));
     let mut overlay = Paint::default();
-    overlay.set_alpha(102);
+    overlay.set_alpha_f(0.70);
     dest.draw_image_with_sampling_options(
         filtered.image_snapshot(),
         (0., 0.),
@@ -600,16 +600,14 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         // Backdrop samples the real blurred background instead of an empty
         // offscreen layer, while still fading and scaling in lockstep.
         crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
-            crate::glass::plate(
+            crate::components::glass_icon_button(
                 ui,
                 trailing,
-                [0.; 4],
+                "close",
                 !ui.p.dark,
                 Some(ui.scene.search_chrome_alpha),
+                cancel,
             );
-            crate::controls::layer(ui, None, Some(ui.scene.search_chrome_alpha), true, |ui| {
-                crate::components::icon_button(ui, trailing, "close", 20., ui.p.ink, cancel);
-            });
         });
     } else {
         crate::controls::layer(
@@ -1247,22 +1245,14 @@ pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
     let trailing = Rect::from_xywh(rect.right + 12., rect.top, field_h, field_h);
     let field_w = rect.width() + 12. + field_h;
     crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, false, |ui| {
-        crate::glass::plate(
+        crate::components::glass_icon_button(
             ui,
             trailing,
-            [0.; 4],
+            "close",
             !ui.p.dark,
             Some(ui.scene.search_chrome_alpha),
+            Action::None,
         );
-        crate::controls::layer(ui, None, Some(ui.scene.search_chrome_alpha), false, |ui| {
-            ui.icon(
-                "close",
-                trailing.center_x() - 10.,
-                trailing.center_y() - 10.,
-                20.,
-                ui.p.ink,
-            );
-        });
     });
     crate::controls::layer(
         ui,
@@ -2737,6 +2727,12 @@ mod tests {
                 None,
             );
             assert!(surf.read_pixels(&info, &mut px, 4, (32, 32)));
+            if !flat {
+                // Blend 70% of the source against an opaque themed base.
+                for (actual, expected) in px[..3].iter().zip([96u8, 120, 165]) {
+                    assert!(actual.abs_diff(expected) <= 1, "incorrect veil {px:?}");
+                }
+            }
             assert_eq!(
                 px[3], 255,
                 "softened backdrop (flat={flat}) must be fully opaque so live home never punches through"

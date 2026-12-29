@@ -3375,6 +3375,13 @@ fn check_paused_controls(b: &mut Bench) -> (sk::Rect, f32) {
     near(badge.center_x(), x + w / 2.);
     near(badge.center_y(), y + h / 2.);
 
+    for action in ["player.prev", "player.previous", "player.next"] {
+        assert!(
+            !b.app.scene.actions.values().any(|v| v == &run(action)),
+            "unexpected hit target {action}"
+        );
+    }
+
     // A square hit box alone can't detect a stretched glyph or playhead.
     // Isolate the white ink against the dark fixture, away from the glass rim.
     let pixels = b.host.read_presented_rgba().unwrap();
@@ -3708,4 +3715,365 @@ fn following_and_messages_pin_top_headers_while_scrolling() {
     assert!(!b.app.portrait_video());
     b.app.player.status.stream_info = json!({"videoWidth": 1080, "videoHeight": 1920});
     assert!(b.app.portrait_video());
+}
+
+#[test]
+fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_safe_area(&mut b.engine, 32., 0., 12., 0.);
+    b.settled();
+    for route in [
+        Route::root("settings"),
+        Route::new("settings", json!({"section":"appearance"})),
+    ] {
+        b.app.navigate(&mut b.engine, route, false);
+        b.draw();
+        let back = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&id, action)| (*action == Action::Back).then_some(id))
+            .unwrap();
+        let lane = b.app.scene.lanes["page"].node;
+        assert_eq!(
+            b.engine.parent(lane).unwrap(),
+            b.engine.parent(back).unwrap()
+        );
+        let start = b.app.scene.bounds(&mut b.engine, back).unwrap();
+        b.settled();
+        let back = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&id, action)| (*action == Action::Back).then_some(id))
+            .unwrap();
+        let end = b.app.scene.bounds(&mut b.engine, back).unwrap();
+        assert_eq!(start.top, end.top);
+        assert!(start.left > end.left, "{start:?} -> {end:?}");
+    }
+    assert!(b.app.back(&mut b.engine));
+    b.draw();
+    assert!(b.app.outgoing.is_some());
+    b.settled();
+    assert!(b.app.screen.route.params["section"].is_null());
+}
+
+#[test]
+fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    let id = b
+        .app
+        .scene
+        .order
+        .iter()
+        .find(|id| b.app.scene.context_actions.contains_key(id))
+        .copied()
+        .unwrap();
+    let pt = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("ui.tile", _)))
+    );
+    b.app.pointer_down(&mut b.engine, pt.x, pt.y);
+    b.app.pointer_move(&mut b.engine, pt.x, pt.y - 20.);
+    b.app
+        .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
+    assert!(b.app.modal.is_none());
+    b.app.pointer_cancel(&mut b.engine);
+    b.app.pointer_down(&mut b.engine, pt.x, pt.y);
+    b.app
+        .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
+    b.app.pointer_up(&mut b.engine, pt.x, pt.y);
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert_eq!(b.app.screen.route.name, "home");
+}
+
+#[test]
+fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() {
+    use crate::image_view::ImageRole;
+    use lim_input::{
+        PointerData, PointerKind, PointerNormalizer,
+        PointerPhase::{Cancel, Down, Move, Up},
+        pointer_buttons,
+    };
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.);
+    b.settled();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "detail",
+            json!({"videoId":"BV1FIXTURE001","watchSide":"comments"}),
+        ),
+        false,
+    );
+    b.settled();
+    let thumbs: Vec<_> = b
+        .app
+        .scene
+        .images
+        .iter()
+        .filter(|i| i.role == ImageRole::Thumbnail)
+        .map(|i| (i.node, i.w, i.h))
+        .collect();
+    assert!(thumbs.len() >= 3, "missing pictures: {thumbs:?}");
+    for ((_, w, h), expected) in thumbs.iter().zip([56., 126., 84.]) {
+        assert_eq!((*w, *h), (expected, 84.));
+    }
+    let origin = b.app.scene.bounds(&mut b.engine, thumbs[0].0).unwrap();
+    let before = b.app.scene.offsets()["watch-side-comments"];
+    let mut events = PointerNormalizer::new();
+    let mut time = 0;
+    let mut touch = |b: &mut Bench, id, phase, x, y| {
+        time += 20_000_000;
+        let buttons = if matches!(phase, Down | Move) {
+            pointer_buttons::PRIMARY
+        } else {
+            0
+        };
+        let mut data = Vec::new();
+        events
+            .push(
+                lim_input::InputViewToken::new(0, 1),
+                1.,
+                PointerData::new(time, 2, id, PointerKind::Touch, phase, [x, y], buttons),
+                &mut data,
+            )
+            .unwrap();
+        for ev in data {
+            b.app.handle_pointer_event(&mut b.engine, ev);
+        }
+    };
+    for phase in [Down, Up] {
+        touch(
+            &mut b,
+            0,
+            phase,
+            origin.center_x() as f64,
+            origin.center_y() as f64,
+        );
+    }
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "image", "{origin:?}");
+    assert!(b.app.scene.viewer.anchored());
+    assert_eq!(
+        b.app.screen.route.params["images"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(b.app.screen.route.params["imageMeta"][0]["height"], 1600);
+    assert_eq!(
+        b.app
+            .scene
+            .images
+            .iter()
+            .filter(|i| i.role == ImageRole::Viewer)
+            .count(),
+        1
+    );
+    let nodes = b.app.scene.images.len();
+    // Begin paging. Add a finger, zoom, then continue panning after one lift.
+    touch(&mut b, 0, Down, 540., 350.);
+    touch(&mut b, 0, Move, 450., 350.);
+    touch(&mut b, 1, Down, 650., 350.);
+    touch(&mut b, 1, Move, 1000., 350.);
+    touch(&mut b, 1, Up, 1000., 350.);
+    touch(&mut b, 0, Move, 210., 360.);
+    touch(&mut b, 0, Up, 210., 360.);
+    b.draw();
+    assert!((b.app.scene.viewer.zoom() - 2.75).abs() < 0.01);
+    assert_eq!(b.app.screen.route.params["index"], 0);
+    assert_eq!(b.app.scene.images.len(), nodes);
+    let double =
+        |b: &mut Bench,
+         touch: &mut dyn FnMut(&mut Bench, u64, lim_input::PointerPhase, f64, f64)| {
+            for _ in 0..2 {
+                touch(b, 0, Down, 570., 350.);
+                touch(b, 0, Up, 570., 350.);
+            }
+            b.draw();
+        };
+    double(&mut b, &mut touch);
+    assert_eq!(b.app.scene.viewer.zoom(), 1.);
+    double(&mut b, &mut touch);
+    assert_eq!(b.app.scene.viewer.zoom(), 2.);
+    // Pinch back to fit. A long horizontal move on the remaining finger
+    // is still part of the pinch and must not flip a page.
+    touch(&mut b, 0, Down, 420., 350.);
+    touch(&mut b, 1, Down, 760., 350.);
+    touch(&mut b, 1, Move, 510., 350.);
+    touch(&mut b, 1, Up, 510., 350.);
+    touch(&mut b, 0, Move, 140., 350.);
+    touch(&mut b, 0, Up, 140., 350.);
+    assert_eq!(b.app.scene.viewer.zoom(), 1.);
+    assert_eq!(b.app.screen.route.params["index"], 0);
+    for (start, end, phase, expected) in [
+        (700., 300., Cancel, 0),
+        (1120., 710., Up, 0),
+        (700., 300., Up, 1),
+        (310., 650., Up, 0),
+    ] {
+        touch(&mut b, 0, Down, start, 350.);
+        touch(&mut b, 0, Move, end, 350.);
+        touch(&mut b, 0, phase, end, 350.);
+        b.settled();
+        assert_eq!(b.app.screen.route.params["index"], expected);
+        assert!(!b.app.scene.viewer.tracking());
+    }
+    for phase in [Down, Up] {
+        touch(&mut b, 0, phase, 110., 320.);
+    }
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "detail");
+    assert_eq!(b.app.scene.offsets()["watch-side-comments"], before);
+}
+
+#[test]
+fn episode_auto_reveal_in_a_long_queue_yields_to_manual_scrolling() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.);
+    b.settled();
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::new(
+        "detail",
+        json!({"videoId":"BV1test","watchSide":"queue"}),
+    ));
+    b.app.screen.stale = false;
+    b.app
+        .screen
+        .edit()
+        .blocks
+        .push(Block::Hero(crate::model::Card {
+            title: "分P选集".into(),
+            meta: String::new(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::None,
+        }));
+    let parts = (1..=92)
+        .map(|i| json!({"id":i.to_string(),"title":format!("第{i}集")}))
+        .collect::<Vec<_>>();
+    b.app.screen.edit().extra = json!({"partId":"72","videoId":"BV1test","detail":{"bvid":"BV1test","aid":42,"parts":parts},"supplemented":true});
+    b.app.offsets = Some(Default::default());
+    b.app.invalidate();
+    b.draw();
+    const ID: &str = "watch-side-queue";
+    let active = |b: &mut Bench, id: &str| {
+        let node = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&node, action)| {
+                matches!(action,Action::Replace(r) if r.params["partId"]==id).then_some(node)
+            })
+            .unwrap_or_else(|| panic!("no part {id}, lanes: {:?}", b.app.scene.offsets()));
+        let rect = b.app.scene.bounds(&mut b.engine, node).unwrap();
+        assert!(rect.top >= 52. && rect.bottom <= 711., "{rect:?}");
+    };
+    active(&mut b, "72");
+    assert!(b.app.scene.lanes[ID].state.offset()[1] > 2000.);
+    b.app.scene.scroll(&mut b.engine, ID, |s| {
+        s.jump_to([0., 350.])?;
+        Ok(())
+    });
+    b.app.invalidate();
+    b.draw();
+    assert_eq!(b.app.scene.lanes[ID].state.offset()[1], 350.);
+    b.app.screen.edit().extra["partId"] = json!("92");
+    b.app.invalidate();
+    b.draw();
+    active(&mut b, "92");
+
+    // Fullscreen uses a separate drawer with its own measured lane.
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1test".into(),
+        part_id: "92".into(),
+        title: "选集".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.media.fullscreen = true;
+    b.app.dispatch(&mut b.engine, run("player.queue"));
+    b.draw();
+    let drawer = &b.app.scene.lanes["drawer"].state;
+    assert!(drawer.offset()[1] > 2000.);
+    let row = b
+        .app
+        .scene
+        .actions
+        .iter()
+        .find_map(|(&node, a)| {
+            matches!(a,Action::Play{part_id,..} if part_id=="92").then_some(node)
+        })
+        .unwrap();
+    let rect = b.app.scene.bounds(&mut b.engine, row).unwrap();
+    assert!(rect.top >= 0. && rect.bottom <= 711., "{rect:?}");
+}
+
+#[test]
+fn thread_gallery_reverses_midflight_and_keeps_the_reply_open() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "detail",
+            json!({"videoId":"BV1FIXTURE001","watchSide":"comments"}),
+        ),
+        false,
+    );
+    b.settled();
+    let thread = b.app.scene.actions.values().find(|a| {
+        matches!(a, Action::Run("watch.thread",v) if v["original"]["pictures"][0].is_string())
+    }).unwrap().clone();
+    b.app.dispatch(&mut b.engine, thread);
+    b.settled();
+    assert!(b.app.scene.lanes.contains_key("watch-thread"));
+
+    b.app.set_reduced_motion(false);
+    b.settled();
+    let photo = b
+        .app
+        .scene
+        .actions
+        .values()
+        .find(|a| matches!(a,Action::Go(r) if r.name == "image" && r.params["index"] == 1))
+        .unwrap()
+        .clone();
+    b.app.dispatch(&mut b.engine, photo);
+    let t = Instant::now();
+    b.draw_at(t);
+    let alpha = b.app.scene.viewer.alpha;
+    assert!(b.app.scene.viewer.anchored());
+    assert_eq!(*b.engine.get_slot(alpha).unwrap(), 0.);
+    b.draw_at(t + Duration::from_millis(24));
+    let partial = *b.engine.get_slot(alpha).unwrap();
+    assert!(partial > 0. && partial < 1.);
+    assert!(b.app.back(&mut b.engine));
+    b.draw_at(t + Duration::from_millis(32));
+    assert_eq!(*b.engine.get_slot(alpha).unwrap(), partial);
+    assert!(b.app.leaving_dialog.is_some());
+    b.settled();
+    assert_eq!(*b.engine.get_slot(alpha).unwrap(), 0.);
+    assert!(b.app.leaving_dialog.is_none());
+    assert_eq!(b.app.screen.route.name, "detail");
+    assert!(b.app.scene.lanes.contains_key("watch-thread"));
+    assert!(b.app.discussion.thread.is_some());
 }

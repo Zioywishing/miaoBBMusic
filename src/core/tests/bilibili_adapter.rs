@@ -509,7 +509,7 @@ async fn fetches_comments_replies_and_posts_or_likes_with_csrf() {
                             "emote": {
                                 "[doge]": { "text": "[doge]", "url": "http://i0.hdslb.com/doge.png" }
                             },
-                            "pictures": [{ "img_src": "//i0.hdslb.com/pic1.webp" }]
+                            "pictures": [{ "img_src": "//i0.hdslb.com/pic1.webp", "img_width": "900", "img_height": 1600 }]
                         },
                         "reply_control": { "location": "IP属地：上海" },
                         "replies": null
@@ -618,7 +618,10 @@ async fn fetches_comments_replies_and_posts_or_likes_with_csrf() {
     assert!(pinned.liked);
     assert_eq!(pinned.emotes.len(), 1);
     assert_eq!(pinned.emotes[0].url, "https://i0.hdslb.com/doge.png");
-    assert_eq!(pinned.pictures, vec!["https://i0.hdslb.com/pic1.webp"]);
+    assert_eq!(pinned.pictures.len(), 1);
+    let picture = &pinned.pictures[0];
+    assert_eq!(picture.url, "https://i0.hdslb.com/pic1.webp");
+    assert_eq!((picture.width, picture.height), (900, 1600));
     assert_eq!(pinned.location.as_deref(), Some("IP属地：上海"));
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].replies_preview.len(), 1);

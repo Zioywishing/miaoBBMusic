@@ -605,6 +605,12 @@ impl App {
                     .tabs
                     .start(engine, self.reduced, at("from"), at("to"));
                 let name = s(&v["tab"]);
+                if name == "queue"
+                    && let Some(params) = self.screen.route.params.as_object_mut()
+                {
+                    params.remove("watchSection");
+                    self.scene.watch.inline_episode.reset();
+                }
                 merge(
                     &mut self.screen.route.params,
                     json!({"watchSide":name,"watchMobile":name}),

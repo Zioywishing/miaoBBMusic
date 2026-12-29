@@ -19,6 +19,7 @@ mod components;
 mod controls;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
+mod gallery;
 mod glass;
 mod library_ui;
 mod me;

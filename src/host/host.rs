@@ -4068,12 +4068,16 @@ impl NativeHost {
                 (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url, "size": size }))
             })
             .collect();
-        let pictures: Vec<String> = item
+        // Preserve the URL list RPC contract. Only emit parallel sizes for
+        // successfully proxied entries, in the very same order.
+        let (pictures, picture_meta): (Vec<_>, Vec<_>) = item
             .pictures
             .iter()
-            .map(|pic| self.proxy_image(pic))
-            .filter(|url| !url.is_empty())
-            .collect();
+            .filter_map(|pic| {
+                let url = self.proxy_image(&pic.url);
+                (!url.is_empty()).then(|| (url, json!({"width":pic.width,"height":pic.height})))
+            })
+            .unzip();
         let replies_preview: Vec<Value> = item
             .replies_preview
             .iter()
@@ -4100,6 +4104,9 @@ impl NativeHost {
             "location": item.location,
             "repliesPreview": replies_preview,
         });
+        if !picture_meta.is_empty() {
+            dto["pictureMeta"] = Value::Array(picture_meta);
+        }
         if !item.mentions.is_empty()
             && let Some(obj) = dto.as_object_mut()
         {

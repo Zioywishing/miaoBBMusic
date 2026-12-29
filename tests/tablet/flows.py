@@ -1,6 +1,6 @@
 """Interaction groups for the tablet acceptance suite. No route injection."""
 import time
-from probe import (check, describe, hits, key, point, read, send, swipe, tap, text, wait)
+from probe import (check, describe, hits, hold_tile, key, point, read, send, swipe, tap, text, wait)
 from suite import nav, play_paused, ready_sec
 
 
@@ -19,7 +19,7 @@ def browse():
         check("home-fling-up", pred=lambda v: offset(v) > 0 and v["bound"] >= 4)
         swipe(1520, 590, 1520, 1400)
         check("home-fling-return", pred=lambda v: offset(v) < .5 and v["bound"] >= 4)
-    tap("ui.tile")
+    hold_tile()
     check("home-menu", modal="menu", has="queue.insertNext", shot=True)
     key("DPAD_DOWN")
     check("menu-key-focus", pred=lambda s: s["focus"] and s["focus"][0] == "queue.insertNext")

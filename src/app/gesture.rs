@@ -1,6 +1,6 @@
 //! One LIM arena per primary contact. App owns hit testing, scroll physics and
 //! playback actions; only recognizer events can start or complete a gesture.
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) use lim_gestures::DragAxis as Axis;
 use lim_gestures::{
@@ -36,11 +36,11 @@ struct Contact {
 }
 
 impl Gesture {
-    pub(super) fn down(x: f32, y: f32, now: Instant, video: bool) -> Self {
+    pub(super) fn down(x: f32, y: f32, now: Instant, allow_hold: bool) -> Self {
         let mut arena = GestureArenaManager::new();
         let tap = TapRecognizer::new(arena.register_recognizer(), TapConfig { max_slop: SLOP })
             .expect("valid tap slop");
-        let hold = video.then(|| {
+        let hold = allow_hold.then(|| {
             LongPressRecognizer::new(
                 arena.register_recognizer(),
                 LongPressConfig {
@@ -48,7 +48,7 @@ impl Gesture {
                     ..Default::default()
                 },
             )
-            .expect("valid video hold configuration")
+            .expect("valid hold configuration")
         });
         // LIM drag uses >= while tap allows the exact slop boundary.
         let slop = SLOP.next_up();
@@ -98,7 +98,13 @@ impl Gesture {
         self.axis()
     }
 
-    /// Called by the existing input clock only when video boost is eligible.
+    pub(super) fn hold_deadline(&self) -> Option<Instant> {
+        let contact = self.0.as_ref()?;
+        contact.hold.as_ref()?.is_pending().then(|| {
+            contact.start + Duration::from_nanos(LongPressConfig::default().hold_duration_ns)
+        })
+    }
+
     pub(super) fn tick(&mut self, now: Instant) -> bool {
         let Some(c) = &mut self.0 else { return false };
         let Some(hold) = &mut c.hold else {

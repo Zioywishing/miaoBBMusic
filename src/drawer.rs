@@ -451,6 +451,9 @@ pub fn render(
         drawer_extent = end + bottom;
         drawer_extent
     });
+    if section == "queue" {
+        ui.scene.reveal_episode(ui.engine, "drawer", 0.);
+    }
     if let Some((cue_idx, cue_y, cue_h)) = active_cue_scroll {
         let changed = LAST_DRAWER_CUE.with(|c| {
             let prev = c.get();
@@ -3024,10 +3027,10 @@ impl Drawer<'_> {
             "queue"
         } else if season_len > 0 {
             "season"
-        } else if !chapters.is_empty() {
-            "chapters"
         } else if parts.len() > 1 {
             "parts"
+        } else if !chapters.is_empty() {
+            "chapters"
         } else if queue_enabled {
             "queue"
         } else {
@@ -3333,6 +3336,9 @@ impl Drawer<'_> {
                         )),
                     )
                 };
+                if on && !chapter && query.is_empty() {
+                    ui.scene.watch.drawer_episode.mark((kind,&vid,&pid,i),y,h);
+                }
                 if on{panel(ui,b,10.,theme.soft,theme.strong);}
                 hit(ui,b,action);
                 let weight=if on{600}else{400};
@@ -3459,6 +3465,13 @@ impl Drawer<'_> {
                     }
                     f.row(61.6, |ui, b @ [x, y, w, h]| {
                         let on = extra["currentIndex"] == i;
+                        if on && !reorder {
+                            ui.scene.watch.drawer_episode.mark(
+                                ("queue", &extra["items"][i]["videoId"], i),
+                                y,
+                                h,
+                            );
+                        }
                         let size = if self.touch { 44. } else { 36. };
                         let row = &extra["items"][i];
                         let sub = if row.is_object() {

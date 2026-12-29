@@ -3,7 +3,7 @@
 //! the auto-fill calculation uses the width left by the navigation shell.
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde_json::{Value, json};
 use skia_safe::{
     Color, FontStyle, Paint, RRect, Rect,
@@ -49,7 +49,6 @@ fn coarse_pointer(ui: &Ui<'_>) -> bool {
 }
 
 // The narrow layout also enlarges the controls on fine-pointer windows.
-// Only the pointer type determines whether the menu is visible at rest.
 fn large_controls(ui: &Ui<'_>) -> bool {
     ui.w <= MOBILE || coarse_pointer(ui)
 }
@@ -116,15 +115,6 @@ impl TileBox {
             caption_w: w,
         }
     }
-
-    fn menu(&self, large: bool) -> Rect {
-        let right = self.caption_x + self.caption_w;
-        if large {
-            Rect::from_xywh(right - 36.0, self.caption_y - 10.0, 44.0, 44.0)
-        } else {
-            Rect::from_xywh(right - 26.0, self.caption_y - 4.0, 30.0, 30.0)
-        }
-    }
 }
 
 fn string(v: &Value) -> &str {
@@ -135,14 +125,14 @@ fn count_label(n: u64) -> String {
     let (divisor, unit) = match n {
         100_000_000.. => (100_000_000.0, "亿"),
         10_000.. => (10_000.0, "万"),
-        _ => return format!("{n}播放"),
+        _ => return n.to_string(),
     };
     // Vue keeps the fractional digit, including ".0". JS toFixed rounds
     // exact halves up, unlike Rust's ties-to-even decimal formatter.
     let value = n as f64 / divisor;
     let tenths = (value * 10.0).floor();
     let rounded = tenths as u64 + u64::from(value.mul_add(10.0, -tenths) >= 0.5);
-    format!("{}.{}{unit}播放", rounded / 10, rounded % 10)
+    format!("{}.{}{unit}", rounded / 10, rounded % 10)
 }
 
 fn duration_ms(badge: &str) -> u64 {
@@ -466,16 +456,30 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
         });
     }
     let badge = duration(card, item, ui.route.name == "search");
-    if !badge.is_empty() && w > 24.0 {
-        let style = numeric_style(11.0, 1.35, 550, Color::from_rgb(242, 243, 245));
+    let style = numeric_style(11., 1.35, 550, Color::WHITE);
+    let (dx, dy) = text_offset(cover);
+    let base = oy + h - if progress > 0. { 9. } else { 6. };
+    let mut free = w - 12.;
+    let shade = Color::from_argb(184, 14, 15, 18);
+    if !badge.is_empty() && free > 12. {
         let mut label = Label::new(ui, &badge, &style);
-        let bw = label.width.min(w - 24.0) + 12.0;
-        let bh = label.height + 4.0;
-        let bx = ox + w - 6.0 - bw;
-        let by = oy + h - if progress > 0.0 { 9.0 } else { 6.0 } - bh;
-        ui.rect(bx, by, bw, bh, 6.0, Color::from_argb(199, 14, 15, 18));
-        let (dx, dy) = text_offset(cover);
-        label.draw(ui, bx + 6.0 + dx, by + dy, bw - 12.0, bh);
+        let bw = (label.width + 12.).min(free);
+        let bh = label.height + 4.;
+        let bx = ox + w - 6. - bw;
+        ui.rect(bx, base - bh, bw, bh, 6., shade);
+        label.draw(ui, bx + 6. + dx, base - bh + dy, bw - 12., bh);
+        free -= bw + 4.;
+    }
+    if let Some(plays) = item["playCount"].as_u64()
+        && free > 30.
+    {
+        let mut label = Label::new(ui, &count_label(plays), &style);
+        let bw = (label.width + 23.).min(free);
+        let bh = label.height + 4.;
+        let bx = ox + 6.;
+        ui.rect(bx, base - bh, bw, bh, 6., shade);
+        ui.icon("play", bx + 4., base - (bh + 12.) * 0.5, 12., Color::WHITE);
+        label.draw(ui, bx + 17. + dx, base - bh + dy, bw - 23., bh);
     }
     let border = if ui.p.dark {
         Color::WHITE
@@ -486,134 +490,112 @@ fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
     ui.parent = saved_parent;
 }
 
+fn publication(item: &Value) -> Option<NaiveDate> {
+    let ts = ["pubdate", "pubTs"].iter().find_map(|key| {
+        let v = &item[*key];
+        v.as_i64()
+            .or_else(|| string(v).parse().ok())
+            .filter(|&n| n > 0)
+    })?;
+    let seconds = if ts >= 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    };
+    DateTime::from_timestamp(seconds, 0).map(|dt| dt.with_timezone(&Local).date_naive())
+}
+
+fn short_date(date: NaiveDate, year: i32) -> String {
+    date.format(if date.year() == year {
+        "%m-%d"
+    } else {
+        "%y-%m-%d"
+    })
+    .to_string()
+}
+
 struct Caption<'a> {
     author: &'a str,
-    published: Option<DateTime<Utc>>,
+    published: Option<NaiveDate>,
     mid: Option<u64>,
-    plays: Option<u64>,
-    meta: &'a str,
 }
 
 impl<'a> Caption<'a> {
     fn from_card(route: &Route, card: &'a Card, item: &'a Value) -> Self {
         let space = route.name == "space" && matches!(string(&route.params["tab"]), "" | "videos");
-        let following = route.name == "following";
-        let selected =
-            following && !route.params["hostMid"].is_null() && route.params["hostMid"] != 0;
-        let mut published = None;
+        let selected = route.name == "following"
+            && !route.params["hostMid"].is_null()
+            && route.params["hostMid"] != 0;
         let author = if !item.is_object() {
             card.meta.as_str()
-        } else if space {
-            let ts = item["pubdate"].as_i64().unwrap_or(0);
-            let seconds = if ts > 1_000_000_000_000 {
-                ts / 1000
-            } else {
-                ts
-            };
-            if seconds > 0 {
-                published = DateTime::from_timestamp(seconds, 0);
-            }
-            string(&item["pubdateLabel"])
-        } else if selected {
+        } else if space || selected {
             ""
         } else {
             string(&item["creator"])
         };
-        let mid = if space || selected {
-            None
-        } else {
-            item["authorId"]
-                .as_u64()
-                .or_else(|| string(&item["authorId"]).parse().ok())
-                .filter(|n| *n != 0)
-        };
-        let plays = item["playCount"].as_u64();
-        let meta = if following {
-            string(&item["pubTimeLabel"])
-        } else {
-            string(&item["metaLabel"])
-        };
+        let mid = item["authorId"]
+            .as_u64()
+            .or_else(|| string(&item["authorId"]).parse().ok())
+            .filter(|n| *n != 0);
         Self {
             author,
-            published,
+            published: publication(item),
             mid,
-            plays,
-            meta,
         }
     }
-
     fn height(&self, viewport: f32) -> f32 {
-        if self.author.is_empty()
-            && self.published.is_none()
-            && self.plays.is_none()
-            && self.meta.is_empty()
-        {
-            return 0.0;
+        if self.author.is_empty() && self.published.is_none() {
+            return 0.;
         }
-        let size = if viewport <= MOBILE { 12.0 } else { 13.0 };
-        layout_px(size * 1.4)
+        layout_px(if viewport <= MOBILE {
+            12. * 1.4
+        } else {
+            13. * 1.4
+        })
     }
-
     fn draw(
         &self,
         ui: &mut Ui<'_>,
         rect: Rect,
         (dx, dy): (f32, f32),
+        year: i32,
         controls: &mut Vec<(Rect, Action)>,
     ) {
         let (x, y, w, height) = (rect.left, rect.top, rect.width(), rect.height());
-        if w <= 0.0 || height <= 0.0 {
+        if w <= 0. || height <= 0. {
             return;
         }
-        let size = if ui.w <= MOBILE { 11.5 } else { 13.0 };
-        let date = self
-            .published
-            .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string());
-        let author = date.as_deref().unwrap_or(self.author);
-        let plays = self.plays.map(count_label);
-        let stat_style = numeric_style(size, 1.4, 400, muted(ui));
-        let stats = [plays.as_deref().unwrap_or(""), self.meta]
-            .map(|text| (!text.is_empty()).then(|| Label::new(ui, text, &stat_style)));
-        let mut dot = Label::new(ui, "·", &text_style(size, 1.4, 400, ui.p.tertiary));
-        let meta_gap = if ui.w <= MOBILE { 3. } else { META_GAP };
-        let separator = dot.width + 2.0 * meta_gap;
-        let mut cursor = x;
-        // Only the author flex item shrinks. Keep stats and separators at
-        // intrinsic width even when a long author has to be ellipsized.
-        if !author.is_empty() {
-            let reserved = stats
-                .iter()
-                .flatten()
-                .map(|s| separator + s.width)
-                .sum::<f32>();
-            let mut style = text_style(size, 1.4, 400, muted(ui));
-            let mut name = Label::new(ui, author, &style);
-            let aw = name.width.min((w - reserved).max(0.0));
-            if let Some(mid) = self.mid
-                && aw > 0.0
-            {
-                if !coarse_pointer(ui) && ui.hovered(x, y, aw, height) {
-                    style.set_color(ink(ui));
-                    style.set_decoration_type(TextDecoration::UNDERLINE);
-                    style.set_decoration_color(ink(ui));
-                    name = Label::new(ui, author, &style);
-                }
-                controls.push((
-                    Rect::from_xywh(x, y, aw, height),
-                    Action::Go(Route::new("space", json!({"mid":mid}))),
-                ));
-            }
-            name.draw(ui, x + dx, y + dy, aw, height);
-            cursor += aw;
+        let size = if ui.w <= MOBILE { 11.5 } else { 13. };
+        let mut available = w;
+        if let Some(date) = self.published {
+            let mut label = Label::new(
+                ui,
+                &short_date(date, year),
+                &numeric_style(size, 1.4, 400, muted(ui)),
+            );
+            let width = label.width.min(w);
+            label.draw(ui, rect.right - width + dx, y + dy, width, height);
+            available -= width + 6.;
         }
-        for mut stat in stats.into_iter().flatten() {
-            if cursor > x {
-                dot.draw(ui, cursor + meta_gap + dx, y + dy, dot.width, height);
-                cursor += separator;
-            }
-            stat.draw(ui, cursor + dx, y + dy, rect.right - cursor, height);
-            cursor += stat.width;
+        if self.author.is_empty() || available <= 0. {
+            return;
         }
+        let mut style = text_style(size, 1.4, 400, muted(ui));
+        let mut name = Label::new(ui, self.author, &style);
+        let aw = name.width.min(available);
+        if let Some(mid) = self.mid {
+            if !coarse_pointer(ui) && ui.hovered(x, y, aw, height) {
+                style.set_color(ink(ui));
+                style.set_decoration_type(TextDecoration::UNDERLINE);
+                style.set_decoration_color(ink(ui));
+                name = Label::new(ui, self.author, &style);
+            }
+            controls.push((
+                Rect::from_xywh(x, y, aw, height),
+                Action::Go(Route::new("space", json!({"mid":mid}))),
+            ));
+        }
+        name.draw(ui, x + dx, y + dy, aw, height);
     }
 }
 
@@ -655,7 +637,6 @@ struct Tile<'a> {
     card: &'a Card,
     params: &'a Value,
     cover: Rect,
-    menu: Option<Rect>,
     title: Wrapped<'a>,
     caption: Caption<'a>,
     meta: Rect,
@@ -671,8 +652,6 @@ impl<'a> Tile<'a> {
         };
         let item = &params["tile"];
         let (x, y, w) = (bounds.caption_x, bounds.caption_y, bounds.caption_w);
-        let menu = (w > 0.0 && !string(&params["videoId"]).is_empty())
-            .then(|| bounds.menu(large_controls(ui)));
         let title_w = w;
         let title = Wrapped::new(
             ui,
@@ -682,27 +661,10 @@ impl<'a> Tile<'a> {
             rank,
             false,
         );
-        // Negative menu margins leave a 26px minimum head on both input types.
-        let head = title
-            .rect
-            .height()
-            .max(if menu.is_some() { 26.0 } else { 0.0 });
         let caption = Caption::from_card(ui.route, card, item);
-        let meta_h = if w > 0.0 { caption.height(ui.w) } else { 0.0 };
-        let meta_y = y + head + if meta_h > 0.0 { CAPTION_GAP } else { 0.0 };
-        let meta = Rect::from_xywh(
-            x,
-            meta_y,
-            (w - menu.map_or(0.0, |r| if r.width() >= 44.0 { 34.0 } else { 30.0 })).max(1.),
-            meta_h,
-        );
-        // Preserve the pointer-sized menu geometry (44x44 touch, 30x30 desktop
-        // with 40x40 safe hit area via menu_hit) bounded inside the card's right edge.
-        let menu = menu.map(|rect| {
-            let size = rect.width();
-            let left = (x + w - size).max(x);
-            Rect::from_xywh(left, meta_y + meta_h * 0.5 - size * 0.5, size, size)
-        });
+        let meta_h = if w > 0. { caption.height(ui.w) } else { 0. };
+        let meta_y = title.rect.bottom + if meta_h > 0. { CAPTION_GAP } else { 0. };
+        let meta = Rect::from_xywh(x, meta_y, w, meta_h);
         let note = string(&item["editorialNote"]);
         let note = (w > 0.0 && rank.is_some() && !note.is_empty()).then(|| {
             let top = meta.bottom + CAPTION_GAP + layout_px(2.4);
@@ -712,7 +674,6 @@ impl<'a> Tile<'a> {
             card,
             params,
             cover: bounds.cover,
-            menu,
             title,
             caption,
             meta,
@@ -728,68 +689,20 @@ impl<'a> Tile<'a> {
         )
     }
 
-    fn draw(self, ui: &mut Ui<'_>, article: Rect, controls: &mut Vec<(Rect, Action)>) {
+    fn draw(self, ui: &mut Ui<'_>, article: Rect, year: i32, controls: &mut Vec<(Rect, Action)>) {
         draw_cover(ui, self.card, &self.params["tile"], self.cover);
         let offset = text_offset(article);
         self.title.draw(ui, offset);
-        self.caption.draw(ui, self.meta, offset, controls);
+        self.caption.draw(ui, self.meta, offset, year, controls);
         if let Some(note) = self.note {
             note.draw(ui, offset);
         }
-        if let Some(anchor) = self.menu {
-            draw_menu(ui, article, anchor);
-            controls.push((
-                menu_hit(anchor),
-                menu_action(self.card, self.params, anchor),
-            ));
-        }
         if !matches!(self.card.action, Action::None) {
-            ui.hit(
-                article.left,
-                article.top,
-                article.width(),
-                article.height(),
-                self.card.action.clone(),
-            );
+            let menu = (!string(&self.params["videoId"]).is_empty())
+                .then(|| menu_action(self.card, self.params, article));
+            ui.context_hit(article, self.card.action.clone(), menu);
         }
     }
-}
-
-fn menu_hit(anchor: Rect) -> Rect {
-    // The 30px version has a ::after hit area extending 5px on every side.
-    if anchor.width() < 44.0 {
-        anchor.with_outset((5.0, 5.0))
-    } else {
-        anchor
-    }
-}
-
-fn draw_menu(ui: &mut Ui<'_>, article: Rect, anchor: Rect) {
-    let hit = menu_hit(anchor);
-    let color = if coarse_pointer(ui) {
-        muted(ui).with_a(199)
-    } else if ui.hovered(hit.left, hit.top, hit.width(), hit.height()) {
-        ui.rect(
-            anchor.left,
-            anchor.top,
-            anchor.width(),
-            anchor.height(),
-            anchor.width() * 0.5,
-            ui.p.soft,
-        );
-        ink(ui)
-    } else if ui.hovered(article.left, article.top, article.width(), article.height()) {
-        muted(ui).with_a(217)
-    } else {
-        return;
-    };
-    ui.icon(
-        "more",
-        anchor.center_x() - 8.0,
-        anchor.center_y() - 8.0,
-        16.0,
-        color,
-    );
 }
 
 fn draw_grid<'a>(
@@ -799,6 +712,7 @@ fn draw_grid<'a>(
     y: f32,
     layout: Grid,
 ) -> f32 {
+    let year = Local::now().year();
     let mut rows = cards.enumerate().peekable();
     let mut controls = Vec::new();
     let mut row = Vec::with_capacity(layout.columns);
@@ -828,6 +742,7 @@ fn draw_grid<'a>(
             tile.draw(
                 ui,
                 Rect::from_xywh(left, top, width, bottom - top),
+                year,
                 &mut controls,
             );
         }
@@ -1450,21 +1365,19 @@ mod tests {
             assert_eq!(tile.cover, Rect::from_xywh(16., 16., 173., 97.3125));
             assert_eq!(tile.caption_x, 16.);
             assert_eq!(tile.caption_y, 121.3125);
-            assert_eq!(tile.menu(true), Rect::from_xywh(153., 111.3125, 44., 44.));
+            assert_eq!(tile.caption_w, 173.);
         }
     }
 
     #[test]
-    fn tablet_menu_geometry_and_text_origin_follow_distinct_rules() {
-        let tile = TileBox::new(1138.0, 32.0, 73.0, 256.5, false);
-        let large = tile.menu(true);
-        assert_eq!(large, Rect::from_xywh(252.5, 215.28125, 44.0, 44.0));
-        assert_eq!(menu_hit(large), large);
-        let fine = tile.menu(false);
-        assert_eq!(fine, Rect::from_xywh(262.5, 221.28125, 30.0, 30.0));
+    fn compact_publication_dates_and_fractional_text_origin() {
+        let date = NaiveDate::from_ymd_opt(2025, 1, 5).unwrap();
+        assert_eq!(short_date(date, 2025), "01-05");
+        assert_eq!(short_date(date, 2026), "25-01-05");
+        assert_eq!(publication(&json!({"pubdate":0})), None);
         assert_eq!(
-            menu_hit(fine),
-            Rect::from_xywh(257.5, 216.28125, 40.0, 40.0)
+            publication(&json!({"pubdate":1725171234000i64})),
+            publication(&json!({"pubTs":"1725171234"}))
         );
         let next = TileBox::new(1138.0, 304.5, 182.1875, 255.0, false);
         assert_eq!(text_offset(next.cover), (0.5, -0.1875));
@@ -1507,14 +1420,11 @@ mod tests {
         assert_eq!(empty, 0.0);
         assert_eq!(caption.mid, Some(10001));
         assert_eq!(caption.author, "音乐现场");
-        assert_eq!(
-            caption.plays.map(count_label).as_deref(),
-            Some("125.7万播放")
-        );
-        assert!(caption.meta.is_empty());
-        assert_eq!(count_label(10000), "1.0万播放");
-        assert_eq!(count_label(12500), "1.3万播放");
-        assert_eq!(count_label(100000000), "1.0亿播放");
+        assert!(caption.published.is_none());
+        assert_eq!(count_label(1257000), "125.7万");
+        assert_eq!(count_label(10000), "1.0万");
+        assert_eq!(count_label(12500), "1.3万");
+        assert_eq!(count_label(100000000), "1.0亿");
         assert_eq!(duration_ms(&card.badge), 3901000);
         assert_eq!(duration(&card, &params["tile"], true), "65:01");
         let anchor = Rect::from_xywh(340.0, 53.796875, 44.0, 44.0);

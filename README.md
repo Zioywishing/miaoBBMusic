@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/brand/miaobbmusic-test-icon.svg" width="96" alt="bilimili beta · 双瞳" />
+  <img src="assets/brand/miaobbmusic-app-icon.svg" width="96" alt="bilimili · 朝霞" />
 </p>
 
-<h1 align="center">MiaoBili · Beta</h1>
+<h1 align="center">MiaoBili</h1>
 
 <p align="center">
-  基于 <a href="https://github.com/Zioywishing/lim">LIM</a> <code>template/ts-signals</code> 的 Linux 与 Android 原生客户端（Beta 预览通道）<br />
-  <a href="https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest">下载最新 Beta APK</a> ·
-  <a href="https://github.com/Zioywishing/miaoBBMusic/tree/main">切换至正式版分支 main</a> ·
+  基于 <a href="https://github.com/Zioywishing/lim">LIM</a> <code>template/ts-signals</code> 的 Linux 与 Android 原生客户端<br />
+  <a href="https://github.com/Zioywishing/miaoBBMusic/releases">Releases 下载</a> ·
+  <a href="https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest">Beta 测试版</a> ·
   <a href="https://github.com/Zioywishing/lim">LIM 框架仓库</a> ·
   <a href="docs/ui-guidelines.md">UI 规范</a>
 </p>
@@ -18,15 +18,15 @@
 
 | 渠道 | 分支 | 应用名与图标 | 包名 | 签名与数据 | 下载 |
 | --- | --- | --- | --- | --- | --- |
-| **正式版** | [`main`](https://github.com/Zioywishing/miaoBBMusic/tree/main) | <img src="assets/brand/miaobbmusic-app-icon.svg" width="20" valign="middle" alt="bilimili" /> `bilimili` | `com.miaobili.lim` | 正式签名，数据独立 | [Releases](https://github.com/Zioywishing/miaoBBMusic/releases) |
-| **测试版（当前）** | [`beta`](https://github.com/Zioywishing/miaoBBMusic/tree/beta) | <img src="assets/brand/miaobbmusic-test-icon.svg" width="20" valign="middle" alt="bilimili beta" /> `bilimili beta` | `com.miaobili.lim.beta` | 独立 Beta 签名，与正式版共存隔离 | [beta-latest](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest) |
+| **正式版（当前）** | [`main`](https://github.com/Zioywishing/miaoBBMusic/tree/main) | <img src="assets/brand/miaobbmusic-app-icon.svg" width="20" valign="middle" alt="bilimili" /> `bilimili` | `com.miaobili.lim` | 正式签名，数据独立 | [Releases](https://github.com/Zioywishing/miaoBBMusic/releases) |
+| **Beta 测试版** | [`beta`](https://github.com/Zioywishing/miaoBBMusic/tree/beta) | <img src="assets/brand/miaobbmusic-test-icon.svg" width="20" valign="middle" alt="bilimili beta" /> `bilimili beta` | `com.miaobili.lim.beta` | 独立 Beta 签名，与正式版共存隔离 | [beta-latest](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest) |
 
-## 当前 Beta 预览特性
+## Android 播放与系统手势
 
-- **透明系统栏与 6 dp 顶部羽化**：非全屏页面保留透明状态栏与导航条（自适应深浅图标），内容滚入状态栏或固定顶栏下沿时通过紧致 6 dp 底色渐变平滑淡出；关注（动态）与消息页固定顶部导航。
-- **非全屏播放体验**：手机竖屏存在顶部安全区时与视频无缝纯黑融合（无安全区不额外加黑边）；非全屏播放态控制栏默认隐藏，点按显隐并在 2.4 s（直播 2.5 s）后自动淡出。
-- **四边系统手势防护**：状态栏下拉、底部导航上滑与左右侧滑返回按方向屏蔽向内滑动与边缘长按，不拦截靠边按钮点按，失焦或系统取消手势时自动回滚音量/亮度调节。
-- **横屏全屏锁屏与自动旋转**：横屏全屏左侧提供 44 × 44 dp 无边框半透明纯黑圆角方形锁屏按钮（竖屏不显示、静默切换无 Toast）；手机横屏视频支持随方向自动切全屏（带手动覆写锁与设置开关，竖屏视频不自动切横屏）。
+- **透明系统栏** 非全屏时，状态栏和导航栏保持透明，图标随背景切换深浅。内容滚入状态栏或固定顶栏下方时，在 6 dp 范围内渐隐。关注和消息页的顶部导航保持固定。
+- **非全屏播放** 手机竖屏时，顶部安全区与视频黑边连成一体。播放时默认隐藏控制栏，点按可切换显隐。控制栏在 2.4 秒后自动淡出，直播时为 2.5 秒。
+- **边缘手势** 从屏幕边缘下拉状态栏、上滑导航或侧滑返回时，播放器会避让系统手势，靠边的按钮仍可点按。手势被系统取消或窗口失焦时，音量和亮度恢复到手势开始前的值。
+- **锁屏与自动旋转** 横屏全屏时，左侧显示 44 × 44 dp 的锁屏按钮。手机播放横屏视频时可随设备方向自动切换全屏，也可手动切换或在设置中关闭自动旋转。竖屏视频不会自动转为横屏。
 
 ## 从源码运行
 
@@ -51,12 +51,12 @@
 
 离屏回归默认使用封面占位图。要检查图片加载和转场，把测试图放到 `artifacts/fixtures/fixture-cover.jpg`，再运行 `just headless artifacts/home.png --data-dir artifacts/fixtures`。也可以在同一数据目录下创建 `fixture-covers/`，按文件名顺序轮用前 16 张 JPEG 或 PNG。
 
-请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。
+请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。正式包与普通调试包使用相同包名，签名不同的设备请选用 `fixtures` 或 [`beta`](https://github.com/Zioywishing/miaoBBMusic/tree/beta) 渠道。
 
 ## CI/CD 自动构建与发布
 
-- [build.yml](.github/workflows/build.yml)：监听 `main` / `beta` 的 push 与 PR，执行 `just check`、`just headless` 和 ARM64 R8 打包；推送 `beta` 时自动完成独立 Beta 签名验签并滚动更新 [`beta-latest`](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest)。
-- [release.yml](.github/workflows/release.yml)：推送 `vX.Y.Z` 签发正式版 GitHub Release，推送 `vX.Y.Z-beta[.N]` 签发 Beta Prerelease，也支持 Actions 页手动触发。
+- [build.yml](.github/workflows/build.yml)：监听 `main` / `beta` 的 push 与 PR，执行 `just check`、`just headless` 与 ARM64 R8 打包（`main` 附带导出 MBX SDK，`beta` 推送自动签发滚动预发布 `beta-latest`）。
+- [release.yml](.github/workflows/release.yml)：推送 `vX.Y.Z` 自动签发正式版 GitHub Release，推送 `vX.Y.Z-beta[.N]` 自动签发 Beta Prerelease，也支持 Actions 页面手动触发。
 
 ## 代码分工
 

@@ -537,6 +537,34 @@ impl VodLayout {
         }
     }
 
+    // The row is measured once per mount. Disabled controls and their gaps
+    // collapse together, leaving the time label as the only flexible track.
+    fn row(&self, area: Rect, w: f32, pip: bool, next: bool, cc: bool, danmaku: bool) -> [Rect; 8] {
+        let d = self.button;
+        let gap = self.gap;
+        let track = |enabled: bool, width| Some(if enabled { width + gap } else { 0. });
+        let [play, _, next, _, time, _, volume, dm, cc, speed, end] = crate::components::row(
+            area,
+            [
+                Some(d),
+                Some(gap),
+                track(pip && next, d),
+                Some(if pip { 4. } else { 6.4 }),
+                None,
+                Some(gap),
+                track(
+                    !pip && w > 520.,
+                    volume_width(d, if w > 860. { 72. } else { 0. }),
+                ),
+                track(!pip && danmaku, d),
+                track(!pip && cc && w > 639., d),
+                track(!pip, d),
+                Some(d),
+            ],
+        );
+        [play, next, time, volume, dm, cc, speed, end]
+    }
+
     fn height(&self, pip: bool) -> f32 {
         // .timeline has a -4px bottom margin. Only PiP uses a grid gap.
         let gap = if pip { 1.6 } else { 0. };
@@ -1041,8 +1069,7 @@ impl Stage<'_> {
         let s = self.status;
         let p = self.props;
         let d = l.button;
-        let mut left = x + l.pad;
-        let mut right = x + w - l.pad;
+        let strip = Rect::from_xywh(x + l.pad, row, (w - 2. * l.pad).max(0.), d);
         let duration = s.duration_ms;
         let draft = p["scrubMs"]
             .as_u64()
@@ -1051,101 +1078,90 @@ impl Stage<'_> {
         let playhead = Playhead::new(s, draft);
         self.timeline(
             ui,
-            [left, top + l.top, right - left, l.timeline],
+            [strip.left, top + l.top, strip.width(), l.timeline],
             playhead,
             draft,
             reduced,
         );
-        let step = d + l.gap;
+        let [play, next, time, volume, dm, cc, speed, end] = l.row(
+            strip,
+            w,
+            self.pip,
+            p["canNext"] == true,
+            ui.settings["showSubtitles"] == true,
+            ui.settings["showDanmaku"] == true,
+        );
         let size = if self.pip { 16. } else { 18. };
-        if !self.pip && w > 860. && p["canPrev"] == true {
-            button(ui, [left, row, d, d], "prev", size, INK, run("player.prev"));
-            left += step;
-        }
+        let bounds = |r: Rect| [r.left, r.top, d, d];
         button(
             ui,
-            [left, row, d, d],
+            bounds(play),
             toggle_icon(s),
             size,
             INK,
             run("player.toggle"),
         );
-        left += step;
-        if (self.pip || w >= 360.) && p["canNext"] == true {
-            button(ui, [left, row, d, d], "next", size, INK, run("player.next"));
-            left += step;
+        if next.width() > 0. {
+            button(ui, bounds(next), "next", size, INK, run("player.next"));
         }
         self.motion.follow(
             ui,
             |[_, _, w, _]| (w, 0.),
             |ui| {
                 if self.pip {
-                    right -= d;
                     button(
                         ui,
-                        [right, row, d, d],
+                        bounds(end),
                         volume_icon(s.volume),
                         size,
                         INK,
                         run("player.volume"),
                     );
-                    left += 4.;
+                    return;
+                }
+                let expand = if self.fullscreen { "shrink" } else { "expand" };
+                button(ui, bounds(end), expand, size, INK, run("player.fullscreen"));
+                let rate = if (s.speed - 1.).abs() < 0.001 {
+                    "倍速".to_string()
                 } else {
-                    right -= d;
-                    let expand = if self.fullscreen { "shrink" } else { "expand" };
+                    format!("{}×", s.speed)
+                };
+                center(ui, bounds(speed), (&rate, 13., 550, INK));
+                ui.hit(speed.left, row, d, d, more("speed"));
+                if cc.width() > 0. {
+                    let active = p["subtitleActive"] == true;
                     button(
                         ui,
-                        [right, row, d, d],
-                        expand,
+                        bounds(cc),
+                        "cc",
                         size,
-                        INK,
-                        run("player.fullscreen"),
+                        alpha(INK, if active { 1. } else { 0.72 }),
+                        run("player.subtitles"),
                     );
-                    right -= step;
-                    let rate = if (s.speed - 1.).abs() < 0.001 {
-                        "倍速".to_string()
-                    } else {
-                        format!("{}×", s.speed)
-                    };
-                    center(ui, [right, row, d, d], (&rate, 13., 550, INK));
-                    ui.hit(right, row, d, d, more("speed"));
-                    let cc = ui.settings["showSubtitles"] == true;
-                    let active = cc && p["subtitleActive"] == true;
-                    if cc && w > 639. {
-                        right -= step;
-                        button(
-                            ui,
-                            [right, row, d, d],
-                            "cc",
-                            size,
-                            alpha(INK, if active { 1. } else { 0.72 }),
-                            run("player.subtitles"),
-                        );
-                        if active {
-                            ui.rect(right + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
-                        }
+                    if active {
+                        ui.rect(cc.left + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
                     }
-                    if ui.settings["showDanmaku"] == true {
-                        right -= step;
-                        self.comments_button(ui, [right, row, d, d], size);
-                    }
-                    if w > 520. {
-                        let slider = if w > 860. { 72. } else { 0. };
-                        right -= l.gap + volume_width(d, slider);
-                        self.volume(ui, right, row, d, slider);
-                    }
-                    left += 6.4;
+                }
+                if dm.width() > 0. {
+                    self.comments_button(ui, bounds(dm), size);
+                }
+                if volume.width() > 0. {
+                    self.volume(ui, volume.left, row, d, if w > 860. { 72. } else { 0. });
                 }
             },
         );
-        let width = right - left - l.gap;
-        let area = Rect::from_xywh(left, row, width, d);
+        let width = time.width();
         self.motion.clip_text(
             ui,
-            area,
+            time,
             move |r| width + r[2] - w,
             |ui| {
-                playhead.label(ui, [left, row, width, d], w > 319. || self.pip, self.pip);
+                playhead.label(
+                    ui,
+                    [time.left, row, width, d],
+                    w > 319. || self.pip,
+                    self.pip,
+                );
             },
         );
     }
@@ -2573,6 +2589,26 @@ mod tests {
         close(VodLayout::new(420., 420., 0., true).height(true), 90.4);
         close(volume_width(38., 72.), 119.6);
         close(volume_width(36., 68.), 113.6);
+    }
+
+    #[test]
+    fn vod_tracks_give_all_spare_space_to_time_and_only_offer_next_in_pip() {
+        for w in [320., 360., 520., 640., 861., 1280.] {
+            for pip in [false, true] {
+                let l = VodLayout::new(w, w, 0., pip);
+                let area = Rect::from_xywh(l.pad, 0., w - 2. * l.pad, l.button);
+                let [play, next, time, _, dm, cc, _, end] = l.row(area, w, pip, true, true, true);
+                close(play.left, area.left);
+                close(end.right, area.right);
+                assert_eq!(next.width() > 0., pip);
+                assert!(time.width() > 0. && time.right <= end.left);
+                let disabled = l.row(area, w, pip, false, false, false);
+                close(
+                    disabled[2].width(),
+                    time.width() + dm.width() + cc.width() + next.width(),
+                );
+            }
+        }
     }
 
     #[test]
