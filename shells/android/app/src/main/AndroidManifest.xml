@@ -6,6 +6,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
     <application
         android:name=".MbxApplication"
         android:allowBackup="false"
@@ -28,9 +34,11 @@
             android:name=".LimPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
-        <receiver
-            android:name=".LimInstallReceiver"
-            android:exported="false" />
+        <provider
+            android:name=".LimUpdateProvider"
+            android:authorities="${applicationId}.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density|uiMode"

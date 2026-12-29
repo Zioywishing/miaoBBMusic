@@ -1,11 +1,11 @@
 package com.miaobili.lim;
 
-import android.app.PendingIntent;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
-import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.Uri;
@@ -17,50 +17,41 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Installs a locally verified APK via Android's native PackageInstaller.Session (API 26+),
- * requiring zero FileProvider or extra Gradle dependencies.
+ * Verifies a locally downloaded update APK (path jail, package name, versionCode,
+ * and signing certificate match) and hands it to the system package installer via
+ * {@link LimUpdateProvider} ({@code ACTION_VIEW} + {@code FLAG_GRANT_READ_URI_PERMISSION}),
+ * which works reliably across MIUI/HyperOS and stock AOSP.
  */
 final class LimUpdater {
     private static final String TAG = "MiaoBiliUpdater";
 
     static final int STATUS_LAUNCHED = 0;
     static final int STATUS_NEEDS_PERMISSION = 1;
-    static final int STATUS_CANCELLED = 2;
     static final int STATUS_FAILED = 3;
-
-    static final String EXTRA_REQUEST_ID = "com.miaobili.lim.update.REQUEST_ID";
 
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static volatile WeakReference<MainActivity> activeOwner = new WeakReference<>(null);
 
     private final WeakReference<MainActivity> owner;
     private volatile boolean closed;
 
     LimUpdater(MainActivity activity) {
         this.owner = new WeakReference<>(activity);
-        activeOwner = new WeakReference<>(activity);
     }
 
     void close() {
         closed = true;
-        MainActivity act = owner.get();
-        MainActivity active = activeOwner.get();
-        if (active == act) {
-            activeOwner = new WeakReference<>(null);
-        }
     }
 
     void installApk(long requestId, String path) {
@@ -83,73 +74,52 @@ final class LimUpdater {
             }
             return;
         }
-        IO.execute(() -> runSession(app, requestId, path));
+        IO.execute(() -> verifyAndLaunch(app, requestId, path));
     }
 
-    private void runSession(Context app, long requestId, String rawPath) {
-        PackageInstaller.Session session = null;
+    private void verifyAndLaunch(Context app, long requestId, String rawPath) {
         try {
             File apk = validateLocalApk(app, rawPath);
             verifyPackageCompatibility(app, apk);
-
-            PackageInstaller installer = app.getPackageManager().getPackageInstaller();
-            PackageInstaller.SessionParams params =
-                    new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(app.getPackageName());
-            params.setSize(apk.length());
-            if (Build.VERSION.SDK_INT >= 31) {
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
-            }
-
-            int sessionId = installer.createSession(params);
-            session = installer.openSession(sessionId);
-            byte[] buf = new byte[64 * 1024];
-            try (InputStream in = Files.newInputStream(apk.toPath());
-                 OutputStream out = session.openWrite("update.apk", 0, apk.length())) {
-                int n;
-                while ((n = in.read(buf)) >= 0) {
-                    if (closed) {
-                        session.abandon();
-                        return;
-                    }
-                    if (n > 0) out.write(buf, 0, n);
-                }
-                session.fsync(out);
-            }
-
-            Intent callback = new Intent(app, LimInstallReceiver.class);
-            callback.putExtra(EXTRA_REQUEST_ID, requestId);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 31) {
-                flags |= PendingIntent.FLAG_MUTABLE;
-            }
-            PendingIntent pending = PendingIntent.getBroadcast(
-                    app, (int) (requestId & 0x7fffffffL), callback, flags);
-            session.commit(pending.getIntentSender());
+            Uri uri = LimUpdateProvider.uriFor(app, apk.getName());
+            MAIN.post(() -> launchInstaller(requestId, uri));
         } catch (Rejected error) {
-            if (session != null) {
-                try {
-                    session.abandon();
-                } catch (RuntimeException ignored) {
-                }
-            }
             deliver(requestId, STATUS_FAILED, error.getMessage());
         } catch (IOException | RuntimeException error) {
-            Log.w(TAG, "PackageInstaller session failed", error);
-            if (session != null) {
-                try {
-                    session.abandon();
-                } catch (RuntimeException ignored) {
-                }
-            }
+            Log.w(TAG, "Failed to prepare update APK for installation", error);
             deliver(requestId, STATUS_FAILED, "拉起系统安装失败，请改用浏览器下载");
-        } finally {
-            if (session != null) {
-                try {
-                    session.close();
-                } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void launchInstaller(long requestId, Uri apkUri) {
+        MainActivity activity = owner.get();
+        if (closed || activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(apkUri, LimUpdateProvider.MIME_APK);
+            intent.setClipData(ClipData.newRawUri("apk", apkUri));
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            // MIUI's InstallStart trampoline forwards to NewPackageInstallerActivity without
+            // preserving FLAG_GRANT_READ_URI_PERMISSION, so grant explicitly to resolved installers.
+            List<ResolveInfo> targets = activity.getPackageManager()
+                    .queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            for (ResolveInfo info : targets) {
+                if (info.activityInfo != null && info.activityInfo.packageName != null) {
+                    activity.grantUriPermission(
+                            info.activityInfo.packageName,
+                            apkUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 }
             }
+            activity.startActivity(intent);
+            activity.deliverInstallApkResult(requestId, STATUS_LAUNCHED, null);
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Failed to launch system package installer", failure);
+            activity.deliverInstallApkResult(
+                    requestId, STATUS_FAILED, "无法打开系统安装界面，请改用浏览器下载");
         }
     }
 
@@ -157,7 +127,8 @@ final class LimUpdater {
         if (rawPath == null || rawPath.isEmpty()) {
             throw new Rejected("安装包路径无效");
         }
-        Path allowedRoot = app.getFilesDir().toPath().toRealPath().resolve("native").resolve("updates");
+        Path allowedRoot = app.getFilesDir().toPath().toRealPath()
+                .resolve("native").resolve("updates");
         Path resolved = new File(rawPath).toPath().toRealPath();
         if (!resolved.startsWith(allowedRoot)
                 || !Files.isRegularFile(resolved)
@@ -235,49 +206,6 @@ final class LimUpdater {
                 activity.deliverInstallApkResult(requestId, status, message);
             }
         });
-    }
-
-    static void onInstallCallback(Context context, long requestId, int installerStatus, Intent confirmIntent) {
-        MAIN.post(() -> {
-            MainActivity activity = activeOwner.get();
-            if (installerStatus == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                if (confirmIntent == null) {
-                    notifyOwner(activity, requestId, STATUS_FAILED, "系统未返回安装确认页面");
-                    return;
-                }
-                try {
-                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                        activity.startActivity(confirmIntent);
-                    } else {
-                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        context.startActivity(confirmIntent);
-                    }
-                    notifyOwner(activity, requestId, STATUS_LAUNCHED, null);
-                } catch (RuntimeException failure) {
-                    Log.w(TAG, "Failed to launch system package installer", failure);
-                    notifyOwner(activity, requestId, STATUS_FAILED, "无法打开系统安装界面，请改用浏览器下载");
-                }
-                return;
-            }
-            if (installerStatus == PackageInstaller.STATUS_SUCCESS) {
-                notifyOwner(activity, requestId, STATUS_LAUNCHED, null);
-            } else if (installerStatus == PackageInstaller.STATUS_FAILURE_ABORTED) {
-                notifyOwner(activity, requestId, STATUS_CANCELLED, null);
-            } else if (installerStatus == PackageInstaller.STATUS_FAILURE_STORAGE) {
-                notifyOwner(activity, requestId, STATUS_FAILED, "设备存储空间不足，请清理空间后重试");
-            } else if (installerStatus == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE
-                    || installerStatus == PackageInstaller.STATUS_FAILURE_CONFLICT) {
-                notifyOwner(activity, requestId, STATUS_FAILED, "安装包签名或版本冲突，请改用浏览器手动安装");
-            } else {
-                notifyOwner(activity, requestId, STATUS_FAILED, "系统安装失败，请改用浏览器下载");
-            }
-        });
-    }
-
-    private static void notifyOwner(MainActivity activity, long requestId, int status, String message) {
-        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-            activity.deliverInstallApkResult(requestId, status, message);
-        }
     }
 
     private static final class Rejected extends IOException {

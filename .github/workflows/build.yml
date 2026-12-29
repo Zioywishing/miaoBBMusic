@@ -235,6 +235,7 @@ jobs:
               f.write("\n")
           PY
 
+          compact_manifest="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), ensure_ascii=False, separators=(",", ":")))' "$RUNNER_TEMP/upload/update.json")"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Automated Beta build from \`beta\` (\`${short_sha}\`) at ${built_at}.
 
@@ -245,6 +246,8 @@ jobs:
           \`\`\`
           ${checksum}
           \`\`\`
+
+          <!-- miaobili-update:${compact_manifest} -->
           EOF
 
           if gh release view "$tag" >/dev/null 2>&1; then

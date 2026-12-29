@@ -332,6 +332,7 @@ jobs:
             release_flags=(--latest)
           fi
 
+          compact_manifest="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), ensure_ascii=False, separators=(",", ":")))' "$RUNNER_TEMP/release-assets/update.json")"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           - Channel: **${channel_desc}**
           - Version: \`${VERSION}\` (\`${GITHUB_SHA::7}\`)
@@ -341,6 +342,8 @@ jobs:
           \`\`\`
           ${checksum}
           \`\`\`
+
+          <!-- miaobili-update:${compact_manifest} -->
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

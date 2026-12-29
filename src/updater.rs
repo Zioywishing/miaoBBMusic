@@ -23,7 +23,13 @@ pub const RELEASE_MANIFEST_URL: &str =
     "https://github.com/Zioywishing/miaoBBMusic/releases/latest/download/update.json";
 pub const BETA_MANIFEST_URL: &str =
     "https://github.com/Zioywishing/miaoBBMusic/releases/download/beta-latest/update.json";
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Zioywishing/miaoBBMusic/releases/latest";
+pub const BETA_API_URL: &str =
+    "https://api.github.com/repos/Zioywishing/miaoBBMusic/releases/tags/beta-latest";
+const MANIFEST_MARKER_START: &str = "<!-- miaobili-update:";
+const MANIFEST_MARKER_END: &str = "-->";
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_APK_BYTES: u64 = 256 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const PROGRESS_BYTES_STEP: u64 = 128 * 1024;
@@ -126,6 +132,14 @@ impl BuildInfo {
     }
 
     #[must_use]
+    pub const fn github_api_url(&self) -> &'static str {
+        match self.channel {
+            Channel::Beta => BETA_API_URL,
+            Channel::Release | Channel::Debug => RELEASE_API_URL,
+        }
+    }
+
+    #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
             "channel": self.channel.as_str(),
@@ -215,6 +229,9 @@ pub fn is_allowed_redirect_url(url: &reqwest::Url) -> bool {
         "github.com" => {
             url.path() == RELEASES_PREFIX || url.path().starts_with(&format!("{RELEASES_PREFIX}/"))
         }
+        "api.github.com" => url
+            .path()
+            .starts_with("/repos/Zioywishing/miaoBBMusic/releases/"),
         "objects.githubusercontent.com"
         | "release-assets.githubusercontent.com"
         | "github-releases.githubusercontent.com" => true,
@@ -368,7 +385,7 @@ pub fn is_newer(local: &BuildInfo, remote: &UpdateManifest) -> bool {
 
     match local.channel {
         Channel::Beta => {
-            if local.is_android {
+            if local.is_android && remote.version_code > 0 {
                 if remote.version_code < local.version_code {
                     return false;
                 }
@@ -385,7 +402,7 @@ pub fn is_newer(local: &BuildInfo, remote: &UpdateManifest) -> bool {
             }
         }
         Channel::Release | Channel::Debug => {
-            if local.is_android {
+            if local.is_android && remote.version_code > 0 {
                 if remote.version_code < local.version_code {
                     return false;
                 }
@@ -426,23 +443,31 @@ fn build_http_client(
 }
 
 pub async fn check_for_update(local: &BuildInfo) -> Result<CheckOutcome, String> {
-    check_from_url(local, local.manifest_url(), true).await
+    match check_from_url(local, local.manifest_url(), true).await {
+        Ok(outcome) => Ok(outcome),
+        Err(primary_err) => {
+            // Fallback to api.github.com when release-assets.githubusercontent.com
+            // is unreachable or DNS-poisoned while api.github.com remains accessible.
+            check_from_github_api(local, local.github_api_url(), true)
+                .await
+                .map_err(|_| primary_err)
+        }
+    }
 }
 
-async fn check_from_url(
-    local: &BuildInfo,
+async fn fetch_text(
+    client: &reqwest::Client,
     url: &str,
-    strict_urls: bool,
-) -> Result<CheckOutcome, String> {
-    let client = build_http_client(Some(Duration::from_secs(15)), strict_urls)?;
+    accept: &str,
+) -> Result<Option<String>, String> {
     let resp = client
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::ACCEPT, accept)
         .send()
         .await
         .map_err(|_| "无法连接更新服务器，请检查网络后重试".to_owned())?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(CheckOutcome::UpToDate);
+        return Ok(None);
     }
     if !resp.status().is_success() {
         return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
@@ -457,12 +482,150 @@ async fn check_from_url(
         buf.extend_from_slice(&chunk);
     }
     let text = String::from_utf8(buf).map_err(|_| "更新信息编码无效".to_owned())?;
+    Ok(Some(text))
+}
+
+async fn check_from_url(
+    local: &BuildInfo,
+    url: &str,
+    strict_urls: bool,
+) -> Result<CheckOutcome, String> {
+    let client = build_http_client(Some(Duration::from_secs(12)), strict_urls)?;
+    let Some(text) = fetch_text(&client, url, "application/json").await? else {
+        return Ok(CheckOutcome::UpToDate);
+    };
     let manifest = parse_manifest_inner(&text, strict_urls)?;
     if is_newer(local, &manifest) {
         Ok(CheckOutcome::Available(manifest))
     } else {
         Ok(CheckOutcome::UpToDate)
     }
+}
+
+async fn check_from_github_api(
+    local: &BuildInfo,
+    url: &str,
+    strict_urls: bool,
+) -> Result<CheckOutcome, String> {
+    let client = build_http_client(Some(Duration::from_secs(12)), strict_urls)?;
+    let Some(text) = fetch_text(&client, url, "application/vnd.github+json").await? else {
+        return Ok(CheckOutcome::UpToDate);
+    };
+    let manifest = parse_github_release_api(&text, strict_urls)?;
+    if is_newer(local, &manifest) {
+        Ok(CheckOutcome::Available(manifest))
+    } else {
+        Ok(CheckOutcome::UpToDate)
+    }
+}
+
+fn extract_embedded_manifest(body: &str) -> Option<&str> {
+    let start = body.find(MANIFEST_MARKER_START)? + MANIFEST_MARKER_START.len();
+    let rest = &body[start..];
+    let end = rest.find(MANIFEST_MARKER_END)?;
+    Some(rest[..end].trim())
+}
+
+fn extract_short_commit_from_body(body: &str) -> Option<String> {
+    for part in body.split('`').skip(1).step_by(2) {
+        let trimmed = part.trim();
+        if trimmed.len() == 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn version_from_apk_name(apk_name: &str) -> Option<String> {
+    let rest = apk_name.strip_prefix("MiaoBili-LIM-")?;
+    let (ver, _) = rest.split_once("-arm64-v8a")?;
+    (!ver.is_empty()).then(|| ver.to_owned())
+}
+
+pub fn parse_github_release_api(text: &str, strict_urls: bool) -> Result<UpdateManifest, String> {
+    let raw: Value = serde_json::from_str(text).map_err(|_| "更新信息格式无效".to_owned())?;
+    let body = raw["body"].as_str().unwrap_or_default();
+    if let Some(embedded) = extract_embedded_manifest(body)
+        && let Ok(manifest) = parse_manifest_inner(embedded, strict_urls)
+    {
+        return Ok(manifest);
+    }
+
+    let assets = raw["assets"]
+        .as_array()
+        .ok_or_else(|| "发布中未找到安装包".to_owned())?;
+    let apk = assets
+        .iter()
+        .find(|a| a["name"].as_str().is_some_and(|n| valid_apk_name(n.trim())))
+        .ok_or_else(|| "发布中未找到 APK 安装包".to_owned())?;
+    let apk_name = apk["name"].as_str().unwrap_or_default().trim().to_owned();
+    let apk_size = apk["size"].as_u64().unwrap_or(0);
+    if apk_size == 0 || apk_size > MAX_APK_BYTES {
+        return Err("安装包体积异常".into());
+    }
+    let apk_url_raw = apk["browser_download_url"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let release_url_raw = raw["html_url"].as_str().unwrap_or_default().trim();
+    let (apk_url, release_url) = if strict_urls {
+        (
+            validate_download_url(apk_url_raw)?,
+            validate_release_url(release_url_raw)?,
+        )
+    } else {
+        (apk_url_raw.to_owned(), release_url_raw.to_owned())
+    };
+    let sha256 = apk["digest"]
+        .as_str()
+        .and_then(|d| d.trim().strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase)
+        .filter(|h| valid_sha256_hex(h))
+        .ok_or_else(|| "安装包缺少 SHA-256 校验值".to_owned())?;
+    let version = version_from_apk_name(&apk_name)
+        .or_else(|| {
+            raw["tag_name"]
+                .as_str()
+                .map(|t| t.trim().trim_start_matches(['v', 'V']).to_owned())
+                .filter(|v| !v.is_empty() && v != "beta-latest")
+        })
+        .ok_or_else(|| "更新信息缺少版本号".to_owned())?;
+    let commit = extract_short_commit_from_body(body).unwrap_or_else(|| {
+        raw["target_commitish"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(7)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    });
+    let built_at = raw["updated_at"]
+        .as_str()
+        .or_else(|| raw["published_at"].as_str())
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.timestamp().max(0) as u64)
+        .unwrap_or(0);
+    let notes = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("<!--"))
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(UpdateManifest {
+        version,
+        version_code: 0,
+        commit,
+        built_at,
+        apk_name,
+        apk_url,
+        apk_size,
+        sha256,
+        release_url,
+        notes,
+    })
 }
 
 struct PartFileGuard {
@@ -898,5 +1061,50 @@ mod tests {
                 .join(format!("{}.part", bad_manifest.apk_name))
                 .exists()
         );
+    }
+
+    #[test]
+    fn github_api_fallback_parses_embedded_manifest_and_legacy_assets() {
+        let sha = "3bc544eccc9e189c4aaf1ea54186c8476544a784c85f075518a131ac88f5b4be";
+        let legacy = json!({
+            "tag_name": "beta-latest",
+            "html_url": "https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest",
+            "updated_at": "2026-12-29T13:49:09Z",
+            "body": "Automated Beta build from `beta` (`382699e`) at 2026-12-29 13:48 UTC.",
+            "assets": [{
+                "name": "MiaoBili-LIM-0.3.2-beta-arm64-v8a.apk",
+                "size": 19974646u64,
+                "digest": format!("sha256:{sha}"),
+                "browser_download_url": "https://github.com/Zioywishing/miaoBBMusic/releases/download/beta-latest/MiaoBili-LIM-0.3.2-beta-arm64-v8a.apk"
+            }]
+        });
+        let parsed = parse_github_release_api(&legacy.to_string(), true).unwrap();
+        assert_eq!(parsed.version, "0.3.2-beta");
+        assert_eq!(parsed.commit, "382699e");
+        assert_eq!(parsed.sha256, sha);
+        assert!(parsed.built_at > 0);
+
+        let embedded_json = json!({
+            "version": "0.3.3",
+            "versionCode": 11,
+            "commit": "abcdef0",
+            "builtAt": 1798552000u64,
+            "apkName": "MiaoBili-LIM-0.3.3-arm64-v8a-release.apk",
+            "apkUrl": "https://github.com/Zioywishing/miaoBBMusic/releases/download/v0.3.3/MiaoBili-LIM-0.3.3-arm64-v8a-release.apk",
+            "apkSize": 20000000u64,
+            "sha256": sha,
+            "releaseUrl": "https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3",
+            "notes": "修复更新链路"
+        });
+        let with_marker = json!({
+            "tag_name": "v0.3.3",
+            "html_url": "https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3",
+            "body": format!("Release notes\n\n<!-- miaobili-update:{embedded_json} -->"),
+            "assets": []
+        });
+        let parsed_embedded = parse_github_release_api(&with_marker.to_string(), true).unwrap();
+        assert_eq!(parsed_embedded.version, "0.3.3");
+        assert_eq!(parsed_embedded.version_code, 11);
+        assert_eq!(parsed_embedded.notes, "修复更新链路");
     }
 }
