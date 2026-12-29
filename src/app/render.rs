@@ -730,8 +730,8 @@ impl App {
         {
             if let Some(animation) = &mut self.animation {
                 animation.advance(engine, &mut self.scene)?;
-                if animation.motion.kind.starts_with("fullscreen-") {
-                    self.media.rect = animation.motion.rect;
+                if let Some(frame) = animation.motion.fullscreen_frame() {
+                    self.media.rect = Some(frame.rect);
                 }
                 return self.sync_slots(engine, palette, top);
             }
@@ -1449,12 +1449,9 @@ impl App {
                 .as_ref()
                 .or(self.popup.closing())
                 .is_some_and(|m| m.split(full, w, self.player.status.live));
-            if let Some(mut rect) = stage.filter(|_| in_stage) {
-                if motion.kind.starts_with("fullscreen-")
-                    && let Some(animated) = motion.rect
-                {
-                    rect = animated
-                }
+            if let Some(stage) = stage.filter(|_| in_stage) {
+                let flight = motion.fullscreen_frame();
+                let rect = flight.map_or(stage, |frame| frame.rect);
                 let [x, y, rw, rh] = rect;
                 if full {
                     ui.rect(0., 0., w, h, 0., sk::Color::BLACK)
@@ -1463,8 +1460,7 @@ impl App {
                     self.media.rect = Some(rect);
                     // Avoid flashing a static stage layer beneath a moving cover.
                     if motion.image.is_none() || live_target {
-                        let flying = motion.kind.starts_with("fullscreen-");
-                        let bounds = if flying {
+                        let bounds = if flight.is_some() {
                             Rect::from_wh(w, h)
                         } else {
                             Rect::from_xywh(x, y, rw, rh)
@@ -1488,7 +1484,8 @@ impl App {
                         self.media.video_node = Some(node);
                         self.overlays.controls(
                             &mut ui,
-                            if flying { stage.unwrap_or(rect) } else { rect },
+                            stage,
+                            flight.is_some(),
                             &self.player.status,
                             &self.media.title,
                             full,
@@ -1717,13 +1714,12 @@ impl App {
         {
             self.media.poster = Some(img);
         }
-        let flying = self
+        let flight = self
             .animation
             .as_ref()
-            .map(|a| &a.motion)
-            .filter(|m| m.kind.starts_with("fullscreen-"));
-        let radius = flying.map_or(0., |m| m.radius);
-        let moving = flying.and_then(|m| m.rect);
+            .and_then(|a| a.motion.fullscreen_frame());
+        let radius = flight.map_or(0., |frame| frame.radius);
+        let moving = flight.map(|frame| frame.rect);
         let status = &self.player.status;
         let live_moving = status.live
             && !status.paused
@@ -1784,12 +1780,11 @@ impl App {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
         self.popup.sample(engine)?;
-        let flying = self
+        let flight = self
             .animation
             .as_ref()
-            .filter(|a| a.motion.kind.starts_with("fullscreen-"))
-            .and_then(|a| a.motion.rect);
-        self.overlays.sample(engine, flying)?;
+            .and_then(|a| a.motion.fullscreen_frame());
+        self.overlays.sample(engine, flight)?;
         if let Some((_, start)) = &self.previous {
             // A clock tick only changes the two small ink layers. The page,
             // including any scrollers and the editor, stays mounted.

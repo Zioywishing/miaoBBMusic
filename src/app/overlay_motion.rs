@@ -1,11 +1,12 @@
 //! Slot-driven motion for the mounted PlayerView and MiniPlayerBar overlays.
 //! Sync and mount only on scene rebuilds. The frame loop just samples the slots.
-use crate::{chrome, controls, playback::Status, ui::Ui};
+use crate::{chrome, controls, playback::Status, script::FullscreenFrame, ui::Ui};
 use lim_ui_core::{Slot, UiEngine};
 use skia_safe::Matrix;
 use std::time::{Duration, Instant};
 
-const DURATION: Duration = Duration::from_millis(160);
+const DURATION: Duration = Duration::from_millis((crate::motion::STANDARD * 1000.) as u64);
+const PAUSE_DURATION: Duration = Duration::from_millis((crate::motion::SPATIAL * 1000.) as u64);
 const MINI_TRAVEL: f32 = 16.;
 
 #[derive(Default)]
@@ -91,24 +92,43 @@ fn pause_scale(t: f32) -> f32 {
     1. + 0.74 * (2.65 * u * u * u + 1.65 * u * u)
 }
 
-fn stage_matrix(base: Option<[f32; 4]>, moving: Option<[f32; 4]>) -> Matrix {
-    let (Some(from), Some(to)) = (base, moving) else {
-        return Matrix::new_identity();
-    };
-    if from.into_iter().chain(to).any(|v| !v.is_finite())
-        || [from[2], from[3], to[2], to[3]]
-            .into_iter()
-            .any(|v| v <= 0.)
-    {
-        return Matrix::new_identity();
+/// The next fullscreen target can change while the host rotates. Interpolate
+/// from the last displayed diameter over the remaining shell progress.
+#[derive(Default)]
+struct PauseSize {
+    current: f32,
+    target: f32,
+    mounted: f32,
+    progress: f32,
+}
+
+impl PauseSize {
+    fn mount(&mut self, target: f32, flying: bool) {
+        self.target = target;
+        if !flying || self.current == 0. {
+            self.current = target;
+        }
+        // Keep a large enough fixed device-space crop even on the way out.
+        self.mounted = self.current.max(target);
     }
-    let rect = |[x, y, w, h]: [f32; 4]| skia_safe::Rect::from_xywh(x, y, w, h);
-    crate::motion::transform(rect(to), rect(from), 0.)
+
+    fn sample(&mut self, progress: f32) -> f32 {
+        if progress >= 1. {
+            self.current = self.target;
+        } else if progress > self.progress {
+            self.current +=
+                (self.target - self.current) * (progress - self.progress) / (1. - self.progress);
+        }
+        self.progress = progress;
+        self.current / self.mounted.max(f32::EPSILON)
+    }
 }
 
 pub(super) struct OverlayMotion {
     stage: Option<[f32; 4]>,
-    stage_matrix: Slot<Matrix>,
+    geometry: controls::StageMotion,
+    pause_size: PauseSize,
+    pause_hit: Slot<Matrix>,
     bars: Fade,
     pause: Fade,
     pause_matrix: Slot<Matrix>,
@@ -129,7 +149,9 @@ impl OverlayMotion {
     pub(super) fn new(engine: &mut UiEngine) -> Self {
         Self {
             stage: None,
-            stage_matrix: engine.create_slot(Matrix::new_identity()),
+            geometry: controls::StageMotion::new(engine),
+            pause_size: PauseSize::default(),
+            pause_hit: engine.create_slot(Matrix::new_identity()),
             bars: Fade::default(),
             pause: Fade::default(),
             pause_matrix: engine.create_slot(Matrix::new_identity()),
@@ -150,6 +172,7 @@ impl OverlayMotion {
     pub(super) fn sync(&mut self, controls: bool, mini: bool, reduced: bool) {
         let now = crate::motion::now();
         self.stage = None;
+        self.geometry.reset(None);
         self.reduced = reduced;
         self.bars_before_sync = self.bars;
         self.bars.sync(controls, reduced, now);
@@ -165,7 +188,12 @@ impl OverlayMotion {
         }
     }
 
+    pub(super) fn begin_fullscreen(&mut self) {
+        self.pause_size.progress = 0.;
+    }
+
     pub(super) fn clear_pause(&mut self) {
+        self.pause_size = PauseSize::default();
         self.pause = Fade::default();
         self.pause_plate.clear();
     }
@@ -173,7 +201,8 @@ impl OverlayMotion {
     pub(super) fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
         self.clear_pause();
         self.pause_plate.teardown(engine)?;
-        engine.destroy_slot(self.stage_matrix)?;
+        self.geometry.teardown(engine)?;
+        engine.destroy_slot(self.pause_hit)?;
         engine.destroy_slot(self.pause_matrix)?;
         engine.destroy_slot(self.pause_alpha)?;
         engine.destroy_slot(self.bars_alpha)?;
@@ -214,7 +243,7 @@ impl OverlayMotion {
         let pause_done = self
             .pause
             .start
-            .is_some_and(|start| now.saturating_duration_since(start) >= DURATION * 2);
+            .is_some_and(|start| now.saturating_duration_since(start) >= PAUSE_DURATION);
         if pause_done {
             self.pause.start = None;
             if !self.pause.shown {
@@ -232,36 +261,47 @@ impl OverlayMotion {
     }
 
     pub(super) fn sample(
-        &self,
+        &mut self,
         engine: &mut UiEngine,
-        motion_rect: Option<[f32; 4]>,
+        flight: Option<FullscreenFrame>,
     ) -> anyhow::Result<()> {
-        self.sample_at(engine, motion_rect, crate::motion::now())
+        self.sample_at(engine, flight, crate::motion::now())
     }
 
     fn sample_at(
-        &self,
+        &mut self,
         engine: &mut UiEngine,
-        motion_rect: Option<[f32; 4]>,
+        flight: Option<FullscreenFrame>,
         now: Instant,
     ) -> anyhow::Result<()> {
-        engine.set_slot(self.stage_matrix, stage_matrix(self.stage, motion_rect))?;
+        let current = self
+            .geometry
+            .sample(engine, flight.map(|frame| frame.rect))?;
         engine.set_slot(self.bars_alpha, self.bars.value(now))?;
-        if let Some([x, y, w, h]) = self.stage {
+        if let Some(stage) = self.stage {
+            let (x, y) = controls::stage_center(stage);
+            let center = controls::stage_center(current.unwrap_or(stage));
             let t = self.pause.start.map_or(1., |start| {
-                (now.saturating_duration_since(start).as_secs_f32() / (DURATION * 2).as_secs_f32())
+                (now.saturating_duration_since(start).as_secs_f32() / PAUSE_DURATION.as_secs_f32())
                     .clamp(0., 1.)
             });
             let a = if self.pause.shown { t } else { 1. - t };
-            let scale = pause_scale(a);
-            let mut matrix = Matrix::new_identity();
-            matrix.set_scale_translate(
-                (scale, scale),
-                ((x + w * 0.5) * (1. - scale), (y + h * 0.5) * (1. - scale)),
-            );
+            let ratio = self
+                .pause_size
+                .sample(flight.map_or(1., |frame| frame.progress));
+            let around_center = |scale: f32| {
+                let mut matrix = Matrix::new_identity();
+                matrix.set_scale_translate(
+                    (scale, scale),
+                    (center.0 - x * scale, center.1 - y * scale),
+                );
+                matrix
+            };
+            let scale = ratio * pause_scale(a);
+            engine.set_slot(self.pause_hit, around_center(ratio))?;
             let alpha = (a * 3.).min(1.);
-            self.pause_plate.sample(engine, scale, alpha)?;
-            engine.set_slot(self.pause_matrix, matrix)?;
+            self.pause_plate.sample(engine, center, scale, alpha)?;
+            engine.set_slot(self.pause_matrix, around_center(scale))?;
             engine.set_slot(self.pause_alpha, alpha)?;
         }
         let a = self.mini.value(now);
@@ -281,12 +321,16 @@ impl OverlayMotion {
         &mut self,
         ui: &mut Ui<'_>,
         stage: [f32; 4],
+        flying: bool,
         status: &Status,
         title: &str,
         full: bool,
         shown: bool,
     ) {
         self.stage = Some(stage);
+        self.geometry.reset(flying.then_some(stage));
+        self.pause_size
+            .mount(controls::pause_diameter(ui.w, stage, full), flying);
         let shown = controls::shown(ui, status, shown);
         if shown != self.bars.shown {
             // The stage knows about pause, buffering and the open drawer. If
@@ -306,7 +350,7 @@ impl OverlayMotion {
         if self.pause.shown != paused {
             // On interruption reverse the spring from its current position.
             self.pause.start = Some(self.pause.start.map_or(now, |s| {
-                now - (DURATION * 2).saturating_sub(now.saturating_duration_since(s))
+                now - PAUSE_DURATION.saturating_sub(now.saturating_duration_since(s))
             }));
             self.pause.shown = paused;
         }
@@ -317,33 +361,33 @@ impl OverlayMotion {
             self.pause_plate.clear();
         }
         let opacity = self.bars.start.map(|_| self.bars_alpha);
-        controls::layer(ui, Some(self.stage_matrix), None, true, |ui| {
-            controls::render(ui, stage, status, title, full, shown, opacity);
-            if paused || self.pause.start.is_some() {
-                controls::layer(
-                    ui,
-                    None,
-                    // Both desktop and Android Route B draw video directly in Skia,
-                    // so the backdrop reads live video pixels without an isolating SaveLayer.
-                    None,
-                    paused,
-                    |ui| {
-                        let size = controls::pause_diameter(ui.w, stage, full);
-                        let video = !status.audio_only && status.video_ready;
-                        controls::pause_badge(
-                            ui,
-                            stage,
-                            size,
-                            paused,
-                            self.pause_matrix,
-                            &mut self.pause_plate,
-                            video,
-                            self.pause.start.is_some().then_some(self.pause_alpha),
-                        );
-                    },
-                );
-            }
+        self.geometry.clip_stage(ui, |ui| {
+            controls::render(
+                ui,
+                &self.geometry,
+                stage,
+                status,
+                title,
+                full,
+                shown,
+                opacity,
+            );
         });
+        if paused || self.pause.start.is_some() {
+            // Keep the lens, shadow, glyph and hit area on the same centre.
+            // No isolating SaveLayer: the glass must read the video underneath.
+            controls::pause_badge(
+                ui,
+                stage,
+                self.pause_size.mounted,
+                paused,
+                self.pause_matrix,
+                flying.then_some(self.pause_hit),
+                &mut self.pause_plate,
+                !status.audio_only && status.video_ready,
+                self.pause.start.is_some().then_some(self.pause_alpha),
+            );
+        }
     }
 
     pub(super) fn mini(
@@ -495,26 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_maps_both_corners_and_resets_at_rest() {
-        let stage = Some([48., 88., 816., 459.]);
-        let full = Some([0., 0., 1280., 800.]);
-        for (base, to) in [(stage, full), (full, stage)] {
-            let matrix = stage_matrix(base, to);
-            let [x, y, w, h] = base.unwrap();
-            let [left, top, width, height] = to.unwrap();
-            let first = matrix.map_point((x, y));
-            let last = matrix.map_point((x + w, y + h));
-            close(first.x, left);
-            close(first.y, top);
-            close(last.x, left + width);
-            close(last.y, top + height);
-        }
-        assert!(stage_matrix(stage, None).is_identity());
-        assert!(stage_matrix(stage, Some([0., 0., 0., 1.])).is_identity());
-        assert!(stage_matrix(stage, Some([f32::NAN, 0., 1., 1.])).is_identity());
-    }
-
-    #[test]
     fn exiting_mini_and_controls_keep_only_the_transformed_stage_tappable() -> anyhow::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let images = crate::images::Images::new(runtime.handle().clone())?;
@@ -564,7 +588,7 @@ mod tests {
         motion.sync(false, false, false);
         assert_eq!(motion.mini.start, Some(start));
         let stage = [0., 0., 390., 640.];
-        motion.controls(&mut ui, stage, &status, "stage", true, false);
+        motion.controls(&mut ui, stage, true, &status, "stage", true, false);
         motion.mini_exit(&mut ui);
         motion.sample_at(ui.engine, None, start)?;
         let tap = Action::Run("player.controls", Value::Null);
@@ -580,12 +604,23 @@ mod tests {
         ui.parent = ui.scene.layer(ui.engine, ui.scene.root, 390., 640.);
         motion.sync(true, false, true);
         motion.sync(false, false, false);
-        motion.controls(&mut ui, stage, &status, "stage", true, false);
-        motion.sample(ui.engine, Some([30., 80., 195., 320.]))?;
+        motion.controls(&mut ui, stage, true, &status, "stage", true, false);
+        let frame = |rect| {
+            Some(FullscreenFrame {
+                rect,
+                progress: 0.5,
+                radius: 2.,
+            })
+        };
+        motion.sample(ui.engine, frame([30., 80., 195., 320.]))?;
         assert_eq!(ui.scene.order.len(), 1);
         assert_eq!(ui.scene.hit(ui.engine, 49., 97.).unwrap().action, tap);
         assert_eq!(ui.scene.hit(ui.engine, 49., 383.).unwrap().action, tap);
         assert!(ui.scene.hit(ui.engine, 300., 300.).is_none());
+        for invalid in [[0., 0., 0., 1.], [f32::NAN, 0., 1., 1.]] {
+            motion.sample(ui.engine, frame(invalid))?;
+            assert_eq!(ui.scene.hit(ui.engine, 300., 300.).unwrap().action, tap);
+        }
         ui.scene.teardown(ui.engine)?;
         motion.teardown(ui.engine)?;
         Ok(())

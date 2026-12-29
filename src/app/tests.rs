@@ -63,7 +63,10 @@ impl Bench {
     }
 
     fn draw(&mut self) {
-        let now = Instant::now().max(self.app.last_tick);
+        self.draw_at(Instant::now().max(self.app.last_tick));
+    }
+
+    fn draw_at(&mut self, now: Instant) {
         let _frame = crate::motion::Frame::at(now);
         self.app.prepare_scene(&mut self.engine, true).unwrap();
         self.app.maybe_autofill();
@@ -3267,8 +3270,7 @@ fn cancel_rolls_back_video_volume_and_brightness_mutations() {
     assert!(b.app.media.gesture.is_null());
 }
 
-#[test]
-fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gestures() {
+fn inline_video_bench() -> Bench {
     let mut b = Bench::new();
     b.app.coarse = true;
     b.app.set_reduced_motion(true);
@@ -3309,6 +3311,194 @@ fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gesture
     b.app.media.brightness = 0.9;
     b.app.media.visible = false;
     b.app.invalidate();
+    b
+}
+
+fn paused_video_bench() -> Bench {
+    let mut b = inline_video_bench();
+    b.app.settings["glassMode"] = json!("liquid");
+    b.app.player.status.paused = true;
+    b.app.media.visible = true;
+    b.app.media.title = "Fullscreen".into();
+    let mut video = surfaces::raster_n32_premul((320, 180)).unwrap();
+    video.canvas().clear(sk::Color::from_rgb(0x22, 0x44, 0x66));
+    b.app.media.frame = Some(video.image_snapshot());
+    b.draw();
+    b.app.set_reduced_motion(false);
+    b.draw();
+    b
+}
+
+/// Check the presented geometry and actual pointer routing on retained frames.
+/// Both the lower-left play button and the pause badge use player.toggle.
+fn check_paused_controls(b: &mut Bench) -> (sk::Rect, f32) {
+    let [x, y, w, h] = b.app.media.rect.unwrap();
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.02, "{a} != {b}");
+    let mut control = |action: Action, index: usize| {
+        let scene = &mut b.app.scene;
+        let node = scene
+            .order
+            .iter()
+            .copied()
+            .filter(|id| scene.actions.get(id) == Some(&action))
+            .nth(index)
+            .unwrap_or_else(|| panic!("missing {action:?}"));
+        let rect = scene.bounds(&mut b.engine, node).unwrap();
+        if action != run("player.controls") && action != run("player.scrub") {
+            near(rect.width(), rect.height());
+            if index == 0 {
+                near(rect.width(), b.engine.layout(node).unwrap().size.width);
+            }
+            let hit = scene.hit(&mut b.engine, rect.center_x(), rect.center_y() + 18.);
+            assert_eq!(hit.unwrap().node, node, "{action:?} at {rect:?}");
+        }
+        rect
+    };
+    let surface = control(run("player.controls"), 0);
+    near(surface.left, x);
+    near(surface.top, y);
+    near(surface.right, x + w);
+    near(surface.bottom, y + h);
+    let back = control(Action::Back, 0);
+    let settings = control(run("player.more"), 0);
+    near(back.top, settings.top);
+    near(back.left - x, x + w - settings.right);
+    let play = control(run("player.toggle"), 0);
+    let expand = control(run("player.fullscreen"), 0);
+    let scrub = control(run("player.scrub"), 0);
+    near(play.top, expand.top);
+    near(play.left, scrub.left);
+    near(expand.right, scrub.right);
+    near(scrub.center_x(), x + w / 2.);
+    near(scrub.height(), 36.);
+    let badge = control(run("player.toggle"), 1);
+    near(badge.center_x(), x + w / 2.);
+    near(badge.center_y(), y + h / 2.);
+
+    // A square hit box alone can't detect a stretched glyph or playhead.
+    // Isolate the white ink against the dark fixture, away from the glass rim.
+    let pixels = b.host.read_presented_rgba().unwrap();
+    let stride = b.app.physical_size()[0] as usize;
+    let dpr = b.app.dpr;
+    let check_ink = |cx: f32, cy: f32, half: f32, width: f32, height: f32| {
+        let mut bounds = (usize::MAX, usize::MAX, 0, 0);
+        let range = |c: f32| ((c - half) * dpr) as usize..((c + half) * dpr).ceil() as usize;
+        for y in range(cy) {
+            for x in range(cx) {
+                let i = (y * stride + x) * 4;
+                if pixels[i..i + 3].iter().all(|&v| v >= 160) {
+                    bounds = (
+                        bounds.0.min(x),
+                        bounds.1.min(y),
+                        bounds.2.max(x + 1),
+                        bounds.3.max(y + 1),
+                    );
+                }
+            }
+        }
+        let (l, t, r, b) = bounds;
+        assert!(r > l && b > t, "missing ink at {cx}, {cy}");
+        assert!(
+            ((r - l) as f32 - width * dpr).abs() <= 2.,
+            "ink width at {cx}, {cy}: {bounds:?}"
+        );
+        assert!(
+            ((b - t) as f32 - height * dpr).abs() <= 2.,
+            "ink height at {cx}, {cy}: {bounds:?}"
+        );
+    };
+    let d = badge.width();
+    check_ink(
+        badge.center_x(),
+        badge.center_y(),
+        d * 0.24,
+        d * 0.29,
+        d * 0.36,
+    );
+    check_ink(scrub.left + 6., scrub.center_y(), 10., 12., 12.);
+    (expand, badge.width())
+}
+
+#[test]
+fn fullscreen_preserves_paused_controls_in_both_directions_across_rotation() {
+    let mut b = paused_video_bench();
+    let base = Instant::now();
+    for (full, delay, start, end) in [(true, 0, 60., 88.), (false, 600, 88., 60.)] {
+        let (button, mut diameter) = check_paused_controls(&mut b);
+        assert_eq!(diameter, start);
+        let mut node = None;
+        for ms in [0, 40, 80, 160, 319, 320] {
+            let now = base + Duration::from_millis(delay + ms);
+            let _frame = crate::motion::Frame::at(now);
+            if ms == 0 {
+                b.tap(button.center_x(), button.center_y());
+                assert_eq!(b.app.fullscreen(), full);
+            } else if ms == 80 {
+                let (w, h, top) = if full {
+                    (844., 390., 0.)
+                } else {
+                    (390., 844., 44.)
+                };
+                b.resize(w, h, if full { 2. } else { 1. });
+                b.app.set_safe_area(&mut b.engine, top, 0., 0., 0.);
+            }
+            b.app.tick_frame(&mut b.engine, now);
+            b.draw_at(now);
+            if ms == 40 {
+                assert_eq!(b.app.media.video_node, node, "rebuilt the player on a tick");
+            }
+            node = b.app.media.video_node;
+            let (_, next) = check_paused_controls(&mut b);
+            if ms == 40 {
+                let expected = if full { 65.80 } else { 82.20 };
+                assert!((next - expected).abs() < 0.02, "{next}");
+            }
+            assert!(if full {
+                next >= diameter - 0.01
+            } else {
+                next <= diameter + 0.01
+            });
+            diameter = next;
+        }
+        assert_eq!(diameter, end);
+    }
+}
+
+#[test]
+fn fullscreen_reversal_keeps_the_presented_badge_and_reduced_motion_snaps() {
+    let mut b = paused_video_bench();
+    let start = Instant::now();
+    let _frame = crate::motion::Frame::at(start);
+    b.app.set_fullscreen(true);
+    b.draw_at(start);
+    let now = start + Duration::from_millis(40);
+    let _frame = crate::motion::Frame::at(now);
+    b.app.tick_frame(&mut b.engine, now);
+    b.draw_at(now);
+    let (_, before) = check_paused_controls(&mut b);
+    let rect = b.app.media.rect.unwrap();
+    b.app.set_fullscreen(false);
+    b.draw_at(now);
+    assert_rect(&b.app, rect);
+    assert!((check_paused_controls(&mut b).1 - before).abs() < 0.02);
+    let later = now + Duration::from_millis(40);
+    let _frame = crate::motion::Frame::at(later);
+    b.app.tick_frame(&mut b.engine, later);
+    b.draw_at(later);
+    let (_, after) = check_paused_controls(&mut b);
+    assert!(after > 60. && after < before);
+    b.app.set_reduced_motion(true);
+    b.draw_at(later);
+    assert_eq!(check_paused_controls(&mut b).1, 60.);
+    b.app.set_fullscreen(true);
+    b.draw_at(later);
+    assert_eq!(check_paused_controls(&mut b).1, 72.);
+    assert!(b.app.media.transition.is_none());
+}
+
+#[test]
+fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gestures() {
+    let mut b = inline_video_bench();
     b.draw();
 
     // Phone portrait stage sits cleanly below the 44 dp status bar.
