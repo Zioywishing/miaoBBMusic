@@ -1,0 +1,342 @@
+name: MiaoBili LIM Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (beta or release)
+        type: choice
+        required: true
+        default: beta
+        options:
+          - beta
+          - release
+      tag:
+        description: Optional release tag (e.g. v0.3.1-beta.1 or v0.3.1; leave empty for default)
+        type: string
+        required: false
+        default: ''
+      publish_release:
+        description: Create/update a GitHub Release with signed assets
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Release Target
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.target.outputs.channel }}
+      tag: ${{ steps.target.outputs.tag }}
+      publish_release: ${{ steps.target.outputs.publish_release }}
+      prerelease: ${{ steps.target.outputs.prerelease }}
+    steps:
+      - name: Determine channel and validate tag
+        id: target
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            publish_release=true
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              channel=release
+            elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta([.-][0-9A-Za-z]+)?$ ]]; then
+              channel=beta
+            else
+              echo "::error::Unsupported release tag '$tag'. Expected vX.Y.Z (release) or vX.Y.Z-beta[.N] (beta)."
+              exit 1
+            fi
+          else
+            channel="${INPUT_CHANNEL:-beta}"
+            tag="${INPUT_TAG}"
+            publish_release="${INPUT_PUBLISH:-true}"
+            if [[ -n "$tag" ]]; then
+              if [[ "$channel" == "release" && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Release tag '$tag' must match vX.Y.Z"
+                exit 1
+              elif [[ "$channel" == "beta" && "$tag" != "beta-latest" && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta([.-][0-9A-Za-z]+)?$ ]]; then
+                echo "::error::Beta tag '$tag' must be 'beta-latest' or match vX.Y.Z-beta[.N]"
+                exit 1
+              fi
+            fi
+          fi
+
+          prerelease=false
+          if [[ "$channel" == "beta" ]]; then
+            prerelease=true
+          fi
+
+          {
+            echo "channel=$channel"
+            echo "tag=$tag"
+            echo "publish_release=$publish_release"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release target: channel=$channel tag=${tag:-<auto>} publish=$publish_release prerelease=$prerelease"
+
+      - name: Validate signing secrets before running CI
+        env:
+          CHANNEL: ${{ steps.target.outputs.channel }}
+          LIM_BETA_KEYSTORE_B64: ${{ secrets.LIM_BETA_KEYSTORE_B64 }}
+          LIM_BETA_PASSWORD: ${{ secrets.LIM_BETA_PASSWORD }}
+          LIM_RELEASE_KEYSTORE_B64: ${{ secrets.LIM_RELEASE_KEYSTORE_B64 }}
+          LIM_RELEASE_PASSWORD: ${{ secrets.LIM_RELEASE_PASSWORD }}
+        run: |
+          if [[ "$CHANNEL" == "beta" ]]; then
+            if [[ -z "$LIM_BETA_KEYSTORE_B64" || -z "$LIM_BETA_PASSWORD" ]]; then
+              echo "::error::Missing required GitHub Secrets: LIM_BETA_KEYSTORE_B64 and LIM_BETA_PASSWORD"
+              exit 1
+            fi
+          else
+            if [[ -z "$LIM_RELEASE_KEYSTORE_B64" || -z "$LIM_RELEASE_PASSWORD" ]]; then
+              echo "::error::Missing required GitHub Secrets: LIM_RELEASE_KEYSTORE_B64 and LIM_RELEASE_PASSWORD"
+              exit 1
+            fi
+          fi
+
+  check:
+    name: Verify Suite
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - uses: extractions/setup-just@v3
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-check
+      - name: Install Linux development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libclang-dev
+      - name: Run full check suite
+        run: just check
+      - name: Render fixture screenshot
+        run: just headless
+
+  build-and-sign:
+    name: Build & Sign (${{ needs.resolve.outputs.channel }})
+    needs: [resolve, check]
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.sign.outputs.tag }}
+      version: ${{ steps.sign.outputs.version }}
+      apk_name: ${{ steps.sign.outputs.apk_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - uses: extractions/setup-just@v3
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ needs.resolve.outputs.channel }}
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK and NDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.1.0'
+
+      - name: Build Android APK
+        env:
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          CARGO_BUILD_JOBS: '4'
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export GRADLE="$(command -v gradle)"
+          just apk "$CHANNEL"
+          if [[ "$CHANNEL" == "release" ]]; then
+            just sdk
+          fi
+
+      - name: Sign, verify and validate version
+        id: sign
+        env:
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          TARGET_TAG: ${{ needs.resolve.outputs.tag }}
+          LIM_BETA_KEYSTORE_B64: ${{ secrets.LIM_BETA_KEYSTORE_B64 }}
+          LIM_BETA_PASSWORD: ${{ secrets.LIM_BETA_PASSWORD }}
+          LIM_RELEASE_KEYSTORE_B64: ${{ secrets.LIM_RELEASE_KEYSTORE_B64 }}
+          LIM_RELEASE_PASSWORD: ${{ secrets.LIM_RELEASE_PASSWORD }}
+        run: |
+          upload="$RUNNER_TEMP/release-assets"
+          rm -rf "$upload"
+          mkdir -p "$upload"
+
+          if [[ "$CHANNEL" == "beta" ]]; then
+            ks="$RUNNER_TEMP/beta.p12"
+            pw="$RUNNER_TEMP/beta.pass"
+            printf '%s' "$LIM_BETA_KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > "$ks"
+            printf '%s\n' "$LIM_BETA_PASSWORD" > "$pw"
+            chmod 600 "$ks" "$pw"
+
+            out="$(LIM_BETA_KEYSTORE="$ks" LIM_BETA_PASSWORD_FILE="$pw" just sign-beta --force)"
+            printf '%s\n' "$out"
+            signed_apk="$(printf '%s\n' "$out" | tail -n 1)"
+            just verify-beta "$signed_apk"
+          else
+            ks="$RUNNER_TEMP/release.p12"
+            pw="$RUNNER_TEMP/release.pass"
+            printf '%s' "$LIM_RELEASE_KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > "$ks"
+            printf '%s\n' "$LIM_RELEASE_PASSWORD" > "$pw"
+            chmod 600 "$ks" "$pw"
+
+            out="$(LIM_RELEASE_KEYSTORE="$ks" LIM_RELEASE_PASSWORD_FILE="$pw" just sign)"
+            printf '%s\n' "$out"
+            signed_apk="$(printf '%s\n' "$out" | tail -n 1)"
+            just verify "$signed_apk"
+          fi
+
+          release_dir="$(dirname "$signed_apk")"
+          version="$(basename "$release_dir")"
+          apk_name="$(basename "$signed_apk")"
+          tag="$TARGET_TAG"
+          if [[ -z "$tag" ]]; then
+            if [[ "$CHANNEL" == "beta" ]]; then
+              tag="beta-latest"
+            else
+              tag="v$version"
+            fi
+          fi
+
+          if [[ "$tag" == v* ]]; then
+            tag_ver="${tag#v}"
+            if [[ "$CHANNEL" == "release" && "$tag_ver" != "$version" ]]; then
+              echo "::error::Release tag '$tag' does not match APK versionName '$version'"
+              exit 1
+            elif [[ "$CHANNEL" == "beta" && "$tag_ver" != "$version" && "$tag_ver" != "${version}."* ]]; then
+              echo "::error::Beta tag '$tag' does not match APK versionName '$version' (expected v${version} or v${version}.N)"
+              exit 1
+            fi
+          fi
+
+          cp "$signed_apk" "$release_dir/SHA256SUMS" "$release_dir/mapping.txt" "$upload/"
+          if [[ "$CHANNEL" == "release" ]]; then
+            cp artifacts/miaobili-mbx-sdk.tar.gz "$upload/"
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "apk_name=$apk_name"
+          } >> "$GITHUB_OUTPUT"
+          ls -lh "$upload"
+
+      - name: Clean up temporary signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/beta.p12" "$RUNNER_TEMP/beta.pass" "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/release.pass"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miaobili-lim-${{ needs.resolve.outputs.channel }}-${{ steps.sign.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 90
+          path: ${{ runner.temp }}/release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build-and-sign]
+    if: needs.resolve.outputs.publish_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: miaobili-lim-${{ needs.resolve.outputs.channel }}-${{ needs.build-and-sign.outputs.tag }}
+          path: dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          TAG: ${{ needs.build-and-sign.outputs.tag }}
+          VERSION: ${{ needs.build-and-sign.outputs.version }}
+          APK_NAME: ${{ needs.build-and-sign.outputs.apk_name }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: |
+          checksum="$(cat dist/SHA256SUMS)"
+          if [[ "$CHANNEL" == "beta" ]]; then
+            title="MiaoBili LIM Beta (${TAG})"
+            channel_desc="Beta (\`com.miaobili.lim.beta\`, \`bilimili beta\`, coexists with release)"
+            release_flags=(--prerelease --latest=false)
+          else
+            title="MiaoBili LIM ${TAG}"
+            channel_desc="Release (\`com.miaobili.lim\`, \`bilimili\`)"
+            release_flags=(--latest)
+          fi
+
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          - Channel: **${channel_desc}**
+          - Version: \`${VERSION}\` (\`${GITHUB_SHA::7}\`)
+          - Verification: \`just check\` + signature & 16 KiB alignment check passed
+
+          ### SHA-256
+          \`\`\`
+          ${checksum}
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$TAG" == "beta-latest" ]]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+                -f sha="$GITHUB_SHA" \
+                -F force=true
+              old_apks="$(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -E '\.apk$' || true)"
+              while IFS= read -r old; do
+                if [[ -n "$old" && "$old" != "$APK_NAME" ]]; then
+                  gh release delete-asset "$TAG" "$old" --yes || true
+                fi
+              done <<<"$old_apks"
+            fi
+            gh release edit "$TAG" \
+              "${release_flags[@]}" \
+              --title "$title" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              "${release_flags[@]}" \
+              --title "$title" \
+              --generate-notes \
+              --notes "$(cat "$RUNNER_TEMP/notes.md")"
+          fi

@@ -47,6 +47,22 @@ just sign-beta
 
 Beta 包采用与正式版相同的 R8 混淆、资源精简和原生库无损压缩，使用独立包名 `com.miaobili.lim.beta` 与独立 PKCS12 证书（默认路径 `~/.local/share/miaobili-lim/signing/beta.p12` 与 `~/.config/miaobili-lim/signing/beta.pass`，可用 `LIM_BETA_KEYSTORE` / `LIM_BETA_PASSWORD_FILE` 覆盖）。输出保存在 `artifacts/releases/lim-beta/<版本>/`，复用旧版本目录时可传 `just sign-beta --force`。`just verify-beta 文件.apk` 校验 Beta 证书与 16 KiB 对齐。Beta 证书为 `CN=MiaoBili LIM Beta`，SHA-256 为 `7afa2ce5c6eb0d57ce26e53d29c0f82d0a9b4a40dc72736c01606046a05b3a92`。
 
+## CI/CD 自动构建与发布
+
+仓库包含两套 GitHub Actions 工作流：
+
+- [build.yml](../../.github/workflows/build.yml)（日常 CI 与分支自动构建）：监听 `main` 与 `beta` 的 push、PR 及手动触发，并行执行 `just check` + `just headless` 与对应变体的 Android ARM64 R8 打包（`beta` 构建 `beta`，`main` 构建 `release` + MBX SDK）。当向 `beta` 推送且仓库已配置 Beta 签名 Secrets 时，会自动签名、验签并滚动更新 `beta-latest` GitHub Prerelease（未配置 Secrets 或 PR 事件时仅上传未签名产物）。
+- [release.yml](../../.github/workflows/release.yml)（正式版与测试版自动签发）：推送 `vX.Y.Z` 标签自动验证并签发正式版 GitHub Release（附带签名 APK、`SHA256SUMS`、`mapping.txt` 与 MBX SDK）；推送 `vX.Y.Z-beta` / `vX.Y.Z-beta.N` 标签自动验证并签发 Beta Prerelease；也可在 GitHub Actions 页面通过 `workflow_dispatch` 选择 `beta` 或 `release` 手动触发。
+
+在仓库 `Settings → Secrets and variables → Actions` 配置以下 Secrets（或用 `gh secret set` 写入）：
+
+| Secret 名称 | 用途 |
+| --- | --- |
+| `LIM_BETA_KEYSTORE_B64` | `base64 -w0 ~/.local/share/miaobili-lim/signing/beta.p12` |
+| `LIM_BETA_PASSWORD` | `~/.config/miaobili-lim/signing/beta.pass` 内容 |
+| `LIM_RELEASE_KEYSTORE_B64` | `base64 -w0 ~/.local/share/miaobili-lim/signing/release.p12` |
+| `LIM_RELEASE_PASSWORD` | `~/.config/miaobili-lim/signing/release.pass` 内容 |
+
 ## 离线测试
 
 执行 `just apk fixtures` 时，脚本优先读取 `LIM_FIXTURE_MEDIA` 指定的合成测试视频，默认路径为仓库内的 `artifacts/lim-migration/fixture-media.mp4`。若默认文件不存在，脚本通过 FFmpeg 生成 30 秒的测试图和低音量 440 Hz 正弦波，需要启用 libx264 和 AAC 编码器。请只使用自行合成的测试素材。只有测试版打包此文件。
