@@ -18,9 +18,10 @@ just apk
 | --- | --- | --- |
 | `debug`（默认） | `com.miaobili.lim` | `debug/app-debug.apk`，调试签名 |
 | `fixtures` | `com.miaobili.lim.fixtures` | `fixtures/app-fixtures.apk`，调试签名 |
+| `beta` | `com.miaobili.lim.beta` | `beta/app-beta-unsigned.apk`，R8 压缩裁剪，独立 Beta 签名，与正式版共存 |
 | `release` | `com.miaobili.lim` | `release/app-release-unsigned.apk`，发布前需签名 |
 
-只有 `release` 使用 `bilimili` 和粉蓝渐变图标（25）。`debug`、`fixtures`、`mbxlab` 均显示 `bilimili test` 和蓝底图标（24）。`debug` 仍与正式版共用包名并连接真实服务。修改 [SVG 源文件](../../assets/brand) 后运行 `python3 assets/brand/android.py` 更新启动器图层。
+只有 `release` 使用 `bilimili` 和粉蓝渐变图标（25）。`beta` 使用 `bilimili beta` 和蓝底图标（24），与正式版使用独立包名、独立签名与完全隔离的数据目录，可直接并存安装。`debug`、`fixtures`、`mbxlab` 均显示 `bilimili test` 和蓝底图标（24）。`debug` 仍与正式版共用包名并连接真实服务。修改 [SVG 源文件](../../assets/brand) 后运行 `python3 assets/brand/android.py` 更新启动器图层。
 
 在平板上测量时使用 `LIM_OPTIMIZED=1 just apk debug` 或 `LIM_OPTIMIZED=1 just apk fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。调试包与正式包使用相同包名，但证书不同。保留设备原有的签名渠道以便原地升级。
 
@@ -36,6 +37,31 @@ just sign
 ```
 
 可用 `LIM_RELEASE_KEYSTORE` 和 `LIM_RELEASE_PASSWORD_FILE` 指定密钥库与密码文件的路径。密钥与密码文件均保存在仓库之外。`just verify 文件.apk` 可以独立复核成品，无需私钥。0.1.0 起正式证书为 `CN=MiaoBili LIM Release`，SHA-256 为 `33337527e4e68ff5ceba33807a3d0fe542b2d1b1bd5de51da785bb470eb79eef`。
+
+## Beta 渠道签名（与正式版共存）
+
+```sh
+just apk beta
+just sign-beta
+```
+
+Beta 包采用与正式版相同的 R8 混淆、资源精简和原生库无损压缩，使用独立包名 `com.miaobili.lim.beta` 与独立 PKCS12 证书（默认路径 `~/.local/share/miaobili-lim/signing/beta.p12` 与 `~/.config/miaobili-lim/signing/beta.pass`，可用 `LIM_BETA_KEYSTORE` / `LIM_BETA_PASSWORD_FILE` 覆盖）。输出保存在 `artifacts/releases/lim-beta/<版本>/`，复用旧版本目录时可传 `just sign-beta --force`。`just verify-beta 文件.apk` 校验 Beta 证书与 16 KiB 对齐。Beta 证书为 `CN=MiaoBili LIM Beta`，SHA-256 为 `7afa2ce5c6eb0d57ce26e53d29c0f82d0a9b4a40dc72736c01606046a05b3a92`。
+
+## CI/CD 自动构建与发布
+
+仓库包含两套 GitHub Actions 工作流：
+
+- [build.yml](../../.github/workflows/build.yml)（日常 CI 与分支自动构建）：监听 `main` 与 `beta` 的 push、PR 及手动触发，并行执行 `just check` + `just headless` 与对应变体的 Android ARM64 R8 打包（`beta` 构建 `beta`，`main` 构建 `release` + MBX SDK）。当向 `beta` 推送且仓库已配置 Beta 签名 Secrets 时，会自动签名、验签并滚动更新 `beta-latest` GitHub Prerelease（未配置 Secrets 或 PR 事件时仅上传未签名产物）。
+- [release.yml](../../.github/workflows/release.yml)（正式版与测试版自动签发）：推送 `vX.Y.Z` 标签自动验证并签发正式版 GitHub Release（附带签名 APK、`SHA256SUMS`、`mapping.txt` 与 MBX SDK）；推送 `vX.Y.Z-beta` / `vX.Y.Z-beta.N` 标签自动验证并签发 Beta Prerelease；也可在 GitHub Actions 页面通过 `workflow_dispatch` 选择 `beta` 或 `release` 手动触发。
+
+在仓库 `Settings → Secrets and variables → Actions` 配置以下 Secrets（或用 `gh secret set` 写入）：
+
+| Secret 名称 | 用途 |
+| --- | --- |
+| `LIM_BETA_KEYSTORE_B64` | `base64 -w0 ~/.local/share/miaobili-lim/signing/beta.p12` |
+| `LIM_BETA_PASSWORD` | `~/.config/miaobili-lim/signing/beta.pass` 内容 |
+| `LIM_RELEASE_KEYSTORE_B64` | `base64 -w0 ~/.local/share/miaobili-lim/signing/release.p12` |
+| `LIM_RELEASE_PASSWORD` | `~/.config/miaobili-lim/signing/release.pass` 内容 |
 
 ## 离线测试
 

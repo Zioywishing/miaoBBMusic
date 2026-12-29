@@ -10,6 +10,7 @@ use tokio::{
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Settings {
+    pub enabled: bool,
     pub mode: Mode,
     pub auto: bool,
     pub restore: bool,
@@ -18,6 +19,9 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn patch(mut self, value: &Value) -> Self {
+        if let Some(enabled) = value["enablePlayQueue"].as_bool() {
+            self.enabled = enabled;
+        }
         if let Some(mode) = value["playMode"].as_str().and_then(Mode::parse) {
             self.mode = mode;
         }
@@ -29,6 +33,9 @@ impl Settings {
         }
         if let Some(restore) = value["restoreQueueOnLaunch"].as_bool() {
             self.restore = restore;
+        }
+        if !self.enabled {
+            self.restore = false;
         }
         self
     }
@@ -90,7 +97,7 @@ impl Store {
                             .await
                             .map(|value| Settings::read(&value["value"]));
                         let load = matches!(request, Request::Load);
-                        let restore = load && settings.as_ref().is_ok_and(|s| s.restore);
+                        let restore = load && settings.as_ref().is_ok_and(|s| s.enabled && s.restore);
                         let resume = load && settings.as_ref().is_ok_and(|s| s.resume);
                         emit(Event::Settings(settings, false));
                         if restore {

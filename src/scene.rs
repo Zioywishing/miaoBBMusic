@@ -110,6 +110,8 @@ pub struct Lane {
     pub horizontal: bool,
     /// Every image in this vertical lane is a direct card cover.
     pub card_feed: bool,
+    /// Image range and vertical preload margin for a grid or icon strip.
+    pub image_window: Option<(std::ops::Range<usize>, f32)>,
     pub slot: Slot<[f32; 2]>,
 }
 
@@ -1247,6 +1249,25 @@ impl Scene {
         let viewport = Rect::from_wh(w, h);
         let preload = Rect::from_xywh(0., -h * 0.6, w, h * 2.2);
         let snapshot = engine.spatial_snapshot(self.viewport)?;
+        // A mapped image rect alone does not account for ancestor clipping.
+        // Map each opted-in lane once, including its current transition transform.
+        let mut windows = Vec::new();
+        for lane in self.lanes.values() {
+            let Some((indices, margin)) = &lane.image_window else {
+                continue;
+            };
+            let [width, height] = lane.state.viewport_size();
+            let mut clip = snapshot
+                .map_rect(Some(lane.node), None, Rect::from_wh(width, height))
+                .unwrap_or_else(|_| Rect::new_empty());
+            let bounds = if clip.intersect(viewport) {
+                (clip, clip.with_outset((0., *margin)), lane.horizontal)
+            } else {
+                (Rect::new_empty(), Rect::new_empty(), false)
+            };
+            windows.push((indices, bounds));
+        }
+        let mut controls = Vec::new();
         let mut onscreen = Vec::new();
         let mut next = Vec::new();
         for (idx, i) in self.images.iter().enumerate() {
@@ -1256,17 +1277,23 @@ impl Scene {
             let Ok(rect) = snapshot.map_rect(Some(i.node), None, Rect::from_wh(i.w, i.h)) else {
                 continue;
             };
-            // Give onscreen images the available fetches before offscreen
-            // rows. Map each node once, retaining the same preload distance.
-            if viewport.intersects(rect) {
-                onscreen.push(idx);
-            } else if preload.intersects(rect) {
+            let (clip, nearby, icon_strip) = windows
+                .iter()
+                .find(|(indices, _)| indices.contains(&idx))
+                .map_or((viewport, preload, false), |(_, bounds)| *bounds);
+            if clip.intersects(rect) {
+                if icon_strip {
+                    controls.push(idx);
+                } else {
+                    onscreen.push(idx);
+                }
+            } else if nearby.intersects(rect) {
                 next.push(idx);
             }
         }
         let mut ready = Vec::new();
         let mut awaiting_indices = Vec::new();
-        for idx in onscreen.into_iter().chain(next) {
+        for idx in controls.into_iter().chain(onscreen).chain(next) {
             let i = &self.images[idx];
             let tier = i.role.target_tier(i.w, i.h, dpr);
             if let Some(resolved) = images.request_progressive(&i.url, i.role, tier, i.stage) {

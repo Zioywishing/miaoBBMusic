@@ -15,9 +15,10 @@ def more():
     check("detail-related", "detail", has="go.detail", shot=True)
     tap("player.toggle")
     time.sleep(2.8)
-    check("detail-controls-visible", frame=True, paused=False, has="back", shot=True)
+    check("detail-controls-auto-hide", frame=True, paused=False,
+          pred=lambda s: not hits(s, "player.toggle"), shot=True)
     tap("player.controls")
-    check("detail-controls-stay-visible", has="player.toggle")
+    check("detail-controls-tap-show", has="player.toggle")
     tap("player.toggle")
     key(delay=.5)
     tap("player.close")
@@ -85,11 +86,22 @@ def gestures():
     step = -1 if volume < .45 else 1
     vx = x + width // 4
     swipe(vx, y, vx, y + step * (h // 5), 400)
-    check("vertical-volume", frame=True, pred=lambda s: abs(volume-s["volume"]) > .15)
-    swipe(vx, y, vx, y - step * (h // 5), 400)
-    check("volume-return", pred=lambda s: abs(volume-s["volume"]) < .04)
+    check("inline-vertical-no-volume", frame=True, pred=lambda s: abs(volume - s["volume"]) < .01)
     tap("player.fullscreen", delay=.5)
     check("gesture-fullscreen", full=True, frame=True)
+    _, _, fx, fy, fw, fh = hits(read(), "player.controls")[0]
+    fvx = fx + fw // 4
+    swipe(fvx, fy, fvx, fy + step * (fh // 5), 400)
+    check("vertical-volume", full=True, frame=True, pred=lambda s: abs(volume - s["volume"]) > .15)
+    swipe(fvx, fy, fvx, fy - step * (fh // 5), 400)
+    check("volume-return", full=True, pred=lambda s: abs(volume - s["volume"]) < .04)
+    tap("player.controls", delay=.4)
+    tap("player.lock", delay=.4)
+    check("screen-locked", full=True, pred=lambda s: s["locked"])
+    key(delay=.45)
+    check("locked-blocks-back", full=True, pred=lambda s: s["locked"])
+    tap("player.lock", delay=.4)
+    check("screen-unlocked", full=True, pred=lambda s: not s["locked"])
     key(delay=.55)
     check("gesture-return", full=False, paused=True, frame=True)
     record("pass-group", name="gestures")

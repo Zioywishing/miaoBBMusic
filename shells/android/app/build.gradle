@@ -33,6 +33,12 @@ android {
             shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+        beta {
+            initWith(release)
+            applicationIdSuffix = '.beta'
+            versionNameSuffix = '-beta'
+            matchingFallbacks = ['release']
+        }
         mbxlab {
             initWith(debug)
             applicationIdSuffix = '.mbxlab.fixtures'
@@ -69,10 +75,12 @@ android {
         main.java.srcDir('../../../extensions/sdk/java')
         debug.assets.srcDir('build/generated/mbxAssets/debug')
         release.assets.srcDir('build/generated/mbxAssets/release')
+        beta.assets.srcDir('build/generated/mbxAssets/beta')
         fixtures.assets.srcDir('build/generated/mbxAssets/fixtures')
         main.java.srcDir('../../../lim/plugins/platform/lim-input/android/src/main/java')
         debug.jniLibs.srcDir('build/generated/jniLibs/debug')
         release.jniLibs.srcDir('build/generated/jniLibs/release')
+        beta.jniLibs.srcDir('build/generated/jniLibs/beta')
         fixtures.jniLibs.srcDir('build/generated/jniLibs/fixtures')
         fixtures.assets.srcDir('build/generated/fixtureAssets')
         mbxlab.jniLibs.srcDir('build/generated/jniLibs/mbxlab')
@@ -89,7 +97,7 @@ dependencies {
 // The native extension worker uses Android SharedMemory (API 27).
 androidComponents {
     onVariants(selector().all()) { variant ->
-        if (variant.buildType == 'release' || (variant.buildType in ['fixtures', 'mbxlab'] && verifyRelease)) {
+        if (variant.buildType in ['release', 'beta'] || (variant.buildType in ['fixtures', 'mbxlab'] && verifyRelease)) {
             // A direct APK download can compress the native code losslessly.
             // Android extracts it to nativeLibraryDir at install time.
             variant.packaging.jniLibs.useLegacyPackaging.set(compressNative)

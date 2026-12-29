@@ -847,7 +847,7 @@ impl Rich {
                     continue;
                 };
                 let url = s(&emote["url"]);
-                if url.is_empty() {
+                if url.is_empty() || ui.image_failed(url) {
                     continue;
                 }
                 let side = match (comment, n(&emote["size"]) == 2) {
@@ -2085,15 +2085,28 @@ pub(crate) fn indicator(kind: &str) -> [f32; 2] {
     [4., 24.]
 }
 
-fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub fn following_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
     if !signed_in(ui)
         && (ui.auth["status"].is_string()
-            || buttons(page).any(|b| matches!(&b.action,Action::Go(r) if r.name=="login")))
+            || buttons(page).any(|b| matches!(&b.action, Action::Go(r) if r.name == "login")))
     {
-        return login_gate(ui, a, false);
+        return 0.;
     }
+    let mobile = ui.w <= MOBILE;
+    let gap = if mobile { 16. } else { 18.390625 };
+    let up_h = if ui.following.is_some() {
+        let side = if mobile { 44. } else { 48. };
+        8.78125 + side + 6.390625 + 24.
+    } else {
+        0.
+    };
+    up_h + gap + 44.
+}
+
+pub fn following_header(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let a = Area { x, y, w };
     let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
-    let mut h = up_strip(ui, a) + gap;
+    let h = up_strip(ui, a) + gap;
     let extent = FEED_TABS.iter().map(|t| t.2).sum::<f32>();
     let slots = crate::components::row(
         Rect::from_xywh(a.x, a.y + h, extent, 44.),
@@ -2117,10 +2130,28 @@ fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             item.hit(ui, || action);
         }
     }
-    h += 44. + gap;
+    h + 44.
+}
+
+pub fn following_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
+    let mut h = 0.;
     crate::tabs::body(ui, ui.following.map(|v| &v.transition), |ui| {
-        h += following_body(ui, page, a.down(h), gap);
+        h += following_body(ui, page, Area { x, y, w }, gap);
     });
+    h
+}
+
+fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    if !signed_in(ui)
+        && (ui.auth["status"].is_string()
+            || buttons(page).any(|b| matches!(&b.action,Action::Go(r) if r.name=="login")))
+    {
+        return login_gate(ui, a, false);
+    }
+    let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
+    let mut h = following_header(ui, a.x, a.y, a.w) + gap;
+    h += following_content(ui, page, a.x, a.y + h, a.w);
     h
 }
 
@@ -3204,9 +3235,14 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let caption = format!("共 {total} 集");
     let title = fallback(s(&folder["title"]), &page.title);
     let desc = s(&folder["description"]);
+    let queue_enabled = ui.settings["enablePlayQueue"] == true;
     let action_h = if small { 44. } else { 38. };
     let button_w = 114.8;
-    let actions_w = button_w + 8.8 + 103.6;
+    let actions_w = if queue_enabled {
+        button_w + 8.8 + 103.6
+    } else {
+        button_w
+    };
     let stacked = small || a.w < 42. + 224. + 20. + actions_w;
     let tw = a.w - 42. - if stacked { 0. } else { actions_w + 20. };
     let heading = CopyBlock::new(ui, title, tw, 16.8, 1.35, 600, p.ink, None);
@@ -3257,15 +3293,17 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         true,
         queue_action("ui.playAll"),
     );
-    icon_button(
-        ui,
-        actions.at(button_w + 8.8, 0., 103.6),
-        action_h,
-        "加入队列",
-        "queue",
-        false,
-        queue_action("ui.enqueueAll"),
-    );
+    if queue_enabled {
+        icon_button(
+            ui,
+            actions.at(button_w + 8.8, 0., 103.6),
+            action_h,
+            "加入队列",
+            "queue",
+            false,
+            queue_action("ui.enqueueAll"),
+        );
+    }
     h += head_h + 16.;
     if episodes.is_empty() {
         if ui.loading {
@@ -3924,10 +3962,21 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
 }
 // The underlay and controls always use the exact same media rectangle.
 pub fn live_stage(ui: &Ui<'_>, x: f32, y: f32, w: f32) -> [f32; 4] {
+    let safe_top = ui.settings["safeAreaInsetTop"]
+        .as_f64()
+        .unwrap_or(0.)
+        .max(0.) as f32;
+    let top = y.max(safe_top);
+    let avail_h = (ui.h - top).max(1.);
     if ui.w <= crate::chrome::NARROW {
-        [x, y, w, (w * RATIO).min(ui.h * 0.52)]
+        [x, top, w, (w * RATIO).min(avail_h * 0.52)]
     } else {
-        [x, y, (w - crate::chrome::rail_width(ui.w)).max(1.), ui.h]
+        [
+            x,
+            top,
+            (w - crate::chrome::rail_width(ui.w)).max(1.),
+            avail_h,
+        ]
     }
 }
 fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
@@ -3935,6 +3984,9 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let v = &page.extra["room"];
     let mobile = ui.w <= crate::chrome::NARROW;
     let [x, y, w, h] = live_stage(ui, a.x, a.y, a.w);
+    if mobile && y > 0. {
+        ui.rect(0., 0., ui.w, y, 0., Color::BLACK);
+    }
     let stage = Area { x, y, w };
     let top = if mobile { y + h } else { y };
     let side = if mobile { x } else { x + w };
@@ -3945,7 +3997,7 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let white = Color::from_rgb(242, 243, 245);
     if !v.is_object() {
         // Use the dark stage background immediately to avoid a grey-to-black flash.
-        stage.fill(ui, h, r, Color::from_rgb(11, 12, 15));
+        stage.fill(ui, h, r, Color::BLACK);
         let row = crate::components::video_row(ui, [x, y, w, h]);
         crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
         if ui.loading {
@@ -3994,7 +4046,7 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         };
         return top + initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b));
     }
-    stage.fill(ui, h, r, Color::from_rgb(11, 12, 15));
+    stage.fill(ui, h, r, Color::BLACK);
     let online = n(&v["liveStatus"]) == 1;
     let has_stage = online && ui.route.params["playerUi"]["danmakuEnabled"].is_boolean();
     if online {

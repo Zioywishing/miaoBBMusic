@@ -35,8 +35,9 @@ case "${1:-debug}" in
                 -pix_fmt yuv420p -c:a aac -af volume=0.1 -movflags +faststart "$asset"
         fi
         ;;
+    beta) options=(--release); profile=release; variant=beta ;;
     release) options=(--release); profile=release; variant=release ;;
-    *) echo "Usage: $0 [debug|fixtures|release]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [debug|fixtures|beta|release]" >&2; exit 2 ;;
 esac
 
 if [[ "${LIM_OPTIMIZED:-0}" == 1 && "$profile" != release ]]; then
@@ -45,7 +46,7 @@ if [[ "${LIM_OPTIMIZED:-0}" == 1 && "$profile" != release ]]; then
 fi
 
 if [[ "${LIM_PROFILE:-0}" == 1 ]]; then
-    [[ "$variant" != release ]] || { echo "Profiling is for debuggable variants only" >&2; exit 2; }
+    [[ "$variant" != release && "$variant" != beta ]] || { echo "Profiling is for debuggable variants only" >&2; exit 2; }
     options+=(--features profiling)
 fi
 
@@ -109,7 +110,7 @@ done
 "$gradle" --max-workers=2 -p "$root/shells/android" ":app:assemble${variant^}"
 
 apk="$build/outputs/apk/$variant/app-$variant.apk"
-if [[ "$variant" == release ]]; then apk="${apk%.apk}-unsigned.apk"; fi
+if [[ "$variant" == release || "$variant" == beta ]]; then apk="${apk%.apk}-unsigned.apk"; fi
 unzip -Z1 "$apk" | grep -Fx "lib/$abi/$library" >/dev/null
 unzip -Z1 "$apk" | grep -Fx "lib/$abi/libmbxrunner.so" >/dev/null
 if [[ "${LIM_MBX_EMPTY:-0}" != 1 && ( -n "${LIM_BUILTIN_MBX:-}" || "${LIM_BUNDLE_SEPARATION:-0}" == 1 ) ]]; then

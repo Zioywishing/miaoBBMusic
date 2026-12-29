@@ -280,7 +280,14 @@ final class HostCommandDispatcher {
     }
 
     private void handlePresent(JSONObject cmd) {
-        activity.playerFullscreen(cmd.optBoolean("fullscreen", false));
+        activity.presentWindow(
+                cmd.optBoolean("fullscreen", false),
+                cmd.optBoolean("inStage", false),
+                cmd.optBoolean("autoRotateFullscreen", false),
+                cmd.optBoolean("portraitVideo", false),
+                cmd.optBoolean("screenLocked", false),
+                cmd.optBoolean("lightStatusBar", true),
+                cmd.optBoolean("lightNavBar", true));
         activity.setCanBack(cmd.optBoolean("back", false));
         activity.setKeepScreenOnWanted(cmd.optBoolean("keepScreenOn", false));
         if (glView != null) {

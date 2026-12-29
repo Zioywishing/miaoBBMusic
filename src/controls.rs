@@ -1,7 +1,9 @@
 //! Retained overlays for PlayerView, LiveRoomView and MiniPlayerBar.
 //! The owner of the video surface also owns the clock, gestures and visibility.
 //! Optional session UI state lives under route.params.playerUi, never in the decoder.
+mod geometry;
 mod progress;
+pub(crate) use geometry::{StageMotion, center as stage_center};
 pub(crate) use progress::indicator;
 
 use progress::Playhead;
@@ -128,6 +130,7 @@ pub(crate) fn pause_badge(
     size: f32,
     active: bool,
     matrix: Slot<skia_safe::Matrix>,
+    hit_matrix: Option<Slot<skia_safe::Matrix>>,
     plate: &mut crate::glass::PausePlate,
     video: bool,
     foreground: Option<Slot<f32>>,
@@ -159,7 +162,9 @@ pub(crate) fn pause_badge(
         }
     });
     if active {
-        ui.hit(x, y, size, size, run("player.toggle"))
+        layer(ui, hit_matrix, None, true, |ui| {
+            ui.hit(x, y, size, size, run("player.toggle"))
+        });
     }
 }
 
@@ -540,6 +545,7 @@ impl VodLayout {
 }
 
 struct Stage<'a> {
+    motion: &'a StageMotion,
     rect: Bounds,
     status: &'a Status,
     props: &'a Value,
@@ -548,8 +554,7 @@ struct Stage<'a> {
     radius: f32,
 }
 
-// All overlay children use window coordinates. Changing just this parent's
-// matrix keeps painting, the player's tap target and slider hit boxes together.
+// A local group keeps its paint and hit nodes in the same window coordinates.
 pub(crate) fn layer(
     ui: &mut Ui<'_>,
     transform: Option<Slot<skia_safe::Matrix>>,
@@ -595,15 +600,18 @@ pub(crate) fn layer(
 
 pub(crate) fn shown(ui: &Ui<'_>, status: &Status, visible: bool) -> bool {
     let props = &ui.route.params["playerUi"];
+    if props["screenLocked"] == true {
+        return visible;
+    }
     visible
         || paused(status)
         || props["sidebar"].is_boolean()
-        || (!status.live
-            && (status.loading || status.error.as_ref().is_some_and(|s| !s.is_empty())))
+        || (!status.live && status.error.as_ref().is_some_and(|s| !s.is_empty()))
 }
 
 pub(crate) fn render(
     ui: &mut Ui<'_>,
+    motion: &StageMotion,
     rect: [f32; 4],
     status: &crate::playback::Status,
     title: &str,
@@ -619,6 +627,7 @@ pub(crate) fn render(
     let props = &route.params["playerUi"];
     let pip = props["desktopMini"] == true && !status.live;
     let stage = Stage {
+        motion,
         rect,
         status,
         props,
@@ -628,7 +637,9 @@ pub(crate) fn render(
     };
     // The surface stays interactive while the chrome is hidden. All specific
     // controls are registered afterwards, so they win over this hit target.
-    ui.hit(x, y, w, h, run("player.controls"));
+    motion.stretch(ui, geometry::surface, |ui| {
+        ui.hit(x, y, w, h, run("player.controls"));
+    });
     let error = status.error.as_deref().filter(|s| !s.is_empty());
     // The host attaches "sidebar" only while Modal::Drawer is open. Its
     // boolean selects split (true) or overlay (false) presentation.
@@ -637,19 +648,35 @@ pub(crate) fn render(
     if (!status.live || fullscreen) && !status.audio_only && props["audioFocusMode"] != true {
         let brightness = props["stageBrightness"].as_f64().unwrap_or(1.) as f32;
         if brightness < 0.999 {
-            ui.rect(
-                x,
-                y,
-                w,
-                h,
-                stage.radius,
-                alpha(Color::BLACK, (1. - brightness).clamp(0., 1.) * 0.78),
-            );
+            motion.stretch(ui, geometry::surface, |ui| {
+                ui.rect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    stage.radius,
+                    alpha(Color::BLACK, (1. - brightness).clamp(0., 1.) * 0.78),
+                );
+            });
         }
     }
     let reduced =
         ui.scene.reduced || props["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
-    let boost = props["boostActive"] == true && !status.live;
+    let landscape = w > h;
+    let locked = fullscreen && !pip && landscape && props["screenLocked"] == true;
+    let boost = !locked && props["boostActive"] == true && !status.live;
+    if locked {
+        let _ = overlay_fade(ui, "player.overlay.header", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.error", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.spinner", false, reduced);
+        let _ = overlay_fade(ui, "player.overlay.autoNext", false, reduced);
+        if mounted {
+            layer(ui, None, opacity, shown, |ui| {
+                stage.lock_button(ui, true);
+            });
+        }
+        return;
+    }
     let header_allowed = mounted && (fullscreen || !drawer_open);
     let (header_keep, header_fade) = overlay_fade(ui, "player.overlay.header", !boost, reduced);
     if header_allowed && header_keep {
@@ -709,11 +736,48 @@ pub(crate) fn render(
             } else {
                 stage.vod_bar(ui, reduced);
             }
+            if fullscreen && !pip && landscape && !boost && !drawer_open {
+                stage.lock_button(ui, false);
+            }
         });
     }
 }
 
 impl Stage<'_> {
+    fn lock_button(&self, ui: &mut Ui<'_>, locked: bool) {
+        let [x, _, w, h] = self.rect;
+        if !self.fullscreen || self.pip || w <= h || w < 160. || h < 140. {
+            return;
+        }
+        let safe_left = self.props["safeLeft"].as_f64().unwrap_or(0.) as f32;
+        let d = 44.;
+        let r = 12.;
+        let bx = x + safe_left.max(16.);
+        let position = move |[x, y, _, h]: Bounds| {
+            let min_y = y + 56.;
+            let max_y = (y + h - 104.).max(min_y);
+            (x, (y + (h - d) * 0.5).clamp(min_y, max_y))
+        };
+        let by = position(self.rect).1;
+        self.motion.follow(ui, position, |ui| {
+            let bounds = [bx, by, d, d];
+            shadow(ui, bounds, r, &[(4., 16., alpha(Color::BLACK, 0.34))]);
+            let (bg, fg) = if locked {
+                (alpha(Color::BLACK, 0.68), CTA)
+            } else {
+                (alpha(Color::BLACK, 0.52), INK)
+            };
+            ui.rect(bx, by, d, d, r, bg);
+            ui.icon(
+                if locked { "lock" } else { "unlock" },
+                bx + (d - 18.) / 2.,
+                by + (d - 18.) / 2.,
+                18.,
+                fg,
+            );
+            ui.hit(bx, by, d, d, run("player.lock"));
+        });
+    }
     fn header(&self, ui: &mut Ui<'_>, title: &str, reduced: bool) {
         let [x, y, w, _] = self.rect;
         let p = self.props;
@@ -740,7 +804,9 @@ impl Stage<'_> {
         let loop_a = p["loopA"].as_u64();
         let loop_b = p["loopB"].as_u64();
         let loop_count = p["loopCount"].as_u64();
-        let area = crate::components::video_row(ui, self.rect);
+        let safe = crate::components::window(ui, false);
+        let row = move |rect| crate::components::video_row_in(safe, rect);
+        let area = row(self.rect);
         let compact = area.width() <= 480.;
         let pip = pip && area.width() > 496.;
         let live_sleep = if compact && p["sleepMode"] == "end-of-track" && !raw_sleep.is_empty() {
@@ -795,35 +861,49 @@ impl Stage<'_> {
         let wrap = tools + 96. > area.width();
         let bar = crate::components::TopBar::layout(area, 44. + if wrap { 0. } else { tools }, 8.);
         let cy = area.center_y();
-        shade(
+        let extra = if wrap { 76. } else { 32. };
+        self.motion.stretch(
             ui,
-            self.rect,
-            area.bottom - y + if wrap { 76. } else { 32. },
-            0.,
-            Edge::Header,
+            move |r: Bounds| {
+                let [x, y, w, h] = r;
+                Rect::from_xywh(x, y, w, (row(r).bottom - y + extra).min(h))
+            },
+            |ui| shade(ui, self.rect, area.bottom - y + extra, 0., Edge::Header),
         );
-        button(
-            ui,
-            [
-                bar.back.left,
-                bar.back.top,
-                bar.back.width(),
-                bar.back.height(),
-            ],
-            "back",
-            22.,
-            INK,
-            Action::Back,
-        );
+        let start = move |r| {
+            let row = row(r);
+            (row.left, row.top)
+        };
+        let end = move |r| {
+            let row = row(r);
+            (row.right, row.top)
+        };
+        self.motion.follow(ui, start, |ui| {
+            button(
+                ui,
+                [
+                    bar.back.left,
+                    bar.back.top,
+                    bar.back.width(),
+                    bar.back.height(),
+                ],
+                "back",
+                22.,
+                INK,
+                Action::Back,
+            )
+        });
         let settings = bar.actions.right - 44.;
-        button(
-            ui,
-            [settings, cy - 22., 44., 44.],
-            "settings",
-            22.,
-            INK,
-            run("player.more"),
-        );
+        self.motion.follow(ui, end, |ui| {
+            button(
+                ui,
+                [settings, cy - 22., 44., 44.],
+                "settings",
+                22.,
+                INK,
+                run("player.more"),
+            )
+        });
         let extras = |ui: &mut Ui<'_>, x: f32, cy: f32| {
             let [loop_slot, _, sleep_slot, pip_slot] = crate::components::row(
                 Rect::from_xywh(x, cy - 22., tools, 44.),
@@ -886,47 +966,54 @@ impl Stage<'_> {
             }
         };
         if wrap && tools > 0. {
-            ui.hscroll(
-                "stage.tools",
-                area.left,
-                area.bottom,
-                area.width(),
-                44.,
-                |ui| {
-                    extras(ui, 0., 22.);
-                    tools
-                },
-            );
+            self.motion.follow(ui, start, |ui| {
+                ui.hscroll(
+                    "stage.tools",
+                    area.left,
+                    area.bottom,
+                    area.width(),
+                    44.,
+                    |ui| {
+                        extras(ui, 0., 22.);
+                        tools
+                    },
+                );
+            });
         } else if tools > 0. {
-            extras(ui, bar.actions.left, cy);
+            self.motion
+                .follow(ui, end, |ui| extras(ui, bar.actions.left, cy));
         }
         if self.fullscreen {
             let size = if w <= 860. { 13. } else { 14. };
             let r = bar.title;
-            line(
-                ui,
-                [
-                    r.left,
-                    r.top,
-                    (r.width() - if tools > 0. { 8. } else { 0. }).max(0.),
-                    r.height(),
-                ],
-                &[(title, size, 500, alpha(INK, 0.92))],
-                TextAlign::Left,
-            );
+            let width = (r.width() - if tools > 0. { 8. } else { 0. }).max(0.);
+            let reserved = area.width() - width;
+            self.motion.follow(ui, start, |ui| {
+                self.motion.clip_text(
+                    ui,
+                    r,
+                    move |rect| row(rect).width() - reserved,
+                    |ui| {
+                        line(
+                            ui,
+                            [r.left, r.top, width, r.height()],
+                            &[(title, size, 500, alpha(INK, 0.92))],
+                            TextAlign::Left,
+                        );
+                    },
+                );
+            });
         }
     }
 
     fn vod_bar(&self, ui: &mut Ui<'_>, reduced: bool) {
-        let [x, y, w, h] = self.rect;
+        let [_, y, w, h] = self.rect;
         let p = self.props;
-        let s = self.status;
-        let l = VodLayout::new(
-            ui.w,
-            w,
-            VodLayout::bottom_inset(ui.h, y + h, p["safeBottom"].as_f64().unwrap_or(0.) as f32),
-            self.pip,
-        );
+        let (vw, vh, pip) = (ui.w, ui.h, self.pip);
+        let safe = p["safeBottom"].as_f64().unwrap_or(0.) as f32;
+        let layout =
+            move |bottom| VodLayout::new(vw, w, VodLayout::bottom_inset(vh, bottom, safe), pip);
+        let l = layout(y + h);
         let d = l.button;
         let bounds_h = l.height(self.pip);
         let top = y + h - bounds_h;
@@ -936,7 +1023,24 @@ impl Stage<'_> {
         } else {
             Edge::Footer
         };
-        shade(ui, self.rect, bounds_h, self.radius, edge);
+        self.motion.stretch(
+            ui,
+            move |[x, y, w, h]| {
+                let height = layout(y + h).height(pip).min(h);
+                Rect::from_xywh(x, y + h - height, w, height)
+            },
+            |ui| shade(ui, self.rect, bounds_h, self.radius, edge),
+        );
+        let start = move |[x, y, _, h]: Bounds| (x, y + h - layout(y + h).bottom);
+        self.motion
+            .follow(ui, start, |ui| self.vod_row(ui, &l, top, row, reduced));
+    }
+
+    fn vod_row(&self, ui: &mut Ui<'_>, l: &VodLayout, top: f32, row: f32, reduced: bool) {
+        let [x, _, w, _] = self.rect;
+        let s = self.status;
+        let p = self.props;
+        let d = l.button;
         let mut left = x + l.pad;
         let mut right = x + w - l.pad;
         let duration = s.duration_ms;
@@ -971,68 +1075,78 @@ impl Stage<'_> {
             button(ui, [left, row, d, d], "next", size, INK, run("player.next"));
             left += step;
         }
-        if self.pip {
-            right -= d;
-            button(
-                ui,
-                [right, row, d, d],
-                volume_icon(s.volume),
-                size,
-                INK,
-                run("player.volume"),
-            );
-            left += 4.;
-        } else {
-            right -= d;
-            let expand = if self.fullscreen { "shrink" } else { "expand" };
-            button(
-                ui,
-                [right, row, d, d],
-                expand,
-                size,
-                INK,
-                run("player.fullscreen"),
-            );
-            right -= step;
-            let rate = if (s.speed - 1.).abs() < 0.001 {
-                "倍速".to_string()
-            } else {
-                format!("{}×", s.speed)
-            };
-            center(ui, [right, row, d, d], (&rate, 13., 550, INK));
-            ui.hit(right, row, d, d, more("speed"));
-            let cc = ui.settings["showSubtitles"] == true;
-            let active = cc && p["subtitleActive"] == true;
-            if cc && w > 639. {
-                right -= step;
-                button(
-                    ui,
-                    [right, row, d, d],
-                    "cc",
-                    size,
-                    alpha(INK, if active { 1. } else { 0.72 }),
-                    run("player.subtitles"),
-                );
-                if active {
-                    ui.rect(right + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
-                }
-            }
-            if ui.settings["showDanmaku"] == true {
-                right -= step;
-                self.comments_button(ui, [right, row, d, d], size);
-            }
-            if w > 520. {
-                let slider = if w > 860. { 72. } else { 0. };
-                right -= l.gap + volume_width(d, slider);
-                self.volume(ui, right, row, d, slider);
-            }
-            left += 6.4;
-        }
-        playhead.label(
+        self.motion.follow(
             ui,
-            [left, row, right - left - l.gap, d],
-            w > 319. || self.pip,
-            self.pip,
+            |[_, _, w, _]| (w, 0.),
+            |ui| {
+                if self.pip {
+                    right -= d;
+                    button(
+                        ui,
+                        [right, row, d, d],
+                        volume_icon(s.volume),
+                        size,
+                        INK,
+                        run("player.volume"),
+                    );
+                    left += 4.;
+                } else {
+                    right -= d;
+                    let expand = if self.fullscreen { "shrink" } else { "expand" };
+                    button(
+                        ui,
+                        [right, row, d, d],
+                        expand,
+                        size,
+                        INK,
+                        run("player.fullscreen"),
+                    );
+                    right -= step;
+                    let rate = if (s.speed - 1.).abs() < 0.001 {
+                        "倍速".to_string()
+                    } else {
+                        format!("{}×", s.speed)
+                    };
+                    center(ui, [right, row, d, d], (&rate, 13., 550, INK));
+                    ui.hit(right, row, d, d, more("speed"));
+                    let cc = ui.settings["showSubtitles"] == true;
+                    let active = cc && p["subtitleActive"] == true;
+                    if cc && w > 639. {
+                        right -= step;
+                        button(
+                            ui,
+                            [right, row, d, d],
+                            "cc",
+                            size,
+                            alpha(INK, if active { 1. } else { 0.72 }),
+                            run("player.subtitles"),
+                        );
+                        if active {
+                            ui.rect(right + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
+                        }
+                    }
+                    if ui.settings["showDanmaku"] == true {
+                        right -= step;
+                        self.comments_button(ui, [right, row, d, d], size);
+                    }
+                    if w > 520. {
+                        let slider = if w > 860. { 72. } else { 0. };
+                        right -= l.gap + volume_width(d, slider);
+                        self.volume(ui, right, row, d, slider);
+                    }
+                    left += 6.4;
+                }
+            },
+        );
+        let width = right - left - l.gap;
+        let area = Rect::from_xywh(left, row, width, d);
+        self.motion.clip_text(
+            ui,
+            area,
+            move |r| width + r[2] - w,
+            |ui| {
+                playhead.label(ui, [left, row, width, d], w > 319. || self.pip, self.pip);
+            },
         );
     }
 
@@ -1120,9 +1234,12 @@ impl Stage<'_> {
         let buffered = progress_ratio(p["bufferedMs"].as_u64().unwrap_or(0), duration);
         // Use a fixed envelope for the 3→5dp track. Chapter ticks remain
         // between the fill and the thumb, and the input hit box never shifts.
+        let padding = self.rect[2] - w;
+        let track_width = move |r: Bounds| (r[2] - padding).max(1.);
         playhead.track(
             ui,
             [x, cy - 2.5, w, 5.],
+            self.motion.rect_slot().map(|rect| (rect, padding)),
             buffered,
             active.is_some(),
             reduced,
@@ -1149,7 +1266,7 @@ impl Stage<'_> {
             }
             if !ticks.is_empty() {
                 let tick_paint = crate::scene::fill(alpha(BASE, 0.72));
-                playhead.rail(ui, [x, cy - 4., w, 8.], move |canvas, _, hover| {
+                playhead.rail(ui, [x, cy - 4., w, 8.], move |canvas, _, hover, w| {
                     let height = 5. + 2.2 * hover;
                     let top = 4. - height * 0.5;
                     for &tick in &ticks {
@@ -1162,25 +1279,21 @@ impl Stage<'_> {
                     }
                 });
             }
-            let marker = |key: &str| p[key].as_u64().map(|ms| progress_ratio(ms, duration) * w);
+            let marker = |key: &str| p[key].as_u64().map(|ms| progress_ratio(ms, duration));
             let (a, b) = (marker("loopA"), marker("loopB"));
             if let (Some(from), Some(to)) = (a, b) {
-                let width = (to - from).max(w * 0.005);
+                let fraction = (to - from).max(0.005);
                 let fill = crate::scene::fill(alpha(CTA, 0.68));
-                playhead.rail(
-                    ui,
-                    [x + from, cy - 3.5, width, 7.],
-                    move |canvas, _, hover| {
-                        let height = 5. + 2. * hover;
-                        let rect = Rect::from_xywh(0., 1. - hover, width, height);
-                        canvas.draw_round_rect(rect, height / 2., height / 2., &fill);
-                    },
-                );
+                playhead.rail(ui, [x, cy - 3.5, w, 7.], move |canvas, _, hover, width| {
+                    let height = 5. + 2. * hover;
+                    let rect = Rect::from_xywh(from * width, 1. - hover, width * fraction, height);
+                    canvas.draw_round_rect(rect, height / 2., height / 2., &fill);
+                });
             }
             for (pos, label) in [(a, "A"), (b, "B")] {
                 let Some(offset) = pos else { continue };
                 let mw = ui.measure(label, 10.4, true) + 9.6;
-                let left = x + offset - mw / 2.;
+                let left = x - mw / 2.;
                 let fill = crate::scene::fill(CTA);
                 let text = paragraph(
                     &ui.fonts,
@@ -1189,12 +1302,18 @@ impl Stage<'_> {
                     1,
                     TextAlign::Center,
                 );
-                playhead.rail(ui, [left, cy - 21.7, mw, 15.04], move |canvas, _, hover| {
-                    let top = 1. - hover;
-                    let rect = Rect::from_xywh(0., top, mw, 14.04);
-                    canvas.draw_round_rect(rect, 4., 4., &fill);
-                    text.paint(canvas, (0., top + (14.04 - text.height()) / 2.));
-                });
+                playhead.rail(
+                    ui,
+                    [left, cy - 21.7, w + mw, 15.04],
+                    move |canvas, _, hover, width| {
+                        let canvas = AutoCanvasRestore::guard(canvas, true);
+                        canvas.translate((offset * width, 0.));
+                        let top = 1. - hover;
+                        let rect = Rect::from_xywh(0., top, mw, 14.04);
+                        canvas.draw_round_rect(rect, 4., 4., &fill);
+                        text.paint(&canvas, (0., top + (14.04 - text.height()) / 2.));
+                    },
+                );
             }
             let (preview_keep, preview_fade) =
                 overlay_fade(ui, "player.overlay.scrubPreview", active.is_some(), reduced);
@@ -1224,43 +1343,59 @@ impl Stage<'_> {
                     } else {
                         (160., 90.)
                     };
-                    let offset = (w / 2.).min(if tile.is_some() {
+                    let limit = if tile.is_some() {
                         frame_w / 2. + 12.
                     } else {
                         56.
-                    });
-                    let cx = x + (progress_ratio(ms, duration) * w).clamp(offset, w - offset);
-                    let text_limit = if ui.w <= 600. { 128. } else { 160. };
-                    let (tw, th, inset) = if tile.is_some() {
-                        (frame_w + 10., frame_h + 32.6, 9.)
-                    } else {
-                        (
-                            ((ui.measure(&label, 12., false) + 8.).min(text_limit) + 22.8)
-                                .min(w * 0.78),
-                            27.8,
-                            15.4,
-                        )
                     };
-                    let px = cx - tw / 2.;
-                    let py = y - 8. - th;
-                    let bounds = [px, py, tw, th];
-                    theme_shadow(ui, bounds, 10., true);
-                    ui.rect(px, py, tw, th, 10., alpha(HUD, 0.94));
-                    ui.border(px, py, tw, th, 10., alpha(Color::WHITE, 0.16));
-                    if let Some(url) = tile.as_deref() {
-                        ui.scrub_image(url, px + 5., py + 5., frame_w, frame_h, 7.);
-                    }
-                    center(
+                    let anchor = move |width: f32| {
+                        let offset = (width / 2.).min(limit);
+                        (progress_ratio(ms, duration) * width).clamp(offset, width - offset)
+                    };
+                    let cx = x + anchor(w);
+                    self.motion.follow(
                         ui,
-                        [px + inset, py + th - 22.8, tw - 2. * inset, 16.2],
-                        (&label, 12., 500, INK),
+                        move |r| (anchor(track_width(r)), 0.),
+                        |ui| {
+                            let text_limit = if ui.w <= 600. { 128. } else { 160. };
+                            let (tw, th, inset) = if tile.is_some() {
+                                (frame_w + 10., frame_h + 32.6, 9.)
+                            } else {
+                                (
+                                    ((ui.measure(&label, 12., false) + 8.).min(text_limit) + 22.8)
+                                        .min(w * 0.78),
+                                    27.8,
+                                    15.4,
+                                )
+                            };
+                            let px = cx - tw / 2.;
+                            let py = y - 8. - th;
+                            let bounds = [px, py, tw, th];
+                            theme_shadow(ui, bounds, 10., true);
+                            ui.rect(px, py, tw, th, 10., alpha(HUD, 0.94));
+                            ui.border(px, py, tw, th, 10., alpha(Color::WHITE, 0.16));
+                            if let Some(url) = tile.as_deref() {
+                                ui.scrub_image(url, px + 5., py + 5., frame_w, frame_h, 7.);
+                            }
+                            center(
+                                ui,
+                                [px + inset, py + th - 22.8, tw - 2. * inset, 16.2],
+                                (&label, 12., 500, INK),
+                            );
+                        },
                     );
                 });
             }
         }
         playhead.thumb(ui, x, cy, w, coarse(p));
         if duration > 0 && self.status.error.is_none() {
-            ui.hit(x, y, w, h, run("player.scrub"));
+            self.motion.stretch(
+                ui,
+                move |r| Rect::from_xywh(x, y, track_width(r), h),
+                |ui| {
+                    ui.hit(x, y, w, h, run("player.scrub"));
+                },
+            );
         }
     }
 
@@ -1268,22 +1403,25 @@ impl Stage<'_> {
         let [x, y, w, h] = self.rect;
         let live = self.status.live;
         let d = if live { 22.4 } else { 24. };
-        let top = y + (h * 0.10).clamp(12., 40.);
-        self.ring(
-            ui,
-            x + (w - d) / 2.,
-            top,
-            d,
-            2.,
-            if live { INK } else { alpha(INK, 0.82) },
-        );
-        if !reason.is_empty() {
-            center(
+        let position = |[x, y, w, h]: Bounds| (x + w * 0.5, y + (h * 0.10).clamp(12., 40.));
+        let top = position([x, y, w, h]).1;
+        self.motion.follow(ui, position, |ui| {
+            self.ring(
                 ui,
-                [x, top + d + 13.6, w, 21.],
-                (reason, 14., 400, alpha(INK, 0.84)),
+                x + (w - d) / 2.,
+                top,
+                d,
+                2.,
+                if live { INK } else { alpha(INK, 0.82) },
             );
-        }
+            if !reason.is_empty() {
+                center(
+                    ui,
+                    [x, top + d + 13.6, w, 21.],
+                    (reason, 14., 400, alpha(INK, 0.84)),
+                );
+            }
+        });
     }
 
     fn ring(&self, ui: &mut Ui<'_>, x: f32, y: f32, d: f32, stroke: f32, color: Color) {
@@ -1313,6 +1451,33 @@ impl Stage<'_> {
     fn error(&self, ui: &mut Ui<'_>, message: &str) {
         let [x, y, w, h] = self.rect;
         let s = self.status;
+        self.motion.stretch(ui, geometry::surface, |ui| {
+            ui.rect(
+                x,
+                y,
+                w,
+                h,
+                self.radius,
+                alpha(BASE, if s.live { 0.90 } else { 0.84 }),
+            );
+        });
+        self.motion
+            .follow(ui, stage_center, |ui| self.error_message(ui, message));
+        if s.live && self.fullscreen {
+            let safe_top = self.props["safeTop"].as_f64().unwrap_or(0.) as f32;
+            self.motion.follow(
+                ui,
+                move |[x, y, _, _]| (x, y.max(safe_top)),
+                |ui| {
+                    self.error_exit(ui, safe_top);
+                },
+            );
+        }
+    }
+
+    fn error_message(&self, ui: &mut Ui<'_>, message: &str) {
+        let s = self.status;
+        let [x, y, w, h] = self.rect;
         let small = s.live && ui.w <= 480.;
         let padding = if small { 16. } else { 24. };
         let gap = if small {
@@ -1322,14 +1487,6 @@ impl Stage<'_> {
         } else {
             13.6
         };
-        ui.rect(
-            x,
-            y,
-            w,
-            h,
-            self.radius,
-            alpha(BASE, if s.live { 0.90 } else { 0.84 }),
-        );
         let mut action = run("player.retry");
         let mut primary = if s.live {
             String::from("刷新流")
@@ -1387,36 +1544,38 @@ impl Stage<'_> {
             center(ui, bounds, ("刷新流", 13., 500, INK));
             ui.hit(sx, sy, secondary_w, 38., run("player.retry"));
         }
-        if s.live && self.fullscreen {
-            let d = if ui.w <= 600. || coarse(self.props) {
-                44.
-            } else {
-                40.
-            };
-            let bw = 54. + ui.measure("退出全屏", 13., false);
-            let sx = x + (self.props["safeLeft"].as_f64().unwrap_or(0.) as f32).max(12.);
-            let sy = y + (self.props["safeTop"].as_f64().unwrap_or(0.) as f32).max(12.);
-            let bounds = [sx, sy, bw, d];
-            shadow(ui, bounds, d / 2., &[(6., 20., alpha(Color::BLACK, 0.38))]);
-            capsule(ui, bounds, alpha(PANEL, 0.88), 0.18);
-            ui.icon(
-                "exit-fullscreen",
-                sx + 16.2,
-                sy + (d - 15.2) / 2.,
-                15.2,
-                INK,
-            );
-            center(
-                ui,
-                [sx + 37.8, sy, bw - 54., d],
-                ("退出全屏", 13., 500, INK),
-            );
-            ui.hit(sx, sy, bw, d, run("player.fullscreen"));
-        }
+    }
+
+    fn error_exit(&self, ui: &mut Ui<'_>, safe_top: f32) {
+        let [x, y, _, _] = self.rect;
+        let d = if ui.w <= 600. || coarse(self.props) {
+            44.
+        } else {
+            40.
+        };
+        let bw = 54. + ui.measure("退出全屏", 13., false);
+        let sx = x + (self.props["safeLeft"].as_f64().unwrap_or(0.) as f32).max(12.);
+        let sy = y.max(safe_top) + 12.;
+        let bounds = [sx, sy, bw, d];
+        shadow(ui, bounds, d / 2., &[(6., 20., alpha(Color::BLACK, 0.38))]);
+        capsule(ui, bounds, alpha(PANEL, 0.88), 0.18);
+        ui.icon(
+            "exit-fullscreen",
+            sx + 16.2,
+            sy + (d - 15.2) / 2.,
+            15.2,
+            INK,
+        );
+        center(
+            ui,
+            [sx + 37.8, sy, bw - 54., d],
+            ("退出全屏", 13., 500, INK),
+        );
+        ui.hit(sx, sy, bw, d, run("player.fullscreen"));
     }
 
     fn live_bar(&self, ui: &mut Ui<'_>) {
-        let [x, y, w, h] = self.rect;
+        let [x, y, _, h] = self.rect;
         let p = self.props;
         let s = self.status;
         let tiny = ui.w <= 380.;
@@ -1436,53 +1595,68 @@ impl Stage<'_> {
         let row = y + h - bottom - d;
         let cy = row + d / 2.;
         let step = gap + d;
-        shade(ui, self.rect, top + d + bottom, self.radius, Edge::Live);
-        button(
+        let height = top + d + bottom;
+        self.motion.stretch(
             ui,
-            [x + pad, row, d, d],
-            toggle_icon(s),
-            16.8,
-            INK,
-            run("player.toggle"),
+            move |[x, y, w, h]| Rect::from_xywh(x, y + h - height.min(h), w, height.min(h)),
+            |ui| shade(ui, self.rect, height, self.radius, Edge::Live),
         );
-        button(
-            ui,
-            [x + pad + step, row, d, d],
-            "reload",
-            16.8,
-            INK,
-            run("player.retry"),
-        );
-
-        let label_x = x + pad + 2. * step + 4.;
         let label_w = 34. + ui.measure("直播中", 12., false);
-        if !tiny {
-            capsule(
-                ui,
-                [label_x, cy - 13., label_w, 26.],
-                alpha(BASE, 0.64),
-                0.12,
-            );
-            let dot = if ui.p.dark {
-                Color::new(0xfffb5a7a)
-            } else {
-                Color::new(0xffdc3545)
-            };
-            let bounds = [label_x + 11., cy - 3., 6., 6.];
-            if p["reducedMotion"] == true || ui.settings["reducedMotion"] == true {
-                ui.rect(bounds[0], bounds[1], 6., 6., 3., dot);
-            } else {
-                progress::indicator(ui, bounds, move |canvas| {
-                    let opacity = 1. - 0.55 * pulse(2.2, [0.42, 0., 0.58, 1.]);
-                    canvas.draw_circle((3., 3.), 3., &crate::scene::fill(alpha(dot, opacity)));
-                });
-            }
-            center(
-                ui,
-                [label_x + 23., cy - 13., label_w - 34., 26.],
-                ("直播中", 12., 550, INK),
-            );
-        }
+        self.motion.follow(
+            ui,
+            |[x, y, _, h]| (x, y + h),
+            |ui| {
+                button(
+                    ui,
+                    [x + pad, row, d, d],
+                    toggle_icon(s),
+                    16.8,
+                    INK,
+                    run("player.toggle"),
+                );
+                button(
+                    ui,
+                    [x + pad + step, row, d, d],
+                    "reload",
+                    16.8,
+                    INK,
+                    run("player.retry"),
+                );
+
+                let label_x = x + pad + 2. * step + 4.;
+                if !tiny {
+                    capsule(
+                        ui,
+                        [label_x, cy - 13., label_w, 26.],
+                        alpha(BASE, 0.64),
+                        0.12,
+                    );
+                    let dot = if ui.p.dark {
+                        Color::new(0xfffb5a7a)
+                    } else {
+                        Color::new(0xffdc3545)
+                    };
+                    let bounds = [label_x + 11., cy - 3., 6., 6.];
+                    if p["reducedMotion"] == true || ui.settings["reducedMotion"] == true {
+                        ui.rect(bounds[0], bounds[1], 6., 6., 3., dot);
+                    } else {
+                        progress::indicator(ui, bounds, move |canvas| {
+                            let opacity = 1. - 0.55 * pulse(2.2, [0.42, 0., 0.58, 1.]);
+                            canvas.draw_circle(
+                                (3., 3.),
+                                3.,
+                                &crate::scene::fill(alpha(dot, opacity)),
+                            );
+                        });
+                    }
+                    center(
+                        ui,
+                        [label_x + 23., cy - 13., label_w - 34., 26.],
+                        ("直播中", 12., 550, INK),
+                    );
+                }
+            },
+        );
         let quality = p["qualityLabel"]
             .as_str()
             .map(str::trim)
@@ -1532,34 +1706,42 @@ impl Stage<'_> {
         } else {
             8.
         };
-        let mut right = x + pad + live_right_offset(w - 2. * pad, group_gap, left_w, right_w);
-        self.volume(ui, right, row, d, slider);
-        right += volume + gap;
-        if dm {
-            self.comments_button(ui, [right, row, d, d], 16.8);
-            right += step;
-        }
-        for (label, menu, width) in switches.into_iter().flatten() {
-            let bounds = [right, cy - text_h / 2., width, text_h];
-            ui.scene.live_anchors[usize::from(menu == "quality")] = Some(bounds);
-            capsule(ui, bounds, alpha(BASE, 0.62), 0.14);
-            center(ui, bounds, (label, size, 500, INK));
-            ui.hit(right, cy - text_h / 2., width, text_h, more(menu));
-            right += width + gap;
-        }
-        let fs = if self.fullscreen {
-            "exit-fullscreen"
-        } else {
-            "fullscreen"
+        let group = move |[x, y, w, h]: Bounds| {
+            (
+                x + pad + live_right_offset(w - 2. * pad, group_gap, left_w, right_w),
+                y + h,
+            )
         };
-        button(
-            ui,
-            [right, row, d, d],
-            fs,
-            16.8,
-            INK,
-            run("player.fullscreen"),
-        );
+        let mut right = group(self.rect).0;
+        self.motion.follow(ui, group, |ui| {
+            self.volume(ui, right, row, d, slider);
+            right += volume + gap;
+            if dm {
+                self.comments_button(ui, [right, row, d, d], 16.8);
+                right += step;
+            }
+            for (label, menu, width) in switches.into_iter().flatten() {
+                let bounds = [right, cy - text_h / 2., width, text_h];
+                ui.scene.live_anchors[usize::from(menu == "quality")] = Some(bounds);
+                capsule(ui, bounds, alpha(BASE, 0.62), 0.14);
+                center(ui, bounds, (label, size, 500, INK));
+                ui.hit(right, cy - text_h / 2., width, text_h, more(menu));
+                right += width + gap;
+            }
+            let fs = if self.fullscreen {
+                "exit-fullscreen"
+            } else {
+                "fullscreen"
+            };
+            button(
+                ui,
+                [right, row, d, d],
+                fs,
+                16.8,
+                INK,
+                run("player.fullscreen"),
+            );
+        });
     }
 
     fn auto_next(&self, ui: &mut Ui<'_>, reduced: bool) {
@@ -1593,7 +1775,8 @@ impl Stage<'_> {
         }
         let sx = x + w - width - 18.;
         let sy = y + h - 140.;
-        layer(ui, None, fade, active, |ui| {
+        let shift = self.motion.shift(ui.engine, |[x, y, w, h]| (x + w, y + h));
+        layer(ui, shift, fade, active, |ui| {
             theme_shadow(ui, [sx, sy, width, 52.], 12., true);
             ui.rect(sx, sy, width, 52., 12., alpha(PANEL, 0.95));
             ui.border(sx, sy, width, 52., 12., alpha(Color::WHITE, 0.14));
@@ -1705,19 +1888,24 @@ impl Stage<'_> {
             None
         };
         if let Some((notice, switching)) = notice_data {
-            layer(ui, None, notice_fade, false, |ui| {
+            let shift = self
+                .motion
+                .shift(ui.engine, |[x, y, w, _]| (x + w * 0.5, y));
+            layer(ui, shift, notice_fade, false, |ui| {
                 self.live_notice(ui, &notice, switching)
             });
         }
 
+        let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
+        let top_center = move |[x, y, w, _]: Bounds| (x + w * 0.5, y.max(safe));
         let show_boost = boost && !self.status.live;
         let (boost_keep, boost_fade) =
             overlay_fade(ui, "player.overlay.boost", show_boost, reduced);
         if boost_keep {
-            layer(ui, None, boost_fade, false, |ui| {
+            let shift = self.motion.shift(ui.engine, top_center);
+            layer(ui, shift, boost_fade, false, |ui| {
                 let label = "2.0× 快进中";
-                let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
-                let top = y + safe.max(13.6);
+                let top = y.max(safe) + 13.6;
                 let inset = 14.6;
                 let extra = ui.measure("▸▸", 13., true) + 5.6;
                 let width = (ui.measure(label, 13., true) + inset * 2. + extra).min(w - 24.);
@@ -1764,9 +1952,9 @@ impl Stage<'_> {
             String::new()
         };
         if !toast_text.is_empty() {
-            layer(ui, None, toast_fade, false, |ui| {
-                let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
-                let top = y + safe.max(16.);
+            let shift = self.motion.shift(ui.engine, top_center);
+            layer(ui, shift, toast_fade, false, |ui| {
+                let top = y.max(safe) + 16.;
                 let inset = 15.4;
                 let width = (ui.measure(&toast_text, 13., false) + inset * 2.).min(w - 24.);
                 let bounds = [cx - width / 2., top, width, 32.7];
@@ -1800,14 +1988,22 @@ impl Stage<'_> {
         if !gesture["mode"].is_string() {
             return;
         }
-        let cy = y + if self.status.live || h > 259. {
-            (h * 0.3).max(56.)
-        } else if h <= 195. {
-            h * 0.38
-        } else {
-            h * 0.4
+        let live = self.status.live;
+        let position = move |[x, y, w, h]: Bounds| {
+            (
+                x + w * 0.5,
+                y + if live || h > 259. {
+                    (h * 0.3).max(56.)
+                } else if h <= 195. {
+                    h * 0.38
+                } else {
+                    h * 0.4
+                },
+            )
         };
-        layer(ui, None, gesture_fade, false, |ui| {
+        let cy = position(self.rect).1;
+        let shift = self.motion.shift(ui.engine, position);
+        layer(ui, shift, gesture_fade, false, |ui| {
             match gesture["mode"].as_str() {
                 Some("seek") if !self.status.live => {
                     let duration = self.status.duration_ms;
@@ -1985,12 +2181,13 @@ struct MiniLayout {
     compact: bool,
     show_next: bool,
     show_sleep: bool,
+    show_queue: bool,
     button: f32,
     button_gap: f32,
 }
 
 impl MiniLayout {
-    fn new(viewport: f32, height: f32, touch: bool, _dormant: bool) -> Self {
+    fn new(viewport: f32, height: f32, touch: bool, _dormant: bool, show_queue: bool) -> Self {
         let mobile = viewport <= crate::chrome::NARROW;
         let cover = (height / 2. + 8.).clamp(36., 44.);
         Self {
@@ -2004,13 +2201,17 @@ impl MiniLayout {
             compact: mobile,
             show_next: !mobile,
             show_sleep: !mobile,
+            show_queue,
             button: if mobile || touch { 44. } else { 36. },
             button_gap: if mobile { 0. } else { 4. },
         }
     }
 
     fn controls_width(&self) -> f32 {
-        let count = 3 + usize::from(self.show_next) + usize::from(self.show_sleep);
+        let count = 2
+            + usize::from(self.show_next)
+            + usize::from(self.show_sleep)
+            + usize::from(self.show_queue);
         count as f32 * (self.button + self.button_gap) - self.button_gap
     }
 }
@@ -2028,6 +2229,7 @@ pub(crate) struct MiniSnapshot {
     sleep_label: String,
     error: bool,
     can_next: bool,
+    show_queue: bool,
     toggle: &'static str,
     animate: bool,
     reduced: bool,
@@ -2077,6 +2279,7 @@ impl MiniSnapshot {
             sleep_label: sleep_label.to_owned(),
             error: !dormant && status.error.as_ref().is_some_and(|s| !s.is_empty()),
             can_next: p["canNext"] == true,
+            show_queue: ui.settings["enablePlayQueue"] == true,
             toggle: toggle_icon(status),
             animate: status.loading && !reduced,
             reduced,
@@ -2099,7 +2302,7 @@ pub(crate) fn mini(
     let title = data.title.as_str();
     let cover = data.cover.as_str();
     let dormant = data.dormant;
-    let l = MiniLayout::new(ui.w, h, data.coarse, dormant);
+    let l = MiniLayout::new(ui.w, h, data.coarse, dormant, data.show_queue);
     let palette = ui.p;
     let surface = if palette.dark {
         Color::new(0xff272932)
@@ -2305,7 +2508,7 @@ pub(crate) fn mini(
         (true, data.toggle, "player.toggle"),
         (l.show_next, "next", "player.next"),
         (l.show_sleep, "history", "player.sleep"),
-        (true, "queue", "player.queue"),
+        (l.show_queue, "queue", "player.queue"),
         (true, "close", "player.close"),
     ] {
         if !present {
@@ -2382,22 +2585,27 @@ mod tests {
     #[test]
     fn mini_bar_visibility_and_touch_targets() {
         for (viewport, h) in [(320., 56.), (390., 72.), (750., 64.)] {
-            let m = MiniLayout::new(viewport, h, true, false);
+            let m = MiniLayout::new(viewport, h, true, false, true);
             close(m.radius, h / 2.);
             close(m.cover_w, m.cover_h);
             close(m.button, 44.);
             close(m.controls_width(), 132.);
-            assert!(!m.show_next && !m.show_sleep);
+            assert!(!m.show_next && !m.show_sleep && m.show_queue);
+            let no_queue = MiniLayout::new(viewport, h, true, false, false);
+            close(no_queue.controls_width(), 88.);
+            assert!(!no_queue.show_queue);
         }
-        let tablet = MiniLayout::new(1138., 64., true, false);
+        let tablet = MiniLayout::new(1138., 64., true, false, true);
         assert!(tablet.show_next && tablet.show_sleep);
         close(tablet.button, 44.);
-        let desktop = MiniLayout::new(1280., 64., false, false);
+        let desktop = MiniLayout::new(1280., 64., false, false, true);
         close(desktop.controls_width(), 196.);
         close(
             48. + 1184. - desktop.border - desktop.pad_right - desktop.controls_width(),
             1023.,
         );
+        let desktop_no_queue = MiniLayout::new(1280., 64., false, false, false);
+        close(desktop_no_queue.controls_width(), 156.);
     }
 
     #[test]

@@ -124,8 +124,11 @@ impl Queue {
             && updated != *target
         {
             *target = updated;
-            if let Some(entry) = self.list.items.iter_mut().find(|v| same(v, target)) {
-                *entry = target.clone();
+            let updated_item = target.clone();
+            if self.queue_enabled()
+                && let Some(entry) = self.list.items.iter_mut().find(|v| same(v, &updated_item))
+            {
+                *entry = updated_item;
                 self.changed();
             }
         }

@@ -523,6 +523,9 @@ pub fn search_plate(ui: &mut Ui<'_>, r: Rect, light: bool) {
 /// Skia `sk::Image`s, so `DrawOp::Backdrop` samples the live video surface in
 /// physical pixel coordinates uniformly on all platforms without PixelCopy.
 pub(crate) struct PausePlate {
+    origin: Rect,
+    translation: Slot<sk::Matrix>,
+    space: GlassSpace,
     radius: Slot<f32>,
     alpha: Slot<f32>,
     size: f32,
@@ -532,6 +535,9 @@ pub(crate) struct PausePlate {
 impl PausePlate {
     pub fn new(engine: &mut UiEngine) -> Self {
         Self {
+            origin: Rect::default(),
+            translation: engine.create_slot(sk::Matrix::new_identity()),
+            space: GlassSpace(1.),
             radius: engine.create_slot(1.),
             alpha: engine.create_slot(1.),
             size: 0.,
@@ -540,6 +546,7 @@ impl PausePlate {
         }
     }
     pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        engine.destroy_slot(self.translation)?;
         engine.destroy_slot(self.radius)?;
         engine.destroy_slot(self.alpha)?;
         self.lens = None;
@@ -566,6 +573,8 @@ impl PausePlate {
             slots,
             space,
         } = material(ui, r, [0.; 4], false, None, env);
+        self.origin = r;
+        self.space = space;
         self.lens = slots;
         let radius = self.radius;
         let alpha = self.alpha;
@@ -599,7 +608,7 @@ impl PausePlate {
             r,
             VisualSpec {
                 hit: HitMode::IgnoreSubtree,
-                transform: Prop::Static(space.transform(r, r)),
+                transform: Prop::Slot(self.translation),
                 shape: make_shape(),
                 clip: lim_ui_core::ClipScope::Children,
                 ..Default::default()
@@ -625,16 +634,36 @@ impl PausePlate {
             },
         );
     }
-    pub fn sample(&self, engine: &mut UiEngine, scale: f32, alpha: f32) -> anyhow::Result<()> {
+    pub fn sample(
+        &self,
+        engine: &mut UiEngine,
+        (cx, cy): (f32, f32),
+        scale: f32,
+        alpha: f32,
+    ) -> anyhow::Result<()> {
         if self.size <= 0. {
             return Ok(());
         }
+        // Snap the moving sample origin in device pixels. The lens changes
+        // radius while the backdrop stays at native resolution.
+        let field = Rect::from_xywh(
+            cx - self.half,
+            cy - self.half,
+            self.half * 2.,
+            self.half * 2.,
+        );
+        engine.set_slot(self.translation, self.space.transform(self.origin, field))?;
         let rad = self.size * 0.5 * scale;
         engine.set_slot(self.radius, rad)?;
         engine.set_slot(self.alpha, alpha.clamp(0., 1.))?;
         if let Some(lens) = self.lens {
             let r = (rad - 0.45).max(0.5);
             let (a, b) = optics(r);
+            engine.set_slot(lens.viewport_meta, [field.left, field.top, 0., 0.])?;
+            engine.set_slot(
+                lens.pointer_light,
+                [field.left + 24., field.top + 4., 0.36, 0.],
+            )?;
             engine.set_slot(lens.track_geom, [self.half, self.half, r, r])?;
             engine.set_slot(lens.optics_a, a)?;
             engine.set_slot(lens.optics_b, b)?;

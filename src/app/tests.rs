@@ -63,7 +63,10 @@ impl Bench {
     }
 
     fn draw(&mut self) {
-        let now = Instant::now().max(self.app.last_tick);
+        self.draw_at(Instant::now().max(self.app.last_tick));
+    }
+
+    fn draw_at(&mut self, now: Instant) {
         let _frame = crate::motion::Frame::at(now);
         self.app.prepare_scene(&mut self.engine, true).unwrap();
         self.app.maybe_autofill();
@@ -1657,8 +1660,7 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     assert!(b.app.discussion.drafts.is_empty() && b.app.discussion.draft().is_none());
 }
 
-#[test]
-fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
+fn comment_editor_bench() -> Bench {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.app.force_dark();
@@ -1679,6 +1681,111 @@ fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
             action: Action::None,
         }));
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BVtest","aid":42},"comments":{"items":[],"isEnd":true},"supplemented":true});
+    b
+}
+
+#[test]
+fn editor_preloads_the_catalogue_once_and_retries_a_silent_failure_on_open() {
+    let mut b = comment_editor_bench();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("watch.compose", json!({"payload":{"aid":42}})),
+    );
+    assert!(b.app.discussion.emotes.pending && !b.app.discussion.grid);
+    let first = b.app.discussion.emotes.epoch;
+    b.draw();
+    assert!(!b.app.scene.lanes.contains_key("comment.emotes"));
+    b.app.emotes_received(first, Err("offline".into()));
+    assert!(!b.app.rebuild && !b.app.discussion.emotes.pending);
+    b.app.show_grid(true);
+    let retry = b.app.discussion.emotes.epoch;
+    assert!(retry > first && b.app.discussion.emotes.pending);
+    b.app.show_grid(false);
+    b.app.show_grid(true);
+    assert_eq!(b.app.discussion.emotes.epoch, retry);
+    let catalog = json!({"packages":[{"emotes":[{"text":"[x]","url":"https://i0.hdslb.com/bfs/emote/x.png"}]}]});
+    b.app.emotes_received(retry, Ok(catalog.clone()));
+    assert_eq!(b.app.discussion.emotes.packages.len(), 1);
+    b.app.show_grid(false);
+    b.app.show_grid(true);
+    assert_eq!(b.app.discussion.emotes.epoch, retry);
+    b.app.reset_account_views();
+    b.app.emotes_received(retry, Ok(catalog));
+    assert!(b.app.discussion.emotes.packages.is_empty());
+}
+
+#[test]
+fn panel_requests_visible_icons_and_only_one_extra_row_on_phone_and_desktop() {
+    let mut b = comment_editor_bench();
+    let items = (0..160)
+        .map(|id| json!({"text":format!("[{id}]"),"url":format!("emote:https://i0.hdslb.com/bfs/emote/{id}.png")}))
+        .collect::<Vec<_>>();
+    b.app.discussion.emotes.packages = (0..20)
+        .map(|id| json!({"iconUrl":format!("emote:https://i0.hdslb.com/bfs/emote/icon{id}.png"),"emotes":items}))
+        .collect();
+    for (w, h, keyboard) in [(390., 844., 304.), (1440., 900., 0.)] {
+        b.resize(w, h, 1.);
+        b.app.keyboard.last = keyboard;
+        b.app.dispatch(
+            &mut b.engine,
+            Action::Run("watch.compose", json!({"grid":true,"payload":{"aid":42}})),
+        );
+        b.draw();
+        for (id, margin) in [("comment.emotes", 48.), ("comment.packs", 0.)] {
+            let scene = &mut b.app.scene;
+            let node = scene.lanes[id].node;
+            let clip = scene
+                .bounds(&mut b.engine, node)
+                .unwrap()
+                .with_outset((0., margin));
+            let snap = b.engine.spatial_snapshot(VP).unwrap();
+            let mut visible = 0;
+            let mut first_clipped = None;
+            for image in &scene.images {
+                if snap.visual_parent(image.node).unwrap() != Some(node) {
+                    continue;
+                }
+                let rect = snap
+                    .map_rect(Some(image.node), None, sk::Rect::from_wh(image.w, image.h))
+                    .unwrap();
+                // The fixture resolves each requested raster synchronously.
+                assert_eq!(
+                    image.stage.is_full(),
+                    clip.intersects(rect),
+                    "{id} {rect:?}"
+                );
+                if image.stage.is_full() {
+                    visible += 1;
+                } else {
+                    first_clipped.get_or_insert_with(|| image.url.clone());
+                }
+            }
+            assert!(visible > 0, "{id} {w}x{h}");
+            let next = first_clipped.expect("some images should still be offscreen");
+            let offset = if id == "comment.emotes" {
+                [0., 96.]
+            } else {
+                [96., 0.]
+            };
+            assert!(scene.scroll(&mut b.engine, id, |state| Ok(state.jump_to(offset)?)));
+            b.app.moved();
+            b.draw();
+            assert!(
+                b.app
+                    .scene
+                    .images
+                    .iter()
+                    .any(|i| i.url == next && i.stage.is_full())
+            );
+        }
+        b.app.dismiss();
+        b.draw();
+    }
+}
+
+#[test]
+fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
+    let mut b = comment_editor_bench();
     let items = (0..108)
         .map(|id| json!({"id":id,"isText":true,"text":format!("( •ᴗ• {id})")}))
         .collect::<Vec<_>>();
@@ -2300,7 +2407,10 @@ fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetric
     let exit_chrome = *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap();
     let exit_body = *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap();
     assert!(exit_bg > 0. && exit_bg < 1., "exit_bg={exit_bg}");
-    assert!(exit_chrome > 0. && exit_chrome < 1., "exit_chrome={exit_chrome}");
+    assert!(
+        exit_chrome > 0. && exit_chrome < 1.,
+        "exit_chrome={exit_chrome}"
+    );
     assert!(exit_body > 0. && exit_body < 1., "exit_body={exit_body}");
 
     b.settled();
@@ -2986,4 +3096,616 @@ fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immed
     b.settled();
     assert!(b.app.previous.is_none() && b.app.search_flight.is_none());
     assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+}
+
+#[test]
+fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
+    let mut b = Bench::new();
+    b.app.coarse = true;
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.app.set_safe_area(&mut b.engine, 44., 0., 24., 0.);
+    b.app.set_gesture_insets(44., 24., 24., 24.);
+    b.settled();
+
+    // Dragging down from inside the top notification-shade gesture strip must
+    // neither arm pull-to-refresh nor start scrolling the page.
+    b.app.pointer_down(&mut b.engine, 195., 12.);
+    b.app.pointer_move(&mut b.engine, 195., 180.);
+    assert!(
+        b.app
+            .pointer
+            .as_ref()
+            .and_then(Pointer::pull_indicator)
+            .is_none(),
+        "top system edge swipe must not arm pull-to-refresh"
+    );
+    b.app.pointer_up(&mut b.engine, 195., 180.);
+    assert!(!b.app.fetching, "top system edge swipe must not refresh");
+
+    // Dragging down from safely below the top gesture strip still arms pull-to-refresh.
+    b.app.pointer_down(&mut b.engine, 195., 200.);
+    b.app.pointer_move(&mut b.engine, 195., 360.);
+    assert!(
+        b.app
+            .pointer
+            .as_ref()
+            .and_then(Pointer::pull_indicator)
+            .is_some_and(|(_, armed)| armed),
+        "deliberate pull below top gesture strip must arm refresh"
+    );
+    b.app.pointer_cancel(&mut b.engine);
+
+    // Mount a playing fullscreen VOD stage and verify all four edges block inward
+    // swipes while tapping the left-edge lock button still succeeds.
+    b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1EDGE001"})));
+    b.app.screen.stale = false;
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1EDGE001".into(),
+        part_id: "1001".into(),
+        title: "Edge Guard".into(),
+        cover: String::new(),
+        start_ms: 30_000,
+    });
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 30_000;
+    b.app.player.status.paused = false;
+    b.app.player.status.loading = false;
+    b.app.player.status.video_ready = true;
+    b.app.player.status.volume = 0.7;
+    b.app.media.brightness = 0.85;
+    b.app.set_fullscreen(true);
+    b.app.media.visible = true;
+    b.draw();
+
+    // Top edge inward swipe (right side) must not change volume.
+    b.app.pointer_down(&mut b.engine, 300., 14.);
+    b.app.pointer_move(&mut b.engine, 300., 220.);
+    b.app.pointer_up(&mut b.engine, 300., 220.);
+    assert!((b.app.player.status.volume - 0.7).abs() < 1e-4);
+
+    // Bottom edge inward swipe (left side) must not change brightness.
+    b.app.pointer_down(&mut b.engine, 90., 834.);
+    b.app.pointer_move(&mut b.engine, 90., 620.);
+    b.app.pointer_up(&mut b.engine, 90., 620.);
+    assert!((b.app.media.brightness - 0.85).abs() < 1e-4);
+
+    // Left edge inward horizontal swipe must not trigger seek scrub.
+    b.app.pointer_down(&mut b.engine, 10., 400.);
+    b.app.pointer_move(&mut b.engine, 200., 400.);
+    assert!(b.app.media.scrub.is_none());
+    b.app.pointer_up(&mut b.engine, 200., 400.);
+
+    // Portrait fullscreen does not mount the lock button.
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.lock", _))),
+        "portrait fullscreen must not show lock button"
+    );
+
+    // Switch to landscape fullscreen: tapping the left-edge lock button (inside the
+    // 24 dp left gesture strip) still activates.
+    b.resize(844., 390., 1.);
+    b.app.set_gesture_insets(24., 24., 20., 24.);
+    b.app.media.visible = true;
+    b.draw();
+    let lock_node = b
+        .app
+        .scene
+        .actions
+        .iter()
+        .find_map(|(&node, act)| matches!(act, Action::Run("player.lock", _)).then_some(node))
+        .expect("landscape fullscreen lock button must be mounted");
+    let lock_rect = b
+        .app
+        .scene
+        .bounds(&mut b.engine, lock_node)
+        .expect("fullscreen lock button bounds");
+    let (lx, ly) = (lock_rect.left + 6., lock_rect.center_y());
+    assert!(lx < 24., "tap coordinate must exercise the left edge strip");
+    b.app.pointer_down(&mut b.engine, lx, ly);
+    b.app.pointer_up(&mut b.engine, lx, ly);
+    assert!(
+        b.app.media.locked,
+        "tapping a button inside an edge strip must still work"
+    );
+}
+
+#[test]
+fn cancel_rolls_back_video_volume_and_brightness_mutations() {
+    let mut b = Bench::new();
+    b.app.coarse = true;
+    b.app.set_reduced_motion(true);
+    b.resize(844., 390., 1.);
+    b.app.set_gesture_insets(24., 24., 20., 24.);
+    b.settled();
+
+    b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1ROLLBACK"})));
+    b.app.screen.stale = false;
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1ROLLBACK".into(),
+        part_id: "1002".into(),
+        title: "Rollback".into(),
+        cover: String::new(),
+        start_ms: 10_000,
+    });
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.paused = false;
+    b.app.player.status.loading = false;
+    b.app.player.status.video_ready = true;
+    b.app.player.status.volume = 0.65;
+    b.app.media.brightness = 0.8;
+    b.app.set_fullscreen(true);
+    b.draw();
+
+    // Mutate volume mid-drag, then cancel (e.g. OS took over gesture / focus lost).
+    b.app.pointer_down(&mut b.engine, 620., 200.);
+    b.app.pointer_move(&mut b.engine, 620., 80.);
+    assert!(
+        (b.app.player.status.volume - 0.65).abs() > 0.1,
+        "active center drag should adjust volume"
+    );
+    b.app.pointer_cancel(&mut b.engine);
+    assert!(
+        (b.app.player.status.volume - 0.65).abs() < 1e-4,
+        "cancel must roll back volume to start value"
+    );
+    assert!(b.app.media.gesture.is_null());
+
+    // Mutate brightness mid-drag, then cancel.
+    b.app.pointer_down(&mut b.engine, 200., 200.);
+    b.app.pointer_move(&mut b.engine, 200., 310.);
+    assert!(
+        (b.app.media.brightness - 0.8).abs() > 0.1,
+        "active left-half drag should adjust brightness"
+    );
+    b.app.pointer_cancel(&mut b.engine);
+    assert!(
+        (b.app.media.brightness - 0.8).abs() < 1e-4,
+        "cancel must roll back brightness to start value"
+    );
+    assert!(b.app.media.gesture.is_null());
+}
+
+fn inline_video_bench() -> Bench {
+    let mut b = Bench::new();
+    b.app.coarse = true;
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.app.set_safe_area(&mut b.engine, 44., 0., 24., 0.);
+    b.settled();
+
+    b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1INLINE"})));
+    b.app.screen.stale = false;
+    std::rc::Rc::make_mut(&mut b.app.screen.page)
+        .blocks
+        .push(Block::Hero(crate::model::Card {
+            title: "Inline".into(),
+            meta: String::new(),
+            cover: String::new(),
+            badge: String::new(),
+            action: Action::Play {
+                video_id: "BV1INLINE".into(),
+                part_id: "1003".into(),
+                title: "Inline".into(),
+                cover: String::new(),
+                start_ms: 0,
+            },
+        }));
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1INLINE".into(),
+        part_id: "1003".into(),
+        title: "Inline".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.paused = false;
+    b.app.player.status.loading = false;
+    b.app.player.status.audio_only = false;
+    b.app.player.status.video_ready = true;
+    b.app.player.status.volume = 0.75;
+    b.app.media.brightness = 0.9;
+    b.app.media.visible = false;
+    b.app.invalidate();
+    b
+}
+
+fn paused_video_bench() -> Bench {
+    let mut b = inline_video_bench();
+    b.app.settings["glassMode"] = json!("liquid");
+    b.app.player.status.paused = true;
+    b.app.media.visible = true;
+    b.app.media.title = "Fullscreen".into();
+    let mut video = surfaces::raster_n32_premul((320, 180)).unwrap();
+    video.canvas().clear(sk::Color::from_rgb(0x22, 0x44, 0x66));
+    b.app.media.frame = Some(video.image_snapshot());
+    b.draw();
+    b.app.set_reduced_motion(false);
+    b.draw();
+    b
+}
+
+/// Check the presented geometry and actual pointer routing on retained frames.
+/// Both the lower-left play button and the pause badge use player.toggle.
+fn check_paused_controls(b: &mut Bench) -> (sk::Rect, f32) {
+    let [x, y, w, h] = b.app.media.rect.unwrap();
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.02, "{a} != {b}");
+    let mut control = |action: Action, index: usize| {
+        let scene = &mut b.app.scene;
+        let node = scene
+            .order
+            .iter()
+            .copied()
+            .filter(|id| scene.actions.get(id) == Some(&action))
+            .nth(index)
+            .unwrap_or_else(|| panic!("missing {action:?}"));
+        let rect = scene.bounds(&mut b.engine, node).unwrap();
+        if action != run("player.controls") && action != run("player.scrub") {
+            near(rect.width(), rect.height());
+            if index == 0 {
+                near(rect.width(), b.engine.layout(node).unwrap().size.width);
+            }
+            let hit = scene.hit(&mut b.engine, rect.center_x(), rect.center_y() + 18.);
+            assert_eq!(hit.unwrap().node, node, "{action:?} at {rect:?}");
+        }
+        rect
+    };
+    let surface = control(run("player.controls"), 0);
+    near(surface.left, x);
+    near(surface.top, y);
+    near(surface.right, x + w);
+    near(surface.bottom, y + h);
+    let back = control(Action::Back, 0);
+    let settings = control(run("player.more"), 0);
+    near(back.top, settings.top);
+    near(back.left - x, x + w - settings.right);
+    let play = control(run("player.toggle"), 0);
+    let expand = control(run("player.fullscreen"), 0);
+    let scrub = control(run("player.scrub"), 0);
+    near(play.top, expand.top);
+    near(play.left, scrub.left);
+    near(expand.right, scrub.right);
+    near(scrub.center_x(), x + w / 2.);
+    near(scrub.height(), 36.);
+    let badge = control(run("player.toggle"), 1);
+    near(badge.center_x(), x + w / 2.);
+    near(badge.center_y(), y + h / 2.);
+
+    // A square hit box alone can't detect a stretched glyph or playhead.
+    // Isolate the white ink against the dark fixture, away from the glass rim.
+    let pixels = b.host.read_presented_rgba().unwrap();
+    let stride = b.app.physical_size()[0] as usize;
+    let dpr = b.app.dpr;
+    let check_ink = |cx: f32, cy: f32, half: f32, width: f32, height: f32| {
+        let mut bounds = (usize::MAX, usize::MAX, 0, 0);
+        let range = |c: f32| ((c - half) * dpr) as usize..((c + half) * dpr).ceil() as usize;
+        for y in range(cy) {
+            for x in range(cx) {
+                let i = (y * stride + x) * 4;
+                if pixels[i..i + 3].iter().all(|&v| v >= 160) {
+                    bounds = (
+                        bounds.0.min(x),
+                        bounds.1.min(y),
+                        bounds.2.max(x + 1),
+                        bounds.3.max(y + 1),
+                    );
+                }
+            }
+        }
+        let (l, t, r, b) = bounds;
+        assert!(r > l && b > t, "missing ink at {cx}, {cy}");
+        assert!(
+            ((r - l) as f32 - width * dpr).abs() <= 2.,
+            "ink width at {cx}, {cy}: {bounds:?}"
+        );
+        assert!(
+            ((b - t) as f32 - height * dpr).abs() <= 2.,
+            "ink height at {cx}, {cy}: {bounds:?}"
+        );
+    };
+    let d = badge.width();
+    check_ink(
+        badge.center_x(),
+        badge.center_y(),
+        d * 0.24,
+        d * 0.29,
+        d * 0.36,
+    );
+    check_ink(scrub.left + 6., scrub.center_y(), 10., 12., 12.);
+    (expand, badge.width())
+}
+
+#[test]
+fn fullscreen_preserves_paused_controls_in_both_directions_across_rotation() {
+    let mut b = paused_video_bench();
+    let base = Instant::now();
+    for (full, delay, start, end) in [(true, 0, 60., 88.), (false, 600, 88., 60.)] {
+        let (button, mut diameter) = check_paused_controls(&mut b);
+        assert_eq!(diameter, start);
+        let mut node = None;
+        for ms in [0, 40, 80, 160, 319, 320] {
+            let now = base + Duration::from_millis(delay + ms);
+            let _frame = crate::motion::Frame::at(now);
+            if ms == 0 {
+                b.tap(button.center_x(), button.center_y());
+                assert_eq!(b.app.fullscreen(), full);
+            } else if ms == 80 {
+                let (w, h, top) = if full {
+                    (844., 390., 0.)
+                } else {
+                    (390., 844., 44.)
+                };
+                b.resize(w, h, if full { 2. } else { 1. });
+                b.app.set_safe_area(&mut b.engine, top, 0., 0., 0.);
+            }
+            b.app.tick_frame(&mut b.engine, now);
+            b.draw_at(now);
+            if ms == 40 {
+                assert_eq!(b.app.media.video_node, node, "rebuilt the player on a tick");
+            }
+            node = b.app.media.video_node;
+            let (_, next) = check_paused_controls(&mut b);
+            if ms == 40 {
+                let expected = if full { 65.80 } else { 82.20 };
+                assert!((next - expected).abs() < 0.02, "{next}");
+            }
+            assert!(if full {
+                next >= diameter - 0.01
+            } else {
+                next <= diameter + 0.01
+            });
+            diameter = next;
+        }
+        assert_eq!(diameter, end);
+    }
+}
+
+#[test]
+fn fullscreen_reversal_keeps_the_presented_badge_and_reduced_motion_snaps() {
+    let mut b = paused_video_bench();
+    let start = Instant::now();
+    let _frame = crate::motion::Frame::at(start);
+    b.app.set_fullscreen(true);
+    b.draw_at(start);
+    let now = start + Duration::from_millis(40);
+    let _frame = crate::motion::Frame::at(now);
+    b.app.tick_frame(&mut b.engine, now);
+    b.draw_at(now);
+    let (_, before) = check_paused_controls(&mut b);
+    let rect = b.app.media.rect.unwrap();
+    b.app.set_fullscreen(false);
+    b.draw_at(now);
+    assert_rect(&b.app, rect);
+    assert!((check_paused_controls(&mut b).1 - before).abs() < 0.02);
+    let later = now + Duration::from_millis(40);
+    let _frame = crate::motion::Frame::at(later);
+    b.app.tick_frame(&mut b.engine, later);
+    b.draw_at(later);
+    let (_, after) = check_paused_controls(&mut b);
+    assert!(after > 60. && after < before);
+    b.app.set_reduced_motion(true);
+    b.draw_at(later);
+    assert_eq!(check_paused_controls(&mut b).1, 60.);
+    b.app.set_fullscreen(true);
+    b.draw_at(later);
+    assert_eq!(check_paused_controls(&mut b).1, 72.);
+    assert!(b.app.media.transition.is_none());
+}
+
+#[test]
+fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gestures() {
+    let mut b = inline_video_bench();
+    b.draw();
+
+    // Phone portrait stage sits cleanly below the 44 dp status bar.
+    let stage = b.app.media.stage.expect("inline stage rect");
+    assert!((stage[1] - 44.).abs() < 0.01, "stage={stage:?}");
+
+    // Controls start hidden while playing.
+    assert!(!b.app.media.visible);
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.toggle", _)))
+    );
+
+    // Tapping the video reveals controls and enables auto-hide.
+    b.app.dispatch(&mut b.engine, run("player.controls"));
+    b.draw();
+    assert!(b.app.media.visible);
+    assert!(b.app.can_auto_hide_controls());
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.toggle", _)))
+    );
+
+    // After 2.5 s of playback, poll_media auto-hides the non-fullscreen controls.
+    let later = b.app.media.last + Duration::from_millis(2500);
+    b.app.poll_media(&mut b.engine, later);
+    assert!(!b.app.media.visible);
+
+    // Vertical drag on non-fullscreen video must never silently mutate volume or brightness.
+    b.app.pointer_down(&mut b.engine, 300., 120.);
+    b.app.pointer_move(&mut b.engine, 300., 210.);
+    b.app.pointer_up(&mut b.engine, 300., 210.);
+    assert!((b.app.player.status.volume - 0.75).abs() < 1e-4);
+    assert!((b.app.media.brightness - 0.9).abs() < 1e-4);
+
+    // Zero top safe area adds no artificial black bar offset.
+    b.app.set_safe_area(&mut b.engine, 0., 0., 0., 0.);
+    b.draw();
+    assert!((b.app.media.stage.unwrap()[1]).abs() < 0.01);
+
+    // Fullscreen live horizontal drag must not fall through to volume or brightness.
+    b.app.player.status.live = true;
+    b.app.set_fullscreen(true);
+    b.draw();
+    b.app.pointer_down(&mut b.engine, 250., 400.);
+    b.app.pointer_move(&mut b.engine, 120., 400.);
+    b.app.pointer_up(&mut b.engine, 120., 400.);
+    assert!((b.app.player.status.volume - 0.75).abs() < 1e-4);
+    assert!((b.app.media.brightness - 0.9).abs() < 1e-4);
+    assert!(b.app.media.scrub.is_none());
+}
+
+#[test]
+fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
+    let mut b = Bench::new();
+    b.app.coarse = true;
+    b.app.set_reduced_motion(true);
+    b.resize(844., 390., 1.);
+    b.settled();
+
+    b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1LOCK"})));
+    b.app.screen.stale = false;
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1LOCK".into(),
+        part_id: "1004".into(),
+        title: "Locked".into(),
+        cover: String::new(),
+        start_ms: 20_000,
+    });
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 20_000;
+    b.app.player.status.paused = true;
+    b.app.player.status.loading = false;
+    b.app.player.status.video_ready = true;
+    b.app.player.status.volume = 0.6;
+    b.app.media.brightness = 0.8;
+    b.app.set_fullscreen(true);
+    b.app.toast = None;
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    b.draw();
+    assert!(b.app.media.locked);
+    assert!(b.app.toast.is_none());
+    assert!(b.app.can_auto_hide_controls());
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.toggle", _)))
+    );
+
+    // Back stays in fullscreen while locked and silently reveals the unlock control.
+    b.app.media.visible = false;
+    assert!(b.app.back(&mut b.engine));
+    assert!(b.app.fullscreen() && b.app.media.locked && b.app.media.visible);
+    assert!(b.app.toast.is_none());
+
+    // Video gestures are blocked while locked.
+    b.app.pointer_down(&mut b.engine, 620., 200.);
+    b.app.pointer_move(&mut b.engine, 620., 80.);
+    b.app.pointer_up(&mut b.engine, 620., 80.);
+    assert!((b.app.player.status.volume - 0.6).abs() < 1e-4);
+
+    b.app.pointer_down(&mut b.engine, 400., 200.);
+    b.app.pointer_move(&mut b.engine, 560., 200.);
+    b.app.pointer_up(&mut b.engine, 560., 200.);
+    assert!(b.app.media.scrub.is_none());
+
+    // Unlock silently restores Back exit and controls.
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    assert!(!b.app.media.locked);
+    assert!(b.app.toast.is_none());
+
+    // Re-lock in landscape, then resize to portrait: lock clears automatically and
+    // cannot be engaged while in portrait fullscreen.
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    assert!(b.app.media.locked);
+    b.resize(390., 844., 1.);
+    b.draw();
+    assert!(!b.app.media.locked);
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("player.lock", _)))
+    );
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    assert!(!b.app.media.locked);
+    assert!(b.app.back(&mut b.engine));
+    assert!(!b.app.fullscreen());
+}
+
+#[test]
+fn following_and_messages_pin_top_headers_while_scrolling() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.app.set_safe_area(&mut b.engine, 44., 0., 24., 0.);
+    b.app.auth = json!({"status":"authenticated","user":{"id":"42"}});
+    b.settled();
+
+    // Following page pins UP avatar rail + feed tabs while scrolling the feed.
+    b.app
+        .navigate(&mut b.engine, Route::root("following"), false);
+    b.settled();
+    let tab_top = |b: &mut Bench| {
+        let node = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&node, act)| {
+                matches!(act, Action::Replace(r) if r.name == "following").then_some(node)
+            })
+            .expect("following feed tab");
+        b.app.scene.bounds(&mut b.engine, node).unwrap().top
+    };
+    let before = tab_top(&mut b);
+    b.app.scene.scroll(&mut b.engine, "page", |s| {
+        s.jump_to([0., 240.])?;
+        Ok(())
+    });
+    b.draw();
+    let after = tab_top(&mut b);
+    assert!(
+        (before - after).abs() < 0.5,
+        "following tabs must stay pinned while scrolling: before={before}, after={after}"
+    );
+
+    // Messages page pins message category tabs while scrolling the message list.
+    b.app
+        .navigate(&mut b.engine, Route::root("messages"), false);
+    b.settled();
+    let msg_tab_top = |b: &mut Bench| {
+        let node = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&node, act)| {
+                matches!(act, Action::Replace(r) if r.name == "messages").then_some(node)
+            })
+            .expect("messages tab");
+        b.app.scene.bounds(&mut b.engine, node).unwrap().top
+    };
+    let msg_before = msg_tab_top(&mut b);
+    b.app.scene.scroll(&mut b.engine, "page", |s| {
+        s.jump_to([0., 240.])?;
+        Ok(())
+    });
+    b.draw();
+    let msg_after = msg_tab_top(&mut b);
+    assert!(
+        (msg_before - msg_after).abs() < 0.5,
+        "messages tabs must stay pinned while scrolling: before={msg_before}, after={msg_after}"
+    );
+
+    // Verify portrait video detection used by Android auto-rotate fullscreen.
+    b.app.player.status.stream_info = json!({"videoWidth": 1920, "videoHeight": 1080});
+    assert!(!b.app.portrait_video());
+    b.app.player.status.stream_info = json!({"videoWidth": 1080, "videoHeight": 1920});
+    assert!(b.app.portrait_video());
 }

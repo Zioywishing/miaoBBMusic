@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, ensure};
+#[cfg(feature = "fixtures")]
+use jni::sys::jstring;
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JString, JValue},
     sys::{jboolean, jdouble, jfloat, jint, jlong},
 };
-#[cfg(feature = "fixtures")]
-use jni::sys::jstring;
 use lim_clipboard::set_native_clipboard_bridge;
 use lim_codecs_android::{
     AndroidGlTextureImporter, GL_RGBA8, GL_TEXTURE_2D, IDENTITY_TRANSFORM_MATRIX,
@@ -27,9 +27,8 @@ use lim_host::{
     Brightness, HostEvent, Insets, PlatformSettings, ViewMetrics, android::AndroidAppDriver,
 };
 use lim_input::{
-    KeyEvent, KeyPhase, LogicalKey, Modifiers, PhysicalKey, PointerData, PointerKind,
-    PointerPhase, PointerSignal, ScrollUnit, android_bridge::android_keycode_to_key_event,
-    pointer_buttons,
+    KeyEvent, KeyPhase, LogicalKey, Modifiers, PhysicalKey, PointerData, PointerKind, PointerPhase,
+    PointerSignal, ScrollUnit, android_bridge::android_keycode_to_key_event, pointer_buttons,
 };
 use lim_ui_core::{UiEngine, ViewportId, skia_safe as sk};
 use miaobb_native_host::{HostConfig, NativeHost};
@@ -68,6 +67,12 @@ struct WindowSnapshot {
     hand: bool,
     fullscreen: bool,
     keep_screen_on: bool,
+    in_stage: bool,
+    auto_rotate_fullscreen: bool,
+    portrait_video: bool,
+    screen_locked: bool,
+    light_status_bar: bool,
+    light_nav_bar: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -209,7 +214,9 @@ fn entry<T: Default>(mut env: JNIEnv, f: impl FnOnce(&mut JNIEnv) -> Result<T>) 
 
 fn with_host<T>(f: impl FnOnce(&mut AndroidHostState) -> Result<T>) -> Result<T> {
     HOST.with_borrow_mut(|slot| {
-        let state = slot.as_mut().context("LIM Android host is not initialized")?;
+        let state = slot
+            .as_mut()
+            .context("LIM Android host is not initialized")?;
         f(state)
     })
 }
@@ -332,17 +339,50 @@ fn collect_presentation_and_session(
 
     if after_paint {
         let status = &app.player.status;
+        let dark = app
+            .retained
+            .map_or(app.override_dark || app.system_dark, |(p, _)| p.dark);
+        let route_name = app.screen.route.name;
+        let is_lightbox = route_name == "image";
+        let in_stage = app.in_stage();
+        let phone_stage = !app.fullscreen()
+            && app.w <= crate::chrome::NARROW
+            && ((matches!(route_name, "detail" | "player")
+                && (app.loading
+                    || app.media.playing()
+                    || app
+                        .screen
+                        .page
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b, crate::model::Block::Hero(_)))))
+                || (route_name == "live" && !app.screen.route.params["roomId"].is_null()));
+        let portrait_video = app.portrait_video();
+        let auto_rotate_fullscreen = in_stage
+            && app.media.playing()
+            && app.settings["autoRotateFullscreen"] != false
+            && !status.audio_only
+            && !app.media.locked
+            && !portrait_video
+            && app.modal.is_none()
+            && !app.editor.active;
         let window = WindowSnapshot {
             density: app.dpr,
             back: app.can_back(),
             hand: app.pointer_active(),
             fullscreen: app.fullscreen(),
-            keep_screen_on: app.in_stage()
+            keep_screen_on: in_stage
                 && app.media.playing()
                 && !status.audio_only
                 && !status.paused
                 && !status.ended
                 && status.error.is_none(),
+            in_stage,
+            auto_rotate_fullscreen,
+            portrait_video,
+            screen_locked: app.media.locked,
+            light_status_bar: !dark && !is_lightbox && !phone_stage,
+            light_nav_bar: !dark && !is_lightbox,
         };
         let prev_window = state.last_window.replace(window);
         // Only emit "present" when window-level attributes actually changed; ignore per-frame
@@ -352,6 +392,12 @@ fn collect_presentation_and_session(
                 || prev.hand != window.hand
                 || prev.fullscreen != window.fullscreen
                 || prev.keep_screen_on != window.keep_screen_on
+                || prev.in_stage != window.in_stage
+                || prev.auto_rotate_fullscreen != window.auto_rotate_fullscreen
+                || prev.portrait_video != window.portrait_video
+                || prev.screen_locked != window.screen_locked
+                || prev.light_status_bar != window.light_status_bar
+                || prev.light_nav_bar != window.light_nav_bar
         }) {
             out.push(PlatformCommand::PresentWindow {
                 video_rect: app.video_rect().unwrap_or_default(),
@@ -359,6 +405,12 @@ fn collect_presentation_and_session(
                 hand: window.hand,
                 fullscreen: window.fullscreen,
                 keep_screen_on: window.keep_screen_on,
+                in_stage: window.in_stage,
+                auto_rotate_fullscreen: window.auto_rotate_fullscreen,
+                portrait_video: window.portrait_video,
+                screen_locked: window.screen_locked,
+                light_status_bar: window.light_status_bar,
+                light_nav_bar: window.light_nav_bar,
             });
         }
 
@@ -467,7 +519,12 @@ fn collect_presentation_and_session(
             can_prev: queue["canPrev"].as_bool().unwrap_or(false),
             can_next: queue["canNext"].as_bool().unwrap_or(false),
         };
-        if force_session || state.last_session.as_ref().is_none_or(|old| !old.current(&clock)) {
+        if force_session
+            || state
+                .last_session
+                .as_ref()
+                .is_none_or(|old| !old.current(&clock))
+        {
             out.push(PlatformCommand::MediaSessionState {
                 title: clock.title.clone(),
                 artist: clock.artist.clone(),
@@ -519,6 +576,12 @@ fn serialize_commands(commands: Vec<PlatformCommand>) -> (String, Vec<Vec<u8>>) 
                 hand,
                 fullscreen,
                 keep_screen_on,
+                in_stage,
+                auto_rotate_fullscreen,
+                portrait_video,
+                screen_locked,
+                light_status_bar,
+                light_nav_bar,
             } => json!({
                 "op": "present",
                 "rect": video_rect,
@@ -526,6 +589,12 @@ fn serialize_commands(commands: Vec<PlatformCommand>) -> (String, Vec<Vec<u8>>) 
                 "hand": hand,
                 "fullscreen": fullscreen,
                 "keepScreenOn": keep_screen_on,
+                "inStage": in_stage,
+                "autoRotateFullscreen": auto_rotate_fullscreen,
+                "portraitVideo": portrait_video,
+                "screenLocked": screen_locked,
+                "lightStatusBar": light_status_bar,
+                "lightNavBar": light_nav_bar,
             }),
             PlatformCommand::PositionEditor {
                 id,
@@ -748,7 +817,11 @@ fn flush_commands(
     after_paint: bool,
     force_session: bool,
 ) -> Result<()> {
-    let mut commands = state.driver.driver_mut().app_mut().drain_platform_commands();
+    let mut commands = state
+        .driver
+        .driver_mut()
+        .app_mut()
+        .drain_platform_commands();
     collect_presentation_and_session(state, after_paint, force_session, &mut commands)?;
     if commands.is_empty() {
         return Ok(());
@@ -951,30 +1024,29 @@ fn build_android_avif_decoder(env: &mut JNIEnv, vm: &Arc<JavaVM>) -> Option<Avif
         let mut env = vm
             .attach_current_thread_as_daemon()
             .map_err(|e| anyhow!("attach JVM for AVIF decode failed: {e}"))?;
-        let packed = env
-            .with_local_frame(16, |env| -> Result<Vec<u8>> {
-                let input = env
-                    .byte_array_from_slice(bytes)
-                    .map_err(|e| anyhow!("JNI byte array alloc failed: {e}"))?;
-                let jclass: &JClass = class_ref.as_obj().into();
-                let res = env
-                    .call_static_method(
-                        jclass,
-                        "decodeAvif",
-                        "([BI)[B",
-                        &[JValue::Object(&input), JValue::Int(max_edge as jint)],
-                    )
-                    .map_err(|e| {
-                        let _ = env.exception_clear();
-                        anyhow!("LimImageDecoder.decodeAvif failed: {e}")
-                    })?
-                    .l()
-                    .map_err(|e| anyhow!("LimImageDecoder.decodeAvif returned non-object: {e}"))?;
-                ensure!(!res.is_null(), "LimImageDecoder.decodeAvif returned null");
-                let out_arr = JByteArray::from(res);
-                env.convert_byte_array(out_arr)
-                    .map_err(|e| anyhow!("convert AVIF RGBA array failed: {e}"))
-            })?;
+        let packed = env.with_local_frame(16, |env| -> Result<Vec<u8>> {
+            let input = env
+                .byte_array_from_slice(bytes)
+                .map_err(|e| anyhow!("JNI byte array alloc failed: {e}"))?;
+            let jclass: &JClass = class_ref.as_obj().into();
+            let res = env
+                .call_static_method(
+                    jclass,
+                    "decodeAvif",
+                    "([BI)[B",
+                    &[JValue::Object(&input), JValue::Int(max_edge as jint)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    anyhow!("LimImageDecoder.decodeAvif failed: {e}")
+                })?
+                .l()
+                .map_err(|e| anyhow!("LimImageDecoder.decodeAvif returned non-object: {e}"))?;
+            ensure!(!res.is_null(), "LimImageDecoder.decodeAvif returned null");
+            let out_arr = JByteArray::from(res);
+            env.convert_byte_array(out_arr)
+                .map_err(|e| anyhow!("convert AVIF RGBA array failed: {e}"))
+        })?;
         ensure!(packed.len() > 8, "truncated AVIF pixel payload");
         let width = u32::from_be_bytes([packed[0], packed[1], packed[2], packed[3]]);
         let height = u32::from_be_bytes([packed[4], packed[5], packed[6], packed[7]]);
@@ -1087,6 +1159,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeResize(
     pad_bottom: jfloat,
     pad_left: jfloat,
     ime_bottom: jfloat,
+    gest_top: jfloat,
+    gest_right: jfloat,
+    gest_bottom: jfloat,
+    gest_left: jfloat,
 ) {
     entry(env, |env| {
         with_host(|state| {
@@ -1103,6 +1179,12 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeResize(
                 pad_left.max(0.0),
             );
             metrics.view_insets = Insets::new(0.0, 0.0, ime_bottom.max(0.0), 0.0);
+            metrics.system_gesture_insets = Insets::new(
+                gest_top.max(0.0),
+                gest_right.max(0.0),
+                gest_bottom.max(0.0),
+                gest_left.max(0.0),
+            );
             let settings = PlatformSettings {
                 brightness: Some(if dark != 0 {
                     Brightness::Dark
@@ -1155,6 +1237,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeResize(
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetInsets(
     env: JNIEnv,
     _: JClass,
@@ -1163,6 +1246,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetInsets(
     pad_bottom: jfloat,
     pad_left: jfloat,
     ime_bottom: jfloat,
+    gest_top: jfloat,
+    gest_right: jfloat,
+    gest_bottom: jfloat,
+    gest_left: jfloat,
 ) {
     entry(env, |env| {
         with_host(|state| {
@@ -1176,6 +1263,12 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetInsets(
                 pad_left.max(0.0),
             );
             metrics.view_insets = Insets::new(0.0, 0.0, ime_bottom.max(0.0), 0.0);
+            metrics.system_gesture_insets = Insets::new(
+                gest_top.max(0.0),
+                gest_right.max(0.0),
+                gest_bottom.max(0.0),
+                gest_left.max(0.0),
+            );
             if state.driver.driver().active_token().is_some() {
                 state.driver.on_surface_changed(metrics)?;
                 flush_commands(env, state, false, false)?;
@@ -1221,7 +1314,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeOnPause(env: JNIEnv
             // pause/teardown never issues dangling GLES calls if the context was already lost.
             state.last_video_gen = 0;
             if state.driver.driver().is_initialized() {
-                let _ = state.driver.driver_mut().on_event(HostEvent::Occluded(true));
+                let _ = state
+                    .driver
+                    .driver_mut()
+                    .on_event(HostEvent::Occluded(true));
                 state.driver.on_gpu_context_lost()?;
                 state.gl_importer.on_gpu_context_lost();
                 flush_commands(env, state, false, true)?;
@@ -1481,15 +1577,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativePointer(
             } else {
                 state.driver.driver().clock_ns()
             };
-            let datum = PointerData::new(
-                timestamp_ns,
-                1,
-                id as u64,
-                kind,
-                phase,
-                [x, y],
-                buttons,
-            );
+            let datum = PointerData::new(timestamp_ns, 1, id as u64, kind, phase, [x, y], buttons);
             let _ = state.driver.driver_mut().push_pointer_data(datum)?;
             flush_commands(env, state, false, false)?;
             Ok(pack_status(state))
@@ -1572,6 +1660,58 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeBackRequested(
                 return Ok(0);
             }
             let _ = state.driver.driver_mut().push_back_requested()?;
+            flush_commands(env, state, false, false)?;
+            Ok(pack_status(state))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeFocused(
+    env: JNIEnv,
+    _: JClass,
+    focused: jboolean,
+) -> jlong {
+    entry(env, |env| {
+        with_host(|state| {
+            if !state.driver.driver().is_initialized() {
+                return Ok(0);
+            }
+            let _ = state
+                .driver
+                .driver_mut()
+                .on_event(HostEvent::Focused(focused != 0))?;
+            flush_commands(env, state, false, false)?;
+            Ok(pack_status(state))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetFullscreen(
+    env: JNIEnv,
+    _: JClass,
+    fullscreen: jboolean,
+) -> jlong {
+    entry(env, |env| {
+        with_host(|state| {
+            if !state.driver.driver().is_initialized() {
+                return Ok(0);
+            }
+            let want = fullscreen != 0;
+            let host_app = state.driver.driver_mut().app_mut();
+            if let Some(app) = host_app.app_mut()
+                && app.in_stage()
+                && app.media.playing()
+                && !app.media.locked
+                && !app.portrait_video()
+                && app.settings["autoRotateFullscreen"] != false
+                && !app.player.status.audio_only
+                && app.modal.is_none()
+                && !app.editor.active
+            {
+                app.set_fullscreen(want);
+            }
             flush_commands(env, state, false, false)?;
             Ok(pack_status(state))
         })
@@ -1841,13 +1981,8 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDocumentResult(
                 return Ok(0);
             }
             let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
-            let _ = app.push_platform_event(
-                engine,
-                PlatformEvent::DocumentResult {
-                    request_id,
-                    result,
-                },
-            );
+            let _ = app
+                .push_platform_event(engine, PlatformEvent::DocumentResult { request_id, result });
             flush_commands(env, state, false, false)?;
             Ok(pack_status(state))
         })
@@ -1886,6 +2021,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeNetworkChanged(
     _: JClass,
     available: jboolean,
     unmetered: jboolean,
+    initial: jboolean,
 ) -> jlong {
     entry(env, |env| {
         with_host(|state| {
@@ -1898,6 +2034,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeNetworkChanged(
                 PlatformEvent::NetworkChanged {
                     available: available != 0,
                     unmetered: unmetered != 0,
+                    initial: initial != 0,
                 },
             );
             flush_commands(env, state, false, false)?;

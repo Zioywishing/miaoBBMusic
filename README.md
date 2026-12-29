@@ -21,6 +21,13 @@
 | **正式版（当前）** | [`main`](https://github.com/Zioywishing/miaoBBMusic/tree/main) | <img src="assets/brand/miaobbmusic-app-icon.svg" width="20" valign="middle" alt="bilimili" /> `bilimili` | `com.miaobili.lim` | 正式签名，数据独立 | [Releases](https://github.com/Zioywishing/miaoBBMusic/releases) |
 | **Beta 测试版** | [`beta`](https://github.com/Zioywishing/miaoBBMusic/tree/beta) | <img src="assets/brand/miaobbmusic-test-icon.svg" width="20" valign="middle" alt="bilimili beta" /> `bilimili beta` | `com.miaobili.lim.beta` | 独立 Beta 签名，与正式版共存隔离 | [beta-latest](https://github.com/Zioywishing/miaoBBMusic/releases/tag/beta-latest) |
 
+## Android 播放与系统手势
+
+- **透明系统栏** 非全屏时，状态栏和导航栏保持透明，图标随背景切换深浅。内容滚入状态栏或固定顶栏下方时，在 6 dp 范围内渐隐。关注和消息页的顶部导航保持固定。
+- **非全屏播放** 手机竖屏时，顶部安全区与视频黑边连成一体。播放时默认隐藏控制栏，点按可切换显隐。控制栏在 2.4 秒后自动淡出，直播时为 2.5 秒。
+- **边缘手势** 从屏幕边缘下拉状态栏、上滑导航或侧滑返回时，播放器会避让系统手势，靠边的按钮仍可点按。手势被系统取消或窗口失焦时，音量和亮度恢复到手势开始前的值。
+- **锁屏与自动旋转** 横屏全屏时，左侧显示 44 × 44 dp 的锁屏按钮。手机播放横屏视频时可随设备方向自动切换全屏，也可手动切换或在设置中关闭自动旋转。竖屏视频不会自动转为横屏。
+
 ## 从源码运行
 
 在 Linux 上准备 Git、just、Bun、Rust 1.95.0、Python 3、JDK 17 和 C/C++ 工具链。桌面播放需要 libmpv。在仓库根目录执行 `just` 查看命令，依赖按锁文件安装。
@@ -34,6 +41,9 @@
 | `just check-mbx` | 验证插件包、原生服务、音频图和视频处理 |
 | `just apk` | 构建 Android ARM64 调试包 |
 | `just apk fixtures` | 构建带合成媒体、独立数据库和独立包名的测试版 |
+| `just apk beta` | 构建 R8 裁剪压缩的未签名 Beta 包（`com.miaobili.lim.beta`） |
+| `just sign-beta` | 使用本机 Beta 独立密钥签名并归档（覆写同版本可加 `--force`） |
+| `just verify-beta 文件.apk` | 检查 Beta 包签名、版本、包名与 16 KiB 对齐 |
 | `just apk release` | 构建未签名正式包 |
 | `just sign` | 使用本机正式密钥签名并归档，禁止覆盖已有版本 |
 | `just verify 文件.apk` | 检查正式包签名、版本、包名与对齐 |

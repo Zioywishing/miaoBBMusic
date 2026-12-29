@@ -80,9 +80,73 @@ fn list_modes_and_insert_next_follow_the_cursor() {
 }
 
 #[tokio::test]
-async fn play_all_add_reorder_remove_and_clear_keep_the_active_track() {
-    let (_dir, host) = fixture(json!({})).await;
+async fn disabled_queue_never_accumulates_items_but_keeps_context_and_single_loop() {
+    let (_dir, host) = fixture(json!({"autoPlayNext":true})).await;
     let mut q = Queue::new(host.clone(), Handle::current());
+    until(&mut q, |q| q.ready).await;
+    assert_eq!(q.extra()["enabled"], false);
+    q.begin(&action(1));
+    assert!(q.list.items.is_empty());
+    assert_eq!(q.extra()["items"], json!([]));
+    assert_eq!(q.extra()["currentIndex"], -1);
+    assert_eq!(q.extra()["currentItem"]["videoId"], "BV1FIXTURE001");
+
+    // Playing another video does not accumulate a local session queue or enable prev back to unrelated videos
+    q.begin(&action(2));
+    assert!(q.list.items.is_empty());
+    assert!(!q.can_prev() && !q.can_next());
+
+    // Add-to-queue and insertNext are ignored/rejected when disabled
+    q.enqueue(vec![row(3)], false);
+    assert!(q.list.items.is_empty());
+    assert!(q.handle("queue.insertNext", row(3), 0).is_err());
+
+    // Mode cycles strictly between order <-> single when queue is disabled
+    q.handle("queue.mode", Value::Null, 0).unwrap();
+    assert_eq!(q.prefs().mode, Mode::Single);
+    q.ended();
+    assert_eq!(q.take_action(), Some(action(2)));
+    q.handle("queue.mode", Value::Null, 0).unwrap();
+    assert_eq!(q.prefs().mode, Mode::Order);
+
+    // Context navigation (parts -> season -> related) still advances cleanly without populating list
+    let details = json!({
+        "videoId":"BV1FIXTURE001","partId":"1000",
+        "detail":{"creator":"演奏者","parts":[
+            {"id":"1000","durationMs":21000},{"id":"1001","durationMs":24000}
+        ],"season":{"sections":[
+            {"episodes":[row(1)]},
+            {"episodes":[{"epId":99,"isPgc":true,"videoId":"BV200","partId":"2500","title":"下一集"}]}
+        ]}},
+        "related":[{"bvid":"BV1FIXTURE002","title":"相关视频"}]
+    });
+    q.begin(&action(1));
+    q.context(&details);
+    assert!(q.can_next());
+    assert!(q.list.items.is_empty());
+    q.ended();
+    let next = q.take_action().unwrap();
+    assert!(matches!(&next, Action::Play { part_id, .. } if part_id == "1001"));
+    assert!(q.list.items.is_empty());
+    q.begin(&next);
+    q.ended();
+    assert_eq!(q.player_ui()["autoNextTarget"]["videoId"], "ep99");
+    q.handle("queue.confirmAutoNext", Value::Null, 0).unwrap();
+    assert!(matches!(q.take_action(), Some(Action::Play { video_id, .. }) if video_id == "ep99"));
+    assert!(q.list.items.is_empty());
+
+    // Lazy part resolution via play_all plays the first item without populating list
+    q.enqueue(vec![json!({"videoId":"BV1FIXTURE001"}), row(2)], true);
+    until(&mut q, |q| q.lookup.is_none()).await;
+    assert!(matches!(q.take_action(), Some(Action::Play { video_id, part_id, .. }) if video_id == "BV1FIXTURE001" && part_id == "1000"));
+    assert!(q.list.items.is_empty());
+}
+
+#[tokio::test]
+async fn play_all_add_reorder_remove_and_clear_keep_the_active_track() {
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
+    let mut q = Queue::new(host.clone(), Handle::current());
+    until(&mut q, |q| q.ready).await;
     q.enqueue(vec![row(1), row(2), row(3), row(1)], true);
     assert!(q.poll());
     let first = q.take_action().unwrap();
@@ -126,7 +190,7 @@ async fn play_all_add_reorder_remove_and_clear_keep_the_active_track() {
 
 #[tokio::test]
 async fn auto_next_is_opt_in_countdown_cancels_and_single_repeats_even_when_off() {
-    let (_dir, host) = fixture(json!({})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
     let mut q = Queue::new(host.clone(), Handle::current());
     until(&mut q, |q| q.ready).await;
     q.enqueue(vec![row(1), row(2)], false);
@@ -173,8 +237,9 @@ async fn auto_next_is_opt_in_countdown_cancels_and_single_repeats_even_when_off(
 
 #[tokio::test]
 async fn resolves_missing_parts_lazily_and_drops_stale_callbacks() {
-    let (_dir, host) = fixture(json!({})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
     let mut q = Queue::new(host, Handle::current());
+    until(&mut q, |q| q.ready).await;
     let tile = json!({"videoId":"BV1FIXTURE001"});
     q.enqueue(vec![tile.clone(), row(2)], true);
     assert!(q.take_action().is_none());
@@ -206,7 +271,7 @@ async fn resolves_missing_parts_lazily_and_drops_stale_callbacks() {
 
 #[tokio::test]
 async fn dormant_preview_and_current_use_first_row_without_a_restored_cursor() {
-    let (_dir, host) = fixture(json!({"restoreQueueOnLaunch":true})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true,"restoreQueueOnLaunch":true})).await;
     call(
         &host,
         "queue.save",
@@ -233,7 +298,7 @@ async fn dormant_preview_and_current_use_first_row_without_a_restored_cursor() {
 
 #[tokio::test]
 async fn dormant_preview_respects_restore_selection_active_playback_and_live() {
-    let (_dir, host) = fixture(json!({})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
     let mut q = Queue::new(host, Handle::current());
     until(&mut q, |q| q.ready).await;
     q.enqueue(vec![row(1), row(2)], false);
@@ -263,8 +328,9 @@ async fn dormant_preview_respects_restore_selection_active_playback_and_live() {
 
 #[tokio::test]
 async fn restores_only_when_enabled_without_autoplay_and_preserves_early_user_edits() {
-    let (_dir, host) = fixture(json!({"restoreQueueOnLaunch": true})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true,"restoreQueueOnLaunch": true})).await;
     let mut q = Queue::new(host.clone(), Handle::current());
+    until(&mut q, |q| q.ready).await;
     q.enqueue((1..112).map(row).collect(), false);
     q.handle("queue.play", json!({"index":110}), 0).unwrap();
     q.handle("queue.mode", json!({"mode":"loop"}), 0).unwrap();
@@ -282,8 +348,9 @@ async fn restores_only_when_enabled_without_autoplay_and_preserves_early_user_ed
     assert!(!reopened.poll());
 
     let mut raced = Queue::new(host.clone(), Handle::current());
-    raced.begin(&action(3));
     until(&mut raced, |q| q.ready).await;
+    raced.handle("queue.clear", Value::Null, 0).unwrap();
+    raced.begin(&action(3));
     assert_eq!(raced.list.items.len(), 1);
     assert_eq!(raced.list.items[0].video_id, "BV1FIXTURE003");
     raced
@@ -349,7 +416,7 @@ async fn bookmarks_round_trip_by_part_and_live_resets_practice() {
 
 #[tokio::test]
 async fn history_resumes_the_right_part_and_never_resumes_a_finished_item() {
-    let (_dir, host) = fixture(json!({"resumePlayback":true})).await;
+    let (_dir, host) = fixture(json!({"resumePlayback":true,"enablePlayQueue":true})).await;
     call(
         &host,
         "history.upsert",
@@ -360,7 +427,7 @@ async fn history_resumes_the_right_part_and_never_resumes_a_finished_item() {
     .await
     .unwrap();
     let mut q = Queue::new(host.clone(), Handle::current());
-    until(&mut q, |q| !q.history.is_empty()).await;
+    until(&mut q, |q| q.ready && !q.history.is_empty()).await;
     q.enqueue(vec![json!({"videoId":"BV1FIXTURE001"})], true);
     until(&mut q, |q| q.lookup.is_none()).await;
     let resumed = q.take_action().unwrap();
@@ -383,7 +450,7 @@ async fn history_resumes_the_right_part_and_never_resumes_a_finished_item() {
 
 #[tokio::test]
 async fn catalog_context_advances_in_priority_order_and_preserves_explicit_queue() {
-    let (_dir, host) = fixture(json!({"autoPlayNext":true})).await;
+    let (_dir, host) = fixture(json!({"autoPlayNext":true,"enablePlayQueue":true})).await;
     let mut q = Queue::new(host, Handle::current());
     until(&mut q, |q| q.ready).await;
     let details = json!({
@@ -445,7 +512,7 @@ async fn catalog_context_advances_in_priority_order_and_preserves_explicit_queue
 
 #[tokio::test]
 async fn external_setting_changes_save_and_purge_an_existing_queue() {
-    let (_dir, host) = fixture(json!({})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
     let mut q = Queue::new(host.clone(), Handle::current());
     until(&mut q, |q| q.ready).await;
     q.enqueue(vec![row(1)], false);
@@ -478,12 +545,21 @@ async fn external_setting_changes_save_and_purge_an_existing_queue() {
     assert_eq!(q.list.items.len(), 1);
     let saved = call(&host, "queue.getSaved", json!({})).await.unwrap();
     assert_eq!(saved["items"], json!([]));
+
+    // Disabling enablePlayQueue clears the in-memory session list immediately
+    call(&host, "settings.update", json!({"enablePlayQueue":false}))
+        .await
+        .unwrap();
+    q.handle("queue.refresh", Value::Null, 0).unwrap();
+    until(&mut q, |q| !q.prefs().enabled).await;
+    assert!(q.list.items.is_empty());
 }
 
 #[tokio::test]
 async fn drawer_actions_use_scoped_ids_and_a_b_handles_reversed_points() {
-    let (_dir, host) = fixture(json!({})).await;
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
     let mut q = Queue::new(host, Handle::current());
+    until(&mut q, |q| q.ready).await;
     q.begin(&action(1));
     let page = q.page();
     let button = |op: &str| {

@@ -199,7 +199,8 @@ fn choices(p: &mut Page, title: &str, key: &str, current: &str, options: &[(&str
 fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)]) {
     p.blocks.push(Block::Section(title.into()));
     for &(key, label) in options {
-        let disabled = key == "showCommentBadges" && settings["showComments"] != true;
+        let disabled = (key == "showCommentBadges" && settings["showComments"] != true)
+            || (key == "restoreQueueOnLaunch" && settings["enablePlayQueue"] != true);
         let value = settings[key] == true;
         let action = if disabled {
             Action::None
@@ -216,12 +217,14 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
             "showCommentBadges" => "在评论中显示用户等级与 IP 属地",
             "showRelated" => "在播放页展示相关视频推荐",
             "showVideoChapters" => "在带章节的长视频上显示进度条刻度与章节目录",
+            "enablePlayQueue" => "启用会话内播放队列与加入队列入口；关闭后仅按当前视频的分 P、合集或推荐播放",
             "restoreQueueOnLaunch" => "仅恢复列表与位置，不会自动播放声音。关闭后立即清除本地记录",
             "showDanmaku" => "在视频画面上显示弹幕及快捷开关",
             "showSubtitles" => "在视频画面上显示字幕浮层与字幕列表",
             "autoPlayNext" => "当前视频结束后自动播放下一个",
             "enableMiniPlayer" => "离开播放页时在底部保持迷你播放条",
             "enablePlayerGestures" => "触屏横滑调进度，全屏左右两侧分别调节亮度和音量",
+            "autoRotateFullscreen" => "横屏视频随手机旋转自动切换全屏，竖屏视频保持竖屏",
             "resumePlayback" => "打开已看视频时自动从上次播放位置继续",
             "showResumePrompt" => "自动续播后在播放器底部显示提示和从头播放按钮",
             "syncCloudHistory" => "已登录时定时向 B 站云端历史同步播放位置",
@@ -233,19 +236,31 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
 
 fn playback(p: &mut Page, settings: &Value) {
     p.blocks.push(Block::Section("播放体验".into()));
+    let video_options = [
+        ("highest", "最高画质"),
+        ("1080p60", "1080P60"),
+        ("1080p+", "1080P 高码率"),
+        ("1080p", "1080P"),
+        ("720p", "720P"),
+        ("480p", "480P"),
+    ];
     choices(
         p,
-        "首选画质",
-        "preferredVideoQuality",
-        s(&settings["preferredVideoQuality"]),
-        &[
-            ("auto", "自动"),
-            ("2160p", "4K"),
-            ("1080p60", "1080P60"),
-            ("1080p", "1080P"),
-            ("720p", "720P"),
-            ("480p", "480P"),
-        ],
+        "Wi-Fi 默认画质",
+        "preferredVideoQualityWifi",
+        settings["preferredVideoQualityWifi"]
+            .as_str()
+            .unwrap_or("highest"),
+        &video_options,
+    );
+    choices(
+        p,
+        "流量默认画质",
+        "preferredVideoQualityCellular",
+        settings["preferredVideoQualityCellular"]
+            .as_str()
+            .unwrap_or("720p"),
+        &video_options,
     );
     choices(
         p,
@@ -286,12 +301,14 @@ fn playback(p: &mut Page, settings: &Value) {
         settings,
         "播放偏好",
         &[
+            ("enablePlayQueue", "本地播放队列"),
             ("restoreQueueOnLaunch", "启动时恢复上次播放队列"),
             ("showDanmaku", "弹幕显示"),
             ("showSubtitles", "视频字幕"),
             ("autoPlayNext", "自动连播"),
             ("enableMiniPlayer", "后台迷你播放条"),
             ("enablePlayerGestures", "播放器触控手势"),
+            ("autoRotateFullscreen", "旋转屏幕自动全屏"),
             ("resumePlayback", "断点续播"),
             ("showResumePrompt", "显示续播提示"),
             ("syncCloudHistory", "同步 B 站云端播放进度"),

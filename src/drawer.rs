@@ -695,7 +695,15 @@ impl Drawer<'_> {
             &[]
         }
     }
+    fn queue_enabled(&self) -> bool {
+        self.settings["enablePlayQueue"] == true
+            || self.queue.extra["enabled"] == true
+            || self.queue_count() > 0
+    }
     fn queue_count(&self) -> usize {
+        if self.settings["enablePlayQueue"] == false {
+            return 0;
+        }
         self.queue.extra["items"].as_array().map_or_else(
             || {
                 self.queue
@@ -734,6 +742,30 @@ impl Drawer<'_> {
         } else {
             self.chapters().len()
         };
+        if !self.queue_enabled() {
+            if eps > 0 {
+                return ("合集", format!("{eps} 集"));
+            }
+            if chapters > 0 {
+                return ("章节", format!("{chapters} 章"));
+            }
+            let parts = self.parts().len();
+            if parts > 1 {
+                return ("分 P", format!("{parts} P"));
+            }
+            let extra = &self.queue.extra;
+            let meta = if s(&extra["playMode"]) == "single" {
+                "单曲循环"
+            } else if extra["autoNext"]
+                .as_bool()
+                .unwrap_or(self.settings["autoPlayNext"] == true)
+            {
+                "自动连播"
+            } else {
+                "顺序播放"
+            };
+            return ("播放模式", meta.into());
+        }
         let count = self.queue_count();
         let title = if eps > 0 {
             "合集与队列"
@@ -894,6 +926,17 @@ impl Drawer<'_> {
             "info" => "媒体信息",
             "display" | "settings" => "画面设置",
             "download" => "缓存到本地",
+            "queue" if !self.queue_enabled() => {
+                if self.episodes() > 0 {
+                    "合集"
+                } else if !self.chapters().is_empty() {
+                    "章节"
+                } else if self.parts().len() > 1 {
+                    "分 P"
+                } else {
+                    "播放模式"
+                }
+            }
             "queue" if self.episodes() > 0 => "合集与队列",
             "queue" => "播放队列",
             "quality" => "画质",
@@ -2927,6 +2970,7 @@ impl Drawer<'_> {
     fn queue(&self, f: &mut Flow<'_, '_>) {
         let theme = f.ui.p;
         let extra = &self.queue.extra;
+        let queue_enabled = self.queue_enabled();
         let queue_len = self.queue_count();
         let season_len = self.episodes();
         let parts = self.parts();
@@ -2949,8 +2993,6 @@ impl Drawer<'_> {
         } else {
             chapters
         };
-        let tabs = (!chapters.is_empty() && (season_len > 0 || parts.len() > 1 || queue_len > 0))
-            || (season_len > 0 && (parts.len() > 1 || queue_len > 0));
         let mut options = Vec::new();
         if !chapters.is_empty() {
             options.push(("chapters", "章节", chapters.len()));
@@ -2961,19 +3003,35 @@ impl Drawer<'_> {
         if parts.len() > 1 {
             options.push(("parts", "分 P", parts.len()));
         }
-        let short = options.len() >= 3;
-        options.push(("queue", if short { "队列" } else { "播放队列" }, queue_len));
+        if queue_enabled {
+            let short = options.len() >= 3;
+            options.push(("queue", if short { "队列" } else { "播放队列" }, queue_len));
+        }
+        let tabs = if queue_enabled {
+            (!chapters.is_empty() && (season_len > 0 || parts.len() > 1 || queue_len > 0))
+                || (season_len > 0 && (parts.len() > 1 || queue_len > 0))
+        } else {
+            options.len() > 1
+        };
         let selected = s(&self.route["drawerQueueTab"]);
         let tab = if tabs && options.iter().any(|(k, _, _)| *k == selected) {
             selected
-        } else if tabs && queue_len > 0 && extra["currentIndex"].as_i64().unwrap_or(-1) >= 0 {
+        } else if queue_enabled
+            && tabs
+            && queue_len > 0
+            && extra["currentIndex"].as_i64().unwrap_or(-1) >= 0
+        {
             "queue"
         } else if season_len > 0 {
             "season"
         } else if !chapters.is_empty() {
             "chapters"
-        } else {
+        } else if parts.len() > 1 {
+            "parts"
+        } else if queue_enabled {
             "queue"
+        } else {
+            ""
         };
         f.row(57.2, |ui, r @ [x, y, w, h]| {
             card(ui, r);
@@ -2982,12 +3040,12 @@ impl Drawer<'_> {
                     "单曲循环",
                     Some("M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3 M11 11l1-1v4"),
                 ),
-                "loop" => ("列表循环", None),
-                "shuffle" => (
+                "loop" if queue_enabled => ("列表循环", None),
+                "shuffle" if queue_enabled => (
                     "随机",
                     Some("M18 3l3 3-3 3 M18 15l3 3-3 3 M3 6h2c7 0 7 12 14 12h2 M3 18h2c2 0 3-1 5-3 M14 9c2-2 3-3 5-3h2"),
                 ),
-                _ => ("顺序", None),
+                _ => (if queue_enabled { "顺序" } else { "顺序播放" }, None),
             };
             let bw = ui.measure(label, 13., false) + 48.4;
             let b = [x + 8.2, y + 11.6, bw, 34.];
@@ -3041,6 +3099,9 @@ impl Drawer<'_> {
                 segments(ui, "drawer.queue.tabs", b, &choices, 13.)
             });
         }
+        if tab.is_empty() {
+            return;
+        }
         f.y += 14.;
         f.route_body("drawer.queue.tabs", |f| {
             if tab == "season" {
@@ -3055,11 +3116,11 @@ impl Drawer<'_> {
                     f.label(&format!("分 P ({})", parts.len()));
                     f.y += 8.;
                     self.episode_list(f, "parts", parts);
-                    if !tabs {
+                    if !tabs && queue_enabled {
                         f.y += 14.;
                     }
                 }
-                if tab == "queue" {
+                if queue_enabled && tab == "queue" {
                     self.queue_items(f);
                 }
             }
@@ -3089,8 +3150,11 @@ impl Drawer<'_> {
             return &[];
         };
         let count = self.episodes();
+        let queue_enabled = self.queue_enabled();
+        let has_controls = sections.len() > 1 || queue_enabled;
         let cy = if self.touch { 44. } else { 36. };
-        f.row(55. + cy, |ui, b @ [x, y, w, _]| {
+        let card_h = if has_controls { 55. + cy } else { 47. };
+        f.row(card_h, |ui, b @ [x, y, w, _]| {
             card(ui, b);
             let episodes: Vec<_> = sections.iter().flat_map(|v| list(&v["episodes"])).collect();
             let progress = episodes
@@ -3110,17 +3174,18 @@ impl Drawer<'_> {
                 (12., 400, theme.muted),
             );
             if sections.len() > 1 {
-                let r = [x + 13., y + 42., w - 128., cy];
+                let sw = if queue_enabled { w - 128. } else { w - 26. };
+                let r = [x + 13., y + 42., sw, cy];
                 panel(ui, r, cy / 2., theme.soft, theme.strong);
                 left(
                     ui,
-                    [x + 28., y + 42., w - 177., cy],
+                    [x + 28., y + 42., (sw - 49.).max(1.), cy],
                     s(&section["title"]),
                     (13., 500, theme.ink),
                 );
                 ui.icon(
                     "down",
-                    x + w - 145.,
+                    r[0] + sw - 30.,
                     y + 42. + cy / 2. - 7.,
                     14.,
                     theme.muted,
@@ -3138,35 +3203,37 @@ impl Drawer<'_> {
                     .collect();
                 hit(ui, r, Action::Menu(choices));
             }
-            let h = if self.touch { 40. } else { 34. };
-            let r = [x + w - 107., y + 42. + (cy - h) / 2., 94., h];
-            panel(ui, r, h / 2., theme.surface, theme.line);
-            ui.icon(
-                "list-plus",
-                x + w - 94.,
-                r[1] + h / 2. - 7.2,
-                14.4,
-                theme.ink,
-            );
-            left(
-                ui,
-                [x + w - 74., r[1], 50., h],
-                "加入队列",
-                (12., 500, theme.ink),
-            );
-            let enqueue_items: Vec<Value> = episodes
-                .iter()
-                .map(|ep| {
-                    let mut v = (*ep).clone();
-                    v["videoId"] = json!(episode_id(ep));
-                    v
-                })
-                .collect();
-            hit(
-                ui,
-                r,
-                Action::Run("ui.enqueueAll", json!({"items": enqueue_items})),
-            );
+            if queue_enabled {
+                let h = if self.touch { 40. } else { 34. };
+                let r = [x + w - 107., y + 42. + (cy - h) / 2., 94., h];
+                panel(ui, r, h / 2., theme.surface, theme.line);
+                ui.icon(
+                    "list-plus",
+                    x + w - 94.,
+                    r[1] + h / 2. - 7.2,
+                    14.4,
+                    theme.ink,
+                );
+                left(
+                    ui,
+                    [x + w - 74., r[1], 50., h],
+                    "加入队列",
+                    (12., 500, theme.ink),
+                );
+                let enqueue_items: Vec<Value> = episodes
+                    .iter()
+                    .map(|ep| {
+                        let mut v = (*ep).clone();
+                        v["videoId"] = json!(episode_id(ep));
+                        v
+                    })
+                    .collect();
+                hit(
+                    ui,
+                    r,
+                    Action::Run("ui.enqueueAll", json!({"items": enqueue_items})),
+                );
+            }
         });
         f.y += 8.;
         list(&section["episodes"])

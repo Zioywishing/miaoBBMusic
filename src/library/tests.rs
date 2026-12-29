@@ -262,7 +262,9 @@ async fn settings_and_quota_write_through_native_host() {
     let playback = view(&host, "settings", json!({"tab":"playback"})).await;
     execute(&host, button(&playback, "720P")).await;
     let settings = snapshot(&host).await.unwrap();
-    assert_eq!(settings["settings"]["preferredVideoQuality"], "720p");
+    assert_eq!(settings["settings"]["preferredVideoQualityWifi"], "720p");
+    assert_eq!(settings["settings"]["preferredVideoQualityCellular"], "720p");
+    assert_eq!(settings["settings"]["enablePlayQueue"], false);
     assert_eq!(settings["settings"]["themeMode"], "dark");
     assert_eq!(settings["settings"]["followSystem"], false);
     let downloads = view(&host, "downloads", Value::Null).await;
@@ -362,6 +364,7 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
     assert_eq!(settings.extra["settings"]["showHomeCategories"], false);
     assert_eq!(settings.extra["settings"]["glassMode"], "auto");
     assert_eq!(settings.extra["settings"]["enablePlayerGestures"], true);
+    assert_eq!(settings.extra["settings"]["autoRotateFullscreen"], true);
     assert_eq!(settings.extra["settings"]["syncCloudHistory"], true);
     assert!(settings.extra["blocklist"]["keywords"].is_array());
     // Hub skips disk scan, downloads list, and diagnostics summary.

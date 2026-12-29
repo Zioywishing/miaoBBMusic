@@ -64,5 +64,11 @@ sign:
 verify apk:
     ./shells/android/sign-release.sh --verify "$1"
 
+sign-beta *args:
+    ./shells/android/sign-beta.sh "$@"
+
+verify-beta apk:
+    ./shells/android/sign-beta.sh --verify "$1"
+
 sdk output="artifacts/miaobili-mbx-sdk.tar.gz":
     ./extensions/build-sdk.sh "$1"

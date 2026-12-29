@@ -32,6 +32,7 @@ pub(super) struct Media {
     pub rect: Option<[f32; 4]>,
     pub stage: Option<[f32; 4]>,
     pub fullscreen: bool,
+    pub locked: bool,
     pub visible: bool,
     pub transition: Option<Transition>,
     pub last: Instant,
@@ -75,7 +76,8 @@ impl Media {
             rect: None,
             stage: None,
             fullscreen: false,
-            visible: true,
+            locked: false,
+            visible: false,
             transition: None,
             last: crate::motion::now(),
             scrub: None,
@@ -148,7 +150,7 @@ impl Media {
         let mut v = queue.player_ui();
         merge(
             &mut v,
-            json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,
+            json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,"screenLocked":self.locked,
           "coarsePointer":coarse,"danmakuEnabled":tracks.danmaku_enabled(),"subtitleActive":tracks.subtitles_enabled(),
           "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(crate::motion::now()).as_secs().div_ceil(60)))}),
         );
@@ -230,7 +232,7 @@ impl App {
         }
         self.media.current = Some(a);
         self.media.route = Some(route.clone());
-        self.media.show();
+        self.media.visible = self.player.status.audio_only;
         if !same {
             self.tab_cache.invalidate_prefix("me");
             self.media.downloads = Value::Null;
@@ -274,6 +276,7 @@ impl App {
         let _ = self.queue.handle("queue.close", Value::Null, 0);
         self.drawer_parent = None;
         self.pip = false;
+        self.media.locked = false;
         self.media.current = None;
         self.media.route = None;
         if self.media.fullscreen {
@@ -306,13 +309,15 @@ impl App {
             })
         };
         self.pip = false;
+        self.overlays.begin_fullscreen();
         // A fullscreen flight takes over the current stage, not the previous page.
         self.previous = None;
         self.outgoing = None;
         self.animation = None;
         self.media.fullscreen = value;
+        self.media.locked = false;
         self.host_io.request_fullscreen(value);
-        self.media.show();
+        self.media.visible = self.keep_video_controls();
         self.invalidate()
     }
     pub(super) fn sync_os_fullscreen(&mut self, enabled: bool) {
@@ -320,10 +325,39 @@ impl App {
             self.media.fullscreen = enabled;
             if enabled {
                 self.pip = false;
+            } else {
+                self.media.locked = false;
             }
             self.media.transition = None;
             self.invalidate();
         }
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn stage_video_dimensions(&self) -> (u32, u32) {
+        let info = &self.player.status.stream_info;
+        let w = info["videoWidth"].as_u64().unwrap_or(0) as u32;
+        let h = info["videoHeight"].as_u64().unwrap_or(0) as u32;
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+        if let Some(frame) = &self.media.frame
+            && frame.width() > 0
+            && frame.height() > 0
+        {
+            return (frame.width() as u32, frame.height() as u32);
+        }
+        if let Some(poster) = &self.media.poster
+            && poster.width() > 0
+            && poster.height() > 0
+        {
+            return (poster.width() as u32, poster.height() as u32);
+        }
+        (0, 0)
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn portrait_video(&self) -> bool {
+        let (w, h) = self.stage_video_dimensions();
+        w > 0 && h > w
     }
     pub(super) fn poll_media(&mut self, engine: &mut UiEngine, now: Instant) {
         let ended = self.player.status.ended;
@@ -468,9 +502,10 @@ impl App {
         self.media.visible
             && !self.keep_video_controls()
             && self.in_stage()
-            && !self.player.status.paused
-            && !self.player.status.loading
-            && !self.player.status.ended
+            && (self.media.locked
+                || (!self.player.status.paused
+                    && !self.player.status.loading
+                    && !self.player.status.ended))
             && self.modal.is_none()
             && self.pointer.is_none()
     }
@@ -553,6 +588,7 @@ impl App {
         !self.fullscreen()
             && !self.pip
             && !self.player.status.live
+            && self.player.status.audio_only
             && matches!(self.screen.route.name, "detail" | "player")
     }
 
@@ -578,6 +614,15 @@ impl App {
             "player.close" => self.stop_media(),
             "player.pip" => self.set_pip(!self.pip),
             "player.fullscreen" => self.set_fullscreen(!self.fullscreen()),
+            "player.lock" => {
+                if self.fullscreen() && !self.pip && self.w > self.h {
+                    self.media.locked = !self.media.locked;
+                    if self.media.locked {
+                        self.drawer_parent = None;
+                        self.close_modal(true);
+                    }
+                }
+            }
             "player.retry" => self.player.retry(),
             "player.prev" => self.queue.prev(),
             "player.next" => self.queue.next(),
@@ -718,6 +763,10 @@ impl App {
                 }
             }
             "ui.enqueueAll" | "ui.playAll" | "ui.playChart" | "ui.queueAdd" => {
+                let play = matches!(key, "ui.playAll" | "ui.playChart");
+                if !play && self.settings["enablePlayQueue"] != true {
+                    return;
+                }
                 let mut items = v["items"].as_array().cloned().unwrap_or_default();
                 if key == "ui.playChart" {
                     for block in &self.screen.page.blocks {
@@ -730,7 +779,6 @@ impl App {
                 } else if key == "ui.queueAdd" {
                     items.push(self.screen.page.extra["detail"].clone())
                 }
-                let play = matches!(key, "ui.playAll" | "ui.playChart");
                 self.queue.enqueue(items, play);
                 if !play {
                     self.notify("已加入播放队列")

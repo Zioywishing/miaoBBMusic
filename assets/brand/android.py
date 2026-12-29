@@ -94,3 +94,4 @@ def generate(folder, name):
 if __name__ == "__main__":
     generate("main", "app")
     generate("testBranding", "test")
+    generate("beta", "test")

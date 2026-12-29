@@ -33,8 +33,10 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native void nativeInit(String dataDir, boolean fixtures, boolean traceFrames, LimHostBridge bridge);
     static native void nativeSurfaceCreated();
     static native void nativeResize(int w, int h, float dpr, boolean dark, boolean reduced,
-                                    float padTop, float padRight, float padBottom, float padLeft, float imeBottom);
-    static native void nativeSetInsets(float padTop, float padRight, float padBottom, float padLeft, float imeBottom);
+                                    float padTop, float padRight, float padBottom, float padLeft, float imeBottom,
+                                    float gestTop, float gestRight, float gestBottom, float gestLeft);
+    static native void nativeSetInsets(float padTop, float padRight, float padBottom, float padLeft, float imeBottom,
+                                       float gestTop, float gestRight, float gestBottom, float gestLeft);
     static native void nativeSetSettings(boolean dark, boolean reduced);
     static native void nativeOnPause();
     static native void nativeReset(boolean close);
@@ -49,6 +51,8 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeWheel(float delta, double x, double y, double timeMs);
     static native long nativeKey(int keyCode, int action, int modifiers, int unicodeChar);
     static native long nativeBackRequested();
+    static native long nativeFocused(boolean focused);
+    static native long nativeSetFullscreen(boolean fullscreen);
 
     // 4. IME（LimEditText 异步快照与焦点）
     static native long nativeImeSnapshot(long id, long revision, String text, int base, int extent, int compStart, int compEnd);
@@ -63,7 +67,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeExtensionReply(long seq, String method, String json, String error);
     static native long nativeDocumentResult(long requestId, String pathOrNull, String errorOrNull);
     static native void nativeImageMemory(int pressure);
-    static native long nativeNetworkChanged(boolean available, boolean unmetered);
+    static native long nativeNetworkChanged(boolean available, boolean unmetered, boolean initial);
 
     // 6. Fixtures 专用只读检查（仅 --features fixtures 编译；在 GL 线程调用）
     static native String nativeFixtureSnapshot();
@@ -107,6 +111,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private boolean cachedDark;
     private boolean cachedReduced;
     private float cachedPadTop, cachedPadRight, cachedPadBottom, cachedPadLeft, cachedImeBottom;
+    private float cachedGestTop, cachedGestRight, cachedGestBottom, cachedGestLeft;
 
     // GL-thread-only state.
     private volatile Thread glThread;
@@ -194,11 +199,14 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         queueEvent(videoImporter::clearFrameOnGlThread);
     }
 
-    void updateInsets(float padTop, float padRight, float padBottom, float padLeft, float imeBottom) {
+    void updateInsets(float padTop, float padRight, float padBottom, float padLeft, float imeBottom,
+                      float gestTop, float gestRight, float gestBottom, float gestLeft) {
         synchronized (metricsLock) {
             if (cachedPadTop == padTop && cachedPadRight == padRight
                     && cachedPadBottom == padBottom && cachedPadLeft == padLeft
-                    && cachedImeBottom == imeBottom) {
+                    && cachedImeBottom == imeBottom
+                    && cachedGestTop == gestTop && cachedGestRight == gestRight
+                    && cachedGestBottom == gestBottom && cachedGestLeft == gestLeft) {
                 return;
             }
             cachedPadTop = padTop;
@@ -206,20 +214,31 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             cachedPadBottom = padBottom;
             cachedPadLeft = padLeft;
             cachedImeBottom = imeBottom;
+            cachedGestTop = gestTop;
+            cachedGestRight = gestRight;
+            cachedGestBottom = gestBottom;
+            cachedGestLeft = gestLeft;
         }
         scheduleInsetFlush(false);
     }
 
-    void updateSafeArea(float padTop, float padRight, float padBottom, float padLeft) {
+    void updateSafeArea(float padTop, float padRight, float padBottom, float padLeft,
+                        float gestTop, float gestRight, float gestBottom, float gestLeft) {
         synchronized (metricsLock) {
             if (cachedPadTop == padTop && cachedPadRight == padRight
-                    && cachedPadBottom == padBottom && cachedPadLeft == padLeft) {
+                    && cachedPadBottom == padBottom && cachedPadLeft == padLeft
+                    && cachedGestTop == gestTop && cachedGestRight == gestRight
+                    && cachedGestBottom == gestBottom && cachedGestLeft == gestLeft) {
                 return;
             }
             cachedPadTop = padTop;
             cachedPadRight = padRight;
             cachedPadBottom = padBottom;
             cachedPadLeft = padLeft;
+            cachedGestTop = gestTop;
+            cachedGestRight = gestRight;
+            cachedGestBottom = gestBottom;
+            cachedGestLeft = gestLeft;
         }
         scheduleInsetFlush(false);
     }
@@ -241,15 +260,21 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             pendingInsetFlush.set(false);
             if (closed || !nativeInitialized || !surfaceReady) return;
             float padTop, padRight, padBottom, padLeft, imeBottom;
+            float gestTop, gestRight, gestBottom, gestLeft;
             synchronized (metricsLock) {
                 padTop = cachedPadTop;
                 padRight = cachedPadRight;
                 padBottom = cachedPadBottom;
                 padLeft = cachedPadLeft;
                 imeBottom = cachedImeBottom;
+                gestTop = cachedGestTop;
+                gestRight = cachedGestRight;
+                gestBottom = cachedGestBottom;
+                gestLeft = cachedGestLeft;
             }
             try {
-                nativeSetInsets(padTop, padRight, padBottom, padLeft, imeBottom);
+                nativeSetInsets(padTop, padRight, padBottom, padLeft, imeBottom,
+                        gestTop, gestRight, gestBottom, gestLeft);
                 if (running) {
                     if (animateFrame) {
                         vsyncClock.requestAnimationFrame();
@@ -303,6 +328,35 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             if (closed || !nativeInitialized) return;
             try {
                 long status = nativeBackRequested();
+                applyStatus(status, false);
+            } catch (RuntimeException failure) {
+                reportFailure(failure);
+            }
+        });
+    }
+
+    void sendWindowFocusChanged(boolean focused) {
+        if (!focused) {
+            cancelPointerOnUi();
+        }
+        if (closed) return;
+        queueEvent(() -> {
+            if (closed || !nativeInitialized) return;
+            try {
+                long status = nativeFocused(focused);
+                applyStatus(status, false);
+            } catch (RuntimeException failure) {
+                reportFailure(failure);
+            }
+        });
+    }
+
+    void sendAutoFullscreen(boolean fullscreen) {
+        if (closed) return;
+        queueEvent(() -> {
+            if (closed || !nativeInitialized) return;
+            try {
+                long status = nativeSetFullscreen(fullscreen);
                 applyStatus(status, false);
             } catch (RuntimeException failure) {
                 reportFailure(failure);
@@ -458,14 +512,14 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         });
     }
 
-    void sendNetworkChanged(boolean available, boolean unmetered) {
+    void sendNetworkChanged(boolean available, boolean unmetered, boolean initial) {
         if (closed) return;
         queueEvent(() -> {
             if (closed) return;
             ensureNativeInitializedOnGl();
             if (!nativeInitialized) return;
             try {
-                long status = nativeNetworkChanged(available, unmetered);
+                long status = nativeNetworkChanged(available, unmetered, initial);
                 applyStatus(status, false);
             } catch (RuntimeException failure) {
                 reportFailure(failure);
@@ -603,6 +657,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         ensureNativeInitializedOnGl();
         if (!nativeInitialized) return;
         float dpr, padTop, padRight, padBottom, padLeft, imeBottom;
+        float gestTop, gestRight, gestBottom, gestLeft;
         boolean dark, reduced;
         synchronized (metricsLock) {
             dpr = cachedDpr;
@@ -613,9 +668,15 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
             padBottom = cachedPadBottom;
             padLeft = cachedPadLeft;
             imeBottom = cachedImeBottom;
+            gestTop = cachedGestTop;
+            gestRight = cachedGestRight;
+            gestBottom = cachedGestBottom;
+            gestLeft = cachedGestLeft;
         }
         try {
-            nativeResize(width, height, dpr, dark, reduced, padTop, padRight, padBottom, padLeft, imeBottom);
+            nativeResize(width, height, dpr, dark, reduced,
+                    padTop, padRight, padBottom, padLeft, imeBottom,
+                    gestTop, gestRight, gestBottom, gestLeft);
             surfaceReady = true;
         } catch (RuntimeException failure) {
             reportFailure(failure);

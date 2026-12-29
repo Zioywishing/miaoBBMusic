@@ -1394,6 +1394,8 @@ struct MediaQuery {
     tier: Option<String>,
     fmt: Option<String>,
     anim: Option<u8>,
+    #[serde(default)]
+    variant_only: bool,
 }
 
 async fn serve_media(
@@ -1442,7 +1444,7 @@ async fn serve_media(
             .flatten();
 
         // Build ordered (source_idx, candidate_url, is_variant) attempt list.
-        // Variant candidates always end with the unmodified base URL fallback.
+        // Only fall back to the base URL if the client hasn't already tried it.
         let mut attempts: Vec<(usize, String, bool)> = Vec::with_capacity(urls.len() * 2);
         for offset in 0..urls.len() {
             let idx = (start_idx + offset) % urls.len();
@@ -1452,7 +1454,7 @@ async fn serve_media(
                     .image_resolver
                     .read()
                     .expect("image resolver lock poisoned")
-                    .resolve(base_url, tier, fmt, preserve_animation);
+                    .resolve_attempt(base_url, tier, fmt, preserve_animation, query.variant_only);
                 for candidate in candidates {
                     let is_variant = candidate != *base_url;
                     attempts.push((idx, candidate, is_variant));

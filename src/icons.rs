@@ -192,7 +192,9 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
             "M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 \
              M10 11v6 M14 11v6"
         ),
-        "repeat" => path!("M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3"),
+        "repeat" => {
+            path!("M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3")
+        }
         "plus" => path!("M5 12h14 M12 5v14"),
         "minus" => path!("M5 12h14"),
         "copy" => {
@@ -200,7 +202,9 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
             path!("M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2");
         }
         "link" => path!("M9 17H7A5 5 0 0 1 7 7h2 M15 7h2a5 5 0 1 1 0 10h-2 M8 12h8"),
-        "external" => path!("M15 3h6v6 M10 14 21 3 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
+        "external" => {
+            path!("M15 3h6v6 M10 14 21 3 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6")
+        }
         "film" => {
             canvas.draw_round_rect(Rect::from_xywh(3.0, 3.0, 18.0, 18.0), 2.0, 2.0, &paint);
             path!("M7 3v18 M3 7.5h4 M3 12h18 M3 16.5h4 M17 3v18 M17 7.5h4 M17 16.5h4");
@@ -219,7 +223,9 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
         }
         "keyboard" => {
             canvas.draw_round_rect(Rect::from_xywh(2.0, 4.0, 20.0, 16.0), 2.0, 2.0, &paint);
-            path!("M6 8h.01 M10 8h.01 M14 8h.01 M18 8h.01 M8 12h.01 M12 12h.01 M16 12h.01 M7 16h10");
+            path!(
+                "M6 8h.01 M10 8h.01 M14 8h.01 M18 8h.01 M8 12h.01 M12 12h.01 M16 12h.01 M7 16h10"
+            );
         }
         "send" => path!("M22 2 11 13 M22 2l-7 20-4-9-9-4Z"),
         "edit" => path!("M12 20h9 M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"),
@@ -231,13 +237,21 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
             "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z M19 3v4 M21 5h-4 M5 17v4 M7 19H3"
         ),
         "list-plus" => path!("M11 12H3 M16 6H3 M16 18H3 M18 9v6 M21 12h-6"),
-        "folder" => path!("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"),
+        "folder" => path!(
+            "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+        ),
         "folder-plus" => path!(
             "M12 10v6 M9 13h6 M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
         ),
-        "heart" => path!("M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"),
-        "thumb-up" => path!("M7 10v12 M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"),
-        "star" => path!("M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01Z"),
+        "heart" => path!(
+            "M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"
+        ),
+        "thumb-up" => path!(
+            "M7 10v12 M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"
+        ),
+        "star" => path!(
+            "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01Z"
+        ),
         "share" => path!("M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8 M16 6l-4-4-4 4 M12 2v13"),
         "message-circle" => path!("M7.9 20A9 9 0 1 0 4 16.1L2 22Z"),
         "ban" => {
@@ -262,6 +276,14 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
             path!("M12 8v4 M12 16h.01");
         }
         "chevron-left" => path!("M15 19l-7-7 7-7"),
+        "lock" => {
+            canvas.draw_round_rect(Rect::from_xywh(3.0, 11.0, 18.0, 11.0), 2.0, 2.0, &paint);
+            path!("M7 11V7a5 5 0 0 1 10 0v4");
+        }
+        "unlock" => {
+            canvas.draw_round_rect(Rect::from_xywh(3.0, 11.0, 18.0, 11.0), 2.0, 2.0, &paint);
+            path!("M7 11V7a5 5 0 0 1 9.9-1");
+        }
         _ => {}
     }
 }
@@ -339,6 +361,8 @@ mod tests {
         "check-circle",
         "alert-circle",
         "chevron-left",
+        "lock",
+        "unlock",
     ];
 
     #[test]

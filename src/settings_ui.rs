@@ -800,9 +800,9 @@ const GLASS: Options = &[
     ("tint", "半透明底色"),
 ];
 const VIDEO: Options = &[
-    ("auto", "自动"),
-    ("2160p", "4K"),
+    ("highest", "最高画质"),
     ("1080p60", "1080P60"),
+    ("1080p+", "1080P 高码率"),
     ("1080p", "1080P"),
     ("720p", "720P"),
     ("480p", "480P"),
@@ -892,9 +892,14 @@ const CONTENT: &[Setting] = &[
 
 const PLAYBACK: &[Setting] = &[
     (
-        "首选画质",
-        "新视频自动匹配不高于此档位的清晰度",
-        Select("preferredVideoQuality", VIDEO),
+        "Wi-Fi 默认画质",
+        "Wi-Fi 或宽带下自动匹配不高于此档位的清晰度（最高画质封顶 4K）",
+        Select("preferredVideoQualityWifi", VIDEO),
+    ),
+    (
+        "流量默认画质",
+        "移动数据及按流量计费网络下自动匹配不高于此档位的清晰度",
+        Select("preferredVideoQualityCellular", VIDEO),
     ),
     (
         "首选音质",
@@ -905,6 +910,11 @@ const PLAYBACK: &[Setting] = &[
         "默认直播画质",
         "进入直播间时自动匹配不高于此档位的清晰度",
         SelectInt("preferredLiveQuality", LIVE_QUALITY),
+    ),
+    (
+        "本地播放队列",
+        "启用会话内播放队列与加入队列入口；关闭后仅按当前视频的分 P、合集或推荐播放",
+        Toggle("enablePlayQueue"),
     ),
     (
         "启动时恢复上次播放队列",
@@ -935,6 +945,11 @@ const PLAYBACK: &[Setting] = &[
         "播放器触控手势",
         "触屏观影时支持横滑调进度，全屏支持左滑亮度与右滑音量，不影响桌面鼠标与边缘返回",
         Toggle("enablePlayerGestures"),
+    ),
+    (
+        "旋转屏幕自动全屏",
+        "横屏视频随手机旋转自动切换全屏，竖屏视频保持竖屏",
+        Toggle("autoRotateFullscreen"),
     ),
     (
         "断点续播",
@@ -971,6 +986,25 @@ const STORAGE: &[Setting] = &[
 ];
 
 fn selected<'a>(settings: &'a Value, key: &str) -> &'a str {
+    let normalize_video = |v: &'a str| if v == "2160p" { "highest" } else { v };
+    if key == "preferredVideoQualityWifi" {
+        if let Some(v) = settings[key].as_str() {
+            return normalize_video(v);
+        }
+        if let Some(legacy) = settings["preferredVideoQuality"]
+            .as_str()
+            .filter(|v| *v != "auto")
+        {
+            return normalize_video(legacy);
+        }
+        return "highest";
+    }
+    if key == "preferredVideoQualityCellular" {
+        return settings[key]
+            .as_str()
+            .map(normalize_video)
+            .unwrap_or("720p");
+    }
     let fallback = if key == "themeMode" {
         if settings["followSystem"] == true {
             "system"
@@ -991,6 +1025,7 @@ fn setting_on(settings: &Value, key: &str) -> bool {
         | "showRelated"
         | "enableMiniPlayer"
         | "enablePlayerGestures"
+        | "autoRotateFullscreen"
         | "resumePlayback"
         | "syncCloudHistory" => true,
         _ => false,
@@ -1327,8 +1362,10 @@ fn setting_rows(
         } else {
             (inner - cw - gap).max(1.0)
         };
-        let disabled =
-            matches!(control, Toggle("showCommentBadges")) && !setting_on(settings, "showComments");
+        let disabled = (matches!(control, Toggle("showCommentBadges"))
+            && !setting_on(settings, "showComments"))
+            || (matches!(control, Toggle("restoreQueueOnLaunch"))
+                && !setting_on(settings, "enablePlayQueue"));
         let alpha = if disabled { 0.45 } else { 1.0 };
         let help = (!hint.is_empty()).then(|| {
             Label::new(
@@ -2694,7 +2731,7 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(toggles.len(), 16);
+        assert_eq!(toggles.len(), 18);
         assert_eq!(
             toggles
                 .iter()
@@ -2707,6 +2744,7 @@ mod tests {
                 "showRelated",
                 "enableMiniPlayer",
                 "enablePlayerGestures",
+                "autoRotateFullscreen",
                 "resumePlayback",
                 "syncCloudHistory"
             ]
@@ -2731,7 +2769,16 @@ mod tests {
             "dark"
         );
         assert_eq!(selected(&settings, "glassMode"), "auto");
-        assert_eq!(selected(&settings, "preferredVideoQuality"), "auto");
+        assert_eq!(selected(&settings, "preferredVideoQualityWifi"), "highest");
+        assert_eq!(selected(&settings, "preferredVideoQualityCellular"), "720p");
+        assert_eq!(
+            selected(&json!({"preferredVideoQuality":"2160p"}), "preferredVideoQualityWifi"),
+            "highest"
+        );
+        assert_eq!(
+            selected(&json!({"preferredVideoQuality":"1080p60"}), "preferredVideoQualityWifi"),
+            "1080p60"
+        );
         assert_eq!(selected(&settings, "preferredAudioQuality"), "auto");
         assert!(setting_on(&json!({"autoNext":true}), "autoPlayNext"));
         assert!(!setting_on(
