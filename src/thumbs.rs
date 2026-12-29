@@ -544,6 +544,7 @@ mod tests {
                 state,
                 horizontal: false,
                 card_feed: true,
+                image_window: None,
             },
         );
 

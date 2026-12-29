@@ -847,7 +847,7 @@ impl Rich {
                     continue;
                 };
                 let url = s(&emote["url"]);
-                if url.is_empty() {
+                if url.is_empty() || ui.image_failed(url) {
                     continue;
                 }
                 let side = match (comment, n(&emote["size"]) == 2) {

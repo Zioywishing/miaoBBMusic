@@ -1,6 +1,7 @@
 //! A single reply editor. Android owns its Editable, desktop paints the same
 //! inline tokens in the paragraph used for measurement.
 use super::*;
+use crate::ui::LaneLayout;
 
 fn action(key: &'static str) -> Action {
     Action::Run(key, Value::Null)
@@ -30,12 +31,18 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32) {
     let e = &d.emotes;
     let p = ui.p;
     let pack = e.packages.get(e.selected);
+    let items = pack.map(|pack| rows(&pack["emotes"])).unwrap_or_default();
+    let large = items
+        .iter()
+        .any(|v| v["isText"] == true || n(&v["size"]) > 1);
+    let row_height = if large { 58. } else { 48. };
+    let grid = LaneLayout::ImageGrid { row_height };
     let bar = h - 52.;
     let cols = (w / 46.).floor().max(1.) as usize;
     let cw = w / cols as f32;
     ui.rect(x, y, w, 0.8, 0., p.line);
     crate::tabs::body(ui, Some(&d.panel), |ui| {
-        ui.scroll("comment.emotes", x, y + 1., w, bar - 2., |ui| {
+        ui.lane("comment.emotes", x, y + 1., w, bar - 2., grid, |ui| {
             let mut top = 8.;
             if e.selected == 0 && !e.shown.is_empty() {
                 label(ui, "最近使用", 0., top, w, 22., 12., false, p.muted);
@@ -73,30 +80,27 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32) {
             };
             label(ui, s(&pack["name"]), 0., top, w, 22., 12., false, p.muted);
             top += 24.;
-            let items = rows(&pack["emotes"]);
-            let large = items
-                .iter()
-                .any(|v| v["isText"] == true || n(&v["size"]) > 1);
-            let (cols, rh) = if large {
-                ((w / 74.).floor().max(1.) as usize, 58.)
+            let cols = if large {
+                (w / 74.).floor().max(1.) as usize
             } else {
-                (cols, 48.)
+                cols
             };
             let cw = w / cols as f32;
             for (i, chunk) in items.chunks(cols).enumerate() {
-                let dy = top + i as f32 * rh;
-                if ui.visible_band(dy, rh) {
+                let dy = top + i as f32 * row_height;
+                if ui.visible_band(dy, row_height) {
                     for (j, item) in chunk.iter().enumerate() {
-                        cell(ui, item, j as f32 * cw, dy, cw, rh);
+                        cell(ui, item, j as f32 * cw, dy, cw, row_height);
                     }
                 }
             }
-            top + items.len().div_ceil(cols) as f32 * rh + 8.
+            top + items.len().div_ceil(cols) as f32 * row_height + 8.
         });
     });
     let by = y + bar;
     ui.rect(x, by, w, 0.8, 0., p.line);
-    ui.hscroll("comment.packs", x, by, w - 52., 52., |ui| {
+    let strip = LaneLayout::IconStrip;
+    ui.lane("comment.packs", x, by, w - 52., 52., strip, |ui| {
         if e.packages.is_empty() && !e.error {
             for i in 0..5 {
                 let left = i as f32 * 48.;

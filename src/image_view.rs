@@ -6,7 +6,7 @@
 use crate::model::Card;
 use crate::motion::FrameClock;
 use lim_ui_core::{NodeShape, Reactive, Slot, UiEngine};
-use miaobb_native_core::infrastructure::image_variants::ImageTier;
+use miaobb_native_core::infrastructure::image_variants::{ImageSourcePolicy, ImageTier};
 use skia_safe::{Color, Rect};
 use std::time::Instant;
 
@@ -66,6 +66,7 @@ pub enum ImageRole {
 /// Policy automatically derived from an [`ImageRole`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImagePolicy {
+    pub source: ImageSourcePolicy,
     pub progressive: bool,
     pub fade_in: bool,
     pub contain: bool,
@@ -80,6 +81,7 @@ impl ImageRole {
     pub const fn policy(self) -> ImagePolicy {
         match self {
             Self::Cover => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: true,
                 fade_in: true,
                 contain: false,
@@ -89,6 +91,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Photo => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: true,
                 fade_in: true,
                 contain: false,
@@ -98,6 +101,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Viewer => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: true,
                 fade_in: true,
                 contain: true,
@@ -107,6 +111,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Avatar => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: false,
                 fade_in: true,
                 contain: false,
@@ -116,6 +121,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Emote => ImagePolicy {
+                source: ImageSourcePolicy::OriginalFirst,
                 progressive: false,
                 fade_in: false,
                 contain: true,
@@ -125,6 +131,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Scrub => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: false,
                 fade_in: false,
                 contain: false,
@@ -134,6 +141,7 @@ impl ImageRole {
                 is_qr: false,
             },
             Self::Qr => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: false,
                 fade_in: false,
                 contain: true,
@@ -143,6 +151,7 @@ impl ImageRole {
                 is_qr: true,
             },
             Self::Artwork => ImagePolicy {
+                source: ImageSourcePolicy::Negotiated,
                 progressive: false,
                 fade_in: false,
                 contain: false,
@@ -324,6 +333,21 @@ mod tests {
         assert!(!ImageRole::Avatar.policy().progressive);
         assert!(ImageRole::Emote.policy().preserve_animation);
         assert!(!ImageRole::Emote.policy().fade_in);
+        assert_eq!(
+            ImageRole::Emote.policy().source,
+            ImageSourcePolicy::OriginalFirst
+        );
+        for role in [
+            ImageRole::Avatar,
+            ImageRole::Cover,
+            ImageRole::Photo,
+            ImageRole::Scrub,
+            ImageRole::Viewer,
+            ImageRole::Artwork,
+            ImageRole::Qr,
+        ] {
+            assert_eq!(role.policy().source, ImageSourcePolicy::Negotiated);
+        }
         assert!(!ImageRole::Scrub.policy().fade_in);
         assert!(ImageRole::Qr.policy().nearest_sampling);
         assert!(ImageRole::Qr.policy().is_qr);

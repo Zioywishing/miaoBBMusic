@@ -1657,8 +1657,7 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     assert!(b.app.discussion.drafts.is_empty() && b.app.discussion.draft().is_none());
 }
 
-#[test]
-fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
+fn comment_editor_bench() -> Bench {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.app.force_dark();
@@ -1679,6 +1678,111 @@ fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
             action: Action::None,
         }));
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BVtest","aid":42},"comments":{"items":[],"isEnd":true},"supplemented":true});
+    b
+}
+
+#[test]
+fn editor_preloads_the_catalogue_once_and_retries_a_silent_failure_on_open() {
+    let mut b = comment_editor_bench();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("watch.compose", json!({"payload":{"aid":42}})),
+    );
+    assert!(b.app.discussion.emotes.pending && !b.app.discussion.grid);
+    let first = b.app.discussion.emotes.epoch;
+    b.draw();
+    assert!(!b.app.scene.lanes.contains_key("comment.emotes"));
+    b.app.emotes_received(first, Err("offline".into()));
+    assert!(!b.app.rebuild && !b.app.discussion.emotes.pending);
+    b.app.show_grid(true);
+    let retry = b.app.discussion.emotes.epoch;
+    assert!(retry > first && b.app.discussion.emotes.pending);
+    b.app.show_grid(false);
+    b.app.show_grid(true);
+    assert_eq!(b.app.discussion.emotes.epoch, retry);
+    let catalog = json!({"packages":[{"emotes":[{"text":"[x]","url":"https://i0.hdslb.com/bfs/emote/x.png"}]}]});
+    b.app.emotes_received(retry, Ok(catalog.clone()));
+    assert_eq!(b.app.discussion.emotes.packages.len(), 1);
+    b.app.show_grid(false);
+    b.app.show_grid(true);
+    assert_eq!(b.app.discussion.emotes.epoch, retry);
+    b.app.reset_account_views();
+    b.app.emotes_received(retry, Ok(catalog));
+    assert!(b.app.discussion.emotes.packages.is_empty());
+}
+
+#[test]
+fn panel_requests_visible_icons_and_only_one_extra_row_on_phone_and_desktop() {
+    let mut b = comment_editor_bench();
+    let items = (0..160)
+        .map(|id| json!({"text":format!("[{id}]"),"url":format!("emote:https://i0.hdslb.com/bfs/emote/{id}.png")}))
+        .collect::<Vec<_>>();
+    b.app.discussion.emotes.packages = (0..20)
+        .map(|id| json!({"iconUrl":format!("emote:https://i0.hdslb.com/bfs/emote/icon{id}.png"),"emotes":items}))
+        .collect();
+    for (w, h, keyboard) in [(390., 844., 304.), (1440., 900., 0.)] {
+        b.resize(w, h, 1.);
+        b.app.keyboard.last = keyboard;
+        b.app.dispatch(
+            &mut b.engine,
+            Action::Run("watch.compose", json!({"grid":true,"payload":{"aid":42}})),
+        );
+        b.draw();
+        for (id, margin) in [("comment.emotes", 48.), ("comment.packs", 0.)] {
+            let scene = &mut b.app.scene;
+            let node = scene.lanes[id].node;
+            let clip = scene
+                .bounds(&mut b.engine, node)
+                .unwrap()
+                .with_outset((0., margin));
+            let snap = b.engine.spatial_snapshot(VP).unwrap();
+            let mut visible = 0;
+            let mut first_clipped = None;
+            for image in &scene.images {
+                if snap.visual_parent(image.node).unwrap() != Some(node) {
+                    continue;
+                }
+                let rect = snap
+                    .map_rect(Some(image.node), None, sk::Rect::from_wh(image.w, image.h))
+                    .unwrap();
+                // The fixture resolves each requested raster synchronously.
+                assert_eq!(
+                    image.stage.is_full(),
+                    clip.intersects(rect),
+                    "{id} {rect:?}"
+                );
+                if image.stage.is_full() {
+                    visible += 1;
+                } else {
+                    first_clipped.get_or_insert_with(|| image.url.clone());
+                }
+            }
+            assert!(visible > 0, "{id} {w}x{h}");
+            let next = first_clipped.expect("some images should still be offscreen");
+            let offset = if id == "comment.emotes" {
+                [0., 96.]
+            } else {
+                [96., 0.]
+            };
+            assert!(scene.scroll(&mut b.engine, id, |state| Ok(state.jump_to(offset)?)));
+            b.app.moved();
+            b.draw();
+            assert!(
+                b.app
+                    .scene
+                    .images
+                    .iter()
+                    .any(|i| i.url == next && i.stage.is_full())
+            );
+        }
+        b.app.dismiss();
+        b.draw();
+    }
+}
+
+#[test]
+fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
+    let mut b = comment_editor_bench();
     let items = (0..108)
         .map(|id| json!({"id":id,"isText":true,"text":format!("( •ᴗ• {id})")}))
         .collect::<Vec<_>>();
