@@ -1181,7 +1181,8 @@ impl App {
             PlatformEvent::NetworkChanged {
                 available,
                 unmetered,
-            } => self.on_network_changed(available, unmetered),
+                initial,
+            } => self.on_network_changed(available, unmetered, initial),
         }
     }
 

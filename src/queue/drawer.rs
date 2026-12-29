@@ -51,7 +51,11 @@ impl Queue {
             "queue.mode" => {
                 let mode = match payload.get("mode") {
                     Some(v) => v.as_str().and_then(Mode::parse).ok_or("播放模式无效")?,
-                    None => self.prefs().mode.cycle(),
+                    None if self.queue_enabled() => self.prefs().mode.cycle(),
+                    None => match self.prefs().mode {
+                        Mode::Single => Mode::Order,
+                        _ => Mode::Single,
+                    },
                 };
                 self.update(json!({"playMode":mode.name()}))?;
             }
@@ -60,6 +64,9 @@ impl Queue {
                 self.update(json!({"autoPlayNext":enabled}))?;
             }
             "queue.restore" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
                 let enabled = payload["enabled"]
                     .as_bool()
                     .unwrap_or(!self.prefs().restore);
@@ -80,9 +87,22 @@ impl Queue {
             "queue.prev" => self.prev(),
             "queue.confirmAutoNext" => self.confirm_next(),
             "queue.cancelAutoNext" => self.countdown = None,
-            "queue.current" => self.select(self.current_or_first().ok_or("队列为空")?),
-            "queue.play" => self.select(self.row(&payload)?),
+            "queue.current" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
+                self.select(self.current_or_first().ok_or("队列为空")?);
+            }
+            "queue.play" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
+                self.select(self.row(&payload)?);
+            }
             "queue.insertNext" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
                 if let Some(items) = payload["items"].as_array() {
                     for entry in items.iter().rev().filter_map(item) {
                         self.list.insert_next(entry);
@@ -94,6 +114,9 @@ impl Queue {
                 self.changed();
             }
             "queue.up" | "queue.down" | "queue.move" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
                 let from = self.row(&payload)?;
                 let to = match method {
                     "queue.up" => from.checked_sub(1),
@@ -107,6 +130,9 @@ impl Queue {
                 self.changed();
             }
             "queue.remove" => {
+                if !self.queue_enabled() {
+                    return Err("本地播放队列已关闭".into());
+                }
                 let index = self.row(&payload)?;
                 if self.list.current == Some(index) {
                     self.cancel_selection();
@@ -118,7 +144,9 @@ impl Queue {
             "queue.clear" => {
                 self.cancel_selection();
                 self.list = List::default();
-                self.changed();
+                if self.queue_enabled() {
+                    self.changed();
+                }
             }
             _ => self.practice_action(method, &payload, position_ms)?,
         }
@@ -146,21 +174,46 @@ impl Queue {
     /// Shared with the catalog detail screen's queue tab.
     pub fn extra(&self) -> Value {
         let prefs = self.prefs();
+        let enabled = prefs.enabled;
+        let mode = if enabled || prefs.mode == Mode::Single {
+            prefs.mode
+        } else {
+            Mode::Order
+        };
         let mut data = self.player_ui();
+        data["enabled"] = json!(enabled);
         data["ready"] = json!(self.ready);
-        data["items"] = json!(self.list.items);
-        data["currentItem"] = json!(self.list.current.map(|i| &self.list.items[i]));
-        data["currentIndex"] = json!(self.list.current.map_or(-1, |i| i as i64));
-        data["playMode"] = json!(prefs.mode.name());
+        data["items"] = if enabled {
+            json!(self.list.items)
+        } else {
+            json!([])
+        };
+        data["currentItem"] = if enabled {
+            json!(self.list.current.map(|i| &self.list.items[i]))
+        } else {
+            json!(self.playing)
+        };
+        data["currentIndex"] = if enabled {
+            json!(self.list.current.map_or(-1, |i| i as i64))
+        } else {
+            json!(-1)
+        };
+        data["playMode"] = json!(mode.name());
         data["autoNext"] = json!(prefs.auto);
-        data["restoreQueueOnLaunch"] = json!(prefs.restore);
+        data["restoreQueueOnLaunch"] = json!(enabled && prefs.restore);
         data["bookmarks"] = json!(self.practice.bookmarks);
         data
     }
 
     pub fn page(&self) -> Page {
         let prefs = self.prefs();
-        let count = self.list.items.len();
+        let enabled = prefs.enabled;
+        let mode = if enabled || prefs.mode == Mode::Single {
+            prefs.mode
+        } else {
+            Mode::Order
+        };
+        let count = if enabled { self.list.items.len() } else { 0 };
         let mut blocks = Vec::new();
         let run = |method| Action::Run(method, Value::Null);
         if let Some(next) = &self.countdown {
@@ -174,7 +227,7 @@ impl Queue {
             ]));
         }
         let mut commands = vec![
-            Button::new(prefs.mode.label(), run("queue.mode")),
+            Button::new(mode.label(), run("queue.mode")),
             Button::new(
                 if prefs.auto {
                     "自动连播已开"
@@ -185,7 +238,7 @@ impl Queue {
             )
             .active(prefs.auto),
         ];
-        if count > 0 {
+        if enabled && count > 0 {
             commands.push(Button::new(
                 "清空",
                 Action::Confirm("清空播放队列？".into(), Box::new(run("queue.clear"))),
@@ -206,58 +259,60 @@ impl Queue {
             blocks.push(Block::Text("直播不参与队列连播和区间循环".into()));
         }
         self.practice_blocks(&mut blocks);
-        blocks.push(Block::Section(format!("播放队列 · {count}")));
-        if count == 0 && self.ready {
-            blocks.push(Block::Empty("队列为空，可从视频或收藏夹加入".into()));
-        }
-        for (index, entry) in self.list.items.iter().enumerate() {
-            let mut meta = Vec::new();
-            if self.list.current == Some(index) {
-                let status = if self.lookup.is_some() {
-                    "正在读取分 P…"
-                } else if self.playing.as_ref().is_some_and(|v| same(v, entry)) {
-                    "当前播放"
-                } else {
-                    "已选中"
-                };
-                meta.push(status.to_owned());
+        if enabled {
+            blocks.push(Block::Section(format!("播放队列 · {count}")));
+            if count == 0 && self.ready {
+                blocks.push(Block::Empty("队列为空，可从视频或收藏夹加入".into()));
             }
-            if !entry.author_name.is_empty() {
-                meta.push(entry.author_name.clone());
+            for (index, entry) in self.list.items.iter().enumerate() {
+                let mut meta = Vec::new();
+                if self.list.current == Some(index) {
+                    let status = if self.lookup.is_some() {
+                        "正在读取分 P…"
+                    } else if self.playing.as_ref().is_some_and(|v| same(v, entry)) {
+                        "当前播放"
+                    } else {
+                        "已选中"
+                    };
+                    meta.push(status.to_owned());
+                }
+                if !entry.author_name.is_empty() {
+                    meta.push(entry.author_name.clone());
+                }
+                if entry.duration_ms > 0 {
+                    let s = entry.duration_ms / 1000;
+                    meta.push(format!("{}:{:02}", s / 60, s % 60));
+                }
+                let mut options = Vec::new();
+                if self.list.current != Some(index) && count > 1 {
+                    options.push(Button::new(
+                        "下一个播放",
+                        Action::Run("queue.insertNext", json!(entry)),
+                    ));
+                }
+                if index > 0 {
+                    options.push(Button::new("上移", self.row_action("queue.up", index)));
+                }
+                if index + 1 < count {
+                    options.push(Button::new("下移", self.row_action("queue.down", index)));
+                }
+                options.push(Button::new("移除", self.row_action("queue.remove", index)));
+                blocks.push(Block::Row {
+                    title: if entry.title.is_empty() {
+                        entry.video_id.clone()
+                    } else {
+                        entry.title.clone()
+                    },
+                    meta: meta.join(" · "),
+                    image: entry.cover_id.clone().unwrap_or_default(),
+                    action: if self.lookup.is_some() && self.list.current == Some(index) {
+                        Action::None
+                    } else {
+                        self.row_action("queue.play", index)
+                    },
+                    buttons: vec![Button::new("更多", Action::Menu(options))],
+                });
             }
-            if entry.duration_ms > 0 {
-                let s = entry.duration_ms / 1000;
-                meta.push(format!("{}:{:02}", s / 60, s % 60));
-            }
-            let mut options = Vec::new();
-            if self.list.current != Some(index) && count > 1 {
-                options.push(Button::new(
-                    "下一个播放",
-                    Action::Run("queue.insertNext", json!(entry)),
-                ));
-            }
-            if index > 0 {
-                options.push(Button::new("上移", self.row_action("queue.up", index)));
-            }
-            if index + 1 < count {
-                options.push(Button::new("下移", self.row_action("queue.down", index)));
-            }
-            options.push(Button::new("移除", self.row_action("queue.remove", index)));
-            blocks.push(Block::Row {
-                title: if entry.title.is_empty() {
-                    entry.video_id.clone()
-                } else {
-                    entry.title.clone()
-                },
-                meta: meta.join(" · "),
-                image: entry.cover_id.clone().unwrap_or_default(),
-                action: if self.lookup.is_some() && self.list.current == Some(index) {
-                    Action::None
-                } else {
-                    self.row_action("queue.play", index)
-                },
-                buttons: vec![Button::new("更多", Action::Menu(options))],
-            });
         }
         Page {
             title: "播放队列".into(),

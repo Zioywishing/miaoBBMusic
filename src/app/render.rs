@@ -812,6 +812,7 @@ impl App {
         let dormant = if !playing
             && !self.media.dormant_dismissed
             && !matches!(route.name, "detail" | "player" | "login")
+            && settings["enablePlayQueue"] == true
             && settings["restoreQueueOnLaunch"] == true
             && settings["enableMiniPlayer"] != false
         {

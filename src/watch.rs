@@ -1292,18 +1292,20 @@ impl Watch<'_> {
         }) {
             buttons.push(Button::new("一键三连", self.login_or(ui, b.action.clone())));
         }
-        // Preserve the resolved episode and selected CID. The detail DTO
-        // alone may expose only bvid and an array of several candidate parts.
-        let item = json!({
-            "videoId":self.extra["videoId"], "partId":self.extra["partId"],
-            "title":self.detail["title"],"authorName":self.detail["creator"],
-            "authorId":self.detail["authorId"],"coverId":self.detail["coverResourceId"],
-            "durationMs":self.part_duration()
-        });
-        buttons.push(Button::new(
-            "加入播放队列",
-            Action::Run("ui.enqueueAll", json!({"items":[item]})),
-        ));
+        if ui.settings["enablePlayQueue"] == true {
+            // Preserve the resolved episode and selected CID. The detail DTO
+            // alone may expose only bvid and an array of several candidate parts.
+            let item = json!({
+                "videoId":self.extra["videoId"], "partId":self.extra["partId"],
+                "title":self.detail["title"],"authorName":self.detail["creator"],
+                "authorId":self.detail["authorId"],"coverId":self.detail["coverResourceId"],
+                "durationMs":self.part_duration()
+            });
+            buttons.push(Button::new(
+                "加入播放队列",
+                Action::Run("ui.enqueueAll", json!({"items":[item]})),
+            ));
+        }
         if let Some(item) = actions.iter().find_map(|button| match &button.action {
             Action::Run("watchLater.add" | "watchLater.remove", item) => Some(item),
             _ => None,
@@ -3882,8 +3884,18 @@ impl Watch<'_> {
         );
         ui.center(&tail, x + w - tw, y, tw, 21., 12., false, p.muted);
         y += 26.6;
+        let queue_enabled = ui.settings["enablePlayQueue"] == true;
+        let show_controls = self.sections.len() > 1 || queue_enabled;
+        if !show_controls {
+            ui.rect(x, y + 2., w, 1., 0., p.line);
+            return (y + 10.2, rows(&section["episodes"]));
+        }
         let h = if large { 44. } else { 36. };
-        let ew = 22.4 + 14.4 + 7.2 + advance(ui, "加入队列", 12., false);
+        let ew = if queue_enabled {
+            22.4 + 14.4 + 7.2 + advance(ui, "加入队列", 12., false)
+        } else {
+            0.
+        };
         if self.sections.len() > 1 {
             let label_for = |entry: &Value| {
                 format!(
@@ -3907,9 +3919,10 @@ impl Watch<'_> {
             // margins size the pill up to .season-section-select's 13rem cap.
             let label_text = label_for(section);
             let chrome = 2. * 14.6 + 10.4 + 6.72 + 2. * 2.4;
+            let max_w = if queue_enabled { w - ew - 8. } else { w };
             let bw = (advance(ui, &label_text, 13., false) + chrome)
                 .min(208.)
-                .min(w - ew - 8.);
+                .min(max_w);
             let hover = ui.hovered(x, y, bw, h);
             crate::components::pill(
                 ui,
@@ -3931,41 +3944,43 @@ impl Watch<'_> {
             ui.icon("down", x + bw - 29.96, y + (h - 19.2) * 0.5, 19.2, p.muted);
             ui.hit(x, y, bw, h, Action::Menu(options));
         }
-        let left = x + w - ew;
-        let hover = ui.hovered(left, y, ew, h);
-        if hover {
-            crate::components::pill(ui, Rect::from_xywh(left, y, ew, h), p.soft, None);
-        }
-        let color = if hover { p.ink } else { p.secondary };
-        ui.icon("list-plus", left + 11.2, y + (h - 14.4) * 0.5, 14.4, color);
-        label(
-            ui,
-            "加入队列",
-            left + 32.8,
-            y,
-            ew - 44.,
-            h,
-            12.,
-            false,
-            color,
-        );
-        let items = episodes()
-            .map(|ep| {
-                json!({
-                    "videoId":episode_id(ep),"partId":ep["partId"],"title":ep["title"],
-                    "authorName":self.detail["creator"],"authorId":self.detail["authorId"],
-                    "coverId":ep["coverResourceId"],"durationMs":ep["durationMs"]
-                })
-            })
-            .collect::<Vec<_>>();
-        if !items.is_empty() {
-            ui.hit(
-                left,
+        if queue_enabled {
+            let left = x + w - ew;
+            let hover = ui.hovered(left, y, ew, h);
+            if hover {
+                crate::components::pill(ui, Rect::from_xywh(left, y, ew, h), p.soft, None);
+            }
+            let color = if hover { p.ink } else { p.secondary };
+            ui.icon("list-plus", left + 11.2, y + (h - 14.4) * 0.5, 14.4, color);
+            label(
+                ui,
+                "加入队列",
+                left + 32.8,
                 y,
-                ew,
+                ew - 44.,
                 h,
-                Action::Run("ui.enqueueAll", json!({"items":items})),
+                12.,
+                false,
+                color,
             );
+            let items = episodes()
+                .map(|ep| {
+                    json!({
+                        "videoId":episode_id(ep),"partId":ep["partId"],"title":ep["title"],
+                        "authorName":self.detail["creator"],"authorId":self.detail["authorId"],
+                        "coverId":ep["coverResourceId"],"durationMs":ep["durationMs"]
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                ui.hit(
+                    left,
+                    y,
+                    ew,
+                    h,
+                    Action::Run("ui.enqueueAll", json!({"items":items})),
+                );
+            }
         }
         ui.rect(x, y + h + 5.6, w, 1., 0., p.line);
         (y + h + 13.8, rows(&section["episodes"]))

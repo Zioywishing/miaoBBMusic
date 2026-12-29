@@ -1265,7 +1265,8 @@ fn ranking_header(
     gap: f32,
 ) -> f32 {
     let boards = tabs(page, ui.route, ui.settings, true);
-    let reserve_play = count > 0 || ui.loading || page.blocks.is_empty();
+    let reserve_play =
+        ui.settings["enablePlayQueue"] == true && (count > 0 || ui.loading || page.blocks.is_empty());
     let top = ranking_bar(ui, &boards, reserve_play, count > 0, x, y, w) + gap;
     let x = x + layout_px(3.2);
     let w = (w - 2.0 * layout_px(3.2)).max(0.0);

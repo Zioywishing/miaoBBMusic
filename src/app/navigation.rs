@@ -916,11 +916,20 @@ impl App {
                     self.stop_media()
                 }
                 if self.settings != v["settings"] || self.auth != v["auth"] {
-                    if v["settings"]["restoreQueueOnLaunch"] == false {
+                    let queue_changed = self.settings["enablePlayQueue"]
+                        != v["settings"]["enablePlayQueue"]
+                        || self.settings["restoreQueueOnLaunch"]
+                            != v["settings"]["restoreQueueOnLaunch"];
+                    if v["settings"]["enablePlayQueue"] != true
+                        || v["settings"]["restoreQueueOnLaunch"] == false
+                    {
                         self.media.dormant_dismissed = false
                     }
                     self.settings = v["settings"].clone();
                     self.auth = v["auth"].clone();
+                    if queue_changed {
+                        let _ = self.queue.handle("queue.refresh", Value::Null, 0);
+                    }
                     self.invalidate()
                 }
             }
@@ -1511,7 +1520,18 @@ impl App {
 
     /// Evicts stale HTTP connection pools across NativeHost and Images on every
     /// OS network transition, and resumes stuck/errored loads once online.
-    pub(super) fn on_network_changed(&mut self, available: bool, unmetered: bool) -> bool {
+    /// Initial/metered-only syncs update `NativeHost` conditions quietly without
+    /// disrupting in-flight loads or playback.
+    pub(super) fn on_network_changed(
+        &mut self,
+        available: bool,
+        unmetered: bool,
+        initial: bool,
+    ) -> bool {
+        if initial {
+            self.host.sync_network_conditions(unmetered);
+            return false;
+        }
         self.host.on_network_changed(Some(unmetered));
         self.images.on_network_changed();
         if !available {
@@ -1835,6 +1855,7 @@ impl App {
                 "ui.tile" => {
                     let mut item = v;
                     item["auth"] = self.auth.clone();
+                    item["enablePlayQueue"] = json!(self.settings["enablePlayQueue"] == true);
                     self.dispatch(engine, Action::Menu(crate::tile_menu::buttons(&item, None)));
                     let (tx, host, id, menu_id) = (
                         self.tx.clone(),

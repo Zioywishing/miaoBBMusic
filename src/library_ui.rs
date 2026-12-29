@@ -1036,15 +1036,17 @@ fn queue_action(start: bool, items: &[Value]) -> Action {
     }
 }
 
-fn video_menu(v: Video<'_>, source: Source) -> Action {
+fn video_menu(v: Video<'_>, source: Source, queue_enabled: bool) -> Action {
     let mut options = vec![];
     if v.row.route().is_some_and(|r| r.name == "detail") {
-        let item = v.queue();
-        options.push(Button::new(
-            "下一个播放",
-            Action::Run("queue.insertNext", item.clone()),
-        ));
-        options.push(Button::new("加入播放队列", queue_action(false, &[item])));
+        if queue_enabled {
+            let item = v.queue();
+            options.push(Button::new(
+                "下一个播放",
+                Action::Run("queue.insertNext", item.clone()),
+            ));
+            options.push(Button::new("加入播放队列", queue_action(false, &[item])));
+        }
         if source != Source::Later {
             options.push(Button::new(
                 "加入稍后再看",
@@ -1518,7 +1520,7 @@ fn video_tile(
         let menu = if invalid {
             action(v.row.buttons, "移除")
         } else {
-            video_menu(v, source)
+            video_menu(v, source, ui.settings["enablePlayQueue"] == true)
         };
         let target = caption.at(caption.w - button_side - mr, mt, button_side);
         let extra = if touch || invalid { 0. } else { 5. };
@@ -1623,6 +1625,7 @@ fn videos(
 // playback buttons, but use different padding and mobile wrapping rules.
 struct QueueBar {
     source: Source,
+    enabled: bool,
     font: f32,
     icon: f32,
     play: f32,
@@ -1634,6 +1637,7 @@ struct QueueBar {
 
 impl QueueBar {
     fn new(ui: &mut Ui<'_>, source: Source, more: bool) -> Self {
+        let enabled = ui.settings["enablePlayQueue"] == true;
         let mobile = ui.w <= 600.;
         let tiny = ui.w <= 360.;
         let icon = if source == Source::Local { 14.72 } else { 14.4 };
@@ -1663,6 +1667,7 @@ impl QueueBar {
         };
         Self {
             source,
+            enabled,
             font,
             icon,
             play,
@@ -1673,6 +1678,9 @@ impl QueueBar {
         }
     }
     fn width(&self) -> f32 {
+        if !self.enabled {
+            return self.more;
+        }
         self.play
             + self.enqueue
             + self.gap
@@ -1683,47 +1691,52 @@ impl QueueBar {
             }
     }
     fn height(&self) -> f32 {
+        if !self.enabled {
+            return self.more;
+        }
         self.h.max(self.more)
     }
     fn draw(&self, ui: &mut Ui<'_>, b: Strip, entries: &[Video<'_>], menu: Vec<Button>) {
-        let queue: Vec<_> = entries
-            .iter()
-            .filter(|v| !v.invalid(self.source) && v.row.route().is_some())
-            .map(Video::queue)
-            .collect();
-        let alpha = if queue.is_empty() { 107 } else { 255 };
-        let shrink = (self.width() - b.w).max(0.) * 0.5;
-        let play = b.at(0., (self.height() - self.h) * 0.5, self.play - shrink);
-        play.fill(ui, self.h, self.h * 0.5, ui.p.cta.with_a(alpha));
-        icon_label(
-            ui,
-            play,
-            self.h,
-            "play",
-            self.icon,
-            "播放全部",
-            self.font,
-            7.2,
-            ui.p.on_cta.with_a(alpha),
-        );
-        play.hit(ui, self.h, queue_action(true, &queue));
-        let add = b.at(
-            play.w + self.gap,
-            (self.height() - self.h) * 0.5,
-            self.enqueue - shrink,
-        );
-        icon_label(
-            ui,
-            add,
-            self.h,
-            "queue",
-            self.icon,
-            "加入队列",
-            self.font,
-            7.2,
-            ui.p.secondary.with_a(alpha),
-        );
-        add.hit(ui, self.h, queue_action(false, &queue));
+        if self.enabled {
+            let queue: Vec<_> = entries
+                .iter()
+                .filter(|v| !v.invalid(self.source) && v.row.route().is_some())
+                .map(Video::queue)
+                .collect();
+            let alpha = if queue.is_empty() { 107 } else { 255 };
+            let shrink = (self.width() - b.w).max(0.) * 0.5;
+            let play = b.at(0., (self.height() - self.h) * 0.5, self.play - shrink);
+            play.fill(ui, self.h, self.h * 0.5, ui.p.cta.with_a(alpha));
+            icon_label(
+                ui,
+                play,
+                self.h,
+                "play",
+                self.icon,
+                "播放全部",
+                self.font,
+                7.2,
+                ui.p.on_cta.with_a(alpha),
+            );
+            play.hit(ui, self.h, queue_action(true, &queue));
+            let add = b.at(
+                play.w + self.gap,
+                (self.height() - self.h) * 0.5,
+                self.enqueue - shrink,
+            );
+            icon_label(
+                ui,
+                add,
+                self.h,
+                "queue",
+                self.icon,
+                "加入队列",
+                self.font,
+                7.2,
+                ui.p.secondary.with_a(alpha),
+            );
+            add.hit(ui, self.h, queue_action(false, &queue));
+        }
         if self.more > 0. && !menu.is_empty() {
             let more = b.right(self.more).down((self.height() - self.more) * 0.5);
             if self.source == Source::Later {
@@ -1745,19 +1758,21 @@ impl QueueBar {
         }
     }
     fn draw_skeleton(&self, ui: &mut Ui<'_>, b: Strip) {
-        let shrink = (self.width() - b.w).max(0.) * 0.5;
-        let play = b.at(
-            0.,
-            (self.height() - self.h) * 0.5,
-            (self.play - shrink).max(40.),
-        );
-        play.fill(ui, self.h, self.h * 0.5, ui.p.soft);
-        let add = b.at(
-            play.w + self.gap,
-            (self.height() - self.h) * 0.5,
-            (self.enqueue - shrink).max(40.),
-        );
-        add.fill(ui, self.h, self.h * 0.5, ui.p.soft);
+        if self.enabled {
+            let shrink = (self.width() - b.w).max(0.) * 0.5;
+            let play = b.at(
+                0.,
+                (self.height() - self.h) * 0.5,
+                (self.play - shrink).max(40.),
+            );
+            play.fill(ui, self.h, self.h * 0.5, ui.p.soft);
+            let add = b.at(
+                play.w + self.gap,
+                (self.height() - self.h) * 0.5,
+                (self.enqueue - shrink).max(40.),
+            );
+            add.fill(ui, self.h, self.h * 0.5, ui.p.soft);
+        }
         if self.more > 0. {
             let more = b.right(self.more).down((self.height() - self.more) * 0.5);
             more.fill(ui, self.more, self.more * 0.5, ui.p.soft);
@@ -5342,7 +5357,7 @@ fn download_tabs(
         }
         return th;
     }
-    let play = tab != "active" && done >= 2;
+    let play = ui.settings["enablePlayQueue"] == true && tab != "active" && done >= 2;
     let play_w = if play {
         ui.measure("全部连播", font, false) + 13.6 + count_gap + if tiny { 22.8 } else { 29.2 }
     } else {
@@ -6127,7 +6142,15 @@ mod tests {
             buttons: &buttons,
         };
         let video = Video { row, item: &item };
-        let Action::Menu(menu) = video_menu(video, Source::Cloud) else {
+        let Action::Menu(disabled_menu) = video_menu(video, Source::Cloud, false) else {
+            panic!()
+        };
+        assert!(
+            !disabled_menu
+                .iter()
+                .any(|b| b.label == "加入播放队列" || b.label == "下一个播放")
+        );
+        let Action::Menu(menu) = video_menu(video, Source::Cloud, true) else {
             panic!()
         };
         assert_eq!(action(&menu, "移出此收藏夹"), remove);

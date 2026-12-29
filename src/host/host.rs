@@ -175,6 +175,7 @@ impl NativeHost {
                 .unwrap_or_default();
             user
         });
+        let default_unmetered = config.platform != "android";
         let host = Arc::new(Self {
             session_health: Default::default(),
             native_sources: Mutex::new(HashMap::new()),
@@ -197,7 +198,7 @@ impl NativeHost {
                 cloud_folder_meta: HashMap::new(),
                 subtitle_cache: HashMap::new(),
                 subtitle_cache_order: VecDeque::new(),
-                conditions: json!({"charging":false,"unmetered":false,"idle":false}),
+                conditions: json!({"charging":false,"unmetered":default_unmetered,"idle":false}),
             })),
             _directory_lock: directory_lock,
         });
@@ -237,18 +238,45 @@ impl NativeHost {
     pub fn set_platform_conditions(&self, charging: bool, unmetered: bool, idle: bool) {
         self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));
     }
-    /// Evicts stale pooled HTTP sockets across Bilibili API, local media
-    /// gateway, and offline downloads after a network transition (e.g. Wi-Fi <-> cellular).
-    pub fn on_network_changed(&self, unmetered: Option<bool>) {
-        if let Some(unmetered) = unmetered
-            && let Ok(mut state) = self.state.lock()
+    /// Returns whether the current network is unmetered (Wi-Fi / broadband / desktop default).
+    /// Metered Wi-Fi (such as mobile hotspots) and cellular networks return `false`.
+    pub fn is_unmetered(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.conditions["unmetered"].as_bool())
+            .unwrap_or(self.config.platform != "android")
+    }
+    /// Updates the unmetered/metered network flag without evicting active HTTP
+    /// connection pools (used for initial boot sync and metered-flag-only updates).
+    pub fn sync_network_conditions(&self, unmetered: bool) {
+        if let Ok(mut state) = self.state.lock()
             && let Some(map) = state.conditions.as_object_mut()
         {
             map.insert("unmetered".into(), json!(unmetered));
         }
+    }
+    /// Evicts stale pooled HTTP sockets across Bilibili API, local media
+    /// gateway, and offline downloads after a network transition (e.g. Wi-Fi <-> cellular).
+    pub fn on_network_changed(&self, unmetered: Option<bool>) {
+        if let Some(unmetered) = unmetered {
+            self.sync_network_conditions(unmetered);
+        }
         self.source.reset_network_connections();
         self.gateway.reset_network_connections();
         self.downloads.reset_network_connections();
+    }
+    /// Resolves the default video quality `qn` from stored settings and the
+    /// current network type (Wi-Fi/unmetered vs cellular/metered).
+    pub fn default_video_quality(&self) -> u32 {
+        let settings = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.load_settings().ok())
+            .map(|s| settings_dto(&s))
+            .unwrap_or_default();
+        video_quality_for_settings(&settings, self.is_unmetered())
     }
     pub async fn handle_envelope_json(&self, request_json: &str) -> String {
         let parsed = serde_json::from_str::<HybridRequestEnvelope>(request_json);
@@ -394,7 +422,11 @@ impl NativeHost {
                 "isPreview": false,
             }));
         }
-        let quality = payload["quality"].as_u64().unwrap_or(80) as u32;
+        let quality = payload["quality"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .unwrap_or_else(|| self.default_video_quality());
         let audio_quality = payload["audioQuality"].as_u64().map(|v| v as u32);
         let allow_flac = payload["allowFlac"].as_bool().unwrap_or(true);
         let allow_hevc = payload
@@ -5258,16 +5290,23 @@ impl NativeHost {
     fn queue_save(&self, payload: &Value) -> Result<Value, HostError> {
         let restore_enabled = {
             let store = self.store.lock().expect("storage lock poisoned");
-            store
+            let loaded = store
                 .load_settings()
-                .map_err(|error| HostError::Storage(error.to_string()))?
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+            loaded
                 .extra
-                .get("restoreQueueOnLaunch")
+                .get("enablePlayQueue")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                && loaded
+                    .extra
+                    .get("restoreQueueOnLaunch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
         };
-        // Law 5 strict zero-persistence invariant: when restoreQueueOnLaunch is OFF (default),
-        // refuse / no-op cleanly so zero queue state is written to disk.
+        // Law 5 strict zero-persistence invariant: when enablePlayQueue or
+        // restoreQueueOnLaunch is OFF (default), refuse / no-op cleanly so
+        // zero queue state is written to disk.
         if !restore_enabled {
             return Ok(json!({ "savedCount": 0 }));
         }
@@ -5451,6 +5490,17 @@ impl NativeHost {
                     if let Some(pref) = value.as_str().filter(|v| is_valid_video_quality_pref(v)) {
                         settings.extra.insert(key.to_owned(), json!(pref));
                     }
+                } else if matches!(
+                    key,
+                    "preferredVideoQualityWifi" | "preferredVideoQualityCellular"
+                ) {
+                    if let Some(pref) = value
+                        .as_str()
+                        .filter(|v| is_valid_network_video_quality_pref(v))
+                    {
+                        let normalized = if pref == "2160p" { "highest" } else { pref };
+                        settings.extra.insert(key.to_owned(), json!(normalized));
+                    }
                 } else if key == "preferredAudioQuality" {
                     if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                         settings.extra.insert(key.to_owned(), json!(pref));
@@ -5552,13 +5602,26 @@ impl NativeHost {
             }
         }
 
+        let queue_enabled = settings
+            .extra
+            .get("enablePlayQueue")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !queue_enabled {
+            settings
+                .extra
+                .insert("restoreQueueOnLaunch".into(), json!(false));
+        }
+
         store
             .save_settings(&settings)
             .map_err(|error| HostError::Storage(error.to_string()))?;
-        if matches!(
-            payload.get("restoreQueueOnLaunch"),
-            Some(Value::Bool(false)) | Some(Value::Null)
-        ) {
+        if !queue_enabled
+            || matches!(
+                payload.get("restoreQueueOnLaunch"),
+                Some(Value::Bool(false)) | Some(Value::Null)
+            )
+        {
             store
                 .clear_saved_queue()
                 .map_err(|error| HostError::Storage(error.to_string()))?;
@@ -5620,6 +5683,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showResumePrompt", false),
     ("showFollowingNav", false),
     ("showRankingNav", false),
+    ("enablePlayQueue", false),
     ("restoreQueueOnLaunch", false),
     ("showVideoChapters", false),
     ("showMessagesNav", false),
@@ -5641,8 +5705,11 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "mobileNavPosition",
     "glassMode",
     "preferredVideoQuality",
+    "preferredVideoQualityWifi",
+    "preferredVideoQualityCellular",
     "preferredAudioQuality",
     "preferredLiveQuality",
+    "enablePlayQueue",
     "restoreQueueOnLaunch",
     "showHomeCategories",
     "showSearchDiscovery",
@@ -5699,8 +5766,50 @@ fn is_valid_mobile_nav_position(value: &str) -> bool {
 fn is_valid_video_quality_pref(value: &str) -> bool {
     matches!(
         value,
-        "auto" | "2160p" | "1080p60" | "1080p" | "720p" | "480p"
+        "auto" | "highest" | "2160p" | "1080p60" | "1080p+" | "1080p" | "720p" | "480p"
     )
+}
+
+fn is_valid_network_video_quality_pref(value: &str) -> bool {
+    matches!(
+        value,
+        "highest" | "2160p" | "1080p60" | "1080p+" | "1080p" | "720p" | "480p"
+    )
+}
+
+/// Maps a video quality preference token to a Bilibili `qn` ceiling.
+/// `"highest"` caps at 4K (`120`); higher tiers (HDR/Dolby/8K) remain manually selectable.
+pub fn video_quality_qn(pref: &str) -> u32 {
+    match pref {
+        "highest" | "2160p" => 120,
+        "1080p60" => 116,
+        "1080p+" => 112,
+        "720p" => 64,
+        "480p" => 32,
+        _ => 80,
+    }
+}
+
+/// Resolves the target default video quality `qn` from settings and network state.
+/// Metered Wi-Fi (e.g. mobile hotspots) and cellular share the cellular preference.
+pub fn video_quality_for_settings(settings: &Value, unmetered: bool) -> u32 {
+    let pref = if unmetered {
+        settings["preferredVideoQualityWifi"]
+            .as_str()
+            .filter(|v| is_valid_network_video_quality_pref(v))
+            .or_else(|| {
+                settings["preferredVideoQuality"]
+                    .as_str()
+                    .filter(|v| *v != "auto" && is_valid_video_quality_pref(v))
+            })
+            .unwrap_or("highest")
+    } else {
+        settings["preferredVideoQualityCellular"]
+            .as_str()
+            .filter(|v| is_valid_network_video_quality_pref(v))
+            .unwrap_or("720p")
+    };
+    video_quality_qn(pref)
 }
 
 fn is_valid_audio_quality_pref(value: &str) -> bool {
@@ -5752,6 +5861,17 @@ fn settings_dto(settings: &AppSettings) -> Value {
                 if let Some(pref) = value.as_str().filter(|v| is_valid_video_quality_pref(v)) {
                     object.insert(key.to_owned(), json!(pref));
                 }
+            } else if matches!(
+                key,
+                "preferredVideoQualityWifi" | "preferredVideoQualityCellular"
+            ) {
+                if let Some(pref) = value
+                    .as_str()
+                    .filter(|v| is_valid_network_video_quality_pref(v))
+                {
+                    let normalized = if pref == "2160p" { "highest" } else { pref };
+                    object.insert(key.to_owned(), json!(normalized));
+                }
             } else if key == "preferredAudioQuality" {
                 if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                     object.insert(key.to_owned(), json!(pref));
@@ -5788,6 +5908,18 @@ fn settings_dto(settings: &AppSettings) -> Value {
     object
         .entry("preferredVideoQuality".to_owned())
         .or_insert_with(|| json!("auto"));
+    let legacy_wifi = settings
+        .extra
+        .get("preferredVideoQuality")
+        .and_then(Value::as_str)
+        .filter(|v| *v != "auto" && is_valid_video_quality_pref(v))
+        .map(|v| if v == "2160p" { "highest" } else { v });
+    object
+        .entry("preferredVideoQualityWifi".to_owned())
+        .or_insert_with(|| json!(legacy_wifi.unwrap_or("highest")));
+    object
+        .entry("preferredVideoQualityCellular".to_owned())
+        .or_insert_with(|| json!("720p"));
     object
         .entry("preferredAudioQuality".to_owned())
         .or_insert_with(|| json!("auto"));
@@ -5815,6 +5947,9 @@ fn settings_dto(settings: &AppSettings) -> Value {
         object
             .entry(key.to_owned())
             .or_insert_with(|| json!(default_value));
+    }
+    if object.get("enablePlayQueue") != Some(&Value::Bool(true)) {
+        object.insert("restoreQueueOnLaunch".into(), json!(false));
     }
     Value::Object(object)
 }

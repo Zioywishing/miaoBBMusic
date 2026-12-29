@@ -564,7 +564,7 @@ impl Playback {
             self.payload["qn"] = json!(quality);
             self.status.line = 0;
         } else {
-            self.payload["quality"] = json!(if quality == 0 { 80 } else { quality });
+            self.payload["quality"] = json!(quality);
         }
         self.status.quality = quality;
         self.resolve();
@@ -902,7 +902,7 @@ mod gateway {
         }
     }
 
-    fn preferences(payload: &mut Value, settings: &Value, live: bool) {
+    fn preferences(payload: &mut Value, settings: &Value, unmetered: bool, live: bool) {
         if live {
             if payload["qn"].is_null() && settings["preferredLiveQuality"].as_u64().unwrap_or(0) > 0
             {
@@ -919,14 +919,10 @@ mod gateway {
         {
             payload["epId"] = json!(ep);
         }
-        if payload["quality"].is_null() {
-            payload["quality"] = json!(match settings["preferredVideoQuality"].as_str() {
-                Some("2160p") => 120,
-                Some("1080p60") => 116,
-                Some("720p") => 64,
-                Some("480p") => 32,
-                _ => 80,
-            });
+        if payload["quality"].is_null() || payload["quality"].as_u64() == Some(0) {
+            payload["quality"] = json!(miaobb_native_host::host::video_quality_for_settings(
+                settings, unmetered
+            ));
         }
         if payload["audioQuality"].is_null() {
             let quality = match settings["preferredAudioQuality"].as_str() {
@@ -965,7 +961,7 @@ mod gateway {
             .await
             .unwrap_or_default();
         let settings = &core["settings"];
-        preferences(&mut payload, settings, live);
+        preferences(&mut payload, settings, host.is_unmetered(), live);
         let restore = !live && payload["startMs"].is_null() && settings["resumePlayback"] == true;
         let method = if live {
             "live.playInfo"

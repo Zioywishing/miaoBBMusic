@@ -63,13 +63,25 @@ impl Kind {
         let queue = items
             .iter()
             .any(|b| matches!(b.action, Action::Run("ui.enqueueAll", _)));
-        if queue
-            && items
-                .iter()
-                .any(|b| matches!(b.action, Action::Run("queue.insertNext", _)))
-        {
-            Self::Video
-        } else if queue {
+        let detail = items.iter().any(|b| {
+            matches!(b.action, Action::Run("ui.detailLater", _))
+                || matches!(b.label.as_str(), "复制视频链接" | "一键三连")
+        });
+        let video_action = items.iter().any(|b| {
+            matches!(
+                b.action,
+                Action::Run(
+                    "queue.insertNext"
+                        | "watchLater.add"
+                        | "watchLater.remove"
+                        | "blocklist.addUp"
+                        | "blocklist.removeUp"
+                        | "ui.loginHint",
+                    _
+                )
+            ) || matches!(&b.action, Action::Go(r) if r.name == "space")
+        });
+        if detail || (queue && !video_action) {
             Self::Detail
         } else if has("刷新收藏夹") || has("导入到本地") {
             Self::Cloud
@@ -79,6 +91,8 @@ impl Kind {
             Self::History
         } else if has("标记为想看") || has("标记为在看") {
             Self::Follow
+        } else if video_action || queue {
+            Self::Video
         } else {
             Self::Popover
         }
@@ -273,7 +287,18 @@ fn trigger(
 ) -> (Rect, Option<String>) {
     let (mx, my) = mouse;
     let video = items.iter().find_map(|b| match &b.action {
-        Action::Run("queue.insertNext", v) => v.get("videoId"),
+        Action::Run(
+            "queue.insertNext"
+            | "watchLater.add"
+            | "watchLater.remove"
+            | "favorite.removeVideo"
+            | "history.remove",
+            v,
+        ) => v.get("videoId"),
+        Action::Confirm(_, inner) => match inner.as_ref() {
+            Action::Run("favorite.removeVideo" | "history.remove", v) => v.get("videoId"),
+            _ => None,
+        },
         _ => None,
     });
     let mut title = None;
@@ -285,7 +310,8 @@ fn trigger(
         .filter_map(|&id| match ui.scene.actions.get(&id)? {
             Action::Menu(options) if options.as_slice() == items => Some(id),
             Action::Run("ui.tile", v)
-                if kind == Kind::Video && video.is_some() && v.get("videoId") == video =>
+                if kind == Kind::Video
+                    && (video.is_some() && v.get("videoId") == video || video.is_none()) =>
             {
                 Some(id)
             }
@@ -988,6 +1014,21 @@ mod tests {
         assert!(rows[4].danger);
         assert_eq!(rows[5].button, &items[5]);
         assert_eq!(rows[5].icon, "move");
+
+        // Video and Detail menus retain their exact Kind even when local queue actions are absent.
+        let video_no_queue = [
+            Button::new(
+                "加入稍后再看",
+                Action::Run("watchLater.add", json!({"videoId":"BV1"})),
+            ),
+            Button::new("前往 UP 主空间", Action::Go(Route::root("space"))),
+        ];
+        assert_eq!(Kind::of(&video_no_queue), Kind::Video);
+        let detail_no_queue = [
+            Button::new("加入稍后再看", Action::Run("ui.detailLater", json!({}))),
+            Button::new("复制视频链接", Action::Run("ui.copy", json!({"text":"https://bilibili.com"}))),
+        ];
+        assert_eq!(Kind::of(&detail_no_queue), Kind::Detail);
     }
 
     #[test]

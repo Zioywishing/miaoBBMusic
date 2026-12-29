@@ -471,7 +471,7 @@ impl Playback {
         if self.status.live {
             self.switch("qn", quality);
         } else {
-            self.switch("quality", if quality == 0 { 80 } else { quality });
+            self.switch("quality", quality);
         }
     }
 
@@ -536,7 +536,7 @@ impl Drop for Playback {
     }
 }
 
-fn preferences(req: &mut Value, settings: &Value, live: bool) {
+fn preferences(req: &mut Value, settings: &Value, unmetered: bool, live: bool) {
     if live {
         if req["qn"].is_null()
             && settings["preferredLiveQuality"]
@@ -556,14 +556,10 @@ fn preferences(req: &mut Value, settings: &Value, live: bool) {
     {
         req["epId"] = json!(ep);
     }
-    if req["quality"].is_null() {
-        req["quality"] = json!(match settings["preferredVideoQuality"].as_str() {
-            Some("2160p") => 120,
-            Some("1080p60") => 116,
-            Some("720p") => 64,
-            Some("480p") => 32,
-            _ => 80,
-        });
+    if req["quality"].is_null() || req["quality"].as_u64() == Some(0) {
+        req["quality"] = json!(miaobb_native_host::host::video_quality_for_settings(
+            settings, unmetered
+        ));
     }
     if req["audioQuality"].is_null() {
         let quality = match settings["preferredAudioQuality"].as_str() {
@@ -591,7 +587,7 @@ async fn run(
         .await
         .unwrap_or_default();
     let settings = &core["settings"];
-    preferences(&mut request, settings, live);
+    preferences(&mut request, settings, host.is_unmetered(), live);
     // An explicit zero comes from the detail screen's “从头播放” action.
     if !live
         && request["startMs"].is_null()
