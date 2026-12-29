@@ -124,6 +124,34 @@ impl Bench {
         assert!(self.app.error.is_none(), "{:?}", self.app.error);
     }
 
+    fn touch(
+        &mut self,
+        events: &mut lim_input::PointerNormalizer,
+        ns: u64,
+        id: u64,
+        phase: lim_input::PointerPhase,
+        position: [f64; 2],
+    ) {
+        use lim_input::{InputViewToken, PointerData, PointerKind, PointerPhase, pointer_buttons};
+        let buttons = if matches!(phase, PointerPhase::Down | PointerPhase::Move) {
+            pointer_buttons::PRIMARY
+        } else {
+            0
+        };
+        let mut data = Vec::new();
+        events
+            .push(
+                InputViewToken::new(0, 1),
+                1.,
+                PointerData::new(ns, 2, id, PointerKind::Touch, phase, position, buttons),
+                &mut data,
+            )
+            .unwrap();
+        for ev in data {
+            self.app.handle_pointer_event(&mut self.engine, ev);
+        }
+    }
+
     fn tap(&mut self, x: f32, y: f32) {
         self.app.pointer_down(&mut self.engine, x, y);
         self.app.pointer_up(&mut self.engine, x, y);
@@ -3799,12 +3827,64 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
 }
 
 #[test]
+fn tile_long_press_uses_input_time_when_frames_are_delayed() {
+    use lim_input::PointerPhase::{Cancel, Down, Move, Up};
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.);
+    b.settled();
+    let id = b
+        .app
+        .scene
+        .order
+        .iter()
+        .find(|id| b.app.scene.context_actions.contains_key(id))
+        .copied()
+        .unwrap();
+    let pt = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
+    let mut events = lim_input::PointerNormalizer::new();
+    let mut touch = |b: &mut Bench, ms: u64, phase, dx: f64| {
+        b.touch(
+            &mut events,
+            ms * 1_000_000,
+            0,
+            phase,
+            [pt.x as f64 + dx, pt.y as f64],
+        );
+    };
+    // A render stall can deliver a complete contact before the next timer tick.
+    touch(&mut b, 1000, Down, 0.);
+    touch(&mut b, 1650, Up, 20.);
+    touch(&mut b, 2000, Down, 0.);
+    touch(&mut b, 2650, Cancel, 0.);
+    assert!(b.app.modal.is_none());
+    assert_eq!(b.app.screen.route.name, "home");
+    touch(&mut b, 3000, Down, 0.);
+    touch(&mut b, 3499, Move, 1.);
+    assert!(b.app.modal.is_none());
+    touch(&mut b, 3500, Move, 2.);
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    touch(&mut b, 3650, Up, 2.);
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    touch(&mut b, 4000, Down, 0.);
+    touch(&mut b, 4650, Up, 0.);
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert_eq!(b.app.screen.route.name, "home");
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    touch(&mut b, 5000, Down, 0.);
+    touch(&mut b, 5100, Up, 0.);
+    assert_eq!(b.app.screen.route.name, "detail");
+}
+
+#[test]
 fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() {
     use crate::image_view::ImageRole;
     use lim_input::{
-        PointerData, PointerKind, PointerNormalizer,
+        PointerNormalizer,
         PointerPhase::{Cancel, Down, Move, Up},
-        pointer_buttons,
     };
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
@@ -3837,23 +3917,7 @@ fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() 
     let mut time = 0;
     let mut touch = |b: &mut Bench, id, phase, x, y| {
         time += 20_000_000;
-        let buttons = if matches!(phase, Down | Move) {
-            pointer_buttons::PRIMARY
-        } else {
-            0
-        };
-        let mut data = Vec::new();
-        events
-            .push(
-                lim_input::InputViewToken::new(0, 1),
-                1.,
-                PointerData::new(time, 2, id, PointerKind::Touch, phase, [x, y], buttons),
-                &mut data,
-            )
-            .unwrap();
-        for ev in data {
-            b.app.handle_pointer_event(&mut b.engine, ev);
-        }
+        b.touch(&mut events, time, id, phase, [x, y]);
     };
     for phase in [Down, Up] {
         touch(

@@ -152,6 +152,7 @@ pub(super) struct Pointer {
     edge_blocked: bool,
     video: bool,
     context: Option<Action>,
+    down_ns: u64,
     video_active: bool,
     mini: Option<bool>,
     boost: Option<f64>,
@@ -817,12 +818,13 @@ impl App {
                     return EventResult::IGNORED;
                 }
                 self.active_contact = Some(contact);
-                self.pointer_down(engine, x, y);
+                self.pointer_down_at(engine, x, y, ev.timestamp_ns);
                 EventResult::HANDLED_REDRAW
             }
             PointerPhase::Move => {
                 if self.active_contact == Some(contact) {
                     self.pointer_move(engine, x, y);
+                    self.poll_context_sample(engine, &ev);
                     EventResult::HANDLED_REDRAW
                 } else {
                     EventResult::IGNORED
@@ -843,6 +845,7 @@ impl App {
             PointerPhase::Up => {
                 if self.active_contact == Some(contact) {
                     self.active_contact = None;
+                    self.poll_context_sample(engine, &ev);
                     self.pointer_up(engine, x, y);
                     EventResult::HANDLED_REDRAW
                 } else {
@@ -879,7 +882,11 @@ impl App {
             _ => EventResult::IGNORED,
         }
     }
+    #[cfg(test)]
     pub fn pointer_down(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
+        self.pointer_down_at(engine, x, y, 0);
+    }
+    fn pointer_down_at(&mut self, engine: &mut UiEngine, x: f32, y: f32, down_ns: u64) {
         self.pointer_cancel(engine);
         self.mouse = (x, y);
         self.focus = None;
@@ -981,6 +988,7 @@ impl App {
             at: now,
             gesture: gesture::Gesture::down(x, y, now, (video || context.is_some()) && !edge.any()),
             context,
+            down_ns,
             target: target.clone(),
             mapping,
             defer_slider,
@@ -1418,22 +1426,49 @@ impl App {
             None
         }
     }
+    // Input can arrive in a batch before a scheduled wakeup. Advance the same
+    // arena with contact-relative time, independent of the render clock's epoch.
+    fn poll_context_sample(&mut self, engine: &mut UiEngine, ev: &PointerEvent) {
+        let Some(p) = self.pointer.as_mut().filter(|p| p.context.is_some()) else {
+            return;
+        };
+        if ev.phase == PointerPhase::Up && p.gesture.hold_deadline().is_some() {
+            // A coalesced release may be the first sample outside the tap slop.
+            let [x, y] = ev.position.map(|v| v as f32);
+            if (x, y) != p.last {
+                p.gesture.moved(x, y, crate::motion::now());
+            }
+        }
+        if p.gesture
+            .tick_elapsed(ev.timestamp_ns.saturating_sub(p.down_ns))
+        {
+            self.open_context(engine);
+        }
+    }
+
+    fn open_context(&mut self, engine: &mut UiEngine) {
+        let Some(p) = &mut self.pointer else { return };
+        let Some(action) = p.context.take() else {
+            return;
+        };
+        let (x, y) = p.start;
+        let still_here = self.modal.is_none()
+            && self
+                .scene
+                .hit(engine, x, y)
+                .is_some_and(|t| self.scene.context_actions.get(&t.node) == Some(&action));
+        self.pointer_cancel(engine);
+        if still_here {
+            self.dispatch(engine, action);
+        }
+    }
+
     pub(super) fn poll_input(&mut self, engine: &mut UiEngine, now: Instant) {
         if let Some(p) = &mut self.pointer
             && p.context.is_some()
             && p.gesture.tick(now)
         {
-            let action = p.context.take();
-            let (x, y) = p.start;
-            let still_here = self.modal.is_none()
-                && self
-                    .scene
-                    .hit(engine, x, y)
-                    .is_some_and(|t| self.scene.context_actions.get(&t.node) == action.as_ref());
-            self.pointer_cancel(engine);
-            if still_here && let Some(action) = action {
-                self.dispatch(engine, action);
-            }
+            self.open_context(engine);
         }
         if let Some(p) = &mut self.pointer
             && p.video
