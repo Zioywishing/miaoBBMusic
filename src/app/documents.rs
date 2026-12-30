@@ -52,7 +52,7 @@ enum Plan {
     ControllerOpen,
     ControllerSave,
     DesktopOpen,
-    DesktopCreateNew,
+    DesktopSave,
     Process,
     Save,
     Discard,
@@ -99,14 +99,56 @@ fn desktop_open(root: &Path) -> Result<Option<PathBuf>> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn copy_new(src: &Path, dest: &Path) -> Result<()> {
+fn copy_desktop(src: &Path, dest: &Path, approved: Option<&std::fs::Metadata>) -> Result<()> {
     let mut input = std::fs::File::open(src)?;
     let mut file =
         tempfile::NamedTempFile::new_in(dest.parent().ok_or_else(|| anyhow::anyhow!(INVALID))?)?;
     std::io::copy(&mut input, &mut file)?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(dest)?;
+    match approved {
+        None => {
+            file.persist_noclobber(dest)?;
+        }
+        Some(before) => {
+            // The save dialog confirmed an existing file. Never follow a
+            // symlink, recreate a removed file, or silently switch targets.
+            let now = dest.symlink_metadata()?;
+            anyhow::ensure!(before.is_file() && now.is_file(), INVALID);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                anyhow::ensure!(
+                    (before.dev(), before.ino()) == (now.dev(), now.ino()),
+                    INVALID
+                );
+            }
+            anyhow::ensure!(
+                before.len() == now.len() && before.modified()? == now.modified()?,
+                INVALID
+            );
+            file.persist(dest)?;
+        }
+    }
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+fn finish_desktop_save(src: &Path, selected: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let Some(dest) = selected else {
+        return Ok(None);
+    };
+    // Only a positive result from the platform's save dialog reaches here.
+    // An initially absent destination stays create-only throughout the copy.
+    let approved = match dest.symlink_metadata() {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file(), INVALID);
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    copy_desktop(src, &dest, approved.as_ref())?;
+    Ok(Some(dest))
 }
 
 impl Pending {
@@ -195,13 +237,9 @@ impl App {
                 return;
             }
             #[cfg(not(target_os = "android"))]
-            (Plan::DesktopCreateNew, Some((path, name))) if !native => {
-                let result = super::desktop_store::pick_desktop_file(Some(name)).and_then(|dest| {
-                    if let Some(dest) = &dest {
-                        copy_new(path, dest)?;
-                    }
-                    Ok(dest)
-                });
+            (Plan::DesktopSave, Some((path, name))) if !native => {
+                let result = super::desktop_store::pick_desktop_file(Some(name))
+                    .and_then(|dest| finish_desktop_save(path, dest));
                 self.controller_document_result(
                     ticket,
                     result.map_err(|_| "无法保存文件，请选择新文件名".to_owned()),
@@ -519,11 +557,56 @@ mod tests {
         let src = dir.path().join("source");
         let dest = dir.path().join("selected.txt");
         fs::write(&src, b"first").unwrap();
-        copy_new(&src, &dest).unwrap();
+        copy_desktop(&src, &dest, None).unwrap();
         fs::write(&src, b"second").unwrap();
-        assert!(copy_new(&src, &dest).is_err());
+        assert!(copy_desktop(&src, &dest, None).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"first");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn save_dialog_accepts_confirmed_replacement_and_preserves_cancelled_or_changed_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("export");
+        let dest = dir.path().join("picked.txt");
+        let picked = || Some(dest.clone());
+        fs::write(&dest, b"original").unwrap();
+        assert_eq!(finish_desktop_save(&src, None).unwrap(), None);
+        assert!(finish_desktop_save(&src, picked()).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        fs::write(&src, b"replacement").unwrap();
+        assert_eq!(finish_desktop_save(&src, picked()).unwrap(), picked());
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+        let before = dest.symlink_metadata().unwrap();
+        fs::write(&dest, b"edited").unwrap();
+        assert!(copy_desktop(&src, &dest, Some(&before)).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"edited");
+        fs::remove_file(&dest).unwrap();
+        assert!(copy_desktop(&src, &dest, Some(&before)).is_err());
+        assert!(!dest.exists());
+        assert_eq!(finish_desktop_save(&src, picked()).unwrap(), picked());
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_dialog_does_not_follow_links_or_replace_a_different_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("export");
+        let dest = dir.path().join("picked.txt");
+        let target = dir.path().join("unrelated");
+        fs::write(&src, b"replacement").unwrap();
+        fs::write(&target, b"protected").unwrap();
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        assert!(finish_desktop_save(&src, Some(dest.clone())).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"protected");
+        fs::remove_file(&dest).unwrap();
+        fs::write(&dest, b"selected!").unwrap();
+        let selected = dest.symlink_metadata().unwrap();
+        fs::rename(&target, &dest).unwrap();
+        assert!(copy_desktop(&src, &dest, Some(&selected)).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"protected");
     }
 
     fn fixture() -> (tempfile::TempDir, UiEngine, App) {

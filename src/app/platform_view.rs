@@ -623,6 +623,7 @@ mod fixtures {
             Action::Run("ui.control", v) => {
                 let fields = match v["kind"].as_str().unwrap_or_default() {
                     "episodeTab" => json!({"watchQueue":v["tab"]}),
+                    "searchFilters" => json!({"filterOpen":v["value"]}),
                     "chooseList" => json!({"drawerQueueTab":v["tab"]}),
                     "chooseSeason" => json!({"drawerSeason":v["index"]}),
                     "drawerReorder" => json!({"drawerReorder":v["enabled"]}),

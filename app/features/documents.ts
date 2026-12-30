@@ -16,7 +16,7 @@ type Plan =
   | { action: 'notice'; message: string }
   | { action: 'open'; kind: 'json' | 'lyrics'; target: Target }
   | { action: 'export'; extension: 'json' | 'm3u8' | 'lrc'; target: Target }
-  | { action: 'controllerOpen' | 'controllerSave' | 'desktopOpen' | 'desktopCreateNew' };
+  | { action: 'controllerOpen' | 'controllerSave' | 'desktopOpen' | 'desktopSave' };
 
 function selection(method: string, op: string | null): Plan {
   switch (method) {
@@ -46,7 +46,7 @@ export function documentsEvent(event: Input): Plan {
         : plan;
     }
     case 'controller':
-      if (!event.native) return { action: event.save ? 'desktopCreateNew' : 'desktopOpen' };
+      if (!event.native) return { action: event.save ? 'desktopSave' : 'desktopOpen' };
       if (event.busy) return busy;
       return { action: event.save ? 'controllerSave' : 'controllerOpen' };
     case 'save':

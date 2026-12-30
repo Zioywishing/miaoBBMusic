@@ -67,7 +67,7 @@ describe('document selection', () => {
     expect(controller(true, false)).toEqual({ action: 'controllerOpen' });
     expect(controller(true, true)).toEqual({ action: 'controllerSave' });
     expect(controller(false, false)).toEqual({ action: 'desktopOpen' });
-    expect(controller(false, true)).toEqual({ action: 'desktopCreateNew' });
+    expect(controller(false, true)).toEqual({ action: 'desktopSave' });
     expect(documentsEvent({ type: 'save', busy: false })).toEqual({ action: 'save' });
     for (const plan of [
       controller(true, false, true),

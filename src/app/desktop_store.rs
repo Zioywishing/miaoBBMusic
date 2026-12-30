@@ -121,7 +121,7 @@ fn reorder(entries: &mut BTreeMap<String, Item>, ids: Vec<String>) {
 }
 
 fn choose(save: Option<&str>) -> Result<Option<PathBuf>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "windows"))]
     let output = {
         let mut picker = Command::new("zenity");
         picker.arg("--file-selection");
@@ -151,8 +151,6 @@ fn choose(save: Option<&str>) -> Result<Option<PathBuf>> {
         Command::new("powershell.exe").arg("-NoProfile").arg("-Command").arg(format!(
             "Add-Type -AssemblyName System.Windows.Forms\n$d = New-Object System.Windows.Forms.{dialog}\nif ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}")).output()?
     };
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    let output = Command::new("zenity").arg("--file-selection").output()?;
     if !output.status.success() || output.stdout.is_empty() {
         return Ok(None);
     }
