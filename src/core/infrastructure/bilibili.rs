@@ -3483,6 +3483,19 @@ impl BilibiliClient {
         next: u64,
         offset: Option<&str>,
     ) -> Result<CommentsPage, BilibiliError> {
+        self.comments_main_typed_with_seek(oid, reply_type, sort, next, offset, None)
+            .await
+    }
+
+    pub async fn comments_main_typed_with_seek(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+        seek_rpid: Option<u64>,
+    ) -> Result<CommentsPage, BilibiliError> {
         let reply_type = validate_reply_type(reply_type)?;
         let mode = match sort {
             "time" | "latest" | "2" => "2",
@@ -3494,7 +3507,7 @@ impl BilibiliClient {
             return self.fetch_comments_legacy_main(oid, reply_type, mode, next).await;
         }
         let wbi_result = self
-            .fetch_comments_wbi_main(oid, reply_type, mode, offset)
+            .fetch_comments_wbi_main(oid, reply_type, mode, offset, seek_rpid)
             .await;
         match wbi_result {
             Ok(page) => Ok(page),
@@ -3519,10 +3532,15 @@ impl BilibiliClient {
         reply_type: u32,
         mode: &str,
         offset: Option<&str>,
+        seek_rpid: Option<u64>,
     ) -> Result<CommentsPage, BilibiliError> {
         let signer = self.get_wbi_signer().await?;
         let oid_str = oid.to_string();
         let type_str = reply_type.to_string();
+        let seek_str = seek_rpid
+            .filter(|&v| v > 0)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         let pagination_str = serde_json::json!({ "offset": offset.unwrap_or("") }).to_string();
         let signed = signer.sign_at(
             &[
@@ -3530,7 +3548,7 @@ impl BilibiliClient {
                 ("type", &type_str),
                 ("mode", mode),
                 ("plat", "1"),
-                ("seek_rpid", ""),
+                ("seek_rpid", &seek_str),
                 ("pagination_str", &pagination_str),
             ],
             unix_timestamp()?,
@@ -6030,7 +6048,7 @@ impl BilibiliClient {
         } else {
             "all"
         };
-        let max_attempts = if normalized_type == "draw" { 2 } else { 1 };
+        let max_attempts = if normalized_type == "draw" { 5 } else { 1 };
         let mut current_offset = offset
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -9672,6 +9690,8 @@ struct RawDynamicAuthor {
     pub_ts: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub_time: String,
+    #[serde(default)]
+    following: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -9724,7 +9744,7 @@ struct RawRichTextNode {
 struct RawDynamicEmoji {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     text: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, alias = "url", deserialize_with = "deserialize_null_default")]
     icon_url: String,
     #[serde(default)]
     size: u8,
@@ -9877,6 +9897,8 @@ struct RawOpusModule {
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     module_type: String,
     #[serde(default)]
+    module_top: Option<RawOpusTopModule>,
+    #[serde(default)]
     module_title: Option<RawOpusTitleModule>,
     #[serde(default)]
     module_author: Option<RawOpusAuthorModule>,
@@ -9884,6 +9906,24 @@ struct RawOpusModule {
     module_content: Option<RawOpusContentModule>,
     #[serde(default)]
     module_stat: Option<RawDynamicStat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusTopModule {
+    #[serde(default)]
+    display: Option<RawOpusTopDisplay>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusTopDisplay {
+    #[serde(default)]
+    album: Option<RawOpusTopAlbum>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusTopAlbum {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pics: Vec<RawOpusParaPicItem>,
 }
 
 #[derive(Default, Deserialize)]
@@ -9902,6 +9942,8 @@ struct RawOpusAuthorModule {
     face: String,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     pub_time: String,
+    #[serde(default)]
+    following: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -9940,12 +9982,14 @@ struct RawOpusText {
 
 #[derive(Default, Deserialize)]
 struct RawOpusTextNode {
-    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    #[serde(default, alias = "type", deserialize_with = "deserialize_string_or_u64")]
     node_type: String,
     #[serde(default)]
     word: Option<RawOpusWordNode>,
     #[serde(default)]
     rich: Option<RawOpusRichNode>,
+    #[serde(default)]
+    emoji: Option<RawDynamicEmoji>,
     #[serde(default)]
     formula: Option<RawOpusFormulaNode>,
 }
@@ -9964,6 +10008,8 @@ struct RawOpusRichNode {
     text: String,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     orig_text: String,
+    #[serde(default)]
+    emoji: Option<RawDynamicEmoji>,
 }
 
 #[derive(Default, Deserialize)]
@@ -10993,7 +11039,26 @@ fn compute_has_full_article(dyn_type: &str, body: &ExtractedDynamicBody) -> bool
     false
 }
 
-fn concat_opus_text_nodes(nodes: &[RawOpusTextNode]) -> (String, bool) {
+fn push_dynamic_emote(emoji: &RawDynamicEmoji, out: &mut Vec<CommentEmote>) {
+    let text = emoji.text.trim();
+    let url = normalize_image_url(emoji.icon_url.clone());
+    if text.is_empty() || url.is_empty() {
+        return;
+    }
+    if !out.iter().any(|e| e.text == text) {
+        let size = if emoji.size == 2 { 2 } else { 1 };
+        out.push(CommentEmote {
+            text: text.to_owned(),
+            url,
+            size,
+        });
+    }
+}
+
+fn concat_opus_text_nodes(
+    nodes: &[RawOpusTextNode],
+    emotes: &mut Vec<CommentEmote>,
+) -> (String, bool) {
     let mut text = String::new();
     let mut is_heading_size = false;
     for node in nodes {
@@ -11008,10 +11073,17 @@ fn concat_opus_text_nodes(nodes: &[RawOpusTextNode]) -> (String, bool) {
             }
             "TEXT_NODE_TYPE_RICH" => {
                 if let Some(rich) = node.rich.as_ref() {
+                    if let Some(emoji) = rich.emoji.as_ref() {
+                        push_dynamic_emote(emoji, emotes);
+                    }
                     let piece = if !rich.text.is_empty() {
                         &rich.text
-                    } else {
+                    } else if !rich.orig_text.is_empty() {
                         &rich.orig_text
+                    } else if let Some(emoji) = rich.emoji.as_ref() {
+                        &emoji.text
+                    } else {
+                        ""
                     };
                     text.push_str(piece);
                 }
@@ -11022,16 +11094,26 @@ fn concat_opus_text_nodes(nodes: &[RawOpusTextNode]) -> (String, bool) {
                 }
             }
             _ => {
-                if let Some(word) = node.word.as_ref() {
+                if let Some(emoji) = node.emoji.as_ref() {
+                    push_dynamic_emote(emoji, emotes);
+                    text.push_str(&emoji.text);
+                } else if let Some(word) = node.word.as_ref() {
                     if word.font_size >= 20 {
                         is_heading_size = true;
                     }
                     text.push_str(&word.words);
                 } else if let Some(rich) = node.rich.as_ref() {
+                    if let Some(emoji) = rich.emoji.as_ref() {
+                        push_dynamic_emote(emoji, emotes);
+                    }
                     let piece = if !rich.text.is_empty() {
                         &rich.text
-                    } else {
+                    } else if !rich.orig_text.is_empty() {
                         &rich.orig_text
+                    } else if let Some(emoji) = rich.emoji.as_ref() {
+                        &emoji.text
+                    } else {
+                        ""
                     };
                     text.push_str(piece);
                 }
@@ -11041,13 +11123,16 @@ fn concat_opus_text_nodes(nodes: &[RawOpusTextNode]) -> (String, bool) {
     (strip_html(text.trim()), is_heading_size)
 }
 
-fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticleBlock> {
+fn parse_opus_paragraphs(
+    paragraphs: Vec<RawOpusParagraph>,
+    emotes: &mut Vec<CommentEmote>,
+) -> Vec<DynamicArticleBlock> {
     let mut blocks = Vec::new();
     for para in paragraphs {
         match para.para_type {
             1 => {
                 if let Some(text_node) = para.text {
-                    let (joined, is_heading) = concat_opus_text_nodes(&text_node.nodes);
+                    let (joined, is_heading) = concat_opus_text_nodes(&text_node.nodes, emotes);
                     if !joined.is_empty() {
                         if is_heading {
                             blocks.push(DynamicArticleBlock::Heading { text: joined });
@@ -11078,7 +11163,7 @@ fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticl
             }
             4 => {
                 if let Some(text_node) = para.text {
-                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes, emotes);
                     if !joined.is_empty() {
                         blocks.push(DynamicArticleBlock::Quote { text: joined });
                     }
@@ -11090,7 +11175,7 @@ fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticl
                         .items
                         .iter()
                         .filter_map(|item| {
-                            let (joined, _) = concat_opus_text_nodes(&item.nodes);
+                            let (joined, _) = concat_opus_text_nodes(&item.nodes, emotes);
                             (!joined.is_empty()).then_some(joined)
                         })
                         .collect();
@@ -11115,12 +11200,12 @@ fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticl
             }
             8 => {
                 if let Some(heading_para) = para.heading {
-                    let (joined, _) = concat_opus_text_nodes(&heading_para.nodes);
+                    let (joined, _) = concat_opus_text_nodes(&heading_para.nodes, emotes);
                     if !joined.is_empty() {
                         blocks.push(DynamicArticleBlock::Heading { text: joined });
                     }
                 } else if let Some(text_node) = para.text {
-                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes, emotes);
                     if !joined.is_empty() {
                         blocks.push(DynamicArticleBlock::Heading { text: joined });
                     }
@@ -11128,7 +11213,7 @@ fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticl
             }
             _ => {
                 if let Some(text_node) = para.text {
-                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes, emotes);
                     if !joined.is_empty() {
                         blocks.push(DynamicArticleBlock::Paragraph { text: joined });
                     }
@@ -11150,12 +11235,38 @@ fn map_opus_detail_item(fallback_id: &str, item: RawOpusDetailItem) -> DynamicAr
     let mut author_name = String::new();
     let mut author_avatar_url = String::new();
     let mut pub_time_label = String::new();
+    let mut following = None;
+    let mut top_pics = Vec::new();
     let mut blocks = Vec::new();
+    let mut emotes = Vec::new();
     let mut comment_count = 0;
     let mut like_count = 0;
+    let mut liked = false;
+    let mut forward_count = 0;
 
     for module in item.modules {
         match module.module_type.as_str() {
+            "MODULE_TYPE_TOP" => {
+                if let Some(pics) = module
+                    .module_top
+                    .and_then(|t| t.display)
+                    .and_then(|d| d.album)
+                    .map(|a| a.pics)
+                {
+                    for pic in pics {
+                        let url = normalize_image_url(pic.url);
+                        if !url.is_empty() {
+                            let caption = non_empty_trimmed(&strip_html(&pic.alt));
+                            top_pics.push(DynamicArticleBlock::Image {
+                                url,
+                                width: pic.width,
+                                height: pic.height,
+                                caption,
+                            });
+                        }
+                    }
+                }
+            }
             "MODULE_TYPE_TITLE" => {
                 if let Some(m) = module.module_title {
                     title = strip_html(m.text.trim());
@@ -11167,20 +11278,42 @@ fn map_opus_detail_item(fallback_id: &str, item: RawOpusDetailItem) -> DynamicAr
                     author_name = m.name;
                     author_avatar_url = normalize_image_url(m.face);
                     pub_time_label = m.pub_time;
+                    following = m.following;
                 }
             }
             "MODULE_TYPE_CONTENT" => {
                 if let Some(m) = module.module_content {
-                    blocks.extend(parse_opus_paragraphs(m.paragraphs));
+                    blocks.extend(parse_opus_paragraphs(m.paragraphs, &mut emotes));
                 }
             }
             "MODULE_TYPE_STAT" => {
                 if let Some(stat) = module.module_stat {
                     comment_count = stat.comment.map_or(0, |s| s.count);
-                    like_count = stat.like.map_or(0, |s| s.count);
+                    forward_count = stat.forward.map_or(0, |s| s.count);
+                    if let Some(l) = stat.like {
+                        like_count = l.count;
+                        liked = l.status;
+                    }
                 }
             }
             _ => {}
+        }
+    }
+
+    if !top_pics.is_empty() {
+        let existing_urls: HashSet<String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                DynamicArticleBlock::Image { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        for pic in top_pics {
+            if let DynamicArticleBlock::Image { ref url, .. } = pic
+                && !existing_urls.contains(url)
+            {
+                blocks.push(pic);
+            }
         }
     }
 
@@ -11210,6 +11343,14 @@ fn map_opus_detail_item(fallback_id: &str, item: RawOpusDetailItem) -> DynamicAr
         comment_type,
         comment_count,
         like_count,
+        liked,
+        forward_count,
+        following,
+        emotes,
+        video: None,
+        live: None,
+        pgc: None,
+        orig: None,
     }
 }
 
@@ -11222,10 +11363,11 @@ fn map_dynamic_detail_item(fallback_id: &str, raw: RawDynamicItem) -> DynamicArt
     let modules = raw.modules.unwrap_or_default();
     let author = modules.module_author.unwrap_or_default();
     let stat = modules.module_stat.unwrap_or_default();
-    let body = extract_dynamic_body(modules.module_dynamic, &author);
+    let mut body = extract_dynamic_body(modules.module_dynamic, &author);
+    let orig = raw.orig.map(|inner| Box::new(map_dynamic_origin_item(*inner)));
 
     let mut blocks = if !body.opus_paragraphs.is_empty() {
-        parse_opus_paragraphs(body.opus_paragraphs)
+        parse_opus_paragraphs(body.opus_paragraphs, &mut body.emotes)
     } else {
         Vec::new()
     };
@@ -11271,7 +11413,15 @@ fn map_dynamic_detail_item(fallback_id: &str, raw: RawDynamicItem) -> DynamicArt
         comment_id_str,
         comment_type,
         comment_count: stat.comment.map_or(0, |s| s.count),
-        like_count: stat.like.map_or(0, |s| s.count),
+        like_count: stat.like.as_ref().map_or(0, |s| s.count),
+        liked: stat.like.as_ref().is_some_and(|s| s.status),
+        forward_count: stat.forward.map_or(0, |s| s.count),
+        following: author.following,
+        emotes: body.emotes,
+        video: body.video,
+        live: body.live,
+        pgc: body.pgc,
+        orig,
     }
 }
 
@@ -11514,7 +11664,9 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
             || item.native_uri.contains("/opus/")
             || item.business.trim().eq_ignore_ascii_case("dynamic"));
 
-    let (kind, bvid, aid, oid_str, reply_type) = if let Some(vid) = video_id {
+    let uri_dynamic_id = extract_dynamic_id_from_str(&item.uri)
+        .or_else(|| extract_dynamic_id_from_str(&item.native_uri));
+    let (kind, bvid, aid, oid_str, dynamic_id, reply_type) = if let Some(vid) = video_id {
         let oid_str = (item.subject_id > 0).then(|| item.subject_id.to_string());
         let reply_type = Some(
             u32::try_from(item.business_id)
@@ -11527,6 +11679,7 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
             Some(vid),
             (item.subject_id > 0).then_some(item.subject_id),
             oid_str,
+            None,
             reply_type,
         )
     } else if is_dynamic {
@@ -11535,8 +11688,7 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
         } else if item.item_type.trim().eq_ignore_ascii_case("dynamic") && item.item_id > 0 {
             Some(item.item_id.to_string())
         } else {
-            extract_dynamic_id_from_str(&item.uri)
-                .or_else(|| extract_dynamic_id_from_str(&item.native_uri))
+            uri_dynamic_id.clone()
         };
         let reply_type = if matches!(item.business_id, 11 | 17) {
             Some(item.business_id as u32)
@@ -11545,7 +11697,18 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
         } else {
             None
         };
-        ("dynamic", None, None, oid_str, reply_type)
+        // For reply_type == 11 (draw/album dynamics), subject_id is the album
+        // rid used as the comment oid, NOT the dynamicId. Prefer the dynamicId
+        // parsed from uri/native_uri, falling back to oid_str only for type 17
+        // or long snowflake dynamic IDs.
+        let dynamic_id = uri_dynamic_id.or_else(|| {
+            if reply_type == Some(17) || oid_str.as_ref().is_some_and(|s| s.len() >= 17) {
+                oid_str.clone()
+            } else {
+                None
+            }
+        });
+        ("dynamic", None, None, oid_str, dynamic_id, reply_type)
     } else {
         let oid_str = (item.subject_id > 0).then(|| item.subject_id.to_string());
         let reply_type = u32::try_from(item.business_id).ok().filter(|&v| v > 0);
@@ -11554,6 +11717,7 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
             None,
             (item.subject_id > 0).then_some(item.subject_id),
             oid_str,
+            None,
             reply_type,
         )
     };
@@ -11575,6 +11739,7 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
     };
     if bvid.is_none()
         && oid_str.is_none()
+        && dynamic_id.is_none()
         && title.is_empty()
         && cover_url.is_none()
         && uri.is_none()
@@ -11586,6 +11751,7 @@ fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Opt
         bvid,
         aid,
         oid_str,
+        dynamic_id,
         reply_type,
         rpid,
         root_rpid,

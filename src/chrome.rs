@@ -34,7 +34,7 @@ fn inset(settings: &Value, key: &str) -> f32 {
     settings[key].as_f64().unwrap_or(0.).max(0.) as f32
 }
 pub fn metrics(_: f32, _: f32, route: &Route, settings: &Value) -> (f32, f32) {
-    let stage = matches!(route.name, "player" | "detail")
+    let stage = matches!(route.name, "player" | "detail" | "dynamic" | "comments")
         || route.name == "live" && !route.params["roomId"].is_null();
     if settings["immersive"] == true || stage || primary(route) || route.name == "search" {
         (0., 0.)

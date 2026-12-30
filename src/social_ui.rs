@@ -682,7 +682,6 @@ fn live_room_skeleton(ui: &mut Ui<'_>, a: Area, count: usize) -> f32 {
 // glyph boxes and emoji use placeholders, so wrapping doesn't move hit regions.
 enum Inline {
     Emote(String, f32),
-    Jump(String, Action, f32),
 }
 struct Rich {
     body: CopyBlock,
@@ -694,8 +693,6 @@ enum Kind {
     Dynamic,
     Original,
     Article,
-    Comment,
-    Reply,
 }
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
@@ -752,23 +749,6 @@ fn external_link(raw: &str) -> Action {
     }
 }
 
-fn timestamp(value: &str) -> Option<u64> {
-    let mut parts = value.split([':', '：']).map(|t| t.parse::<u64>().ok());
-    let a = parts.next()??;
-    let b = parts.next()??;
-    if b >= 60 {
-        return None;
-    }
-    let mut sec = a * 60 + b;
-    if let Some(c) = parts.next() {
-        let c = c?;
-        if a >= 100 || c >= 60 {
-            return None;
-        }
-        sec = sec * 60 + c;
-    }
-    Some(sec * 1000)
-}
 fn normalized_id(value: &str) -> String {
     if value.starts_with("BV")
         || value.starts_with("bv")
@@ -783,15 +763,11 @@ fn normalized_id(value: &str) -> String {
 impl Rich {
     fn layout(ui: &mut Ui<'_>, v: &Value, kind: Kind, w: f32, limit: Option<usize>) -> Self {
         let p = ui.p;
-        let comment = matches!(kind, Kind::Comment | Kind::Reply);
-        let key = if comment { "message" } else { "text" };
-        let text = v[key].as_str().unwrap_or_default();
+        let text = v["text"].as_str().unwrap_or_default();
         let (size, leading, color) = match kind {
             Kind::Dynamic => (14.4, 1.65, p.ink),
             Kind::Original => (13.44, 1.55, p.ink),
             Kind::Article => (if ui.w <= 360. { 14. } else { 15. }, 1.7, p.ink),
-            Kind::Comment => (13.5, 1.58, p.ink),
-            Kind::Reply => (13., 1.58, p.secondary),
         };
         let style = paragraph_style(&font(size, leading, 400, color), limit);
         let mut builder = ParagraphBuilder::new(&style, ui.fonts.clone());
@@ -832,7 +808,6 @@ impl Rich {
                 accent_ink(ui)
             };
             let mut weight = 500;
-            let mut jump = false;
             let mut image = None;
             let link_id;
             if raw.starts_with('[') {
@@ -847,11 +822,10 @@ impl Rich {
                 if url.is_empty() || ui.image_failed(url) {
                     continue;
                 }
-                let side = match (comment, n(&emote["size"]) == 2) {
-                    (true, true) => size * 2.35,
-                    (true, false) => size * 1.35,
-                    (false, true) => 40.,
-                    (false, false) => size * 1.25,
+                let side = if n(&emote["size"]) == 2 {
+                    40.
+                } else {
+                    size * 1.25
                 };
                 image = Some((url, side));
             } else if raw.starts_with('@') {
@@ -870,61 +844,12 @@ impl Rich {
                     end = hit.start() + 1 + name.len();
                     label = &text[hit.start()..end];
                     action = user(mid);
-                } else if comment {
-                    color = p.ink;
-                }
-                if comment {
-                    weight = 550;
                 }
             } else if raw.starts_with(|c: char| c.is_ascii_digit()) {
-                if !comment
-                    || left.is_some_and(|c| matches!(c, '.' | '/'))
-                    || right.is_some_and(|c| word(c) || c == '.')
-                {
-                    continue;
-                }
-                if left.is_some_and(|c| matches!(c, ':' | '：'))
-                    && text[..hit.start()]
-                        .chars()
-                        .rev()
-                        .nth(1)
-                        .is_some_and(|c| c.is_ascii_digit())
-                {
-                    continue;
-                }
-                if right.is_some_and(|c| matches!(c, ':' | '：'))
-                    && text[hit.end()..]
-                        .chars()
-                        .nth(1)
-                        .is_some_and(|c| c.is_ascii_digit())
-                {
-                    continue;
-                }
-                let Some(ms) = timestamp(raw) else {
-                    continue;
-                };
-                let params = &ui.route.params;
-                let vid = s(&params["videoId"]);
-                let aid = n(&params["aid"]);
-                let vid = if !vid.is_empty() {
-                    vid.to_owned()
-                } else if aid > 0 {
-                    format!("av{aid}")
-                } else if n(&params["replyType"]) == 1 && n(&params["oidStr"]) > 0 {
-                    format!("av{}", n(&params["oidStr"]))
-                } else {
-                    continue;
-                };
-                action = go(
-                    "detail",
-                    json!({"videoId":vid,"startMs":ms,"partId":params["partId"]}),
-                );
-                jump = true;
+                continue;
             } else if is_url && !BILI_LINK.is_match(label) {
                 action = external_link(label);
-                if action == Action::None
-                    || (comment && matches!(action, Action::Run("ui.openUrl", _)))
-                {
+                if action == Action::None {
                     continue;
                 }
                 weight = 400;
@@ -939,11 +864,10 @@ impl Rich {
                     label = &link_id;
                 }
                 action = go("detail", json!({"videoId":normalized_id(label)}));
-                jump = comment;
                 if kind == Kind::Article {
                     color = p.ink;
                     weight = 550;
-                } else if !comment {
+                } else {
                     weight = 400;
                 }
             }
@@ -951,12 +875,7 @@ impl Rich {
             builder.add_text(prefix);
             units += prefix.encode_utf16().count();
             if let Some((url, side)) = image {
-                let pad = size
-                    * if comment && side > size * 2. {
-                        0.14
-                    } else {
-                        0.08
-                    };
+                let pad = size * 0.08;
                 builder.add_placeholder(&PlaceholderStyle {
                     width: side + 2. * pad,
                     height: side,
@@ -965,20 +884,9 @@ impl Rich {
                 });
                 inline.push(Inline::Emote(url.to_string(), side));
                 units += 1;
-            } else if jump {
-                let font = size * 0.82;
-                let width = inline_width(ui, label, font, false) + 12.16;
-                builder.add_placeholder(&PlaceholderStyle {
-                    width: width + size * 0.2,
-                    height: 22.4,
-                    alignment: PlaceholderAlignment::Middle,
-                    ..Default::default()
-                });
-                inline.push(Inline::Jump(label.into(), action, font));
-                units += 1;
             } else {
                 let mut span = font(size, leading, weight, color);
-                if !comment && !matches!(action, Action::None) {
+                if !matches!(action, Action::None) {
                     span.set_decoration_type(TextDecoration::UNDERLINE);
                     span.set_decoration_color(color);
                 }
@@ -994,9 +902,9 @@ impl Rich {
         builder.add_text(&text[start..]);
         let mut para = builder.build();
         para.layout(w.max(1.));
-        let inline_grows = inline.iter().any(|x| {
-            matches!(x, Inline::Jump(..)) || matches!(x,Inline::Emote(_,d) if *d>size*leading)
-        });
+        let inline_grows = inline
+            .iter()
+            .any(|Inline::Emote(_, d)| *d > size * leading);
         let height = if text.is_empty() {
             0.
         } else if inline_grows {
@@ -1033,32 +941,20 @@ impl Rich {
         if self.inline.is_empty() {
             return;
         }
-        for (item, tb) in self.inline.iter().zip(para.get_rects_for_placeholders()) {
+        for (Inline::Emote(url, d), tb) in self.inline.iter().zip(para.get_rects_for_placeholders())
+        {
             let r = tb.rect;
             if r.width() <= 0. {
                 continue;
             }
-            match item {
-                Inline::Emote(url, d) => ui.emote_image(
-                    url,
-                    a.x + r.center_x() - d / 2.,
-                    top + r.center_y() - d / 2.,
-                    *d,
-                    *d,
-                    0.,
-                ),
-                Inline::Jump(label, action, size) => {
-                    let pad = size / 8.2;
-                    let b = Area {
-                        x: a.x + r.left + pad,
-                        y: top + r.top,
-                        w: r.width() - 2. * pad,
-                    };
-                    b.fill(ui, r.height(), 6., ui.p.soft);
-                    b.center(ui, label, r.height(), *size, false, ui.p.ink);
-                    b.hit(ui, r.height(), action.clone());
-                }
-            }
+            ui.emote_image(
+                url,
+                a.x + r.center_x() - d / 2.,
+                top + r.center_y() - d / 2.,
+                *d,
+                *d,
+                0.,
+            );
         }
     }
 }
@@ -1287,6 +1183,35 @@ pub fn image_step(route: &Route, delta: isize) -> Action {
     }
     Lightbox::new(&route.params).map_or(Action::None, |gallery| gallery.step(delta))
 }
+fn dynamic_route(v: &Value) -> Action {
+    let id = s(&v["id"]);
+    if id.is_empty() {
+        return Action::None;
+    }
+    let title = s(&v["title"]);
+    let mut params = json!({
+        "dynamicId": id,
+        "title": title,
+        "authorName": v["authorName"],
+        "authorMid": v["authorMid"],
+        "authorAvatarUrl": v["authorAvatarUrl"],
+        "commentCount": v["commentCount"],
+        "likeCount": v["likeCount"],
+        "liked": v["liked"],
+        "forwardCount": v["forwardCount"],
+        "commentIdStr": v["commentIdStr"],
+        "commentType": v["commentType"],
+        "pubTimeLabel": v["pubTimeLabel"],
+        "kind": v["kind"],
+    });
+    let text = s(&v["text"]);
+    if !text.is_empty() {
+        let preview: String = text.chars().take(240).collect();
+        params["previewText"] = json!(preview);
+    }
+    go("dynamic", params)
+}
+
 fn comment_link(v: &Value, article: bool) -> Action {
     let video = &v["video"];
     let id = first(video, &["bvid", "id", "videoId"]);
@@ -1295,8 +1220,18 @@ fn comment_link(v: &Value, article: bool) -> Action {
     if kind == "av" && matches!(ty, 0 | 1) && !id.is_empty() {
         return go(
             "detail",
-            json!({"videoId":id,"tab":"comments","tile":video,"authorId":video["authorId"]}),
+            json!({
+                "videoId": id,
+                "tab": "comments",
+                "watchSide": "comments",
+                "watchMobile": "comments",
+                "tile": video,
+                "authorId": video["authorId"],
+            }),
         );
+    }
+    if !article && n(&v["id"]) > 0 {
+        return dynamic_route(v);
     }
     let auto = (article || matches!(kind, "word" | "forward")) && n(&v["id"]) > 0;
     let oid = fallback(s(&v["commentIdStr"]), if auto { s(&v["id"]) } else { "" });
@@ -1581,23 +1516,28 @@ struct Gallery<'a> {
 }
 impl<'a> Gallery<'a> {
     fn new(post: &'a Value, w: f32) -> Self {
+        const GAP: f32 = 8.;
         let images = list(&post["images"]);
         let (cols, max) = match images.len() {
-            0 | 1 => (1, 352.),
-            2 | 4 => (2, 384.),
-            _ => (3, 448.),
+            0 | 1 => (1, 384.),
+            2 | 4 => (2, 392.),
+            _ => (3, 464.),
         };
-        let mut cell = ((w.min(max) + 6.4) / cols as f32 - 6.4).max(1.);
-        let mut height = images.len().div_ceil(cols) as f32 * (cell + 6.4) - 6.4;
+        let mut cell = ((w.min(max) + GAP) / cols as f32 - GAP).max(1.);
+        let mut height = images.len().div_ceil(cols) as f32 * (cell + GAP) - GAP;
         if images.len() == 1 {
             let iw = n(&images[0]["width"]) as f32;
             let ih = n(&images[0]["height"]) as f32;
+            let max_w = w.min(max).max(1.);
+            let max_h = 336.;
             if iw > 0. && ih > 0. {
-                let scale = ((cell - 2.) / iw).min(320. / ih).clamp(0., 1.);
-                cell = iw * scale + 2.;
-                height = ih * scale + 2.;
+                let ratio = (iw / ih).clamp(2. / 3., 16. / 9.);
+                let target_w = max_w.min(max_h * ratio);
+                cell = target_w.max(120f32.min(max_w));
+                height = (cell / ratio).min(max_h);
             } else {
-                height = cell.min(322.);
+                cell = max_w.min(280.);
+                height = (cell * 0.75).min(max_h);
             }
         }
         Self {
@@ -1609,8 +1549,9 @@ impl<'a> Gallery<'a> {
         }
     }
     fn draw(&self, ui: &mut Ui<'_>, a: Area) {
+        const GAP: f32 = 8.;
         for (i, item) in self.images.iter().enumerate() {
-            let step = self.cell + 6.4;
+            let step = self.cell + GAP;
             let b = a.at(
                 (i % self.cols) as f32 * step,
                 (i / self.cols) as f32 * step,
@@ -1621,7 +1562,16 @@ impl<'a> Gallery<'a> {
             } else {
                 self.cell
             };
-            b.photo(ui, image_url(item), h, 12.);
+            let url = image_url(item);
+            if !url.is_empty() {
+                ui.image_view(
+                    ImageSpec::new(url, ImageRole::Thumbnail, b.x, b.y, b.w, h, 12.)
+                        .with_backdrop(ui.p.soft),
+                );
+            } else {
+                b.fill(ui, h, 12., ui.p.soft);
+            }
+            b.edge(ui, h, 12., ui.p.line.with_a(20));
             b.hit(ui, h, image_link(self.images, i, self.dynamic_id));
         }
     }
@@ -1702,8 +1652,10 @@ impl<'a> Body<'a> {
             }
         }
         if !nested && full {
-            result.push(Piece::Link("阅读全文",go("dynamic",json!({"dynamicId":v["id"],"title":title,"authorName":v["authorName"],"authorMid":v["authorMid"],"commentCount":v["commentCount"],
-                "commentIdStr":v["commentIdStr"],"commentType":v["commentType"],"pubTimeLabel":v["pubTimeLabel"],"kind":v["kind"]}))),if touch(ui) { 44. } else { 40. });
+            result.push(
+                Piece::Link("阅读全文", dynamic_route(v)),
+                if touch(ui) { 44. } else { 40. },
+            );
         }
         for key in ["video", "live", "pgc"] {
             if v[key].is_object() {
@@ -1876,16 +1828,19 @@ fn footer(ui: &mut Ui<'_>, v: &Value, a: Area, h: f32) {
             if liked { "liked" } else { "like" },
             "赞",
             Action::Run("dynamic.like", json!({"dynamicId":v["id"],"like":!liked})),
+            true,
         ),
         (
             "commentCount",
             "comment",
             if inactive { "0" } else { "评论" },
             comments,
+            !inactive,
         ),
-        ("forwardCount", "repost", "0", Action::None),
+        // Repost/forward is intentionally display-only (no repost API).
+        ("forwardCount", "repost", "0", Action::None, false),
     ];
-    for (key, icon, empty, action) in actions {
+    for (key, icon, empty, action, interactive) in actions {
         let active = icon == "liked";
         let label = if n(&v[key]) == 0 {
             empty.into()
@@ -1905,23 +1860,33 @@ fn footer(ui: &mut Ui<'_>, v: &Value, a: Area, h: f32) {
                 ui.p.accent.with_a(if ui.p.dark { 33 } else { 26 }),
             );
         }
+        let ink = if active {
+            ui.p.ink
+        } else if interactive {
+            ui.p.muted
+        } else {
+            ui.p.tertiary
+        };
+        let icon_color = if active {
+            ui.p.accent
+        } else if interactive {
+            ui.p.muted
+        } else {
+            ui.p.tertiary
+        };
         glyph(
             ui,
             icon,
             b.x + 12.2,
             b.y + (h - 14.72) * 0.5,
             14.72,
-            if active { ui.p.accent } else { ui.p.muted },
+            icon_color,
         );
-        b.at(32.52, 0., width - 32.52).line(
-            ui,
-            &label,
-            h,
-            12.8,
-            active,
-            if active { ui.p.ink } else { ui.p.muted },
-        );
-        b.hit(ui, h, action);
+        b.at(32.52, 0., width - 32.52)
+            .line(ui, &label, h, 12.8, active, ink);
+        if interactive {
+            b.hit(ui, h, action);
+        }
         left += width + 5.6;
     }
 }
@@ -1933,17 +1898,17 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
         if !ui.loading {
             return empty(ui, a, no_data);
         }
-        let pad_x = if mobile { 17. } else { 21. };
-        let pad_y = if mobile { 15.390625 } else { 17. };
-        let radius = if mobile { 12. } else { 16. };
+        let pad_x = if mobile { 16. } else { 20. };
+        let pad_y = if mobile { 16. } else { 18. };
+        let radius = 20.;
         let av = if mobile { 34. } else { 38. };
         let indent = if mobile { 0. } else { 49.1875 };
-        let button_h = if mobile { 40. } else { 32. };
+        let button_h = if mobile { 44. } else { 34. };
         let card_h = pad_y * 2. + 50.390625 + 36. + 11.1875 + 128. + 13.578125 + button_h;
         let mut h = 0.;
         for _ in 0..3 {
             let b = a.down(h);
-            b.panel(ui, card_h, radius);
+            b.fill(ui, card_h, radius, ui.p.surface);
             let inside = b.inset(pad_x, pad_y);
             inside
                 .at(0., (40. - av) * 0.5, av)
@@ -1965,28 +1930,44 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
         return h;
     }
     let mut h = 0.;
-    let pad = if mobile { 15.390625 } else { 17. };
-    let button = if touch(ui) { 44. } else { 32. };
+    let pad_x = if mobile { 16. } else { 20. };
+    let pad_y = if mobile { 16. } else { 18. };
+    let button = if touch(ui) { 44. } else { 34. };
     let mut any_expanded = false;
     for &(post, orig) in entries {
         let b = a.down(h);
-        let inside = b.inset(if mobile { 17. } else { 21. }, pad);
+        let inside = b.inset(pad_x, pad_y);
         let indent = if mobile { 0. } else { 49.1875 };
         let content = inside.at(indent, 50.390625, inside.w - indent);
         let body = Body::new(ui, post, content.w, false, orig);
         any_expanded |= body.expanded;
         let fy = body.h + if body.h > 0. { 11.1875 } else { 0. } + 2.390625;
-        let card_h = pad * 2. + 50.390625 + fy + button;
-        b.panel(ui, card_h, if mobile { 12. } else { 16. });
-        byline(ui, inside, post, false);
-        Body::draw(ui, content, &body.parts);
-        footer(ui, post, content.down(fy), button);
+        let card_h = pad_y * 2. + 50.390625 + fy + button;
+        if ui.visible_band(b.y, card_h) {
+            // Standard 20 dp solid card on B1 warm-grey background per UI guidelines.
+            b.fill(ui, card_h, 20., ui.p.surface);
+            let card_open = if post["kind"] == "av" && post["video"].is_object() {
+                clip(&post["video"]).action
+            } else {
+                dynamic_route(post)
+            };
+            b.hit(ui, card_h, card_open);
+            byline(ui, inside, post, false);
+            Body::draw(ui, content, &body.parts);
+            footer(ui, post, content.down(fy), button);
+        }
         h += card_h + CARD_GAP;
     }
     if !any_expanded {
         crate::components::disclosure(ui, "dynamic.expand", false, |_| {});
     }
-    if page.next.is_none() {
+    if page.next.is_some() {
+        if ui.appending {
+            a.down(h + 10.)
+                .center(ui, "加载更多…", 28., 12., false, ui.p.muted);
+            h += 48.;
+        }
+    } else {
         a.down(h + 1. + CARD_GAP + 5.6 + 10.4).center(
             ui,
             "已经到底了",
@@ -4119,8 +4100,7 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     top - a.y + content_h
 }
 
-// DynamicArticleDrawer. A full-text request can return fewer byline or
-// comment fields than the feed entry. Preserve its original target verbatim.
+// Dynamic / Article detail metadata. Merge route seed fields with loaded detail.
 fn article_info(page: &Page, route: &Route) -> Value {
     let article = &page.extra["article"];
     let mut info = json!({});
@@ -4132,8 +4112,13 @@ fn article_info(page: &Page, route: &Route) -> Value {
         "authorAvatarUrl",
         "pubTimeLabel",
         "commentCount",
+        "likeCount",
+        "liked",
+        "forwardCount",
+        "following",
         "commentIdStr",
         "commentType",
+        "kind",
     ] {
         let value = &article[k];
         info[k] = if value.is_null() || value == "" {
@@ -4193,35 +4178,179 @@ fn article_code(ui: &mut Ui<'_>, a: Area, text: &str, idx: usize) -> f32 {
     h
 }
 
+fn dynamic_author_bar(ui: &mut Ui<'_>, a: Area, info: &Value) -> f32 {
+    let p = ui.p;
+    let name = s(&info["authorName"]);
+    let time = s(&info["pubTimeLabel"]);
+    let author_mid = n(&info["authorMid"]);
+    let self_mid = n(&ui.auth["user"]["id"]);
+    let can_follow = author_mid > 0 && (self_mid == 0 || self_mid != author_mid) && info["following"].is_boolean();
+    let following = info["following"] == true;
+    let follow_h = 34.;
+    let follow_w = if can_follow {
+        if following { 82. } else { 72. }
+    } else {
+        0.
+    };
+    let av = 38.;
+    let gap = 10.;
+    let text_w = (a.w - av - gap - if can_follow { follow_w + 10. } else { 0. }).max(1.);
+    a.at(0., 1., av)
+        .avatar(ui, s(&info["authorAvatarUrl"]), name, 13.5);
+    let has_time = !time.is_empty();
+    let tx = a.at(av + gap, 0., text_w);
+    if has_time {
+        tx.at(0., 1., text_w).line(ui, name, 20., 14.5, true, p.ink);
+        tx.at(0., 21., text_w)
+            .line(ui, time, 18., 12., false, p.muted);
+    } else {
+        tx.line(ui, name, 40., 14.5, true, p.ink);
+    }
+    a.at(0., 0., (av + gap + text_w).min(a.w))
+        .hit(ui, 44., user(&info["authorMid"]));
+    if can_follow {
+        let btn_action = if !signed_in(ui) {
+            login()
+        } else {
+            let run = Action::Run(
+                "video.interact",
+                json!({
+                    "targetMid": author_mid,
+                    "action": if following { "unfollow" } else { "follow" }
+                }),
+            );
+            if following {
+                Action::Confirm("确定取消关注这位 UP 主？".into(), Box::new(run))
+            } else {
+                run
+            }
+        };
+        let fb = a.at(a.w - follow_w, (40. - follow_h) * 0.5, follow_w);
+        crate::components::pill(
+            ui,
+            Rect::from_xywh(fb.x, fb.y, fb.w, follow_h),
+            if following { p.soft } else { p.cta },
+            following.then_some(p.line),
+        );
+        fb.center(
+            ui,
+            if following { "已关注" } else { "关注" },
+            follow_h,
+            13.,
+            true,
+            if following { p.secondary } else { p.on_cta },
+        );
+        fb.at(0., -5., follow_w).hit(ui, 44., btn_action);
+    }
+    40.
+}
+
+fn dynamic_actions_bar(ui: &mut Ui<'_>, a: Area, info: &Value, comment_total: u64) -> f32 {
+    let p = ui.p;
+    let h = if touch(ui) { 44. } else { 36. };
+    let liked = info["liked"] == true;
+    let dyn_id = s(&info["id"]);
+    let like_label = if n(&info["likeCount"]) > 0 {
+        count(&info["likeCount"], false)
+    } else {
+        "赞".into()
+    };
+    let comment_label = if comment_total > 0 {
+        count(&json!(comment_total), false)
+    } else {
+        "评论".into()
+    };
+    let forward_label = if n(&info["forwardCount"]) > 0 {
+        count(&info["forwardCount"], false)
+    } else {
+        "0".into()
+    };
+    let like_action = if dyn_id.is_empty() {
+        Action::None
+    } else if !signed_in(ui) {
+        login()
+    } else {
+        Action::Run("dynamic.like", json!({"dynamicId": dyn_id, "like": !liked}))
+    };
+    let mut left = 0.;
+    for (icon, label, active, interactive, action) in [
+        (
+            if liked { "liked" } else { "like" },
+            like_label.as_str(),
+            liked,
+            like_action != Action::None,
+            like_action,
+        ),
+        ("comment", comment_label.as_str(), false, false, Action::None),
+        // Repost/forward is display-only per spec.
+        ("repost", forward_label.as_str(), false, false, Action::None),
+    ] {
+        let iw = 18.;
+        let w = (20. + iw + 6. + inline_width(ui, label, 13., active)).min(a.w - left);
+        if w <= 0. {
+            break;
+        }
+        let b = a.at(left, 0., w);
+        let color = if active {
+            p.accent
+        } else if interactive {
+            p.secondary
+        } else {
+            p.muted
+        };
+        glyph(ui, icon, b.x + 8., b.y + (h - iw) * 0.5, iw, color);
+        b.at(8. + iw + 6., 0., (w - iw - 14.).max(0.))
+            .line(ui, label, h, 13., active, if active { p.ink } else { color });
+        if interactive {
+            b.hit(ui, h, action);
+        }
+        left += w + 8.;
+    }
+    h
+}
+
 fn article(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let p = ui.p;
     let article = &page.extra["article"];
+    let info = article_info(page, ui.route);
     if !article.is_object() {
         if !ui.loading {
             return error_blocks(ui, page, a);
         }
-        a.at(0., 4., a.w * 0.78).fill(ui, 21.6, 6., p.soft);
-        a.at(0., 40., 28.).fill(ui, 28., 14., p.soft);
-        a.at(36., 47.2, 128.).fill(ui, 13.6, 6., p.soft);
-        let mut h = 82.4 + skeleton_lines(ui, a.down(82.4), 4) + 14.4;
-        a.down(h).fill(ui, 160., 6., p.soft);
-        h += 174.4;
-        return h + skeleton_lines(ui, a.down(h), 3);
+        let mut h = 0.;
+        if !s(&info["authorName"]).is_empty() {
+            h += dynamic_author_bar(ui, a, &info) + 14.;
+        } else {
+            a.at(0., 2., 38.).fill(ui, 38., 19., p.soft);
+            a.at(48., 12., 128.).fill(ui, 15., 6., p.soft);
+            h += 54.;
+        }
+        if !s(&info["title"]).is_empty() {
+            let title = CopyBlock::new(ui, s(&info["title"]), a.w, 19., 1.4, 600, p.ink, None);
+            title.draw(ui, a.down(h));
+            h += title.height + 12.;
+        }
+        let preview = s(&ui.route.params["previewText"]);
+        if !preview.is_empty() {
+            let copy = CopyBlock::new(ui, preview, a.w, 15., 1.65, 400, p.secondary, Some(5));
+            copy.draw(ui, a.down(h));
+            h += copy.height + 14.;
+        }
+        h += skeleton_lines(ui, a.down(h), 4) + 14.;
+        a.down(h).fill(ui, 180., 12., p.soft);
+        return h + 194.;
     }
-    let info = article_info(page, ui.route);
     let mut h = 0.;
-    if !s(&info["title"]).is_empty() {
-        let title = CopyBlock::new(ui, s(&info["title"]), a.w, 17., 1.45, 600, p.ink, None);
-        title.draw(ui, a);
-        h += title.height + 10.4;
-    }
     if !s(&info["authorName"]).is_empty() || !s(&info["pubTimeLabel"]).is_empty() {
-        byline(ui, a.down(h), &info, true);
-        h += 40. + 13.6;
-        a.down(h).fill(ui, 1., 0., p.line);
-        h += 17.;
+        h += dynamic_author_bar(ui, a.down(h), &info) + 14.;
+    }
+    if !s(&info["title"]).is_empty() {
+        let title = CopyBlock::new(ui, s(&info["title"]), a.w, 19., 1.4, 600, p.ink, None);
+        title.draw(ui, a.down(h));
+        h += title.height + 12.;
     }
     let blocks = list(&article["blocks"]);
+    let emotes = &article["emotes"];
     let pictures: Vec<_> = blocks
         .iter()
         .filter(|v| v["kind"] == "image" && !s(&v["url"]).is_empty())
@@ -4234,771 +4363,383 @@ fn article(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         match s(&block["kind"]) {
             "heading" => {
                 if i != 0 {
-                    h += 17.6;
+                    h += 16.;
                 }
-                let heading = CopyBlock::new(ui, text, a.w, 15.36, 1.45, 600, p.ink, None);
+                let heading = CopyBlock::new(ui, text, a.w, 16., 1.45, 600, p.ink, None);
                 heading.draw(ui, a.down(h));
-                h += heading.height + 8.8;
+                h += heading.height + 8.;
             }
             "quote" => {
-                h += 13.6;
-                let b = a.at(16.4, h + 10.4, a.w - 30.8);
+                h += 12.;
+                let b = a.at(16., h + 10., a.w - 30.);
                 let quote = CopyBlock::new(ui, text, b.w, 14., 1.65, 400, p.secondary, None);
-                let height = quote.height + 20.8;
-                a.down(h).fill(ui, height, 6., p.soft);
-                a.at(0., h, 6.).fill(ui, height, 0., p.soft);
-                a.at(0., h, 2.).fill(ui, height, 0., p.strong);
+                let height = quote.height + 20.;
+                a.down(h).fill(ui, height, 10., p.soft);
+                a.at(0., h + 6., 3.).fill(ui, (height - 12.).max(8.), 1.5, p.strong);
                 quote.draw(ui, b);
-                h += height + 13.6;
+                h += height + 12.;
             }
             "list" => {
-                h += 9.6;
+                h += 8.;
                 for (j, item) in list(&block["items"]).iter().enumerate() {
                     if j != 0 {
-                        h += 7.2;
+                        h += 7.;
                     }
                     let marker = if block["ordered"] == true {
                         format!("{}.", j + 1)
                     } else {
                         "•".into()
                     };
-                    let left = inline_width(ui, &marker, 14.4, false);
+                    let left = inline_width(ui, &marker, 14.5, false);
                     a.at(16. - left, h, left)
-                        .center(ui, &marker, 24.192, 14.4, false, p.ink);
+                        .center(ui, &marker, 24., 14.5, false, p.ink);
                     let b = a.at(20., h, a.w - 20.);
-                    let row = CopyBlock::new(ui, s(item), b.w, 14.4, 1.68, 400, p.ink, None);
+                    let row = CopyBlock::new(ui, s(item), b.w, 14.5, 1.68, 400, p.ink, None);
                     row.draw(ui, b);
-                    h += row.height.max(24.192);
+                    h += row.height.max(24.);
                 }
-                h += 14.4;
+                h += 12.;
             }
             "image" if !s(&block["url"]).is_empty() => {
-                h += 12.;
-                let b = a.inset(1., h + 1.);
+                h += 10.;
                 let ratio = match (n(&block["width"]), n(&block["height"])) {
-                    (w, h) if w > 0 && h > 0 => h as f32 / w as f32,
+                    (iw, ih) if iw > 0 && ih > 0 => (ih as f32 / iw as f32).clamp(0.35, 1.8),
                     _ => RATIO,
                 };
-                let height = (b.w * ratio).min(448.);
-                let frame = b.limit(height / ratio);
-                a.down(h).fill(ui, height + 2., 10., p.soft);
-                ui.image(
-                    s(&block["url"]),
-                    frame.x,
-                    frame.y,
-                    frame.w,
-                    height,
-                    if frame.w >= b.w - 0.5 { 9. } else { 0. },
+                let height = (a.w * ratio).min(480.);
+                let frame = a.limit((height / ratio).min(a.w));
+                ui.image_view(
+                    ImageSpec::new(
+                        s(&block["url"]),
+                        ImageRole::Photo,
+                        frame.x,
+                        a.y + h,
+                        frame.w,
+                        height,
+                        12.,
+                    )
+                    .with_backdrop(p.soft),
                 );
-                a.down(h).edge(ui, height + 2., 10., p.line);
-                a.down(h)
-                    .hit(ui, height + 2., image_link(&pictures, photo, &info["id"]));
+                frame.down(h).edge(ui, height, 12., p.line.with_a(20));
+                frame
+                    .down(h)
+                    .hit(ui, height, image_link(&pictures, photo, &info["id"]));
                 photo += 1;
-                h += height + 2.;
+                h += height;
                 let caption = s(&block["caption"]);
                 if !caption.is_empty() {
                     let mut style = paragraph_style(&font(12., 1.45, 400, p.muted), None);
                     style.set_text_align(TextAlign::Center);
                     let caption = CopyBlock::styled(ui, caption, a.w, 12., 1.45, &style);
-                    caption.draw(ui, a.down(h + 5.6));
-                    h += 5.6 + caption.height;
+                    caption.draw(ui, a.down(h + 6.));
+                    h += 6. + caption.height;
                 }
-                h += 12.;
+                h += 10.;
             }
             "code" => {
-                h += 12.;
+                h += 10.;
                 h += article_code(
                     ui,
                     a.down(h),
                     block["content"].as_str().unwrap_or_default(),
                     code,
-                ) + 14.4;
+                ) + 12.;
                 code += 1;
             }
             "divider" => {
-                a.down(h + 18.4).fill(ui, 1., 0., p.line);
-                h += 37.8;
+                a.down(h + 16.).fill(ui, 1., 0., p.line);
+                h += 33.;
             }
             _ if !text.is_empty() => {
-                let rich = Rich::layout(ui, block, Kind::Article, a.w, None);
+                let with_emotes = if emotes.is_array() && !list(emotes).is_empty() {
+                    Some(json!({"text": text, "emotes": emotes}))
+                } else {
+                    None
+                };
+                let source = with_emotes.as_ref().unwrap_or(block);
+                let rich = Rich::layout(ui, source, Kind::Article, a.w, None);
                 rich.draw(ui, a.down(h));
-                h += rich.body.height + 14.4;
+                h += rich.body.height + 12.;
             }
             _ => {}
         }
     }
-    h
-}
-fn article_footer(ui: &mut Ui<'_>, info: &Value, b: Area, px: f32, action: Action) {
-    let p = ui.p;
-    let label = if n(&info["commentCount"]) > 0 {
-        format!("查看评论 ({})", count(&info["commentCount"], true))
-    } else {
-        "查看评论".into()
-    };
-    b.fill(ui, 1., 0., p.line);
-    let a = b.inset(px, 13.);
-    a.fill(ui, 40., 20., p.soft);
-    a.edge(ui, 40., 20., p.line);
-    let width = inline_width(ui, &label, 13., true);
-    let content = a.limit(width + 22.4);
-    glyph(ui, "comment", content.x, content.y + 12.4, 15.2, p.ink);
-    content
-        .at(22.4, 0., width)
-        .center(ui, &label, 40., 13., true, p.ink);
-    a.hit(ui, 40., action);
-}
-
-// CommentSection and CommentItem use the canonical comment target supplied by
-// the host. Reply trees carry a different root and parent for nested replies.
-struct Comments<'a> {
-    page: &'a Page,
-    data: &'a Value,
-    target: Value,
-    account: u64,
-    badges: bool,
-    root: u64,
-}
-impl<'a> Comments<'a> {
-    fn new(ui: &Ui<'_>, page: &'a Page) -> Self {
-        let data = &page.extra["comments"];
-        let p = &ui.route.params;
-        let account = if page.extra["auth"].is_object() {
-            n(&page.extra["auth"]["user"]["id"])
-        } else if signed_in(ui) {
-            n(&ui.auth["user"]["id"])
-        } else {
-            0
-        };
-        let badges = page.extra["settings"]["showCommentBadges"]
-            .as_bool()
-            .unwrap_or(ui.settings["showCommentBadges"] == true);
-        let mut target = json!({});
-        for k in ["oidStr", "replyType"] {
-            target[k] = if data[k].is_null() {
-                p[k].clone()
-            } else {
-                data[k].clone()
-            };
-        }
-        if s(&target["oidStr"]).is_empty() {
-            if n(&p["aid"]) != 0 {
-                target["aid"] = p["aid"].clone();
-            }
-            if !s(&p["videoId"]).is_empty() {
-                target["videoId"] = p["videoId"].clone();
-            }
-        }
-        Self {
-            page,
-            data,
-            target,
-            account,
-            badges,
-            root: n(&p["root"]),
-        }
-    }
-    fn compose(&self, root: u64, parent: u64, name: &str) -> Action {
-        let prefix = if root != parent && !name.is_empty() {
-            format!("回复 @{name}：")
-        } else {
-            String::new()
-        };
-        self.compose_with(root, parent, name, &prefix)
-    }
-    fn compose_with(&self, root: u64, parent: u64, name: &str, prefix: &str) -> Action {
-        if self.account == 0 {
-            return login();
-        }
-        let mut payload = patch(&self.target, json!({"message":"$input"}));
-        if parent != 0 {
-            payload["root"] = json!(root);
-            payload["parent"] = json!(parent);
-        }
-        let label = if !name.is_empty() {
-            format!("回复 {name}")
-        } else if parent != 0 {
-            "回复楼主".into()
-        } else {
-            "写评论".into()
-        };
-        input(&label, prefix, Action::Run("comments.post", payload))
-    }
-    fn header(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
-        if self.root > 0 {
-            return 0.;
-        }
-        let by_time = ui.route.params["sort"] == "time";
-        let entries = [
-            crate::tabs::Entry::new(
-                "按热度",
-                !by_time,
-                filter(ui.route, json!({"sort":"hot","_delete":null,"emotes":null})),
-            ),
-            crate::tabs::Entry::new(
-                "按时间",
-                by_time,
-                filter(
-                    ui.route,
-                    json!({"sort":"time","_delete":null,"emotes":null}),
-                ),
-            ),
-        ];
-        crate::tabs::text_tabs(ui, "comments.sort", a.x, a.y, a.w, &entries, 13.5) + 4.
-    }
-    fn composer(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
-        let p = ui.p;
-        let coarse = touch(ui);
-        if self.account == 0 {
-            let prompt = "登录后即可发表评论、点赞和回复";
-            let lh = if coarse { 44. } else { 34. };
-            let width = inline_width(ui, "去登录", 14., true) + 25.6;
-            let inner = a.inset(14.6, 9.8);
-            let wrap = inner.w < inline_width(ui, prompt, 13., false) + 10.4 + width;
-            let offset = if wrap { 29.9 } else { 0. };
-            let h = 19.6 + lh + offset;
-            a.fill(ui, h, 12., p.soft);
-            a.edge(ui, h, 12., p.line);
-            inner.line(
-                ui,
-                prompt,
-                if wrap { 19.5 } else { lh },
-                13.,
-                false,
-                p.muted,
-            );
-            let link = inner.at(if wrap { 0. } else { inner.w - width }, offset, width);
-            link.center(ui, "去登录", lh, 14., true, p.ink);
-            link.hit(ui, lh, login());
-            return h;
-        }
-        let (start, end) = if ui.w <= 420. { (13., 5.) } else { (16.2, 6.6) };
-        let slot = if coarse { 44. } else { 32. };
-        let mut h = if coarse { 48.4 } else { 44.4 };
-        let emoji = a.w - end - slot * 2. - 4.;
-        a.fill(ui, h, h / 2., p.soft);
-        a.edge(ui, h, h / 2., p.line);
-        let label = if self.root > 0 {
-            "回复楼主"
-        } else {
-            "发一条友善的评论..."
-        };
-        a.at(start, 0., emoji - start - 3.2)
-            .line(ui, label, h, 14., false, p.tertiary);
-        let selected = ui.route.params["emotes"] == true;
-        let smile = a.at(emoji, (h - slot) * 0.5, slot);
-        if selected {
-            smile.fill(ui, slot, slot / 2., p.hover);
-        }
-        glyph(
-            ui,
-            "smile",
-            smile.x + slot / 2. - 8.,
-            smile.y + slot / 2. - 8.,
-            16.,
-            p.muted,
-        );
-        glyph(
-            ui,
-            "send",
-            a.x + a.w - end - slot * 0.5 - 7.6,
-            a.y + h * 0.5 - 7.6,
-            15.2,
-            p.muted.with_a(107),
-        );
-        if !ui.pending {
-            let write = buttons(self.page)
-                .find(|b| matches!(b.label.as_str(), "写评论" | "回复楼主"))
-                .map(|b| b.action.clone())
-                .unwrap_or_else(|| self.compose(self.root, self.root, ""));
-            // Toggle emotes locally via ui.params without reloading or wiping comments.
-            let emote = local(json!({"emotes":!selected}));
-            a.hit(ui, h, write);
-            smile.hit(ui, slot, emote);
-        }
-        crate::components::disclosure(ui, "comments.emotes", selected, |ui| {
-            h += self.emotes(ui, a.down(h));
-        });
-        h
-    }
-    fn emotes(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
-        // Prefer cached emotePackages in page.extra so opening the picker is
-        // instantaneous without wiping comments; fall back to block buttons.
-        let mut owned_packages: Vec<(String, Vec<Button>)> = Vec::new();
-        for package in list(&self.page.extra["emotePackages"]) {
-            let name = s(&package["name"]);
-            let choices: Vec<_> = list(&package["emotes"])
-                .iter()
-                .filter_map(|item| {
-                    let text = s(&item["text"]);
-                    (!text.is_empty()).then(|| {
-                        Button::new(text, self.compose_with(self.root, self.root, "", text))
-                    })
-                })
-                .collect();
-            if !choices.is_empty() {
-                owned_packages.push((name.to_owned(), choices));
-            }
-        }
-        if owned_packages.is_empty() {
-            for pair in self.page.blocks.windows(2) {
-                if let [Block::Section(name), Block::Buttons(items)] = pair
-                    && !items.is_empty()
-                {
-                    owned_packages.push((name.clone(), items.clone()));
-                }
-            }
-        }
-        let b = a.inset(8., 6.);
-        let tab_h = if touch(ui) { 44. } else { 32. };
-        if owned_packages.is_empty() {
-            if !ui.loading {
-                return 0.;
-            }
-            let mut x = 0.;
-            for w in [58., 64., 54., 66.] {
-                if x + w > b.w {
-                    break;
-                }
-                b.at(x, 0., w).fill(ui, tab_h, tab_h * 0.5, ui.p.soft);
-                x += w + 6.;
-            }
-            let grid_y = tab_h + 10.;
-            let cell = 44.;
-            let cols = (((b.w + 8.) / (cell + 8.)).floor() as usize).max(1);
-            for r in 0..2 {
-                for c in 0..cols.min(7) {
-                    b.at(
-                        c as f32 * (cell + 8.),
-                        grid_y + r as f32 * (cell + 8.),
-                        cell,
-                    )
-                    .fill(ui, cell, 10., ui.p.soft);
-                }
-            }
-            return 6. + grid_y + 2. * (cell + 8.);
-        }
-        let selected = (n(&ui.route.params["_emotes"]) as usize).min(owned_packages.len() - 1);
-        let tabs: Vec<_> = owned_packages
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _))| {
-                Button::new(name.as_str(), local(json!({"_emotes":i}))).active(i == selected)
-            })
-            .collect();
-        let mut h = 6. + pill_strip_buttons(ui, b, "comments.packages", tab_h, 12.48, &tabs) + 8.;
-        h += ui.buttons(&owned_packages[selected].1, b.x, a.y + h, b.w);
-        h
-    }
-    fn author(&self, ui: &mut Ui<'_>, a: Area, item: &Value) -> f32 {
-        let p = ui.p;
-        let name = fallback(s(&item["memberName"]), "用户");
-        let mut dx = a.line(ui, name, 21.6, 13., true, p.ink);
-        a.at(0., 0., dx).hit(ui, 21.6, user(&item["memberMid"]));
-        let mut h = 21.6;
-        let level = n(&item["memberLevel"]);
-        for (show, label, height, pad) in [
-            (item["isUp"] == true, "UP", 16.77, 12.6),
-            (item["isPinned"] == true, "置顶", 18.77, 14.16),
-            (
-                self.badges && level != 0,
-                &format!("LV{level}"),
-                16.45,
-                10.24,
-            ),
-        ] {
-            if !show {
+    for key in ["video", "live", "pgc"] {
+        if article[key].is_object() {
+            if key == "live" && n(&article[key]["roomId"]) == 0 {
                 continue;
             }
-            let bold = !label.starts_with("LV");
-            let w = inline_width(ui, label, 11., bold) + pad;
-            if dx + 5.6 + w > a.w {
-                h += 27.2;
-                dx = 0.;
-            } else {
-                dx += 5.6;
+            if key == "pgc" && n(&article[key]["epId"]) == 0 && n(&article[key]["seasonId"]) == 0 {
+                continue;
             }
-            let tag = a.at(dx, h - 10.8 - height / 2., w);
-            tag.fill(ui, height, 6., p.soft);
-            if label == "置顶" {
-                tag.edge(ui, height, 6., p.line);
-            }
-            tag.center(
-                ui,
-                label,
-                height,
-                11.,
-                bold,
-                if bold { p.secondary } else { p.muted },
-            );
-            dx += w;
+            h += 8.;
+            let media = Attachment::new(ui, &article[key], key, a.w, false);
+            let mh = media.height;
+            media.draw(ui, a.down(h));
+            h += mh + 8.;
         }
-        h
     }
-    fn meta(&self, ui: &mut Ui<'_>, a: Area, item: &Value, root: u64, sub: bool) -> f32 {
-        let p = ui.p;
-        let rpid = n(&item["rpid"]);
-        let liked = item["liked"] == true;
-        let like_label = if n(&item["likeCount"]) > 0 {
-            count(&item["likeCount"], true)
-        } else {
-            "赞".into()
-        };
-        let payload = patch(&self.target, json!({"rpid":rpid}));
-        let like = if self.account == 0 {
-            login()
-        } else {
-            Action::Run("comments.like", patch(&payload, json!({"liked":!liked})))
-        };
-        let reply = self.compose(root, rpid, s(&item["memberName"]));
-        let copy = Action::Run("ui.copy", json!({"text":item["message"]}));
-        let compact = ui.w <= 420.;
-        let mut actions = vec![
-            (
-                like_label.as_str(),
-                if liked { "liked" } else { "like" },
-                like,
-            ),
-            ("回复", if compact || sub { "" } else { "comment" }, reply),
-            ("复制", "", copy),
-        ];
-        if self.account != 0 && self.account == n(&item["memberMid"]) {
-            if n(&ui.route.params["_delete"]) == rpid {
-                actions.push(("确认删除", "", Action::Run("comments.delete", payload)));
-                actions.push(("取消", "", local(json!({"_delete":null}))));
-            } else {
-                actions.push(("删除", "", local(json!({"_delete":rpid}))));
-            }
-        }
-        let height = if touch(ui) { 44. } else { 32. };
-        let font = if compact { 11.52 } else { 12. };
-        let icon = if compact { 12.48 } else { 13.12 };
-        let pad = if compact || sub {
-            4.
-        } else if touch(ui) {
-            5.12
-        } else {
-            6.4
-        };
-        let gap = if sub {
-            3.2
-        } else if compact {
-            1.6
-        } else {
-            2.4
-        };
-        let stride = icon + if compact || sub { 3.2 } else { 4. };
-        let min_touch_w = if touch(ui) { 44. } else { 0. };
-        let widths: Vec<_> = actions
-            .iter()
-            .map(|(label, glyph, _)| {
-                let width = inline_width(ui, label, font, *glyph == "liked")
-                    + 2. * pad
-                    + if glyph.is_empty() { 0. } else { stride };
-                let width = if *label == "复制" {
-                    width.max(2.6 * font)
-                } else {
-                    width
-                };
-                width.max(min_touch_w)
-            })
-            .collect();
-        let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
-        let mut stamp = relative_time(&item["ctime"]);
-        let location = s(&item["location"]);
-        if self.badges && !location.is_empty() {
-            if !stamp.is_empty() {
-                stamp.push_str(" · ");
-            }
-            if !location.starts_with("IP属地") {
-                stamp.push_str("IP属地：");
-            }
-            stamp.push_str(location);
-        }
-        let ts = if sub { 11.52 } else { 12. };
-        let mut x = if stamp.is_empty() {
-            0.
-        } else {
-            inline_width(ui, &stamp, ts, false)
-                + if sub {
-                    4.8
-                } else if compact {
-                    4.
-                } else {
-                    5.6
-                }
-        };
-        let wrap = x > 0. && x + total > a.w;
-        let mut h = if wrap {
-            ts * 1.5 + if compact && !sub { 4. } else { 2.4 }
-        } else {
-            0.
-        };
-        if wrap {
-            x = 0.;
-        }
-        a.line(
+    if article["orig"].is_object() {
+        h += 8.;
+        let orig = Body::new(ui, &article["orig"], (a.w - 32.).max(1.), true, false);
+        let qh = orig.h + 28.;
+        let q = a.down(h);
+        q.fill(ui, qh, 16., p.soft);
+        q.edge(ui, qh, 16., p.line);
+        Body::draw(ui, q.inset(16., 14.), &orig.parts);
+        h += qh + 8.;
+    }
+    let comment_total = page.extra["comments"]["total"]
+        .as_u64()
+        .unwrap_or_else(|| n(&info["commentCount"]));
+    h += 8.;
+    h += dynamic_actions_bar(ui, a.down(h), &info, comment_total);
+    h
+}
+
+fn dynamic_more_menu(info: &Value) -> Action {
+    let mut items = Vec::new();
+    let id = s(&info["id"]);
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        items.push(copy_link(
+            "复制动态链接",
+            &format!("https://t.bilibili.com/{id}"),
+        ));
+    }
+    if n(&info["authorMid"]) > 0 {
+        items.push(Button::new("前往 UP 主空间", user(&info["authorMid"])));
+    }
+    items.push(Button::new("刷新", Action::Refresh));
+    Action::Menu(items)
+}
+
+fn page_top_bar(
+    ui: &mut Ui<'_>,
+    x: f32,
+    w: f32,
+    safe_top: f32,
+    title: &str,
+    bg: Color,
+    more: Option<Action>,
+) {
+    let bar_h = 52.;
+    let fade = 6.;
+    crate::chrome::fade_mask(ui, x, 0., w, safe_top + bar_h, fade, bg);
+    ui.hit(x, 0., w, safe_top + bar_h, Action::None);
+    let pad = if w <= crate::chrome::NARROW { 12. } else { 16. };
+    let row = Rect::from_xywh(x + pad, safe_top + 4., (w - 2. * pad).max(1.), 44.);
+    crate::components::icon_button(
+        ui,
+        Rect::from_xywh(row.left, row.top, 44., 44.),
+        "back",
+        20.,
+        ui.p.ink,
+        Action::Back,
+    );
+    let right_reserve = if more.is_some() { 48. } else { 8. };
+    Area {
+        x: row.left + 48.,
+        y: row.top,
+        w: (row.width() - 48. - right_reserve).max(1.),
+    }
+    .line(ui, title, 44., 16., true, ui.p.ink);
+    if let Some(action) = more {
+        crate::components::icon_button(
             ui,
-            &stamp,
-            if wrap { ts * 1.5 } else { height },
-            ts,
-            false,
-            p.muted,
+            Rect::from_xywh(row.right - 44., row.top, 44., 44.),
+            "more",
+            20.,
+            ui.p.secondary,
+            action,
         );
-        for ((label, name, action), width) in actions.into_iter().zip(widths) {
-            if x > 0. && x + width > a.w + 0.01 {
-                h += height + 2.4;
-                x = 0.;
-            }
-            let b = a.at(x, h, width);
-            let color = if name == "liked" {
-                accent_ink(ui)
-            } else if label == "确认删除" {
-                p.danger
-            } else {
-                p.muted
-            };
-            let draw_btn = |ui: &mut Ui<'_>| {
-                if name.is_empty() {
-                    b.center(ui, label, height, font, false, color);
-                } else {
-                    glyph(
-                        ui,
-                        name,
-                        b.x + pad,
-                        b.y + (height - icon) / 2.,
-                        icon,
-                        if name == "liked" { p.accent } else { color },
-                    );
-                    b.at(pad + stride, 0., width - 2. * pad - stride).center(
-                        ui,
-                        label,
-                        height,
-                        font,
-                        name == "liked",
-                        color,
-                    );
-                }
-                b.hit(ui, height, action);
-            };
-            if label == "确认删除" || label == "取消" {
-                crate::components::disclosure(ui, "comments.delete", true, draw_btn);
-            } else {
-                draw_btn(ui);
-            }
-            x += width + gap;
-        }
-        h + height
+    }
+}
+
+/// Full-screen responsive dynamic/article page (left readable body + right
+/// comment rail on wide viewports; warm-grey body + continuous white comment
+/// section + pinned bottom composer on narrow viewports) and standalone
+/// comments fallback page.
+pub fn render_full_page(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    _y: f32,
+    w: f32,
+    h: f32,
+    bottom: f32,
+) {
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    let safe_top = ui.settings["safeAreaInsetTop"]
+        .as_f64()
+        .unwrap_or_default()
+        .max(0.) as f32;
+    let safe_bottom = ui.settings["safeAreaInsetBottom"]
+        .as_f64()
+        .unwrap_or_default()
+        .max(0.) as f32;
+    let effective_bottom = bottom.max(safe_bottom);
+    let p = ui.p;
+    if ui.route.name == "comments" {
+        ui.rect(x, 0., w, h, 0., p.bg);
+        let top_h = safe_top + 52.;
+        let panel_w = w.min(780.);
+        let panel_x = x + (w - panel_w) * 0.5;
+        let pad = if w <= crate::chrome::NARROW { 16. } else { 24. };
+        crate::watch::render_discussion_rail(
+            ui,
+            page,
+            panel_x,
+            top_h,
+            panel_w,
+            (h - top_h).max(1.),
+            pad,
+            effective_bottom,
+            "comments-list",
+        );
+        page_top_bar(ui, x, w, safe_top, "评论", p.bg, None);
+        return;
     }
 
-    fn item(
-        &self,
-        ui: &mut Ui<'_>,
-        a: Area,
-        item: &Value,
-        root: u64,
-        sub: bool,
-        last: bool,
-    ) -> f32 {
-        let rpid = n(&item["rpid"]);
-        if rpid == 0 {
-            return 0.;
-        }
-        let p = ui.p;
-        let (side, gap, px, py) = if !sub {
-            (32., 10.4, 2.4, 13.6)
-        } else if ui.w <= 420. {
-            (24., 7.2, 0., 8.8)
-        } else {
-            (26.4, 8., 0., 8.8)
-        };
-        let av = a.at(px, py, side);
-        av.avatar(
-            ui,
-            s(&item["memberAvatar"]),
-            fallback(s(&item["memberName"]), "?"),
-            11.84,
-        );
-        av.hit(ui, side, user(&item["memberMid"]));
-        let b = a.at(px + side + gap, py, a.w - 2. * px - side - gap);
-        let mut h = self.author(ui, b, item) + 4.8;
-        let rich = Rich::layout(
-            ui,
-            item,
-            if sub { Kind::Reply } else { Kind::Comment },
-            b.w,
-            None,
-        );
-        rich.draw(ui, b.down(h));
-        h += rich.body.height;
-        h += comment_pictures(ui, item, b.x, b.y + h, b.w, f32::INFINITY);
-        if item["upLiked"] == true {
-            let label = "UP 觉得很赞";
-            let size = inline_width(ui, label, 11.52, false);
-            let tag = b.at(0., h + 5.6, size + 32.);
-            tag.fill(ui, 19.392, 9.696, p.soft);
-            glyph(ui, "heart", tag.x + 8., tag.y + 3.936, 11.52, p.accent);
-            tag.at(24., 0., size)
-                .center(ui, label, 19.392, 11.52, false, p.muted);
-            h += 24.992;
-        }
-        h += 6.4;
-        h += self.meta(ui, b.down(h), item, if sub { root } else { rpid }, sub);
-        if !sub {
-            let full = self.root == rpid;
-            let previews = if full {
-                list(&self.data["items"])
-            } else {
-                list(&item["repliesPreview"])
+    let info = article_info(page, ui.route);
+    let wide = ui.w > crate::chrome::NARROW;
+    let title = if !s(&info["title"]).is_empty() {
+        "专栏图文"
+    } else {
+        "动态详情"
+    };
+    let more = Some(dynamic_more_menu(&info));
+
+    if wide {
+        let rail = crate::chrome::rail_width(ui.w);
+        let main_w = (w - rail).max(1.);
+        let edge = crate::chrome::edge(ui.w);
+        let rail_pad = if ui.w < 1280. { 20. } else { 24. };
+        ui.rect(x, 0., main_w, h, 0., p.bg);
+        let top_h = safe_top + 52.;
+        ui.scroll("dynamic-body", x, 0., main_w, h, |ui| {
+            let content_w = (main_w - 2. * edge).min(720.).max(1.);
+            let content_x = (main_w - content_w) * 0.5;
+            let body_a = Area {
+                x: content_x,
+                y: top_h + 12.,
+                w: content_w,
             };
-            let total = n(&item["replyCount"]).max(previews.len() as u64);
-            if full || total > 0 {
-                h += 12.;
-                let (margin, pad) = if ui.w <= 420. { (0., 10.4) } else { (1.6, 12.) };
-                let start = h;
-                let dx = margin + 2. + pad;
-                let inner = b.at(dx, h, b.w - dx);
-                let mut y = 1.6;
-                let mut replies = previews
-                    .iter()
-                    .filter(|v| n(&v["rpid"]) != rpid && n(&v["rpid"]) > 0)
-                    .peekable();
-                while let Some(reply) = replies.next() {
-                    y += self.item(
-                        ui,
-                        inner.down(y),
-                        reply,
-                        rpid,
-                        true,
-                        replies.peek().is_none(),
-                    );
-                }
-                y += 2.4;
-                let bh = if touch(ui) { 44. } else { 34. };
-                let mut left = 0.;
-                let mut controls = Vec::new();
-                if full {
-                    if self.page.next.is_some() {
-                        controls.push((
-                            "加载更多回复".to_owned(),
-                            "down",
-                            Action::Run("ui.append", Value::Null),
-                        ));
-                    }
-                    controls.push(("收起".to_owned(), "up", Action::Back));
-                } else {
-                    let mut target = patch(&self.target, json!({"root":rpid,"commentCount":total}));
-                    for key in ["videoId", "partId", "authorMid"] {
-                        if !ui.route.params[key].is_null() {
-                            target[key] = ui.route.params[key].clone();
-                        }
-                    }
-                    controls.push((
-                        format!("查看全部 {total} 条回复"),
-                        "down",
-                        go("comments", target),
-                    ));
-                }
-                for (label, icon, action) in controls {
-                    let width = inline_width(ui, &label, 12., false);
-                    if left > 0. && left + width + 17.6 > inner.w {
-                        left = 0.;
-                        y += bh + 9.6;
-                    }
-                    let b = inner.at(left, y, width);
-                    b.center(ui, &label, bh, 12., false, p.muted);
-                    glyph(
-                        ui,
-                        icon,
-                        b.x + width + 4.,
-                        b.y + (bh - 13.6) * 0.5,
-                        13.6,
-                        p.muted,
-                    );
-                    b.at(-8., 0., width + 33.6).hit(ui, bh, action);
-                    left += width + 35.2;
-                }
-                y += bh + 2.4;
-                b.at(margin, start, 2.).fill(ui, y, 0., p.strong);
-                h += y;
-            }
-        }
-        h += py * 2.;
-        if !sub || !last {
-            a.down(h).fill(ui, 1., 0., p.line);
-            h += 1.;
-        }
-        h
-    }
-    fn draw(&self, ui: &mut Ui<'_>, a: Area) -> f32 {
-        let mut h = self.header(ui, a);
-        h += self.composer(ui, a.down(h)) + 12.;
-        if n(&ui.route.params["_delete"]) == 0 {
-            crate::components::disclosure(ui, "comments.delete", false, |_| {});
-        }
-        crate::tabs::route_body(ui, "comments.sort", |ui| {
-            h += error_blocks(ui, self.page, a.down(h));
-            let top = &self.data[if self.root == 0 { "pinned" } else { "root" }];
-            let mut any = false;
-            if n(&top["rpid"]) > 0 {
-                any = true;
-                h += self.item(ui, a.down(h), top, self.root, false, false);
-            }
-            // Replies normally live in their root's indented column. The host
-            // can omit a hidden or deleted root while keeping its replies.
-            if self.root == 0 || !any {
-                for item in list(&self.data["items"]) {
-                    if n(&item["rpid"]) == 0 || item["rpid"] == top["rpid"] {
-                        continue;
-                    }
-                    any = true;
-                    h += self.item(ui, a.down(h), item, self.root, self.root != 0, false);
-                }
+            let body_h = if let Some(err_h) = initial_error(ui, page, body_a) {
+                err_h
             } else {
-                return;
-            }
-            if ui.loading && !any {
-                // Match loaded 32x32 avatar at x=2.4 and text column offset 44.8.
-                for _ in 0..4 {
-                    a.at(2.4, h + 13.6, 32.).fill(ui, 32., 16., ui.p.soft);
-                    h += 28.2 + skeleton_lines(ui, a.at(44.8, h + 13.6, (a.w - 47.2).max(1.)), 3);
-                    a.down(h - 1.).fill(ui, 1., 0., ui.p.line);
-                }
-            } else if self.page.next.is_some() {
-                let height = if touch(ui) { 44. } else { 38. };
-                let button = a.limit(120.).down(h + 12.);
-                button.center(
-                    ui,
-                    if self.root == 0 {
-                        "加载更多评论"
-                    } else {
-                        "加载更多回复"
-                    },
-                    height,
-                    14.,
-                    false,
-                    ui.p.secondary,
-                );
-                button.hit(ui, height, Action::Run("ui.append", Value::Null));
-                h += 12. + height;
-            } else if !any && self.data.is_object() {
-                h += empty(
-                    ui,
-                    a.down(h),
-                    if self.root == 0 {
-                        "暂无评论，来抢个沙发吧"
-                    } else {
-                        "暂无可显示的回复"
-                    },
-                );
-            } else if any && self.data["isEnd"] == true {
-                a.down(h + 13.6)
-                    .center(ui, "没有更多评论了", 18., 12., false, ui.p.tertiary);
-                h += 31.6;
-            }
+                article(ui, page, body_a)
+            };
+            top_h + 12. + body_h + effective_bottom + 32.
         });
-        h
+        page_top_bar(ui, x, main_w, safe_top, title, p.bg, more);
+        ui.rect(x + main_w - 0.75, 0., 0.75, h, 0., p.line);
+        ui.rect(x + main_w, 0., rail, safe_top, 0., p.surface);
+        crate::watch::render_discussion_rail(
+            ui,
+            page,
+            x + main_w,
+            safe_top,
+            rail,
+            (h - safe_top).max(1.),
+            rail_pad,
+            effective_bottom,
+            "dynamic-side-comments",
+        );
+        if safe_top > 0. {
+            let fade = safe_top.min(6.);
+            crate::chrome::fade_mask(
+                ui,
+                x + main_w,
+                0.,
+                rail,
+                (safe_top - fade).max(0.),
+                fade,
+                p.surface,
+            );
+            ui.hit(x + main_w, 0., rail, safe_top, Action::None);
+        }
+        return;
     }
+
+    // Narrow / Phone layout: fixed top bar + warm-grey body flowing into
+    // continuous white comment section + pinned bottom composer bar.
+    let top_h = safe_top + 52.;
+    let pad = 16.;
+    ui.rect(x, 0., w, h, 0., p.bg);
+    if ui.discussion.is_some_and(|v| v.thread.is_some()) {
+        crate::watch::render_discussion_thread(
+            ui,
+            page,
+            x,
+            top_h,
+            w,
+            (h - top_h).max(1.),
+            pad,
+            effective_bottom,
+        );
+        page_top_bar(ui, x, w, safe_top, title, p.bg, more);
+        return;
+    }
+    let closed = s(&page.extra["commentsError"]).contains("关闭评论区")
+        || s(&page.extra["commentsError"]).contains("评论区已不存在");
+    let room = (h - top_h - effective_bottom).max(1.);
+    let compose = !closed && room > 168.;
+    let foot = if compose { 64. } else { 0. };
+    let scroll_h = (room - foot).max(1.);
+    // Behind the scroll lane: continuous white surface so comments of any height
+    // rest cleanly on p.surface with zero paint-order overlap.
+    ui.rect(x, top_h, w, room + effective_bottom, 0., p.surface);
+    ui.scroll("dynamic-mobile-comments", x, top_h, w, scroll_h, |ui| {
+        let parent = ui.parent;
+        let bg = p.bg;
+        let header = ui.scene.watch.height;
+        ui.scene.add(
+            ui.engine,
+            parent,
+            Rect::from_wh(w, scroll_h),
+            lim_ui_core::VisualSpec {
+                hit: lim_ui_core::HitMode::IgnoreSubtree,
+                shape: lim_ui_core::Reactive::dynamic([header.into()], move |ctx| {
+                    Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(
+                        w,
+                        *ctx.read(header)?,
+                    )))
+                }),
+                content: vec![lim_ui_core::DrawOp::Shape {
+                    geometry: None,
+                    paint: lim_ui_core::Reactive::Static(crate::scene::fill(bg)),
+                    bounds: lim_ui_core::BoundsPolicy::Auto,
+                }],
+                ..Default::default()
+            },
+        );
+        let inner = (w - 2. * pad).max(1.);
+        let body_a = Area {
+            x: pad,
+            y: 12.,
+            w: inner,
+        };
+        let body_h = if let Some(err_h) = initial_error(ui, page, body_a) {
+            err_h
+        } else {
+            article(ui, page, body_a)
+        };
+        let sheet_y = 12. + body_h + 12.;
+        if let Err(e) = ui.engine.set_slot(header, sheet_y) {
+            ui.scene.error = Some(e.into());
+        }
+        ui.rect(0., sheet_y, w, 0.75, 0., p.line);
+        let comments_h =
+            crate::watch::render_discussion_inline(ui, page, 0., sheet_y + 1., w, pad);
+        (sheet_y + 1. + comments_h).max(scroll_h)
+    });
+    if compose {
+        let cy = top_h + room - foot;
+        crate::watch::render_discussion_composer(ui, page, x, cy, w, pad, effective_bottom);
+    }
+    page_top_bar(ui, x, w, safe_top, title, p.bg, more);
 }
 
 fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
@@ -5129,7 +4870,7 @@ fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
 }
 
 pub fn is_drawer(route: &Route) -> bool {
-    matches!(route.name, "dynamic" | "comments" | "image")
+    route.name == "image"
         || route.name == "space"
             && route.params["standalone"] != true
             && matches!(s(&route.params["tab"]), "followers" | "followings")
@@ -5141,33 +4882,7 @@ fn drawer_title(ui: &Ui<'_>, page: &Page) -> String {
             "{}的社交关系",
             fallback(s(&page.extra["profile"]["name"]), "UP 主")
         ),
-        "dynamic" => {
-            if s(&page.extra["article"]["title"]).is_empty()
-                && s(&ui.route.params["title"]).is_empty()
-            {
-                "动态全文".into()
-            } else {
-                "专栏全文".into()
-            }
-        }
-        _ => {
-            let what = if n(&ui.route.params["root"]) == 0 {
-                "评论"
-            } else {
-                "回复"
-            };
-            let total = &page.extra["comments"]["total"];
-            let total = if total.is_null() {
-                &ui.route.params["commentCount"]
-            } else {
-                total
-            };
-            if n(total) == 0 {
-                what.into()
-            } else {
-                format!("{what} · {}", count(total, true))
-            }
-        }
+        _ => "列表".into(),
     }
 }
 fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) -> f32 {
@@ -5204,16 +4919,16 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
         p.surface,
     );
     // The straight edges of the drawer meet the viewport edge.
+    // Per motion guidelines §2.2, non-draggable sheets do not draw a fake drag handle.
     if mobile {
         sheet.down(16.).fill(ui, height - 16., 0., p.surface);
-        inner.limit(36.).down(11.2).fill(ui, 4., 2., p.strong);
     } else {
         sheet
             .at(16., 0., width - 16.)
             .fill(ui, height, 0., p.surface);
     }
     let size = if touch(ui) { 44. } else { 36. };
-    let header_y = if mobile { 22.4 + 3.2 } else { 20. };
+    let header_y = if mobile { 18. } else { 20. };
     let header_h = size - 11.2;
     let close = inner.at(inner.w - px + 7.2 - size, header_y - 5.6, size);
     let title = drawer_title(ui, page);
@@ -5228,67 +4943,36 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     );
     close.hit(ui, size, Action::Back);
     let head = header_y + header_h + if mobile { 12. } else { 14.4 };
-    let info = article_info(page, ui.route);
-    let footer = if ui.route.name == "dynamic"
-        && (page.extra["article"].is_object() || !s(&ui.route.params["commentIdStr"]).is_empty())
-    {
-        comment_link(&info, true)
-    } else {
-        Action::None
-    };
-    let has_footer = footer != Action::None;
-    let pad = if mobile { 16. } else { 20. };
     let safe = if mobile {
         ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32
     } else {
         0.
     };
-    let body_height =
-        (height - safe - (inner.y - sheet.y) - head - if has_footer { 53. + pad } else { 0. })
-            .max(0.);
-    let id = match ui.route.name {
-        "space" => "space.relations",
-        "dynamic" => "dynamic.article",
-        _ if n(&ui.route.params["root"]) != 0 => "comments.thread",
-        _ => "comments.list",
-    };
-    let mut content_h = 0.;
-    ui.scroll(id, inner.x, inner.y + head, inner.w, body_height, |ui| {
+    let body_height = (height - safe - (inner.y - sheet.y) - head).max(0.);
+    ui.scroll("space.relations", inner.x, inner.y + head, inner.w, body_height, |ui| {
         let b = Area {
             x: px,
             y: 0.,
             w: (inner.w - 2. * px).max(1.),
         };
         if let Some(h) = initial_error(ui, page, b) {
-            content_h = h;
             return h;
         }
-        content_h = match ui.route.name {
-            "space" => {
-                let mut h = relations(ui, page, b);
-                // A drawer can have a separate scroll owner from the page.
-                if page.next.is_some() {
-                    let more = b.limit(120.).down(h + 12.);
-                    more.center(ui, "加载更多", 40., 14., false, p.secondary);
-                    more.hit(ui, 40., Action::Run("ui.append", Value::Null));
-                    h += 52.;
-                }
-                h
+        let mut h = relations(ui, page, b);
+        if page.next.is_some() {
+            if ui.appending {
+                b.down(h + 10.)
+                    .center(ui, "加载更多…", 32., 12., false, p.muted);
+                h += 46.;
+            } else {
+                let more = b.limit(120.).down(h + 12.);
+                more.center(ui, "加载更多", 40., 14., false, p.secondary);
+                more.hit(ui, 40., Action::Run("ui.append", Value::Null));
+                h += 52.;
             }
-            "dynamic" => article(ui, page, b),
-            _ => Comments::new(ui, page).draw(ui, b),
-        } + if has_footer { pad } else { px };
-        content_h
+        }
+        h + px
     });
-    if has_footer {
-        article_footer(
-            ui,
-            &info,
-            inner.down(head + content_h.min(body_height)),
-            px,
-            footer,
-        );
-    }
     viewport
 }
 
@@ -5990,9 +5674,18 @@ mod tests {
             action,
             go(
                 "detail",
-                json!({"videoId":"BV1a","tab":"comments","tile":video["video"],"authorId":"398"})
+                json!({
+                    "videoId": "BV1a",
+                    "tab": "comments",
+                    "watchSide": "comments",
+                    "watchMobile": "comments",
+                    "tile": video["video"],
+                    "authorId": "398",
+                })
             )
         );
+        assert!(!is_drawer(&route));
+        assert!(!is_drawer(&Route::new("comments", json!({"oidStr":"1"}))));
     }
 
     #[test]
@@ -6023,30 +5716,5 @@ mod tests {
             .map(|(v, show_quote)| (s(&v["id"]), show_quote))
             .collect();
         assert_eq!(visible, vec![("1", false), ("3", true)]);
-    }
-
-    #[test]
-    fn nested_reply_keeps_root_parent_and_canonical_comment_id() {
-        let page = Page::default();
-        let comments = Comments {
-            page: &page,
-            data: &page.extra,
-            target: json!({"oidStr":"1789727054029837232","replyType":17}),
-            account: 42,
-            badges: false,
-            root: 50,
-        };
-        let action = comments.compose(50, 51, "楼中楼");
-        assert_eq!(
-            action,
-            input(
-                "回复 楼中楼",
-                "回复 @楼中楼：",
-                Action::Run(
-                    "comments.post",
-                    json!({"oidStr":"1789727054029837232","replyType":17,"message":"$input","root":50,"parent":51})
-                )
-            )
-        );
     }
 }

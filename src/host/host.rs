@@ -2637,6 +2637,7 @@ impl NativeHost {
                 "bvid": t.bvid,
                 "aid": t.aid,
                 "oidStr": t.oid_str,
+                "dynamicId": t.dynamic_id,
                 "replyType": t.reply_type,
                 "rpid": t.rpid,
                 "rootRpid": t.root_rpid,
@@ -3306,9 +3307,10 @@ impl NativeHost {
         let sort = payload.get("sort").and_then(Value::as_str).unwrap_or("hot");
         let next = optional_u64_field(payload, "next").unwrap_or(0);
         let offset = payload.get("offset").and_then(Value::as_str);
+        let seek_rpid = optional_u64_field(payload, "seekRpid").filter(|&v| v > 0);
         let page = self
             .source
-            .comments_main_typed(oid, reply_type, sort, next, offset)
+            .comments_main_typed_with_seek(oid, reply_type, sort, next, offset, seek_rpid)
             .await
             .map_err(|err| match err {
                 SourceError::Bilibili(BilibiliError::Api {
@@ -3767,6 +3769,33 @@ impl NativeHost {
                 other => serde_json::to_value(other).unwrap_or(Value::Null),
             })
             .collect();
+        let emotes: Vec<Value> = detail
+            .emotes
+            .iter()
+            .filter_map(|emote| {
+                let url = self.proxy_image(&emote.url);
+                let size = if emote.size == 2 { 2 } else { 1 };
+                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url, "size": size }))
+            })
+            .collect();
+        let video = detail
+            .video
+            .as_ref()
+            .map(|v| self.video_summary_dto(v))
+            .transpose()?;
+        let live = detail
+            .live
+            .as_ref()
+            .map(|card| self.dynamic_live_card_dto(card));
+        let pgc = detail
+            .pgc
+            .as_ref()
+            .map(|card| self.dynamic_pgc_card_dto(card));
+        let orig = detail
+            .orig
+            .as_deref()
+            .map(|inner| self.dynamic_origin_dto(inner))
+            .transpose()?;
         Ok(json!({
             "id": detail.id,
             "title": detail.title,
@@ -3779,6 +3808,14 @@ impl NativeHost {
             "commentType": detail.comment_type,
             "commentCount": detail.comment_count,
             "likeCount": detail.like_count,
+            "liked": detail.liked,
+            "forwardCount": detail.forward_count,
+            "following": detail.following,
+            "emotes": emotes,
+            "video": video,
+            "live": live,
+            "pgc": pgc,
+            "orig": orig,
         }))
     }
 

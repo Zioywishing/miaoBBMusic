@@ -5,6 +5,20 @@ use lim_ui_core::UiEngine;
 use std::collections::HashMap;
 
 #[derive(Default)]
+pub(crate) struct FocusedComment {
+    pub key: String,
+    pub target: Value,
+    pub root_rpid: u64,
+    pub target_rpid: u64,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub root: Option<Value>,
+    pub replies: Vec<Value>,
+    pub auto_reply: bool,
+    pub auto_reply_fired: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct Replies {
     pub target: Value,
     pub original: Value,
@@ -66,6 +80,7 @@ pub(crate) struct Discussion {
     pub panel: crate::tabs::Motion,
     pub closing: Option<Draft>,
     pub thread: Option<Replies>,
+    pub focused: Option<FocusedComment>,
     pub composer: Option<Value>,
     pub emotes: Emotes,
     pub grid: bool,
@@ -78,6 +93,8 @@ pub(crate) struct Discussion {
     pub last: Option<String>,
     epoch: u64,
     fetch: Option<AbortHandle>,
+    focus_epoch: u64,
+    focus_fetch: Option<AbortHandle>,
 }
 fn draft_key(target: &Value) -> String {
     format!(
@@ -92,6 +109,7 @@ impl Discussion {
             panel: crate::tabs::Motion::new(engine),
             closing: None,
             thread: None,
+            focused: None,
             composer: None,
             emotes: Emotes::default(),
             grid: false,
@@ -104,6 +122,8 @@ impl Discussion {
             last: None,
             epoch: 0,
             fetch: None,
+            focus_epoch: 0,
+            focus_fetch: None,
         }
     }
     pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
@@ -119,8 +139,16 @@ impl Discussion {
         }
         self.thread = None;
     }
+    pub fn clear_focus(&mut self) {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        if let Some(task) = self.focus_fetch.take() {
+            task.abort();
+        }
+        self.focused = None;
+    }
     pub fn leave(&mut self) {
         self.close_thread();
+        self.clear_focus();
         self.tabs.stop();
         self.panel.stop();
         self.closing = None;
@@ -174,6 +202,10 @@ fn update_row(item: &mut Value, payload: &Value, delete: bool) -> bool {
     }
     true
 }
+pub(super) fn patch_comments_like(page: &mut Value, payload: &Value) -> bool {
+    update_list(page, payload, false)
+}
+
 fn update_list(page: &mut Value, payload: &Value, delete: bool) -> bool {
     if !page.is_object() {
         return false;
@@ -232,6 +264,269 @@ fn has_continuation(data: &Value) -> bool {
     data["next"].as_u64().is_some_and(|v| v > 0) || !s(&data["nextOffset"]).is_empty()
 }
 impl App {
+    pub(super) fn patch_discussion_like(&mut self, payload: &Value) -> bool {
+        let mut changed = false;
+        if let Some(t) = self.discussion.thread.as_mut() {
+            changed |= update_row(&mut t.original, payload, false);
+            changed |= update_list(&mut t.page, payload, false);
+        }
+        if let Some(f) = self.discussion.focused.as_mut() {
+            if let Some(root) = f.root.as_mut() {
+                changed |= update_row(root, payload, false);
+            }
+            for reply in &mut f.replies {
+                changed |= update_row(reply, payload, false);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn active_comment_target(&self) -> Option<Value> {
+        let extra = &self.screen.page.extra;
+        let comments = &extra["comments"];
+        let p = &self.screen.route.params;
+        if !s(&comments["oidStr"]).is_empty() {
+            return Some(json!({
+                "oidStr": comments["oidStr"],
+                "replyType": comments["replyType"].as_u64().unwrap_or(1).max(1),
+            }));
+        }
+        match self.screen.route.name {
+            "detail" | "player" if extra["detail"].is_object() => Some(json!({
+                "videoId": extra["detail"]["bvid"],
+                "aid": extra["detail"]["aid"],
+            })),
+            "dynamic" => {
+                let art = &extra["article"];
+                let oid = if !s(&art["commentIdStr"]).is_empty() {
+                    s(&art["commentIdStr"])
+                } else if !s(&p["oidStr"]).is_empty() {
+                    s(&p["oidStr"])
+                } else if !s(&p["commentIdStr"]).is_empty() {
+                    s(&p["commentIdStr"])
+                } else if !s(&art["id"]).is_empty() {
+                    s(&art["id"])
+                } else {
+                    s(&p["dynamicId"])
+                };
+                if oid.is_empty() {
+                    return None;
+                }
+                let ty = art["commentType"]
+                    .as_u64()
+                    .filter(|&v| v > 0)
+                    .or_else(|| p["replyType"].as_u64().filter(|&v| v > 0))
+                    .or_else(|| p["commentType"].as_u64().filter(|&v| v > 0))
+                    .unwrap_or(17);
+                Some(json!({"oidStr": oid, "replyType": ty}))
+            }
+            "comments" => {
+                if !s(&p["oidStr"]).is_empty() {
+                    Some(json!({
+                        "oidStr": p["oidStr"],
+                        "replyType": p["replyType"].as_u64().unwrap_or(1).max(1),
+                    }))
+                } else if !s(&p["videoId"]).is_empty() || p["aid"].as_u64().is_some_and(|v| v > 0) {
+                    Some(json!({
+                        "videoId": p["videoId"],
+                        "aid": p["aid"],
+                    }))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn ensure_focus_comment(&mut self) {
+        if !matches!(
+            self.screen.route.name,
+            "detail" | "player" | "dynamic" | "comments"
+        ) {
+            return;
+        }
+        let p = &self.screen.route.params;
+        if p["watchFocusDismissed"] == true {
+            return;
+        }
+        let parse_u64 = |v: &Value| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .unwrap_or(0)
+        };
+        let target_rpid = parse_u64(&p["focusRpid"]);
+        let focus_root = parse_u64(&p["focusRootRpid"]);
+        let root_rpid = if focus_root > 0 {
+            focus_root
+        } else {
+            target_rpid
+        };
+        if root_rpid == 0 {
+            return;
+        }
+        let Some(target) = self.active_comment_target() else {
+            return;
+        };
+        let key = format!(
+            "{}:{}:{}:{}:{}",
+            self.screen.route.name,
+            target["oidStr"]
+                .as_str()
+                .or_else(|| target["videoId"].as_str())
+                .unwrap_or_default(),
+            target["replyType"].as_u64().unwrap_or(1),
+            root_rpid,
+            target_rpid,
+        );
+        if self
+            .discussion
+            .focused
+            .as_ref()
+            .is_some_and(|f| f.key == key && (f.loading || f.root.is_some() || f.error.is_some()))
+        {
+            return;
+        }
+        let auto_reply = p["autoReply"] == true;
+        if let Some(task) = self.discussion.focus_fetch.take() {
+            task.abort();
+        }
+        self.discussion.focus_epoch = self.discussion.focus_epoch.wrapping_add(1);
+        let epoch = self.discussion.focus_epoch;
+        self.discussion.focused = Some(FocusedComment {
+            key,
+            target: target.clone(),
+            root_rpid,
+            target_rpid,
+            loading: true,
+            error: None,
+            root: None,
+            replies: Vec::new(),
+            auto_reply,
+            auto_reply_fired: false,
+        });
+        let mut req = target;
+        req["root"] = json!(root_rpid);
+        req["page"] = json!(1);
+        req["pageSize"] = json!(20);
+        let (host, tx) = (self.host.clone(), self.tx.clone());
+        self.discussion.focus_fetch = Some(
+            self.runtime
+                .spawn(async move {
+                    let _ = tx.send(Event::FocusComment(
+                        epoch,
+                        catalog::video_replies(&host, req).await,
+                    ));
+                })
+                .abort_handle(),
+        );
+        self.invalidate();
+    }
+
+    pub(super) fn focus_comment_received(&mut self, id: u64, result: crate::model::Result<Value>) {
+        if id != self.discussion.focus_epoch {
+            return;
+        }
+        self.discussion.focus_fetch = None;
+        let Some(f) = self.discussion.focused.as_mut() else {
+            return;
+        };
+        f.loading = false;
+        let mut open_composer: Option<Value> = None;
+        match result {
+            Ok(data) => {
+                let root = data["root"].is_object().then(|| data["root"].clone());
+                let replies = data["items"].as_array().cloned().unwrap_or_default();
+                let target_rpid = f.target_rpid;
+                let root_rpid = f.root_rpid;
+                let target = f.target.clone();
+                if root.is_none() && replies.is_empty() {
+                    f.error = Some("原评论已被删除或不可见".into());
+                } else {
+                    f.root = root.clone();
+                    f.replies = replies.clone();
+                    f.error = None;
+                    // For a child reply inside a thread, open the inline thread
+                    // panel pre-seeded with the fetched root and replies so the
+                    // target reply is visible immediately.
+                    if target_rpid > 0 && target_rpid != root_rpid {
+                        let mut thread_target = target.clone();
+                        thread_target["root"] = json!(root_rpid);
+                        self.discussion.thread = Some(Replies {
+                            target: thread_target,
+                            original: root.clone().unwrap_or(Value::Null),
+                            page: data,
+                            error: None,
+                            loading: false,
+                        });
+                    }
+                    if f.auto_reply
+                        && !f.auto_reply_fired
+                        && self.auth["status"] == "authenticated"
+                        && self.discussion.composer.is_none()
+                    {
+                        f.auto_reply_fired = true;
+                        let matched = if target_rpid > 0 && target_rpid != root_rpid {
+                            replies
+                                .iter()
+                                .find(|r| r["rpid"].as_u64() == Some(target_rpid))
+                                .cloned()
+                        } else {
+                            root.clone()
+                        };
+                        let parent = if target_rpid > 0 {
+                            target_rpid
+                        } else {
+                            root_rpid
+                        };
+                        let mut payload = target;
+                        payload["root"] = json!(root_rpid);
+                        payload["parent"] = json!(parent);
+                        let (name, quote) = if let Some(item) = matched {
+                            let text = s(&item["message"]).replace(['\n', '\r'], " ");
+                            let q = if text.is_empty()
+                                && item["pictures"]
+                                    .as_array()
+                                    .is_some_and(|a| !a.is_empty())
+                            {
+                                "[图片]".into()
+                            } else {
+                                text
+                            };
+                            (s(&item["memberName"]).to_owned(), q)
+                        } else {
+                            (
+                                s(&self.screen.route.params["focusActor"]).to_owned(),
+                                s(&self.screen.route.params["focusExcerpt"]).to_owned(),
+                            )
+                        };
+                        open_composer = Some(json!({
+                            "name": name,
+                            "quote": quote,
+                            "payload": payload,
+                        }));
+                    }
+                }
+            }
+            Err(e) => {
+                let lowered = e.to_lowercase();
+                let missing = ["12006", "-404", "12022", "没有该评论", "不存在", "已删除"]
+                    .iter()
+                    .any(|k| lowered.contains(k));
+                f.error = Some(if missing {
+                    "原评论已被删除或不可见".into()
+                } else {
+                    e
+                });
+            }
+        }
+        if let Some(target) = open_composer {
+            self.begin_comment(target);
+        } else {
+            self.invalidate();
+        }
+    }
+
     // Inspect the actual mounted scroll lane. Its maximum already accounts for
     // a pinned header, composer, bottom inset and partially visible rows.
     pub(super) fn page_discussion(&mut self) {
@@ -242,7 +537,10 @@ impl App {
             || self.discussion.sending
             || self.mutation.is_some()
             || self.previous.is_some()
-            || !matches!(self.screen.route.name, "detail" | "player")
+            || !matches!(
+                self.screen.route.name,
+                "detail" | "player" | "dynamic" | "comments"
+            )
             || self.fullscreen()
         {
             return;
@@ -263,17 +561,34 @@ impl App {
             }
             return;
         }
-        if self.extras.is_some()
-            || !(near_end("watch-side-comments") || near_end("watch-mobile-comments"))
-        {
+        if self.screen.route.name == "comments" {
+            if !self.fetching
+                && !self.appending
+                && self.screen.page.next.is_some()
+                && near_end("comments-list")
+            {
+                self.append();
+            }
+            return;
+        }
+        let comment_lane_near = near_end("watch-side-comments")
+            || near_end("watch-mobile-comments")
+            || near_end("dynamic-side-comments")
+            || near_end("dynamic-mobile-comments");
+        if self.extras.is_some() || !comment_lane_near {
             return;
         }
         let extra = &self.screen.page.extra;
         let data = &extra["comments"];
+        let has_host = if self.screen.route.name == "dynamic" {
+            extra["article"].is_object()
+        } else {
+            !extra["detail"].is_null()
+        };
         if data["isEnd"] != false
             || extra["commentsMoreError"].is_string()
             || extra["commentsError"].is_string()
-            || extra["detail"].is_null()
+            || !has_host
             || (extra["commentSort"] == "time")
                 != (self.screen.route.params["commentSort"] == "time")
             || !has_continuation(data)
@@ -534,6 +849,7 @@ impl App {
         }
         let page = &mut self.screen.edit().extra["comments"];
         let thread = &mut self.discussion.thread;
+        let focused = &mut self.discussion.focused;
         if method == "comments.post" {
             if let Some(posted) = self
                 .discussion
@@ -548,6 +864,21 @@ impl App {
                     }
                 } else {
                     update_parent(page, root, &posted, false);
+                    if let Some(f) = focused
+                        && f.root_rpid == root.as_u64().unwrap_or(0)
+                    {
+                        if let Some(f_root) = f.root.as_mut() {
+                            bump(&mut f_root["replyCount"], true);
+                            if let Some(items) = f_root["repliesPreview"].as_array_mut() {
+                                items.retain(|item| item["rpid"] != posted["rpid"]);
+                                items.insert(0, posted.clone());
+                                items.truncate(2);
+                            }
+                        }
+                        if !f.replies.iter().any(|v| v["rpid"] == posted["rpid"]) {
+                            f.replies.insert(0, posted.clone());
+                        }
+                    }
                     if let Some(t) = thread
                         && &t.target["root"] == root
                         && !insert_comment(&mut t.page, posted)
@@ -560,6 +891,29 @@ impl App {
         } else {
             let delete = method == "comments.delete";
             let mut updated = update_list(page, payload, delete);
+            if let Some(f) = focused {
+                if let Some(f_root) = f.root.as_mut()
+                    && update_row(f_root, payload, delete)
+                {
+                    if delete {
+                        f.root = None;
+                        f.error = Some("原评论已删除".into());
+                    }
+                    updated = true;
+                }
+                let before_len = f.replies.len();
+                for row in &mut f.replies {
+                    updated |= update_row(row, payload, delete);
+                }
+                if delete {
+                    f.replies.retain(Value::is_object);
+                    if f.replies.len() != before_len
+                        && let Some(f_root) = f.root.as_mut()
+                    {
+                        bump(&mut f_root["replyCount"], false);
+                    }
+                }
+            }
             if let Some(t) = thread {
                 if delete && t.target["root"] == payload["rpid"] {
                     self.thread_back();
@@ -656,6 +1010,17 @@ impl App {
             "watch.erase" => {
                 self.key(engine, Key::Backspace);
                 self.sync_native_programmatic_edit();
+            }
+            "watch.retryFocus" => {
+                self.discussion.clear_focus();
+                self.ensure_focus_comment();
+            }
+            "watch.dismissFocus" => {
+                self.discussion.clear_focus();
+                merge(
+                    &mut self.screen.route.params,
+                    json!({"watchFocusDismissed": true}),
+                );
             }
             "watch.send" => self.send_comment(),
             _ => return,

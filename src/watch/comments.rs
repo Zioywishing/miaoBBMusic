@@ -396,11 +396,35 @@ impl Watch<'_> {
                         ui.rect(pad, dy, inner, 1., 0., p.line);
                         dy += 5.;
                     }
+                    let target_rpid = ui
+                        .discussion
+                        .and_then(|d| d.focused.as_ref())
+                        .filter(|f| f.target_rpid > 0 && f.target_rpid != f.root_rpid)
+                        .map(|f| f.target_rpid);
                     for r in items {
-                        if n(&r["rpid"]) == root_id {
+                        let rid = n(&r["rpid"]);
+                        if rid == root_id {
                             continue;
                         }
-                        dy = self.comment(ui, pad, dy, inner, r, root_id, band);
+                        let highlighted = target_rpid == Some(rid);
+                        let row_start = dy;
+                        dy = self.comment(
+                            ui,
+                            if highlighted { pad + 8. } else { pad },
+                            dy,
+                            if highlighted { inner - 8. } else { inner },
+                            r,
+                            root_id,
+                            band,
+                        );
+                        if highlighted && band.visible(ui, row_start, dy - row_start) {
+                            let color = if p.dark {
+                                p.accent
+                            } else {
+                                Color::from_rgb(189, 51, 93)
+                            };
+                            ui.rect(pad, row_start + 12., 3., (dy - row_start - 20.).max(16.), 1.5, color);
+                        }
                         if band.visible(ui, dy, 1.) {
                             ui.rect(pad + 44., dy, inner - 44., 0.7, 0., p.line);
                         }
@@ -438,4 +462,161 @@ impl Watch<'_> {
             }
         });
     }
+}
+
+/// Shared comment sort header used by dynamic detail and standalone comments pages.
+fn comment_sort_header(ui: &mut Ui<'_>, watch: &Watch<'_>, x: f32, y: f32, w: f32, pad: f32) -> f32 {
+    let p = ui.p;
+    let total = watch.total();
+    let heading = if total > 0 {
+        format!("评论  {}", count(total, true))
+    } else {
+        "评论".into()
+    };
+    let h = 52.;
+    ui.rect(x, y, w, h, 0., p.surface);
+    label(ui, &heading, x + pad, y, (w - 2. * pad - 72.).max(1.), h, 16., true, p.ink);
+    if !watch.loading {
+        let is_comments_route = ui.route.name == "comments";
+        let time = ui.route.params["commentSort"] == "time" || ui.route.params["sort"] == "time";
+        let right = x + w - pad;
+        label(
+            ui,
+            if time { "最新" } else { "最热" },
+            right - 44.,
+            y,
+            30.,
+            h,
+            13.,
+            false,
+            p.secondary,
+        );
+        ui.icon("down", right - 15., y + 19., 14., p.secondary);
+        let options = [("hot", "最热"), ("time", "最新")]
+            .iter()
+            .map(|&(key, name)| {
+                let action = if is_comments_route {
+                    let mut next = ui.route.params.clone();
+                    if let Some(map) = next.as_object_mut() {
+                        map.insert("sort".into(), json!(key));
+                        map.insert("commentSort".into(), json!(key));
+                        map.remove("next");
+                        map.remove("offset");
+                        map.remove("page");
+                    }
+                    Action::Replace(Route::new("comments", next))
+                } else {
+                    local(json!({"commentSort":key,"commentOffset":null,"commentNext":null}))
+                };
+                Button::new(name, action).active(time == (key == "time"))
+            })
+            .collect();
+        ui.hit(right - 56., y, 64., h, Action::Menu(options));
+    }
+    ui.rect(x, y + h - 0.75, w, 0.75, 0., p.line);
+    h
+}
+
+/// Full-height standalone / right-rail discussion panel (comments + inline reply
+/// thread + unified emoji composer) shared by dynamic detail and comments pages.
+pub(crate) fn render_discussion_rail(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad: f32,
+    bottom: f32,
+    lane_id: &'static str,
+) {
+    let watch = Watch::new_discussion(ui, page);
+    let p = ui.p;
+    let room = (h - bottom).max(1.);
+    if ui.discussion.is_some_and(|v| v.thread.is_some()) {
+        watch.thread_panel(ui, x, y, w, room, pad, bottom);
+        return;
+    }
+    let closed = s(&watch.extra["commentsError"]).contains("关闭评论区")
+        || s(&watch.extra["commentsError"]).contains("评论区已不存在");
+    let compose = !closed && room > 168.;
+    let foot = if compose { 64. } else { 0. };
+    ui.rect(x, y, w, room + bottom, 0., p.surface);
+    let header_h = comment_sort_header(ui, &watch, x, y, w, pad);
+    let inner = (w - 2. * pad).max(1.);
+    let list_h = (room - header_h - foot).max(1.);
+    ui.scroll(lane_id, x, y + header_h, w, list_h, |ui| {
+        let end = watch.comment_list(ui, pad, 0., inner);
+        end + 24.
+    });
+    if compose {
+        let cy = y + room - foot;
+        ui.rect(x, cy, w, foot + bottom, 0., p.surface);
+        if watch.loading {
+            watch.composer_placeholder(ui, x + pad, cy + 8., inner, pad);
+        } else {
+            watch.composer(ui, x + pad, cy + 8., inner, pad);
+        }
+    }
+}
+
+/// Inline discussion section rendered inside a parent vertical scroll lane
+/// (e.g., narrow/phone dynamic detail page). Returns the total height consumed.
+pub(crate) fn render_discussion_inline(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    pad: f32,
+) -> f32 {
+    let watch = Watch::new_discussion(ui, page);
+    let inner = (w - 2. * pad).max(1.);
+    let header_h = comment_sort_header(ui, &watch, x, y, w, pad);
+    let body_start = y + header_h;
+    // Background fill is handled by the caller's continuous surface card/sheet,
+    // and we paint a subtle surface strip behind comments so narrow dynamic matches watch.
+    let end = watch.comment_list(ui, x + pad, body_start, inner);
+    (end - y).max(header_h) + 24.
+}
+
+/// Fixed bottom composer bar paired with `render_discussion_inline`.
+pub(crate) fn render_discussion_composer(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    pad: f32,
+    bottom: f32,
+) {
+    let watch = Watch::new_discussion(ui, page);
+    let closed = s(&watch.extra["commentsError"]).contains("关闭评论区")
+        || s(&watch.extra["commentsError"]).contains("评论区已不存在");
+    if closed {
+        return;
+    }
+    let foot = 64.;
+    let inner = (w - 2. * pad).max(1.);
+    ui.rect(x, y, w, foot + bottom, 0., ui.p.surface);
+    if watch.loading {
+        watch.composer_placeholder(ui, x + pad, y + 8., inner, pad);
+    } else {
+        watch.composer(ui, x + pad, y + 8., inner, pad);
+    }
+}
+
+/// Inline reply thread panel overlay paired with `render_discussion_inline`.
+pub(crate) fn render_discussion_thread(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad: f32,
+    bottom: f32,
+) {
+    let watch = Watch::new_discussion(ui, page);
+    watch.thread_panel(ui, x, y, w, (h - bottom).max(1.), pad, bottom);
 }

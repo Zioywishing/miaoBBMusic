@@ -107,6 +107,9 @@ fn safe_props(v: &Value) -> Value {
         "extension",
         "method",
         "settingsSection",
+        "autoReply",
+        "liked",
+        "like",
     ];
     if !v.is_object() {
         return match v {

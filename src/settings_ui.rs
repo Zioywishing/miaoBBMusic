@@ -3080,6 +3080,7 @@ mod tests {
             auth,
             loading,
             pending: false,
+            appending: false,
             draft: "",
             position_ms: 0,
             editing: false,

@@ -1,6 +1,7 @@
 //! Native counterparts of favorites, watch later, history, messages and downloads.
 //! Layout uses the viewport for CSS media queries and the parent content box
 //! for grid tracks. The host owns requests, route changes and pending actions.
+use crate::image_view::{ImageRole, ImageSpec};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
@@ -814,7 +815,7 @@ fn gate(
 
 fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: f32) -> f32 {
     if page.next.is_some() {
-        if ui.pending {
+        if ui.appending {
             let label = "加载更多…";
             let tw = ui.measure(label, 12., false);
             let total = 16. + 8. + tw;
@@ -2217,7 +2218,10 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                 if row.image.is_empty() {
                     ui.icon("favorites", 20., y + 18., 22., ui.p.muted);
                 } else {
-                    ui.image(row.image, 10., y + 10., 40., 40., 10.);
+                    ui.image_view(
+                        ImageSpec::new(row.image, ImageRole::Thumbnail, 10., y + 10., 40., 40., 10.)
+                            .with_backdrop(ui.p.soft),
+                    );
                 }
                 ui.text(
                     row.title,
@@ -4604,6 +4608,17 @@ fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
 
 const MESSAGE_NOTICE: &str = "暂不支持站内查看该类型内容的原评论，可点击头像查看对方空间";
 
+fn dynamic_message_id(target: &Value) -> &str {
+    let explicit = s(&target["dynamicId"]);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if n(&target["replyType"]) == 17 || s(&target["oidStr"]).len() >= 17 {
+        return s(&target["oidStr"]);
+    }
+    ""
+}
+
 fn message_target(item: &Value, row: Row<'_>) -> Action {
     let target = &item["target"];
     if target.is_null() {
@@ -4616,25 +4631,47 @@ fn message_target(item: &Value, row: Row<'_>) -> Action {
             .cloned()
             .unwrap_or_else(|| Route::new("detail", json!({"videoId":target["bvid"]})));
         route.params["tab"] = json!("comments");
-        route.params["focusRpid"] = target["rpid"].clone();
-        route.params["focusRootRpid"] = target["rootRpid"].clone();
+        route.params["watchSide"] = json!("comments");
+        route.params["watchMobile"] = json!("comments");
+        if n(&target["rpid"]) > 0 {
+            route.params["focusRpid"] = target["rpid"].clone();
+        }
+        if n(&target["rootRpid"]) > 0 {
+            route.params["focusRootRpid"] = target["rootRpid"].clone();
+        }
         return Action::Go(route);
     }
-    if target["kind"] == "dynamic"
-        && n(&target["oidStr"]) > 0
-        && matches!(n(&target["replyType"]), 11 | 17)
-    {
-        return button(row.buttons, "查看对话").map_or_else(
-            || {
-                Action::Go(Route::new(
-                    "comments",
-                    json!({
-                        "replyType":target["replyType"],"oidStr":target["oidStr"]
-                    }),
-                ))
-            },
-            |btn| btn.action.clone(),
-        );
+    if target["kind"] == "dynamic" {
+        let dyn_id = dynamic_message_id(target);
+        if !dyn_id.is_empty() {
+            let mut params = json!({"dynamicId": dyn_id});
+            if !s(&target["oidStr"]).is_empty() {
+                params["oidStr"] = target["oidStr"].clone();
+            }
+            if n(&target["replyType"]) > 0 {
+                params["replyType"] = target["replyType"].clone();
+            }
+            if n(&target["rpid"]) > 0 {
+                params["focusRpid"] = target["rpid"].clone();
+            }
+            if n(&target["rootRpid"]) > 0 {
+                params["focusRootRpid"] = target["rootRpid"].clone();
+            }
+            return Action::Go(Route::new("dynamic", params));
+        }
+        if n(&target["oidStr"]) > 0 && matches!(n(&target["replyType"]), 11 | 17) {
+            let mut params = json!({
+                "replyType": target["replyType"],
+                "oidStr": target["oidStr"],
+            });
+            if n(&target["rpid"]) > 0 {
+                params["focusRpid"] = target["rpid"].clone();
+            }
+            if n(&target["rootRpid"]) > 0 {
+                params["focusRootRpid"] = target["rootRpid"].clone();
+            }
+            return Action::Go(Route::new("comments", params));
+        }
     }
     param("messageNotice", "unsupported")
 }
@@ -4816,9 +4853,8 @@ impl<'a> Message<'a> {
     fn draw(&self, ui: &mut Ui<'_>, b: Strip) {
         let row = self.row;
         let actor = action(row.buttons, "个人空间");
-        let thread = action(row.buttons, "查看对话");
         let target = message_target(self.item, row);
-        b.hit(ui, self.h, target);
+        b.hit(ui, self.h, target.clone());
         let body = Strip {
             y: b.y + self.pad,
             ..self.body
@@ -4839,8 +4875,18 @@ impl<'a> Message<'a> {
             avatar.hit(ui, side, actor);
             if self.thumb {
                 let t = b.at(b.w - px - 72., self.pad + 24., 72.);
-                t.fill(ui, 42., 10., ui.p.soft);
-                ui.image(cover(&self.item["target"]), t.x, t.y, 72., 42., 10.);
+                ui.image_view(
+                    ImageSpec::new(
+                        cover(&self.item["target"]),
+                        ImageRole::Thumbnail,
+                        t.x,
+                        t.y,
+                        72.,
+                        42.,
+                        10.,
+                    )
+                    .with_backdrop(ui.p.soft),
+                );
                 t.edge(ui, 42., 10., inner_color(ui));
                 t.hit(ui, 42., row.open.clone());
             }
@@ -4869,13 +4915,8 @@ impl<'a> Message<'a> {
             at.at(0., 5., 2.).fill(ui, h - 10., 1., ui.p.strong);
             at.at(dp(13.2), dp(7.2), at.w - 2. * dp(11.2) - 2.)
                 .draw(ui, p);
-            at.hit(ui, h, thread);
+            at.hit(ui, h, target);
             y += dp(6.4) + h;
-        }
-        if self.item["target"]["kind"] == "dynamic" && !self.thumb {
-            // The row opens the conversation. The heading keeps the host's
-            // parent-dynamic navigation available when there is no thumbnail.
-            body.hit(ui, self.name.height(), row.open.clone());
         }
         if let Some(btn) = self.like {
             let pad = dp(if self.touch { 8.8 } else { 5.6 });
@@ -6188,8 +6229,29 @@ mod tests {
         };
         assert_eq!(target.name, "detail");
         assert_eq!(target.params["tab"], "comments");
+        assert_eq!(target.params["watchSide"], "comments");
+        assert_eq!(target.params["watchMobile"], "comments");
         assert_eq!(target.params["focusRpid"], 9007199254740993u64);
         assert_eq!(target.params["focusRootRpid"], 42);
+
+        // Draw dynamic (replyType 11) separates dynamicId from album oidStr.
+        let draw_item = json!({"target":{
+            "kind":"dynamic",
+            "dynamicId":"9876543210123456789",
+            "oidStr":"123456",
+            "replyType":11,
+            "rpid":8001,
+            "rootRpid":8000
+        }});
+        let Action::Go(dyn_target) = message_target(&draw_item, row) else {
+            panic!()
+        };
+        assert_eq!(dyn_target.name, "dynamic");
+        assert_eq!(dyn_target.params["dynamicId"], "9876543210123456789");
+        assert_eq!(dyn_target.params["oidStr"], "123456");
+        assert_eq!(dyn_target.params["replyType"], 11);
+        assert_eq!(dyn_target.params["focusRpid"], 8001);
+        assert_eq!(dyn_target.params["focusRootRpid"], 8000);
     }
 
     #[test]
@@ -6251,6 +6313,7 @@ mod tests {
             auth,
             loading,
             pending: false,
+            appending: false,
             draft: "",
             position_ms: 0,
             editing: false,

@@ -1599,6 +1599,7 @@ mod tests {
                 auth: &auth,
                 loading: false,
                 pending: false,
+                appending: false,
                 draft: "",
                 position_ms: 0,
                 editing: false,

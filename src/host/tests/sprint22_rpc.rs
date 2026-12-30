@@ -470,6 +470,7 @@ impl SourceAdapter for Sprint22MockSource {
                     bvid: None,
                     aid: None,
                     oid_str: Some("9876543210123456789".into()),
+                    dynamic_id: Some("9876543210123456789".into()),
                     reply_type: Some(17),
                     rpid: Some(5502),
                     root_rpid: Some(5501),

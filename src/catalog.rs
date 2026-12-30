@@ -57,7 +57,7 @@ pub(crate) async fn video_replies(host: &Host, payload: Value) -> Result<Value> 
 }
 mod groups;
 mod social;
-pub(crate) use social::following_portal;
+pub(crate) use social::{apply_dynamic_supplement, dynamic_supplement, following_portal};
 #[cfg(test)]
 mod tests;
 mod video;

@@ -240,12 +240,17 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
 async fn message_links_preserve_root_and_full_width_dynamic_id() {
     let (_dir, host) = fixture().await;
     let p = view(&host, "messages", Value::Null).await;
-    let Action::Input { submit, .. } = button(&p, "回复") else {
-        panic!()
+    let Action::Go(reply_route) = button(&p, "回复") else {
+        panic!("expected direct navigation on reply button")
     };
-    assert!(
-        matches!(&**submit,Action::Run("comments.post",v) if v["root"]==900002 && v["parent"]==900003 && v["oidStr"]=="100001")
-    );
+    assert_eq!(reply_route.name, "detail");
+    assert_eq!(reply_route.params["videoId"], "BV1FIXTURE001");
+    assert_eq!(reply_route.params["tab"], "comments");
+    assert_eq!(reply_route.params["watchSide"], "comments");
+    assert_eq!(reply_route.params["watchMobile"], "comments");
+    assert_eq!(reply_route.params["focusRootRpid"], 900002);
+    assert_eq!(reply_route.params["focusRpid"], 900003);
+    assert_eq!(reply_route.params["autoReply"], true);
     execute(&host, button(&p, "点赞")).await;
     let likes = view(&host, "messages", json!({"tab":"like"})).await;
     assert!(rows(&likes).any(|(_,a)|matches!(a,Action::Go(r) if r.name=="dynamic" && r.params["dynamicId"]=="9876543210123456789")));

@@ -6,7 +6,11 @@ mod rail;
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
-pub(crate) use editor::comment_editor;
+pub(crate) use comments::{
+    render_discussion_composer, render_discussion_inline, render_discussion_rail,
+    render_discussion_thread,
+};
+pub(crate) use editor::{comment_editor, inline_send_editor};
 pub(crate) use rail::Rail;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -187,6 +191,7 @@ struct Watch<'a> {
     tracks: TrackPanel<'a>,
     detail: &'a Value,
     extra: &'a Value,
+    fallback_target: Value,
     hero: Option<&'a Card>,
     loading: bool,
     playing: bool,
@@ -228,6 +233,7 @@ impl<'a> Watch<'a> {
             tracks,
             detail,
             extra,
+            fallback_target: Value::Null,
             hero,
             loading,
             playing,
@@ -245,6 +251,57 @@ impl<'a> Watch<'a> {
         }
     }
 
+    fn new_discussion(ui: &Ui<'_>, page: &'a Page) -> Self {
+        let extra = &page.extra;
+        let art = &extra["article"];
+        let p = &ui.route.params;
+        let oid = [
+            s(&extra["comments"]["oidStr"]),
+            s(&art["commentIdStr"]),
+            s(&p["oidStr"]),
+            s(&p["commentIdStr"]),
+            s(&art["id"]),
+            s(&p["dynamicId"]),
+        ]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+        let reply_type = n(&extra["comments"]["replyType"])
+            .max(n(&art["commentType"]))
+            .max(n(&p["replyType"]))
+            .max(n(&p["commentType"]));
+        let fallback_target = if !oid.is_empty() {
+            json!({
+                "oidStr": oid,
+                "replyType": if reply_type > 0 { reply_type } else { 17 },
+            })
+        } else if !s(&p["videoId"]).is_empty() || n(&p["aid"]) > 0 {
+            json!({"videoId": p["videoId"], "aid": p["aid"]})
+        } else {
+            Value::Null
+        };
+        let loading = !extra["comments"].is_object()
+            && s(&extra["commentsError"]).is_empty()
+            && (ui.loading || (ui.route.name == "dynamic" && extra["supplemented"] != true));
+        Self {
+            blocks: &page.blocks,
+            tracks: TrackPanel::default(),
+            detail: &Value::Null,
+            extra,
+            fallback_target,
+            hero: None,
+            loading,
+            playing: false,
+            comments: true,
+            related: false,
+            subtitles: false,
+            chapters: &[],
+            parts: &[],
+            sections: &[],
+            season: false,
+        }
+    }
+
     fn queue(&self) -> bool {
         self.parts.len() > 1
             || self.season
@@ -255,7 +312,14 @@ impl<'a> Watch<'a> {
     fn total(&self) -> u64 {
         self.extra["comments"]["total"]
             .as_u64()
-            .unwrap_or_else(|| n(&self.detail["stats"]["reply"]))
+            .unwrap_or_else(|| {
+                let video_reply = n(&self.detail["stats"]["reply"]);
+                if video_reply > 0 {
+                    video_reply
+                } else {
+                    n(&self.extra["article"]["commentCount"])
+                }
+            })
     }
 
     fn disabled(&self) -> bool {
@@ -4269,8 +4333,10 @@ impl Watch<'_> {
         let page = &self.extra["comments"];
         if !s(&page["oidStr"]).is_empty() {
             json!({"oidStr":page["oidStr"],"replyType":n(&page["replyType"]).max(1)})
-        } else {
+        } else if self.detail.is_object() {
             json!({"videoId":self.detail["bvid"],"aid":self.detail["aid"]})
+        } else {
+            self.fallback_target.clone()
         }
     }
 
@@ -4279,7 +4345,8 @@ impl Watch<'_> {
         let data = &self.extra["comments"];
         let params = &ui.route.params;
         let switching_sort = self.extra["commentSort"].is_string()
-            && (self.extra["commentSort"] == "time") != (params["commentSort"] == "time");
+            && (self.extra["commentSort"] == "time")
+                != (params["commentSort"] == "time" || params["sort"] == "time");
         let error = s(&self.extra["commentsError"]);
         let terminal =
             !switching_sort && (error.contains("关闭评论区") || error.contains("评论区已不存在"));
@@ -4348,7 +4415,13 @@ impl Watch<'_> {
             seen.clear();
             let mut y = y;
             if focus > 0 && params["watchFocusDismissed"] != true {
-                let located = items().find(|item| n(&item["rpid"]) == focus);
+                let focused_state = ui.discussion.and_then(|d| d.focused.as_ref());
+                let located = focused_state
+                    .and_then(|f| f.root.as_ref())
+                    .filter(|item| n(&item["rpid"]) == focus || n(&item["rpid"]) > 0)
+                    .or_else(|| items().find(|item| n(&item["rpid"]) == focus));
+                let focus_loading = focused_state.is_some_and(|f| f.loading) && located.is_none();
+                let focus_error = focused_state.and_then(|f| f.error.as_deref());
                 let top = y;
                 // Only pointer type affects .located-close-btn. Its width
                 // remains 1.75rem on a narrow desktop window.
@@ -4404,13 +4477,37 @@ impl Watch<'_> {
                         cy,
                         close,
                         close,
-                        local(json!({"watchFocusDismissed":true})),
+                        Action::Run("watch.dismissFocus", Value::Null),
                     );
                 }
                 y += height + 4.;
                 if let Some(item) = located {
                     y = self.comment(ui, x + 14.6, y, w - 29.2, item, 0, band);
+                    seen.insert(n(&item["rpid"]));
                     seen.insert(focus);
+                } else if focus_loading {
+                    y = comment_skeleton_rows(ui, x + 14.6, y, (w - 29.2).max(1.), 1);
+                } else if let Some(err) = focus_error {
+                    let missing = err.contains("删除") || err.contains("不可见");
+                    if band.visible(ui, y, 44.) {
+                        ui.center(
+                            err,
+                            x + 14.,
+                            y,
+                            w - if missing { 28. } else { 92. },
+                            44.,
+                            13.,
+                            false,
+                            p.muted,
+                        );
+                        if !missing {
+                            let bw = 64.;
+                            let bx = x + w - bw - 12.;
+                            pill(ui, bx, y + 6., bw, 32., "重试", 12.5, true);
+                            ui.hit(bx, y, bw, 44., Action::Run("watch.retryFocus", Value::Null));
+                        }
+                    }
+                    y += 44.;
                 } else {
                     if band.visible(ui, y, 40.) {
                         let mut target = self.comment_target();
@@ -4770,6 +4867,7 @@ mod tests {
                 auth: &auth,
                 loading: false,
                 pending: false,
+                appending: false,
                 position_ms: 0,
                 draft: "",
                 editing: false,
@@ -5063,6 +5161,7 @@ mod tests {
                 auth: &auth,
                 loading,
                 pending: false,
+                appending: false,
                 position_ms: 0,
                 draft: "",
                 editing: false,
@@ -5102,6 +5201,7 @@ mod tests {
             auth: &auth,
             loading: true,
             pending: false,
+            appending: false,
             position_ms: 0,
             draft: "",
             editing: false,

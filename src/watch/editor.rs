@@ -486,3 +486,60 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
         panel(ui, left, y + body, w, grid);
     }
 }
+
+/// Lightweight bottom keyboard-anchored inline text composer used for live chat
+/// and video danmaku sending on narrow/touch viewports so sending a message
+/// never covers the video with a centered modal dialog.
+pub(crate) fn inline_send_editor(ui: &mut Ui<'_>, placeholder: &'static str) {
+    let p = ui.p;
+    let safe_area = crate::components::window(ui, false);
+    let safe = ui.h - safe_area.bottom;
+    let ime = ui.settings["imeHeight"].as_f64().unwrap_or_default() as f32;
+    let reserve = ime.max(safe);
+    let pad = 16.;
+    let left = safe_area.left + pad;
+    let w = (safe_area.width() - 2. * pad).max(1.);
+    let body = 62.;
+    let height = body + reserve;
+    let y = (ui.h - height).max(safe_area.top);
+    ui.rect(0., y, ui.w, height, 0., p.surface);
+    ui.rect(0., y, ui.w, 0.8, 0., p.line);
+    ui.hit(0., y, ui.w, height, Action::None);
+    let send_w = 68.;
+    let gap = 10.;
+    let field_w = (w - send_w - gap).max(1.);
+    let fy = y + 9.;
+    let fh = 44.;
+    ui.rect(left, fy, field_w, fh, 22., p.soft);
+    ui.border(left, fy, field_w, fh, 22., p.line);
+    ui.hit(left, fy, field_w, fh, action("ui.focus"));
+    ui.field(
+        left + 16.,
+        fy,
+        (field_w - 32.).max(1.),
+        fh,
+        placeholder,
+        15.,
+    );
+    let send = !ui.draft.trim().is_empty();
+    let sx = left + field_w + gap;
+    crate::components::pill(
+        ui,
+        Rect::from_xywh(sx, fy + 4., send_w, 36.),
+        if send { p.cta } else { p.strong },
+        None,
+    );
+    ui.center(
+        "发送",
+        sx,
+        fy + 4.,
+        send_w,
+        36.,
+        14.,
+        true,
+        if send { p.on_cta } else { p.muted },
+    );
+    if send {
+        ui.hit(sx, fy, send_w, fh, action("ui.submit"));
+    }
+}
