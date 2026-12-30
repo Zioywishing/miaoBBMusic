@@ -5,22 +5,14 @@ import type { CommunityIntent } from '../../contracts/controls';
 export function createDisclosures() {
   const expanded = signal<ReadonlyMap<string, boolean>>(new Map());
   const bio = signal<boolean | undefined>(undefined);
-  const description = signal<boolean | undefined>(undefined);
-  const bottom = signal<boolean | undefined>(undefined);
   const photo = signal<number | undefined>(undefined);
   function apply(e: CommunityIntent) {
     switch (e.kind) {
       case 'expandPost':
         expanded(new Map(expanded()).set(e.id, e.open));
         break;
-      case 'description':
-        description(e.open);
-        break;
       case 'bio':
         bio(e.open);
-        break;
-      case 'chatBottom':
-        bottom(e.open);
         break;
       case 'photo':
         photo(e.index);
@@ -31,8 +23,6 @@ export function createDisclosures() {
     apply,
     view: computed(() => ({
       _bio: bio(),
-      _description: description(),
-      _chatBottom: bottom(),
       index: photo(),
       ...Object.fromEntries(Array.from(expanded(), ([id, value]) => ['_expanded_' + id, value])),
     })),

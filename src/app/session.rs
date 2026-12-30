@@ -250,6 +250,7 @@ impl App {
         self.settings = values;
         self.scene.preferences.clone_from(display);
         self.scene.composition.invalidate();
+        self.scene.discussion_plan.invalidate();
         self.tracks.apply_display(display);
         if self.screen.page.extra["settings"].is_object() {
             self.screen.edit().extra["settings"] = self.settings.clone();

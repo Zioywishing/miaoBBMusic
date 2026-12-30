@@ -42,7 +42,7 @@ pub(crate) enum EditorPlacement {
 #[derive(Debug)]
 pub(crate) struct Sheet {
     pub node: NodeId,
-    pub gallery: bool,
+    pub photo: Option<crate::social_ui::PhotoControls>,
     pub interactive: bool,
     pub scrim: bool,
     pub title: String,
@@ -508,9 +508,24 @@ impl Script {
                 {
                     return Err(Exception::throw_message(ctx, "sheet scope mismatch"));
                 }
+                let photo = item
+                    .get::<_, Option<Object>>("photo")?
+                    .map(|obj| -> rquickjs::Result<_> {
+                        let data = ctx
+                            .json_stringify(obj)?
+                            .ok_or(rquickjs::Error::Unknown)?
+                            .to_string()?;
+                        serde_json::from_str::<crate::social_ui::PhotoControls>(&data).map_err(
+                            |e| Exception::throw_message(ctx, &format!("image controls: {e}")),
+                        )
+                    })
+                    .transpose()?;
+                if photo.is_some() != (widget == "lightbox") {
+                    return Err(Exception::throw_message(ctx, "incorrect gallery binding"));
+                }
                 sheets.push(Sheet {
                     node,
-                    gallery: widget == "lightbox",
+                    photo,
                     interactive,
                     scrim: item.get("scrim")?,
                     title: item.get("title")?,
@@ -724,7 +739,7 @@ mod tests {
         assert_eq!(engine.children(lease)?, &[child]);
         assert!(nested.sheets[0].scrim && !nested.sheets[0].interactive);
         let bound = &nested.sheets[1];
-        assert!(bound.interactive && bound.gallery && !bound.scrim);
+        assert!(bound.interactive && bound.photo.is_some() && !bound.scrim);
         parent["phase"] = json!("current");
         photo["phase"] = json!("leave");
         state["sheets"] = json!([parent, photo]);

@@ -190,8 +190,6 @@ struct Controls {
     feed_title: String,
     feed_hint: String,
     live_hint: String,
-    chat_hint: String,
-    chat_enabled: bool,
     user: Destination,
     all: AllUsers,
     group: Destination,
@@ -1343,6 +1341,40 @@ impl<'a> Photo<'a> {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct PhotoControls {
+    size: f32,
+    arrows: bool,
+    loading: String,
+    missing: String,
+    retry: String,
+    links: Vec<PhotoLink>,
+    steps: Vec<PhotoStep>,
+}
+#[derive(Debug, Deserialize)]
+struct PhotoLink {
+    target: PhotoTarget,
+    label: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PhotoTarget {
+    Original,
+    Post,
+}
+#[derive(Debug, Deserialize)]
+struct PhotoStep {
+    direction: PhotoDirection,
+    label: String,
+    icon: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PhotoDirection {
+    Previous,
+    Next,
+}
+
 struct Lightbox<'a> {
     photos: Vec<Photo<'a>>,
     index: usize,
@@ -1404,24 +1436,22 @@ impl<'a> Lightbox<'a> {
             "originalUrl":photo.original}),
         )
     }
-    fn links(&self) -> Vec<Button> {
+    fn links(&self, spec: &PhotoControls) -> Vec<Button> {
         let photo = self.current();
-        let mut links = Vec::new();
-        if let Some(url) = [photo.original, photo.url]
-            .into_iter()
-            .find(|s| public_link(s).is_some())
-        {
-            links.push(copy_link("复制原图链接", url));
-        }
-        // NativeHost normally supplies only a loopback resource. A dynamic
-        // can still be shared via its public permalink in that case.
-        if self.dynamic_id != 0 {
-            links.push(copy_link(
-                "复制动态链接",
-                &format!("https://t.bilibili.com/{}", self.dynamic_id),
-            ));
-        }
-        links
+        spec.links
+            .iter()
+            .filter_map(|link| match link.target {
+                PhotoTarget::Original => [photo.original, photo.url]
+                    .into_iter()
+                    .find(|s| public_link(s).is_some())
+                    .map(|url| copy_link(&link.label, url)),
+                PhotoTarget::Post if self.dynamic_id != 0 => Some(copy_link(
+                    &link.label,
+                    &format!("https://t.bilibili.com/{}", self.dynamic_id),
+                )),
+                PhotoTarget::Post => None,
+            })
+            .collect()
     }
 }
 
@@ -3729,7 +3759,7 @@ pub(crate) fn live_rooms(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h
 }
 
-fn live_info(ui: &mut Ui<'_>, _page: &Page, a: Area, v: &Value) -> f32 {
+fn live_info(ui: &mut Ui<'_>, a: Area, v: &Value, expanded: bool) -> f32 {
     let p = ui.p;
     let narrow = ui.w <= 420.;
     let follow = v["following"] == true;
@@ -3785,7 +3815,6 @@ fn live_info(ui: &mut Ui<'_>, _page: &Page, a: Area, v: &Value) -> f32 {
         } else {
             14.
         };
-    let expanded = ui.route.params["_description"] == true;
     let width = a.w - 30.8;
     let mut description = CopyBlock::new(ui, desc, width, 13., 1.5, 400, p.muted, Some(1));
     let button = description.para.did_exceed_max_lines() || expanded;
@@ -3818,10 +3847,45 @@ fn live_info(ui: &mut Ui<'_>, _page: &Page, a: Area, v: &Value) -> f32 {
     pos + h
 }
 
-// ChatList is independently scrollable. Retain only the last extent and the
-// toggle used by 回到底部, never message text or user data between screens.
-thread_local! {
-    static CHAT_SCROLL:std::cell::Cell<(u64,f32,bool)>=const {std::cell::Cell::new((0,0.,false))};
+// Geometry and the last consumed scroll pulse belong to this UiEngine.
+#[derive(Clone, Copy)]
+pub(crate) struct ChatScroll {
+    room: u64,
+    upper: f32,
+    bottom: bool,
+}
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatPanel {
+    title: String,
+    status: String,
+    indicator: ChatIndicator,
+    empty: String,
+    jump: String,
+    bottom: bool,
+    expanded: bool,
+    editor: ChatEditor,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ChatIndicator {
+    Connected,
+    Pulse,
+    Quiet,
+}
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ChatEditor {
+    Send {
+        dim: bool,
+        placeholder: String,
+        label: String,
+        prompt: Option<String>,
+    },
+    Login {
+        placeholder: String,
+        label: String,
+        dest: Destination,
+    },
 }
 struct ChatLine<'a> {
     text: CopyBlock,
@@ -3899,10 +3963,9 @@ impl<'a> ChatLine<'a> {
     }
 }
 
-fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
+fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &ChatPanel) -> f32 {
     let p = ui.p;
-    let Some(plan) = controls(ui) else { return 0. };
-    let signed = plan.chat_enabled;
+    let signed = matches!(plan.editor, ChatEditor::Send { .. });
     let coarse = touch(ui);
     let mobile = ui.w <= crate::chrome::NARROW;
     let bottom = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
@@ -3930,20 +3993,13 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         (ui.h - top + 1. - 104.).min(600.).max(chrome + 24.)
     };
     a.panel(ui, height, 16.);
-    a.inset(17., 1.).line(ui, "实时聊天", 45., 15., true, p.ink);
-    let state = if !online {
-        "未开播"
-    } else {
-        match s(&page.extra["danmakuStatus"]) {
-            "connected" => "已连接",
-            "connecting" => "连接中…",
-            _ => "离线",
-        }
-    };
+    a.inset(17., 1.)
+        .line(ui, &plan.title, 45., 15., true, p.ink);
+    let state = &plan.status;
     let sw = inline_width(ui, state, 12., false) + 32.;
     let tag = a.at(a.w - sw - 17., 11.5, sw);
     tag.fill(ui, 24., 12., p.soft);
-    if state == "连接中…" && ui.settings["reducedMotion"] != true {
+    if matches!(plan.indicator, ChatIndicator::Pulse) && !ui.scene.reduced {
         static PULSE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let dot_color = p.muted;
         crate::controls::indicator(ui, [tag.x + 10., tag.y + 9., 6., 6.], move |canvas| {
@@ -3960,9 +4016,9 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
             canvas.draw_circle((3., 3.), 3., &paint);
         });
     } else {
-        let color = match state {
-            "已连接" => Color::from_rgb(56, 178, 122),
-            "连接中…" => p.muted,
+        let color = match plan.indicator {
+            ChatIndicator::Connected => Color::from_rgb(56, 178, 122),
+            ChatIndicator::Pulse => p.muted,
             _ => p.tertiary,
         };
         tag.at(10., 9., 6.).fill(ui, 6., 3., color);
@@ -3973,28 +4029,17 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     let body_h = height - chrome;
     let body = a.inset(1., 47.);
     if rows.is_empty() {
-        body.center(
-            ui,
-            if online {
-                "等待新的弹幕消息…"
-            } else {
-                "开播后实时弹幕将在此显示"
-            },
-            body_h,
-            13.,
-            false,
-            p.muted,
-        );
+        body.center(ui, &plan.empty, body_h, 13., false, p.muted);
     } else {
         let key = "live.chat";
         let scroll = ui.offsets.get(key).map(|p| p[1]);
-        let reset = ui.route.params["_chatBottom"] == true;
-        let (prev_room, prev_max, prev_reset) = CHAT_SCROLL.with(|c| c.get());
+        let reset = plan.bottom;
+        let previous = ui
+            .scene
+            .chat_scroll
+            .filter(|c| c.room == room && c.bottom == reset);
         let max = (content_h - body_h).max(0.);
-        let pinned = room != prev_room
-            || reset != prev_reset
-            || scroll.is_none_or(|v| prev_max - v <= 36.)
-            || max <= 0.;
+        let pinned = previous.zip(scroll).is_none_or(|(c, v)| c.upper - v <= 36.) || max <= 0.;
         let full = content_h + if pinned { 0. } else { 32. };
         let upper = (full - body_h).max(0.);
         let y = if pinned {
@@ -4002,7 +4047,11 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         } else {
             scroll.unwrap_or_default().clamp(0., upper)
         };
-        CHAT_SCROLL.with(|c| c.set((room, upper, reset)));
+        ui.scene.chat_scroll = Some(ChatScroll {
+            room,
+            upper,
+            bottom: reset,
+        });
         let draw = |ui: &mut Ui<'_>, list: Area| {
             let mut y = 12.;
             for row in &rows {
@@ -4028,7 +4077,7 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         }
         if !pinned {
             let pad = if coarse { 12. } else { 11.1875 };
-            let w = (pad * 2. + 20. + inline_width(ui, "回到底部", 12., false)).max(44.);
+            let w = (pad * 2. + 20. + inline_width(ui, &plan.jump, 12., false)).max(44.);
             let h = if coarse { 36. } else { 32. };
             let jump = body.at(body.w - 10. - w, body_h - h - 10., w);
             jump.shadow(ui, h, h / 2.);
@@ -4043,7 +4092,7 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
                 p.ink,
             );
             jump.at(pad + 19., 0., w - pad * 2. - 20.)
-                .center(ui, "回到底部", h, 12., false, p.ink);
+                .center(ui, &plan.jump, h, 12., false, p.ink);
             let hit_h = if coarse { 44. } else { h };
             jump.at(0., (h - hit_h) * 0.5, w).hit(
                 ui,
@@ -4058,56 +4107,64 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         ui,
         form_h,
         form_h / 2.,
-        if online || !signed {
+        if !matches!(plan.editor, ChatEditor::Send { dim: true, .. }) {
             p.soft
         } else {
             p.soft.with_a(184)
         },
     );
     form.edge(ui, form_h, form_h / 2., p.line);
-    if signed {
-        form.at(16.1875, 0., form.w - 99.).line(
-            ui,
-            if online {
-                "发一条弹幕…"
-            } else {
-                "主播未开播，开播后可发送弹幕"
-            },
-            form_h,
-            14.,
-            false,
-            p.tertiary,
-        );
-        let send = form.at(form.w - 76.59, (form_h - bh) / 2., 71.59);
-        let disabled = p.muted.with_a(if online { 128 } else { 92 });
-        glyph(
-            ui,
-            "send-diagonal",
-            send.x + 13.59375,
-            send.y + (bh - 13.6) / 2.,
-            13.6,
-            disabled,
-        );
-        send.at(32., 0., 26.)
-            .center(ui, "发送", bh, 13., true, disabled);
-        if online && !ui.pending {
-            form.hit(
+    match &plan.editor {
+        ChatEditor::Send {
+            dim,
+            placeholder,
+            label,
+            prompt,
+        } => {
+            form.at(16.1875, 0., form.w - 99.).line(
                 ui,
+                placeholder,
                 form_h,
-                input(
-                    "发送直播弹幕",
-                    "",
-                    Action::Run("live.sendDanmaku", json!({"roomId":room,"msg":"$input"})),
-                ),
+                14.,
+                false,
+                p.tertiary,
             );
+            let send = form.at(form.w - 76.59, (form_h - bh) / 2., 71.59);
+            let disabled = p.muted.with_a(if *dim { 92 } else { 128 });
+            glyph(
+                ui,
+                "send-diagonal",
+                send.x + 13.59375,
+                send.y + (bh - 13.6) / 2.,
+                13.6,
+                disabled,
+            );
+            send.at(32., 0., 26.)
+                .center(ui, label, bh, 13., true, disabled);
+            if let Some(prompt) = prompt {
+                form.hit(
+                    ui,
+                    form_h,
+                    input(
+                        prompt,
+                        "",
+                        Action::Run("live.sendDanmaku", json!({"roomId":room,"msg":"$input"})),
+                    ),
+                );
+            }
         }
-    } else {
-        form.at(15., 0., form.w - 98.)
-            .line(ui, &plan.chat_hint, form_h, 13., false, p.muted);
-        let link = form.at(form.w - 72., 5., 67.);
-        link.fill(ui, bh, bh / 2., p.cta);
-        link.center(ui, "去登录", bh, 13., true, p.on_cta);
-        link.hit(ui, bh, plan.login());
+        ChatEditor::Login {
+            placeholder,
+            label,
+            dest,
+        } => {
+            form.at(15., 0., form.w - 98.)
+                .line(ui, placeholder, form_h, 13., false, p.muted);
+            let link = form.at(form.w - 72., 5., 67.);
+            link.fill(ui, bh, bh / 2., p.cta);
+            link.center(ui, label, bh, 13., true, p.on_cta);
+            link.hit(ui, bh, Action::Go(Route::root(dest.0)));
+        }
     }
     height
 }
@@ -4161,7 +4218,7 @@ pub(crate) fn room_chat(
     ui: &mut Ui<'_>,
     page: &Page,
     [side, top, info_w, height]: [f32; 4],
-    online: bool,
+    panel: &ChatPanel,
 ) {
     let p = ui.p;
     let v = &page.extra["room"];
@@ -4220,8 +4277,8 @@ pub(crate) fn room_chat(
             y: 16.,
             w: info_w - 32.,
         };
-        let info = live_info(ui, page, b, v);
-        let content_h = 32. + info + chat(ui, page, b.down(info + 16.), online) + 16.;
+        let info = live_info(ui, b, v, panel.expanded);
+        let content_h = 32. + info + chat(ui, page, b.down(info + 16.), panel) + 16.;
         content_h
     });
 }
@@ -4720,6 +4777,8 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
     });
     json!({"profile":profile,"membership":membership,"matchingGroup":n(&ui.route.params["mid"])>0 && n(&ui.route.params["mid"])==n(&page.extra["mid"]),"members":!list(&page.extra["items"]).is_empty(),"areas":areas,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
    "prompt":page.extra["loginPrompt"]==true,
+   "chat":room.is_object().then(||json!({"signed":signed_in(ui),"pending":ui.pending,
+      "connection":match s(&page.extra["danmakuStatus"]) {v@("connected"|"connecting")=>v,_=>""}})),
    "hasRoom":room.is_object(),"online":n(&room["liveStatus"])==1,
    "controls":ui.route.params["playerUi"]["danmakuEnabled"].is_boolean(),
    "title":matches!(ui.route.name,"dynamic"|"article")&&!s(&article_info(page,ui.route)["title"]).is_empty(),
@@ -4860,13 +4919,13 @@ pub(crate) fn mobile_flow(
         (sheet_y + 1. + comments_h).max(scroll_h)
     });
 }
-pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
+pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area, spec: &PhotoControls) -> f32 {
     use crate::components::glass_icon_button;
     let h = (ui.h - a.y).max(0.);
     let ink = Color::from_rgb(242, 243, 245);
     let top = (ui.settings["safeAreaInsetTop"].as_f64().unwrap_or(0.) as f32).max(14.);
     let bottom = (ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32).max(16.);
-    let size = if touch(ui) { 44. } else { 40. };
+    let size = spec.size;
     let toolbar = top + size + 8.;
     let stage = Rect::from_xywh(a.x, a.y + toolbar, a.w, (h - toolbar - bottom).max(1.));
     let alpha = Some(ui.scene.viewer.alpha);
@@ -4878,7 +4937,7 @@ pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
     let close = Rect::from_xywh(a.x + a.w - 16. - size, a.y + top, size, size);
     let Some(gallery) = Lightbox::new(&ui.route.params) else {
         glass_icon_button(ui, close, "close", false, alpha, Action::Back);
-        a.center(ui, "图片不可用", h, 14., false, ink);
+        a.center(ui, &spec.missing, h, 14., false, ink);
         return h;
     };
     let index = gallery.index;
@@ -4925,19 +4984,20 @@ pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
                     },
                 );
                 a.down(toolbar)
-                    .center(ui, "图片加载中…", stage.height(), 14., false, ink);
+                    .center(ui, &spec.loading, stage.height(), 14., false, ink);
                 ui.parent = parent;
             }
         }
     }
     ui.hit(a.x, a.y, a.w, toolbar, Action::None);
-    let nav = count > 1 && ui.w > 639. && !touch(ui);
-    let mut menu = gallery.links();
+    let nav = spec.arrows;
+    let mut menu = gallery.links(spec);
     if count > 1 {
-        for (delta, title, icon, x) in [
-            (-1, "上一张图片", "chevron-left", 16.),
-            (1, "下一张图片", "chevron", a.w - 60.),
-        ] {
+        for step in &spec.steps {
+            let (delta, x) = match step.direction {
+                PhotoDirection::Previous => (-1, 16.),
+                PhotoDirection::Next => (1, a.w - 60.),
+            };
             let action = gallery.step(delta);
             if action == Action::None {
                 continue;
@@ -4946,13 +5006,13 @@ pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
                 glass_icon_button(
                     ui,
                     Rect::from_xywh(x, stage.center_y() - 22., 44., 44.),
-                    icon,
+                    &step.icon,
                     false,
                     alpha,
                     action,
                 );
             } else {
-                menu.push(Button::new(title, action));
+                menu.push(Button::new(&step.label, action));
             }
         }
         let label = format!("{} / {}", index + 1, count);
@@ -4969,7 +5029,7 @@ pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
     if failed {
         crate::controls::layer(ui, None, alpha, true, |ui| {
             let retry = a.down(stage.bottom - 44.).limit(162.);
-            retry.center(ui, "原图加载失败 · 重试", 44., 14., false, ink);
+            retry.center(ui, &spec.retry, 44., 14., false, ink);
             retry.hit(ui, 44., Action::Refresh);
         });
     }
@@ -5568,8 +5628,8 @@ pub(crate) fn sheet_widget_content(
         y: 0.,
         w: ui.w,
     };
-    if sheet.gallery {
-        lightbox(ui, a);
+    if let Some(spec) = &sheet.photo {
+        lightbox(ui, a, spec);
     } else {
         if !moving && !sheet.scrim && sheet.interactive {
             ui.hit(0., 0., ui.w, ui.h, Action::Back);
@@ -5656,22 +5716,37 @@ mod tests {
         let Action::Go(mut route) = image_link(list(&pictures), 0, &json!("378")) else {
             panic!()
         };
+        use crate::bindings::view::{Composition, Row};
+        let plan: Composition = crate::script::Script::new()
+            .unwrap()
+            .program()
+            .composition(&json!({"route":"image","w":800,"h":640,"params":{},"snapshot":{}}))
+            .unwrap();
+        let Row::Lightbox { controls } = &plan.rows[0] else {
+            panic!("missing photo controls")
+        };
+        assert!(controls.arrows);
         let post = copy_link("复制动态链接", "https://t.bilibili.com/378");
         assert_eq!(
-            Lightbox::new(&route.params).unwrap().links(),
+            Lightbox::new(&route.params).unwrap().links(controls),
             vec![copy_link("复制原图链接", source), post.clone()]
         );
         let next = image_step(&route, 1);
         apply_image_action(&mut route, next);
-        assert_eq!(Lightbox::new(&route.params).unwrap().links(), vec![post]);
+        assert_eq!(
+            Lightbox::new(&route.params).unwrap().links(controls),
+            vec![post]
+        );
         assert!(
             Lightbox::new(&json!({"url":media}))
                 .unwrap()
-                .links()
+                .links(controls)
                 .is_empty()
         );
         assert_eq!(
-            Lightbox::new(&json!({"url":source})).unwrap().links(),
+            Lightbox::new(&json!({"url":source}))
+                .unwrap()
+                .links(controls),
             vec![copy_link("复制原图链接", source)]
         );
     }

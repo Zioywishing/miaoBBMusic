@@ -219,6 +219,18 @@ fn video_id(v: &Value) -> &str {
     first(v, &["videoId", "id", "bvid"])
 }
 
+// Only small display/status facts cross into the owner. Never forward a
+// resource URL or copy full titles for a batch of cards.
+fn resource_facts(item: &Value) -> Value {
+    let title = s(&item["title"]);
+    json!({
+        "invalid":item["invalid"] == true,
+        "hasVideo":!video_id(item).is_empty(),
+        "hasBvid":!s(&item["bvid"]).is_empty(),
+        "shortTitle":(title.len() <= 64).then_some(title)
+    })
+}
+
 fn cover(v: &Value) -> &str {
     first(v, &["coverResourceId", "coverUrl", "coverId"])
 }

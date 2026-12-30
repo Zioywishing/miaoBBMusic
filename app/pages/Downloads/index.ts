@@ -53,7 +53,7 @@ export function Downloads(p: PageInput, s: Snapshot) {
     p.params?.tab,
     f?.count ?? 0,
     f?.done ?? 0,
-    p.preferenceValues?.enablePlayQueue === true,
+    p.queueVisible?.() ?? false,
   );
   const part = (widget: List): Row => ({
     kind: 'shelf',

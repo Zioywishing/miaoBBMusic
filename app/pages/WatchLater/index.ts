@@ -1,5 +1,5 @@
 import type { List, PageInput, Snapshot } from '../../contracts/sections';
-import { access, shelf } from '../../features/library/Shelf';
+import { access, shelf, queueTools } from '../../features/library/Shelf';
 import { listSummary } from '../../features/library/activity';
 
 export function laterSections(
@@ -7,6 +7,7 @@ export function laterSections(
   watched: number,
   pending: boolean,
   loading: boolean,
+  queueVisible = false,
 ): List[] {
   const summary = listSummary('later', { pending }, total, watched, false);
   const label = (name: string, count: number) => (loading ? name : name + ' ' + count);
@@ -24,6 +25,7 @@ export function laterSections(
     { kind: 'laterFilters', all, unfinished: label('未看完', total - watched), pending },
     {
       kind: 'watchLater',
+      queueTools: queueTools(queueVisible),
       menu,
       loading,
       showQueue: total > 0,
@@ -41,7 +43,13 @@ export function WatchLater(p: PageInput, s: Snapshot) {
     s,
     access(p, s).gate
       ? { kind: 'libraryGate', gap: 12, hint: '登录后管理 B 站稍后再看', label: '去登录' }
-      : laterSections(total, data?.watched ?? 0, !!data?.pending, p.loading && total === 0),
+      : laterSections(
+          total,
+          data?.watched ?? 0,
+          !!data?.pending,
+          p.loading && total === 0,
+          p.queueVisible?.() ?? false,
+        ),
     1248,
   );
 }

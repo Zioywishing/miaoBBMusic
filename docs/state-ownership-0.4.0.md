@@ -117,3 +117,11 @@
 - [抽屉](../app/features/playback/tray.ts) 中的分集草稿属于当前媒体，通过 [下载域](../app/stores/downloads/index.ts) 的 pickDownload 操作变更。行只绑定本项、来源和模式。激活时原生检查当前视频、分 P、抽屉、互斥任务和可用项，向主 VM 传入合计最多 64 个候选或已选编号。切媒体时销毁草稿。已确认的批次由下载域和原生执行器持有，关闭抽屉不会撤销已发出的请求。回归见 `download_hit_uses_the_live_drawer_and_never_replaces_an_intervening_pick`。
 - [播放菜单和连播提示](../app/features/playback/controls.ts) 决定控件与动作顺序。直播控件和选项共用 [画质定义](../app/features/playback/quality.ts)。设置中的零表示自动，播放中的零表示原画，流自带的标签仍由原生资源提供。
 - [分组页面](../app/pages/Groups/index.ts) 用 For 为每个分组提供文字与操作挂载点。开关根据 [成员模型](../app/pages/Groups/membership.ts) 的 computed 结果更新。真实引擎回归 `group_switches_update_the_mounted_page_without_reloading_or_editing_its_address` 除了检查地址、保存内容和挂载点，也检查原生根节点、命中 ID 跨勾选保留和离页销毁。原生只恢复本次访问过的静态挂载点的绑定。
+
+### 详情、媒体库和直播的更新路径
+
+- [设置](../app/stores/settings/index.ts)的 reading 派生值向[详情](../app/features/playback/watch.ts)和独立评论区提供同一份偏好。队列已启动时以其当前连播值为准。详情按钮和手动续播保留各自的未设置默认值。独立评论区的只读方案按 Scene 缓存，设置回执或乐观修改会使其失效，账号更换会释放它。回归见 [workflows.test.ts](../app/features/workflows.test.ts)。
+- [选集](../app/features/episodes/filters.ts)定义可用筛选栏、文案和出现阈值。详情页的查询跟随页面实例，抽屉查询跟随媒体会话。切换分区只清除合集筛选。原生执行输入、排版和窗口过滤。
+- [云收藏与稍后再看](../app/features/library/availability.ts)在接收批次时决定失效项。云收藏需要 BV，稍后再看允许其他视频 ID。观看历史和本地收藏使用来源提供的失效位。卡片命中与批量播放使用同一份可用性，原生不在滚动时重新请求决策。回归见 `availability_is_bound_once_for_display_and_bulk_play_across_batches`。[媒体库工具栏](../app/features/library/Shelf.ts)在组合页面时读取设置域的队列开关，写入失败时一同回退。
+- [直播间](../app/pages/Live/chat.ts)在房间实例内创建简介展开和回到底部两个信号。主布局读取 binding.project，原生不再通过路由字段回填这两个信号。进栈保存、返回恢复，换房和清理账号后新建。聊天区根据登录和发送状态生成操作，原生持有消息、滚动范围和连接资源。回归见 [chat.test.ts](../app/pages/Live/chat.test.ts)。
+- [图片查看](../app/features/community/photo.ts)给独立页面和叠层提供相同的菜单、翻页和错误提示。原生只为当前图片可用的公开地址绑定复制操作，拒绝本机代理链接。叠层退场时立即停止交互，末帧释放挂载。回归见 `copy_targets_the_current_public_original_or_the_source_post_never_the_proxy`、`sheet_stack_keeps_the_parent_lease_and_retires_the_outgoing_hit_first`。

@@ -1,6 +1,7 @@
+export type RoomIntent = { kind: 'description' | 'chatBottom'; open: boolean };
 export type CommunityIntent =
   | { kind: 'expandPost'; id: string; open: boolean }
-  | { kind: 'bio' | 'description' | 'chatBottom'; open: boolean }
+  | { kind: 'bio'; open: boolean }
   | { kind: 'photo'; index: number };
 export type BlocklistIntent =
   | { kind: 'pattern'; text: string }
@@ -49,6 +50,7 @@ export type Intent =
   | EpisodeIntent
   | TrayIntent
   | CommunityIntent
+  | RoomIntent
   | DiscussionIntent
   | BlocklistIntent
   | {

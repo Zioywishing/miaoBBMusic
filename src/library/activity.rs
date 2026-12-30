@@ -140,7 +140,16 @@ pub(super) fn present(vm: &Program, params: &Value, plan: &Value, mut data: Valu
                 json!({"op":"downloads","p":project(params,&["tab"]),"status":chunk.iter().map(|i|s(&i["status"])).collect::<Vec<_>>()})
             } else {
                 let search = kind == "history" && !s(&plan["keyword"]).is_empty();
-                let rows: Vec<_> = chunk.iter().map(|i| project_progress(i, search)).collect();
+                let rows: Vec<_> = chunk
+                    .iter()
+                    .map(|i| {
+                        let mut row = project_progress(i, search);
+                        if kind == "later" {
+                            row["resource"] = resource_facts(i);
+                        }
+                        row
+                    })
+                    .collect();
                 json!({"op":"activity","kind":kind,"p":project(params,&["pending","filter","keyword","query"]),"items":rows})
             };
             let policies: Vec<Value> = decide(vm, event)?;

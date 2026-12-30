@@ -126,6 +126,25 @@ export class Settings {
     }),
   );
   readonly display = computed(() => presentation(this.projected()));
+  // The detail rail offers a manual prompt, distinct from restoring a queue.
+  // Keep the original defaults for absent keys and the detail alias order.
+  readonly reading = computed(() => {
+    const v = this.projected();
+    return Object.freeze({
+      comments: v.showComments !== false,
+      badges: v.showCommentBadges === true,
+      related: v.showRelated !== false,
+      subtitles: v.showSubtitles === true,
+      chapters: this.display().chapters,
+      queue: this.display().queue,
+      auto: switchValue(v.autoNext, v.autoPlayNext, false),
+      prompt: Object.freeze({
+        automatic: v.resumePlayback === true,
+        show: v.showResumePrompt === true,
+        sync: v.syncCloudHistory !== false,
+      }),
+    });
+  });
   readonly theme = computed(() => {
     const value = this.projected();
     return typeof value.themeMode === 'string'

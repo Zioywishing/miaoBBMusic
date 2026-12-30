@@ -487,12 +487,8 @@ fn icon_label(
     font: f32,
     gap: f32,
     color: Color,
+    weight: Weight,
 ) {
-    let weight = if icon == "play" && text == "播放全部" {
-        550.into()
-    } else {
-        Weight::MEDIUM
-    };
     let tw = width(ui, text, font, weight).min((b.w - size - gap).max(0.));
     let left = (b.w - tw - gap - size) * 0.5;
     b.at(left, 0., size).icon(ui, icon, h, size, color);
@@ -525,20 +521,29 @@ fn select(ui: &mut Ui<'_>, b: Strip, h: f32, label: &str, items: Vec<Button>) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FieldStyle {
+    Local,
+    Cloud,
+    History,
+    CloudHistory,
+}
+
 fn field(
     ui: &mut Ui<'_>,
     b: Strip,
     h: f32,
     text: &str,
+    style: FieldStyle,
     placeholder: &str,
     submit: Action,
     clear: Action,
 ) {
-    let cloud_history = placeholder == "搜索 B 站云端历史…";
+    let cloud_history = matches!(style, FieldStyle::CloudHistory);
     let radius = if cloud_history { 10. } else { h * 0.5 };
     let left = if cloud_history {
         13.
-    } else if ui.route.params["tab"] == "cloud" {
+    } else if matches!(style, FieldStyle::Cloud) {
         15.4
     } else {
         14.6
@@ -562,7 +567,7 @@ fn field(
         ui.p.muted,
     );
     let dx = left
-        + if ui.route.name == "history" {
+        + if matches!(style, FieldStyle::History | FieldStyle::CloudHistory) {
             22.2
         } else {
             22.72
@@ -877,24 +882,12 @@ enum Source {
 
 #[derive(Clone, Copy)]
 struct Video<'a> {
+    unavailable: bool,
     row: Row<'a>,
     item: &'a Value,
 }
 
 impl Video<'_> {
-    fn invalid(&self, source: Source) -> bool {
-        if self.item["invalid"] == true || self.row.meta == "视频已失效" {
-            return true;
-        }
-        let has_bvid = !s(&self.item["bvid"]).is_empty();
-        match source {
-            Source::Cloud => !has_bvid || self.row.title == "已失效视频",
-            Source::Later => {
-                video_id(self.item).is_empty() || (!has_bvid && self.row.title == "已失效视频")
-            }
-            _ => false,
-        }
-    }
     fn author(&self) -> &str {
         first(self.item, &["authorName", "creator"])
     }
@@ -1075,7 +1068,7 @@ fn video_cover(
     let r = if ui.w <= 600. { 8. } else { 12. };
     let h = dp(b.w * VIDEO_RATIO);
     b.fill(ui, h, r, ui.p.soft);
-    if video.invalid(source) {
+    if video.unavailable {
         let tag = b.limit(58.8).down((h - 26.4) * 0.5);
         tag.fill(ui, 26.4, 13.2, ui.p.surface);
         tag.edge(
@@ -1163,7 +1156,7 @@ fn video_tile(
     let _scope = lim_ui_core::profile::scope("LibraryTile");
     let mobile = ui.w <= 600.;
     let touch = touch_controls(ui);
-    let invalid = v.invalid(source);
+    let invalid = v.unavailable;
     let small = ui.w <= 360. && !(source == Source::Cloud && invalid);
     let cw = if mobile {
         b.w.min(if small { 104. } else { 120. })
@@ -1605,9 +1598,15 @@ fn videos(
 
 // FavoritesPageView, CloudFavoritesView and WatchLaterView share the two
 // playback buttons, but use different padding and mobile wrapping rules.
-struct QueueBar {
+#[derive(Debug, serde::Deserialize)]
+struct QueueTools {
+    play: String,
+    enqueue: String,
+}
+
+struct QueueBar<'a> {
     source: Source,
-    enabled: bool,
+    tools: Option<&'a QueueTools>,
     font: f32,
     icon: f32,
     play: f32,
@@ -1617,9 +1616,8 @@ struct QueueBar {
     more: f32,
 }
 
-impl QueueBar {
-    fn new(ui: &mut Ui<'_>, source: Source, more: bool) -> Self {
-        let enabled = ui.scene.preferences.queue;
+impl<'a> QueueBar<'a> {
+    fn new(ui: &mut Ui<'_>, source: Source, more: bool, tools: Option<&'a QueueTools>) -> Self {
         let mobile = ui.w <= 600.;
         let tiny = ui.w <= 360.;
         let icon = if source == Source::Local { 14.72 } else { 14.4 };
@@ -1638,8 +1636,12 @@ impl QueueBar {
             ),
         };
         let (gap, h, icon) = (dp(gap), dp(h), dp(icon));
-        let play = width(ui, "播放全部", font, 550.into()) + icon + dp(7.2) + 2. + 2. * dp(px);
-        let enqueue = width(ui, "加入队列", font, Weight::MEDIUM) + icon + dp(7.2) + 2. * dp(ex);
+        let play = tools.map_or(0., |t| {
+            width(ui, &t.play, font, 550.into()) + icon + dp(7.2) + 2. + 2. * dp(px)
+        });
+        let enqueue = tools.map_or(0., |t| {
+            width(ui, &t.enqueue, font, Weight::MEDIUM) + icon + dp(7.2) + 2. * dp(ex)
+        });
         let more = if !more {
             0.
         } else if source == Source::Later {
@@ -1649,7 +1651,7 @@ impl QueueBar {
         };
         Self {
             source,
-            enabled,
+            tools,
             font,
             icon,
             play,
@@ -1660,7 +1662,7 @@ impl QueueBar {
         }
     }
     fn width(&self) -> f32 {
-        if !self.enabled {
+        if self.tools.is_none() {
             return self.more;
         }
         self.play
@@ -1673,16 +1675,16 @@ impl QueueBar {
             }
     }
     fn height(&self) -> f32 {
-        if !self.enabled {
+        if self.tools.is_none() {
             return self.more;
         }
         self.h.max(self.more)
     }
     fn draw(&self, ui: &mut Ui<'_>, b: Strip, entries: &[Video<'_>], menu: Vec<Button>) {
-        if self.enabled {
+        if let Some(tools) = self.tools {
             let queue: Vec<_> = entries
                 .iter()
-                .filter(|v| !v.invalid(self.source) && v.row.route().is_some())
+                .filter(|v| !v.unavailable && v.row.route().is_some())
                 .map(Video::queue)
                 .collect();
             let alpha = if queue.is_empty() { 107 } else { 255 };
@@ -1695,10 +1697,11 @@ impl QueueBar {
                 self.h,
                 "play",
                 self.icon,
-                "播放全部",
+                &tools.play,
                 self.font,
                 7.2,
                 ui.p.on_cta.with_a(alpha),
+                550.into(),
             );
             play.hit(ui, self.h, queue_action(true, &queue));
             let add = b.at(
@@ -1712,10 +1715,11 @@ impl QueueBar {
                 self.h,
                 "queue",
                 self.icon,
-                "加入队列",
+                &tools.enqueue,
                 self.font,
                 7.2,
                 ui.p.secondary.with_a(alpha),
+                Weight::MEDIUM,
             );
             add.hit(ui, self.h, queue_action(false, &queue));
         }
@@ -1740,7 +1744,7 @@ impl QueueBar {
         }
     }
     fn draw_skeleton(&self, ui: &mut Ui<'_>, b: Strip) {
-        if self.enabled {
+        if self.tools.is_some() {
             let shrink = (self.width() - b.w).max(0.) * 0.5;
             let play = b.at(
                 0.,
@@ -1765,6 +1769,7 @@ impl QueueBar {
 fn activity_entries(page: &Page) -> Vec<Video<'_>> {
     crate::library::activity_rows(page)
         .map(|(item, hit)| Video {
+            unavailable: item["_library"]["unavailable"] == true,
             row: Row {
                 title: s(&item["title"]),
                 meta: "",
@@ -1794,7 +1799,12 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &LaterView) -> f32 {
     let mobile = ui.w <= 600.;
     let menu = view.menu();
     let entries = activity_entries(page);
-    let bar = QueueBar::new(ui, Source::Later, loading || !menu.is_empty());
+    let bar = QueueBar::new(
+        ui,
+        Source::Later,
+        loading || !menu.is_empty(),
+        view.queue_tools.as_ref(),
+    );
     let mut y = 0.;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "later.filter", |ui| {
@@ -1934,6 +1944,7 @@ struct FolderFilter {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CloudFolders {
+    queue_tools: Option<QueueTools>,
     external: bool,
     show_search: bool,
     orders: Vec<FolderOrder>,
@@ -1961,7 +1972,13 @@ fn active_local_folder_id<'a>(ui: &'a Ui<'_>, page: &'a Page) -> &'a str {
         .unwrap_or_else(|| s(&ui.route.params["folderId"]))
 }
 
-fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, filter: &FolderFilter) -> f32 {
+fn local_favorites(
+    ui: &mut Ui<'_>,
+    b: Strip,
+    page: &Page,
+    filter: &FolderFilter,
+    tools: Option<&QueueTools>,
+) -> f32 {
     let folders = &page.folders.nodes;
     let add = page
         .folders
@@ -1971,14 +1988,14 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, filter: &FolderFilter
     let wide = ui.w > crate::chrome::NARROW;
     let has_folder_param = !s(&ui.route.params["folderId"]).is_empty();
     if !wide && has_folder_param {
-        return local_detail(ui, b, page, folders, filter);
+        return local_detail(ui, b, page, folders, filter, tools);
     }
     if !wide {
         if folders.is_empty() && ui.loading {
             return folder_cards_skeleton(ui, b, "我的收藏夹", 4);
         }
         if folders.is_empty() {
-            return local_detail(ui, b, page, folders, filter);
+            return local_detail(ui, b, page, folders, filter, tools);
         }
         let folder_rows: Vec<Row<'_>> = folders.iter().map(FolderHit::as_row).collect();
         return folder_cards(ui, b, "我的收藏夹", &folder_rows, add);
@@ -2079,6 +2096,7 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, filter: &FolderFilter
         page,
         folders,
         filter,
+        tools,
     ))
 }
 
@@ -2088,6 +2106,7 @@ fn local_detail(
     page: &Page,
     folder_list: &[FolderHit],
     filter: &FolderFilter,
+    tools: Option<&QueueTools>,
 ) -> f32 {
     let data = &page.extra;
     let mobile = ui.w <= 600.;
@@ -2151,7 +2170,11 @@ fn local_detail(
         .filter_map(|hit| {
             let row = hit.as_row();
             let item = *lookup.get(s(&row.route()?.params["videoId"]))?;
-            Some(Video { row, item })
+            Some(Video {
+                row,
+                item,
+                unavailable: item["invalid"] == true,
+            })
         })
         .collect();
     // Child chips and folder selector have different scopes.
@@ -2170,7 +2193,7 @@ fn local_detail(
     });
     let py = dp(if tiny { 9.8 } else { 11.4 });
     let toolbar = b.inset(px, py);
-    let bar = QueueBar::new(ui, Source::Local, true);
+    let bar = QueueBar::new(ui, Source::Local, true, tools);
     let actions_w = if has { bar.width() } else { control };
     let folder_w = if loading {
         132.
@@ -2287,6 +2310,7 @@ fn local_detail(
             b.at(0., field_y, fw),
             ih,
             query,
+            FieldStyle::Local,
             "搜收藏夹…",
             input("筛选当前收藏夹", query, param("localQuery", "$input")),
             reset.clone(),
@@ -2712,6 +2736,7 @@ fn cloud_detail(
             13.,
             5.6,
             ui.p.muted,
+            Weight::MEDIUM,
         );
         back.hit(ui, 40., Action::Back);
         y += 58.4;
@@ -2725,7 +2750,7 @@ fn cloud_detail(
             Some(Button::new("重试", Action::Refresh)),
         );
     }
-    let bar = QueueBar::new(ui, Source::Cloud, true);
+    let bar = QueueBar::new(ui, Source::Cloud, true, view.queue_tools.as_ref());
     let py = dp(if mobile { 13.8 } else { 15.4 });
     let pad_x = dp(if mobile { 15.4 } else { 18.6 });
     if ui.loading && selected.is_none() && entries.is_empty() {
@@ -2912,6 +2937,7 @@ fn cloud_detail(
                 b.down(y),
                 42.4,
                 &keyword,
+                FieldStyle::Cloud,
                 "搜收藏夹…",
                 search_action.clone(),
                 reset.clone(),
@@ -2952,6 +2978,7 @@ fn cloud_detail(
                 field_box,
                 38.,
                 &keyword,
+                FieldStyle::Cloud,
                 "搜收藏夹…",
                 search_action,
                 reset.clone(),
@@ -3073,6 +3100,7 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &CloudFolders) 
         .iter()
         .zip(list(&page.extra["items"]))
         .map(|(hit, item)| Video {
+            unavailable: hit.open == Action::None,
             row: hit.as_row(),
             item,
         })
@@ -3122,6 +3150,7 @@ fn history_tools(ui: &mut Ui<'_>, b: Strip, view: &HistoryTools) -> f32 {
             } else {
                 ui.p.muted.with_a(107)
             },
+            Weight::MEDIUM,
         );
         if !count.is_empty() {
             let clear_local = Action::Confirm(
@@ -3143,6 +3172,7 @@ fn history_tools(ui: &mut Ui<'_>, b: Strip, view: &HistoryTools) -> f32 {
                 field_box,
                 field_h,
                 keyword,
+                FieldStyle::History,
                 &view.placeholder,
                 search,
                 clear.clone(),
@@ -3206,6 +3236,7 @@ fn history_tools(ui: &mut Ui<'_>, b: Strip, view: &HistoryTools) -> f32 {
         field_box,
         if stacked { 40. } else { 36. },
         keyword,
+        FieldStyle::CloudHistory,
         &view.placeholder,
         search,
         clear.clone(),
@@ -4152,7 +4183,18 @@ impl<'a> Message<'a> {
                 } else {
                     ui.p.muted
                 };
-                icon_label(ui, target, h, icon, 13.6, label, 12., 4.8, color);
+                icon_label(
+                    ui,
+                    target,
+                    h,
+                    icon,
+                    13.6,
+                    label,
+                    12.,
+                    4.8,
+                    color,
+                    Weight::MEDIUM,
+                );
                 if !ui.pending {
                     if self.touch {
                         target.down(-4.).hit(ui, h + 8., a);
@@ -4687,7 +4729,16 @@ fn download_tabs(
             Some(ui.p.line),
         );
         icon_label(
-            ui, btn, ph, "play", 13.6, play_text, font, count_gap, ui.p.ink,
+            ui,
+            btn,
+            ph,
+            "play",
+            13.6,
+            play_text,
+            font,
+            count_gap,
+            ui.p.ink,
+            Weight::MEDIUM,
         );
         let all = list(&page.extra["items"]);
         let queue:Vec<_>=all.iter().filter(|item|item["_library"]["operation"]=="play").map(|item|{
@@ -4940,6 +4991,7 @@ impl<'a> Download<'a> {
                     12.,
                     4.,
                     ui.p.ink,
+                    Weight::MEDIUM,
                 );
                 left.hit(ui, self.ctl, command("downloads.resume"));
             } else {
@@ -5093,6 +5145,7 @@ struct LaterOption {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LaterView {
+    queue_tools: Option<QueueTools>,
     menu: Vec<LaterOption>,
     loading: bool,
     show_queue: bool,
@@ -5206,6 +5259,8 @@ enum List {
         font: f32,
     },
     LocalFolders {
+        #[serde(rename = "queueTools")]
+        queue_tools: Option<QueueTools>,
         filter: FolderFilter,
     },
     CloudFolders(CloudFolders),
@@ -5364,7 +5419,10 @@ impl ShelfData {
                     crate::tabs::text_tabs(ui, key.id(), b.x, b.y, b.w, &tabs, *font)
                 }
                 List::CloudFolders(view) => cloud_favorites(ui, b, page, view),
-                List::LocalFolders { filter } => local_favorites(ui, b, page, filter),
+                List::LocalFolders {
+                    filter,
+                    queue_tools,
+                } => local_favorites(ui, b, page, filter, queue_tools.as_ref()),
                 List::FolderPicker(view) => picker(ui, b, page, view, draft),
                 List::SubscriptionTabs(view) => subscription_tabs(ui, b, view),
                 List::SubscriptionNotice(view) => {
@@ -5659,7 +5717,11 @@ pub(crate) mod tests {
             open: &open,
             buttons: &buttons,
         };
-        let video = Video { row, item: &item };
+        let video = Video {
+            row,
+            item: &item,
+            unavailable: false,
+        };
         let mut templates = CardMenus::default();
         let vm = crate::script::Script::new().unwrap().program();
         let Action::Menu(disabled_menu) = templates.bind(&vm, video, Source::Cloud, false).unwrap()

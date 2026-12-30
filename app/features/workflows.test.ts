@@ -281,9 +281,9 @@ const watch: WatchInput = {
     enabled: true,
     editing: false,
     auto: null,
-    setting: null,
-    legacyAuto: false,
+    defaultAuto: false,
   },
+  badges: false,
   related: true,
   subtitles: true,
   supplemented: false,
@@ -319,4 +319,38 @@ test('空队列没有负索引，选集、投币和追番菜单按当前快照�
   expect(second.queue.downUntil).toBe(2);
   expect(second.controls.actions[1]?.click.kind).toBe('none');
   expect(second.controls.more.some((x) => x.label === '一键三连')).toBe(false);
+});
+
+import { Settings } from '../stores/settings';
+import { watchFromFacts } from './playback/watch';
+
+test('评论和播放共享设置投影，失败重放不跨入新的账号', () => {
+  const prefs = new Settings();
+  prefs.invalidate({
+    showComments: true,
+    showRelated: false,
+    showCommentBadges: true,
+    showVideoChapters: true,
+    autoNext: false,
+    autoPlayNext: true,
+  });
+  const facts = { ...watch, queue: { ...watch.queue, chapters: 3 } };
+  const view = () => watchFromFacts(facts, prefs.reading());
+  expect(view().tabs.map((t) => t.id)).toEqual(['comments', 'queue']);
+  expect(view().discussion.badges).toBeTrue();
+  expect(view().queue.auto).toBeFalse();
+  expect(prefs.display().auto).toBeTrue();
+  const id = prefs.stage(
+    { kind: 'page', generation: 1, ticket: 2 },
+    { showComments: false, showRelated: true, showVideoChapters: false, showCommentBadges: false },
+  );
+  prefs.next();
+  expect(view().tabs.map((t) => t.id)).toEqual(['related']);
+  expect(view().discussion.badges).toBeFalse();
+  prefs.finish(id, null);
+  expect(view().tabs.map((t) => t.id)).toEqual(['comments', 'queue']);
+  expect(view().discussion.badges).toBeTrue();
+  prefs.invalidate({ showComments: false, showRelated: false });
+  expect(prefs.finish(id, { showComments: true })).toBeNull();
+  expect(view().tabs).toEqual([]);
 });

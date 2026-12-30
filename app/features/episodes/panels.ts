@@ -1,3 +1,4 @@
+import { isFilterTarget } from './filters';
 import { batch, computed, signal } from '@lim/signals-runtime';
 import type { EpisodeIntent, Key, List, Tab, Filter } from '../../contracts/controls';
 export function createEpisodePanel() {
@@ -22,10 +23,7 @@ export function createEpisodePanel() {
           filters({ ...filters(), seasonFilter: '' });
           break;
         case 'detailFilter':
-          if (
-            ['subtitleFilter', 'chaptersFilter', 'partsFilter', 'seasonFilter'].includes(e.target)
-          )
-            filters({ ...filters(), [e.target]: e.value });
+          if (isFilterTarget(e.target)) filters({ ...filters(), [e.target]: e.value });
           break;
         case 'reorder':
           reorder(e.value);

@@ -276,6 +276,7 @@ pub struct Scene {
     pub glass_notice: Option<&'static str>,
     pub glass_warned: bool,
     pub watch: crate::watch::Rail,
+    pub(crate) chat_scroll: Option<crate::social_ui::ChatScroll>,
     pub viewer: crate::gallery::Viewer,
     pub clock: crate::controls::TransportClock,
     pub occluded: Slot<f32>,
@@ -294,6 +295,7 @@ pub struct Scene {
 
     pub(crate) preferences: crate::bindings::view::Presentation,
     pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
+    pub(crate) discussion_plan: crate::bindings::view::Projection<crate::watch::Plan>,
 
     pub mini_shift: Slot<sk::Matrix>,
     pub switches: crate::components::SwitchBank,
@@ -462,6 +464,7 @@ impl Scene {
             glass_notice: None,
             glass_warned: false,
             watch: crate::watch::Rail::new(engine),
+            chat_scroll: None,
             viewer: crate::gallery::Viewer::new(engine),
             clock: Default::default(),
             tile_captions: lim_text::LayoutCache::new(96, 512),
@@ -484,6 +487,7 @@ impl Scene {
 
             preferences,
             composition: Default::default(),
+            discussion_plan: Default::default(),
 
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             switches: Default::default(),

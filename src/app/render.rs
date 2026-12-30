@@ -209,7 +209,7 @@ fn mount_content(
                     );
                     stage = Some(*rect);
                 }
-                Row::RoomChat { rect, online } => social_ui::room_chat(ui, page, *rect, *online),
+                Row::RoomChat { rect, panel } => social_ui::room_chat(ui, page, *rect, panel),
                 Row::DiscussionRail { rect, side, pad } => {
                     social_ui::comment_rail(ui, page, *rect, *side, *pad, bottom)
                 }
@@ -478,7 +478,7 @@ fn mount_content(
                         });
                         height
                     }
-                    Row::Lightbox => social_ui::lightbox(ui, area),
+                    Row::Lightbox { controls } => social_ui::lightbox(ui, area, controls),
                     _ => {
                         ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
                         0.

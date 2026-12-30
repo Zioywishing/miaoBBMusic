@@ -1,3 +1,4 @@
+import { drawerFilters } from '../episodes/filters';
 import { quality, audio } from './quality';
 import { queuePanel, practice, type QueuePanelFacts, type PracticeFacts } from './queuePanel';
 import { presets } from '../../stores/player/danmaku';
@@ -330,7 +331,7 @@ function queue(e: Queue) {
     partTitle: '分 P (' + parts + ')',
     parts: parts > 1 && (!options.length || tab === 'parts'),
     list: enabled && tab === 'queue',
-    filter: { threshold: 15, chapters: '筛章节…', parts: '筛分 P…', season: '筛合集…' },
+    filter: drawerFilters,
   };
 }
 function plugins(e: Scenes) {

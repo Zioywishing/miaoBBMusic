@@ -54,7 +54,11 @@ describe('请求及权限', () => {
     expect(resources(publicFolder, true, true, 2).subscription).toBe('unsubscribe');
     expect(resources(publicFolder, false, false, 0).subscription).toBe('none');
     expect(
-      event({ op: 'resourceItems', writable: true, items: [{ aid: true, invalid: true }] }),
+      event({
+        op: 'resourceItems',
+        writable: true,
+        items: [{ aid: true, invalid: true, hasBvid: true, hasVideo: true, shortTitle: null }],
+      }),
     ).toEqual([{ open: false, organize: false, remove: true }]);
   });
   test('本地与时间表选择受缓存范围约束', () => {

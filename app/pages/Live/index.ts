@@ -22,7 +22,7 @@ function Channel(tree: WidgetTree) {
       ),
   });
 }
-import { disclosures } from '../../features/community/disclosure';
+import { roomControls, chatPanel } from './chat';
 import {
   scroll,
   type PageInput,
@@ -52,7 +52,7 @@ export function Live(p: PageInput, s: Snapshot): Plan {
           refresh: '刷新状态',
           author: '前往主播空间',
         },
-        { kind: 'roomChat', box: side, online },
+        { kind: 'roomChat', box: side, panel: chatPanel(p.room, online, data?.chat) },
       ],
     };
   }
@@ -66,5 +66,5 @@ export function Live(p: PageInput, s: Snapshot): Plan {
   return { ...scroll(...rows), [template]: Channel };
 }
 export function model({ params }: import('../../router/routes').Route) {
-  return numberKey(params.roomId) !== '0' ? disclosures('chatBottom', 'description') : undefined;
+  return numberKey(params.roomId) !== '0' ? roomControls() : undefined;
 }

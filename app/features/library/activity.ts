@@ -1,3 +1,4 @@
+import { unavailable, type ResourceFacts } from './availability';
 import { predicate, included, query } from './policy';
 import { type Fields, text, uint } from '../../utils/scalars';
 
@@ -44,7 +45,11 @@ function target(i: Fields) {
   };
 }
 
-export function activity(kind: string, p: Fields, items: readonly Fields[]) {
+export function activity(
+  kind: string,
+  p: Fields,
+  items: readonly (Fields & { resource?: ResourceFacts })[],
+) {
   const rule = predicate(kind, p);
   const later = kind === 'later',
     local = kind === 'history';
@@ -53,6 +58,7 @@ export function activity(kind: string, p: Fields, items: readonly Fields[]) {
     const ts = uint(i.watchedAt);
     return {
       visible,
+      unavailable: later && i.resource ? unavailable('later', i.resource) : i.invalid === true,
       watched: later && i.watched === true,
       target: target(i),
       order: String(kind === 'search' ? 0n : ts < 1000000000000n ? ts * 1000n : ts),

@@ -109,8 +109,10 @@ impl App {
         self.release_document();
         self.media.downloads = Value::Null;
         self.live_chat.disconnect();
+        self.scene.chat_scroll = None;
         self.following.clear();
         self.discussion.release_account();
+        self.scene.discussion_plan = Default::default();
         self.suggest_at = None;
         self.drain_effects();
         self.read_at = crate::motion::now();

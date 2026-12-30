@@ -8,7 +8,7 @@ import { sectionEvent } from './pages/Settings/sections';
 import { createOwners } from './createOwners';
 import { platformEvent } from './native/platform';
 import { controlsEvent } from './features/playback/controls';
-import { watchEvent, type WatchInput } from './features/playback/watch';
+import { watchFromFacts, type WatchFacts } from './features/playback/watch';
 import { drawerEvent } from './features/playback/drawer';
 import { socialControls } from './features/community/controls';
 import { tileMenuEvent } from './features/videoCard/menu';
@@ -356,7 +356,7 @@ function mount(
     );
     if (placement.dialog) state.dialog = placement.dialog;
     else delete state.dialog;
-    sheets.present(state.sheets);
+    sheets.present(state.w, !!state.coarse, state.sheets);
     banner.present(state, selectors.expiration());
     ui.update(state, now);
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
@@ -410,7 +410,7 @@ export const bridge = {
   keyboard: keyboardEvent,
   platform: platformEvent,
   controls: controlsEvent,
-  watch: watchEvent,
+  watch: (facts: WatchFacts) => watchFromFacts(facts, selectors.reading()),
   drawer: drawerEvent,
   social_controls: socialControls,
   resume: resumePrompt,
@@ -418,10 +418,10 @@ export const bridge = {
   composition(state: ShellState) {
     const binding = selectors.pageBinding();
     binding?.receive?.(state.snapshot);
-    return compose({ ...state, ...binding?.project() });
+    return compose({ ...state, ...binding?.project(), queueVisible: selectors.queueVisible });
   },
   present(
-    input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchInput },
+    input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchFacts },
     motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
   ) {
     if (!app) throw new Error('Missing application mount');
@@ -434,19 +434,22 @@ export const bridge = {
     }
     const media =
       video &&
-      watchEvent({
-        ...video,
-        selected: model?.selected ?? video.selected,
-        expanded: model?.expanded ?? video.expanded,
-        description: model?.description ?? video.description,
-        summaryClosed: model?.summaryClosed ?? video.summaryClosed,
-        queue: {
-          ...video.queue,
-          ...summary,
-          selected: model?.queue ?? video.queue.selected,
-          editing: model?.editing ?? video.queue.editing,
+      watchFromFacts(
+        {
+          ...video,
+          selected: model?.selected ?? video.selected,
+          expanded: model?.expanded ?? video.expanded,
+          description: model?.description ?? video.description,
+          summaryClosed: model?.summaryClosed ?? video.summaryClosed,
+          queue: {
+            ...video.queue,
+            ...summary,
+            selected: model?.queue ?? video.queue.selected,
+            editing: model?.editing ?? video.queue.editing,
+          },
         },
-      });
+        selectors.reading(),
+      );
     const reading = media && {
       active: media.active,
       loaded: !media.loading,
@@ -464,10 +467,8 @@ export const bridge = {
             ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
             : undefined,
         searchOpen: selectors.searchOpen(),
-        preferenceValues:
-          address.route === 'settings' || address.route === 'downloads'
-            ? selectors.preferenceValues()
-            : undefined,
+        queueVisible: selectors.queueVisible,
+        preferenceValues: address.route === 'settings' ? selectors.preferenceValues() : undefined,
       },
       motion,
     );

@@ -242,7 +242,9 @@ pub(crate) enum Row {
     },
     LiveRooms,
     LiveGate,
-    Lightbox,
+    Lightbox {
+        controls: crate::social_ui::PhotoControls,
+    },
     VideoAnchor {
         #[serde(rename = "box")]
         rect: [f32; 4],
@@ -276,7 +278,7 @@ pub(crate) enum Row {
     RoomChat {
         #[serde(rename = "box")]
         rect: [f32; 4],
-        online: bool,
+        panel: crate::social_ui::ChatPanel,
     },
     ArticleBody {
         #[serde(rename = "box")]

@@ -1,3 +1,4 @@
+import { resourceControls, type ResourceFacts } from './availability';
 import { folderControls, remoteFolder, resourceActions, type FolderEvent } from './folderControls';
 import { messageBindings, type MessageFacts } from '../inbox/links';
 import { pagination } from '../../composables/pagination';
@@ -39,7 +40,7 @@ type Event =
   | { op: 'folderOrder'; query: string; sort: string }
   | { op: 'folder'; requested: number | null; first: number | null; root: number | null }
   | { op: 'resources'; p: Fields; signed: boolean; subscribed: boolean; count: number }
-  | { op: 'resourceItems'; writable: boolean; items: Fields[] }
+  | { op: 'resourceItems'; writable: boolean; items: (ResourceFacts & { aid: boolean })[] }
   | { op: 'receipt'; receipts: Parameters<typeof summary>[0] }
   | { op: 'validate'; data: Fields }
   | { op: 'selection'; scope: string; targets: Parameters<typeof selection>[1]; actual: Fields[] }
@@ -94,11 +95,7 @@ export function createLibrary(favorites: FavoriteDrafts) {
         return { ...facts, menu: resourceActions(facts) };
       }
       case 'resourceItems':
-        return e.items.map((i) => ({
-          open: i.invalid !== true,
-          organize: e.writable && !!i.aid && i.invalid !== true,
-          remove: e.writable && !!i.aid,
-        }));
+        return e.items.map((i) => resourceControls(e.writable, i));
       case 'receipt':
         return summary(e.receipts);
       case 'validate':

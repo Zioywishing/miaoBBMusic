@@ -1,4 +1,5 @@
-import { switchValue } from '../../stores/settings';
+import { episodeFilters, filterFor } from '../episodes/filters';
+import type { Settings } from '../../stores/settings';
 import { discussionEvent, type DiscussionEvent } from '../discussion/requests';
 import { resumePrompt, type Prompt } from './resume';
 import { selection } from '../episodes/selection';
@@ -24,8 +25,7 @@ type Queue = {
   enabled: boolean;
   editing: boolean;
   auto: boolean | null;
-  setting: boolean | null;
-  legacyAuto: boolean;
+  defaultAuto: boolean;
 };
 export type WatchInput = {
   now: string;
@@ -69,6 +69,7 @@ export type WatchInput = {
   hasPart: boolean;
   resume: Resume | null;
   queue: Queue;
+  badges: boolean;
   related: boolean;
   subtitles: boolean;
   supplemented: boolean;
@@ -229,7 +230,7 @@ function queuePlan(e: WatchInput) {
   });
   const progress = (BigInt(q.index) + 1n).toString() + '/' + q.items;
   const editing = q.items > 1 && q.editing;
-  const auto = switchValue(q.auto, q.setting, q.legacyAuto === true);
+  const auto = q.auto ?? q.defaultAuto;
   return {
     tabs,
     active,
@@ -248,7 +249,7 @@ function queuePlan(e: WatchInput) {
             ? 'episode'
             : 'part',
     partPatch: { partNumber: null, startMs: 0, summaryClosed: false },
-    filterMin: active === 'queue' ? null : 15,
+    filter: filterFor(active),
     reveal: active !== 'chapters',
     editing,
     reorder: q.items > 1,
@@ -313,6 +314,31 @@ function errorPanel(e: WatchInput['error']) {
   return { title: '视频信息加载失败', hint: '请检查网络连接后重试。', retry: true };
 }
 
+export type WatchFacts = Omit<
+  WatchInput,
+  'query' | 'queue' | 'related' | 'badges' | 'subtitles' | 'resume'
+> & {
+  query: Omit<Query, 'show'>;
+  queue: Omit<Queue, 'enabled' | 'showChapters' | 'defaultAuto'> & { enabled?: boolean };
+  resume: Omit<Resume, 'automatic' | 'show' | 'sync'> | null;
+};
+
+export function watchFromFacts(e: WatchFacts, prefs: ReturnType<Settings['reading']>) {
+  return watchEvent({
+    ...e,
+    query: { ...e.query, show: prefs.comments },
+    queue: {
+      ...e.queue,
+      enabled: e.queue.enabled ?? prefs.queue,
+      showChapters: prefs.chapters,
+      defaultAuto: prefs.auto,
+    },
+    related: prefs.related,
+    badges: prefs.badges,
+    subtitles: prefs.subtitles,
+    resume: e.resume && { ...e.resume, ...prefs.prompt },
+  });
+}
 export function watchEvent(e: WatchInput) {
   const q = e.query;
   const query = discussionEvent(q);
@@ -355,6 +381,7 @@ export function watchEvent(e: WatchInput) {
     tabs,
     active,
     queue,
+    subtitleFilter: episodeFilters.subtitles,
     controls: controls(e),
     error: e.hero === 'none' && !loading ? errorPanel(e.error) : null,
     stage: !e.playing && (e.hero === 'play' || e.hero === 'live'),
@@ -394,6 +421,7 @@ export function watchEvent(e: WatchInput) {
             ? 'empty'
             : 'list',
     discussion: {
+      badges: e.badges,
       signed: comments.compose,
       disabled: !q.interact,
       thread: active === 'comments' && e.thread,

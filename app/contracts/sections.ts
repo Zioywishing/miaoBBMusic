@@ -86,6 +86,7 @@ export type FolderFilter = {
   descending: boolean;
   choices: { id: string; label: string; active: boolean }[];
 };
+export type QueueTools = { play: string; enqueue: string } | null;
 export type List =
   | { kind: 'libraryTabs'; key: ShelfKey; entries: Tab[]; font: number }
   | {
@@ -98,16 +99,18 @@ export type List =
     }
   | {
       kind: 'cloudFolders';
+      queueTools: QueueTools;
       external: boolean;
       showSearch: boolean;
       orders: { id: string; label: string; active: boolean }[];
     }
   | import('./subscriptions').SubscriptionSection
-  | { kind: 'localFolders'; filter: FolderFilter }
+  | { kind: 'localFolders'; filter: FolderFilter; queueTools: QueueTools }
   | { kind: 'libraryGate'; icon?: string; title?: string; gap: number; hint: string; label: string }
   | { kind: 'laterFilters'; all: string; unfinished: string; pending: boolean }
   | {
       kind: 'watchLater';
+      queueTools: QueueTools;
       menu: { action: 'all' | 'viewed'; label: string; prompt: string }[];
       loading: boolean;
       showQueue: boolean;
@@ -211,7 +214,7 @@ export type PlayerPart =
       refresh: string;
       author: string;
     }
-  | { kind: 'roomChat'; box: Box; online: boolean };
+  | { kind: 'roomChat'; box: Box; panel: import('./chat').ChatPanel };
 export type SearchFacts = {
   filters?: Readonly<Record<string, string | number | boolean>>;
   results: boolean;
@@ -233,6 +236,8 @@ export type Group =
   | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
 import type { Dest } from '../router/routes';
 export interface PageInput {
+  room?: import('./chat').RoomView;
+  queueVisible?: Accessor<boolean>;
   folderFilter?: FolderFilter | undefined;
   editor?: GroupEditor | undefined;
   forceDark?: boolean;
@@ -330,6 +335,7 @@ export interface Snapshot {
     known: boolean;
     prompt: boolean;
     hasRoom: boolean;
+    chat?: import('./chat').ChatFacts;
     online: boolean;
     controls: boolean;
     title: boolean;
@@ -487,9 +493,9 @@ export type Row =
         | 'liveTabs'
         | 'liveRooms'
         | 'liveGate'
-        | 'errors'
-        | 'lightbox';
-    };
+        | 'errors';
+    }
+  | { kind: 'lightbox'; controls: import('./photo').PhotoControls };
 export type SearchWidget =
   | {
       kind: 'searchBar';
@@ -554,7 +560,7 @@ export type GroupEditor = {
 };
 export type BoundPage = {
   receive?: (snapshot: Snapshot | undefined) => void;
-  project: () => Pick<PageInput, 'editor' | 'folderFilter'>;
+  project: () => Pick<PageInput, 'editor' | 'folderFilter' | 'room'>;
 };
 
 type CreateGroup = { label: string; prompt: string };

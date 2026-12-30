@@ -371,7 +371,7 @@ impl DialogMotion {
 
         sheet: &crate::script::Sheet,
     ) {
-        let gallery = sheet.gallery;
+        let gallery = sheet.photo.is_some();
         if !gallery {
             if sheet.scrim {
                 animated_scrim(ui, ui.p.scrim, opacity);

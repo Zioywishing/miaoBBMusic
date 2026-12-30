@@ -109,8 +109,6 @@ export function socialControls(ctx: Context) {
     feedTitle: '登录后查看关注动态',
     feedHint: '登录后查看关注 UP 主的最新投稿',
     liveHint: '登录后查看关注的开播主播',
-    chatHint: '登录后参与直播聊天',
-    chatEnabled: ctx.signedIn,
     user: 'space',
     all: { label: '全部', params: { tab: 'followings', standalone: true } },
     group: 'groups',

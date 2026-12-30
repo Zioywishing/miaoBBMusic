@@ -75,6 +75,8 @@ export function createOwners(api: Capabilities) {
       presentation: () => views.presentation(),
       pageBinding: () => views.binding(),
       preferenceValues: () => settings.values,
+      queueVisible: () => settings.display().queue,
+      reading: settings.reading,
       searchOpen: () => views.searchOpen(),
     },
     ...events,

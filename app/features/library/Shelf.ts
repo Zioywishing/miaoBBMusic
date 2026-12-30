@@ -26,6 +26,9 @@ function ShelfContents(tree: WidgetTree) {
 import type { Tab, List } from '../../contracts/sections';
 import { scroll, type Row, type PageInput, type Snapshot } from '../../contracts/sections';
 import { request } from './policy';
+export function queueTools(visible: boolean) {
+  return visible ? { play: '播放全部', enqueue: '加入队列' } : null;
+}
 export function access(p: PageInput, s: Snapshot) {
   const source = s.library;
   const policy = request(

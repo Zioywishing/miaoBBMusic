@@ -196,6 +196,7 @@ pub(crate) struct Plan {
     tabs: Vec<Choice>,
     active: String,
     queue: QueuePlan,
+    subtitle_filter: ListFilter,
     controls: Controls,
     discussion: DiscussionPlan,
     related: String,
@@ -227,6 +228,7 @@ struct Choice {
 }
 #[derive(Deserialize, Default)]
 struct DiscussionPlan {
+    badges: bool,
     signed: bool,
     disabled: bool,
 
@@ -267,7 +269,7 @@ struct QueuePlan {
     enqueue: bool,
     row: RowAction,
     part_patch: Value,
-    filter_min: Option<usize>,
+    filter: Option<ListFilter>,
     reveal: bool,
     editing: bool,
     reorder: bool,
@@ -359,37 +361,24 @@ enum Click {
     },
 }
 
-// Exact, bounded memoization of pure projections. The cache holds no VM, page,
-// command, media resource or playback clock. A local-history freshness boundary
-// is the only scheduled invalidation; progress links bind at mount time.
-thread_local! {
-    static PLANS: RefCell<Vec<(Value, Rc<Plan>, Option<u64>)>> = const { RefCell::new(Vec::new()) };
-}
-fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
-    if let Some(hit) = PLANS.with_borrow(|cache| {
-        cache
-            .iter()
-            .find(|(key, _, until)| key == &input && until.is_none_or(|t| now_ms() < t))
-            .map(|(_, plan, _)| plan.clone())
-    }) {
-        return hit;
+// Standalone discussions have one read-only projection per scene. The
+// settings owner invalidates it on edits and receipts, including rollback.
+fn project(ui: &mut Ui<'_>, input: Value) -> Rc<Plan> {
+    let scene = &mut ui.scene;
+    if scene.discussion_plan.peek().is_some_and(refresh_deadline) {
+        scene.discussion_plan.invalidate();
     }
-    input["now"] = json!(now_ms().to_string());
-    let plan = match ui.scene.script.program().watch::<Plan>(&input) {
-        Ok(plan) => Rc::new(plan),
+    match scene.discussion_plan.read(input, |facts| {
+        let mut event = facts.clone();
+        event["now"] = json!(now_ms().to_string());
+        scene.script.program().watch::<Plan>(&event)
+    }) {
+        Ok(plan) => plan,
         Err(error) => {
-            ui.scene.error = Some(error);
-            return Rc::default();
+            scene.error = Some(error);
+            Rc::default()
         }
-    };
-    input.as_object_mut().unwrap().remove("now");
-    let until = plan.expires.as_deref().and_then(|t| t.parse().ok());
-    PLANS.with_borrow_mut(|cache| {
-        cache.retain(|(key, _, _)| key != &input);
-        cache.truncate(3);
-        cache.insert(0, (input, plan.clone(), until));
-    });
-    plan
+    }
 }
 
 pub(crate) struct Watch<'a> {
@@ -456,11 +445,6 @@ impl<'a> Watch<'a> {
         let pgc = &d["pgc"];
         let rel = &d["relation"];
         let p = &ui.route.params;
-        let settings = if ui.settings.is_object() {
-            ui.settings
-        } else {
-            &extra["settings"]
-        };
         let auth = if ui.auth.is_object() {
             ui.auth
         } else {
@@ -475,7 +459,7 @@ impl<'a> Watch<'a> {
             "sort":token(&p["commentSort"]),"routeSort":token(&p["sort"]),
             "previous":token(&extra["commentSort"]),"loaded":c.is_object(),
             "cursor":n(&p["commentNext"])>0||!s(&p["commentOffset"]).is_empty(),
-            "show":settings["showComments"]!=false,"interact":pgc["canInteract"]!=false
+            "interact":pgc["canInteract"]!=false
         }).as_object().unwrap().clone());
         let queue = self.queue;
         let section = self
@@ -492,15 +476,14 @@ impl<'a> Watch<'a> {
             .iter()
             .position(|part| same_part(&part["id"], &extra["partId"]));
         let queue_input = json!({
-            "parts":self.parts.len(),"chapters":self.chapters.len(),"showChapters":settings["showVideoChapters"]==true,
+            "parts":self.parts.len(),"chapters":self.chapters.len(),
             "episodes":self.sections.iter().map(|v|rows(&v["episodes"]).len()).sum::<usize>(),
             "declared":n(&d["season"]["epCount"]).to_string(),"seasons":rows(&pgc["seasons"]).len(),
             "sections":self.sections.len(),"preferred":section,"current":current,
             "items":queue.items.len(),"index":queue.selected.map_or(-1,|i| i as i64).to_string(),
             "selected":token(&p["watchQueue"]),"mode":queue.mode,
-            "enabled":ui.settings["enablePlayQueue"]==true,"editing":p["watchReorder"]==true,
-            "auto":queue.auto,"setting":ui.settings["autoNext"].as_bool(),
-            "legacyAuto":ui.settings["autoPlayNext"]==true
+            "editing":p["watchReorder"]==true,
+            "auto":queue.auto
         });
         let summary = &extra["summary"];
         let summary_failed = extra["summaryError"].is_string();
@@ -539,8 +522,8 @@ impl<'a> Watch<'a> {
             "liked":rel["liked"]==true,"coined":n(&rel["coined"]).to_string(),
             "saved":rel["favorited"]==true||extra["favorite"]==true,
             "episode":social_id(&pgc["epId"]),"part":part,"hasPart":!s(&extra["partId"]).is_empty()||n(&extra["partId"])>0,
-            "resume":self.resume_input(ui),"queue":queue_input,"related":settings["showRelated"]!=false,
-            "subtitles":settings["showSubtitles"]==true,"supplemented":extra["supplemented"]==true,
+            "resume":self.resume_input(ui),"queue":queue_input,
+            "supplemented":extra["supplemented"]==true,
             "relatedEmpty":rows(&extra["related"]).is_empty(),"relatedFailed":extra["relatedError"].is_string(),
             "closed":error.contains("关闭评论区")||error.contains("评论区已不存在"),
             "commentFailed":!error.is_empty(),"moreFailed":extra["commentsMoreError"].is_string(),
@@ -2606,8 +2589,6 @@ impl Watch<'_> {
         let input = json!({
             "dismissed":p["resumeDismissed"]==true,"explicitTime":!p["startMs"].is_null(),
             "explicitPart":n(&p["partId"])>0||n(&p["partNumber"])>0,
-            "automatic":ui.settings["resumePlayback"]==true,"show":ui.settings["showResumePrompt"]==true,
-            "sync":ui.settings["syncCloudHistory"]!=false,
             "watched":n(&previous["watchedAt"]).to_string(),
             "local":local,"cloud":remote,
             "episode":pgc.is_object().then(||json!({"ms":n(&pgc["lastTimeMs"]).to_string(),"duration":duration(first).to_string(),
@@ -3009,8 +2990,8 @@ impl Watch<'_> {
             return y - 3.2;
         }
         if !tracks.lines.is_empty() {
-            let filter = if tracks.lines.len() >= 15 {
-                let (top, q) = list_filter(ui, x, y, w, "subtitles");
+            let filter = if tracks.lines.len() >= self.plan.subtitle_filter.threshold {
+                let (top, q) = list_filter(ui, x, y, w, &self.plan.subtitle_filter);
                 y = top;
                 q
             } else {
@@ -3639,8 +3620,14 @@ impl Watch<'_> {
         };
         let mut end = y;
         let draw_list = |ui: &mut Ui<'_>, mut y: f32| {
-            let query = if self.plan.queue.filter_min.is_some_and(|n| count >= n) {
-                let (top, query) = list_filter(ui, x, y, w, active);
+            let query = if let Some(filter) = self
+                .plan
+                .queue
+                .filter
+                .as_ref()
+                .filter(|f| count >= f.threshold)
+            {
+                let (top, query) = list_filter(ui, x, y, w, filter);
                 y = top;
                 query
             } else {
@@ -4240,13 +4227,16 @@ fn queue_row(
     }
 }
 
-fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, active: &str) -> (f32, String) {
-    let (key, title) = match active {
-        "subtitles" => ("subtitleFilter", "搜索字幕…"),
-        "chapters" => ("chaptersFilter", "筛章节…"),
-        "parts" => ("partsFilter", "筛分 P…"),
-        _ => ("seasonFilter", "筛合集…"),
-    };
+#[derive(Deserialize, Default)]
+struct ListFilter {
+    key: String,
+    placeholder: String,
+    threshold: usize,
+    gap: f32,
+}
+
+fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, filter: &ListFilter) -> (f32, String) {
+    let (key, title) = (filter.key.as_str(), filter.placeholder.as_str());
     let p = ui.p;
     let query = s(&ui.route.params[key]).to_string();
     let h = if touch(ui) { 44. } else { 36. };
@@ -4281,10 +4271,7 @@ fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, active: &str) -> (f32, S
             local(json!({"kind":"detailFilter","target":key,"value":""})),
         );
     }
-    (
-        y + h + if active == "subtitles" { 8. } else { 7.2 },
-        query.to_lowercase(),
-    )
+    (y + h + filter.gap, query.to_lowercase())
 }
 
 impl Watch<'_> {
@@ -4563,7 +4550,7 @@ impl Watch<'_> {
         let p = ui.p;
         let sub = root > 0;
         let name = s(&item["memberName"]);
-        let badges = ui.settings["showCommentBadges"] == true;
+        let badges = self.plan.discussion.badges;
         let (pad, inset, diameter, gap) = (16., 0., 32., 12.);
         let left = x + inset + diameter + gap;
         let width = (x + w - inset - left).max(1.);
@@ -4708,6 +4695,7 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
     let mut engine = lim_ui_core::UiEngine::new();
     let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
 
+    scene.script.program().session::<Value>(&json!({"op":"boot","auth":{"status":page.extra["auth"]["status"]},"settings":page.extra["settings"]})).unwrap();
     let parent = scene.layer(&mut engine, scene.root, 390., 844.);
     let mut ui = Ui {
         window: None,
@@ -4947,6 +4935,7 @@ mod tests {
         let route = Route::root("detail");
         let settings = json!({"coarsePointer":true,"showCommentBadges":true});
         let auth = json!({"status":"authenticated","user":{"id":"3"}});
+        scene.script.program().session::<Value>(&json!({"op":"boot","auth":{"status":"authenticated","uid":"3"},"settings":settings})).unwrap();
         let mut mount = |page: &Page, offset: Option<f32>, thread: bool| {
             scene.clear(&mut engine).unwrap();
             let parent = scene.layer(&mut engine, scene.root, 390., 160.);

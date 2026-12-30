@@ -520,7 +520,11 @@ fn resources(
     for chunk in list(&data["items"]).chunks(BATCH) {
         let input: Vec<_> = chunk
             .iter()
-            .map(|i| json!({"aid":number(&i["aid"])>0,"invalid":i["invalid"]==true}))
+            .map(|i| {
+                let mut facts = resource_facts(i);
+                facts["aid"] = json!(number(&i["aid"]) > 0);
+                facts
+            })
             .collect();
         let rules: Vec<Value> = decide(
             vm,
@@ -676,6 +680,47 @@ fn import_menu(root: &Value, folder_id: u64, title: &str) -> Action {
 mod selection_tests {
     use super::*;
     use miaobb_native_host::{HostConfig, NativeHost};
+
+    #[test]
+    fn availability_is_bound_once_for_display_and_bulk_play_across_batches() {
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut items = vec![json!({"title":"演出","bvid":"BV123","aid":4}); BATCH + 1];
+        items[0] = json!({"title":"已失效视频","bvid":"BV1","aid":1});
+        items[1] = json!({"title":"独立 ID","videoId":"av2","aid":2});
+        items[2] = json!({"title":"失效","invalid":true,"bvid":"BV3","aid":3});
+        items[BATCH] = json!({"title":"已失效视频","videoId":"av5","aid":5});
+        let data = json!({"items":items});
+        let mut cloud = Page::default();
+        resources(
+            &vm,
+            &json!({"folderId":5,"tab":"cloud"}),
+            &mut cloud,
+            true,
+            &Value::Null,
+            data.clone(),
+        )
+        .unwrap();
+        let later = activity::present(&vm, &json!({}), &json!({"kind":"later"}), data).unwrap();
+        assert_eq!(cloud.folders.videos.len(), BATCH + 1);
+        assert_eq!(later.activity.len(), BATCH + 1);
+        for i in 0..=BATCH {
+            let available = (3..BATCH).contains(&i);
+            assert_eq!(
+                cloud.folders.videos[i].open != Action::None,
+                available,
+                "cloud {i}"
+            );
+            assert_eq!(
+                later.extra["items"][i]["_library"]["unavailable"],
+                !(available || i < 2),
+                "later {i}"
+            );
+        }
+        let fields =
+            resource_facts(&json!({"title":"a".repeat(256),"coverUrl":"secret","bvid":"secret"}));
+        assert!(fields["shortTitle"].is_null());
+        assert!(!fields.to_string().contains("secret"));
+    }
 
     async fn fixture() -> (tempfile::TempDir, Host) {
         let dir = tempfile::tempdir().unwrap();

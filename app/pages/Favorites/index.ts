@@ -1,6 +1,6 @@
 import { subscriptions } from './subscriptions';
 import type { PageInput, Snapshot } from '../../contracts/sections';
-import { access, shelf } from '../../features/library/Shelf';
+import { access, shelf, queueTools } from '../../features/library/Shelf';
 export function Favorites(p: PageInput, s: Snapshot) {
   const { gate, external } = access(p, s);
   const tab = p.params?.tab;
@@ -50,6 +50,7 @@ export function Favorites(p: PageInput, s: Snapshot) {
             }
           : {
               kind: 'cloudFolders',
+              queueTools: queueTools(p.queueVisible?.() ?? false),
               external,
               orders,
               showSearch: (folder?.count ?? 0) >= 12 || !!folder?.query,
@@ -62,7 +63,11 @@ export function Favorites(p: PageInput, s: Snapshot) {
               s.library?.records ?? 0,
               s.library?.seasons,
             )
-          : { kind: 'localFolders', filter: p.folderFilter ?? filteredFolder() },
+          : {
+              kind: 'localFolders',
+              queueTools: queueTools(p.queueVisible?.() ?? false),
+              filter: p.folderFilter ?? filteredFolder(),
+            },
     1248,
   );
 }
