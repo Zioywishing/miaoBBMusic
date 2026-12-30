@@ -49,9 +49,7 @@ impl App {
         let composing = if self.editor.composing {
             let doc_val = self.editor.document.value();
             if doc_val.text == text {
-                doc_val
-                    .composing
-                    .map(|r| Utf16Range::new(r.start, r.end))
+                doc_val.composing.map(|r| Utf16Range::new(r.start, r.end))
             } else {
                 self.host_io
                     .ime_session()
@@ -213,9 +211,7 @@ impl App {
                 doc_val.selection.base,
                 doc_val.selection.extent,
             )),
-            composing: doc_val
-                .composing
-                .map(|r| Utf16Range::new(r.start, r.end)),
+            composing: doc_val.composing.map(|r| Utf16Range::new(r.start, r.end)),
         };
         if effects.sync_to_ime {
             self.host_io
@@ -341,11 +337,7 @@ impl App {
         });
     }
 
-    pub(super) fn handle_ime_event(
-        &mut self,
-        engine: &mut UiEngine,
-        ev: ImeEvent,
-    ) -> Result<bool> {
+    pub(super) fn handle_ime_event(&mut self, engine: &mut UiEngine, ev: ImeEvent) -> Result<bool> {
         match ev {
             ImeEvent::StateChanged { connection, state } => {
                 if !self.editor.active || self.host_io.active_ime_connection() != Some(connection) {
@@ -489,10 +481,7 @@ mod tests {
         a.editable_snapshot(id, "ni".into(), [2, 2], [0, 2])
             .unwrap();
         assert!(a.editor.composing && a.suggest_at.is_none());
-        a.receive(
-            &mut engine,
-            Event::Suggested(a.generation, "ni".into(), json!(["stale"])),
-        );
+        a.publish_suggestions(a.generation, "ni", json!(["stale"]));
         assert!(a.screen.route.params["_suggestions"].is_null());
         a.editable_snapshot(id, "你好🌱".into(), [4, 4], [0, 4])
             .unwrap();

@@ -1,19 +1,59 @@
 //! Follow groups use signed IDs. The built-in special group is -10 and the
 //! default group (0) is exclusive of all other selections.
 use super::*;
-use std::collections::BTreeSet;
+use crate::bindings::Program;
 
-pub(super) async fn load(host: &Host, route: &Route) -> Result<Page> {
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Mode {
+    Assignment,
+    Members,
+    List,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Groups {
+    rows: Vec<Group>,
+    member_group: isize,
+    save: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+struct Group {
+    active: bool,
+    toggle: Vec<String>,
+    editable: bool,
+}
+
+fn signed(id: &Value) -> String {
+    id.as_i64().map(|id| id.to_string()).unwrap_or_default()
+}
+fn ids(data: &Value) -> Vec<String> {
+    items(data).iter().map(signed).collect()
+}
+fn numbers(ids: &[String]) -> Result<Vec<i64>> {
+    ids.iter()
+        .map(|id| id.parse().map_err(|_| "关注分组编号无效".to_owned()))
+        .collect()
+}
+pub(super) fn plan(program: &Program, route: &Route) -> Result<Mode> {
+    let p = &route.params;
+    program
+        .social(&json!({"type":"groups","mid":comments::id(&p["mid"]),"tag":signed(&p["tagId"])}))
+        .map_err(|_| "关注分组请求生成失败，请重试".into())
+}
+pub(super) async fn load(
+    host: &Host,
+    route: &Route,
+    mode: Mode,
+    owner: &impl SocialOwner,
+) -> Result<Page> {
     let p = &route.params;
     let mid = num(&p["mid"]);
-    let tag_id = p["tagId"].as_i64();
     let context = async {
-        if mid != 0 {
-            call(host, "relation.userTags", json!({"fid":mid})).await
-        } else if tag_id.is_some() {
-            call(host, "relation.tagMembers", p.clone()).await
-        } else {
-            Ok(Value::Null)
+        match mode {
+            Mode::Assignment => call(host, "relation.userTags", json!({"fid":mid})).await,
+            Mode::Members => call(host, "relation.tagMembers", p.clone()).await,
+            Mode::List => Ok(Value::Null),
         }
     };
     let (groups, context) = tokio::join!(call(host, "relation.tags", json!({})), context);
@@ -22,14 +62,23 @@ pub(super) async fn load(host: &Host, route: &Route) -> Result<Page> {
     let mut out = page("关注分组");
     let tags = items(&groups["items"]);
     out.extra["groups"] = groups["items"].clone();
-    if mid != 0 {
+    let view: Groups = owner
+        .decide(json!({
+            "type":"groupRows","tags":tags.iter().map(|t|signed(&t["tagId"])).collect::<Vec<_>>(),
+            "tag":signed(&p["tagId"]),"stored":ids(&context["tagIds"]),
+            "selected":p["selectedTagIds"].is_array().then(||ids(&p["selectedTagIds"])),
+        }))
+        .await?;
+    if view.rows.len() != tags.len() {
+        return Err("关注分组列表不完整".into());
+    }
+    if mode == Mode::Assignment {
         out.extra["mid"] = json!(mid);
         out.extra["name"] = route.params["name"].clone();
-        assignment(&mut out, route, mid, tags, &context);
-    } else if let Some(id) = tag_id {
+        assignment(&mut out, route, mid, tags, &context, &view)?;
+    } else if mode == Mode::Members {
         let group = tags
-            .iter()
-            .find(|v| v["tagId"] == id)
+            .get(view.member_group as usize)
             .ok_or_else(|| "此分组已被删除".to_owned())?;
         out.title = format!("{}  ·  {} 人", s(&group["name"]), count(&context["total"]));
         out.extra["group"] = group.clone();
@@ -48,13 +97,13 @@ pub(super) async fn load(host: &Host, route: &Route) -> Result<Page> {
         pager(&mut out, route, &context);
     } else {
         out.blocks.push(Block::Buttons(vec![create_button()]));
-        for tag in tags {
+        for (tag, row) in tags.iter().zip(&view.rows) {
             let Some(id) = tag["tagId"].as_i64() else {
                 continue;
             };
             let name = s(&tag["name"]);
             let mut actions = Vec::new();
-            if id > 0 {
+            if row.editable {
                 actions.push(Button::new(
                     "重命名",
                     input(
@@ -104,59 +153,39 @@ fn create_button() -> Button {
     )
 }
 
-fn assignment(out: &mut Page, route: &Route, mid: u64, groups: &[Value], saved: &Value) {
+fn assignment(
+    out: &mut Page,
+    route: &Route,
+    mid: u64,
+    groups: &[Value],
+    saved: &Value,
+    view: &Groups,
+) -> Result<()> {
     let name = s(&route.params["name"]);
     out.title = if name.is_empty() {
         "设置分组".into()
     } else {
         format!("设置分组  ·  {name}")
     };
-    let incoming = &route.params["selectedTagIds"];
-    let read_ids = |ids: &Value| -> BTreeSet<i64> {
-        items(ids)
-            .iter()
-            .filter_map(Value::as_i64)
-            .filter(|&id| id != 0)
-            .collect()
-    };
-    let stored = read_ids(&saved["tagIds"]);
-    let selected = if incoming.is_array() {
-        read_ids(incoming)
-    } else {
-        stored.clone()
-    };
     out.extra["tagIds"] = saved["tagIds"].clone();
     let mut choices = Vec::new();
-    for group in groups {
-        let Some(id) = group["tagId"].as_i64() else {
+    for (group, row) in groups.iter().zip(&view.rows) {
+        if group["tagId"].as_i64().is_none() {
             continue;
-        };
-        let mut toggled = selected.clone();
-        let active = if id == 0 {
-            toggled.clear();
-            selected.is_empty()
-        } else if toggled.remove(&id) {
-            true
-        } else {
-            toggled.insert(id);
-            false
-        };
+        }
+        let toggled = numbers(&row.toggle)?;
         choices.push(
             Button::new(
                 s(&group["name"]),
                 Action::Run("ui.params", json!({"selectedTagIds":toggled})),
             )
-            .active(active),
+            .active(row.active),
         );
     }
     out.blocks.push(Block::Buttons(choices));
     let mut controls = vec![create_button()];
-    if selected != stored {
-        let ids = if selected.is_empty() {
-            json!([0])
-        } else {
-            json!(selected)
-        };
+    if let Some(ids) = &view.save {
+        let ids = numbers(ids)?;
         controls.push(
             Button::new(
                 "保存",
@@ -172,4 +201,5 @@ fn assignment(out: &mut Page, route: &Route, mid: u64, groups: &[Value], saved: 
         controls.push(Button::new("完成", Action::Back));
     }
     out.blocks.push(Block::Buttons(controls));
+    Ok(())
 }

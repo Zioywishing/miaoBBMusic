@@ -1,14 +1,14 @@
 """Additional Android checks on a new fixture session with default settings."""
 from probe import adb, ACTIVITY, check, focused, hits, hold_tile, key, read, record, start, tap
-from suite import nav, play_paused, ready_sec
+from suite import nav, play_paused, queue_setup, rail_targets, ready_sec
 
 
 def burst():
     """Exercise sub-transition navigation and check interactive recovery."""
     base = read()
     actions = []
-    for dest in ("settings", "home", "search", "history", "favorites", "search", "home"):
-        _, _, x, y, *_ = [row for row in hits(base, "go."+dest) if row[3] <= 100][-1]
+    for dest in ("me", "home", "following", "me", "messages", "following", "home"):
+        _, _, x, y, *_ = rail_targets(base, dest)[-1]
         actions.append((dest, x, y))
     guard = "dumpsys window | grep -F mCurrentFocus | grep -qF '" + ACTIVITY + "' || exit 73"
     focused()
@@ -31,6 +31,7 @@ def close_panel():
 def media_modes():
     start()
     burst()
+    queue_setup()
     play_paused()
     tap("player.scrub", delay=.65)
     anchor = check("before-listening", frame=True, paused=True,

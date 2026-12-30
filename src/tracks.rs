@@ -5,9 +5,11 @@ mod danmaku;
 mod data;
 mod format;
 mod lyrics;
+mod planner;
 #[cfg(test)]
 mod tests;
 
+use crate::bindings::Program;
 use crate::model::{Host, Result, call};
 use danmaku::{Stream, Style};
 use data::{Catalog, Cues, Load, Lyrics, Target};
@@ -48,7 +50,8 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Choice {
     Online(usize),
     Lyrics,
@@ -56,6 +59,7 @@ enum Choice {
 }
 
 pub struct Tracks {
+    program: Program,
     host: Host,
     runtime: Handle,
     wake: crate::wakeup::WakeupHub,
@@ -78,8 +82,9 @@ pub struct Tracks {
 }
 
 impl Tracks {
-    pub fn new(host: Host, runtime: Handle) -> Self {
+    pub(crate) fn new(host: Host, runtime: Handle, program: Program) -> Self {
         Self {
+            program,
             host,
             runtime,
             wake: crate::wakeup::WakeupHub::new(),
@@ -128,7 +133,11 @@ impl Tracks {
     pub fn clear(&mut self) {
         let had_video = !self.media.video_id.is_empty();
         let wake = self.wake.clone();
-        *self = Self::new(self.host.clone(), self.runtime.clone());
+        *self = Self::new(
+            self.host.clone(),
+            self.runtime.clone(),
+            self.program.clone(),
+        );
         self.wake = wake;
         self.dirty = had_video;
     }
@@ -155,35 +164,9 @@ impl Tracks {
         if previous == Some(&next) {
             return;
         }
-        let changed_subtitles = previous.is_some_and(|p| p.subtitles != next.subtitles);
-        let changed_chapters = previous.is_some_and(|p| p.chapters != next.chapters);
-        let changed_language = previous.is_some_and(|p| p.language != next.language);
-        if changed_subtitles {
-            self.subtitle_override = None;
-            self.reset_selection();
-            self.catalog = Load::Idle;
-            self.lyrics = Load::Idle;
-        } else if changed_language && matches!(self.primary, Some(Choice::Online(_))) {
-            // A local lyrics selection is independent of the language setting.
-            if let Some(index) = self.catalog.get().and_then(|c| c.preferred(&next.language))
-                && self.primary != Some(Choice::Online(index))
-            {
-                self.primary = Some(Choice::Online(index));
-                if self.secondary == self.primary {
-                    self.secondary = None;
-                }
-                self.line_page = self.line_page.map(|_| 0);
-            }
+        if let Err(message) = self.update_preferences(next) {
+            self.settings = Load::Error(message);
         }
-        if changed_chapters {
-            self.chapter_override = None;
-            self.chapters = Load::Idle;
-        }
-        if !next.show_danmaku {
-            self.comments = Load::Idle;
-        }
-        self.settings = Load::Ready(next);
-        self.sync();
         self.dirty = true;
     }
 
@@ -191,13 +174,6 @@ impl Tracks {
     /// track selection never enqueue settings writes.
     pub fn take_settings_patch(&mut self) -> Option<Value> {
         self.settings_patch.take()
-    }
-
-    fn reset_selection(&mut self) {
-        self.primary = None;
-        self.secondary = None;
-        self.offset_ms = 0;
-        self.line_page = self.line_page.map(|_| 0);
     }
 
     /// Report one change when controls or loaded data change. Frame timing
@@ -208,94 +184,17 @@ impl Tracks {
         changed |= self.chapters.poll();
         changed |= self.lyrics.poll();
         changed |= self.poll_editor();
-        if self.catalog.poll() {
-            changed = true;
-            // subtitles.list already includes the player-v2 chapter data.
-            if self.chapters_enabled()
-                && let Load::Ready(catalog) = &mut self.catalog
-            {
-                match &mut catalog.chapters {
-                    Ok(list) => self.chapters = Load::Ready(std::mem::take(list)),
-                    Err(error) if self.chapters.idle() => {
-                        self.chapters = Load::Error(error.clone())
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
+        let catalog_changed = self.catalog.poll();
+        changed |= catalog_changed;
         if let Load::Ready(catalog) = &mut self.catalog {
             for track in &mut catalog.tracks {
                 changed |= track.cues.poll();
             }
         }
-        if changed {
-            self.sync();
+        if changed && let Err(message) = self.sync(catalog_changed) {
+            self.settings = Load::Error(message);
         }
         std::mem::take(&mut self.dirty) || changed
-    }
-
-    fn sync(&mut self) {
-        let Some(prefs) = self.settings.get() else {
-            return;
-        };
-        let subtitles = self.subtitles_enabled();
-        let chapters = self.chapters_enabled();
-        if prefs.danmaku {
-            if self.comments.idle() {
-                self.comments =
-                    self.start_load(Stream::load(self.host.clone(), self.media.payload()));
-            }
-            if let Load::Ready(stream) = &mut self.comments {
-                stream.layout(prefs.style, subtitles);
-            }
-        } else {
-            self.comments.cancel();
-        }
-
-        if subtitles {
-            if self.catalog.idle() {
-                self.catalog = self.start_load(self.media.clone().catalog(self.host.clone()));
-            }
-            if self.lyrics.idle() {
-                self.lyrics = self.start_load(self.media.clone().lyrics(self.host.clone()));
-            }
-            if self.primary.is_none() {
-                if let Some(lyrics) = self.local() {
-                    self.secondary =
-                        (!lyrics.translation.lines.is_empty()).then_some(Choice::Translation);
-                    self.primary = Some(Choice::Lyrics);
-                } else if !matches!(self.lyrics, Load::Loading(_))
-                    && let Some(catalog) = self.catalog.get()
-                {
-                    self.primary = catalog.preferred(&prefs.language).map(Choice::Online);
-                }
-            }
-        } else {
-            self.lyrics.cancel();
-            if !chapters {
-                self.catalog.cancel();
-            }
-        }
-
-        // If only chapters are enabled, avoid listing or fetching subtitles.
-        if !chapters {
-            self.chapters.cancel();
-        } else if self.chapters.idle() && !matches!(self.catalog, Load::Loading(_)) {
-            self.chapters = self.start_load(self.media.clone().chapters(self.host.clone()));
-        }
-
-        if let Load::Ready(catalog) = &mut self.catalog {
-            for (index, track) in catalog.tracks.iter_mut().enumerate() {
-                let choice = Some(Choice::Online(index));
-                if subtitles && (self.primary == choice || self.secondary == choice) {
-                    if track.cues.idle() {
-                        track.fetch(&self.runtime, &self.host, &self.wake);
-                    }
-                } else {
-                    track.cues.cancel();
-                }
-            }
-        }
     }
 
     fn local(&self) -> Option<&Lyrics> {

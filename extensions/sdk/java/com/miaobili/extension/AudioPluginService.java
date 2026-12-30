@@ -2,6 +2,7 @@ package com.miaobili.extension;
 
 import android.annotation.TargetApi;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Binder;
 import android.os.CancellationSignal;
@@ -21,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -29,21 +31,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Base service for an independent Android audio extension APK (API 27+).
- * Export a subclass with the ACTION intent filter. An isolated process is
- * supported. The host supplies all samples via a session-specific shared region.
- * By default, one client UID per service instance. Reconnecting that UID
- * replaces the active session. The next processor starts after the previous one is closed.
- */
+/** Private MBX worker. Each explicit host binding owns its DSP and shared PCM region. */
 @TargetApi(27)
 public abstract class AudioPluginService extends Service {
-    public static final String ACTION = "com.miaobili.lim.AUDIO_PLUGIN_V1";
-
-    /** Each session owns one processor. All three calls run on its serial audio worker. */
-    public interface Processor {
+    /** Created and released on this binding's serial audio worker. */
+    protected interface Processor {
         /** Called before the first block and after a discontinuity, seek or format change. */
-        default void reset(int sampleRate, int channels) {}
+        void reset(int sampleRate, int channels);
 
         /**
          * Overwrite interleaved, signed PCM16 in place. The native-order direct
@@ -55,79 +49,38 @@ public abstract class AudioPluginService extends Service {
         void process(ByteBuffer pcm, int frames, int sampleRate, int channels,
                      long positionFrames, float[] parameters);
 
-        /** Release any native state. */
-        default void close() {}
-    }
-
-    /** Create independent DSP state on the audio worker, never on the service main thread. */
-    protected Processor createProcessor() {
-        throw new UnsupportedOperationException("Expected a processor factory");
-    }
-
-    /**
-     * Private hosts may opt into one endpoint per explicit binding URI. The
-     * default keeps the standalone APK's single-client and reconnect policy.
-     * Called on the service main thread. Never resolve or load plugins here.
-     */
-    protected boolean independentBindings() { return false; }
-
-    /** Runs on this binding's audio worker. No plugin state is service-global. */
-    protected Processor createProcessor(Intent binding) throws Exception {
-        return createProcessor();
-    }
-
-    /** Optional, instance-scoped replacements for the two legacy service hooks. */
-    protected interface BoundProcessor extends Processor {
-        default WindowProcessor windows() { return null; }
+        WindowProcessor windows();
+        /** May run alongside PCM. Serialized with model preparation and window processing. */
         String runTask(String id, float[] parameters, CancellationSignal signal) throws Exception;
+        void close();
     }
 
-    /**
-     * Optional non-realtime job. Runs concurrently with process() on its own
-     * thread. Poll cancellation.throwIfCanceled() between chunks of work.
-     * Return one JSON object of at most 16,384 characters.
-     */
-    protected String runTask(String id, float[] parameters, CancellationSignal cancellation)
-            throws Exception {
-        return Wire.error("此插件不支持后台任务");
-    }
+    protected abstract Processor createProcessor(Intent binding) throws Exception;
 
     /** A temporary lack of output. The host may request the next window. */
-    public static final class WindowNotReadyException extends RuntimeException {
+    protected static final class WindowNotReadyException extends RuntimeException {
         private static final long serialVersionUID = 1L;
+        public WindowNotReadyException() {}
     }
 
-    /**
-     * Optional vocal provider. prepare, separate, close and this service's
-     * runTask callbacks are serialized on one dedicated worker. The factory
-     * itself runs before READY and must not load a model. No PCM crosses JSON.
-     */
-    public interface WindowProcessor {
-        /** True only when parameter 2 is the optional four-way mix selector. */
-        default boolean mixPresets() { return false; }
-        /** Concatenate whole vocal and backing planes in the output region. */
-        default boolean dualStems() { return false; }
+    /** The window worker owns preparation, inference and release. */
+    protected interface WindowProcessor {
+        boolean mixPresets();
+        /** Two planes contain vocals followed by backing, each interleaved stereo. */
+        boolean dualStems();
         /** Return after a successful real inference. Repeated calls must be safe. */
         void prepare(CancellationSignal cancel) throws Exception;
-        /** Equal-length, finite, interleaved stereo float32 vocals, starting at startUs. */
-        float[] separate(float[] stereo, int sampleRate, long startUs,
-                         CancellationSignal cancel) throws Exception;
-        /** A dual provider may return an empty array to intentionally skip a window. */
-        default float[] separate(float[] stereo, int sampleRate, long startUs,
-                                 CancellationSignal cancel, float[] parameters, long epoch,
-                                 long deadlineNs) throws Exception {
-            return separate(stereo, sampleRate, startUs, cancel);
-        }
-        default void close() {}
+        /** Return finite stereo samples for each output plane. */
+        float[] separate(float[] stereo, int sampleRate, long startUs, CancellationSignal cancel,
+                         float[] parameters, long epoch, long deadlineNs) throws Exception;
+        void close();
     }
 
-    /** Returning null keeps the exact V1 READY message and per-block processing. */
-    protected WindowProcessor createWindowProcessor() { return null; }
-
-    /** V1 transport shared by the host and the standalone SDK. All calls are one-way. */
+    /** Private one-way transport between the host and its own worker process. */
     public static final class Wire {
         private Wire() {}
-        public static final String CALLBACK = ACTION + ".Callback";
+        public static final String TOKEN = "com.miaobili.lim.MBX3_WORKER";
+        public static final String CALLBACK = TOKEN + ".Callback";
         public static final int OPEN = IBinder.FIRST_CALL_TRANSACTION;
         public static final int PROCESS = OPEN + 1;
         public static final int TASK = OPEN + 2;
@@ -141,10 +94,10 @@ public abstract class AudioPluginService extends Service {
         public static final int FAILED = READY + 2;
         public static final int RESULT = READY + 3;
         public static final int WINDOW_RESULT = RESULT + 1;
-        public static final int VOCAL_WINDOW = 0x564F434C; // VOCL
-        public static final int WINDOW_VERSION = 1;
-        public static final int MIX_PRESETS = 1;
-        public static final int DUAL_STEMS = 2;
+        // Every READY carries exactly one capability word, including PCM and task bindings.
+        public static final int WINDOWS = 1;
+        public static final int MIX_PRESETS = 2;
+        public static final int DUAL_STEMS = 4;
         // Reserved WINDOW_RESULT control values. Success remains an empty string.
         public static final String WINDOW_SKIPPED = "MBX_SKIP";
         public static final String WINDOW_NOT_READY = "MBX_NOT_READY";
@@ -168,7 +121,7 @@ public abstract class AudioPluginService extends Service {
         }
 
         /** The first two controls are always vocal and backing. An optional
-         * selector lets a single v1 set() atomically change both effective gains. */
+         * selector changes both effective gains atomically. */
         public static float[] windowGains(float[] values, boolean presets) {
             if (values.length < 2) return new float[]{0f, 1f};
             if (!presets || values.length < 3) return values;
@@ -219,6 +172,7 @@ public abstract class AudioPluginService extends Service {
         }
 
         static float[] readParameters(Parcel data, float[] reuse) {
+            if (data.dataAvail() < Integer.BYTES) throw new IllegalArgumentException("missing parameters");
             int n = data.readInt();
             if (n < 0 || n > MAX_PARAMETERS || data.dataAvail() != n * 4) {
                 throw new IllegalArgumentException("parameter count");
@@ -234,7 +188,7 @@ public abstract class AudioPluginService extends Service {
     }
 
     private static boolean notifyClient(IBinder client, int code, long ticket, String message) {
-        return notifyClient(client, code, ticket, message, -1);
+        return notifyClient(client, code, ticket, message, 0);
     }
 
     private static boolean notifyClient(IBinder client, int code, long ticket, String message,
@@ -244,11 +198,7 @@ public abstract class AudioPluginService extends Service {
             out.writeInterfaceToken(Wire.CALLBACK);
             out.writeLong(ticket);
             if (message != null) out.writeString(message);
-            if (code == Wire.READY && windowFlags >= 0) {
-                out.writeInt(Wire.VOCAL_WINDOW);
-                out.writeInt(Wire.WINDOW_VERSION);
-                out.writeInt(windowFlags);
-            }
+            if (code == Wire.READY) out.writeInt(windowFlags);
             return client.transact(code, out, null, IBinder.FLAG_ONEWAY);
         } catch (RemoteException | RuntimeException gone) {
             return false;
@@ -262,9 +212,20 @@ public abstract class AudioPluginService extends Service {
 
     @Override
     public final IBinder onBind(Intent intent) {
-        if (intent == null || !ACTION.equals(intent.getAction())) return null;
-        String key = independentBindings() ? intent.getDataString() : "";
-        if (key == null) return null;
+        if (intent == null || !Wire.TOKEN.equals(intent.getAction())
+                || !new ComponentName(this, getClass()).equals(intent.getComponent())
+                || intent.getData() == null) return null;
+        String id = intent.getStringExtra("mbx_id");
+        String revision = intent.getStringExtra("mbx_rev");
+        String instance = intent.getData().getLastPathSegment();
+        if (id == null || id.isEmpty() || revision == null || revision.isEmpty()
+                || instance == null || intent.getData().getPathSegments().size() != 2) return null;
+        String key = intent.getDataString();
+        try {
+            if (!("mbx://plugin/" + revision + "/" + UUID.fromString(instance)).equals(key)) return null;
+        } catch (IllegalArgumentException malformed) {
+            return null;
+        }
         Endpoint endpoint = endpoints.get(key);
         if (endpoint == null) {
             endpoint = new Endpoint(new Intent(intent));
@@ -274,11 +235,9 @@ public abstract class AudioPluginService extends Service {
     }
 
     @Override
-    public boolean onUnbind(Intent intent) {
-        if (independentBindings()) {
-            Endpoint endpoint = endpoints.remove(intent.getDataString());
-            if (endpoint != null) endpoint.close();
-        }
+    public final boolean onUnbind(Intent intent) {
+        Endpoint endpoint = endpoints.remove(intent.getDataString());
+        if (endpoint != null) endpoint.close();
         return false;
     }
 
@@ -298,26 +257,25 @@ public abstract class AudioPluginService extends Service {
             synchronized (sessions) {
                 if (destroyed) return;
                 destroyed = true;
-                if (active != null) active.shutdown();
+                if (active != null) {
+                    active.shutdown();
+                    active = null;
+                }
                 audio.execute(windowWorker::shutdown);
                 audio.shutdown();
             }
         }
 
-        // The client's callback Binder is both a capability and a death token.
-        // runTask() can see service-wide measurements, so never share an instance
-        // between UIDs or let two processors run concurrently during a reconnect.
+        // One callback capability and death token per binding URI. A reconnect
+        // gets a new URI and cannot replace this endpoint's session.
         private final Object sessions = new Object();
         private final ExecutorService audio = Executors.newSingleThreadExecutor(
                 work -> Wire.audioThread(work, "LIM plugin audio"));
-        // Shared across reconnects so the old processor closes before the next
-        // worker can allocate a model. An ordinary V1 service starts no extra thread.
+        // Tasks never occupy the PCM worker. Models and tasks share one serial queue.
         private final ThreadPoolExecutor windowWorker = new ThreadPoolExecutor(
                 1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(),
-                r -> new Thread(r, "LIM vocal windows"));
-        private int ownerUid = -1;
+                r -> new Thread(r, "LIM worker jobs"));
         private Session active;
-        private Thread retiringTask; // Only accessed on the audio worker.
         private boolean destroyed;
 
         @Override
@@ -326,19 +284,21 @@ public abstract class AudioPluginService extends Service {
             if (code < Wire.OPEN || code > Wire.WINDOW_CANCEL) {
                 return super.onTransact(code, data, reply, flags);
             }
-            data.enforceInterface(ACTION);
+            if (Binder.getCallingUid() != Process.myUid() || (flags & IBinder.FLAG_ONEWAY) == 0) {
+                return false;
+            }
+            data.enforceInterface(Wire.TOKEN);
             if (data.dataSize() > 4096) return true;
             IBinder client = data.readStrongBinder();
             if (client == null) return true;
-            int uid = Binder.getCallingUid();
             if (code == Wire.OPEN) {
-                open(uid, client, data);
+                open(client, data);
                 return true;
             }
             Session session;
             synchronized (sessions) {
                 session = active;
-                if (destroyed || uid != ownerUid || session == null || session.client != client) {
+                if (destroyed || session == null || session.closing.get() || session.client != client) {
                     return true;
                 }
             }
@@ -346,8 +306,14 @@ public abstract class AudioPluginService extends Service {
                 switch (code) {
                     case Wire.PROCESS: session.enqueue(data); break;
                     case Wire.TASK: session.start(data); break;
-                    case Wire.CANCEL: session.cancel(data.readLong()); break;
-                    case Wire.CLOSE: session.shutdown(); break;
+                    case Wire.CANCEL:
+                        if (data.dataAvail() != Long.BYTES) throw new IllegalArgumentException("cancel size");
+                        session.cancel(data.readLong());
+                        break;
+                    case Wire.CLOSE:
+                        if (data.dataAvail() != 0) throw new IllegalArgumentException("close size");
+                        close();
+                        break;
                     case Wire.WINDOW_PREPARE:
                     case Wire.WINDOW_RUN:
                     case Wire.WINDOW_CANCEL:
@@ -364,28 +330,17 @@ public abstract class AudioPluginService extends Service {
             return true;
         }
 
-        private void open(int uid, IBinder client, Parcel data) {
-            Session old;
+        private void open(IBinder client, Parcel data) {
             synchronized (sessions) {
-                if (destroyed || (active != null && client == active.client)) return;
-                old = active;
-                if (ownerUid == -1 || uid == ownerUid) {
-                    SharedMemory memory = SharedMemory.CREATOR.createFromParcel(data);
-                    if (memory == null || memory.getSize() != Wire.BYTES || data.dataAvail() != 0) {
-                        if (memory != null) memory.close();
-                        return;
-                    }
-                    ownerUid = uid;
-                    if (old != null) old.shutdown();
-                    active = new Session(client, memory);
-                    audio.execute(active::prepare);
-                    if (old == null) return;
-                } else {
-                    old = null;
+                if (destroyed || active != null) return;
+                SharedMemory memory = SharedMemory.CREATOR.createFromParcel(data);
+                if (memory == null || memory.getSize() != Wire.BYTES || data.dataAvail() != 0) {
+                    if (memory != null) memory.close();
+                    return;
                 }
+                active = new Session(client, memory);
+                audio.execute(active::prepare);
             }
-            if (old == null) notifyClient(client, Wire.FAILED, 0, "插件服务已由其他应用占用");
-            else notifyClient(old.client, Wire.FAILED, 0, "插件会话已被新连接替换");
         }
 
         @TargetApi(27)
@@ -412,31 +367,21 @@ public abstract class AudioPluginService extends Service {
                 try {
                     client.linkToDeath(this, 0);
                     if (closing.get()) return;
-                    // A cancelled task may still be reading the previous meter.
-                    // Only a reconnect waits, and only before accepting any PCM.
-                    if (retiringTask != null) {
-                        retiringTask.join(1000);
-                        if (retiringTask.isAlive()) {
-                            fail("插件上一会话的任务未能及时退出");
-                            return;
-                        }
-                        retiringTask = null;
-                    }
                     region = memory.mapReadWrite();
                     processor = createProcessor(binding);
                     if (processor == null) throw new IllegalStateException();
-                    WindowProcessor provider = processor instanceof BoundProcessor
-                            ? ((BoundProcessor) processor).windows() : createWindowProcessor();
-                    int flags = -1;
+                    WindowProcessor provider = processor.windows();
+                    int flags = 0;
                     if (provider != null) {
                         windows = new WindowSession(windowWorker, provider,
                                 (id, error) -> send(Wire.WINDOW_RESULT, id, error));
-                        flags = provider.mixPresets() ? Wire.MIX_PRESETS : 0;
+                        flags = Wire.WINDOWS;
+                        if (provider.mixPresets()) flags |= Wire.MIX_PRESETS;
                         if (provider.dualStems()) flags |= Wire.DUAL_STEMS;
                     }
                     prepared = true;
                     busy.set(false);
-                    if (!closing.get() && !notifyClient(client, Wire.READY, 0, null, flags)) shutdown();
+                    if (!closing.get() && !notifyClient(client, Wire.READY, 0, null, flags)) Endpoint.this.close();
                 } catch (Throwable error) {
                     fail("插件初始化失败 · " + error.getClass().getSimpleName());
                 }
@@ -448,7 +393,7 @@ public abstract class AudioPluginService extends Service {
                 int sampleRate = data.readInt();
                 int count = data.readInt();
                 long offset = data.readLong();
-                if (frames <= 0 || frames > Wire.MAX_FRAMES || count <= 0 || count > Wire.MAX_CHANNELS
+                if (ticket <= 0 || frames <= 0 || frames > Wire.MAX_FRAMES || count <= 0 || count > Wire.MAX_CHANNELS
                         || frames * count * 2 > Wire.BYTES || sampleRate <= 0 || offset < 0
                         || !busy.compareAndSet(false, true)) {
                     throw new IllegalArgumentException("invalid or overlapping block");
@@ -485,7 +430,7 @@ public abstract class AudioPluginService extends Service {
                 long ticket = data.readLong();
                 String id = data.readString();
                 float[] parameters = Wire.readParameters(data, null);
-                if (!prepared || id == null || id.isEmpty() || id.length() > Wire.MAX_ID) {
+                if (!prepared || ticket <= 0 || id == null || id.isEmpty() || id.length() > Wire.MAX_ID) {
                     send(Wire.RESULT, ticket, Wire.error("任务标识无效"));
                     return;
                 }
@@ -493,8 +438,7 @@ public abstract class AudioPluginService extends Service {
                 synchronized (sessions) {
                     if (closing.get()) return;
                     if (job.compareAndSet(null, next)) {
-                        if (windows == null) next.start();
-                        else windowWorker.execute(next);
+                        windowWorker.execute(next);
                         return;
                     }
                 }
@@ -506,7 +450,7 @@ public abstract class AudioPluginService extends Service {
                 if (current != null && current.ticket == ticket) current.cancelJob();
             }
 
-            private final class Job extends Thread {
+            private final class Job implements Runnable {
                 final long ticket;
                 final String id;
                 final float[] parameters;
@@ -514,7 +458,6 @@ public abstract class AudioPluginService extends Service {
                 final AtomicBoolean cancelled = new AtomicBoolean();
 
                 Job(long ticket, String id, float[] parameters) {
-                    super("LIM plugin task");
                     this.ticket = ticket;
                     this.id = id;
                     this.parameters = parameters;
@@ -523,10 +466,7 @@ public abstract class AudioPluginService extends Service {
                 void cancelJob() {
                     if (!cancelled.compareAndSet(false, true)) return;
                     // A plugin may install a blocking cancellation listener.
-                    new Thread(() -> {
-                        interrupt();
-                        signal.cancel();
-                    }, "LIM plugin cancel").start();
+                    new Thread(signal::cancel, "LIM plugin cancel").start();
                 }
 
                 @Override
@@ -535,9 +475,7 @@ public abstract class AudioPluginService extends Service {
                     try {
                         if (cancelled.get() || closing.get()) return;
                         if (windows == null) Wire.priority(Process.THREAD_PRIORITY_BACKGROUND);
-                        result = processor instanceof BoundProcessor
-                                ? ((BoundProcessor) processor).runTask(id, parameters, signal)
-                                : runTask(id, parameters, signal);
+                        result = processor.runTask(id, parameters, signal);
                         if (!Wire.isObject(result)) result = Wire.error("插件任务返回了无效的 JSON 对象");
                     } catch (Throwable error) {
                         result = Wire.error("插件任务失败 · " + error.getClass().getSimpleName());
@@ -549,39 +487,35 @@ public abstract class AudioPluginService extends Service {
             }
 
             private void send(int code, long ticket, String message) {
-                if (!closing.get() && !notifyClient(client, code, ticket, message)) shutdown();
+                if (!closing.get() && !notifyClient(client, code, ticket, message)) Endpoint.this.close();
             }
 
             void fail(String message) {
                 send(Wire.FAILED, 0, message);
-                shutdown();
+                Endpoint.this.close();
             }
 
             @Override
             public void binderDied() {
-                shutdown();
+                Endpoint.this.close();
             }
 
+            // Called once under the endpoint lock, before either executor stops.
             void shutdown() {
-                synchronized (sessions) {
-                    if (!closing.compareAndSet(false, true)) return;
-                    if (active == this) active = null;
-                    Job current = job.get();
-                    if (current != null) current.cancelJob();
-                    audio.execute(this::release);
-                }
+                closing.set(true);
+                Job current = job.get();
+                if (current != null) current.cancelJob();
+                audio.execute(this::release);
             }
 
             // The DSP may still be using the native address. Unmap only after
             // that callback and its processor close have returned.
             private void release() {
                 if (windows != null) windows.close();
-                Job current = job.get();
-                if (current != null) retiringTask = current;
                 try {
                     if (processor != null) processor.close();
                 } catch (Throwable ignored) {
-                    // A faulty destructor must not prevent cleanup or reconnect.
+                    // A faulty destructor must not prevent cleanup.
                 } finally {
                     if (region != null) SharedMemory.unmap(region);
                     memory.close();

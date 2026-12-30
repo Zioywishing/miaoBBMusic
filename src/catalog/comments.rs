@@ -1,32 +1,131 @@
 use super::*;
 
-pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
+use crate::bindings::Program;
+
+pub(crate) fn id(value: &Value) -> String {
+    match num(value) {
+        0 => String::new(),
+        n => n.to_string(),
+    }
+}
+
+pub(crate) fn discussion_input(route: &Route, extra: &Value) -> Value {
+    let p = &route.params;
+    let article = &extra["article"];
+    let detail = &extra["detail"];
+    let comments = &extra["comments"];
+    let video = if detail.is_object() {
+        &detail["bvid"]
+    } else {
+        &p["videoId"]
+    };
+    let number = |v: &Value| u32::try_from(num(v)).unwrap_or_default();
+    json!({
+        "route":route.name,"oid":id(&p["oidStr"]),"replyType":number(&p["replyType"]),
+        "commentId":id(&p["commentIdStr"]),"commentType":number(&p["commentType"]),
+        "articleOid":id(&article["commentIdStr"]),"articleId":id(&article["id"]),
+        "articleType":number(&article["commentType"]),"dynamicId":id(&p["dynamicId"]),
+        "canonical":id(&comments["oidStr"]),"canonicalType":number(&comments["replyType"]),
+        "detail":detail.is_object(),"video":token(video),
+        "aid":id(if detail.is_object(){&detail["aid"]}else{&p["aid"]}),
+        "focusRoot":id(&p["focusRootRpid"]),"focus":id(&p["focusRpid"]),
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CommentQuery {
+    pub(super) sort: String,
+    pub(super) changed: bool,
+    pub(super) append: bool,
+    pub(super) enabled: bool,
+    pub(super) target: Option<Value>,
+    thread: bool,
+    seek: String,
+    cursor: bool,
+    read: ReadPolicy,
+}
+
+pub(crate) fn comment_query(
+    program: &Program,
+    route: &Route,
+    extra: &Value,
+) -> Result<CommentQuery> {
+    let p = &route.params;
+    let input = merge(
+        &discussion_input(route, extra),
+        json!({
+            "type":"query","standalone":route.name=="comments","thread":id(&p["root"]),
+            "first":p["next"].is_null()&&p["offset"].is_null()&&num(&p["page"])<=1,
+            "sort":token(&p["commentSort"]),"routeSort":token(&p["sort"]),
+            "previous":token(&extra["commentSort"]),"loaded":extra["comments"].is_object(),
+            "cursor":num(&p["commentNext"])>0||!s(&p["commentOffset"]).is_empty(),
+            "show":extra["settings"]["showComments"]!=false,
+            "interact":extra["detail"]["pgc"]["canInteract"]!=false,
+        }),
+    );
+    program
+        .social(&input)
+        .map_err(|_| "评论请求生成失败，请重试".into())
+}
+
+impl CommentQuery {
+    fn focus(&self, payload: &mut Value) -> Result<()> {
+        if !self.seek.is_empty() {
+            payload["seekRpid"] = json!(self.seek.parse::<u64>().map_err(|_| "无效的评论定位")?);
+        }
+        Ok(())
+    }
+    pub(super) async fn panel(
+        &self,
+        host: &Host,
+        p: &Value,
+        mut payload: Value,
+    ) -> Result<Option<Value>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        payload["sort"] = json!(self.sort);
+        if self.cursor {
+            payload["next"] = p["commentNext"].clone();
+            payload["offset"] = p["commentOffset"].clone();
+        }
+        self.focus(&mut payload)?;
+        read_discussion(host, "comments.list", &payload, &self.read)
+            .await
+            .map(Some)
+    }
+}
+
+#[derive(Deserialize)]
+struct Controls {
+    title: String,
+    label: String,
+    sort: bool,
+    compose: bool,
+    pager: bool,
+    next: bool,
+}
+pub(super) async fn list(
+    host: &Host,
+    route: &Route,
+    query: CommentQuery,
+    owner: &impl SocialOwner,
+) -> Result<Page> {
     let p = &route.params;
     let root = num(&p["root"]);
-    let thread = root > 0;
+    let thread = query.thread;
     let method = if thread {
         "comments.replies"
     } else {
         "comments.list"
     };
-    let first_page = p["next"].is_null() && p["offset"].is_null() && num(&p["page"]) <= 1;
     let mut req = p.clone();
-    let focus_rpid = {
-        let root_f = num(&p["focusRootRpid"]);
-        if root_f > 0 {
-            root_f
-        } else {
-            num(&p["focusRpid"])
-        }
-    };
-    if !thread && first_page && focus_rpid > 0 {
-        req["seekRpid"] = json!(focus_rpid);
-    }
-    if !thread && req["sort"].is_null() && !s(&p["commentSort"]).is_empty() {
-        req["sort"] = p["commentSort"].clone();
+    query.focus(&mut req)?;
+    if !thread {
+        req["sort"] = json!(query.sort);
     }
     let (data, core, blocked) = tokio::join!(
-        call(host, method, req),
+        read_discussion(host, method, &req, &query.read),
         call(host, "app.getCoreSnapshot", json!({})),
         Blocklist::read(host),
     );
@@ -34,9 +133,15 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
     let core = core?;
     let blocked = blocked?;
     blocked.filter_comments(&mut data);
-    let title = if thread { "回复" } else { "评论" };
-    let mut out = page(format!("{title}  ·  {}", count(&data["total"])));
     let account = s(&core["auth"]["user"]["id"]);
+    let controls: Controls = owner
+        .decide(json!({"type":"comments","thread":thread,
+            "loggedIn":!account.is_empty(),"end":data["isEnd"]!=false,
+            "changed":data["next"]!=p["next"]||data["nextOffset"]!=p["offset"]
+        }))
+        .await?;
+    let title = &controls.title;
+    let mut out = page(format!("{title}  ·  {}", count(&data["total"])));
     // The host canonicalizes the target. Keep oidStr as text even for type 1,
     // so a reply opened from a dynamic cannot silently become a video reply.
     let target = json!({"oidStr":data["oidStr"],"replyType":data["replyType"]});
@@ -47,20 +152,17 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
         badges: yes(&core["settings"]["showCommentBadges"]),
         root,
     };
-    if !thread {
+    if controls.sort {
         out.blocks
             .push(tabs(route, "sort", &[("hot", "热门"), ("time", "最新")]));
     }
-    if account.is_empty() {
+    if !controls.compose {
         out.blocks.push(Block::Buttons(vec![Button::new(
             "登录后参与评论",
             Action::Go(Route::root("login")),
         )]));
     } else {
-        let controls = vec![Button::new(
-            if thread { "回复楼主" } else { "写评论" },
-            ctx.compose(root, "", ""),
-        )];
+        let controls = vec![Button::new(controls.label, ctx.compose(root, "", ""))];
         out.blocks.push(Block::Buttons(controls));
     }
 
@@ -80,31 +182,22 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
         out.blocks
             .push(Block::Empty(format!("暂无可显示的{title}")));
     }
-    if thread {
+    if controls.pager {
         pager(&mut out, route, &data);
-    } else if data["isEnd"] == false {
-        let next = &data["next"];
-        let offset = &data["nextOffset"];
-        if next != &p["next"] || offset != &p["offset"] {
-            let target = Route::new(
-                "comments",
-                merge(p, json!({"next":next,"offset":offset,"emotes":null})),
-            );
-            out.next = Some(target);
-            out.blocks.push(Block::Buttons(vec![Button::new(
-                "更多评论",
-                Action::Run("ui.append", Value::Null),
-            )]));
-        }
+    } else if controls.next {
+        let params = merge(
+            p,
+            json!({"next":data["next"],"offset":data["nextOffset"],"emotes":null}),
+        );
+        out.next = Some(Route::new("comments", params));
+        out.blocks.push(Block::Buttons(vec![Button::new(
+            "更多评论",
+            Action::Run("ui.append", Value::Null),
+        )]));
     }
-    let sort = if p["commentSort"] == "time" || p["sort"] == "time" {
-        "time"
-    } else {
-        "hot"
-    };
     out.extra = json!({
         "comments": data,
-        "commentSort": sort,
+        "commentSort": query.sort,
         "settings": core["settings"],
         "auth": core["auth"],
     });

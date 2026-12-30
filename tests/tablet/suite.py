@@ -27,12 +27,50 @@ def toggle_setting(k, value=True):
     check(f"set-{k}-{int(value)}", "settings", pred=lambda s: s["settings"].get(k) == value)
 
 
+def rail_targets(state, dest):
+    # Use the home button's column. In-page links share the same actions.
+    home = hits(state, "go.home")
+    return [t for t in hits(state, "go." + dest) if home and t[2] == home[0][2]]
+
+
 def nav(dest):
     name = "go." + dest
-    # Same label can occur in page content, the logo and the nav bar.
-    option = lambda s: [t for t in hits(s, name) if t[3] <= 100]
+    # Search and detail views cover the dock. Return via the actual host
+    # back path before trying to change primary tabs.
+    for _ in range(10):
+        state = read()
+        if rail_targets(state, "home"):
+            break
+        if hits(state, "ui.cancelSearch"):
+            tap("ui.cancelSearch", delay=.45)
+        else:
+            key(delay=.45)
+    if dest in ("settings", "history", "favorites", "downloads", "space", "later"):
+        if not rail_targets(read(), dest):
+            nav("me")
+            wait(lambda s: s["route"] == "me" and hits(s, name), desc=name)
+            tap(name)
+            return
+    option = lambda s: rail_targets(s, dest)
     node = option(wait(option, desc=name))[-1]
     send("tap", *node[2:4], label=name, delay=.32)
+
+
+def section(name):
+    node = scroll_to("go.settings", {"section": name})
+    send("tap", *node[2:4], label="settings." + name, delay=.45)
+    return check("section-" + name, "settings", busy=False,
+                 pred=lambda s: s["params"].get("section") == name)
+
+
+def queue_setup():
+    if not read()["settings"]["enablePlayQueue"]:
+        nav("settings")
+        check("settings", "settings", has="confirm.auth.logout")
+        section("playback")
+        toggle_setting("enablePlayQueue")
+        nav("home")
+        check("queue-home", "home", ready=True, has="go.detail")
 
 
 def setup():
@@ -42,6 +80,7 @@ def setup():
     check("search-empty", "search", has="ui.focus", length=0, shot=True)
     nav("settings")
     check("settings", "settings", has="confirm.auth.logout", shot=True)
+    section("appearance")
     tap("settings.update", {"themeMode": "dark"})
     check("settings-dark", "settings", has="settings.update", shot=True,
           pred=lambda s: hits(s, "settings.update", {"themeMode": "light"}))
@@ -50,20 +89,25 @@ def setup():
     nav("search")
     check("search-empty-dark", "search", length=0, shot=True)
     nav("settings")
+    section("appearance")
     tap("settings.update", {"themeMode": "light"})
-    tap("ui.params", {"shortcutsOpen": True})
-    check("settings-keys", "settings", shot=True,
-          pred=lambda s: hits(s, "ui.params", {"shortcutsOpen": False}))
-    tap("ui.params", {"shortcutsOpen": False})
-    tap("ui.params", {"navOpen": True})
-    for k in ("Following", "Ranking", "Live", "Messages", "Downloads"):
-        toggle_setting("show" + k + "Nav")
-    for k in ("showHomeCategories", "showSearchDiscovery", "showVideoChapters",
-              "showDanmaku", "showSubtitles"):
+    key(delay=.45)
+    section("shortcuts")
+    check("settings-keys", "settings", shot=True, has="back",
+          pred=lambda s: s["params"].get("section") == "shortcuts")
+    key(delay=.45)
+    # Verify each primary tab is exposed by the dock itself. Settings now
+    # groups the switches by section instead of showing one flat accordion.
+    section("content")
+    for k in ("showHomeCategories", "showSearchDiscovery", "showVideoChapters"):
         toggle_setting(k)
-        if k in ("showHomeCategories", "showDanmaku"):
-            check("settings-middle" if k == "showHomeCategories" else "settings-playback",
-                  "settings", shot=True)
+    check("settings-middle", "settings", shot=True)
+    key(delay=.45)
+    section("playback")
+    for k in ("enablePlayQueue", "showDanmaku", "showSubtitles"):
+        toggle_setting(k)
+    check("settings-playback", "settings", shot=True)
+    key(delay=.45)
     scroll_to("go.plugins")
     check("settings-storage", "settings", has="go.plugins", shot=True)
     tap("go.plugins")
@@ -77,7 +121,9 @@ def setup():
         key()
         check("plugins-return", "plugins", pred=lambda s: hits(s, "go.plugin", target))
     nav("home")
-    check("home-categories", "home", has="replace.home", shot=True)
+    home = check("home-categories", "home", has="replace.home", shot=True)
+    for name in ("home", "following", "messages", "me", "search"):
+        assert rail_targets(home, name), name
 
 
 def ready_sec(section, expected, *, inline=False, name=None):
@@ -99,6 +145,9 @@ def ready_sec(section, expected, *, inline=False, name=None):
 
 def play_paused():
     tap("go.detail", delay=.45)
+    state = check("detail-start", "detail", frame=True, paused=False)
+    if not hits(state, "player.toggle"):
+        tap("player.controls", delay=.55)
     check("detail-playing", "detail", frame=True, paused=False, has="player.toggle")
     tap("player.toggle")
     check("detail-paused", "detail", frame=True, paused=True, shot=True)

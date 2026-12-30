@@ -579,7 +579,7 @@ mod tests {
         motion.sync(false, true, true);
         motion.mini(&mut ui, [0., 580., 390., 57.], &status, "mini", "");
         assert_eq!(
-            ui.scene.hit(ui.engine, 360., 609.).unwrap().action,
+            ui.scene.action_at(ui.engine, 360., 609.).unwrap(),
             Action::Run("player.close", Value::Null)
         );
         ui.scene.clear(ui.engine)?;
@@ -594,7 +594,7 @@ mod tests {
         motion.sample_at(ui.engine, None, start)?;
         let tap = Action::Run("player.controls", Value::Null);
         assert_eq!(ui.scene.order.len(), 1);
-        assert_eq!(ui.scene.hit(ui.engine, 360., 609.).unwrap().action, tap);
+        assert_eq!(ui.scene.action_at(ui.engine, 360., 609.).unwrap(), tap);
         assert!(!motion.finish_at(start + Duration::from_millis(159)));
         assert!(motion.mini_visible() && motion.snapshot.is_some());
         assert!(motion.finish_at(start + DURATION));
@@ -615,12 +615,12 @@ mod tests {
         };
         motion.sample(ui.engine, frame([30., 80., 195., 320.]))?;
         assert_eq!(ui.scene.order.len(), 1);
-        assert_eq!(ui.scene.hit(ui.engine, 49., 97.).unwrap().action, tap);
-        assert_eq!(ui.scene.hit(ui.engine, 49., 383.).unwrap().action, tap);
+        assert_eq!(ui.scene.action_at(ui.engine, 49., 97.).unwrap(), tap);
+        assert_eq!(ui.scene.action_at(ui.engine, 49., 383.).unwrap(), tap);
         assert!(ui.scene.hit(ui.engine, 300., 300.).is_none());
         for invalid in [[0., 0., 0., 1.], [f32::NAN, 0., 1., 1.]] {
             motion.sample(ui.engine, frame(invalid))?;
-            assert_eq!(ui.scene.hit(ui.engine, 300., 300.).unwrap().action, tap);
+            assert_eq!(ui.scene.action_at(ui.engine, 300., 300.).unwrap(), tap);
         }
         ui.scene.teardown(ui.engine)?;
         motion.teardown(ui.engine)?;

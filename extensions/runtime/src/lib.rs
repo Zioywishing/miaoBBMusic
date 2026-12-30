@@ -1,4 +1,4 @@
-//! Shared MBX 2 native module loader. Media adapters can negotiate private
+//! Shared MBX 3 native module loader. Media adapters can negotiate private
 //! tables with the same entry as the portable byte service.
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
@@ -9,7 +9,10 @@ use std::ptr::NonNull;
 #[cfg(feature = "archive")]
 pub mod archive;
 
-pub const API: u32 = 2;
+/// Package manifest and controller host API.
+pub const API: u32 = 3;
+/// The native query and table ABI evolves independently of the manifest.
+pub const NATIVE_ABI: u32 = 2;
 pub fn target() -> String {
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -27,7 +30,10 @@ pub fn valid_id(id: &str) -> bool {
 
 /// Maps only the local platform. Optional device dependencies stay inside the module.
 pub fn paths(root: &Path, native: &Value) -> Result<Vec<PathBuf>> {
-    ensure!(native["abi"] == API, "MBX 2 native ABI required");
+    ensure!(
+        native["abi"] == NATIVE_ABI,
+        "MBX native ABI {NATIVE_ABI} required"
+    );
     let platform = target();
     let dir = root.join("native").join(&platform);
     let mut files = Vec::new();
@@ -45,7 +51,7 @@ pub fn paths(root: &Path, native: &Value) -> Result<Vec<PathBuf>> {
     }
     files.push(dir.join(entry()));
     for f in &files {
-        ensure!(f.is_file(), "missing {} binary {}", platform, f.display());
+        ensure!(f.is_file(), "missing {platform} binary");
     }
     Ok(files)
 }
@@ -71,8 +77,7 @@ impl Module {
         for path in paths {
             let absolute = path.canonicalize()?;
             libraries.push(
-                unsafe { Library::new(&absolute) }
-                    .with_context(|| format!("load {}", path.display()))?,
+                unsafe { Library::new(&absolute) }.context("failed to load native MBX library")?,
             );
         }
         let query = unsafe {
@@ -140,14 +145,15 @@ impl Service {
     /// The module must be trusted and implement mbx.service from mbx.h.
     pub unsafe fn open(paths: &[PathBuf], assets: &Path, cache: &Path) -> Result<Self> {
         let module = unsafe { Module::load(paths)? };
-        let ptr = unsafe { (module.query)(c"mbx.service".as_ptr(), API, std::ptr::null_mut()) };
+        let ptr =
+            unsafe { (module.query)(c"mbx.service".as_ptr(), NATIVE_ABI, std::ptr::null_mut()) };
         ensure!(
             !ptr.is_null() && ptr.cast::<ServiceTable>().is_aligned(),
             "missing or misaligned service table"
         );
         let header = unsafe { ptr.cast::<[u32; 2]>().read() };
         ensure!(
-            header[0] == API && header[1] as usize >= size_of::<ServiceTable>(),
+            header[0] == NATIVE_ABI && header[1] as usize >= size_of::<ServiceTable>(),
             "bad service table"
         );
         let table = unsafe { ptr.cast::<ServiceTable>().read() };

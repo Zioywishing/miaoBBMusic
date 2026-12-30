@@ -1,6 +1,81 @@
 //! Video-local replies and drafts. Thread requests do not navigate the player.
 //! Only the emote catalogue and recents survive leaving a video (per account).
 use super::*;
+use crate::catalog::social_id;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyRequest {
+    page: u32,
+    page_size: u32,
+    read: catalog::ReadPolicy,
+}
+#[derive(Deserialize)]
+struct FocusPlan {
+    key: String,
+    target: Value,
+    root: String,
+    focus: String,
+    auto: bool,
+    #[serde(flatten)]
+    request: ReplyRequest,
+}
+#[derive(Deserialize)]
+struct FocusResult {
+    error: Option<String>,
+    thread: bool,
+    compose: bool,
+    parent: Option<String>,
+    index: Option<isize>,
+}
+#[derive(Deserialize)]
+struct ReplyPage {
+    error: Option<String>,
+    indices: Vec<usize>,
+}
+#[derive(Deserialize)]
+struct DraftPlan {
+    key: String,
+    keep: bool,
+}
+#[derive(Deserialize)]
+struct SendPlan {
+    submit: bool,
+    prefix: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Posted {
+    reload: bool,
+    refresh: bool,
+    retry: bool,
+    main: bool,
+    parent: bool,
+    focus: bool,
+    thread: bool,
+    preview_limit: usize,
+}
+
+fn rows(data: &Value) -> &[Value] {
+    data["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+fn page_number(data: &Value) -> u32 {
+    data["page"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_default()
+}
+fn reply_ids(data: &Value) -> Vec<String> {
+    rows(data)
+        .iter()
+        .map(|item| social_id(&item["rpid"]))
+        .collect()
+}
+
 use lim_ui_core::UiEngine;
 use std::collections::HashMap;
 
@@ -67,13 +142,27 @@ impl Emotes {
             .map(|s| caret + s.len())
             .max()
     }
-    pub fn remember(&mut self, item: Value) {
-        let text = s(&item["text"]).to_owned();
-        self.used.insert(text, item.clone());
-        self.recent.retain(|v| v["text"] != item["text"]);
-        self.recent.insert(0, item);
-        self.recent.truncate(10);
-    }
+}
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+struct Availability {
+    #[serde(rename = "type")]
+    event: &'static str,
+    route: &'static str,
+    thread: bool,
+    pending: bool,
+    failed: bool,
+    more: bool,
+    host: bool,
+    sorted: bool,
+    cursor: bool,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Next {
+    None,
+    Replies,
+    Append,
+    Panel,
 }
 pub(crate) struct Discussion {
     pub tabs: crate::tabs::Motion,
@@ -91,16 +180,18 @@ pub(crate) struct Discussion {
     pub waiting_ime: Option<Instant>,
     pub drafts: HashMap<String, Draft>,
     pub last: Option<String>,
+    availability: Option<(Availability, Next)>,
     epoch: u64,
     fetch: Option<AbortHandle>,
     focus_epoch: u64,
     focus_fetch: Option<AbortHandle>,
 }
-fn draft_key(target: &Value) -> String {
-    format!(
-        "{}:{}",
-        target["payload"]["root"], target["payload"]["parent"]
-    )
+fn draft_input(target: &Value, save: bool, text: bool) -> Value {
+    let p = &target["payload"];
+    json!({"type":"draft","save":save,"text":text,
+        "oid":social_id(&p["oidStr"]),"kind":p["replyType"].as_u64().and_then(|n|u32::try_from(n).ok()).unwrap_or_default(),
+        "aid":social_id(&p["aid"]),"video":catalog::token(&p["videoId"]),
+        "root":social_id(&p["root"]),"parent":social_id(&p["parent"])})
 }
 impl Discussion {
     pub fn new(engine: &mut UiEngine) -> Self {
@@ -120,6 +211,7 @@ impl Discussion {
             waiting_ime: None,
             drafts: HashMap::new(),
             last: None,
+            availability: None,
             epoch: 0,
             fetch: None,
             focus_epoch: 0,
@@ -147,6 +239,7 @@ impl Discussion {
         self.focused = None;
     }
     pub fn leave(&mut self) {
+        self.availability = None;
         self.close_thread();
         self.clear_focus();
         self.tabs.stop();
@@ -229,17 +322,17 @@ fn update_list(page: &mut Value, payload: &Value, delete: bool) -> bool {
     }
     changed
 }
-fn update_parent(page: &mut Value, root: &Value, child: &Value, delete: bool) {
+fn update_parent(page: &mut Value, root: &Value, child: &Value, preview: Option<usize>) {
     let apply = |row: &mut Value| {
         if !row.is_object() || row["rpid"] != *root {
             return;
         }
-        bump(&mut row["replyCount"], !delete);
+        bump(&mut row["replyCount"], preview.is_some());
         if let Some(items) = row["repliesPreview"].as_array_mut() {
             items.retain(|item| item["rpid"] != child["rpid"]);
-            if !delete {
+            if let Some(limit) = preview {
                 items.insert(0, child.clone());
-                items.truncate(2);
+                items.truncate(limit);
             }
         }
     };
@@ -250,18 +343,11 @@ fn update_parent(page: &mut Value, root: &Value, child: &Value, delete: bool) {
         items.iter_mut().for_each(apply);
     }
 }
-fn insert_comment(page: &mut Value, comment: Value) -> bool {
-    let Some(list) = page.get_mut("items").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    if !list.iter().any(|v| v["rpid"] == comment["rpid"]) {
+fn prepend(page: &mut Value, comment: Value) {
+    if let Some(list) = page["items"].as_array_mut() {
         list.insert(0, comment);
         bump(&mut page["total"], true);
     }
-    true
-}
-fn has_continuation(data: &Value) -> bool {
-    data["next"].as_u64().is_some_and(|v| v > 0) || !s(&data["nextOffset"]).is_empty()
 }
 impl App {
     pub(super) fn patch_discussion_like(&mut self, payload: &Value) -> bool {
@@ -281,142 +367,55 @@ impl App {
         changed
     }
 
-    pub(super) fn active_comment_target(&self) -> Option<Value> {
-        let extra = &self.screen.page.extra;
-        let comments = &extra["comments"];
-        let p = &self.screen.route.params;
-        if !s(&comments["oidStr"]).is_empty() {
-            return Some(json!({
-                "oidStr": comments["oidStr"],
-                "replyType": comments["replyType"].as_u64().unwrap_or(1).max(1),
-            }));
-        }
-        match self.screen.route.name {
-            "detail" | "player" if extra["detail"].is_object() => Some(json!({
-                "videoId": extra["detail"]["bvid"],
-                "aid": extra["detail"]["aid"],
-            })),
-            "dynamic" => {
-                let art = &extra["article"];
-                let oid = if !s(&art["commentIdStr"]).is_empty() {
-                    s(&art["commentIdStr"])
-                } else if !s(&p["oidStr"]).is_empty() {
-                    s(&p["oidStr"])
-                } else if !s(&p["commentIdStr"]).is_empty() {
-                    s(&p["commentIdStr"])
-                } else if !s(&art["id"]).is_empty() {
-                    s(&art["id"])
-                } else {
-                    s(&p["dynamicId"])
-                };
-                if oid.is_empty() {
-                    return None;
-                }
-                let ty = art["commentType"]
-                    .as_u64()
-                    .filter(|&v| v > 0)
-                    .or_else(|| p["replyType"].as_u64().filter(|&v| v > 0))
-                    .or_else(|| p["commentType"].as_u64().filter(|&v| v > 0))
-                    .unwrap_or(17);
-                Some(json!({"oidStr": oid, "replyType": ty}))
-            }
-            "comments" => {
-                if !s(&p["oidStr"]).is_empty() {
-                    Some(json!({
-                        "oidStr": p["oidStr"],
-                        "replyType": p["replyType"].as_u64().unwrap_or(1).max(1),
-                    }))
-                } else if !s(&p["videoId"]).is_empty() || p["aid"].as_u64().is_some_and(|v| v > 0) {
-                    Some(json!({
-                        "videoId": p["videoId"],
-                        "aid": p["aid"],
-                    }))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     pub(super) fn ensure_focus_comment(&mut self) {
-        if !matches!(
-            self.screen.route.name,
-            "detail" | "player" | "dynamic" | "comments"
-        ) {
+        let route = &self.screen.route;
+        let extra = &self.screen.page.extra;
+        let mut input = catalog::discussion_input(route, extra);
+        let p = &route.params;
+        input["type"] = json!("focus");
+        input["dismissed"] = json!(p["watchFocusDismissed"] == true);
+        input["auto"] = json!(p["autoReply"] == true);
+        input["current"] = json!(self.discussion.focused.as_ref().map(|f| f.key.as_str()));
+        let Some(Some(plan)) = self.social::<Option<FocusPlan>>(input) else {
             return;
-        }
-        let p = &self.screen.route.params;
-        if p["watchFocusDismissed"] == true {
-            return;
-        }
-        let parse_u64 = |v: &Value| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                .unwrap_or(0)
         };
-        let target_rpid = parse_u64(&p["focusRpid"]);
-        let focus_root = parse_u64(&p["focusRootRpid"]);
-        let root_rpid = if focus_root > 0 {
-            focus_root
+        let Ok(root_rpid) = plan.root.parse::<u64>() else {
+            self.notify("无效的评论定位");
+            return;
+        };
+        let target_rpid = plan.focus.parse::<u64>().unwrap_or_default();
+        let target = if plan.target["video"] == true {
+            let source = if self.screen.page.extra["detail"].is_object() {
+                &self.screen.page.extra["detail"]
+            } else {
+                &self.screen.route.params
+            };
+            let video = source.get("bvid").unwrap_or(&source["videoId"]);
+            json!({"videoId":video,"aid":source["aid"]})
         } else {
-            target_rpid
+            plan.target
         };
-        if root_rpid == 0 {
-            return;
-        }
-        let Some(target) = self.active_comment_target() else {
-            return;
-        };
-        let key = format!(
-            "{}:{}:{}:{}:{}",
-            self.screen.route.name,
-            target["oidStr"]
-                .as_str()
-                .or_else(|| target["videoId"].as_str())
-                .unwrap_or_default(),
-            target["replyType"].as_u64().unwrap_or(1),
-            root_rpid,
-            target_rpid,
-        );
-        if self
-            .discussion
-            .focused
-            .as_ref()
-            .is_some_and(|f| f.key == key && (f.loading || f.root.is_some() || f.error.is_some()))
-        {
-            return;
-        }
-        let auto_reply = p["autoReply"] == true;
-        if let Some(task) = self.discussion.focus_fetch.take() {
-            task.abort();
-        }
-        self.discussion.focus_epoch = self.discussion.focus_epoch.wrapping_add(1);
+        self.discussion.clear_focus();
         let epoch = self.discussion.focus_epoch;
         self.discussion.focused = Some(FocusedComment {
-            key,
+            key: plan.key,
             target: target.clone(),
             root_rpid,
             target_rpid,
             loading: true,
-            error: None,
-            root: None,
-            replies: Vec::new(),
-            auto_reply,
-            auto_reply_fired: false,
+            auto_reply: plan.auto,
+            ..Default::default()
         });
         let mut req = target;
         req["root"] = json!(root_rpid);
-        req["page"] = json!(1);
-        req["pageSize"] = json!(20);
+        req["page"] = json!(plan.request.page);
+        req["pageSize"] = json!(plan.request.page_size);
         let (host, tx) = (self.host.clone(), self.tx.clone());
         self.discussion.focus_fetch = Some(
             self.runtime
                 .spawn(async move {
-                    let _ = tx.send(Event::FocusComment(
-                        epoch,
-                        catalog::video_replies(&host, req).await,
-                    ));
+                    let result = catalog::video_replies(&host, req, plan.request.read).await;
+                    let _ = tx.send(Event::FocusComment(epoch, result));
                 })
                 .abort_handle(),
         );
@@ -427,103 +426,78 @@ impl App {
         if id != self.discussion.focus_epoch {
             return;
         }
-        self.discussion.focus_fetch = None;
-        let Some(f) = self.discussion.focused.as_mut() else {
+        let Some(f) = self.discussion.focused.as_mut().filter(|f| f.loading) else {
             return;
         };
+        self.discussion.focus_fetch = None;
         f.loading = false;
-        let mut open_composer: Option<Value> = None;
-        match result {
-            Ok(data) => {
-                let root = data["root"].is_object().then(|| data["root"].clone());
-                let replies = data["items"].as_array().cloned().unwrap_or_default();
-                let target_rpid = f.target_rpid;
-                let root_rpid = f.root_rpid;
-                let target = f.target.clone();
-                if root.is_none() && replies.is_empty() {
-                    f.error = Some("原评论已被删除或不可见".into());
-                } else {
-                    f.root = root.clone();
-                    f.replies = replies.clone();
-                    f.error = None;
-                    // For a child reply inside a thread, open the inline thread
-                    // panel pre-seeded with the fetched root and replies so the
-                    // target reply is visible immediately.
-                    if target_rpid > 0 && target_rpid != root_rpid {
-                        let mut thread_target = target.clone();
-                        thread_target["root"] = json!(root_rpid);
-                        self.discussion.thread = Some(Replies {
-                            target: thread_target,
-                            original: root.clone().unwrap_or(Value::Null),
-                            page: data,
-                            error: None,
-                            loading: false,
-                        });
-                    }
-                    if f.auto_reply
-                        && !f.auto_reply_fired
-                        && self.auth["status"] == "authenticated"
-                        && self.discussion.composer.is_none()
-                    {
-                        f.auto_reply_fired = true;
-                        let matched = if target_rpid > 0 && target_rpid != root_rpid {
-                            replies
-                                .iter()
-                                .find(|r| r["rpid"].as_u64() == Some(target_rpid))
-                                .cloned()
-                        } else {
-                            root.clone()
-                        };
-                        let parent = if target_rpid > 0 {
-                            target_rpid
-                        } else {
-                            root_rpid
-                        };
-                        let mut payload = target;
-                        payload["root"] = json!(root_rpid);
-                        payload["parent"] = json!(parent);
-                        let (name, quote) = if let Some(item) = matched {
-                            let text = s(&item["message"]).replace(['\n', '\r'], " ");
-                            let q = if text.is_empty()
-                                && item["pictures"]
-                                    .as_array()
-                                    .is_some_and(|a| !a.is_empty())
-                            {
-                                "[图片]".into()
-                            } else {
-                                text
-                            };
-                            (s(&item["memberName"]).to_owned(), q)
-                        } else {
-                            (
-                                s(&self.screen.route.params["focusActor"]).to_owned(),
-                                s(&self.screen.route.params["focusExcerpt"]).to_owned(),
-                            )
-                        };
-                        open_composer = Some(json!({
-                            "name": name,
-                            "quote": quote,
-                            "payload": payload,
-                        }));
-                    }
-                }
-            }
-            Err(e) => {
-                let lowered = e.to_lowercase();
-                let missing = ["12006", "-404", "12022", "没有该评论", "不存在", "已删除"]
-                    .iter()
-                    .any(|k| lowered.contains(k));
-                f.error = Some(if missing {
-                    "原评论已被删除或不可见".into()
-                } else {
-                    e
-                });
-            }
-        }
-        if let Some(target) = open_composer {
-            self.begin_comment(target);
-        } else {
+        let missing = result.as_ref().is_err_and(|e| {
+            ["12006", "-404", "12022", "没有该评论", "不存在", "已删除"]
+                .iter()
+                .any(|key| e.contains(key))
+        });
+        let data = result.as_ref().ok().unwrap_or(&Value::Null);
+        let decision=self.scene.script.program().social::<FocusResult>(&json!({
+            "type":"focused","root":f.root_rpid.to_string(),"target":social_id(&json!(f.target_rpid)),
+            "replies":reply_ids(data),"hasRoot":data["root"].is_object(),"missing":missing,
+            "failed":result.is_err(),"auto":f.auto_reply,"fired":f.auto_reply_fired,
+            "signedIn":self.auth["status"]=="authenticated","editing":self.discussion.composer.is_some()
+        }));
+        let Ok(plan) = decision else {
+            f.error = Some("定位评论失败，请重试".into());
             self.invalidate();
+            return;
+        };
+        f.error = plan.error.or_else(|| result.as_ref().err().cloned());
+        if f.error.is_some() {
+            self.invalidate();
+            return;
+        }
+        f.root = data["root"].is_object().then(|| data["root"].clone());
+        f.replies = rows(data).to_vec();
+        let mut target = f.target.clone();
+        target["root"] = json!(f.root_rpid);
+        let mut composer = None;
+        if plan.compose {
+            let Some(parent) = plan.parent.and_then(|v| v.parse::<u64>().ok()) else {
+                f.error = Some("回复目标无效".into());
+                self.invalidate();
+                return;
+            };
+            f.auto_reply_fired = true;
+            let matched = if plan.thread {
+                plan.index.and_then(|i| f.replies.get(i as usize))
+            } else {
+                f.root.as_ref()
+            };
+            let (name, quote) = if let Some(item) = matched {
+                let mut text = s(&item["message"]).replace(['\n', '\r'], " ");
+                if text.is_empty() && item["pictures"].as_array().is_some_and(|a| !a.is_empty()) {
+                    text = "[图片]".into();
+                }
+                (s(&item["memberName"]), text)
+            } else {
+                let p = &self.screen.route.params;
+                (s(&p["focusActor"]), s(&p["focusExcerpt"]).to_owned())
+            };
+            let mut payload = target.clone();
+            payload["parent"] = json!(parent);
+            composer = Some(json!({"name":name,"quote":quote,"payload":payload}));
+        }
+        if plan.thread {
+            let original = f.root.clone().unwrap_or_default();
+            self.discussion.close_thread();
+            self.discussion.thread = Some(Replies {
+                target,
+                original,
+                page: result.unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+        if let Some(target) = composer {
+            self.begin_comment(target)
+        } else {
+            self.invalidate()
         }
     }
 
@@ -551,73 +525,94 @@ impl App {
                 remaining <= (lane.state.viewport_size()[1] * 0.55).clamp(96., 540.)
             })
         };
-        if let Some(t) = &self.discussion.thread {
-            if !t.loading
-                && t.error.is_none()
-                && t.page["hasMore"] == true
-                && near_end("watch-thread")
-            {
-                self.request_replies(true);
-            }
-            return;
-        }
-        if self.screen.route.name == "comments" {
-            if !self.fetching
-                && !self.appending
-                && self.screen.page.next.is_some()
-                && near_end("comments-list")
-            {
-                self.append();
-            }
-            return;
-        }
-        let comment_lane_near = near_end("watch-side-comments")
-            || near_end("watch-mobile-comments")
-            || near_end("dynamic-side-comments")
-            || near_end("dynamic-mobile-comments");
-        if self.extras.is_some() || !comment_lane_near {
-            return;
-        }
+        let route = self.screen.route.name;
         let extra = &self.screen.page.extra;
         let data = &extra["comments"];
-        let has_host = if self.screen.route.name == "dynamic" {
-            extra["article"].is_object()
+        let thread = self.discussion.thread.as_ref();
+        let (near, pending, failed, more) = if let Some(t) = thread {
+            (
+                near_end("watch-thread"),
+                t.loading,
+                t.error.is_some(),
+                t.page["hasMore"] == true,
+            )
+        } else if route == "comments" {
+            (
+                near_end("comments-list"),
+                self.fetching || self.appending,
+                self.error.is_some(),
+                self.screen.page.next.is_some(),
+            )
         } else {
-            !extra["detail"].is_null()
+            (
+                near_end("watch-side-comments")
+                    || near_end("watch-mobile-comments")
+                    || near_end("dynamic-side-comments")
+                    || near_end("dynamic-mobile-comments"),
+                self.extras.is_some(),
+                extra["commentsMoreError"].is_string() || extra["commentsError"].is_string(),
+                data["isEnd"] == false,
+            )
         };
-        if data["isEnd"] != false
-            || extra["commentsMoreError"].is_string()
-            || extra["commentsError"].is_string()
-            || !has_host
-            || (extra["commentSort"] == "time")
-                != (self.screen.route.params["commentSort"] == "time")
-            || !has_continuation(data)
-        {
+        if !near {
             return;
         }
-        // Pass cursors to the request, never to persistent navigation state.
-        self.fetch_comment_page(data["next"].clone(), data["nextOffset"].clone());
+        let state = Availability {
+            event: "page",
+            route,
+            thread: thread.is_some(),
+            pending,
+            failed,
+            more,
+            host: extra["detail"].is_object() || extra["article"].is_object(),
+            sorted: (extra["commentSort"] == "time")
+                == (self.screen.route.params["commentSort"] == "time"),
+            cursor: data["next"].as_u64().is_some_and(|v| v > 0)
+                || !s(&data["nextOffset"]).is_empty(),
+        };
+        // Idle frames only compare scalar lane facts. Cursor values stay native.
+        let next = match self.discussion.availability {
+            Some((last, action)) if last == state => action,
+            _ => {
+                let Ok(action) = self.scene.script.program().social::<Next>(&state) else {
+                    self.discussion.availability = Some((state, Next::None));
+                    self.notify("评论分页失败，请手动重试");
+                    return;
+                };
+                self.discussion.availability = Some((state, action));
+                action
+            }
+        };
+        match next {
+            Next::None => {}
+            Next::Replies => self.request_replies(true),
+            Next::Append => self.append(),
+            Next::Panel => {
+                self.fetch_comment_page(data["next"].clone(), data["nextOffset"].clone())
+            }
+        }
     }
 
     fn request_replies(&mut self, append: bool) {
+        let Some(thread) = self.discussion.thread.as_ref() else {
+            return;
+        };
+        let input = json!({"type":"replies","append":append,"loading":thread.loading,
+            "more":thread.page["hasMore"]==true,"page":page_number(&thread.page)});
+        let Some(Some(plan)) = self.social::<Option<ReplyRequest>>(input) else {
+            return;
+        };
         let Some(t) = self.discussion.thread.as_mut() else {
             return;
         };
-        if append && (t.loading || t.page["hasMore"] != true) {
-            return;
-        }
         if let Some(task) = self.discussion.fetch.take() {
-            task.abort();
+            task.abort()
         }
         t.loading = true;
         t.error = None;
         let mut req = t.target.clone();
-        req["page"] = json!(if append {
-            t.page["page"].as_u64().unwrap_or(1) + 1
-        } else {
-            1
-        });
-        req["pageSize"] = json!(20);
+        req["page"] = json!(plan.page);
+        req["pageSize"] = json!(plan.page_size);
         self.discussion.epoch += 1;
         let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.discussion.epoch);
         self.discussion.fetch = Some(
@@ -626,7 +621,7 @@ impl App {
                     let _ = tx.send(Event::Replies(
                         epoch,
                         append,
-                        catalog::video_replies(&host, req).await,
+                        catalog::video_replies(&host, req, plan.read).await,
                     ));
                 })
                 .abort_handle(),
@@ -645,14 +640,23 @@ impl App {
         let Some(t) = self.discussion.thread.as_mut() else {
             return;
         };
+        if !t.loading {
+            return;
+        }
         self.discussion.fetch = None;
         t.loading = false;
         match result {
             Ok(mut data) => {
-                if append
-                    && data["page"].as_u64().unwrap_or(0) <= t.page["page"].as_u64().unwrap_or(0)
-                {
-                    t.error = Some("未取得下一页回复".into());
+                let input = json!({"type":"replyPage","append":append,"previous":page_number(&t.page),
+                    "page":page_number(&data),"existing":if append{reply_ids(&t.page)}else{vec![]},
+                    "incoming":reply_ids(&data)});
+                let Ok(plan) = self.scene.script.program().social::<ReplyPage>(&input) else {
+                    t.error = Some("回复列表加载失败，请重试".into());
+                    self.invalidate();
+                    return;
+                };
+                if let Some(error) = plan.error {
+                    t.error = Some(error);
                     self.invalidate();
                     return;
                 }
@@ -660,9 +664,12 @@ impl App {
                     && let Some(old) = t.page["items"].as_array_mut()
                     && let Some(new) = data["items"].as_array_mut()
                 {
-                    let mut seen: std::collections::HashSet<_> =
-                        old.iter().map(|v| v["rpid"].to_string()).collect();
-                    old.extend(new.drain(..).filter(|v| seen.insert(v["rpid"].to_string())));
+                    if plan.indices.iter().any(|&i| i >= new.len()) {
+                        t.error = Some("回复列表数据无效".into());
+                        self.invalidate();
+                        return;
+                    }
+                    old.extend(plan.indices.into_iter().map(|i| new[i].take()));
                     std::mem::swap(old, new);
                 }
                 t.page = data;
@@ -679,10 +686,14 @@ impl App {
         self.invalidate()
     }
     fn load_emotes(&mut self) {
-        let e = &mut self.discussion.emotes;
-        if e.pending || !e.packages.is_empty() {
+        if self.social::<bool>(
+            json!({"type":"emotes","pending":self.discussion.emotes.pending,
+            "loaded":!self.discussion.emotes.packages.is_empty()}),
+        ) != Some(true)
+        {
             return;
         }
+        let e = &mut self.discussion.emotes;
         e.pending = true;
         e.error = false;
         e.epoch += 1;
@@ -752,9 +763,11 @@ impl App {
         self.invalidate();
     }
     fn begin_comment(&mut self, mut target: Value) {
+        let Some(DraftPlan { key, .. }) = self.social(draft_input(&target, false, false)) else {
+            return;
+        };
         self.close_input_session();
         let grid = target.get_mut("grid").is_some_and(|v| v.take() == true);
-        let key = draft_key(&target);
         let draft = self.discussion.drafts.remove(&key);
         let mut editor = Editor::input(String::new());
         if let Some(d) = draft {
@@ -775,8 +788,17 @@ impl App {
         self.show_grid(grid);
     }
     pub(super) fn close_comment(&mut self, save: bool) {
+        let plan = if let Some(target) = self.discussion.composer.as_ref() {
+            let input = draft_input(target, save, !self.editor.text.trim().is_empty());
+            let Some(plan) = self.social::<DraftPlan>(input) else {
+                return;
+            };
+            Some(plan)
+        } else {
+            None
+        };
         let d = &mut self.discussion;
-        if let Some(target) = d.composer.take() {
+        if let (Some(target), Some(DraftPlan { key, keep })) = (d.composer.take(), plan) {
             if !self.reduced
                 && let Some(modal) = self.modal.take()
             {
@@ -789,8 +811,7 @@ impl App {
                     });
                 }
             }
-            let key = draft_key(&target);
-            if save && !self.editor.text.trim().is_empty() {
+            if keep {
                 d.drafts.insert(
                     key.clone(),
                     Draft {
@@ -822,14 +843,21 @@ impl App {
         let Some(target) = self.discussion.composer.as_ref() else {
             return;
         };
-        if self.discussion.sending || self.mutation.is_some() || self.editor.text.trim().is_empty()
-        {
+        let mut payload = target["payload"].clone();
+        let name = s(&target["name"]).to_owned();
+        let Some(plan) =
+            self.social::<SendPlan>(json!({"type":"send","pending":self.discussion.sending,
+            "busy":self.mutation.is_some(),"text":!self.editor.text.trim().is_empty(),
+            "root":social_id(&payload["root"]),"parent":social_id(&payload["parent"])}))
+        else {
+            return;
+        };
+        if !plan.submit {
             return;
         }
-        let mut payload = target["payload"].clone();
         let msg = self.editor.text.trim();
-        payload["message"] = if !payload["root"].is_null() && payload["parent"] != payload["root"] {
-            json!(format!("回复 @{}：{}", s(&target["name"]), msg))
+        payload["message"] = if plan.prefix {
+            json!(format!("回复 @{name}：{msg}"))
         } else {
             json!(msg)
         };
@@ -837,9 +865,83 @@ impl App {
         self.discussion.failed = false;
         self.mutate("comments.post", payload)
     }
-    pub(super) fn comment_changed(&mut self, method: &str, payload: &Value) {
-        if method == "comments.post" && self.discussion.sending {
+    fn apply_posted(&mut self, payload: &Value) {
+        let posted = self.discussion.receipt.take().unwrap_or_default();
+        let root = &payload["root"];
+        let id = &posted["rpid"];
+        let page = &self.screen.page.extra["comments"];
+        let focus = self.discussion.focused.as_ref();
+        let thread = self.discussion.thread.as_ref();
+        let matches = |row: &Value| row["rpid"] == *id;
+        let preview = |row: &Value| {
+            row["rpid"] == *root
+                && row["repliesPreview"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(matches))
+        };
+        let input = json!({"type":"posted","id":social_id(id),"root":social_id(root),
+            "standalone":self.screen.route.name=="comments","main":page["items"].is_array(),
+            "exists":matches(&page["pinned"])||rows(page).iter().any(matches),
+            "preview":preview(&page["pinned"])||rows(page).iter().any(preview),
+            "focus":focus.map(|f|f.root_rpid.to_string()).unwrap_or_default(),
+            "inFocus":focus.is_some_and(|f|f.replies.iter().any(matches)),
+            "thread":thread.map(|t|social_id(&t.target["root"])).unwrap_or_default(),
+            "loaded":thread.is_some_and(|t|t.page["items"].is_array()),
+            "inThread":thread.is_some_and(|t|rows(&t.page).iter().any(matches))});
+        if self.discussion.sending {
             self.close_comment(false);
+        }
+        let Some(plan) = self.social::<Posted>(input) else {
+            return;
+        };
+        if plan.reload {
+            self.load(true);
+            return;
+        }
+        if plan.main {
+            prepend(&mut self.screen.edit().extra["comments"], posted.clone());
+        }
+        if plan.parent {
+            update_parent(
+                &mut self.screen.edit().extra["comments"],
+                root,
+                &posted,
+                Some(plan.preview_limit),
+            );
+        }
+        if plan.focus
+            && let Some(f) = self.discussion.focused.as_mut()
+        {
+            if let Some(row) = f.root.as_mut() {
+                bump(&mut row["replyCount"], true);
+                if let Some(items) = row["repliesPreview"].as_array_mut() {
+                    items.retain(|v| v["rpid"] != *id);
+                    items.insert(0, posted.clone());
+                    items.truncate(plan.preview_limit);
+                }
+            }
+            f.replies.insert(0, posted.clone());
+        }
+        if plan.thread
+            && let Some(t) = self.discussion.thread.as_mut()
+        {
+            prepend(&mut t.page, posted);
+        }
+        if plan.retry {
+            self.request_replies(false)
+        }
+        if plan.refresh {
+            merge(
+                &mut self.screen.route.params,
+                json!({"commentNext":null,"commentOffset":null}),
+            );
+            self.refresh_comments();
+        }
+    }
+    pub(super) fn comment_changed(&mut self, method: &str, payload: &Value) {
+        if method == "comments.post" {
+            self.apply_posted(payload);
+            return;
         }
         if method == "comments.delete" {
             self.discussion.drafts.retain(|_, draft| {
@@ -850,45 +952,7 @@ impl App {
         let page = &mut self.screen.edit().extra["comments"];
         let thread = &mut self.discussion.thread;
         let focused = &mut self.discussion.focused;
-        if method == "comments.post" {
-            if let Some(posted) = self
-                .discussion
-                .receipt
-                .take()
-                .filter(|item| item["rpid"].as_u64().is_some_and(|id| id > 0))
-            {
-                let root = &payload["root"];
-                if root.is_null() {
-                    if insert_comment(page, posted) {
-                        return;
-                    }
-                } else {
-                    update_parent(page, root, &posted, false);
-                    if let Some(f) = focused
-                        && f.root_rpid == root.as_u64().unwrap_or(0)
-                    {
-                        if let Some(f_root) = f.root.as_mut() {
-                            bump(&mut f_root["replyCount"], true);
-                            if let Some(items) = f_root["repliesPreview"].as_array_mut() {
-                                items.retain(|item| item["rpid"] != posted["rpid"]);
-                                items.insert(0, posted.clone());
-                                items.truncate(2);
-                            }
-                        }
-                        if !f.replies.iter().any(|v| v["rpid"] == posted["rpid"]) {
-                            f.replies.insert(0, posted.clone());
-                        }
-                    }
-                    if let Some(t) = thread
-                        && &t.target["root"] == root
-                        && !insert_comment(&mut t.page, posted)
-                    {
-                        self.request_replies(false);
-                    }
-                    return;
-                }
-            }
-        } else {
+        {
             let delete = method == "comments.delete";
             let mut updated = update_list(page, payload, delete);
             if let Some(f) = focused {
@@ -922,7 +986,7 @@ impl App {
                 updated |= update_row(&mut t.original, payload, delete);
                 if update_list(&mut t.page, payload, delete) {
                     if delete {
-                        update_parent(page, &t.target["root"], payload, true);
+                        update_parent(page, &t.target["root"], payload, None);
                     }
                     updated = true;
                 }
@@ -1003,7 +1067,16 @@ impl App {
                 if token.is_empty() {
                     return;
                 }
-                self.discussion.emotes.remember(v);
+                let recent = &self.discussion.emotes.recent;
+                let input = json!({"type":"recent","size":recent.len(),"match":recent.iter().position(|i|i["text"]==v["text"])});
+                let Some(indices) = self.social::<Vec<usize>>(input) else {
+                    return;
+                };
+                let e = &mut self.discussion.emotes;
+                e.used.insert(token.clone(), v.clone());
+                let mut items = vec![v];
+                items.extend(indices.into_iter().filter_map(|i| e.recent.get(i).cloned()));
+                e.recent = items;
                 self.text(&token);
                 self.sync_native_programmatic_edit();
             }

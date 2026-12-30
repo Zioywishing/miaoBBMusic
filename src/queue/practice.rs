@@ -1,8 +1,4 @@
-use super::{Action, Block, Button, Cell, Duration, Instant, Queue, Request, Result, Value, json};
-
-// Interactive points move in half-second steps. NativeHost also accepts
-// shorter existing bookmarks (100 ms minimum) from imported libraries.
-const STEP: u64 = 500;
+use super::{Action, Block, Button, Cell, Duration, Instant, Queue, Value, json};
 
 #[derive(Default)]
 pub(super) struct Practice {
@@ -13,9 +9,9 @@ pub(super) struct Practice {
     pub changed: Cell<bool>,
     seeking: Cell<Option<Instant>>,
     pub bookmarks: Vec<Value>,
-    loading: bool,
-    saving: bool,
-    error: Option<(String, Action)>,
+    pub loading: bool,
+    pub saving: bool,
+    pub error: Option<(String, Action)>,
 }
 
 impl Practice {
@@ -55,179 +51,22 @@ impl Practice {
         }
     }
 
-    fn set(&mut self, a: Option<u64>, b: Option<u64>, jump: bool) {
+    pub fn set(&mut self, a: Option<u64>, b: Option<u64>, jump: bool) {
         self.a = a;
         self.b = b;
         self.count.set(0);
         self.seeking.set(None);
         self.jump.set(jump);
     }
-
-    fn mark(&mut self, first: bool, position: u64, duration: u64) -> Result<()> {
-        let at = position.min(duration);
-        let (mut a, mut b) = if first {
-            (Some(at), self.b)
-        } else {
-            (self.a, Some(at))
-        };
-        if let (Some(x), Some(y)) = (a, b) {
-            let start = x.min(y);
-            let end = x.max(y).max(start.saturating_add(STEP)).min(duration);
-            if end.saturating_sub(start) < 100 {
-                return Err("循环区间太短".into());
-            }
-            a = Some(start);
-            b = Some(end);
-        }
-        self.set(a, b, false);
-        Ok(())
-    }
-
-    fn nudge(&mut self, first: bool, delta: i64, duration: u64) -> Result<()> {
-        let (mut a, mut b) = (self.a, self.b);
-        if first {
-            let max = b.map_or(duration, |end| end.saturating_sub(STEP));
-            a = Some(
-                a.ok_or("请先设置 A 点")?
-                    .saturating_add_signed(delta)
-                    .min(max),
-            );
-        } else {
-            let min = a.unwrap_or_default().saturating_add(STEP);
-            b = Some(
-                b.ok_or("请先设置 B 点")?
-                    .saturating_add_signed(delta)
-                    .max(min)
-                    .min(duration),
-            );
-        }
-        self.set(a, b, false);
-        Ok(())
-    }
-
-    pub fn loaded(&mut self, method: &str, payload: Value, result: Result<Vec<Value>>) {
-        if method == "bookmarks.list" {
-            self.loading = false;
-        } else {
-            self.saving = false;
-        }
-        match result {
-            Ok(items) => {
-                self.bookmarks = items;
-                self.error = None;
-            }
-            Err(message) => {
-                let action = match method {
-                    "bookmarks.save" => "queue.bookmarkSave",
-                    "bookmarks.remove" => "queue.bookmarkRemove",
-                    _ => "queue.bookmarks",
-                };
-                self.error = Some((message, Action::Run(action, payload)));
-            }
-        }
-    }
 }
 
 impl Queue {
-    pub(super) fn load_bookmarks(&mut self) {
-        let Some(target) = &self.playing else {
-            return;
-        };
-        self.practice.loading = true;
-        self.practice.error = None;
-        self.store.submit(Request::Bookmarks(
-            self.session,
-            "bookmarks.list",
-            json!({"videoId":target.video_id,"partId":target.part_id,"session":self.session}),
-        ));
-    }
-
-    pub(super) fn practice_action(
-        &mut self,
-        method: &str,
-        payload: &Value,
-        position: u64,
-    ) -> Result<()> {
-        let current = self.playing.as_ref().ok_or("请先播放视频")?;
-        if payload["session"]
-            .as_u64()
-            .is_some_and(|s| s != self.session)
-        {
-            return Err("当前视频已切换".into());
-        }
-        let duration = if current.duration_ms == 0 {
-            u64::MAX
-        } else {
-            current.duration_ms
-        };
-        let p = &mut self.practice;
-        match method {
-            "queue.loopA" | "queue.loopB" => {
-                p.mark(
-                    method == "queue.loopA",
-                    payload["positionMs"].as_u64().unwrap_or(position),
-                    duration,
-                )?;
-            }
-            "queue.nudgeA" | "queue.nudgeB" => {
-                let delta = payload["deltaMs"].as_i64().ok_or("调整时间无效")?;
-                p.nudge(method == "queue.nudgeA", delta, duration)?;
-            }
-            "queue.loopClear" => p.set(None, None, false),
-            "queue.loopRange" | "queue.bookmarkApply" => {
-                let range = if method == "queue.bookmarkApply" {
-                    p.bookmarks
-                        .iter()
-                        .find(|b| b["id"] == payload["id"])
-                        .ok_or("书签不存在")?
-                } else {
-                    payload
-                };
-                let a = range["startMs"].as_u64().ok_or("缺少起点")?;
-                let b = range["endMs"].as_u64().ok_or("缺少终点")?.min(duration);
-                if b.saturating_sub(a) < 100 {
-                    return Err("循环区间无效".into());
-                }
-                p.set(Some(a), Some(b), true);
-            }
-            "queue.bookmarks" => self.load_bookmarks(),
-            "queue.bookmarkSave" | "queue.bookmarkRemove" => {
-                if p.saving {
-                    return Err("正在更新书签".into());
-                }
-                let mut request = json!({"videoId":current.video_id,"partId":current.part_id,"session":self.session});
-                let rpc = if method == "queue.bookmarkSave" {
-                    let (a, b) = p.range().ok_or("请先设置 A 和 B 两点")?;
-                    request["startMs"] = json!(a);
-                    request["endMs"] = json!(b);
-                    request["label"] = json!(payload["label"].as_str().unwrap_or("").trim());
-                    "bookmarks.save"
-                } else {
-                    if !p.bookmarks.iter().any(|b| b["id"] == payload["id"]) {
-                        return Err("书签不存在".into());
-                    }
-                    request["id"] = payload["id"].clone();
-                    "bookmarks.remove"
-                };
-                p.saving = true;
-                p.error = None;
-                self.store
-                    .submit(Request::Bookmarks(self.session, rpc, request));
-            }
-            _ => return Err("未知的队列操作".into()),
-        }
-        if self.practice.range().is_some() {
-            self.countdown = None;
-        }
-        Ok(())
-    }
-
     pub(super) fn practice_blocks(&self, blocks: &mut Vec<Block>) {
-        if self.playing.is_none() {
+        if self.view.playing.is_none() {
             return;
         }
         let p = &self.practice;
-        let session = self.session;
+        let session = self.view.session;
         let run = |op| Action::Run(op, json!({"session":session}));
         blocks.push(Block::Section(match p.count.get() {
             0 => "A-B 循环".into(),

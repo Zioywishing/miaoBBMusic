@@ -1,77 +1,69 @@
-//! LIM player queue. Only the application activates Action::Play and owns
-//! the decoder. Restoring a list or editing it never opens a media stream.
+//! Native queue adapter. The owner VM selects tracks and owns queue state.
+//! The decoder clock, resource addresses, I/O and drawing caches stay here.
 mod context;
 mod drawer;
 mod list;
 mod practice;
+mod protocol;
 mod store;
 #[cfg(test)]
 mod tests;
 
+use crate::bindings::Program;
 use crate::model::{Action, Block, Button, Host, Page, Result, call};
-use context::Context;
-use list::{List, Mode, item, play, same};
+use context::Covers;
+use list::{Rows, play, same};
 use miaobb_native_core::infrastructure::storage::sqlite::SavedQueueItem as Item;
 use practice::Practice;
+use protocol::{Effects, LookupPlan, Projection, Reply, Timer, View};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
-    collections::{HashMap, VecDeque},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use store::{Event, Progress, Request, Settings, Store};
+use store::{Command, Event, Request, Store};
 use tokio::{runtime::Handle, sync::oneshot, task::AbortHandle};
 
-const SAVE_DELAY: Duration = Duration::from_millis(500);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-// Only a selected entry needs a detail lookup. A large playlist of tiles
-// must not fan out into hundreds of network requests.
 struct Lookup {
-    target: Item,
-    queued: bool,
-    result: oneshot::Receiver<Result<Value>>,
+    id: u64,
+    result: oneshot::Receiver<(Option<Value>, bool)>,
     task: AbortHandle,
 }
-
 impl Drop for Lookup {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
-
 struct Countdown {
+    id: u64,
     target: Item,
     started: Instant,
+    total: u64,
     seconds: u64,
 }
 
 pub struct Queue {
+    program: Program,
     host: Host,
     runtime: Handle,
     wake: crate::wakeup::WakeupHub,
     store: Store,
-    list: List,
-    context: Context,
-    settings: Settings,
-    stored_mode: Mode,
-    updates: VecDeque<Value>,
-    ready: bool,
+    covers: Covers,
+    view: View,
+    list: Rows,
+    controller: Value,
+    practice: Practice,
     refresh_at: Instant,
     save_at: Option<Instant>,
-    edited: bool,
+    save_id: Option<u64>,
+    lookup: Option<Lookup>,
+    countdown: Option<Countdown>,
+    action: Option<Action>,
     dirty: bool,
     error: Option<(String, Action)>,
-    lookup: Option<Lookup>,
-    action: Option<Action>,
-    countdown: Option<Countdown>,
-    // The playing item can outlive its row (clear, replace, or remove).
-    playing: Option<Item>,
-    live: bool,
-    finished_at: Option<u64>,
-    session: u64,
-    practice: Practice,
-    history: HashMap<String, Progress>,
+    notice: Option<String>,
     position: Cell<u64>,
     started_at: u64,
 }
@@ -79,637 +71,509 @@ pub struct Queue {
 impl Queue {
     #[cfg(test)]
     pub fn new(host: Host, runtime: Handle) -> Self {
-        Self::with_wakeup(host, runtime, crate::wakeup::WakeupHub::new())
+        Self::with_wakeup(
+            host,
+            runtime,
+            crate::wakeup::WakeupHub::new(),
+            crate::script::Script::new().unwrap().program(),
+        )
     }
-
     pub(crate) fn with_wakeup(
         host: Host,
         runtime: Handle,
         wake: crate::wakeup::WakeupHub,
+        program: Program,
     ) -> Self {
-        Self {
+        let mut queue = Self {
             store: Store::new(host.clone(), &runtime, wake.clone()),
             host,
             runtime,
             wake,
-            list: List::default(),
-            context: Context::default(),
-            settings: Settings::default(),
-            stored_mode: Mode::default(),
-            updates: VecDeque::new(),
-            ready: false,
+            program,
+            covers: Covers::default(),
+            view: View::default(),
+            list: Rows::default(),
+            controller: Value::Null,
+            practice: Practice::default(),
             refresh_at: Instant::now() + REFRESH_INTERVAL,
             save_at: None,
-            edited: false,
+            save_id: None,
+            lookup: None,
+            countdown: None,
+            action: None,
             dirty: false,
             error: None,
-            lookup: None,
-            action: None,
-            countdown: None,
-            playing: None,
-            live: false,
-            finished_at: None,
-            session: 0,
-            practice: Practice::default(),
-            history: HashMap::new(),
+            notice: None,
             position: Cell::new(0),
             started_at: 0,
-        }
+        };
+        queue.send(json!({"type":"init"}));
+        queue
     }
 
-    fn prefs(&self) -> Settings {
-        self.updates.iter().fold(self.settings, Settings::patch)
+    pub fn enabled(&self) -> bool {
+        self.view.enabled
     }
-
-    pub(super) fn queue_enabled(&self) -> bool {
-        self.prefs().enabled
+    pub fn can_next(&self) -> bool {
+        self.view.can_next
     }
-
-    fn current_or_first(&self) -> Option<usize> {
-        let len = self.list.items.len();
-        (len > 0).then(|| self.list.current.filter(|&i| i < len).unwrap_or(0))
+    pub fn can_prev(&self) -> bool {
+        self.view.can_prev
     }
-
+    pub(crate) fn controller(&self) -> &Value {
+        &self.controller
+    }
     fn dormant_entry(&self) -> Option<&Item> {
-        let prefs = self.prefs();
-        if self.live || self.playing.is_some() || !prefs.enabled || !prefs.restore {
-            return None;
-        }
-        self.list.items.get(self.current_or_first()?)
+        self.list.items.get(self.view.dormant?)
     }
-
-    /// A restored mini-player preview never changes the cursor or starts playback.
     pub fn dormant_item(&self) -> Option<Value> {
         let entry = self.dormant_entry()?;
-        Some(json!({
-            "videoId": entry.video_id, "partId": entry.part_id,
-            "authorName": entry.author_name, "title": entry.title,
-            "coverId": entry.cover_id, "durationMs": entry.duration_ms,
-        }))
+        Some(
+            json!({"videoId":entry.video_id,"partId":entry.part_id,"authorName":entry.author_name,
+           "title":entry.title,"coverId":entry.cover_id,"durationMs":entry.duration_ms}),
+        )
     }
-
-    fn changed(&mut self) {
-        self.dirty = true;
-        self.edited = true;
-        self.save_at = Some(Instant::now() + SAVE_DELAY);
-    }
-
-    fn persist(&mut self) {
-        let prefs = self.prefs();
-        if self.save_at.take().is_some() && prefs.enabled && prefs.restore {
-            self.store
-                .submit(Request::Save(self.list.snapshot(prefs.mode)));
-        }
-    }
-
-    fn cancel_selection(&mut self) {
-        self.lookup = None;
-        self.action = None;
-        self.countdown = None;
-        self.error = None;
-    }
-
-    fn detach(&mut self) {
-        self.save_history();
-        self.cancel_selection();
-        self.playing = None;
-        self.live = false;
-        self.finished_at = None;
-        self.session += 1;
-        self.position.set(0);
-        self.practice = Practice::default();
-        self.dirty = true;
-    }
-
-    pub fn begin(&mut self, action: &Action) {
-        if !matches!(action, Action::Play { .. } | Action::Live { .. }) {
-            return;
-        }
-        self.detach();
-        self.live = matches!(action, Action::Live { .. });
-        let Action::Play {
-            video_id,
-            part_id,
-            title,
-            cover,
-            ..
-        } = action
-        else {
-            self.context = Context::default();
-            return;
-        };
-        if self.context.video_id != *video_id {
-            self.context = Context::default();
-        }
-        let Some(entry) =
-            item(&json!({"videoId":video_id, "partId":part_id, "title":title, "coverId":cover}))
-        else {
-            return;
-        };
-        if self.queue_enabled() {
-            let index = self.list.upsert(entry);
-            self.list.current = Some(index);
-            self.changed();
-            if self.list.items[index].part_id.is_empty() {
-                self.select(index);
-                return;
-            }
-            self.playing = Some(self.list.items[index].clone());
-        } else {
-            if entry.part_id.is_empty() {
-                self.select_item(entry);
-                return;
-            }
-            self.playing = Some(entry);
-            self.dirty = true;
-        }
-        self.started_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        self.store.submit(Request::Refresh);
-        self.load_bookmarks();
-    }
-
-    /// Play-all replaces the list. Add-to-queue appends, retaining the cursor.
-    pub fn enqueue(&mut self, items: Vec<Value>, play: bool) {
-        let mut valid = items.iter().filter_map(item).peekable();
-        if valid.peek().is_none() {
-            return;
-        }
-        if !self.queue_enabled() {
-            if play && let Some(first) = valid.next() {
-                self.select_item(first);
-            }
-            return;
-        }
-        if play {
-            self.cancel_selection();
-            self.list = List::default();
-        }
-        for entry in valid {
-            self.list.upsert(entry);
-        }
-        if play {
-            self.select(0);
-        } else {
-            self.list.current.get_or_insert(0);
-            // An incoming row with a real CID supersedes the tile lookup.
-            if let Some(i) = self.list.current
-                && self.lookup.is_some()
-                && !self.list.items[i].part_id.is_empty()
-            {
-                self.select(i);
-            }
-            self.changed();
-        }
-    }
-
-    fn fallback(&self, forward: bool) -> Option<Item> {
-        self.context.adjacent(self.playing.as_ref()?, forward)
-    }
-
-    pub fn can_next(&self) -> bool {
-        !self.live
-            && ((self.queue_enabled() && self.list.can_step(self.prefs().mode, true))
-                || self.fallback(true).is_some())
-    }
-
-    pub fn can_prev(&self) -> bool {
-        !self.live
-            && ((self.queue_enabled() && self.list.can_step(self.prefs().mode, false))
-                || self.fallback(false).is_some())
-    }
-
-    pub fn next(&mut self) {
-        if !self.live {
-            self.step(true, false);
-        }
-    }
-
-    pub fn prev(&mut self) {
-        if !self.live {
-            self.step(false, false);
-        }
-    }
-
-    pub fn ended(&mut self) {
-        if self.live
-            || self.playing.is_none()
-            || self.finished_at.is_some()
-            || self.lookup.is_some()
-            || self.action.is_some()
-        {
-            return;
-        }
-        if self.practice.range().is_some() {
-            self.practice.ended();
-            return;
-        }
-        let current = self.playing.as_ref().unwrap();
-        if self.position.get() == 0 {
-            self.position.set(current.duration_ms);
-        }
-        self.finished_at = Some(self.position.get());
-        self.history.remove(&current.video_id);
-        let prefs = self.prefs();
-        if prefs.mode == Mode::Single {
-            // Automatic repeat is independent of auto-next. A manual skip
-            // still advances in single mode.
-            self.action = self.playing.as_ref().map(|v| play(v, 0));
-            self.dirty = true;
-        } else if prefs.auto {
-            self.step(true, true);
-        }
-    }
-
-    fn step(&mut self, forward: bool, automatic: bool) {
-        let index = self
-            .queue_enabled()
-            .then(|| self.list.step(self.prefs().mode, forward))
-            .flatten();
-        let target = if let Some(i) = index {
-            if !automatic {
-                self.select(i);
-                return;
-            }
-            self.list.items[i].clone()
-        } else if let Some(item) = self.fallback(forward) {
-            item
-        } else {
-            return;
-        };
-        if automatic
-            && self
-                .playing
-                .as_ref()
-                .is_some_and(|v| v.video_id != target.video_id)
-        {
-            self.countdown = Some(Countdown {
-                target,
-                started: Instant::now(),
-                seconds: 3,
-            });
-            self.dirty = true;
-        } else if !self.queue_enabled() {
-            self.select_item(target);
-        } else {
-            let i = index.unwrap_or_else(|| self.list.upsert(target));
-            if !forward {
-                // At the start of the queue an earlier part belongs *before*
-                // the playing row, so Next can return to it.
-                self.list.move_item(i, 0);
-                self.select(0);
-            } else {
-                self.select(i);
-            }
-        }
-    }
-
-    fn confirm_next(&mut self) {
-        if let Some(next) = self.countdown.take() {
-            if self.queue_enabled() {
-                let i = self
-                    .list
-                    .items
-                    .iter()
-                    .position(|v| same(v, &next.target))
-                    .unwrap_or_else(|| self.list.upsert(next.target));
-                self.select(i);
-            } else {
-                self.select_item(next.target);
-            }
-        }
-        self.dirty = true;
-    }
-
-    fn start_lookup(&mut self, target: Item, queued: bool) {
-        let host = self.host.clone();
-        let payload = json!({"videoId": target.video_id});
-        let wake = self.wake.clone();
-        let (send, result) = oneshot::channel();
-        let task = self.runtime.spawn(async move {
-            let request = call(&host, "video.getDetail", payload);
-            let detail = tokio::time::timeout(Duration::from_secs(15), request)
-                .await
-                .unwrap_or_else(|_| Err("获取视频详情超时".into()));
-            let _ = send.send(detail);
-            wake.wake();
-        });
-        self.lookup = Some(Lookup {
-            target,
-            queued,
-            result,
-            task: task.abort_handle(),
-        });
-    }
-
-    fn select_item(&mut self, target: Item) {
-        self.cancel_selection();
-        self.dirty = true;
-        if !target.part_id.is_empty() {
-            self.action = Some(self.play_action(&target));
-            return;
-        }
-        self.start_lookup(target, false);
-    }
-
-    fn select(&mut self, index: usize) {
-        self.cancel_selection();
-        self.list.current = Some(index);
-        self.changed();
-        let target = self.list.items[index].clone();
-        if !target.part_id.is_empty() {
-            self.action = Some(self.play_action(&target));
-            return;
-        }
-        self.start_lookup(target, true);
-    }
-
-    fn progress(&self, id: &str) -> Option<&Progress> {
-        self.history
-            .get(id)
-            .filter(|p| self.prefs().resume && p.position > 0 && p.position < p.duration)
-    }
-
-    fn play_action(&self, target: &Item) -> Action {
-        let start = self
-            .progress(&target.video_id)
-            .filter(|p| {
-                p.part == target.part_id
-                    && (target.duration_ms == 0 || p.position < target.duration_ms)
-            })
-            .filter(|_| !self.playing.as_ref().is_some_and(|v| same(v, target)))
-            .map_or(0, |p| p.position);
-        play(target, start)
-    }
-
-    fn poll_lookup(&mut self) {
-        let Some(lookup) = &mut self.lookup else {
-            return;
-        };
-        let result = match lookup.result.try_recv() {
-            Ok(result) => result,
-            Err(oneshot::error::TryRecvError::Empty) => return,
-            Err(_) => Err("未能获取视频详情".into()),
-        };
-        self.dirty = true;
-        let lookup = self.lookup.take().unwrap();
-        if lookup.queued && self.queue_enabled() {
-            let Some(index) = self
-                .list
-                .current
-                .filter(|&i| self.list.items[i].video_id == lookup.target.video_id)
-            else {
-                return;
-            };
-            let target = self.list.items[index].clone();
-            let resolved = result.and_then(|detail| {
-                let resume_part = self.progress(&target.video_id).map(|p| p.part.as_str());
-                let entry = list::resolve(target, &detail, resume_part)?;
-                self.context = Context::new(&entry, &detail, &Value::Null);
-                Ok(entry)
-            });
-            match resolved {
-                Ok(entry) => {
-                    self.list.items[index] = entry;
-                    self.list.current = Some(index);
-                    self.action = Some(self.play_action(&self.list.items[index]));
-                    self.changed();
-                }
-                Err(error) => {
-                    self.error = Some((error, self.row_action("queue.play", index)));
-                    self.list.current = self
-                        .playing
-                        .as_ref()
-                        .and_then(|active| self.list.items.iter().position(|v| same(v, active)));
-                    self.changed();
-                }
-            }
-            return;
-        }
-        let target = lookup.target.clone();
-        let resolved = result.and_then(|detail| {
-            let resume_part = self.progress(&target.video_id).map(|p| p.part.as_str());
-            let entry = list::resolve(target.clone(), &detail, resume_part)?;
-            self.context = Context::new(&entry, &detail, &Value::Null);
-            Ok(entry)
-        });
-        match resolved {
-            Ok(entry) => {
-                self.action = Some(self.play_action(&entry));
-            }
-            Err(error) => {
-                self.error = Some((error, play(&target, 0)));
-            }
-        }
-    }
-
     pub fn take_action(&mut self) -> Option<Action> {
         self.action.take()
     }
 
-    // The parent supplies the decoder clock here on every playback tick.
-    // Sampling it keeps the UI thread free of all SQLite and network work.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    fn fail(&mut self, message: &str, retry: Action) {
+        self.notice = Some(message.to_owned());
+        self.error = Some((message.into(), retry));
+        self.dirty = true;
+    }
+    fn send(&mut self, input: Value) {
+        if let Err(message) = self.event(input) {
+            self.fail(&message, Action::Run("queue.reload", Value::Null));
+        }
+    }
+    fn event(&mut self, input: Value) -> Result<Effects> {
+        if input["position"]
+            .as_u64()
+            .is_some_and(|ms| ms > context::MAX_SAFE_INTEGER)
+        {
+            return Err("播放位置超出范围".into());
+        }
+        let reply = self.program.queue::<Reply>(&input).map_err(|_| {
+            self.fail("播放队列处理失败", Action::Run("queue.reload", Value::Null));
+            "播放队列处理失败".to_owned()
+        })?;
+        match reply {
+            Reply::Invalid { invalid } => Err(invalid),
+            Reply::Applied(response) => self.apply(*response),
+        }
+    }
+    fn apply(&mut self, mut projection: Projection) -> Result<Effects> {
+        let mut effects = projection.effects;
+        let mut view = projection.view;
+        if let Some(item) = &mut view.playing {
+            self.covers.expand(item);
+        }
+        let session_changed = view.session != self.view.session;
+        self.dirty |= session_changed
+            || !projection.changes.is_empty()
+            || self.view.current != view.current
+            || self.view.ready != view.ready
+            || self.view.enabled != view.enabled
+            || self.view.mode != view.mode
+            || self.view.auto != view.auto
+            || self.view.restore != view.restore
+            || self.view.updating != view.updating
+            || self.view.playing != view.playing
+            || self.view.can_next != view.can_next
+            || self.view.can_prev != view.can_prev
+            || self.view.finished != view.finished
+            || effects.range.is_some()
+            || effects.bookmarks.is_some()
+            || self.lookup.as_ref().map(|v| v.id) != projection.lookup.as_ref().map(|v| v.id);
+        self.list
+            .apply(projection.changes, view.current, &self.covers)?;
+        let items = projection
+            .controller
+            .get_mut("items")
+            .map(Value::take)
+            .unwrap_or_else(|| {
+                self.controller["queue"]
+                    .get_mut("items")
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!([]))
+            });
+        projection.controller["queue"]["items"] = items;
+        self.controller = projection.controller;
+        self.view = view;
+        if effects.reset {
+            self.action = None;
+            self.error = None;
+        }
+        if let Some(range) = effects.range.take() {
+            self.practice.set(range.a, range.b, range.jump);
+        }
+        self.practice.saving = self.view.saving;
+        self.practice.loading = self.view.loading;
+        if let Some(rows) = effects.bookmarks.take() {
+            self.practice.bookmarks = rows;
+            self.practice.error = None;
+        }
+        if effects.loop_seek {
+            self.practice.ended();
+        }
+        if let Some(mut selected) = effects.play.take() {
+            self.covers.expand(&mut selected.entry);
+            self.action = Some(play(&selected.entry, selected.start));
+        }
+        if let Some(error) = effects.error.take() {
+            let action = if let Some(i) = error.index {
+                self.row_action("queue.play", i)
+            } else if let Some(mut entry) = error.entry {
+                self.covers.expand(&mut entry);
+                play(&entry, 0)
+            } else if let Some(patch) = error.patch {
+                Action::Run("queue.settings", patch)
+            } else {
+                Action::Run("queue.reload", Value::Null)
+            };
+            self.fail(&error.message, action);
+        }
+        if self.lookup.as_ref().map(|v| v.id) != projection.lookup.as_ref().map(|v| v.id) {
+            self.lookup = None;
+            if let Some(plan) = projection.lookup {
+                self.start_lookup(plan);
+            }
+        }
+        if self.countdown.as_ref().map(|v| v.id) != projection.countdown.as_ref().map(|v| v.id) {
+            self.dirty = true;
+            self.countdown = projection.countdown.map(|mut plan| {
+                self.covers.expand(&mut plan.target);
+                Countdown {
+                    id: plan.id,
+                    target: plan.target,
+                    total: plan.seconds,
+                    seconds: plan.seconds,
+                    started: Instant::now(),
+                }
+            });
+        }
+        if self.save_id != projection.save.as_ref().map(|v| v.id) {
+            self.save_id = projection.save.as_ref().map(|v| v.id);
+            self.save_at = projection
+                .save
+                .map(|v| Instant::now() + Duration::from_millis(v.delay_ms));
+        }
+        for cmd in effects.store.drain(..) {
+            let request = match cmd {
+                Command::History {
+                    mut entry,
+                    position,
+                } => {
+                    self.covers.expand(&mut entry);
+                    Request::History(
+                        self.started_at,
+                        json!({
+                            "videoId":entry.video_id,"partId":entry.part_id,"title":entry.title,
+                            "coverResourceId":entry.cover_id,"authorName":entry.author_name,"authorId":entry.author_id,
+                            "durationMs":entry.duration_ms,"positionMs":position
+                        }),
+                    )
+                }
+                Command::Save { mut state } => {
+                    for row in &mut state.items {
+                        self.covers.expand(row);
+                    }
+                    Request::Command(Command::Save { state })
+                }
+                other => Request::Command(other),
+            };
+            self.store.submit(request)?;
+        }
+        if session_changed {
+            self.started_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            self.position.set(0);
+        }
+        self.covers.prune(
+            self.list.items.len(),
+            self.list
+                .items
+                .iter()
+                .chain(&self.view.playing)
+                .chain(self.countdown.iter().map(|c| &c.target)),
+            &projection.keep,
+        );
+        Ok(effects)
+    }
+    pub fn begin(&mut self, action: &Action) {
+        let entry = match action {
+            Action::Play {
+                video_id,
+                part_id,
+                title,
+                cover,
+                ..
+            } => self.covers.row(&json!({
+                "videoId":video_id,"partId":part_id,"title":title,"coverId":cover
+            })),
+            Action::Live { .. } => Value::Null,
+            _ => return,
+        };
+        self.send(json!({"type":"begin","entry":entry,"position":self.position.get()}));
+    }
+    pub fn resolved_part(&mut self, video_id: &str, part_id: &str) {
+        self.send(json!({"type":"resolvedPart","videoId":video_id,"partId":part_id}));
+    }
+    pub fn replay(&mut self) {
+        self.send(json!({"type":"replay"}));
+    }
+    pub fn enqueue(&mut self, items: Vec<Value>, play: bool) {
+        let items: Vec<_> = items.iter().map(|v| self.covers.row(v)).collect();
+        self.send(json!({"type":"enqueue","items":items,"play":play}));
+    }
+    pub fn context(&mut self, extra: &Value) {
+        if extra["detail"].is_object() {
+            let event = self.covers.context(extra);
+            self.send(event);
+        }
+    }
+    pub fn handle(&mut self, method: &str, payload: Value, position_ms: u64) -> Result<()> {
+        if self.store.busy()
+            && matches!(
+                method,
+                "queue.mode"
+                    | "queue.autoNext"
+                    | "queue.restore"
+                    | "queue.settings"
+                    | "queue.bookmarkSave"
+                    | "queue.bookmarkRemove"
+                    | "queue.bookmarks"
+                    | "queue.reload"
+                    | "queue.refresh"
+                    | "queue.history"
+            )
+        {
+            return Err("播放记录存储繁忙，请稍后重试".into());
+        }
+        if method == "queue.context" {
+            self.context(&payload);
+            return Ok(());
+        }
+        if method == "queue.history" {
+            let started = payload["started"].as_u64().ok_or("记录时间无效")?;
+            self.store
+                .submit(Request::History(started, payload["item"].clone()))?;
+        } else {
+            let payload = self.covers.payload(method, &payload);
+            let position = if method == "queue.close" {
+                self.position.get()
+            } else {
+                position_ms
+            };
+            self.event(
+                json!({"type":"action","method":method,"payload":payload,"position":position}),
+            )?;
+        }
+        self.error = None;
+        self.dirty = true;
+        Ok(())
+    }
+    pub fn next(&mut self) {
+        self.send(json!({"type":"action","method":"queue.next","payload":{},"position":0}));
+    }
+    pub fn prev(&mut self) {
+        self.send(json!({"type":"action","method":"queue.prev","payload":{},"position":0}));
+    }
+    #[cfg(test)]
+    fn ended(&mut self) {
+        self.end_edge(false).unwrap();
+    }
+    pub fn end_edge(&mut self, live: bool) -> Result<bool> {
+        let result=self.event(json!({"type":"end","position":self.position.get(),"live":live,"pending":self.action.is_some()}))?;
+        if self.position.get() == 0
+            && let Some(end) = self.view.finished
+        {
+            self.position.set(end);
+        }
+        Ok(result.stopped)
+    }
+    pub(crate) fn timer(&mut self, minutes: f64, stop_at: Option<&str>) -> Result<Timer> {
+        self.event(json!({"type":"timer","minutes":minutes,"stopAt":stop_at}))?
+            .timer
+            .ok_or_else(|| "定时设置失败".into())
+    }
+    pub fn expired(
+        &mut self,
+        playing: bool,
+        paused: bool,
+        ended: bool,
+        failed: bool,
+        loading: bool,
+    ) -> Result<bool> {
+        self.event(
+            json!({"type":"expired","playing":playing,"paused":paused,"ended":ended,
+            "failed":failed,"loading":loading}),
+        )
+        .map(|v| v.pause)
+    }
+
+    fn start_lookup(&mut self, plan: LookupPlan) {
+        let host = self.host.clone();
+        let wake = self.wake.clone();
+        let (send, result) = oneshot::channel();
+        let task = self.runtime.spawn(async move {
+            let request = call(&host, "video.getDetail", json!({"videoId":plan.video_id}));
+            let outcome =
+                tokio::time::timeout(Duration::from_millis(plan.timeout_ms), request).await;
+            let timeout = outcome.is_err();
+            let _ = send.send((outcome.ok().and_then(|r| r.ok()), timeout));
+            wake.wake();
+        });
+        self.lookup = Some(Lookup {
+            id: plan.id,
+            result,
+            task: task.abort_handle(),
+        });
+    }
+    fn poll_lookup(&mut self) {
+        let Some(lookup) = &mut self.lookup else {
+            return;
+        };
+        let (detail, timeout) = match lookup.result.try_recv() {
+            Ok(value) => value,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(_) => (None, false),
+        };
+        let id = lookup.id;
+        self.lookup = None;
+        self.dirty = true;
+        let detail = detail.map(|v| self.covers.detail(&v));
+        self.send(json!({"type":"detail","id":id,"detail":detail,"timeout":timeout}));
+    }
+
+    pub fn seek_intent(&mut self, position_ms: u64) {
+        if self.view.finished.is_some_and(|end| position_ms < end) {
+            self.send(json!({"type":"rewind"}));
+        }
+    }
+
     pub fn loop_seek(&self, position_ms: u64) -> Option<u64> {
-        self.playing.as_ref()?;
+        self.view.playing.as_ref()?;
         self.position.set(position_ms);
         self.practice.seek(position_ms)
     }
-
-    // Both native decoders checkpoint progress and report completion. Record
-    // an observed handoff locally for immediate back navigation, and have
-    // NativeHost fill in only sessions without a decoder checkpoint.
-    fn save_history(&mut self) {
-        let Some(current) = &self.playing else {
-            return;
-        };
-        let position = self.position.get();
-        if position == 0 || self.finished_at.is_some() {
-            return;
+    fn persist(&mut self) {
+        if let Some(id) = self.save_id {
+            self.save_at = None;
+            self.send(json!({"type":"save","id":id}));
         }
-        let duration = if current.duration_ms > 0 {
-            current.duration_ms
-        } else {
-            self.history
-                .get(&current.video_id)
-                .filter(|p| p.part == current.part_id)
-                .map_or(0, |p| p.duration)
-        };
-        self.history.insert(
-            current.video_id.clone(),
-            Progress {
-                part: current.part_id.clone(),
-                position,
-                duration,
-            },
-        );
-        self.store.submit(Request::History(self.started_at, json!({
-            "videoId":current.video_id, "partId":current.part_id, "title":current.title,
-            "coverResourceId":current.cover_id, "authorName":current.author_name, "authorId":current.author_id,
-            "durationMs":duration, "positionMs":position
-        })));
     }
-
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        let mut next = None;
-        if self.ready && self.updates.is_empty() {
-            next = self.save_at;
-        }
-        if let Some(countdown) = &self.countdown {
-            let step = 3u64.saturating_sub(countdown.seconds) + 1;
-            let tick = countdown.started + Duration::from_secs(step.min(3));
+        let mut next = self.save_at.filter(|_| self.view.save_ready);
+        if let Some(c) = &self.countdown {
+            let step = (c.total - c.seconds + 1).min(c.total);
+            let tick = c.started + Duration::from_secs(step);
             next = Some(next.map_or(tick, |cur| cur.min(tick)));
         }
         next
     }
-
     pub fn poll(&mut self) -> bool {
+        // Cancel on the back-seek edge before a ready lookup or due countdown
+        // can publish a new Play. No script invocation for a normal time sample.
+        self.seek_intent(self.position.get());
         while let Ok(event) = self.store.events.try_recv() {
             self.receive(event);
         }
         self.poll_lookup();
         self.dirty |= self.practice.changed.replace(false);
-        // Replaying or seeking away from the end can reuse the same decoder
-        // session, with no new Play action.
-        if self
-            .finished_at
-            .is_some_and(|end| self.position.get() < end)
-        {
-            self.finished_at = None;
-            self.countdown = None;
-            self.dirty = true;
-        }
-        if let Some(countdown) = &mut self.countdown {
-            let seconds = 3u64.saturating_sub(countdown.started.elapsed().as_secs());
-            if seconds != countdown.seconds {
-                countdown.seconds = seconds;
+        if let Some(c) = &mut self.countdown {
+            let seconds = c.total.saturating_sub(c.started.elapsed().as_secs());
+            if c.seconds != seconds {
+                c.seconds = seconds;
                 self.dirty = true;
-            }
-            if seconds == 0 {
-                self.confirm_next();
+                if seconds == 0 {
+                    let id = c.id;
+                    self.send(json!({"type":"elapsed","id":id}));
+                }
             }
         }
         let now = Instant::now();
-        if self.ready && self.updates.is_empty() && self.save_at.is_some_and(|at| at <= now) {
+        if self.view.save_ready && self.save_at.is_some_and(|at| at <= now) {
             self.persist();
         }
         if now >= self.refresh_at {
             self.refresh_at = now + REFRESH_INTERVAL;
-            self.store.submit(Request::Refresh);
+            self.send(json!({"type":"action","method":"queue.refresh","payload":{},"position":0}));
         }
         std::mem::take(&mut self.dirty)
     }
-
     fn receive(&mut self, event: Event) {
         match event {
-            Event::Settings(result, writing) => {
-                let patch = if writing {
-                    self.updates.pop_front()
-                } else {
-                    None
-                };
-                match result {
-                    Ok(mut value) => {
-                        if !self.ready
-                            || writing
-                            || value.enabled != self.settings.enabled
-                            || value.auto != self.settings.auto
-                            || value.restore != self.settings.restore
-                        {
-                            self.dirty = true;
-                        }
-                        if !value.enabled {
-                            if !self.list.items.is_empty() || self.list.current.is_some() {
-                                self.list = List::default();
-                                self.dirty = true;
-                            }
-                            self.save_at = None;
-                            if value.mode != Mode::Single {
-                                value.mode = Mode::Order;
-                            }
-                        }
-                        let previous_mode = std::mem::replace(&mut self.stored_mode, value.mode);
-                        if self.ready
-                            && value.enabled
-                            && value.mode == previous_mode
-                            && !patch.as_ref().is_some_and(|v| v["playMode"].is_string())
-                        {
-                            // Preserve the mode from a saved queue across unrelated preference updates.
-                            value.mode = self.settings.mode;
-                        }
-                        if self.ready && self.settings.mode != value.mode {
-                            self.dirty = true;
-                            self.countdown = None;
-                            if value.enabled {
-                                self.save_at = Some(Instant::now() + SAVE_DELAY);
-                            }
-                        }
-                        if self.ready
-                            && value.enabled
-                            && (!self.settings.restore || !self.settings.enabled)
-                            && value.restore
-                            && !self.list.items.is_empty()
-                        {
-                            self.changed();
-                        }
-                        self.ready = true;
-                        self.settings = value;
-                        if !self.prefs().auto {
-                            self.countdown = None;
-                        }
-                    }
-                    Err(message) => {
-                        let retry = patch.map_or(Action::Run("queue.reload", Value::Null), |p| {
-                            Action::Run("queue.settings", p)
-                        });
-                        self.error = Some((message, retry));
-                        self.dirty = true;
-                    }
+            Event::Settings(source, result) => {
+                self.send(json!({"type":"settings","source":source,"value":result.ok()}))
+            }
+            Event::Restored(Ok(state)) => {
+                if state
+                    .items
+                    .iter()
+                    .any(|entry| entry.duration_ms > context::MAX_SAFE_INTEGER)
+                {
+                    self.fail(
+                        "保存的队列时长超出范围",
+                        Action::Run("queue.reload", Value::Null),
+                    );
+                    return;
+                }
+                let items: Vec<_> = state
+                    .items
+                    .into_iter()
+                    .map(|item| self.covers.restore(item))
+                    .collect();
+                self.send(json!({"type":"restored","items":items,"currentIndex":state.current_index,"playMode":state.play_mode}));
+            }
+            Event::Restored(Err(_)) => {
+                self.fail("播放队列恢复失败", Action::Run("queue.reload", Value::Null))
+            }
+            Event::Progress(Ok(items)) => self.send(json!({"type":"progress","items":items})),
+            Event::Progress(Err(_)) => {
+                self.fail("播放进度读取失败", Action::Run("queue.reload", Value::Null))
+            }
+            Event::Saved(Ok(())) => {}
+            Event::Saved(Err(_)) => {
+                self.fail("播放队列保存失败", Action::Run("queue.save", Value::Null))
+            }
+            Event::HistoryError(started, payload) => self.fail(
+                "播放记录保存失败",
+                Action::Run("queue.history", json!({"started":started,"item":payload})),
+            ),
+            Event::Bookmarks(session, method, payload, result) => {
+                if session != self.view.session {
+                    return;
+                }
+                let failed = result.is_err();
+                self.send(json!({"type":"bookmarks","session":session,"method":method,"items":result.ok()}));
+                if failed {
+                    let retry = match method {
+                        store::BookmarkOp::List => "queue.bookmarks",
+                        store::BookmarkOp::Save => "queue.bookmarkSave",
+                        store::BookmarkOp::Remove => "queue.bookmarkRemove",
+                    };
+                    self.practice.error = Some(("请重试".into(), Action::Run(retry, payload)));
                 }
             }
-            Event::Restored(Ok(saved))
-                if !self.edited
-                    && self.prefs().enabled
-                    && self.prefs().restore
-                    && !saved.items.is_empty() =>
-            {
-                self.settings.mode = Mode::parse(&saved.play_mode).unwrap_or_default();
-                self.list = List::restored(saved);
-                self.dirty = true;
-            }
-            Event::Restored(Err(error)) => {
-                self.error = Some((error, Action::Run("queue.reload", Value::Null)));
-                self.dirty = true;
-            }
-            Event::Progress(mut history) => {
-                history.extend(self.history.drain());
-                self.history = history;
-                self.dirty = true;
-            }
-            Event::Saved(Err(error)) => {
-                self.error = Some((error, Action::Run("queue.save", Value::Null)));
-                self.dirty = true;
-            }
-            Event::HistoryError(error, started, payload) => {
-                self.error = Some((
-                    error,
-                    Action::Run("queue.history", json!({"started":started,"item":payload})),
-                ));
-                self.dirty = true;
-            }
-            Event::Bookmarks(session, method, payload, result) if session == self.session => {
-                self.practice.loaded(method, payload, result);
-                self.dirty = true;
-            }
-            _ => {}
         }
     }
 }
-
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.save_history();
-        self.persist();
+        if (self.view.playing.is_some() || self.save_id.is_some() || self.view.updating)
+            && self
+                .event(json!({"type":"flush","position":self.position.get()}))
+                .is_err()
+        {
+            eprintln!("播放队列退出保存失败");
+        }
     }
 }

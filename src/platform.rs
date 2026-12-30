@@ -273,7 +273,7 @@ pub enum PlatformEvent {
     },
 }
 
-/// Result of dispatching an MBX 2 extension command across platforms.
+/// Result of dispatching an MBX 3 extension command across platforms.
 ///
 /// Desktop/Headless execute immediately against the local `desktop_store::Store`,
 /// while Android enqueues a non-blocking [`PlatformCommand::ExtensionCommand`]
@@ -337,7 +337,7 @@ pub trait PlatformBridge {
     /// Opens an already-validated Bilibili HTTPS URL in the OS browser.
     fn open_external_url(&mut self, url: &str) -> Result<(), String>;
 
-    /// Executes or enqueues an MBX 2 extension command without blocking the UI/GL thread.
+    /// Executes or enqueues an MBX 3 extension command without blocking the UI/GL thread.
     fn extension_command(&mut self, method: &str, payload: &Value) -> ExtensionOutcome;
 
     /// Imports a local `.mbx` package directly (desktop CLI `--import-mbx` & tests).
@@ -691,10 +691,8 @@ mod tests {
             validate_external_url("https://github.com/Zioywishing/miaoBBMusic/releases").is_ok()
         );
         assert!(
-            validate_external_url(
-                "https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3"
-            )
-            .is_ok()
+            validate_external_url("https://github.com/Zioywishing/miaoBBMusic/releases/tag/v0.3.3")
+                .is_ok()
         );
         for bad in [
             "http://www.bilibili.com/video/BV1",

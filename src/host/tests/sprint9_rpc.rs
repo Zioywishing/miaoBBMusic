@@ -263,7 +263,10 @@ async fn sprint9_audio_scenes_crud_validation_cap_and_atomic_backup_compat() {
     assert_eq!(updated1["item"]["nodes"].as_array().unwrap().len(), 2);
 
     // 4. Export backup JSON includes audioScenes and stats.audioScenes
-    let exported = host.dispatch("library.exportJson", json!({})).await.unwrap();
+    let exported = host
+        .dispatch("library.exportJson", json!({}))
+        .await
+        .unwrap();
     assert_eq!(exported["stats"]["audioScenes"], 1);
     let backup_content = exported["content"].as_str().unwrap().to_owned();
 
@@ -289,12 +292,7 @@ async fn sprint9_audio_scenes_crud_validation_cap_and_atomic_backup_compat() {
     )
     .await;
     assert_eq!(cap_err["error"]["code"], "INVALID_REQUEST");
-    assert!(
-        cap_err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("20")
-    );
+    assert!(cap_err["error"]["message"].as_str().unwrap().contains("20"));
 
     // 6. Remove scene works cleanly
     let removed = host
@@ -553,4 +551,42 @@ async fn sprint9_fixture_source_exposes_deterministic_chapters_and_empty_non_cha
         .await
         .unwrap();
     assert!(no_chapters["chapters"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_lyrics_version_checked_under_same_guard_for_save_and_remove() {
+    let origin = spawn_mock_player_v2_server(Arc::new(AtomicUsize::new(0))).await;
+    let temp = tempfile::tempdir().unwrap();
+    let host = make_host(temp.path(), origin).await;
+    let mut payload = json!({
+        "videoId": "BV1CAS", "partId": 101, "format": "lrc", "expectedVersion": null,
+        "cues": [{"fromMs": 0, "toMs": 250, "text": "first"}]
+    });
+    let save = "subtitles.local.save";
+    let remove = "subtitles.local.remove";
+    let first = host.dispatch(save, payload.clone()).await.unwrap();
+    let rev = first["item"]["updatedAt"].as_u64().unwrap();
+    for method in [save, remove] {
+        let result = host.dispatch(method, payload.clone()).await.unwrap();
+        assert_eq!(result, json!({"conflict": true}));
+    }
+    payload["expectedVersion"] = json!(rev);
+    payload["cues"][0]["text"] = json!("new");
+    let next = host.dispatch(save, payload.clone()).await.unwrap();
+    let next_rev = next["item"]["updatedAt"].as_u64().unwrap();
+    assert!(next_rev > rev);
+    for method in [save, remove] {
+        let result = host.dispatch(method, payload.clone()).await.unwrap();
+        assert_eq!(result, json!({"conflict": true}));
+    }
+    let current = host
+        .dispatch("subtitles.local.get", payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(current["item"], next["item"]);
+    payload["expectedVersion"] = json!(-1);
+    assert!(host.dispatch(remove, payload.clone()).await.is_err());
+    payload["expectedVersion"] = json!(next_rev);
+    let removed = host.dispatch(remove, payload).await.unwrap();
+    assert_eq!(removed["removed"], true);
 }

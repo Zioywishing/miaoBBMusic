@@ -6,7 +6,11 @@ use lim_host::{
 };
 use lim_input::{PointerData, PointerKind, PointerPhase, PointerSignal, ScrollUnit};
 use lim_ui_core::{ViewportId, skia_safe::ColorType};
-use miaobili_lim::{LaunchOptions, MiaoBiliHostApp, model::Route, platform::HeadlessPlatform};
+use miaobili_lim::{
+    LaunchOptions, MiaoBiliHostApp,
+    app::test_driver::{PaletteItem, choose, search},
+    platform::HeadlessPlatform,
+};
 use std::{
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -30,11 +34,7 @@ fn measure(name: &str, n: usize, mut action: impl FnMut(usize)) {
     );
 }
 
-fn draw_once(
-    driver: &mut HostDriver<MiaoBiliHostApp>,
-    host: &mut HeadlessHost,
-    now_ns: u64,
-) {
+fn draw_once(driver: &mut HostDriver<MiaoBiliHostApp>, host: &mut HeadlessHost, now_ns: u64) {
     driver.step_frame_at(now_ns).unwrap();
     let mut gpu = GpuImportContext::raster(host.pump().gpu_generation());
     driver.run_gpu_import(&mut gpu).unwrap();
@@ -140,14 +140,11 @@ fn run(w: u32, h: u32, dpr: f32, coarse: bool) {
         let now_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         draw_once(&mut driver, &mut host, now_ns);
     });
-    {
-        let (engine, host_app) = driver.engine_and_app_mut();
-        host_app
-            .app_mut()
-            .unwrap()
-            .navigate(engine, Route::root("settings"), false);
-    }
+    choose(&mut driver, start, PaletteItem::Settings);
     settle(&mut driver, &mut host, &wake, start);
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&driver.app().fixture_snapshot_json().unwrap()).unwrap();
+    assert_eq!(snapshot["route"], "settings");
     let hover_pos = [200.0 * f64::from(dpr), 310.0 * f64::from(dpr)];
     measure("settings scroll", 120, |i| {
         let now_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -181,13 +178,7 @@ fn run(w: u32, h: u32, dpr: f32, coarse: bool) {
         let now_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         draw_once(&mut driver, &mut host, now_ns);
     });
-    {
-        let (engine, host_app) = driver.engine_and_app_mut();
-        host_app
-            .app_mut()
-            .unwrap()
-            .navigate(engine, Route::root("search"), false);
-    }
+    search(&mut driver, start);
     let mut n = 0;
     let t = Instant::now();
     while t.elapsed() < Duration::from_millis(160) {
@@ -203,6 +194,7 @@ fn run(w: u32, h: u32, dpr: f32, coarse: bool) {
         "settings to search, {n} frames requested and drawn in {:.2} ms",
         t.elapsed().as_secs_f64() * 1000.
     );
+    assert!(driver.app().wants_text(), "search field should be focused");
     driver.on_close_requested();
     drop(driver);
     let _ = std::fs::remove_dir_all(dir);

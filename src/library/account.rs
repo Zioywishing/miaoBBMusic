@@ -3,8 +3,6 @@ use miaobb_native_host::NativeHost;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
-const POLL_MS: u64 = 2000;
-
 // The native source owns the login key. Only keep the loopback image URL until
 // expiry. Serializing changes and polls avoids authenticating a superseded QR.
 struct Ticket {
@@ -19,7 +17,33 @@ enum LoginStatus {
     Waiting(Ticket),
     Expired,
 }
-type Login = Arc<AsyncMutex<LoginStatus>>;
+#[derive(Default)]
+struct Session {
+    generation: u64,
+    ticket: LoginStatus,
+}
+
+impl Session {
+    fn replace(&mut self, ticket: LoginStatus) {
+        self.generation = self.generation.wrapping_add(1);
+        self.ticket = ticket;
+    }
+
+    fn input(&self, command: &str, auth: &Value, rejected: bool, payload: &Value) -> Value {
+        let (ticket, expires, next) = match &self.ticket {
+            LoginStatus::Waiting(t) => ("waiting", t.expires, t.next_poll),
+            LoginStatus::Expired => ("expired", 0, 0),
+            LoginStatus::Idle => ("idle", 0, 0),
+        };
+        let stale = payload
+            .get("loginGeneration")
+            .is_some_and(|v| number(v) != self.generation);
+        json!({"op":"login","command":command,"ticket":ticket,"expires":expires.to_string(),"next":next.to_string(),
+            "now":now_ms().to_string(),"status":s(&auth["status"]),"rejected":rejected,"stale":stale})
+    }
+}
+
+type Login = Arc<AsyncMutex<Session>>;
 static LOGINS: Mutex<Vec<(Weak<NativeHost>, Login)>> = Mutex::new(Vec::new());
 
 fn login(host: &Host) -> Login {
@@ -34,57 +58,90 @@ fn login(host: &Host) -> Login {
     login
 }
 
-async fn start(host: &Host) -> Result<LoginStatus> {
-    let result = call(host, "auth.startQrLogin", json!({})).await?;
-    Ok(LoginStatus::Waiting(Ticket {
-        image: s(&result["qrResourceId"]).into(),
-        expires: number(&result["expiresAtMs"]),
-        next_poll: now_ms() + POLL_MS,
-    }))
-}
-
-async fn poll(host: &Host, state: &mut LoginStatus) -> Result<Value> {
-    let auth = call(host, "auth.pollQrLogin", json!({})).await?;
-    match s(&auth["status"]) {
-        "authenticated" => *state = LoginStatus::Idle,
-        "expired" => *state = LoginStatus::Expired,
-        _ => {
-            if let LoginStatus::Waiting(ticket) = state {
-                ticket.next_poll = now_ms() + POLL_MS;
-            }
-        }
-    }
-    Ok(auth)
-}
-
-pub(super) async fn change(host: &Host, method: &str) -> Result<String> {
+pub(super) async fn snapshot_with_generation(host: &Host) -> Result<(Value, u64)> {
     let login = login(host);
-    let mut state = login.lock().await;
-    match method {
-        "auth.logout" => {
-            call(host, method, json!({})).await?;
-            *state = LoginStatus::Idle;
-            Ok("已退出登录".into())
-        }
-        "auth.pollQrLogin" => {
-            let auth = poll(host, &mut state).await?;
-            Ok(match s(&auth["status"]) {
-                "authenticated" => "登录成功",
-                "expired" => "二维码已过期",
-                _ => "等待手机确认",
-            }
-            .into())
-        }
-        _ => {
-            *state = start(host).await?;
-            Ok("二维码已生成".into())
-        }
-    }
+    let session = login.lock().await;
+    Ok((snapshot(host).await?, session.generation))
 }
 
-pub(super) fn account_row(auth: &Value) -> Block {
+// Keep the lock across both the request and its result. Neither the owner
+// continuation nor rendering acquires this lock. A cancelled reader drops it.
+async fn resolve(
+    host: &Host,
+    ctl: &Controller,
+    session: &mut Session,
+    command: &str,
+    payload: &Value,
+    auth: &mut Value,
+) -> Result<Value> {
+    let event = session.input(command, auth, host.session_rejection().is_some(), payload);
+    let mut plan: Value = ctl.decide(event).await?;
+    if let Some(effect) = plan["effect"].as_str() {
+        let method = match effect {
+            "start" => "auth.startQrLogin",
+            "poll" => "auth.pollQrLogin",
+            "logout" => "auth.logout",
+            "reject" => return Err(s(&plan["error"]).to_owned()),
+            _ => return Err("登录操作无效".into()),
+        };
+        let result = call(host, method, json!({})).await;
+        // Persist successful native changes before the next suspension point.
+        // A later screen can retrieve the ticket even if this read was aborted.
+        if let Ok(value) = &result {
+            match effect {
+                "start" => session.replace(LoginStatus::Waiting(Ticket {
+                    image: s(&value["qrResourceId"]).into(),
+                    expires: number(&value["expiresAtMs"]),
+                    next_poll: now_ms().saturating_add(number(&plan["refresh"])),
+                })),
+                "logout" => session.replace(LoginStatus::Idle),
+                "poll" => *auth = value.clone(),
+                _ => unreachable!(),
+            }
+        }
+        let status = result.as_ref().map(|v| s(&v["status"])).unwrap_or_default();
+        let completed:Value=ctl.decide(json!({"op":"loginResult","effect":effect,"failed":result.is_err(),"status":status})).await?;
+        if result.is_err() && command != "load" {
+            return Err(s(&completed["error"]).into());
+        }
+        if effect == "poll"
+            && let LoginStatus::Waiting(ticket) = &mut session.ticket
+        {
+            ticket.next_poll = now_ms().saturating_add(number(&completed["refresh"]));
+        }
+        plan = completed;
+    }
+    match s(&plan["view"]) {
+        "signed" if !matches!(session.ticket, LoginStatus::Idle) => {
+            session.replace(LoginStatus::Idle)
+        }
+        "expired" if !matches!(session.ticket, LoginStatus::Expired) => {
+            session.replace(LoginStatus::Expired)
+        }
+        _ => {}
+    }
+    Ok(plan)
+}
+
+pub(super) async fn change(
+    host: &Host,
+    method: &str,
+    payload: &Value,
+    ctl: &Controller,
+) -> Result<String> {
+    let login = login(host);
+    let mut session = login.lock().await;
+    let mut auth = Value::Null;
+    let plan = resolve(host, ctl, &mut session, method, payload, &mut auth).await?;
+    plan["message"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "登录结果无效".to_owned())
+}
+
+pub(super) fn account_row(auth: &Value, generation: u64, signed: bool) -> Block {
     let user = &auth["user"];
-    if auth["status"] != "authenticated" {
+    if !signed {
         return row(
             "登录 B 站",
             "同步收藏、稍后再看和云端历史",
@@ -105,15 +162,19 @@ pub(super) fn account_row(auth: &Value) -> Block {
         action,
         vec![Button::new(
             "退出登录",
-            confirm("确定要退出当前账号吗？", "auth.logout", json!({})),
+            confirm(
+                "确定要退出当前账号吗？",
+                "auth.logout",
+                json!({"loginGeneration":generation.to_string()}),
+            ),
         )],
     )
 }
 
-fn signed_in(auth: &Value) -> Page {
+fn signed_in(auth: &Value, generation: u64) -> Page {
     let mut p = page("我的账号");
     p.extra = json!({"auth":auth});
-    p.blocks.push(account_row(auth));
+    p.blocks.push(account_row(auth, generation, true));
     p.blocks.push(Block::Buttons(vec![
         Button::new("我的收藏", go("favorites", Value::Null)),
         Button::new("云端历史", go("history", json!({"tab":"cloud"}))),
@@ -123,86 +184,57 @@ fn signed_in(auth: &Value) -> Page {
     p
 }
 
-pub(super) async fn load(host: &Host) -> Result<Page> {
+pub(super) async fn load(host: &Host, ctl: &Controller) -> Result<Page> {
     let login = login(host);
-    let mut state = login.lock().await;
-    let core = snapshot(host).await?;
-    // During renewal the previous local user remains available until the
-    // new QR is approved. Its snapshot must not short-circuit the QR poll.
-    let renewing = core["auth"]["status"] == "authenticated" && host.session_rejection().is_some();
-    if core["auth"]["status"] == "authenticated" && !renewing {
-        *state = LoginStatus::Idle;
-        return Ok(signed_in(&core["auth"]));
+    let mut session = login.lock().await;
+    let mut auth = snapshot(host).await?["auth"].take();
+    let plan = resolve(host, ctl, &mut session, "load", &Value::Null, &mut auth).await?;
+    let status = s(&plan["view"]);
+    if status == "signed" {
+        let mut page = signed_in(&auth, session.generation);
+        if plan["completed"] == true {
+            page.extra["qrCompleted"] = json!(true);
+        }
+        return Ok(page);
     }
     let mut p = page("登录");
-    let mut error = None;
-    match &*state {
-        LoginStatus::Idle => match start(host).await {
-            Ok(waiting) => *state = waiting,
-            Err(_) => error = Some("登录二维码生成失败，请检查网络后重试。"),
-        },
-        LoginStatus::Waiting(ticket)
-            if ticket.expires <= now_ms() || (!renewing && core["auth"]["status"] != "waiting") =>
-        {
-            *state = LoginStatus::Expired;
-        }
-        LoginStatus::Waiting(ticket) if ticket.next_poll <= now_ms() => {
-            match poll(host, &mut state).await {
-                Ok(auth) if auth["status"] == "authenticated" => {
-                    // The user may have left the QR page while a ticket was pending.
-                    // Returning can complete it on the first load of a fresh screen.
-                    let mut page = signed_in(&auth);
-                    page.extra["qrCompleted"] = true.into();
-                    return Ok(page);
-                }
-                Err(_) => error = Some("暂时无法刷新登录状态，请检查网络后重试。"),
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-    let mut actions = vec![];
+    p.extra = json!({"auth":{"status":status,"user":null}});
     p.blocks
         .push(Block::Text("使用哔哩哔哩 App 扫码登录".into()));
-    if let LoginStatus::Waiting(ticket) = &*state {
-        p.extra = json!({"auth":{"status":"waiting","user":null},"expiresAtMs":ticket.expires});
-        p.blocks.push(Block::Qr(ticket.image.clone()));
-        p.refresh_ms = Some(POLL_MS);
-        actions.push(Button::new(
-            "刷新状态",
-            Action::Run("auth.pollQrLogin", json!({})),
-        ));
-    } else {
-        let expired = matches!(&*state, LoginStatus::Expired);
-        if expired {
-            error = Some("登录二维码已过期，请重新获取。");
+    let action = match status {
+        "waiting" => {
+            let LoginStatus::Waiting(ticket) = &session.ticket else {
+                return Err("二维码状态已变化，请重试。".into());
+            };
+            p.extra["expiresAtMs"] = json!(ticket.expires);
+            p.blocks.push(Block::Qr(ticket.image.clone()));
+            p.refresh_ms = plan["refresh"].as_u64();
+            "auth.pollQrLogin"
         }
-        p.extra =
-            json!({"auth":{"status":if expired { "expired" } else { "anonymous" },"user":null}});
-        actions.push(
-            Button::new(
-                if expired {
-                    "重新获取二维码"
-                } else {
-                    "获取二维码"
-                },
-                Action::Run("auth.startQrLogin", json!({})),
-            )
-            .active(true),
-        );
+        "anonymous" | "expired" => "auth.startQrLogin",
+        _ => return Err("登录状态无效".into()),
+    };
+    if let Some(error) = plan["error"].as_str() {
+        p.extra["error"] = json!(error);
+        p.blocks.push(Block::Text(error.to_owned()));
     }
-    if let Some(message) = error {
-        p.extra["error"] = json!(message);
-        p.blocks.push(Block::Text(message.into()));
-    }
-    actions.push(Button::new("稍后登录", replace("search", Value::Null)));
-    p.blocks.push(Block::Buttons(actions));
+    p.blocks.push(Block::Buttons(vec![
+        Button::new(
+            s(&plan["label"]),
+            Action::Run(
+                action,
+                json!({"loginGeneration":session.generation.to_string()}),
+            ),
+        )
+        .active(status != "waiting"),
+        Button::new("稍后登录", replace("search", Value::Null)),
+    ]));
     Ok(p)
 }
 
 #[cfg(test)]
 pub(super) async fn set_deadlines(host: &Host, expired: bool) {
-    if let LoginStatus::Waiting(ticket) = &mut *login(host).lock().await {
+    if let LoginStatus::Waiting(ticket) = &mut login(host).lock().await.ticket {
         ticket.next_poll = 0;
         if expired {
             ticket.expires = 0;

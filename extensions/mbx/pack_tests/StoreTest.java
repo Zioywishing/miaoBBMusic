@@ -106,6 +106,9 @@ public final class StoreTest {
         check(entry(builtin).revision.equals(stock.revision), "cascade through damaged previous to APK copy");
         install("u1");
         ExtensionCatalog.Entry v1 = entry(user);
+        check(v1.metadata.getInt("api") == 3, "MBX 3 metadata");
+        check(app.resolve(user, v1.revision).path.startsWith(root.resolve("no_backup/mbx3")),
+                "MBX 3 private store");
         check(v1.metadata.getBoolean("signed") && !v1.metadata.getBoolean("bundled"), "signed external");
         check(app.discover().entries.size() == 3 && app.current(stock), "coexisting grants");
         Path badAsset = root.resolve("assets/mbx/broken.mbx");
@@ -113,8 +116,25 @@ public final class StoreTest {
         MbxApplication brokenAssets = new MbxApplication();
         check(brokenAssets.discover().entries.size() == 3 && brokenAssets.current(v1), "bad asset isolation");
         Files.delete(badAsset);
+        for (String name : Arrays.asList("legacy", "legacy-2", "future", "string-api", "float-api", "bool-api", "missing-api")) {
+            try {
+                app.inspect(uri(name));
+                throw new AssertionError("accepted " + name + " preview");
+            } catch (Exception expected) {
+                check(expected.getMessage().contains("MBX 3"), name + " version error");
+            }
+        }
+        check(app.inspect(uri("echo")).metadata.getJSONArray("presets").getJSONObject(0)
+                .getJSONObject("values").getDouble("gain") == 0.25, "normalized named preset");
+        app.discardPreview();
+        for (String name : Arrays.asList("retired-slot", "retired-source", "retired-presetSlot",
+                "duplicate-api", "duplicate-preset", "preset-unknown", "preset-bool", "preset-negative",
+                "preset-high", "preset-array", "preset-empty")) {
+            rejected(() -> app.inspect(uri(name)), name + " preview");
+        }
         for (String name : Arrays.asList("traversal", "duplicate", "tampered", "bad-proof", "stripped",
-                "wrong-abi", "bad-elf", "missing-dep", "invalid-json", "legacy", "missing-script")) {
+                "wrong-abi", "bad-elf", "missing-dep", "invalid-json", "legacy", "legacy-2", "future",
+                "string-api", "float-api", "bool-api", "missing-api", "missing-script")) {
             rejected(() -> install(name), name);
             check(app.current(v1) && entry(user).revision.equals(v1.revision), name + " touched live version");
         }

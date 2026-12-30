@@ -5610,25 +5610,25 @@ mod tests {
         let mut wide = surfaces::raster_n32_premul((320, 180)).unwrap();
         engine.set_slot(slot, Some(wide.image_snapshot()))?;
         assert_eq!(
-            scene.hit(&mut engine, 400., 266.).unwrap().action,
+            scene.action_at(&mut engine, 400., 266.).unwrap(),
             Action::None
         );
         assert_eq!(
-            scene.hit(&mut engine, 585., 266.).unwrap().action,
+            scene.action_at(&mut engine, 585., 266.).unwrap(),
             Action::None
         );
         assert_eq!(
-            scene.hit(&mut engine, 400., 40.).unwrap().action,
+            scene.action_at(&mut engine, 400., 40.).unwrap(),
             Action::Back
         );
         let mut tall = surfaces::raster_n32_premul((180, 320)).unwrap();
         engine.set_slot(slot, Some(tall.image_snapshot()))?;
         assert_eq!(
-            scene.hit(&mut engine, 585., 266.).unwrap().action,
+            scene.action_at(&mut engine, 585., 266.).unwrap(),
             Action::Back
         );
         assert_eq!(
-            scene.hit(&mut engine, 400., 136.).unwrap().action,
+            scene.action_at(&mut engine, 400., 136.).unwrap(),
             Action::None
         );
         scene.teardown(&mut engine)?;

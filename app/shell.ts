@@ -1,3 +1,4 @@
+import type { Snapshot } from './views/composition';
 import { batch, computed, signal } from '@lim/signals-runtime';
 
 export interface ShellState {
@@ -10,6 +11,7 @@ export interface ShellState {
   safeLeft?: number;
   safeRight?: number;
   route: string;
+  snapshot?: Snapshot;
   params: Record<string, unknown> | null;
   settings: { themeMode?: string; followSystem?: boolean } | null;
   systemDark: boolean;

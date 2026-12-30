@@ -1,11 +1,12 @@
 //! Headless, fixed-input click-to-video timing on standard `HeadlessHost` + `HostDriver`.
 //! The first CLI argument must be a synthetic fixture MP4, the second its cover.
-use lim_host::{
-    GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics,
-};
+use lim_host::{GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics};
 use lim_input::{PointerData, PointerKind, PointerPhase, pointer_buttons};
 use lim_ui_core::{ViewportId, skia_safe::ColorType};
-use miaobili_lim::{LaunchOptions, MiaoBiliHostApp, platform::HeadlessPlatform};
+use miaobili_lim::{
+    LaunchOptions, MiaoBiliHostApp,
+    platform::{HeadlessPlatform, PlatformEvent},
+};
 use std::{
     fs,
     path::Path,
@@ -13,11 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn draw_once(
-    driver: &mut HostDriver<MiaoBiliHostApp>,
-    host: &mut HeadlessHost,
-    now_ns: u64,
-) {
+fn draw_once(driver: &mut HostDriver<MiaoBiliHostApp>, host: &mut HeadlessHost, now_ns: u64) {
     driver.step_frame_at(now_ns).unwrap();
     let mut gpu = GpuImportContext::raster(host.pump().gpu_generation());
     driver.run_gpu_import(&mut gpu).unwrap();
@@ -28,8 +25,8 @@ fn draw_once(
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     assert!(
-        args.len() == 3,
-        "transition <fixture.mp4> <fixture-cover.jpg>"
+        args.len() == 3 || (args.len() == 4 && args[3] == "--first-cover"),
+        "transition <fixture.mp4> <fixture-cover.jpg> [--first-cover]"
     );
     for (width, height, density) in [(1280u32, 800u32, 1f32), (2560, 1600, 2.25), (780, 1688, 2.)] {
         let data = tempfile::tempdir().unwrap();
@@ -83,9 +80,18 @@ fn main() {
                 thread::sleep(Duration::from_millis(4));
             }
             assert!(driver.app().is_settled());
+            // Keep the historical coordinate run independently reproducible.
+            // The side rail in beta moved the first card on wide displays.
+            let pos = if args.len() == 4 {
+                let (engine, host_app) = driver.engine_and_app_mut();
+                let (x, y) = host_app.app_mut().unwrap().fixture_video_center(engine);
+                println!("cover {width}x{height} x={x} y={y}");
+                [x, y]
+            } else {
+                [94.0 * f64::from(density), 106.0 * f64::from(density)]
+            };
             let start = Instant::now();
             let elapsed = || start.elapsed().as_secs_f64() * 1000.;
-            let pos = [94.0 * f64::from(density), 106.0 * f64::from(density)];
             driver
                 .push_pointer_data(PointerData::new(
                     now_ns(),
@@ -163,9 +169,19 @@ fn main() {
             assert!(driver.push_back_requested().unwrap().handled);
             {
                 let (engine, host_app) = driver.engine_and_app_mut();
-                host_app.app_mut().unwrap().dispatch(
-                    engine,
-                    miaobili_lim::model::Action::Run("player.close", serde_json::Value::Null),
+                // Use the host media stop key without drawing an extra mini-player frame.
+                if host_app.playing() {
+                    assert!(host_app.push_platform_event(
+                        engine,
+                        PlatformEvent::MediaSessionAction {
+                            command: "stop".into(),
+                            position_ms: 0
+                        },
+                    ));
+                }
+                assert!(
+                    !host_app.playing(),
+                    "media session still active after back and stop"
                 );
             }
             draw_once(&mut driver, &mut host, now_ns());

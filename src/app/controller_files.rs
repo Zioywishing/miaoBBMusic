@@ -101,7 +101,7 @@ impl Controllers {
                 .as_nanos();
             let ext = name.rsplit_once('.').unwrap().1;
             let path = dir
-                .join("mbx-controllers")
+                .join("mbx3/controllers")
                 .join("outgoing")
                 .join(format!("{nonce}-{ticket}.{ext}"));
             let data = data.to_owned();

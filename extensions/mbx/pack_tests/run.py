@@ -37,10 +37,12 @@ def cli(*args):
     return data.getvalue().strip()
 
 
-def rejects(fn, *args):
+def rejects(fn, *args, reason=None):
     try:
         fn(*args)
-    except (ValueError, KeyError, FileExistsError, zipfile.BadZipFile):
+    except (ValueError, KeyError, FileExistsError, zipfile.BadZipFile) as error:
+        if reason is not None:
+            assert reason in str(error), error
         return
     raise AssertionError(f"unexpected success: {args}")
 
@@ -60,7 +62,7 @@ def build_packages(root):
 
     def build(out, plugin="lab.external", version="1", content="first", key=apple):
         fields = [{"id": str(i), "label": f"按钮 {i}", "default": i / 24} for i in range(24)]
-        data = {"api": 2, "id": plugin, "version": version, "name": "离线测试", "main": "main.js",
+        data = {"api": 3, "id": plugin, "version": version, "name": "离线测试", "main": "main.js",
                 "parameters": fields, "tasks": fields}
         (src / "plugin.json").write_text(json.dumps(data))
         (src / "main.js").write_text(f"globalThis.__mbxActivate=()=>'{content}';")
@@ -111,7 +113,7 @@ def build_packages(root):
     fx = root / "effects"
     (fx / "assets").mkdir(parents=True)
     entry = fx / "plugin.json"
-    manifest = dict(api=2, id="lab.test.echo", version="1", name="Echo", effect=dict(node="echo"))
+    manifest = dict(api=3, id="lab.test.echo", version="1", name="Echo", effect=dict(node="echo"))
     entry.write_text(json.dumps(manifest))
     target = root / "echo.mbx"
     rejects(cli, fx, target)
@@ -119,6 +121,12 @@ def build_packages(root):
     js.write_text("params=>[]")
     cli(fx, target)
     cli("verify", target)
+    parameter = dict(id="gain", label="Gain", default=0.5)
+    preset = dict(id="quiet", label="Quiet", values={"gain": 0.25})
+    manifest.update(parameters=[parameter], presets=[preset])
+    entry.write_bytes(pack.encode_manifest(manifest))
+    cli(fx, target)
+    assert pack.validate(pack.read_archive(target))["presets"] == [preset]
     js.unlink()
     manifest["effect"]["android"] = "test.Echo"
     entry.write_text(json.dumps(manifest))
@@ -126,6 +134,25 @@ def build_packages(root):
     (fx / "assets/classes.dex").write_bytes(b"dex\n035\0")
     cli(fx, target)
     cli("verify", target)
+    echo = pack.read_archive(target)
+    for key, value in [("slot", 0), ("source", "/bands/0"), ("presetSlot", None)]:
+        owner, metadata = ("effect", manifest["effect"]) if key == "presetSlot" else ("parameter", parameter)
+        metadata[key] = value
+        entry.write_bytes(pack.encode_manifest(manifest))
+        rejects(cli, fx, target, reason=f"{owner}.{key}")
+        invalid = root / f"retired-{key}.mbx"
+        pack.write({**echo, "plugin.json": entry.read_bytes()}, invalid)
+        rejects(cli, "verify", invalid, reason=f"{owner}.{key}")
+        del metadata[key]
+    for label, values in [("unknown", {"missing": 0.5}), ("bool", {"gain": True}), ("negative", {"gain": -0.1}),
+                          ("high", {"gain": 1.1}), ("array", [0.5]), ("empty", {})]:
+        entry.write_bytes(pack.encode_manifest(dict(manifest, presets=[dict(preset, values=values)])))
+        rejects(cli, fx, target, reason="preset.values")
+        pack.write({**echo, "plugin.json": entry.read_bytes()}, root / f"preset-{label}.mbx")
+    # Audio input routing uses its own source field, unrelated to legacy parameter mapping.
+    ports = pack.parse_manifest((LIM / "extensions/examples/prism/fixtures/dual.json").read_bytes())
+    ports["inputs"][0]["source"] = "mid"
+    pack.check_ports(ports)
 
     def malformed(name, files):
         with warnings.catch_warnings(), zipfile.ZipFile(root / (name + ".mbx"), "w") as out:
@@ -134,6 +161,8 @@ def build_packages(root):
                 out.writestr(key, value)
         rejects(cli, "verify", root / (name + ".mbx"))
     contents = pack.read_archive(old)
+    assert contents[pack.PROOF].startswith(b"MBX-RSA-SHA256-V2\n")
+    assert pack.contents(contents).startswith(b"MBX-PAYLOAD-V2\n")
     malformed("traversal", list(contents.items()) + [("assets/../own", b"x")])
     malformed("duplicate", list(contents.items()) + [("main.js", b"shadow")])
     malformed("tampered", dict(contents, **{"main.js": b"malicious"}).items())
@@ -141,32 +170,53 @@ def build_packages(root):
     malformed("stripped", [(k, v) for k, v in contents.items() if k != pack.PROOF])
     malformed("invalid-json", [("plugin.json", b'{"api":1,"api":1}')])
     development = pack.read_archive(unsigned)
-    legacy = json.loads(development["plugin.json"])
-    legacy["api"] = 1
-    malformed("legacy", [("plugin.json", json.dumps(legacy)), ("main.js", "x")])
+    duplicate_api = b'{"api":2,' + development["plugin.json"][1:]
+    malformed("duplicate-api", {**development, "plugin.json": duplicate_api}.items())
+    duplicate_gain = pack.encode_manifest(manifest).replace(b'"gain":0.25', br'"gain":0.5,"\u0067ain":0.25')
+    malformed("duplicate-preset", {**echo, "plugin.json": duplicate_gain}.items())
+    current = json.loads(development["plugin.json"])
+    assert current.pop("api") == 3
+    for label, api in [("legacy", 1), ("legacy-2", 2), ("future", 4), ("string-api", "3"),
+                       ("float-api", 3.0), ("bool-api", True), ("missing-api", None)]:
+        data = dict(current, api=api) if api is not None else current
+        raw = pack.encode_manifest(data)
+        (src / "plugin.json").write_bytes(raw)
+        archive = root / f"{label}.mbx"
+        output = root / "rejected.mbx"
+        pack.write({**development, "plugin.json": raw}, archive)
+        rejects(cli, src, output, reason="MBX 3 required")
+        rejects(cli, "verify", archive, reason="MBX 3 required")
+        rejects(cli, "sign", archive, output, "--key", apple, reason="MBX 3 required")
+        assert not output.exists()
     malformed("missing-script", [("plugin.json", development["plugin.json"])])
     for label, abi, preloads in [("wrong-abi", 1, []), ("bad-elf", 2, []), ("missing-dep", 2, ["libdep.so"])]:
         data = json.loads(development["plugin.json"])
         data["native"] = {"abi": abi, "interfaces": ["audio.block"], "preload": preloads}
         malformed(label, [("plugin.json", json.dumps(data)), ("main.js", "x"),
                           (pack.LIBS + "libplugin.so", b"not an ELF")])
-    upgrades = LIM.parents[1] / "artifacts/lim-migration/mbx-020/upgrades"
+    upgrades = os.environ.get("MBX_TEST_UPGRADES")
     for major in (1, 2, 3):
-        source = upgrades / f"upgrade-{major}.0.0.mbx"
-        if source.exists():
+        if upgrades:
+            source = Path(upgrades) / f"upgrade-{major}.0.0.mbx"
             shutil.copyfile(source, root / f"upgrade-{major}.mbx")
         else:
             out = build(f"upgrade-{major}", "dev.miaobili.upgrade", f"{major}.0.0")
             if major == 3:
                 files = pack.read_archive(out)
-                files[pack.PROOF] = files[pack.PROOF].replace(b"V2", b"X2")
+                files[pack.PROOF] = files[pack.PROOF].replace(b"V2", b"X2", 1)
                 pack.write(files, out)
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/28.2.13676358"))
     if ndk.is_dir() and (LIM / "extensions/examples/video/build-mbx.sh").is_file():
         subprocess.run([LIM / "extensions/examples/video/build-mbx.sh", root / "video.mbx",
                         "--key", apple], check=True, env={**os.environ, "ANDROID_NDK_HOME": str(ndk)})
-    real = LIM.parents[1] / "artifacts/lim-migration/mbx-020/packages/separation.mbx"
-    if real.is_file():
+        video = pack.read_archive(root / "video.mbx")
+        metadata = pack.validate(video)
+        assert metadata["api"] == 3 and metadata["native"]["abi"] == 2
+        metadata["native"]["abi"] = 3
+        video["plugin.json"] = pack.encode_manifest(metadata)
+        rejects(pack.validate, video, reason="native ABI 2")
+    packages = os.environ.get("MBX_TEST_PACKAGES")
+    if packages and (real := Path(packages) / "separation.mbx").is_file():
         cli("verify", real)
         shutil.copyfile(real, root / "real.mbx")
     rewind = LIM / "extensions/examples/rewind"
@@ -209,7 +259,7 @@ STUBS = {
             dir.mkdirs();return dir;}
         public java.io.File getCacheDir(){return folder("cache");}
         public java.io.File getFilesDir(){return folder("files");}
-        public java.io.File getNoBackupFilesDir(){return folder("no-backup");}
+        public java.io.File getNoBackupFilesDir(){return folder("no_backup");}
         public android.content.res.AssetManager getAssets(){return new android.content.res.AssetManager();}
         public android.content.ContentResolver getContentResolver(){return new android.content.ContentResolver();}
         public android.content.pm.ApplicationInfo getApplicationInfo(){return new android.content.pm.ApplicationInfo();}}""",

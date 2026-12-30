@@ -1,4 +1,4 @@
-//! End-to-end integration tests for MiaoBili 0.3.0 running on standard
+//! End-to-end integration tests for MiaoBili running on standard
 //! `lim_host::HeadlessHost` + `lim_host::HostDriver<MiaoBiliHostApp>`.
 #![cfg(not(target_os = "android"))]
 
@@ -18,7 +18,7 @@ use lim_input::{
 use lim_ui_core::{ViewportId, skia_safe as sk, skia_safe::ColorType};
 use miaobili_lim::{
     LaunchOptions, MiaoBiliHostApp,
-    model::{Action, Route},
+    app::test_driver::{PaletteItem, choose},
     platform::{
         AndroidBridgePlatform, AndroidMediaSnapshot, HeadlessPlatform, PlatformBridge,
         PlatformCommand, PlatformEvent,
@@ -216,6 +216,24 @@ impl Harness {
                 0,
             ))
             .expect("pointer up");
+    }
+
+    fn open_fixture_video(&mut self) {
+        let (engine, host) = self.driver.engine_and_app_mut();
+        let (x, y) = host.app_mut().unwrap().fixture_video_center(engine);
+        self.click(x, y);
+        self.settle();
+        assert!(
+            self.driver.app().playing(),
+            "first card did not start playback"
+        );
+        self.driver.app().app().unwrap().fixture_assert_video();
+    }
+
+    fn click_panel_control(&mut self) {
+        let (engine, host) = self.driver.engine_and_app_mut();
+        let (x, y) = host.app_mut().unwrap().fixture_panel_center(engine);
+        self.click(x, y);
     }
 
     fn press_key(&mut self, physical: PhysicalKey, logical: LogicalKey, text: Option<&str>) {
@@ -431,16 +449,7 @@ fn reduced_motion_dark_theme_and_gpu_context_loss_recover_cleanly() {
     h.settle();
 
     // Switch user setting to follow OS theme, then deliver OS Dark brightness.
-    {
-        let (engine, host_app) = h.driver.engine_and_app_mut();
-        host_app.app_mut().unwrap().dispatch(
-            engine,
-            miaobili_lim::model::Action::Run(
-                "settings.update",
-                serde_json::json!({"themeMode": "system"}),
-            ),
-        );
-    }
+    choose(&mut h.driver, h.start, PaletteItem::SystemTheme);
     h.settle();
 
     h.driver
@@ -510,29 +519,12 @@ fn android_async_effects_bypass_and_scenes_commit_on_extension_reply() {
     }
     let _ = h.driver.app_mut().drain_platform_commands();
 
-    // Enter playback state so audioScenes.apply is permitted.
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Play {
-                video_id: "BV1FIXTURE001".into(),
-                part_id: "1000".into(),
-                title: "Fixture".into(),
-                cover: String::new(),
-                start_ms: 0,
-            },
-        );
-    }
+    // Click the fixture card and wait for the production detail/autoplay path.
+    h.open_fixture_video();
     let _ = h.driver.app_mut().drain_platform_commands();
 
     // 1) Bypass ON: must NOT fail synchronously while Pending!
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut()
-            .unwrap()
-            .dispatch(engine, Action::Run("player.pluginBypass", json!(true)));
-    }
+    choose(&mut h.driver, h.start, PaletteItem::Bypass);
     let cmds = h.driver.app_mut().drain_platform_commands();
     let seq_bypass_on = cmds
         .iter()
@@ -574,9 +566,7 @@ fn android_async_effects_bypass_and_scenes_commit_on_extension_reply() {
     // 2) Bypass OFF fails on first try -> saved bypassed list MUST be preserved for retry!
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut()
-            .unwrap()
-            .dispatch(engine, Action::Run("player.pluginBypass", json!(false)));
+        app.app_mut().unwrap().fixture_restore_effects(engine);
     }
     let cmds = h.driver.app_mut().drain_platform_commands();
     let seq_bypass_off_fail = cmds
@@ -612,9 +602,7 @@ fn android_async_effects_bypass_and_scenes_commit_on_extension_reply() {
     // Retry bypass OFF -> must still send the exact 2 bypassed nodes!
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut()
-            .unwrap()
-            .dispatch(engine, Action::Run("player.pluginBypass", json!(false)));
+        app.app_mut().unwrap().fixture_restore_effects(engine);
     }
     let cmds = h.driver.app_mut().drain_platform_commands();
     let seq_bypass_off_ok = cmds
@@ -655,13 +643,7 @@ fn android_async_effects_bypass_and_scenes_commit_on_extension_reply() {
     // 3) audioScenes.apply asynchronously confirms without false failure toast.
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run(
-                "audioScenes.apply",
-                json!({"nodes": [{"pluginId": "org.test.a", "enabled": true, "values": {"gain": 0.25}}]}),
-            ),
-        );
+        app.app_mut().unwrap().fixture_restore_scene(engine);
     }
     let cmds = h.driver.app_mut().drain_platform_commands();
     let seq_scene = cmds
@@ -716,14 +698,9 @@ fn android_extension_script_errors_clear_on_reload_and_next_stats_schedules() {
     let _ = h.driver.app_mut().drain_platform_commands();
 
     // Open plugin page -> schedules ~750ms `next_stats` and requests "panel" script.
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().navigate(
-            engine,
-            Route::new("plugin", json!({"id": "org.test.panel", "extension": true})),
-            true,
-        );
-    }
+    choose(&mut h.driver, h.start, PaletteItem::Plugins);
+    h.draw_once();
+    h.click_panel_control();
     h.draw_once();
     let frame_ns = h.last_frame_ns;
     let hint = h.driver.schedule_hint();
@@ -770,16 +747,7 @@ fn android_extension_script_errors_clear_on_reload_and_next_stats_schedules() {
     );
 
     // User clicks reload -> clears cached error and re-issues panel request!
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run(
-                "extension.reload",
-                json!({"id": "org.test.panel", "revision": "rev1"}),
-            ),
-        );
-    }
+    h.click_panel_control();
     h.draw_once();
     let cmds_after_reload = h.driver.app_mut().drain_platform_commands();
     let seq2 = cmds_after_reload
@@ -794,12 +762,8 @@ fn android_extension_script_errors_clear_on_reload_and_next_stats_schedules() {
     assert_ne!(seq1, seq2);
 
     // Leaving plugin page clears the 750ms stats timer cleanly.
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut()
-            .unwrap()
-            .navigate(engine, Route::root("home"), true);
-    }
+    assert!(h.driver.push_back_requested().unwrap().handled); // plugin list
+    assert!(h.driver.push_back_requested().unwrap().handled); // home
     h.settle();
     let home_delay_ms = h
         .driver
@@ -823,13 +787,7 @@ fn android_watch_emote_and_erase_emit_correct_editor_and_preserve_connection() {
 
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run(
-                "watch.compose",
-                json!({"name": "同学", "payload": {"aid": 42, "root": 66, "parent": 68}}),
-            ),
-        );
+        app.app_mut().unwrap().fixture_compose_reply(engine);
     }
     let (conn_id, search, multi) = h
         .driver
@@ -843,10 +801,7 @@ fn android_watch_emote_and_erase_emit_correct_editor_and_preserve_connection() {
     // Insert emote -> must emit CorrectEditor(revision = 0) and keep identical connection id.
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run("watch.emote", json!({"text": "[妙啊]"})),
-        );
+        app.app_mut().unwrap().fixture_insert_emote(engine);
     }
     let (after_insert_id, _, _) = h
         .driver
@@ -878,9 +833,7 @@ fn android_watch_emote_and_erase_emit_correct_editor_and_preserve_connection() {
     // Erase whole emote -> must emit CorrectEditor(revision = 0) with empty text & same id.
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut()
-            .unwrap()
-            .dispatch(engine, Action::Run("watch.erase", json!(null)));
+        app.app_mut().unwrap().fixture_erase_emote(engine);
     }
     let (after_erase_id, _, _) = h
         .driver
@@ -918,28 +871,18 @@ fn android_video_playback_does_not_lock_continuous_redraw() {
     let mut h = Harness::new_android([412, 915], 1.0, true);
     h.settle();
 
-    {
-        let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().navigate(
-            engine,
-            Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
-            true,
-        );
-    }
-    h.settle();
+    h.open_fixture_video();
 
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
+        // Detail autoplays the selected part. Replay from zero through the media session.
+        assert!(app.push_platform_event(
             engine,
-            Action::Play {
-                video_id: "BV1FIXTURE001".into(),
-                part_id: "1000".into(),
-                title: "Fixture".into(),
-                cover: String::new(),
-                start_ms: 0,
+            PlatformEvent::MediaSessionAction {
+                command: "seek".into(),
+                position_ms: 0
             },
-        );
+        ));
         app.push_platform_event(
             engine,
             PlatformEvent::MediaSnapshot(AndroidMediaSnapshot {
@@ -1021,13 +964,7 @@ fn android_occluded_preserves_native_editor_composing_text() {
 
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run(
-                "watch.compose",
-                json!({"name": "同学", "payload": {"aid": 42, "root": 66, "parent": 68}}),
-            ),
-        );
+        app.app_mut().unwrap().fixture_compose_reply(engine);
     }
     let (conn_id, _, _) = h
         .driver
@@ -1071,10 +1008,7 @@ fn android_occluded_preserves_native_editor_composing_text() {
     // Programmatic emote insert clears composing flags and emits CorrectEditor(revision=0).
     {
         let (engine, app) = h.driver.engine_and_app_mut();
-        app.app_mut().unwrap().dispatch(
-            engine,
-            Action::Run("watch.emote", json!({"text": "[妙啊]"})),
-        );
+        app.app_mut().unwrap().fixture_insert_emote(engine);
     }
     let cmds = h.driver.app_mut().drain_platform_commands();
     assert!(

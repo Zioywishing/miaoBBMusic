@@ -2197,6 +2197,32 @@ impl NativeHost {
         Ok(json!({ "item": item }))
     }
 
+    // Caller keeps the same storage guard until the mutation finishes. Omitted
+    // versions retain the original unconditional import and removal semantics.
+    fn lyrics_version_matches(
+        store: &SqliteUserDataStore,
+        payload: &Value,
+        video_id: &str,
+        part_id: Option<&str>,
+    ) -> Result<bool, HostError> {
+        let expected = match payload.get("expectedVersion") {
+            None => return Ok(true),
+            Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or(HostError::InvalidPayload)?),
+        };
+        // Reject keys that storage would normalise to a different scope.
+        if video_id.contains('\0')
+            || part_id.is_some_and(|part| part.contains('\0') || part.chars().count() > 64)
+        {
+            return Err(HostError::InvalidPayload);
+        }
+        let actual = store
+            .load_local_lyrics(video_id, part_id)
+            .map_err(|error| HostError::Storage(error.to_string()))?
+            .map(|item| item.updated_at);
+        Ok(expected == actual)
+    }
+
     fn subtitles_local_save(&self, payload: &Value) -> Result<Value, HostError> {
         let video_id = string_field(payload, "videoId")?.trim().to_owned();
         if video_id.is_empty() {
@@ -2215,10 +2241,11 @@ impl NativeHost {
             None | Some(Value::Null) => Vec::new(),
             Some(value) => parse_local_lyrics_cue_array(value)?,
         };
-        let saved = self
-            .store
-            .lock()
-            .expect("storage lock poisoned")
+        let store = self.store.lock().expect("storage lock poisoned");
+        if !Self::lyrics_version_matches(&store, payload, &video_id, part_id.as_deref())? {
+            return Ok(json!({ "conflict": true }));
+        }
+        let saved = store
             .save_local_lyrics(LocalLyricsSaveInput {
                 video_id,
                 part_id,
@@ -2242,10 +2269,11 @@ impl NativeHost {
             return Err(HostError::InvalidPayload);
         }
         let part_id = optional_string_or_u64(payload, "partId");
-        let removed = self
-            .store
-            .lock()
-            .expect("storage lock poisoned")
+        let store = self.store.lock().expect("storage lock poisoned");
+        if !Self::lyrics_version_matches(&store, payload, video_id, part_id.as_deref())? {
+            return Ok(json!({ "conflict": true }));
+        }
+        let removed = store
             .remove_local_lyrics(video_id, part_id.as_deref())
             .map_err(|error| HostError::Storage(error.to_string()))?;
         Ok(json!({ "removed": removed }))

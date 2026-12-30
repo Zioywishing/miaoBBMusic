@@ -37,21 +37,50 @@ impl Following {
     }
 }
 
-pub(super) fn following_key(route: &Route) -> String {
-    let feed = route.params["feedType"].as_str().unwrap_or("video");
-    let host = route.params["hostMid"]
-        .as_u64()
-        .map(|n| n.to_string())
-        .or_else(|| route.params["hostMid"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    format!("{host}:{feed}")
+fn feed(route: &Route) -> Value {
+    json!({"host":catalog::social_id(&route.params["hostMid"]),
+        "mode":catalog::token(&route.params["feedType"]),"cursor":!route.params["offset"].is_null()})
+}
+#[derive(serde::Deserialize)]
+struct Switch {
+    save: Option<String>,
+    restore: String,
+    from: String,
+    to: String,
+    animate: bool,
 }
 
 impl App {
+    pub(super) fn social<T: serde::de::DeserializeOwned>(&mut self, input: Value) -> Option<T> {
+        match self.scene.script.program().social(&input) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.notify("社交操作失败，请重试");
+                None
+            }
+        }
+    }
+
+    pub(super) fn reuse_profile(&mut self, target: &Route) -> bool {
+        self.social(
+            json!({"type":"profile","mid":catalog::social_id(&target.params["mid"]),
+            "profile":catalog::social_id(&self.screen.page.extra["profile"]["mid"])}),
+        )
+        .unwrap_or(false)
+    }
+
+    fn current_feed(&self) -> Value {
+        let mut from = feed(&self.screen.route);
+        from["loaded"] = json!(self.screen.page.extra["feedLoaded"] == true);
+        from["stale"] = json!(self.screen.stale);
+        from
+    }
+
     pub(super) fn ensure_portal(&mut self, refresh: bool) {
-        if self.auth["status"] != "authenticated"
-            || self.following.loading
-            || (!refresh && !self.following.portal.is_null())
+        if self.social::<bool>(json!({"type":"portal","refresh":refresh,
+            "signedIn":self.auth["status"]=="authenticated","loading":self.following.loading,
+            "loaded":!self.following.portal.is_null()}))
+            != Some(true)
         {
             return;
         }
@@ -59,19 +88,21 @@ impl App {
         self.following.epoch += 1;
         let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.following.epoch);
         self.runtime.spawn(async move {
-            let _ = tx.send(Event::Portal(epoch, catalog::following_portal(&host).await));
+            let _ = tx.send(Event::Portal(
+                epoch,
+                catalog::following_portal(&host, &tx).await,
+            ));
         });
     }
 
     pub(super) fn save_following_cache(&mut self, offsets: &Offsets) {
-        if self.screen.route.name == "following"
-            && !self.screen.stale
-            && !self.loading
-            && self.error.is_none()
-            && self.screen.route.params["offset"].is_null()
-            && self.screen.page.extra["feedLoaded"] == true
+        if self.screen.route.name != "following" {
+            return;
+        }
+        if let Some(Some(key)) = self
+            .social::<Option<String>>(json!({"type":"bucket","from":self.current_feed(),
+            "loading":self.loading,"failed":self.error.is_some()}))
         {
-            let key = following_key(&self.screen.route);
             self.following
                 .tabs
                 .insert(key, (self.screen.page.clone(), offsets.clone()));
@@ -79,55 +110,43 @@ impl App {
     }
 
     pub(super) fn restore_following_cache(&mut self, route: &Route) -> Option<(Rc<Page>, Offsets)> {
-        if route.name != "following" || !route.params["offset"].is_null() {
+        if route.name != "following" {
             return None;
         }
-        let key = following_key(route);
+        let key = self.social::<Option<String>>(json!({"type":"restore","to":feed(route)}))??;
         self.following.tabs.get(&key).cloned()
     }
 
     pub(super) fn switch_following(&mut self, engine: &UiEngine, target: &Route) -> bool {
-        let current = &self.screen.route;
-        if current.name != "following"
-            || target.name != "following"
-            || !target.params["offset"].is_null()
-        {
+        if self.screen.route.name != "following" || target.name != "following" {
             return false;
         }
-        let from_feed = current.params["feedType"].as_str().unwrap_or("video");
-        let to_feed = target.params["feedType"].as_str().unwrap_or("video");
-        if !matches!(to_feed, "video" | "all" | "draw") {
-            return false;
-        }
-        let from_key = following_key(current);
-        let to_key = following_key(target);
-        if from_key == to_key && current.params["offset"].is_null() {
-            return false;
-        }
+        let Some(plan) = self.social::<Option<Switch>>(
+            json!({"type":"switch","from":self.current_feed(),"to":feed(target)}),
+        ) else {
+            return true;
+        };
+        let Some(plan) = plan else { return false };
         let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
         let rail = offsets.get("following.ups").copied();
-        // Never overwrite page-1 cache when the current route has an offset cursor.
-        if !self.screen.stale
-            && self.screen.page.extra["feedLoaded"] == true
-            && current.params["offset"].is_null()
-        {
+        if let Some(key) = plan.save {
             self.following
                 .tabs
-                .insert(from_key, (self.screen.page.clone(), offsets));
+                .insert(key, (self.screen.page.clone(), offsets));
         }
-        if from_feed != to_feed {
+        if plan.animate {
             self.following.transition.start(
                 engine,
                 self.reduced,
-                crate::social_ui::indicator(from_feed),
-                crate::social_ui::indicator(to_feed),
+                crate::social_ui::indicator(&plan.from),
+                crate::social_ui::indicator(&plan.to),
             );
         }
         self.screen.route = target.clone();
         self.focus = None;
         self.hover = None;
         self.retry = None;
-        let saved = self.following.tabs.get(&to_key).cloned();
+        let saved = self.following.tabs.get(&plan.restore).cloned();
         self.screen.stale = saved.is_none();
         let (page, mut positions) = saved.unwrap_or_default();
         self.screen.page = page;

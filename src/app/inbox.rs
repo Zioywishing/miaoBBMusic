@@ -1,86 +1,115 @@
-//! Only server snapshots set badge counts. The epoch rejects polls or tab
-//! loads that predate an acknowledgement or a change of account.
+//! Owner-thread delivery of data-only events. TS owns pending requests, receipt
+//! eligibility and debounce revisions. Render projections never enter Tokio.
 use super::*;
+use serde::Deserialize;
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 pub(super) struct Inbox {
     pub counts: Value,
     pub epoch: u64,
+    #[serde(skip)]
     pub load_epoch: u64,
     pub pending: bool,
-    visible_page: Option<u64>,
+    watch: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Suggestions {
+    page: u64,
+    term: String,
+    items: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Effects {
+    delay_ms: Option<u64>,
+    inbox: Option<Inbox>,
+    retry: Option<String>,
+    suggestions: Option<Suggestions>,
 }
 
 impl App {
+    pub(super) fn program_event(&mut self, event: Value) {
+        let vm = self.scene.script.program();
+        let effects = vm
+            .dispatch_batch::<()>(&event)
+            .and_then(|()| vm.take_effects::<Effects>(&()));
+        let Ok(effects) = effects else {
+            eprintln!("MiaoBili: application event failed ({})", s(&event["type"]));
+            self.notify("应用操作失败，请重试");
+            return;
+        };
+        self.tasks.flush(
+            &self.scene.script.port,
+            &self.host,
+            self.runtime.handle(),
+            &self.wake,
+        );
+        if let Some(ms) = effects.delay_ms {
+            self.suggest_at = Some(crate::motion::now() + Duration::from_millis(ms));
+        }
+        if let Some(visible) = effects.inbox {
+            self.publish_counts(visible.epoch, visible.counts);
+            self.inbox.pending = visible.pending;
+            self.inbox.watch = visible.watch;
+        }
+        if let Some(error) = effects.retry {
+            self.offer(error, "重试", run("ui.retrySystem"), 5000)
+        }
+        if let Some(Suggestions { page, term, items }) = effects.suggestions {
+            self.publish_suggestions(page, &term, json!(items));
+        }
+    }
+
+    pub(super) fn publish_suggestions(&mut self, page: u64, term: &str, items: Value) {
+        if page == self.generation
+            && self.screen.route.name == "search"
+            && self.modal.is_none()
+            && self.editor.active
+            && !self.editor.composing
+            && self.editor.text == term
+        {
+            self.screen.route.params["_suggestions"] = items;
+            self.invalidate();
+        }
+    }
+
     pub(super) fn reset_account_views(&mut self) {
+        self.reset_writes();
         self.following.clear();
         self.discussion.reset();
-        self.inbox = Inbox {
-            epoch: self.inbox.epoch + 1,
-            ..Default::default()
-        };
+        self.cancel_suggestions();
+        self.program_event(json!({"type":"reset"}));
         self.read_at = crate::motion::now();
     }
-
-    pub(super) fn poll_unread(&mut self) {
-        if self.auth["status"] != "authenticated" || self.inbox.pending {
+    pub(super) fn publish_counts(&mut self, epoch: u64, counts: Value) {
+        if epoch < self.inbox.epoch {
             return;
         }
-        let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.inbox.epoch);
-        self.runtime.spawn(async move {
-            let _ = tx.send(Event::Unread(
-                epoch,
-                call(&host, "messages.unread", json!({})).await,
-            ));
-        });
-    }
-
-    pub(super) fn received_counts(&mut self, result: crate::model::Result<Value>) {
-        let acknowledging = std::mem::take(&mut self.inbox.pending);
-        if acknowledging {
-            self.inbox.epoch += 1;
+        self.inbox.epoch = epoch;
+        if self.inbox.counts == counts {
+            return;
         }
-        match result {
-            Ok(counts) if counts.is_object() && self.inbox.counts != counts => {
-                self.inbox.counts = counts;
-                for screen in std::iter::once(&mut self.screen).chain(&mut self.stack) {
-                    if screen.route.name == "messages" && !screen.stale {
-                        screen.edit().extra["unread"] = self.inbox.counts.clone();
-                    }
-                }
-                self.invalidate();
+        self.inbox.counts = counts;
+        for screen in std::iter::once(&mut self.screen).chain(self.retained_pages.values_mut()) {
+            if screen.route.name == "messages" && !screen.stale {
+                screen.edit().extra["unread"] = self.inbox.counts.clone();
             }
-            Err(error) if acknowledging => self.offer(error, "重试", run("ui.retrySystem"), 5000),
-            _ => {}
         }
+        self.invalidate();
     }
-
     pub(super) fn inbox_loaded(&mut self) {
         let page = &self.screen.page.extra;
-        if page["inboxUser"].is_null() || page["inboxUser"] != self.auth["user"]["id"] {
-            return;
-        }
-        if !self.inbox.pending
-            && self.inbox.load_epoch == self.inbox.epoch
-            && page["unread"].is_object()
-        {
-            self.inbox.epoch += 1;
-            self.received_counts(Ok(page["unread"].clone()));
-        } else {
+        let owner = !page["inboxUser"].is_null() && page["inboxUser"] == self.auth["user"]["id"];
+        let p = &self.screen.route.params;
+        self.program_event(json!({"type":"loaded","page":self.generation,"epoch":self.inbox.load_epoch,
+            "owner":owner,"firstSystem":p["tab"]=="system"&&p["cursorId"].is_null(),"unread":page["unread"]}));
+        if owner && self.screen.page.extra["unread"] != self.inbox.counts {
             self.screen.edit().extra["unread"] = self.inbox.counts.clone();
-        }
-        let route = &self.screen.route;
-        if route.params["tab"] == "system"
-            && route.params["cursorId"].is_null()
-            && !self.inbox.pending
-            && self.inbox.counts["system"] != 0
-        {
-            self.inbox.visible_page = Some(self.generation);
         }
     }
 
     pub(super) fn acknowledge_visible_messages(&mut self) {
-        if self.inbox.visible_page != Some(self.generation)
+        if self.inbox.watch != Some(self.generation)
             || self.screen.route.name != "messages"
             || self.previous.is_some()
             || self.modal.is_some()
@@ -89,38 +118,11 @@ impl App {
         {
             return;
         }
-        self.inbox.visible_page = None;
         let page = &self.screen.page.extra;
-        if page["inboxUser"] != self.auth["user"]["id"] || self.inbox.counts["system"] == 0 {
-            return;
-        }
-        let Some(cursor) = page["readCursor"]
-            .as_str()
-            .filter(|c| c.parse::<u64>().is_ok_and(|n| n > 0))
-        else {
-            if self.inbox.counts["system"].as_u64().is_some_and(|n| n > 0) {
-                self.offer("系统通知未完整加载", "重试", run("ui.retrySystem"), 5000);
-            }
-            return;
-        };
-        if page["items"]
-            .as_array()
-            .is_none_or(|items| items.is_empty())
-        {
-            return;
-        }
-        let payload = json!({"cursor":cursor,"userId":page["inboxUser"]});
-        self.inbox.epoch += 1;
-        self.inbox.pending = true;
-        let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.inbox.epoch);
-        self.runtime.spawn(async move {
-            let counts = match call(&host, "messages.readSystem", payload).await {
-                Ok(_) => call(&host, "messages.unread", json!({}))
-                    .await
-                    .map_err(|_| "未能同步未读数量".to_string()),
-                Err(_) => Err("系统通知已读同步失败".to_string()),
-            };
-            let _ = tx.send(Event::Unread(epoch, counts));
-        });
+        let user = &page["inboxUser"];
+        self.program_event(json!({"type":"visible","page":self.generation,
+            "owner":!user.is_null() && user==&self.auth["user"]["id"], "cursor":page["readCursor"],
+            "user":user.as_str().map(str::to_owned).unwrap_or_else(||user.to_string()),
+            "hasItems":page["items"].as_array().is_some_and(|items|!items.is_empty())}));
     }
 }

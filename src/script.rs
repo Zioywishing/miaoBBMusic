@@ -26,6 +26,7 @@ pub struct Layout {
     pub w: f32,
     pub h: f32,
     pub dark: bool,
+    #[cfg(test)]
     pub view: String,
     /// Native picture of the previous page, without chrome. Signals owns
     /// both pages' transforms, stacking order, opacity and static cover masks.
@@ -110,7 +111,8 @@ impl Motion {
 }
 
 pub struct Script {
-    vm: LimJsRuntime,
+    vm: Rc<LimJsRuntime>,
+    pub(crate) port: crate::bindings::Port,
     clock: Instant,
     animating: bool,
 }
@@ -123,7 +125,8 @@ impl Script {
 
     pub fn new_at(clock: Instant) -> Result<Self> {
         let handle = EngineHandle::new(UiEngine::new());
-        let vm = LimJsRuntime::new(handle.clone())?;
+        let vm = Rc::new(LimJsRuntime::new(handle.clone())?);
+        let port = crate::bindings::install(&vm)?;
         {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
             vm.with_ctx(|ctx| {
@@ -138,9 +141,14 @@ impl Script {
         vm.drain_jobs()?;
         Ok(Self {
             vm,
+            port,
             clock,
             animating: false,
         })
+    }
+
+    pub(crate) fn program(&self) -> crate::bindings::Program {
+        crate::bindings::Program::for_owner(self.vm.clone())
     }
 
     fn call<T>(
@@ -226,6 +234,7 @@ impl Script {
                 w: rect.get("width")?,
                 h: rect.get("height")?,
                 dark: result.get("dark")?,
+                #[cfg(test)]
                 view: result.get("view")?,
             };
             Ok((layout, result.get::<_, bool>("animating")?))

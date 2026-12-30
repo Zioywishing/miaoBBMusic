@@ -1,9 +1,10 @@
-//! VideoTileContextMenu actions. Open immediately with buttons(item, None),
-//! then update that same open menu from state(). The caller can attach the
-//! shell's current auth DTO to item["auth"] to avoid reading local favorites.
+//! Resolve tile identities and bind owner-VM choices to the original native
+//! payload. No account, URL, metadata or numeric ID crosses the VM boundary.
+use crate::bindings::Program;
 use crate::model::{Action, Button, Host, Route, call};
 use miaobb_native_core::infrastructure::bilibili::BilibiliError;
 use miaobb_native_host::{NativeHost, host::HostError, source::SourceError};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -67,116 +68,192 @@ impl Video {
     }
 }
 
-/// Choose a concrete add/remove action at display time, so a late response
-/// cannot change the meaning of a press. The queue, UP page and local
-/// blocklist are available even when the viewer is signed out.
-pub fn buttons(item: &Value, state: Option<&Value>) -> Vec<Button> {
-    let video = Video::read(item);
-    if video.id.is_empty() {
-        return Vec::new();
-    }
-    let mid = positive(&item["authorId"]);
-    let auth = &item["auth"];
-    let uid = account(auth);
-    let state = state.filter(|s| {
-        s["videoId"] == video.id
-            && positive(&s["authorId"]) == mid
-            && (!auth["status"].is_string() || s["userId"] == uid)
-            && !matches!((video.aid, positive(&s["aid"])), (Some(a), Some(b)) if a != b)
-    });
-    let login = auth["status"]
-        .as_str()
-        .is_some_and(|v| v != "authenticated")
-        || state.is_some_and(|s| s["authenticated"] == false);
-    // When opening a tile menu before async state resolves, consult the warm
-    // in-memory cache synchronously so frame 0 renders final labels without jump.
-    let cached = if state.is_none() && !login && !uid.is_empty() {
-        cached_state(&uid, &video, mid)
-    } else {
-        (None, None, None)
-    };
-    let in_later = !login
-        && state
-            .and_then(|s| s["inWatchLater"].as_bool())
-            .or_else(|| item["inWatchLater"].as_bool())
-            .or(cached.0)
-            .unwrap_or(false);
-    let name = text(item, &["authorName", "creator"]);
-    let mut buttons = Vec::new();
-    if item["enablePlayQueue"] == true {
-        // Queue::item consumes coverId, whereas ui.tile carries coverUrl. Keep
-        // only queue fields here, especially when the caller attached auth.
-        let queued = json!({
-            "videoId": video.id,
-            "partId": item["partId"],
-            "title": item["title"],
-            "authorName": name,
-            "authorId": mid,
-            "coverId": text(item, &["coverUrl", "coverId", "coverResourceId"]),
-            "durationMs": item["durationMs"].as_u64().unwrap_or_default(),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Choice {
+    Next,
+    Enqueue,
+    LoginHint,
+    Login,
+    Add,
+    Remove,
+    Space,
+    Block,
+    Unblock,
+    Disabled,
+}
+
+#[derive(Deserialize)]
+struct OptionSpec {
+    action: Choice,
+    label: String,
+    active: bool,
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    buttons: Vec<OptionSpec>,
+    notice: Option<String>,
+}
+
+pub(crate) struct Menu {
+    pub buttons: Vec<Button>,
+    pub notice: Option<String>,
+}
+
+const MENU_ERROR: &str = "无法加载视频操作，请重试";
+
+struct Target<'a> {
+    item: &'a Value,
+    video: Video,
+    mid: Option<u64>,
+    user: String,
+    authenticated: Option<bool>,
+    state: Option<&'a Value>,
+}
+
+impl<'a> Target<'a> {
+    fn read(item: &'a Value, state: Option<&'a Value>) -> Self {
+        let mut video = Video::read(item);
+        let mid = positive(&item["authorId"]);
+        let auth = &item["auth"];
+        let user = account(auth);
+        let status = auth["status"].as_str();
+        let state = state.filter(|s| {
+            s["videoId"] == video.id
+                && positive(&s["authorId"]) == mid
+                && (status.is_none() || s["userId"] == user)
+                && !matches!((video.aid, positive(&s["aid"])), (Some(a), Some(b)) if a != b)
         });
-        buttons.push(Button::new(
-            "下一个播放",
-            Action::Run("queue.insertNext", queued.clone()),
-        ));
-        buttons.push(Button::new(
-            "加入播放队列",
-            Action::Run("ui.enqueueAll", json!({"items":[queued]})),
-        ));
+        video.aid = video
+            .aid
+            .or_else(|| state.and_then(|s| positive(&s["aid"])));
+        let authenticated = match (status, state.and_then(|s| s["authenticated"].as_bool())) {
+            (_, Some(false)) => Some(false),
+            (Some(status), _) => Some(status == "authenticated"),
+            (None, resolved) => resolved,
+        };
+        Self {
+            item,
+            video,
+            mid,
+            user,
+            authenticated,
+            state,
+        }
     }
-    let aid = video
-        .aid
-        .or_else(|| state.and_then(|s| positive(&s["aid"])))
-        .or(cached.1);
-    let later = if login {
-        Action::Run("ui.loginHint", Value::Null)
-    } else if in_later {
-        Action::Run("watchLater.remove", json!({"videoId":video.id, "aid":aid}))
-    } else {
-        Action::Run(
-            "watchLater.add",
-            json!({"videoId":video.id, "bvid":video.bvid(), "aid":aid}),
-        )
-    };
-    buttons.push(
-        Button::new(
-            if in_later {
-                "移出稍后再看"
-            } else {
-                "加入稍后再看"
-            },
-            later,
-        )
-        .active(in_later),
-    );
-    if let Some(mid) = mid {
-        buttons.push(Button::new(
-            "前往 UP 主空间",
-            Action::Go(Route::new("space", json!({"mid":mid}))),
-        ));
-        let blocked = state
-            .and_then(|s| s["isAuthorBlocked"].as_bool())
-            .or_else(|| item["isAuthorBlocked"].as_bool())
-            .or(cached.2)
-            .unwrap_or(false);
-        buttons.push(if blocked {
-            Button::new(
-                "取消屏蔽此 UP 主",
-                Action::Run("blocklist.removeUp", json!({"mid":mid})),
-            )
+
+    fn bind(&self, spec: OptionSpec) -> crate::model::Result<Button> {
+        let item = self.item;
+        let video = &self.video;
+        let name = text(item, &["authorName", "creator"]);
+        let author = || self.mid.ok_or_else(|| MENU_ERROR.to_owned());
+        let aid = video.aid;
+        let action = match spec.action {
+            Choice::Next | Choice::Enqueue => {
+                let queued = json!({
+                    "videoId": video.id, "partId": item["partId"], "title": item["title"],
+                    "authorName": name, "authorId": self.mid,
+                    "coverId": text(item, &["coverUrl", "coverId", "coverResourceId"]),
+                    "durationMs": item["durationMs"].as_u64().unwrap_or_default(),
+                });
+                if matches!(spec.action, Choice::Next) {
+                    Action::Run("queue.insertNext", queued)
+                } else {
+                    Action::Run("ui.enqueueAll", json!({"items":[queued]}))
+                }
+            }
+            Choice::LoginHint => Action::Run("ui.loginHint", Value::Null),
+            Choice::Login => Action::Go(Route::root("login")),
+            Choice::Add | Choice::Remove
+                if self.authenticated == Some(false) || video.id.is_empty() =>
+            {
+                return Err(MENU_ERROR.to_owned());
+            }
+            Choice::Add => Action::Run(
+                "watchLater.add",
+                json!({"videoId":video.id, "bvid":video.bvid(), "aid":aid}),
+            ),
+            Choice::Remove => {
+                Action::Run("watchLater.remove", json!({"videoId":video.id, "aid":aid}))
+            }
+            Choice::Space => Action::Go(Route::new("space", json!({"mid":author()?}))),
+            Choice::Block => {
+                let mid = author()?;
+                let name = if name.is_empty() {
+                    format!("UID {mid}")
+                } else {
+                    name.to_owned()
+                };
+                Action::Run("blocklist.addUp", json!({"mid":mid, "name":name}))
+            }
+            Choice::Unblock => Action::Run("blocklist.removeUp", json!({"mid":author()?})),
+            Choice::Disabled => Action::None,
+        };
+        Ok(Button::new(spec.label, action).active(spec.active))
+    }
+}
+
+pub(crate) fn buttons(
+    program: &Program,
+    host: &Host,
+    item: &Value,
+    state: Option<&Value>,
+) -> crate::model::Result<Menu> {
+    let mut target = Target::read(item, state);
+    if target.video.id.is_empty() {
+        return Err(MENU_ERROR.to_owned());
+    }
+    let state = target.state;
+    let cached =
+        if state.is_none() && target.authenticated != Some(false) && !target.user.is_empty() {
+            cached_state(host, &target.user, &target.video, target.mid)
         } else {
-            let name = if name.is_empty() {
-                format!("UID {mid}")
-            } else {
-                name.to_owned()
-            };
-            Button::new(
-                "屏蔽此 UP 主",
-                Action::Run("blocklist.addUp", json!({"mid":mid, "name":name})),
-            )
-        });
-    }
-    buttons
+            (None, None, None)
+        };
+    target.video.aid = target.video.aid.or(cached.1);
+    let flag = |key: &str| {
+        state
+            .and_then(|s| s[key].as_bool())
+            .or_else(|| item[key].as_bool())
+    };
+    let plan: Plan = program
+        .tile_menu(&json!({
+            "op":"menu", "queue":item["enablePlayQueue"] == true, "author":target.mid.is_some(),
+            "authenticated":target.authenticated, "present":flag("inWatchLater"),
+            "blocked":flag("isAuthorBlocked"), "cachedPresent":cached.0, "cachedBlocked":cached.2,
+            "laterFailed":state.is_some_and(|s| s["laterFailed"] == true),
+            "blockFailed":state.is_some_and(|s| s["blockFailed"] == true),
+        }))
+        .map_err(|_| MENU_ERROR.to_owned())?;
+    Ok(Menu {
+        buttons: plan
+            .buttons
+            .into_iter()
+            .map(|spec| target.bind(spec))
+            .collect::<crate::model::Result<_>>()?,
+        notice: plan.notice,
+    })
+}
+
+/// None opens a disabled placeholder. A completed but invalidated lookup
+/// arrives as Some(Null) and cannot acquire a write action.
+pub(crate) fn later_button(
+    program: &Program,
+    item: &Value,
+    state: Option<&Value>,
+) -> crate::model::Result<Button> {
+    let target = Target::read(item, state);
+    let event = if state.is_none() {
+        json!({"op":"pending"})
+    } else {
+        json!({"op":"later","authenticated":target.authenticated,
+            "present":target.state.and_then(|s| s["inWatchLater"].as_bool())})
+    };
+    let spec = program
+        .tile_menu(&event)
+        .map_err(|_| MENU_ERROR.to_owned())?;
+    target.bind(spec)
 }
 
 // NativeHost currently exposes watchLater.list but no per-video lookup.
@@ -224,19 +301,19 @@ struct Cache {
 static CACHE: Mutex<Vec<Cache>> = Mutex::new(Vec::new());
 
 fn cached_state(
+    host: &Host,
     user: &str,
     video: &Video,
     mid: Option<u64>,
 ) -> (Option<bool>, Option<u64>, Option<bool>) {
     let caches = caches();
-    let mut matches = caches.iter().filter(|c| c.user == user);
-    let Some(cache) = matches.next() else {
+    let key = Arc::downgrade(host);
+    let Some(cache) = caches
+        .iter()
+        .find(|c| c.host.ptr_eq(&key) && c.user == user)
+    else {
         return (None, None, None);
     };
-    // Avoid reading across ambiguous concurrent test hosts sharing one fixture uid.
-    if matches.next().is_some() {
-        return (None, None, None);
-    }
     let (in_later, aid) =
         if let Some((key, present)) = cache.edits.iter().find(|(v, _)| v.matches(video)) {
             (Some(*present), key.aid)
@@ -360,6 +437,8 @@ pub async fn state(host: &Host, item: &Value) -> Value {
     let mut authenticated = auth["status"].as_str().map(|s| s == "authenticated");
     let mut in_later = item["inWatchLater"].as_bool();
     let mut aid = video.aid;
+    let mut later_failed =
+        authenticated.is_none() || (authenticated == Some(true) && user.is_empty());
     if authenticated == Some(true) && !user.is_empty() && in_later.is_none() {
         let request = listing(host, &user);
         let (_, result) = request
@@ -383,7 +462,7 @@ pub async fn state(host: &Host, item: &Value) -> Value {
                     aid = aid.or_else(|| found.and_then(|v| v.aid));
                 }
                 Listing::LoginRequired => authenticated = Some(false),
-                Listing::Unavailable => {}
+                Listing::Unavailable => later_failed = true,
             }
         }
     }
@@ -400,7 +479,10 @@ pub async fn state(host: &Host, item: &Value) -> Value {
                     .collect();
                 let found = ups.contains(&mid);
                 let key = Arc::downgrade(host);
-                if let Some(cache) = caches().iter_mut().find(|c| c.host.ptr_eq(&key)) {
+                if let Some(cache) = caches()
+                    .iter_mut()
+                    .find(|c| c.host.ptr_eq(&key) && c.user == user)
+                {
                     cache.blocked_ups = Some(ups);
                 }
                 Some(found)
@@ -412,28 +494,8 @@ pub async fn state(host: &Host, item: &Value) -> Value {
         "videoId":video.id, "aid":aid, "authorId":mid,
         "userId":user, "authenticated":authenticated,
         "inWatchLater":in_later, "isAuthorBlocked":blocked,
+        "laterFailed":later_failed, "blockFailed":mid.is_some() && blocked.is_none(),
     })
-}
-
-/// Resolve only the matching action. Never propose an add when the host
-/// cannot tell whether the video is already in the account's list.
-pub async fn later_button(host: &Host, item: &Value) -> Button {
-    let state = state(host, item).await;
-    if state["authenticated"] == false {
-        return Button::new("登录后查看稍后再看", Action::Go(Route::root("login")));
-    }
-    if let Some(present) = state["inWatchLater"].as_bool()
-        && let Some(button) = buttons(item, Some(&state)).into_iter().find(|b| {
-            matches!(
-                b.action,
-                Action::Run("watchLater.add" | "watchLater.remove", _)
-            )
-        })
-        && button.active == present
-    {
-        return button;
-    }
-    Button::new("稍后再看状态暂不可用", Action::None)
 }
 
 #[cfg(test)]
@@ -455,8 +517,106 @@ mod tests {
         item
     }
 
+    async fn fixture() -> (tempfile::TempDir, Host) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHost::new(miaobb_native_host::HostConfig {
+            data_dir: dir.path().to_owned(),
+            platform: "desktop".into(),
+            source_mode: Some("fixture".into()),
+        })
+        .await
+        .unwrap();
+        (dir, host)
+    }
+
+    fn menu_for<'a>(
+        program: &'a Program,
+        host: &'a Host,
+    ) -> impl Fn(&Value, Option<&Value>) -> Vec<Button> + 'a {
+        move |item, state| super::buttons(program, host, item, state).unwrap().buttons
+    }
+
+    #[tokio::test]
+    async fn queue_parts_and_large_identifiers_stay_exact_in_native_payloads() {
+        let (_dir, host) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let mut item = tile_with_queue();
+        item["partId"] = json!(u64::MAX);
+        item["authorId"] = json!(u64::MAX - 1);
+        item["auth"]["user"]["id"] = json!(u64::MAX - 2);
+        item["auth"]["token"] = json!("fixture-secret");
+        let current = json!({"videoId":item["videoId"], "aid":u64::MAX - 3,
+            "authorId":item["authorId"], "userId":(u64::MAX - 2).to_string(),
+            "authenticated":true, "inWatchLater":true});
+        let first = buttons(&program, &host, &item, Some(&current))
+            .unwrap()
+            .buttons;
+        let Action::Run("queue.insertNext", queued) = &first[0].action else {
+            panic!()
+        };
+        assert_eq!(queued["partId"], u64::MAX);
+        assert_eq!(queued["authorId"], u64::MAX - 1);
+        assert!(!queued.to_string().contains("fixture-secret"));
+        assert_eq!(
+            first[2].action,
+            Action::Run(
+                "watchLater.remove",
+                json!({"videoId":item["videoId"], "aid":u64::MAX - 3})
+            )
+        );
+        item["partId"] = json!("another-part");
+        let second = buttons(&program, &host, &item, Some(&current))
+            .unwrap()
+            .buttons;
+        assert_ne!(first[0].action, second[0].action);
+        assert_eq!(first[2], second[2]);
+        assert_eq!(
+            later_button(&program, &item, Some(&current)).unwrap(),
+            first[2]
+        );
+    }
+
     #[test]
-    fn first_open_preserves_queue_metadata_and_original_command_order() {
+    fn detail_pending_unknown_and_foreign_results_cannot_write() {
+        let program = crate::script::Script::new().unwrap().program();
+        let item = tile();
+        let foreign = json!({"videoId":item["videoId"], "authorId":10001,
+            "userId":"another-account", "authenticated":true, "inWatchLater":true});
+        for state in [None, Some(&Value::Null), Some(&foreign)] {
+            let button = later_button(&program, &item, state).unwrap();
+            assert_eq!(button.action, Action::None);
+            assert!(!button.active);
+        }
+        let mut expired = foreign;
+        expired["userId"] = item["auth"]["user"]["id"].clone();
+        expired["authenticated"] = json!(false);
+        assert_eq!(
+            later_button(&program, &item, Some(&expired))
+                .unwrap()
+                .action,
+            Action::Go(Route::root("login"))
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_membership_is_scoped_to_the_host_even_for_equal_account_ids() {
+        let (_a, first) = fixture().await;
+        let (_b, second) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let mut item = tile();
+        item["auth"]["user"]["id"] = json!("fixture-user");
+        assert_eq!(state(&first, &item).await["inWatchLater"], true);
+        assert_eq!(state(&second, &item).await["inWatchLater"], true);
+        changed(&second, "watchLater.remove", &item);
+        assert!(buttons(&program, &first, &item, None).unwrap().buttons[0].active);
+        assert!(!buttons(&program, &second, &item, None).unwrap().buttons[0].active);
+    }
+
+    #[tokio::test]
+    async fn first_open_preserves_queue_metadata_and_original_command_order() {
+        let (_dir, host) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let buttons = menu_for(&program, &host);
         let default_menu = buttons(&tile(), None);
         assert_eq!(
             default_menu
@@ -499,8 +659,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn guest_can_use_local_actions_and_missing_author_hides_only_author_group() {
+    #[tokio::test]
+    async fn guest_can_use_local_actions_and_missing_author_hides_only_author_group() {
+        let (_dir, host) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let buttons = menu_for(&program, &host);
         let mut item = tile_with_queue();
         item["auth"] = json!({"status":"anonymous"});
         item["authorName"] = json!("  ");
@@ -516,8 +679,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stale_responses_cannot_switch_another_tiles_actions_to_remove() {
+    #[tokio::test]
+    async fn stale_responses_cannot_switch_another_tiles_actions_to_remove() {
+        let (_dir, host) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let buttons = menu_for(&program, &host);
         let mut item = tile_with_queue();
         item["aid"] = json!(100001);
         let current = json!({"videoId":"BV1FIXTURE001","authorId":10001,"aid":100001,
@@ -538,14 +704,9 @@ mod tests {
 
     #[tokio::test]
     async fn host_membership_writes_and_sign_out_are_scoped_to_the_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = NativeHost::new(miaobb_native_host::HostConfig {
-            data_dir: dir.path().to_owned(),
-            platform: "desktop".into(),
-            source_mode: Some("fixture".into()),
-        })
-        .await
-        .unwrap();
+        let (_dir, host) = fixture().await;
+        let program = crate::script::Script::new().unwrap().program();
+        let buttons = menu_for(&program, &host);
         let mut item = tile_with_queue();
         item["auth"] = Value::Null;
         let mut other = item.clone();
@@ -567,7 +728,10 @@ mod tests {
         ));
         let before = listing(&host, "fixture-user");
         let menu = buttons(&item, Some(&first));
-        assert_eq!(later_button(&host, &item).await, menu[2]);
+        assert_eq!(
+            later_button(&program, &item, Some(&state(&host, &item).await)).unwrap(),
+            menu[2]
+        );
         for i in [2, 4] {
             let Action::Run(method, payload) = &menu[i].action else {
                 panic!()
@@ -582,7 +746,9 @@ mod tests {
         let next = state(&host, &item).await;
         assert_eq!(next["inWatchLater"], false);
         assert!(matches!(
-            later_button(&host, &item).await.action,
+            later_button(&program, &item, Some(&state(&host, &item).await))
+                .unwrap()
+                .action,
             Action::Run("watchLater.add", _)
         ));
         assert_eq!(next["isAuthorBlocked"], true);

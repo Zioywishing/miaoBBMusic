@@ -7,18 +7,18 @@ const BASE_ROWS: f32 = 8.;
 pub(super) const DEFAULT_FONT_SIZE: f32 = 20.;
 const MAX_PER_FRAME: usize = 40;
 
-// The drawer supplies absolute values. Key-only buttons cycle these presets.
-// The first/last entries are also the limits used by NativeHost.
-const OPACITY: &[f32] = &[0.2, 0.5, 0.7, 0.85, 1.];
-const SPEED: &[f32] = &[0.6, 0.8, 1., 1.25, 1.6];
-const AREA: &[f32] = &[0.25, 0.5, 0.75, 1.];
-const FONT_SIZE: &[f32] = &[14., 16., 18., DEFAULT_FONT_SIZE, 22., 24., 26., 28.];
+// Native bounds protect lane calculations. Presets and cycling live in TS.
+const OPACITY: &[f32] = &[0.2, 1.];
+const SPEED: &[f32] = &[0.6, 1.6];
+const AREA: &[f32] = &[0.25, 1.];
+const FONT_SIZE: &[f32] = &[14., 28.];
 
 fn bounded(value: f64, presets: &[f32]) -> f32 {
     (value as f32).clamp(presets[0], presets[presets.len() - 1])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Style {
     pub opacity: f32,
     pub speed: f32,
@@ -46,54 +46,13 @@ impl Style {
             prevent_overlap: data["preventOverlap"] != false,
         }
     }
+}
 
-    // Keep display flags positive inside the renderer. NativeHost and the
-    // Web player store block flags and round the numeric values on write.
-    pub fn settings(self, enabled: bool) -> Value {
-        let rounded = |v: f32, scale: f64| (f64::from(v) * scale).round() / scale;
-        json!({
-            "enabled": enabled,
-            "opacity": rounded(self.opacity, 100.),
-            "area": rounded(self.area, 100.),
-            "fontSize": rounded(self.font_size, 10.),
-            "speed": rounded(self.speed, 100.),
-            "blockScroll": !self.scroll,
-            "blockTop": !self.top,
-            "blockBottom": !self.bottom,
-            "preventOverlap": self.prevent_overlap,
-        })
-    }
-
-    pub fn change(&mut self, payload: &Value) -> Result<()> {
-        let value = payload.get("value");
-        let flag = |current: bool| match value {
-            Some(v) => v.as_bool().ok_or("无效的弹幕开关"),
-            None => Ok(!current),
-        };
-        let number = |current, presets: &[f32]| match value {
-            Some(v) => v
-                .as_f64()
-                .map(|n| bounded(n, presets))
-                .ok_or("无效的弹幕数值"),
-            None => Ok(presets
-                .iter()
-                .copied()
-                .find(|&v| v > current)
-                .unwrap_or(presets[0])),
-        };
-        match payload["key"].as_str() {
-            Some("top") => self.top = flag(self.top)?,
-            Some("bottom") => self.bottom = flag(self.bottom)?,
-            Some("scroll") => self.scroll = flag(self.scroll)?,
-            Some("overlap") => self.prevent_overlap = flag(self.prevent_overlap)?,
-            Some("speed") => self.speed = number(self.speed, SPEED)?,
-            Some("opacity") => self.opacity = number(self.opacity, OPACITY)?,
-            Some("area") => self.area = number(self.area, AREA)?,
-            Some("fontSize") => self.font_size = number(self.font_size, FONT_SIZE)?,
-            _ => return Err("无效的弹幕设置".into()),
-        }
-        Ok(())
-    }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Filter {
+    keep_self: bool,
+    ignore_case: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,15 +82,15 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub async fn load(host: Host, payload: Value) -> Result<Self> {
+    pub async fn load(host: Host, payload: Value, policy: Filter) -> Result<Self> {
         let (page, filters) = tokio::try_join!(
             call(&host, "danmaku.list", payload),
             call(&host, "blocklist.get", json!({})),
         )?;
-        Self::parse(&page, &filters)
+        Self::parse(&page, &filters, policy)
     }
 
-    pub fn parse(page: &Value, filters: &Value) -> Result<Self> {
+    pub fn parse(page: &Value, filters: &Value, policy: Filter) -> Result<Self> {
         let patterns = filters["keywords"]
             .as_array()
             .into_iter()
@@ -148,7 +107,7 @@ impl Stream {
                 })
             });
         let blocked = regex::RegexSetBuilder::new(patterns)
-            .case_insensitive(true)
+            .case_insensitive(policy.ignore_case)
             .build()
             .map_err(|_| "无法应用弹幕屏蔽规则，请检查屏蔽词")?;
         let mut items = Vec::new();
@@ -164,7 +123,9 @@ impl Stream {
                 continue;
             };
             let text = entry["text"].as_str().unwrap_or_default().trim();
-            if text.is_empty() || (entry["isSelf"] != true && blocked.is_match(text)) {
+            if text.is_empty()
+                || (!(policy.keep_self && entry["isSelf"] == true) && blocked.is_match(text))
+            {
                 continue;
             }
             let rgb = entry["color"]

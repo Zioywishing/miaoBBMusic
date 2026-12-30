@@ -1,5 +1,7 @@
+mod bindings;
 mod catalog;
-pub mod model;
+mod media;
+mod model;
 pub mod platform;
 pub mod updater;
 pub mod wakeup;

@@ -1,6 +1,6 @@
 """Synthetic account only. Check independent filters, receipt and video chrome."""
 import time
-from probe import check, hits, record, start, tap
+from probe import check, hits, record, send, start, tap
 
 
 def one_back(state):
@@ -15,7 +15,10 @@ def main():
     assert epoch > 0
 
     def rail(state):
-        return [target[2:] for target in hits(state, "go.space")[:3]]
+        # Author links in posts have the same action and can precede the rail.
+        anchor, = hits(state, "go.space", {"tab": "followings", "standalone": True})
+        return [t[2:] for t in hits(state, "go.space")
+                if (t[3], t[5]) == (anchor[3], anchor[5])][:3]
 
     baseline = rail(first)
     assert len(baseline) == 3
@@ -32,7 +35,7 @@ def main():
     tap("back")
     check("return-to-following", "following", ready=True)
     for i in (1, 2):
-        tap("go.space", i=i)
+        send("tap", *baseline[i][:2], label="go.space")
         check("creator-" + str(i), "space", ready=True, pred=one_back)
         tap("back")
         restored = check("restore-" + str(i), "following", ready=True)

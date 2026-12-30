@@ -1,3 +1,24 @@
+import { documentsEvent } from './features/documents';
+import { tileMenuEvent } from './features/tileMenu';
+import { preferenceControls as preferences } from './features/preferences';
+import { tracksEvent } from './player/tracks';
+import { downloadsEvent } from './downloads';
+import { resumePrompt } from './player/resume';
+import { keyboardEvent } from './application/keyboard';
+import { commandEvent } from './application/commands';
+import { pluginsEvent } from './plugins';
+import { socialEvent } from './social';
+import { libraryEvent } from './library';
+import { compose } from './views/composition';
+import { nativeLayers } from './views/attachments';
+import { takePort } from './native/tasks';
+import { createEvents } from './application/events';
+import { discoveryEvent } from './features/discovery';
+import { queueEvent } from './player/queue';
+import { startupEvent } from './player/startup';
+import { createRouter } from './router';
+import { createWrites } from './application/writes';
+import { updateEvent } from './features/update';
 import {
   engine,
   hexColor4f,
@@ -186,11 +207,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const ui = createShell(initial, touch);
   const toast = Toast(ui);
   let content: NodeHandle;
-  let body: NodeHandle;
-  let outgoing: NodeHandle;
-  let chrome: NodeHandle;
-  let overlay: NodeHandle;
-
+  const layers = nativeLayers();
   function App(scope: Scope) {
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
@@ -205,7 +222,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     // Each page has independent frame and body opacity in the traces. Only
     // the foreground frame paints a canvas over the other page. Keep native
     // parents stable, including through back navigation and fullscreen.
-    function pageLayer(leaving: boolean, capture: (node: NodeHandle) => void) {
+    function pageLayer(leaving: boolean) {
       const hit = leaving ? HitMode.IgnoreSubtree : pass;
       const hidden = leaving ? ui.hiddenSource : ui.hiddenTarget;
       const shape = computed<NodeShape>(() => {
@@ -271,7 +288,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
             transform: translation.handle,
             layer: changingPage() || leaving ? { opacity: opacity.handle } : null,
           }),
-          onMountNode: capture,
+          attach: layers.attach(leaving ? 'outgoing' : 'body'),
         }),
       );
     }
@@ -281,27 +298,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       PageFrame(ui, (node) => {
         content = node;
       }),
-      pageLayer(true, (node) => {
-        outgoing = node;
-      }),
-      pageLayer(false, (node) => {
-        body = node;
-      }),
-      LimNode({
-        style: slotStyle,
-        visual: fixed({ hit: pass }),
-        onMountNode: (node) => {
-          chrome = node;
-        },
-      }),
+      pageLayer(true),
+      pageLayer(false),
+      LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
       Activity(ui),
-      LimNode({
-        style: slotStyle,
-        visual: fixed({ hit: pass }),
-        onMountNode: (node) => {
-          overlay = node;
-        },
-      }),
+      LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
       toast.node,
     ];
   }
@@ -333,11 +334,12 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     }
     measuredToast = message;
     return {
-      body,
-      outgoing,
+      body: layers.get('body'),
+      outgoing: layers.get('outgoing'),
+
       motion: ui.animation(),
-      chrome,
-      overlay,
+      chrome: layers.get('chrome'),
+      overlay: layers.get('overlay'),
       rect,
       dark: ui.dark(),
       view: ui.view(),
@@ -349,6 +351,25 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
 
 let app: ReturnType<typeof mount> | undefined;
 export const bridge = {
+  ...createEvents(takePort()),
+  keyboard: keyboardEvent,
+  resume: resumePrompt,
+  command: commandEvent,
+  composition: compose,
+  library: libraryEvent,
+  downloads: downloadsEvent,
+  preferences,
+  documents: documentsEvent,
+  tile_menu: tileMenuEvent,
+  tracks: tracksEvent,
+  social: socialEvent,
+  plugins: pluginsEvent,
+  discovery: discoveryEvent,
+  queue: queueEvent,
+  startup: startupEvent,
+  navigation: createRouter(),
+  writes: createWrites(),
+  updater: updateEvent,
   update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');

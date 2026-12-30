@@ -61,7 +61,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native long nativeImeSnapshot(long id, long revision, String text, int base, int extent, int compStart, int compEnd);
     static native long nativeEditorFocus(long id, boolean focused);
 
-    // 5. Media3 / MBX 2 / SAF / 内存压力异步推送
+    // 5. Media3 / MBX 3 / SAF / 内存压力异步推送
     static native long nativeMediaSnapshot(long epoch, long basePosMs, long baseElapsedMs, long durationMs,
                                            float speed, int flags, int errorCode, int videoW, int videoH, String streamInfoJson);
     static native long nativeMediaCommand(String command, long positionMs);

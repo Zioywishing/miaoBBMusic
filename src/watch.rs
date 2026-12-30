@@ -2546,60 +2546,40 @@ impl Watch<'_> {
     }
 }
 
-fn valid_resume(position: u64, duration: u64) -> bool {
-    position >= 5_000 && (duration == 0 || position < duration.saturating_sub(10_000))
-}
-
 impl Watch<'_> {
     fn resume_candidate(&self, ui: &Ui<'_>) -> Option<(usize, u64)> {
-        let p = &ui.route.params;
-        if self.parts.is_empty()
-            || p["resumeDismissed"] == true
-            || !p["startMs"].is_null()
-            || n(&p["partId"]) > 0
-            || n(&p["partNumber"]) > 0
-            || (ui.settings["resumePlayback"] == true && ui.settings["showResumePrompt"] != true)
-        {
-            return None;
-        }
-        let duration = |idx: usize| {
-            let part = n(&self.parts[idx]["durationMs"]);
-            if part > 0 {
-                part
-            } else {
-                n(&self.detail["durationMs"])
-            }
+        let first=self.parts.first()?;
+        let p=&ui.route.params;
+        let duration=|part:&Value|{
+            let ms=n(&part["durationMs"]);
+            if ms>0 {ms} else {n(&self.detail["durationMs"])}
         };
-        let lookup = |id: &Value| self.parts.iter().position(|p| n(&p["id"]) == n(id));
-        let previous = &self.extra["resume"];
-        let local = lookup(&previous["partId"]).unwrap_or(0);
-        let pos = n(&previous["positionMs"]);
-        if self.authenticated(ui) && ui.settings["syncCloudHistory"] != false {
-            let pgc = &self.detail["pgc"];
-            let cloud = &self.extra["cloudProgress"];
-            let (idx, ms, done) = if pgc.is_object() {
-                (
-                    Some(0),
-                    n(&pgc["lastTimeMs"]),
-                    pgc["lastFinished"] == true
-                        || n(&pgc["lastEpId"]) == 0
-                        || pgc["lastEpId"] != pgc["epId"],
-                )
-            } else {
-                (
-                    lookup(&cloud["cid"]),
-                    n(&cloud["positionMs"]),
-                    cloud["finished"] == true,
-                )
-            };
-            let fresh = now_ms().saturating_sub(epoch_ms(n(&previous["watchedAt"]))) < 60_000;
-            let ahead = idx.is_some_and(|i| i != local) || ms > pos.saturating_add(10_000);
-            let remote = idx.unwrap_or(0);
-            if !done && valid_resume(ms, duration(remote)) && (pos <= 5_000 || !fresh && ahead) {
-                return Some((remote, ms));
-            }
-        }
-        valid_resume(pos, duration(local)).then_some((local, pos))
+        let clock=|id:&Value,ms:&Value|{
+            let index=self.parts.iter().position(|part|n(&part["id"])==n(id));
+            json!({"index":index,"ms":n(ms).to_string(),"duration":duration(&self.parts[index.unwrap_or(0)]).to_string()})
+        };
+        let previous=&self.extra["resume"];
+        let cloud=&self.extra["cloudProgress"];
+        let pgc=&self.detail["pgc"];
+        let mut remote=clock(&cloud["cid"],&cloud["positionMs"]);
+        if remote["index"].is_null(){remote["index"]=json!(-1)}
+        remote["finished"]=json!(cloud["finished"]==true);
+        let mut local=clock(&previous["partId"],&previous["positionMs"]);
+        if local["index"].is_null(){local["index"]=json!(0)}
+        let input=json!({
+            "dismissed":p["resumeDismissed"]==true,"explicitTime":!p["startMs"].is_null(),
+            "explicitPart":n(&p["partId"])>0||n(&p["partNumber"])>0,
+            "automatic":ui.settings["resumePlayback"]==true,"show":ui.settings["showResumePrompt"]==true,
+            "signed":self.authenticated(ui),"sync":ui.settings["syncCloudHistory"]!=false,
+            "now":now_ms().to_string(),"watched":n(&previous["watchedAt"]).to_string(),
+            "local":local,"cloud":remote,
+            "episode":pgc.is_object().then(||json!({"ms":n(&pgc["lastTimeMs"]).to_string(),"duration":duration(first).to_string(),
+                "finished":pgc["lastFinished"]==true,"same":n(&pgc["lastEpId"])!=0&&pgc["lastEpId"]==pgc["epId"]}))
+        });
+        let (index,ms)=ui.scene.script.program().resume::<Option<(usize,String)>>(&input)
+            .unwrap_or_else(|error|{eprintln!("{error}");None})?;
+        self.parts.get(index)?;
+        Some((index,ms.parse().ok()?))
     }
 
     fn resume_bar(&self, ui: &mut Ui<'_>, y: f32, w: f32, part: usize, ms: u64) -> f32 {
@@ -5075,6 +5055,10 @@ mod tests {
         assert_eq!(count(1234, true), "1.2k");
         assert_eq!(count(10000, true), "1万");
         assert_eq!(timestamp(3_600_000), "1:00:00");
+        let program=crate::script::Script::new().unwrap().program();
+        let valid_resume=|ms:u64,duration:u64|program.resume::<Option<(usize,String)>>(&json!({
+            "local":{"index":0,"ms":ms.to_string(),"duration":duration.to_string()},"signed":false
+        })).unwrap().is_some();
         assert!(!valid_resume(4999, 90_000));
         assert!(valid_resume(5000, 90_000));
         assert!(valid_resume(79_999, 90_000));

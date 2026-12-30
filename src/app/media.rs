@@ -50,7 +50,6 @@ pub(super) struct Media {
     pub gesture: Value,
     pub boost: bool,
     pub brightness: f32,
-    pub plugins: Vec<Value>,
     pub timer: Option<Instant>,
     pub stop_at: Option<String>,
     pub bypassed: Vec<Value>,
@@ -94,7 +93,6 @@ impl Media {
             gesture: Value::Null,
             boost: false,
             brightness: 1.,
-            plugins: vec![],
             timer: None,
             stop_at: None,
             bypassed: vec![],
@@ -181,6 +179,8 @@ impl App {
         }
     }
     pub(super) fn start_media(&mut self, engine: &mut UiEngine, a: Action) {
+        self.player
+            .set_startup(self.scene.script.program(), &self.settings, &self.auth);
         let same = self.media.same(&a);
         let stage = self.in_stage();
         self.drawer_parent = None;
@@ -198,6 +198,7 @@ impl App {
                     return;
                 }
                 if same {
+                    self.queue.replay();
                     self.player.seek(*start_ms);
                     if self.player.status.paused {
                         self.player.toggle()
@@ -381,6 +382,20 @@ impl App {
         let (w, h) = self.stage_video_dimensions();
         w > 0 && h > w
     }
+    pub(super) fn poll_live_chat(&mut self) {
+        match self.live_chat.poll(
+            &self.scene.script.program(),
+            &self.host,
+            self.runtime.handle(),
+            &self.screen.route,
+            &mut self.screen.page,
+        ) {
+            Ok(true) => self.invalidate(),
+            Ok(false) => {}
+            Err(error) => self.notify(error),
+        }
+    }
+
     pub(super) fn poll_media(&mut self, engine: &mut UiEngine, now: Instant) {
         let ended = self.player.status.ended;
         let ready = self.player.status.video_ready;
@@ -388,46 +403,8 @@ impl App {
         if self.player.poll() {
             if let Some(cloud_res) = self.player.take_cloud_resume()
                 && matches!(self.screen.route.name, "detail" | "player")
-                && self.screen.page.extra["videoId"] == cloud_res.video_id
+                && crate::media::apply_cloud_resume(self.screen.edit(), &cloud_res)
             {
-                let page = self.screen.edit();
-                page.extra["progressChecked"] = json!(true);
-                page.extra["cloudResumePending"] = json!(false);
-                if let Some(err) = cloud_res.error {
-                    page.extra["cloudProgressError"] = json!(err);
-                } else {
-                    page.extra["cloudProgress"] = cloud_res.cloud_progress;
-                    if let Some(map) = page.extra.as_object_mut() {
-                        map.remove("cloudProgressError");
-                    }
-                }
-                page.extra["partId"] = json!(cloud_res.part_id);
-                page.extra["startMs"] = json!(cloud_res.start_ms);
-                for block in &mut page.blocks {
-                    match block {
-                        Block::Hero(card) => {
-                            if let Action::Play {
-                                part_id, start_ms, ..
-                            } = &mut card.action
-                            {
-                                *part_id = cloud_res.part_id.clone();
-                                *start_ms = cloud_res.start_ms;
-                            }
-                        }
-                        Block::Buttons(buttons) => {
-                            for button in buttons {
-                                if let Action::Replace(r) = &button.action
-                                    && r.name == "detail"
-                                    && !r.params["partId"].is_null()
-                                    && r.params["startMs"] == 0
-                                {
-                                    button.active = r.params["partId"] == cloud_res.part_id;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 if cloud_res.part_changed {
                     if let Some(Action::Play {
                         part_id, start_ms, ..
@@ -441,6 +418,8 @@ impl App {
                         route.params["startMs"] = json!(cloud_res.start_ms);
                     }
                     self.tracks.open(&cloud_res.video_id, &cloud_res.part_id);
+                    self.queue
+                        .resolved_part(&cloud_res.video_id, &cloud_res.part_id);
                     if self.in_stage() {
                         self.queue.context(&self.screen.page.extra);
                     }
@@ -453,18 +432,13 @@ impl App {
                 self.player.seek(ms)
             } else if !ended && self.player.status.ended {
                 self.finish_extension_update();
-                let until_queue = self.media.stop_at.as_deref() == Some("end-of-queue");
-                let end_queue = until_queue && {
-                    let q = self.queue.extra();
-                    q["currentIndex"].as_u64().is_none_or(|index| {
-                        index + 1 >= q["items"].as_array().map_or(0, |v| v.len() as u64)
-                    })
-                };
-                if end_queue || self.media.stop_at.as_deref() == Some("end-of-track") {
-                    self.media.stop_at = None;
-                    self.notify("定时播放已结束")
-                } else {
-                    self.queue.ended()
+                match self.queue.end_edge(self.player.status.live) {
+                    Ok(true) => {
+                        self.media.stop_at = None;
+                        self.notify("定时播放已结束")
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.notify(error),
                 }
             }
             if self.media.playing() {
@@ -545,6 +519,9 @@ impl App {
         if self.tracks.poll() | self.queue.poll() {
             self.invalidate()
         }
+        if let Some(message) = self.queue.take_notice() {
+            self.notify(message)
+        }
         if let Some(a) = self.queue.take_action() {
             self.dispatch(engine, a)
         }
@@ -581,10 +558,22 @@ impl App {
         }
         if self.media.timer.is_some_and(|end| now >= end) {
             self.media.timer = None;
-            if !self.player.status.paused {
-                self.player.toggle()
+            let status = &self.player.status;
+            match self.queue.expired(
+                self.media.playing(),
+                status.paused,
+                status.ended,
+                status.error.is_some(),
+                status.loading,
+            ) {
+                Ok(pause) => {
+                    if pause {
+                        self.player.toggle()
+                    }
+                    self.notify("定时播放已结束")
+                }
+                Err(error) => self.notify(error),
             }
-            self.notify("定时播放已结束")
         }
     }
 
@@ -600,80 +589,6 @@ impl App {
             && self.pointer.is_none()
     }
 
-    pub(super) fn verify_applied_effects(&self, targets: &[Value]) -> crate::model::Result<()> {
-        let applied =
-            crate::plugin_support::select(self.player.active_nodes(), self.extensions.items())?;
-        if applied.len() != targets.len()
-            || applied.iter().zip(targets).any(|(a, t)| {
-                a["id"] != t["id"]
-                    || t["values"].as_object().is_none_or(|fields| {
-                        fields.iter().any(|(name, value)| {
-                            (a["values"][name].as_f64().unwrap_or(-1.)
-                                - value.as_f64().unwrap_or(-2.))
-                            .abs()
-                                > 0.00001
-                        })
-                    })
-            })
-        {
-            return Err("音效场景未能应用".into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish_effects(
-        &mut self,
-        intent: super::extensions::EffectsIntent,
-        result: crate::model::Result<()>,
-    ) {
-        use super::extensions::EffectsIntent;
-        match result {
-            Ok(()) => match intent {
-                EffectsIntent::ApplyScene => {
-                    self.media.bypassed.clear();
-                    self.notify("已应用音效场景");
-                }
-                EffectsIntent::BypassOn(nodes) => {
-                    self.media.bypassed = nodes;
-                }
-                EffectsIntent::BypassOff => {
-                    self.media.bypassed.clear();
-                }
-                EffectsIntent::Move(requested) => {
-                    if self.player.active_nodes() != requested {
-                        self.notify("已按插件的处理顺序要求排列。");
-                    }
-                }
-            },
-            Err(e) => self.notify(e),
-        }
-    }
-
-    fn apply_effects(
-        &mut self,
-        nodes: Vec<Value>,
-        intent: super::extensions::EffectsIntent,
-    ) -> crate::model::Result<()> {
-        let targets = crate::plugin_support::select(&nodes, self.extensions.items())?;
-        match self
-            .platform
-            .extension_command("effects", &json!({"items": targets}))
-        {
-            crate::platform::ExtensionOutcome::Immediate(reply) => {
-                if self.apply_extension_reply("effects", reply) {
-                    let verified = self.verify_applied_effects(&targets);
-                    self.finish_effects(intent, verified);
-                }
-            }
-            crate::platform::ExtensionOutcome::Pending(seq) => {
-                self.ext_bridge.latest_effects_seq = seq;
-                self.ext_bridge
-                    .pending_effects
-                    .insert(seq, super::extensions::PendingEffects { targets, intent });
-            }
-        }
-        Ok(())
-    }
     fn keep_video_controls(&self) -> bool {
         !self.fullscreen()
             && !self.pip
@@ -687,11 +602,24 @@ impl App {
         let ms = self.player.status.position_ms;
         let mut result = Ok(());
         let kept = self.media.visible;
-        if matches!(key, "player.quality" | "player.line")
-            && matches!(&self.modal, Some(Modal::Drawer(tab))
-                if crate::drawer::live_selector(self.player.status.live, tab))
-        {
-            self.dismiss();
+        if self.player.status.live && matches!(key, "player.quality" | "player.line") {
+            let input = json!({
+                "type":"liveSelect","quality":key=="player.quality",
+                "value":v.as_u64().and_then(|q| u32::try_from(q).ok()),
+                "lines":self.player.status.lines.len(),"qualities":self.player.status.qualities,
+            });
+            match self.social::<bool>(input) {
+                Some(true) => {}
+                Some(false) => {
+                    self.notify("直播选项已失效，请重新选择");
+                    return;
+                }
+                None => return,
+            }
+            if matches!(&self.modal, Some(Modal::Drawer(tab)) if crate::drawer::live_selector(true, tab))
+            {
+                self.dismiss();
+            }
         }
         self.media.show();
         match key {
@@ -732,15 +660,22 @@ impl App {
             "player.quality" => self.player.change_quality(n as u32),
             "player.audioQuality" => self.player.change_audio_quality(n as u32),
             "player.line" => self.player.change_line(n as usize),
-            "player.seek" | "ui.seek" => self.player.seek(
-                v["ms"]
-                    .as_u64()
-                    .or_else(|| v["positionMs"].as_u64())
-                    .unwrap_or(n as u64),
-            ),
-            "player.rewind" => self.player.seek(ms.saturating_sub(5000)),
+            "player.seek" | "ui.seek" | "player.rewind" => {
+                let target = if key == "player.rewind" {
+                    ms.saturating_sub(5000)
+                } else {
+                    v["ms"]
+                        .as_u64()
+                        .or_else(|| v["positionMs"].as_u64())
+                        .unwrap_or(n as u64)
+                };
+                self.queue.seek_intent(target);
+                self.player.seek(target)
+            }
             "player.forward" => self.player.seek(ms.saturating_add(5000)),
-            "player.danmaku" if self.player.status.live => self.live_chat.toggle(),
+            "player.danmaku" if self.player.status.live => {
+                result = self.live_chat.toggle(&self.scene.script.program());
+            }
             "player.danmaku" => result = self.tracks.handle("tracks.danmaku", json!({})),
             "player.subtitles" => result = self.tracks.handle("tracks.subtitles", json!({})),
             "player.screenshot" => {
@@ -783,42 +718,21 @@ impl App {
                 }
             }
             "player.audioFocus" => result = self.player.set_audio_only(v == true),
-            "player.pluginBypass" => {
-                if v == true {
-                    let nodes = self.player.active_nodes().to_vec();
-                    result = self
-                        .apply_effects(vec![], super::extensions::EffectsIntent::BypassOn(nodes));
-                } else {
-                    result = self.apply_effects(
-                        self.media.bypassed.clone(),
-                        super::extensions::EffectsIntent::BypassOff,
-                    );
+            "player.pluginBypass" | "player.pluginMove" => {
+                result = self.plugin_effect_action(key, v)
+            }
+            "player.timerEnd" | "player.timer" => {
+                let stop_at = (key == "player.timerEnd").then(|| s(&v));
+                match self.queue.timer(n, stop_at) {
+                    Ok(timer) => {
+                        self.media.stop_at = timer.stop_at;
+                        self.media.timer = timer.seconds.and_then(|seconds| {
+                            crate::motion::now().checked_add(Duration::from_secs(seconds))
+                        });
+                        self.close_modal(true);
+                    }
+                    Err(error) => result = Err(error),
                 }
-            }
-            "player.pluginMove" => {
-                let mut nodes = self.player.active_nodes().to_vec();
-                if let (Some(a), Some(b)) = (v["from"].as_u64(), v["to"].as_u64())
-                    && a < nodes.len() as u64
-                    && b < nodes.len() as u64
-                {
-                    let entry = nodes.remove(a as usize);
-                    nodes.insert(b as usize, entry);
-                    result = self.apply_effects(
-                        nodes.clone(),
-                        super::extensions::EffectsIntent::Move(nodes),
-                    );
-                }
-            }
-            "player.timerEnd" if matches!(s(&v), "end-of-track" | "end-of-queue") => {
-                self.media.stop_at = Some(s(&v).to_owned());
-                self.media.timer = None;
-                self.close_modal(true);
-            }
-            "player.timer" => {
-                self.media.stop_at = None;
-                self.media.timer =
-                    (n > 0.).then(|| crate::motion::now() + Duration::from_secs((n * 60.) as u64));
-                self.close_modal(true);
             }
             "player.cancelAutoNext" => result = self.queue.handle("queue.cancelAutoNext", v, ms),
             "player.confirmAutoNext" => result = self.queue.handle("queue.confirmAutoNext", v, ms),
@@ -829,13 +743,13 @@ impl App {
                     .filter(|_| key != "player.more")
                     .unwrap_or(s(&v));
                 if matches!(tab, "subtitles" | "tracks") {
-                    let _ = self.tracks.handle("tracks.lines", json!({"page":0}));
+                    result = self.tracks.handle("tracks.lines", json!({"page":0}));
                 }
                 if tab == "download" {
                     self.download_options();
                 }
                 if tab == "danmaku" {
-                    let _ = self
+                    result = self
                         .tracks
                         .handle("tracks.showStyle", json!({"enabled":true}));
                 }
@@ -861,7 +775,7 @@ impl App {
             }
             "ui.enqueueAll" | "ui.playAll" | "ui.playChart" | "ui.queueAdd" => {
                 let play = matches!(key, "ui.playAll" | "ui.playChart");
-                if !play && self.settings["enablePlayQueue"] != true {
+                if !play && !self.queue.enabled() {
                     return;
                 }
                 let mut items = v["items"].as_array().cloned().unwrap_or_default();
@@ -901,8 +815,13 @@ impl App {
         self.invalidate()
     }
     pub(super) fn flush_track_settings(&mut self) {
-        if self.media.track_saving || !self.media.track_pending.is_object() {
-            return;
+        match self.tracks.should_flush(
+            self.media.track_saving,
+            self.media.track_pending.is_object(),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(message) => return self.notify(message),
         }
         self.media.track_saving = true;
         let patch = self.media.track_pending.take();
@@ -913,29 +832,37 @@ impl App {
         });
     }
     fn download_options(&mut self) {
-        let mut input = json!({"detail":self.screen.page.extra["detail"]});
         let key = if let Some(Action::Play {
             video_id, part_id, ..
         }) = &self.media.current
         {
-            input["videoId"] = json!(video_id);
-            input["partId"] = json!(part_id);
             (video_id.clone(), part_id.clone())
         } else {
+            let extra = &self.screen.page.extra;
             (
-                s(&self.screen.page.extra["videoId"]).to_owned(),
-                s(&self.screen.page.extra["partId"]).to_owned(),
+                writes::decimal(&extra["videoId"]),
+                writes::decimal(&extra["partId"]),
             )
         };
-        if !key.0.is_empty()
-            && self.media.downloads_key.as_ref() == Some(&key)
-            && self.media.downloads["downloadCandidates"].is_array()
-        {
-            return;
+        let event = json!({"op":"open",
+            "same":!key.0.is_empty() && self.media.downloads_key.as_ref()==Some(&key),
+            "ready":self.media.downloads["downloadCandidates"].is_array(),
+            "inFlight":self.media.downloads["downloadLoading"]==true &&
+                self.media.downloads["downloadGeneration"]==self.generation.to_string()});
+        match crate::download_batch::decide(&self.scene.script.program(), &event) {
+            Ok(plan) if plan["load"] == true => {}
+            Ok(_) => return,
+            Err(e) => {
+                self.media.downloads = json!({"downloadError":e});
+                return;
+            }
         }
-        self.media.downloads_key = (!key.0.is_empty()).then_some(key);
-        self.media.download_job += 1;
-        self.media.downloads = json!({"downloadLoading":true});
+        let input =
+            json!({"detail":self.screen.page.extra["detail"],"videoId":key.0,"partId":key.1});
+        self.media.downloads_key = Some(key);
+        self.media.download_job = self.media.download_job.wrapping_add(1);
+        self.media.downloads =
+            json!({"downloadLoading":true,"downloadGeneration":self.generation.to_string()});
         let (host, tx, id, job) = (
             self.host.clone(),
             self.tx.clone(),
@@ -943,85 +870,9 @@ impl App {
             self.media.download_job,
         );
         self.runtime.spawn(async move {
-            let result = crate::download_batch::candidates(&host, input).await;
+            let owner = super::navigation::download_controller(&tx);
+            let result = crate::download_batch::candidates(&host, input, &owner).await;
             let _ = tx.send(Event::DownloadOptions(id, job, result));
         });
-    }
-}
-
-impl App {
-    pub(super) fn audio_scene(&mut self, method: &'static str, payload: Value) {
-        if method == "audioScenes.apply" {
-            if !self.media.playing() {
-                self.notify("请先开始播放");
-                return;
-            }
-            let Some(nodes) = payload["nodes"].as_array().filter(|v| !v.is_empty()) else {
-                self.notify("此场景没有可用的音效，已保留当前设置");
-                return;
-            };
-            if let Err(e) =
-                self.apply_effects(nodes.clone(), super::extensions::EffectsIntent::ApplyScene)
-            {
-                self.notify(e);
-            }
-            return;
-        }
-        let (tx, host, id) = (self.tx.clone(), self.host.clone(), self.generation);
-        self.media.scene_job = self.media.scene_job.wrapping_add(1);
-        let job = self.media.scene_job;
-        let installed = self.extensions.items().to_vec();
-        self.runtime.spawn(async move {
-            let result =
-                crate::plugin_support::scene_action(&host, &installed, method, payload).await;
-            let _ = tx.send(Event::Scenes(id, job, method, result));
-        });
-    }
-    pub(super) fn receive_scene(
-        &mut self,
-        engine: &mut UiEngine,
-        method: &str,
-        result: crate::model::Result<Value>,
-    ) {
-        let data = match result {
-            Ok(data) => data,
-            Err(e) => {
-                self.notify(e);
-                return;
-            }
-        };
-        match method {
-            "audioScenes.restore" => {
-                let skipped = data["skippedCount"].as_u64().unwrap_or(0);
-                if !self.media.playing() {
-                    return;
-                }
-                if data["nodes"].as_array().is_none_or(Vec::is_empty) {
-                    self.notify("场景的音效均不可用，已保留当前设置");
-                } else if skipped > 0 {
-                    self.dispatch(
-                        engine,
-                        Action::Confirm(
-                            format!("有 {skipped} 项音效不可用。应用其余音效？"),
-                            Box::new(Action::Run("audioScenes.apply", data)),
-                        ),
-                    );
-                } else {
-                    self.audio_scene("audioScenes.apply", data)
-                }
-            }
-            "audioScenes.list" => {
-                self.media.scenes = data;
-                self.invalidate()
-            }
-            _ => {
-                self.notify(match method {
-                    "audioScenes.remove" => "已删除音效场景",
-                    "audioScenes.rename" => "已重命名音效场景",
-                    _ => "已保存音效场景",
-                });
-                self.audio_scene("audioScenes.list", json!({}));
-            }
-        }
     }
 }

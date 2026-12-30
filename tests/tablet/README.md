@@ -4,7 +4,7 @@
 
 ## 准备与运行
 
-准备一台 2560×1600 横屏 ARM64 平板，启用 ADB，保持解锁。使用 [Android 构建说明](../../shells/android/README.md) 安装 `com.miaobili.lim.fixtures`，以及 [扩展说明](../../extensions/README.md) 中的棱镜声场和人声分离 APK。测试机需要支持人声分离模型所用的 OpenCL。主机安装 Python 3、FFmpeg、libx264 和 espeak-ng。
+准备一台 2560×1600 横屏 ARM64 平板，启用 ADB，保持解锁。使用 [Android 构建说明](../../shells/android/README.md) 安装 `com.miaobili.lim.fixtures`，并将 [官方示例包](../../extensions/README.md) 构建到单独的目录。运行音频用例时设置 `LIM_TABLET_MBX_DIR` 指向该目录。调试包会按文件摘要导入本轮的 prism.mbx 或 separation.mbx，运行后恢复原有插件目录。测试机需要支持人声分离模型所用的 OpenCL。主机安装 Python 3、FFmpeg、libx264 和 espeak-ng。
 
 在仓库根目录执行下列命令。先记录设备原有方向和旋转策略，测试后恢复原值。脚本要求一个全新的输出目录。
 
@@ -36,7 +36,7 @@ tests/tablet/run.sh accept community links gestures modes lifecycle fallback pri
 
 各组生成操作记录 `events.jsonl`、检查点截图和日志。多次进入同一个检查点会记录多次状态，截图保留最后一次。未通过时检查该组日志最后一个条件及当时的可点击项。直播各房间和清晰度都使用同一份样片，测试覆盖切换逻辑，不能衡量 CDN、网络波动或真实直播延时。音频断言检查播放通道中的处理结果，不能衡量分离听感。
 
-如已按[文字编辑测试说明](../ime-probe/README.md)安装独立的输入测试 APK，可以把 `ime` 加到命令末尾。这个可选组也会暂存并恢复测试包的数据。完成后可移除输入测试 APK。另见[帧时序采集](../README.md)。帧率采集宜单独执行，截图和查询界面树会扰动时序。
+如已按[文字编辑测试说明](../ime-probe/README.md)安装独立的输入测试 APK，可以把 `ime` 加到命令末尾。这个可选组也会暂存并恢复测试包的数据。完成后可移除输入测试 APK。出现同名媒体会话时，lifecycle 使用同一探针里的 FixtureTransport，只控制唯一匹配 fixtures 包名的会话。另见[帧时序采集](../README.md)。帧率采集宜单独执行，截图和查询界面树会扰动时序。
 
 ## 暂停玻璃和直播插帧
 

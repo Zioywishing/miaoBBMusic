@@ -1805,7 +1805,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeEditorFocus(
     })
 }
 
-// --- 5. Media3 / MBX 2 / SAF / 内存压力异步推送 ---
+// --- 5. Media3 / MBX 3 / SAF / 内存压力异步推送 ---
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

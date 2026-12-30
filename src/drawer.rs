@@ -279,7 +279,6 @@ struct Drawer<'a> {
     status: &'a Status,
     tracks: &'a [Block],
     queue: &'a Page,
-    plugins: &'a [Value],
     route: &'a Value,
     props: &'a Value,
     settings: &'a Value,
@@ -292,7 +291,6 @@ pub fn render(
     status: &crate::playback::Status,
     tracks: &[Block],
     queue: &Page,
-    plugins: &[serde_json::Value],
     stage: [f32; 4],
     popup: &mut crate::app::popup::Popup,
     extensions: &mut crate::extensions::Extensions,
@@ -309,7 +307,6 @@ pub fn render(
         status,
         tracks,
         queue,
-        plugins,
         route,
         props,
         settings: ui.settings,
@@ -332,12 +329,8 @@ pub fn render(
     } else {
         (ui.w * 0.88).min(360.)
     };
-    let candidates = if section == "download" {
-        download_candidates(props).unwrap_or_default()
-    } else {
-        &[]
-    };
-    let batch = candidates.len() > 1;
+    let downloads =
+        (section == "download").then(|| download_candidates(&ui.scene.script.program(), props));
     let has_handle = sheet && !embedded;
     // Keep horizontal/vertical header chrome invariant between single and batch
     // download states so candidates finishing never shifts the drawer header.
@@ -441,10 +434,12 @@ pub fn render(
                 flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
                 flow.y += 4.;
             }
-            if batch {
-                d.batch_download(&mut flow, height - start - bottom, candidates);
-            } else {
-                active_cue_scroll = d.content(&mut flow);
+            match downloads.as_ref() {
+                Some(Ok(items)) if items.len() > 1 => {
+                    d.batch_download(&mut flow, height - start - bottom, items)
+                }
+                Some(result) => d.download(&mut flow, result),
+                None => active_cue_scroll = d.content(&mut flow),
             }
             end = flow.y;
         });
@@ -802,28 +797,9 @@ impl Drawer<'_> {
             .map_or_else(|| self.plugin_names().len(), |v| v as usize)
     }
     fn plugin_names(&self) -> Vec<&str> {
-        let chain = list(&self.props["activePluginNames"]);
-        if !chain.is_empty() {
-            return chain.iter().map(s).collect();
-        }
-        if let Some(nodes) = self.props["activeNodes"].as_array() {
-            return nodes
-                .iter()
-                .map(|node| {
-                    let id = s(&node["pluginId"]);
-                    self.plugins
-                        .iter()
-                        .map(|plugin| plugin.get("manifest").unwrap_or(plugin))
-                        .find(|manifest| manifest["id"] == id)
-                        .and_then(|manifest| manifest["name"].as_str())
-                        .unwrap_or(id)
-                })
-                .collect();
-        }
-        self.plugins
+        list(&self.props["activePluginNames"])
             .iter()
-            .filter(|v| v["active"] == true)
-            .map(|v| s(v["manifest"].get("name").unwrap_or(&v["name"])))
+            .map(s)
             .collect()
     }
     fn stream(&self) -> StreamInfo<'_> {
@@ -997,7 +973,6 @@ impl Drawer<'_> {
             "loop" => self.practice(f),
             "subtitles" | "tracks" => return self.subtitles(f),
             "danmaku" => self.danmaku(f),
-            "download" => self.download(f),
             _ => self.hub(f),
         }
         None
@@ -3841,7 +3816,8 @@ impl Drawer<'_> {
     }
 }
 
-use crate::download_batch::{BATCH_LIMIT, selectable};
+use crate::bindings::Program;
+use crate::download_batch::{WINDOW, decide as decide_download, selectable};
 
 fn download_loading(props: &Value) -> bool {
     props["downloadLoading"] == true
@@ -3850,151 +3826,158 @@ fn download_loading(props: &Value) -> bool {
 }
 
 // Never infer "not cached" from video metadata or a missing host response.
-fn download_candidates(props: &Value) -> Result<&[Value], &str> {
-    if download_loading(props) {
-        return Err("正在读取缓存状态…");
-    }
+fn download_candidates<'a>(vm: &Program, props: &'a Value) -> Result<&'a [Value], String> {
     let data = &props["downloadCandidates"];
-    for error in [
+    let error = [
         &props["downloadError"],
         &props["downloadCandidatesError"],
         &data["error"],
         data,
-    ] {
-        if !s(error).is_empty() {
-            return Err(s(error));
-        }
-    }
+    ]
+    .into_iter()
+    .map(s)
+    .find(|v| !v.is_empty());
     let items = list(data);
-    if items.is_empty()
-        || items.iter().any(|item| {
-            s(&item["key"]).is_empty()
-                || s(&item["videoId"]).is_empty()
-                || s(&item["partId"]).is_empty()
-                || !matches!(
-                    s(&item["status"]),
-                    "none" | "completed" | "active" | "failed"
-                )
-                || (item["status"] == "failed"
-                    && !matches!(s(&item["existingMode"]), "audio" | "video"))
-        })
-    {
-        return Err("无法确认缓存状态，请重试");
-    }
+    let valid = !items.is_empty()
+        && items.iter().all(|item| {
+            !s(&item["key"]).is_empty()
+                && !s(&item["videoId"]).is_empty()
+                && !s(&item["partId"]).is_empty()
+                && item["status"].is_string()
+                && item["options"]["video"]["status"] == item["status"]
+                && item["options"]["audio"]["status"] == item["status"]
+        });
     let video = id(&props["videoId"]);
     let part = id(&props["partId"]);
-    if !items.iter().any(|item| {
+    let matches = items.iter().any(|item| {
         item["isCurrent"] == true
             && (video.is_empty() || item["videoId"] == video)
             && (part.is_empty() || item["partId"] == part)
-    }) {
-        return Err("当前播放分集已变更，请重试");
+    });
+    let plan = decide_download(
+        vm,
+        &json!({"op":"guard","loading":download_loading(props),
+        "valid":valid,"matches":matches,"error":error.is_some()}),
+    )?;
+    if plan["showError"] == true
+        && let Some(error) = error
+    {
+        return Err(error.into());
     }
     Ok(items)
 }
 
-fn download_status(item: &Value, mode: &str) -> &'static str {
-    match s(&item["status"]) {
-        "completed" if item["existingMode"] == "audio" => "已缓存音频",
-        "completed" => "已缓存",
-        "active" => match s(&item["recordStatus"]) {
-            "queued" => "排队中",
-            "paused" => "已暂停",
-            _ => "下载中",
-        },
-        "failed" if selectable(item, mode) => "失败，可重试",
-        "failed" if item["existingMode"] == "audio" => "仅可重试音频",
-        "failed" => "仅可重试视频",
-        _ => "",
-    }
+fn download_status<'a>(item: &'a Value, mode: &str) -> &'a str {
+    s(&item["options"][if mode.is_empty() { "any" } else { mode }]["label"])
 }
 
 struct DownloadSelection<'a> {
     current: &'a str,
     available: Vec<&'a str>,
     chosen: Vec<&'a Value>,
-    limit_hit: bool,
+    plan: Value,
 }
 
-fn download_selection<'a>(items: &'a [Value], route: &Value, mode: &str) -> DownloadSelection<'a> {
-    // A new playback session may keep the same detail route when switching P.
+fn download_selection<'a>(
+    vm: &Program,
+    items: &'a [Value],
+    route: &Value,
+    mode: &str,
+    pending: bool,
+    playing_quality: u32,
+    qualities: &[u32],
+) -> Result<DownloadSelection<'a>, String> {
     let current = items
         .iter()
         .find(|v| v["isCurrent"] == true)
         .map_or("", |v| s(&v["key"]));
-    let keys = route["drawerDownloads"]
-        .as_array()
-        .filter(|_| route["drawerDownloadFor"] == current);
-    let mut available = Vec::new();
-    let mut chosen = Vec::new();
-    for item in items.iter().filter(|v| selectable(v, mode)) {
-        available.push(s(&item["key"]));
-        if chosen.len() < BATCH_LIMIT
-            && keys.map_or(item["isCurrent"] == true, |keys| {
-                keys.contains(&item["key"])
-            })
-        {
-            chosen.push(item);
-        }
-    }
-    let limit_hit = keys.is_some() && chosen.len() == BATCH_LIMIT && route["drawerLimit"] == true;
-    DownloadSelection {
+    let eligible: Vec<_> = items.iter().filter(|v| selectable(v, mode)).collect();
+    let available: Vec<_> = eligible.iter().map(|&v| s(&v["key"])).collect();
+    let selected = route["drawerDownloads"].as_array().map(|keys| {
+        let keys: std::collections::HashSet<_> = keys.iter().filter_map(Value::as_str).collect();
+        available
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| keys.contains(*k).then_some(i))
+            .take(WINDOW)
+            .collect::<Vec<_>>()
+    });
+    let plan = decide_download(
+        vm,
+        &json!({"op":"drawer","available":available.len(),
+        "current":available.iter().position(|k|*k==current),"selected":selected,
+        "same":route["drawerDownloadFor"]==current,"limitHit":route["drawerLimit"]==true,
+        "singleStatus":if let [item]=items {download_status(item,"")} else {""},
+        "audio":mode=="audio","pending":pending,"playingQuality":playing_quality,"qualities":qualities,
+        "quality":route["drawerQuality"].as_u64().and_then(|v|u32::try_from(v).ok())}),
+    )?;
+    let chosen = list(&plan["chosen"])
+        .iter()
+        .map(|i| {
+            i.as_u64()
+                .and_then(|i| eligible.get(i as usize))
+                .copied()
+                .ok_or("缓存分集已变化")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DownloadSelection {
         current,
         available,
         chosen,
-        limit_hit,
-    }
+        plan,
+    })
 }
 
-fn download_action(items: &[&Value], mode: &str, quality: u32, pending: bool) -> Action {
-    if pending
-        || items.is_empty()
-        || items.len() > BATCH_LIMIT
-        || !items.iter().all(|item| selectable(item, mode))
-    {
-        return Action::None;
+fn download_action(
+    vm: &Program,
+    items: &[&Value],
+    mode: &str,
+    quality: u32,
+    pending: bool,
+) -> Result<Action, String> {
+    let plan = decide_download(
+        vm,
+        &json!({"op":"action","mode":mode,"quality":quality,"pending":pending,
+        "count":items.len(),"ready":items.iter().all(|v|selectable(v,mode))}),
+    )?;
+    if plan["send"] != true {
+        return Ok(Action::None);
     }
     let targets: Vec<_> = items
         .iter()
         .map(|&item| {
             let mut target = item.clone();
-            target["mode"] = mode.into();
-            if mode == "video" {
-                target["quality"] = quality.into();
+            if let Some(map) = target.as_object_mut() {
+                map.remove("options");
+            }
+            target["mode"] = plan["mode"].clone();
+            if let Some(q) = plan.get("quality") {
+                target["quality"] = q.clone();
             }
             target
         })
         .collect();
-    let mut payload = json!({});
-    payload["items"] = Value::Array(targets);
-    Action::Run("player.downloadBatch", payload)
+    Ok(Action::Run(
+        "player.downloadBatch",
+        json!({"items":targets}),
+    ))
 }
 
 impl Drawer<'_> {
-    fn download_quality(&self) -> u32 {
-        self.route["drawerQuality"].as_u64().map_or_else(
-            || match self.video_quality_id() {
-                0 => 80,
-                quality => quality,
-            },
-            |q| q as u32,
-        )
-    }
-    fn download_qualities(&self, f: &mut Flow<'_, '_>, batch: bool) {
-        let values: &[u32] = if self.status.qualities.is_empty() {
-            &[80, 64, 32]
-        } else {
-            &self.status.qualities
-        };
+    fn download_qualities(&self, f: &mut Flow<'_, '_>, batch: bool, plan: &Value) {
+        let values: Vec<_> = list(&plan["qualities"])
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
         let buttons: Vec<_> = values
             .iter()
             .map(|&qn| {
-                let action = if self.props["downloadPending"] == true {
+                let action = if plan["canEdit"] != true {
                     Action::None
                 } else {
                     params(json!({"drawerQuality":qn}))
                 };
-                Button::new(quality(qn, false), action).active(qn == self.download_quality())
+                Button::new(quality(qn, false), action).active(plan["quality"] == qn)
             })
             .collect();
         let h = match (batch, self.touch) {
@@ -4004,9 +3987,9 @@ impl Drawer<'_> {
         };
         chips(f, &buttons, h, true);
     }
-    fn download(&self, f: &mut Flow<'_, '_>) {
+    fn download(&self, f: &mut Flow<'_, '_>, result: &Result<&[Value], String>) {
         let theme = f.ui.p;
-        let item = match download_candidates(self.props) {
+        let item = match result {
             Ok(items) => &items[0],
             Err(message) => {
                 f.notice(message);
@@ -4024,24 +4007,41 @@ impl Drawer<'_> {
             }
         };
         let pending = self.props["downloadPending"] == true;
-        if pending {
-            f.label("正在加入队列…");
-        } else if item["status"] != "none" {
-            f.label(download_status(item, ""));
-        } else {
-            f.label("选择清晰度");
-        }
+        let vm = f.ui.scene.script.program();
+        let plan = match download_selection(
+            &vm,
+            std::slice::from_ref(item),
+            self.route,
+            "video",
+            pending,
+            self.video_quality_id(),
+            &self.status.qualities,
+        ) {
+            Ok(selected) => selected.plan,
+            Err(e) => {
+                f.notice(&e);
+                return;
+            }
+        };
+        f.label(s(&plan["singleLabel"]));
         if selectable(item, "video") {
             f.y += 8.;
-            self.download_qualities(f, false);
+            self.download_qualities(f, false, &plan);
         }
         f.y += 16.;
         for (mode, title) in [("video", "缓存完整视频"), ("audio", "仅缓存音频")] {
             if mode == "audio" {
                 f.y += 8.;
             }
+            let action =
+                match download_action(&vm, &[item], mode, ms(&plan["quality"]) as u32, pending) {
+                    Ok(action) => action,
+                    Err(e) => {
+                        f.notice(&e);
+                        return;
+                    }
+                };
             f.row(if self.touch { 44. } else { 40. }, |ui, b| {
-                let action = download_action(&[item], mode, self.download_quality(), pending);
                 download_button(ui, b, title, mode == "video", action);
             });
         }
@@ -4053,8 +4053,30 @@ impl Drawer<'_> {
         let pending = self.props["downloadPending"] == true;
         let audio = self.route["drawerAudio"] == true;
         let mode = if audio { "audio" } else { "video" };
+        let vm = f.ui.scene.script.program();
+        let DownloadSelection {
+            current,
+            available,
+            chosen,
+            plan,
+        } = match download_selection(
+            &vm,
+            items,
+            self.route,
+            mode,
+            pending,
+            self.video_quality_id(),
+            &self.status.qualities,
+        ) {
+            Ok(selected) => selected,
+            Err(e) => {
+                f.notice(&e);
+                return;
+            }
+        };
+        let mode = s(&plan["mode"]);
         let switch = |audio| {
-            if pending {
+            if plan["canEdit"] != true {
                 Action::None
             } else {
                 params(json!({"drawerAudio":audio}))
@@ -4069,53 +4091,32 @@ impl Drawer<'_> {
         });
         if !audio {
             f.y += 7.2;
-            self.download_qualities(f, true);
+            self.download_qualities(f, true, &plan);
         }
         f.y += 7.2;
-        let DownloadSelection {
-            current,
-            available,
-            chosen,
-            limit_hit,
-        } = download_selection(items, self.route, mode);
-        let all = &available[..available.len().min(BATCH_LIMIT)];
+        let all = available
+            .get(..ms(&plan["all"]) as usize)
+            .unwrap_or_default();
         let update = |keys: &[&str], limit: bool| {
             params(json!({"drawerDownloads":keys,"drawerDownloadFor":current,"drawerLimit":limit}))
         };
-        let n = chosen.len();
-        let full = n > 0 && n == all.len();
         f.row(
             if self.touch { 36. } else { 32. },
             |ui, b @ [x, y, w, h]| {
                 left(
                     ui,
                     [x + 5.6, y, w - 116., h],
-                    if full {
-                        "取消全选"
-                    } else {
-                        "全选未缓存"
-                    },
+                    s(&plan["toggle"]),
                     (12.8, 500, theme.secondary),
                 );
-                right(
-                    ui,
-                    b,
-                    &format!("已选 {n} / {BATCH_LIMIT}"),
-                    (12., 400, theme.muted),
-                );
-                if !pending && !all.is_empty() {
-                    ui.hit(x, y, 86., h, update(if full { &[] } else { all }, false));
+                right(ui, b, s(&plan["count"]), (12., 400, theme.muted));
+                if plan["canSelect"] == true {
+                    ui.hit(x, y, 86., h, update(all, false));
                 }
             },
         );
         f.y += 8.;
-        let notice = if limit_hit {
-            "单批最多选择 30 集"
-        } else if available.len() > BATCH_LIMIT {
-            "单批最多同时缓存 30 集"
-        } else {
-            ""
-        };
+        let notice = s(&plan["notice"]);
         let footer = if notice.is_empty() { 56.2 } else { 80.2 };
         let room = (height - (f.y - start) - footer).max(72.);
         f.row(room, |ui, b @ [x, y, w, h]| {
@@ -4125,7 +4126,7 @@ impl Drawer<'_> {
                 let w = w - 10.;
                 let h = if self.touch { 44. } else { 42. };
                 for item in items {
-                    let enabled = selectable(item, mode) && !pending;
+                    let enabled = selectable(item, mode) && plan["canEdit"] == true;
                     let on = chosen.iter().any(|v| v["key"] == item["key"]);
                     if on {
                         panel(ui, [0., y, w, h], 7., theme.surface, theme.strong);
@@ -4165,7 +4166,7 @@ impl Drawer<'_> {
                     if enabled {
                         let mut keys: Vec<_> = chosen.iter().map(|v| s(&v["key"])).collect();
                         let key = s(&item["key"]);
-                        let limit = !on && keys.len() >= BATCH_LIMIT;
+                        let limit = !on && plan["canAdd"] != true;
                         if on {
                             keys.retain(|v| *v != key);
                         } else if !limit {
@@ -4181,14 +4182,16 @@ impl Drawer<'_> {
         f.y += 8.;
         f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         f.y += 7.2;
+        let action = match download_action(&vm, &chosen, mode, ms(&plan["quality"]) as u32, pending)
+        {
+            Ok(action) => action,
+            Err(e) => {
+                f.notice(&e);
+                return;
+            }
+        };
         f.row(40., |ui, b| {
-            let title = if pending {
-                "正在加入队列…".into()
-            } else {
-                format!("开始缓存 ({n})")
-            };
-            let action = download_action(&chosen, mode, self.download_quality(), pending);
-            download_button(ui, b, &title, true, action);
+            download_button(ui, b, s(&plan["submit"]), true, action)
         });
         if !notice.is_empty() {
             f.row(24., |ui, b| center(ui, b, notice, (12., 400, theme.muted)));
@@ -4240,42 +4243,59 @@ fn download_button(
 mod download_tests {
     use super::*;
 
+    fn program() -> Program {
+        thread_local! {static VM:Program=crate::script::Script::new().unwrap().program();}
+        VM.with(Clone::clone)
+    }
+
+    fn candidate(n: usize, raw: &str, mode: &str) -> Value {
+        let mut plan=decide_download(&program(),&json!({"op":"rows","video":"BV1","part":"2","episodes":false,
+            "rows":[{"video":"BV1","part":n.to_string(),"raw":raw,"mode":mode,"index":n-1,"label":""}]})).unwrap();
+        plan["items"][0].take()
+    }
+
     fn item(n: usize) -> Value {
-        json!({"videoId":"BV1","partId":n.to_string(),"key":format!("BV1::{n}"),"status":"none","isCurrent":n==2})
+        candidate(n, "", "")
     }
 
     #[test]
     fn missing_unknown_or_stale_candidates_show_an_error() {
         let mut props =
             json!({"videoId":"BV1","partId":"2","downloadCandidates":[item(1),item(2)]});
-        assert_eq!(download_candidates(&props).unwrap().len(), 2);
+        assert_eq!(download_candidates(&program(), &props).unwrap().len(), 2);
         props["partId"] = "1".into();
-        assert!(download_candidates(&props).is_err());
+        assert!(download_candidates(&program(), &props).is_err());
         props["partId"] = "2".into();
         props["downloadCandidates"][0]["status"] = Value::Null;
-        assert!(download_candidates(&props).is_err());
+        assert!(download_candidates(&program(), &props).is_err());
         props["downloadError"] = "读取失败".into();
-        assert_eq!(download_candidates(&props).unwrap_err(), "读取失败");
-        assert!(download_candidates(&json!({})).is_err());
+        assert_eq!(
+            download_candidates(&program(), &props).unwrap_err(),
+            "读取失败"
+        );
+        assert!(download_candidates(&program(), &json!({})).is_err());
     }
 
     #[test]
     fn changing_parts_resets_selection_and_changing_modes_rechecks_it() {
         let mut items: Vec<_> = (1..=5).map(item).collect();
-        items[2]["status"] = "completed".into();
-        items[3]["status"] = "active".into();
-        items[3]["recordStatus"] = "paused".into();
-        items[4]["status"] = "failed".into();
-        items[4]["existingMode"] = "video".into();
+        items[2] = candidate(3, "completed", "video");
+        items[3] = candidate(4, "paused", "video");
+        items[4] = candidate(5, "failed", "video");
+        assert_eq!(items[2]["status"], "completed");
+        assert_eq!(items[3]["status"], "active");
+        assert_eq!(items[4]["status"], "failed");
         let mut route = json!({"drawerDownloads": ["BV1::1"], "drawerDownloadFor":"BV1::1"});
-        let selected = download_selection(&items, &route, "video");
+        let selected =
+            download_selection(&program(), &items, &route, "video", false, 80, &[]).unwrap();
         assert_eq!(selected.current, "BV1::2");
         assert_eq!(selected.chosen, vec![&items[1]]);
         assert_eq!(selected.available, vec!["BV1::1", "BV1::2", "BV1::5"]);
         assert_eq!(download_status(&items[3], "video"), "已暂停");
         route["drawerDownloadFor"] = "BV1::2".into();
         route["drawerDownloads"] = json!(selected.available);
-        let audio = download_selection(&items, &route, "audio");
+        let audio =
+            download_selection(&program(), &items, &route, "audio", false, 80, &[]).unwrap();
         assert_eq!(audio.chosen, vec![&items[0], &items[1]]);
         assert_eq!(audio.available, vec!["BV1::1", "BV1::2"]);
     }
@@ -4286,9 +4306,12 @@ mod download_tests {
         let two = item(3);
         for mode in ["video", "audio"] {
             for items in [vec![&one], vec![&one, &two]] {
-                assert_eq!(download_action(&items, mode, 80, true), Action::None);
+                assert_eq!(
+                    download_action(&program(), &items, mode, 80, true).unwrap(),
+                    Action::None
+                );
                 let Action::Run("player.downloadBatch", payload) =
-                    download_action(&items, mode, 80, false)
+                    download_action(&program(), &items, mode, 80, false).unwrap()
                 else {
                     panic!("missing batch preflight")
                 };
@@ -4300,10 +4323,9 @@ mod download_tests {
                 );
             }
         }
-        let mut blocked = item(1);
-        blocked["status"] = "completed".into();
+        let blocked = candidate(1, "completed", "video");
         assert_eq!(
-            download_action(&[&blocked], "audio", 80, false),
+            download_action(&program(), &[&blocked], "audio", 80, false).unwrap(),
             Action::None
         );
     }
@@ -4314,9 +4336,10 @@ mod download_tests {
         let keys: Vec<_> = items.iter().map(|v| &v["key"]).collect();
         let route =
             json!({"drawerDownloadFor":"BV1::2", "drawerDownloads":keys, "drawerLimit":true});
-        let selected = download_selection(&items, &route, "video");
+        let selected =
+            download_selection(&program(), &items, &route, "video", false, 80, &[]).unwrap();
         assert_eq!(selected.chosen.len(), 30);
-        assert!(selected.limit_hit);
+        assert_eq!(selected.plan["limitHit"], true);
     }
 }
 

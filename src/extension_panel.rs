@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use lim_rquickjs::{
     EngineHandle, EnginePhase, LimJsRuntime, LimJsRuntimeConfig,
-    rquickjs::{Array, Ctx, Function, Object, Persistent},
+    rquickjs::{Array, Ctx, Function, Object, Persistent, qjs},
 };
 use lim_text_rquickjs::TextAdapterStore;
 use lim_ui_core::{
@@ -139,6 +139,10 @@ fn snapshot(input: &Value) -> Result<(Vec<u8>, usize)> {
             }
         }
     }
+    ensure!(
+        crate::extension_controller::exact_integers(&state),
+        "面板输入包含超出安全范围的整数"
+    );
     let bytes = serde_json::to_vec(&state)?;
     ensure!(bytes.len() <= MAX_STATE, "panel state exceeds budget");
     Ok((bytes, values.len()))
@@ -288,6 +292,15 @@ fn run<T>(
 ) -> Result<T> {
     let _phase = vm.engine().enter_phase(EnginePhase::Script)?;
     let result = vm.with_ctx(|ctx| {
+        // A panel is created while polling extensions, then called from the
+        // much deeper drawer layout. Non-parallel rquickjs keeps the stack
+        // top from runtime creation. Start the same 256 KiB allowance at
+        // each outer entry, never inside an author call or native callback.
+        // SAFETY: with_ctx holds this runtime's lock and ctx is live for the
+        // entire call. No JS is executing in this isolated runtime on entry.
+        unsafe {
+            qjs::JS_UpdateStackTop(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()));
+        }
         let result = f(&ctx);
         if result.is_err() {
             // Exception messages/stacks can themselves have author-defined getters.
@@ -592,7 +605,7 @@ const BRIDGE: &str = r#"
   }
   expose('__lim_core', freeze({engine, taffy, skia}));
   expose('__lim_text', paragraphsApi);
-  expose('__miaobiliPanelV1', fn => {
+  expose('__mbxMountPanel', fn => {
     check(!sealed && !render && typeof fn === 'function');
     render = fn;
   });
@@ -638,7 +651,7 @@ mod tests {
         size: {width:px(w), height:px(h)}
       });
       let track, button, container;
-      __miaobiliPanelV1((vp, root, s, w, dpr) => {
+      __mbxMountPanel((vp, root, s, w, dpr) => {
         if ('secret' in s || 'samples' in s.stats || s.stats.frames !== 5000) throw 'state';
         if (!container) {
           container = e.createNode(vp);
@@ -663,6 +676,58 @@ mod tests {
 
     fn state() -> Value {
         json!({"values":[0.65,0.8], "secret":42, "stats":{"frames":5000,"samples":[42]}})
+    }
+
+    // poll_extensions creates the VM outside the nested drawer/layout callbacks.
+    // Keep a larger native frame alive across both entry and return so this also
+    // exercises optimized builds, regardless of the platform's Rust frame sizes.
+    #[inline(never)]
+    fn render_in_drawer(panel: &mut Panel, state: &Value) -> Result<Frame> {
+        let mut native_frames = [0u8; 320 * 1024];
+        std::hint::black_box(&mut native_frames);
+        let result = panel.render(state, 320., 2.25);
+        std::hint::black_box(&native_frames);
+        result
+    }
+
+    #[test]
+    fn panel_budget_is_independent_of_drawer_stack_depth() -> Result<()> {
+        let mut panel = Panel::new(PANEL)?;
+        let first = render_in_drawer(&mut panel, &state())?;
+        assert_eq!(first.hits.len(), 3);
+        assert_eq!(panel.render(&state(), 320., 2.25)?.hits, first.hits);
+        let mut running = state();
+        running["running"] = true.into();
+        let updated = render_in_drawer(&mut panel, &running)?;
+        assert_eq!(updated.hits[1].action, Interaction::Cancel);
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_panel_still_fails_closed_in_drawer() -> Result<()> {
+        let mut panel = Panel::new("__mbxMountPanel(function recurse(){return 1 + recurse()})")?;
+        assert!(render_in_drawer(&mut panel, &state()).is_err());
+        assert!(panel.session.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Set DRAWER_PANEL to the independently bundled panel.js"]
+    fn independent_drawer_panel() -> Result<()> {
+        let mut panel = Panel::new(&std::fs::read_to_string(std::env::var("DRAWER_PANEL")?)?)?;
+        let mut input =
+            json!({"values":[0,1,0],"dark":true,"playing":false,"stats":{"ready":true}});
+        let frame = render_in_drawer(&mut panel, &input)?;
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == Interaction::Slider(0))
+        );
+        input["running"] = true.into();
+        let frame = render_in_drawer(&mut panel, &input)?;
+        assert!(frame.hits.iter().any(|h| h.action == Interaction::Cancel));
+        Ok(())
     }
 
     #[test]
@@ -750,6 +815,9 @@ mod tests {
                 .is_err()
         );
         let mut result = state();
+        result["stats"]["frames"] = json!(u64::MAX);
+        assert!(snapshot(&result).is_err());
+        result["stats"]["frames"] = json!(1);
         result["task"] = json!({"report": "曲".repeat(16_000)});
         assert!(snapshot(&result).is_ok());
         result["task"] = json!({"report": "x".repeat(MAX_STATE)});
@@ -775,10 +843,10 @@ mod tests {
     fn bounded_registration_and_synchronous_updates() -> Result<()> {
         assert!(Panel::new(&" ".repeat(MAX_SCRIPT + 1)).is_err());
         assert!(Panel::new("void 0").is_err());
-        assert!(Panel::new("new ArrayBuffer(32*1024*1024); __miaobiliPanelV1(()=>({}))").is_err());
-        assert!(Panel::new("Promise.resolve().then(()=>{}); __miaobiliPanelV1(()=>({}))").is_err());
+        assert!(Panel::new("new ArrayBuffer(32*1024*1024); __mbxMountPanel(()=>({}))").is_err());
+        assert!(Panel::new("Promise.resolve().then(()=>{}); __mbxMountPanel(()=>({}))").is_err());
         let mut p = Panel::new(
-            "__miaobiliPanelV1((v,r,state)=>{if(state.running)for(;;){} return {height:32,hits:[]}})",
+            "__mbxMountPanel((v,r,state)=>{if(state.running)for(;;){} return {height:32,hits:[]}})",
         )?;
         p.render(&state(), 320., 1.)?;
         let mut stalled = state();
@@ -801,7 +869,7 @@ mod tests {
             "for(let i=0;i<30;i++){let child=e.createNode(vp); e.insertBefore(node,child,null); node=child}",
         ] {
             let js = format!(
-                "__miaobiliPanelV1((vp,root)=>{{let e=__lim_core.engine,node=e.createNode(vp);e.insertBefore(root,node,null);{body};return {{height:30,hits:[]}}}})"
+                "__mbxMountPanel((vp,root)=>{{let e=__lim_core.engine,node=e.createNode(vp);e.insertBefore(root,node,null);{body};return {{height:30,hits:[]}}}})"
             );
             let mut panel = Panel::new(&js)?;
             assert!(panel.render(&state(), 400., 1.).is_err(), "{body}");

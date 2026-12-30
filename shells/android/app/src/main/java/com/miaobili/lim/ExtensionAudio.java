@@ -5,14 +5,13 @@ import android.os.Binder;
 import android.os.CancellationSignal;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.Process;
 import android.os.RemoteException;
 import android.os.SharedMemory;
 
-import com.miaobili.extension.AudioPluginService;
 import com.miaobili.extension.AudioPluginService.Wire;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -147,15 +146,16 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
     }
 
     private synchronized void negotiate(Parcel data) {
-        if (ready) return;
-        if (data.dataAvail() == 12 && data.readInt() == Wire.VOCAL_WINDOW
-                && data.readInt() == Wire.WINDOW_VERSION) {
-            int flags = data.readInt();
-            dualStems = (flags & Wire.DUAL_STEMS) != 0;
-            mixPresets = (flags & Wire.MIX_PRESETS) != 0;
-            routing = new Routing(parameters,mixPresets,requestedGraph);
-            windowMode = true;
+        if (ready || data.dataAvail() != Integer.BYTES) throw new IllegalArgumentException("READY");
+        int features = data.readInt();
+        if ((features & ~(Wire.WINDOWS | Wire.DUAL_STEMS | Wire.MIX_PRESETS)) != 0
+                || (features != 0 && (features & Wire.WINDOWS) == 0)) {
+            throw new IllegalArgumentException("worker capabilities");
         }
+        dualStems = (features & Wire.DUAL_STEMS) != 0;
+        mixPresets = (features & Wire.MIX_PRESETS) != 0;
+        routing = new Routing(parameters, mixPresets, requestedGraph);
+        windowMode = (features & Wire.WINDOWS) != 0;
         ready = true;
     }
 
@@ -182,8 +182,6 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
         }, "LIM plugin startup");
         worker.start();
     }
-
-    float[] windowParameters() { return routing.levels; }
 
     private void checkWindowSession(CancellationSignal cancel) {
         cancel.throwIfCanceled();
@@ -216,6 +214,9 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
             if (code < Wire.READY || code > Wire.WINDOW_RESULT) {
                 return super.onTransact(code, data, reply, flags);
             }
+            if (Binder.getCallingUid() != Process.myUid() || (flags & IBinder.FLAG_ONEWAY) == 0) {
+                return false;
+            }
             if (closed.get()) return true;
             try {
                 data.enforceInterface(Wire.CALLBACK);
@@ -239,10 +240,12 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
                         windows.finish(id, error);
                         break;
                     case Wire.PROCESSED:
+                        if (id <= 0 || data.dataAvail() != 0) throw new IllegalArgumentException();
                         receive(id);
                         break;
                     case Wire.FAILED:
                         String message = data.readString();
+                        if (id != 0 || data.dataAvail() != 0) throw new IllegalArgumentException();
                         fail(message == null || message.isEmpty() || message.length() > 256
                                 ? "插件音频处理失败" : message);
                         break;
@@ -251,6 +254,7 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
                         if (current != null && current.id == id
                                 && current.replied.compareAndSet(false, true)) {
                             String json = data.readString();
+                            if (data.dataAvail() != 0) throw new IllegalArgumentException();
                             EVENTS.execute(() -> {
                                 if (Wire.isObject(json)) finish(current, json);
                                 else taskFailed(current, "插件任务结果无效", false);
@@ -269,7 +273,7 @@ final class ExtensionAudio implements AutoCloseable, MbxProcessor {
     private void send(int code, Consumer<Parcel> body) throws RemoteException {
         Parcel data = Parcel.obtain();
         try {
-            data.writeInterfaceToken(AudioPluginService.ACTION);
+            data.writeInterfaceToken(Wire.TOKEN);
             data.writeStrongBinder(response);
             if (body != null) body.accept(data);
             if (!remote.transact(code, data, null, IBinder.FLAG_ONEWAY)) throw new RemoteException();

@@ -132,7 +132,7 @@ def remove():
     tap("ui.submit")
     check("removed", "plugins", extensions=[], has="extension.import", shot=True)
     pkg = probe.PACKAGE
-    assert "gone" in adb("shell", f"run-as {pkg} sh -c 'test ! -e no_backup/mbx/packages/{VOCALS} && test -z \"$(ls cache/mbx 2>/dev/null)\" && echo gone'")
+    assert "gone" in adb("shell", f"run-as {pkg} sh -c 'test ! -e no_backup/mbx3/packages/{VOCALS} && test -z \"$(ls cache/mbx 2>/dev/null)\" && echo gone'")
     record("pass-group", name="remove")
 
 

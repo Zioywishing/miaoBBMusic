@@ -188,7 +188,7 @@ fn real_shell_pagination_search_ime_back_and_density() {
         .sum::<usize>();
     assert_eq!(keys, 12, "tall view must auto-fill");
     assert!(matches!(
-        b.app.scene.hit(&mut b.engine, 158., 124.).unwrap().action,
+        b.app.scene.action_at(&mut b.engine, 158., 124.).unwrap(),
         Action::Go(Route { name: "detail", .. })
     ));
     b.tap(62., 524.);
@@ -209,7 +209,7 @@ fn real_shell_pagination_search_ime_back_and_density() {
     b.app.set_coarse(true);
     b.settled();
     assert!(matches!(
-        b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().action,
+        b.app.scene.action_at(&mut b.engine, 36., 80.).unwrap(),
         Action::Go(Route { name: "detail", .. })
     ));
     assert_eq!(b.app.scene.lanes["page"].state.offset(), [0., 0.]);
@@ -263,10 +263,7 @@ fn search_stale_results_and_non_ascii_selection() {
     assert_eq!(b.app.input_text(), Some("🐈文"));
     b.app.replace_text("新名字");
     let generation = b.app.generation;
-    b.app.receive(
-        &mut b.engine,
-        Event::Suggested(generation, "旧名字".into(), json!(["旧名字"])),
-    );
+    b.app.publish_suggestions(generation, "旧名字", json!(["旧名字"]));
     assert!(b.app.screen.route.params["_suggestions"].is_null());
     let generation = b.app.generation;
     b.app.navigate(&mut b.engine, Route::root("settings"), true);
@@ -723,7 +720,7 @@ fn tile_feedback_is_actionable_once_and_expires() {
     assert_eq!(b.app.screen.route.name, "login");
     assert!(b.app.notice.is_none());
     b.app.dispatch(&mut b.engine, run("ui.notice"));
-    assert_eq!(b.app.stack.len(), 1);
+    assert_eq!(b.app.retained_pages.len(), 1);
 }
 
 #[test]
@@ -811,7 +808,7 @@ fn touch_slider_resolves_the_axis_before_mutating() {
     b.settled();
     // Give a mounted row a parameter action to exercise real LIM hit routing,
     // transforms and the scroll recognizer without installing an Android APK.
-    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().node;
+    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
     let value = std::rc::Rc::new(std::cell::Cell::new(None));
     let observer = value.clone();
     b.app.scene.sliders.insert(
@@ -890,8 +887,7 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
         assert!(matches!(
             b.app
                 .scene
-                .hit(&mut b.engine, center.x, center.y)
-                .map(|v| v.action),
+                .action_at(&mut b.engine, center.x, center.y),
             Some(Action::Run("ui.focus", _))
         ));
     }
@@ -1042,7 +1038,7 @@ fn home_tab_restores_shared_feed_and_only_scrolls_to_top() {
     b.app
         .navigate(&mut b.engine, Route::root("settings"), false);
     b.settled();
-    for previous in &mut b.app.stack {
+    for previous in b.app.retained_pages.values_mut() {
         previous.stale = true;
     }
     b.app.navigate(&mut b.engine, Route::root("home"), false);
@@ -1231,7 +1227,7 @@ fn poster_can_return_before_autoplay_and_missing_destination_falls_back() {
         b.draw();
         assert!(!b.app.in_stage());
         if stale_target {
-            b.app.stack.last_mut().unwrap().edit().blocks.clear();
+            b.app.retained_pages.values_mut().next_back().unwrap().edit().blocks.clear();
         }
         assert!(b.app.back(&mut b.engine));
         assert!(matches!(
@@ -1258,7 +1254,7 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
     b.settled();
-    let original = b.app.scene.hit(&mut b.engine, 154., 110.).unwrap().action;
+    let original = b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap();
     b.app.navigate(
         &mut b.engine,
         Route::new("space", json!({"mid":"10001","tab":"followers"})),
@@ -1267,7 +1263,7 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     b.draw();
     assert!(b.app.previous.is_some() && b.app.outgoing.is_none());
     assert_eq!(
-        b.app.scene.hit(&mut b.engine, 154., 110.).unwrap().action,
+        b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap(),
         Action::Back
     );
     b.settled();
@@ -1276,7 +1272,7 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     b.draw();
     assert!(b.app.leaving_dialog.is_some() && b.app.outgoing.is_none());
     assert_eq!(
-        b.app.scene.hit(&mut b.engine, 154., 110.).unwrap().action,
+        b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap(),
         original
     );
     b.settled();
@@ -1352,7 +1348,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         );
         slots.push(b.engine.slot_count());
         assert!(matches!(
-            b.app.scene.hit(&mut b.engine, 319., 794.).unwrap().action,
+            b.app.scene.action_at(&mut b.engine, 319., 794.).unwrap(),
             Action::Go(Route { name: "search", .. })
         ));
     }
@@ -1372,8 +1368,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         assert!(matches!(
             b.app
                 .scene
-                .hit(&mut b.engine, point.x, point.y)
-                .map(|v| v.action),
+                .action_at(&mut b.engine, point.x, point.y),
             Some(Action::Go(Route { name: "search", .. }))
         ));
     }
@@ -1470,9 +1465,9 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         let dock = b.app.navigation.dock(w, h, b.app.safe, true);
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
         let ids =
-            |b: &mut Bench| pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().node);
+            |b: &mut Bench| pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().binding_id);
         let initial = ids(&mut b);
-        let before = b.app.stack.len();
+        let before = b.app.retained_pages.len();
         b.app.pointer_down(&mut b.engine, pts[0].x, pts[0].y);
         b.draw();
         let stats = b.engine.viewport_stats(VP).unwrap();
@@ -1487,7 +1482,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
             b.engine.viewport_stats(VP).unwrap().total_layout_passes,
             stats.total_layout_passes
         );
-        assert_eq!(b.app.stack.len(), before);
+        assert_eq!(b.app.retained_pages.len(), before);
         b.app.invalidate();
         b.draw();
         assert_eq!(ids(&mut b), initial);
@@ -1497,7 +1492,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         assert_eq!(b.app.screen.route.name, "home");
         b.app.pointer_up(&mut b.engine, pts[1].x, pts[1].y);
         assert_eq!(b.app.screen.route.name, "following");
-        assert_eq!(b.app.stack.len(), before + 1);
+        assert_eq!(b.app.retained_pages.len(), before + 1);
         b.settled();
         assert_eq!(ids(&mut b), initial);
         for i in [2, 3, 0] {
@@ -1638,8 +1633,7 @@ fn system_notifications_acknowledge_only_a_displayed_first_page_and_recount() {
     assert_eq!(after["reply"], initial["reply"]);
     assert_eq!(b.app.inbox.counts, after);
     assert_eq!(b.app.screen.page.extra["unread"], after);
-    b.app
-        .receive(&mut b.engine, Event::Unread(before, Ok(initial)));
+    b.app.publish_counts(before,initial);
     assert_eq!(b.app.inbox.counts, after);
     let epoch = b.app.inbox.epoch;
     for _ in 0..3 {
@@ -1908,7 +1902,7 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     let generation = b.app.generation;
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(generation, "comments.post", Err("失败".into())),
+        Event::Mutated(generation, b.app.operation.unwrap(), "comments.post", Err("失败".into())),
     );
     assert!(b.app.discussion.failed && !b.app.discussion.sending);
     assert_eq!(b.app.input_text(), Some("你好"));
@@ -1918,7 +1912,7 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     b.app.receive(
         &mut b.engine,
         Event::Posted(
-            generation,
+            generation,b.app.operation.unwrap(),
             json!({"rpid":1000,"memberName":"本人","message":"你好"}),
         ),
     );
@@ -3635,7 +3629,7 @@ fn check_paused_controls(b: &mut Bench) -> (sk::Rect, f32) {
                 near(rect.width(), b.engine.layout(node).unwrap().size.width);
             }
             let hit = scene.hit(&mut b.engine, rect.center_x(), rect.center_y() + 18.);
-            assert_eq!(hit.unwrap().node, node, "{action:?} at {rect:?}");
+            assert_eq!(hit.unwrap().binding_id, node, "{action:?} at {rect:?}");
         }
         rect
     };
@@ -4543,7 +4537,7 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
     // Simulate a server error: state rolls back cleanly to false and notifies user.
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(gen_before, "comments.like", Err("网络异常".into())),
+        Event::Mutated(gen_before, b.app.operation.unwrap(), "comments.like", Err("网络异常".into())),
     );
     assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], false);
     assert!(b.app.optimistic.is_none());
@@ -4607,7 +4601,7 @@ fn optimistic_dynamic_like_syncs_count_and_rolls_back_on_error() {
     // Rollback on failure restores exact original liked flag and count.
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(gen_before, "dynamic.like", Err("点赞失败".into())),
+        Event::Mutated(gen_before, b.app.operation.unwrap(), "dynamic.like", Err("点赞失败".into())),
     );
     assert_eq!(
         b.app.screen.page.extra["article"]["liked"],
@@ -4748,4 +4742,24 @@ fn local_patch_removes_watch_later_without_full_reload() {
         b.app.generation, gen_before,
         "watchLater.remove must patch in place without triggering self.load(true)"
     );
+}
+
+#[test]
+fn stale_bindings_are_invalid_after_content_replacement_and_remount(){
+    let mut b=Bench::new();
+    b.resize(390.,844.,1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    let id=b.app.scene.order.iter().copied().find(|node|matches!(b.app.scene.actions.get(node),Some(Action::Go(route)) if route.name=="detail")).unwrap();
+    let hit=b.app.scene.target(&mut b.engine,id).unwrap();
+    let original=b.app.scene.bound(&hit).unwrap().clone();
+    let mut expired=hit.clone();
+    expired.view_generation=expired.view_generation.wrapping_add(1);
+    assert!(b.app.scene.bound(&expired).is_none());
+    b.app.scene.actions.insert(id,Action::Back);
+    assert!(b.app.scene.bound(&hit).is_none());
+    b.app.scene.actions.insert(id,original);
+    b.app.invalidate();
+    b.settled();
+    assert!(b.app.scene.bound(&hit).is_none());
 }

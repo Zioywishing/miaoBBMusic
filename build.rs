@@ -38,6 +38,20 @@ fn emit_build_metadata() {
 
 fn main() {
     emit_build_metadata();
+    let routes = Command::new("bun")
+        .arg("app/router/cli.ts")
+        .output()
+        .expect("generate command-line routes with Bun");
+    assert!(
+        routes.status.success(),
+        "{}",
+        String::from_utf8_lossy(&routes.stderr)
+    );
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("routes.rs"),
+        routes.stdout,
+    )
+    .expect("write route table");
     for input in [
         "app",
         "package.json",

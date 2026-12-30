@@ -4,4 +4,5 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <application android:label="LIM IME test" android:allowBackup="false" />
     <instrumentation android:name=".ImeProbe" android:targetPackage="com.miaobili.lim.fixtures" />
+    <instrumentation android:name=".FixtureTransport" android:targetPackage="com.miaobili.lim.imeprobe" />
 </manifest>

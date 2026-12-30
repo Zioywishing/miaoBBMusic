@@ -6,7 +6,7 @@ use lim_input::{
 use lim_input_router::{HitTestEntry, PointerEvent as Contact};
 use lim_ui_core::UiEngine;
 use skia_safe::Contains;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum Key {
     Back,
     Escape,
@@ -227,7 +227,6 @@ impl App {
         self.pointer_cancel(engine);
         self.focus = None;
         self.hover = None;
-        self.suggest_at = None;
         self.editor = Editor::from_route(&self.screen.route);
         self.pip = false;
         self.media.fullscreen = false;
@@ -244,7 +243,12 @@ impl App {
         }
         self.invalidate()
     }
+    pub(super) fn cancel_suggestions(&mut self) {
+        self.suggest_at = None;
+        self.program_event(json!({"type":"blur"}));
+    }
     pub(super) fn close_input_session(&mut self) {
+        self.cancel_suggestions();
         let _ = self.host_io.close_ime(lim_input::ImeCloseReason::AppClosed);
         self.editor.composing = false;
     }
@@ -253,7 +257,6 @@ impl App {
         self.editor.active = false;
         self.editor.preedit.clear();
         self.editor.all = false;
-        self.suggest_at = None;
         if self.screen.route.name == "search" {
             merge(
                 &mut self.screen.route.params,
@@ -286,9 +289,11 @@ impl App {
         ((self.w / 2. - 260.).max(26.), y)
     }
     pub fn pointer_active(&self) -> bool {
-        self.hover
-            .as_ref()
-            .is_some_and(|h| h.action != Action::None || h.slider.is_some())
+        self.hover.as_ref().is_some_and(|h| {
+            self.scene
+                .bound(h)
+                .is_some_and(|action| *action != Action::None || h.slider.is_some())
+        })
     }
     pub fn preedit(&mut self, t: &str) {
         if self.editor.active {
@@ -330,10 +335,9 @@ impl App {
                 &mut self.screen.route.params,
                 json!({"_suggestions":null,"_activeSuggestion":null}),
             );
-            self.suggest_at = (!self.editor.composing
-                && !self.editor.text.trim().is_empty()
-                && !crate::search_ui::is_jump(&self.editor.text))
-            .then(|| crate::motion::now() + Duration::from_millis(200));
+            self.suggest_at = None;
+            self.program_event(json!({"type":"edit","page":self.generation,"text":self.editor.text,
+                "composing":self.editor.composing,"direct":crate::search_ui::is_jump(&self.editor.text)}));
         }
         self.invalidate()
     }
@@ -352,7 +356,17 @@ impl App {
                 filled
             }
             None if self.screen.route.name == "search" => {
-                crate::search_ui::submit(&self.screen.route, &self.editor.text)
+                match crate::search_ui::submit(
+                    &self.scene.script.program(),
+                    &self.screen.route,
+                    &self.editor.text,
+                ) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        self.notify(error.to_string());
+                        return;
+                    }
+                }
             }
             _ => return,
         };
@@ -670,7 +684,11 @@ impl App {
         y: f32,
         commit: bool,
     ) -> bool {
-        if t.slider.is_none() && !matches!(t.action, Action::Run("player.scrub", _)) {
+        if self.scene.view_generation != t.view_generation {
+            return false;
+        }
+        let scrub = matches!(self.scene.bound(t), Some(Action::Run("player.scrub", _)));
+        if t.slider.is_none() && !scrub {
             return false;
         }
         let v = if let Some((entry, width)) = mapping {
@@ -686,7 +704,7 @@ impl App {
             self.dispatch(engine, make(v));
             return true;
         }
-        if matches!(t.action, Action::Run("player.scrub", _)) {
+        if scrub {
             let ms = (self.player.status.duration_ms as f64 * v as f64) as u64;
             self.media.scrub = (!commit).then_some(ms);
             if commit {
@@ -725,7 +743,11 @@ impl App {
             if kind != Kind::Down || y < stage.top {
                 return false;
             }
-            match self.scene.hit(engine, x, y).map(|t| t.action) {
+            match self
+                .scene
+                .hit(engine, x, y)
+                .and_then(|t| self.scene.bound(&t))
+            {
                 Some(Action::Back) => backdrop = true,
                 Some(Action::None) => {}
                 _ => return false,
@@ -804,7 +826,8 @@ impl App {
                     if self.modal.is_none()
                         && self.active_contact.is_none()
                         && let Some(target) = self.scene.hit(engine, x, y)
-                        && let Some(action) = self.scene.context_actions.get(&target.node).cloned()
+                        && let Some(action) =
+                            self.scene.context_actions.get(&target.binding_id).cloned()
                     {
                         self.mouse = (x, y);
                         self.dispatch(engine, action);
@@ -913,8 +936,11 @@ impl App {
                 .as_ref()?
                 .entries
                 .iter()
-                .find(|e| e.target == target.node)?;
-            Some((entry.clone(), engine.layout(target.node).ok()?.size.width))
+                .find(|e| e.target == target.binding_id)?;
+            Some((
+                entry.clone(),
+                engine.layout(target.binding_id).ok()?.size.width,
+            ))
         });
         let lane = |horizontal| {
             hit.hit_path.iter().rev().find_map(|node| {
@@ -953,13 +979,13 @@ impl App {
         };
         let video = !self.media.locked
             && matches!(
-                target.as_ref().map(|t| &t.action),
+                target.as_ref().and_then(|t| self.scene.bound(t)),
                 Some(Action::Run("player.controls", _))
             )
             && self.settings["enablePlayerGestures"] != false;
         let is_scrub = target
             .as_ref()
-            .is_some_and(|t| matches!(t.action, Action::Run("player.scrub", _)));
+            .is_some_and(|t| matches!(self.scene.bound(t), Some(Action::Run("player.scrub", _))));
         let is_slider = target.as_ref().is_some_and(|t| t.slider.is_some());
         // Let LIM pick the axis before writing a value. A vertical gesture
         // starting on a parameter should scroll its containing pane, and a
@@ -973,7 +999,7 @@ impl App {
             && crate::chrome::primary(&self.screen.route)
             && let Some(target) = &target
         {
-            self.navigation.down(target.node, x, y);
+            self.navigation.down(target.binding_id, x, y);
         }
         let side_left = g_left.max(28.);
         let side_right = g_right.max(28.);
@@ -981,7 +1007,7 @@ impl App {
         let context = target
             .as_ref()
             .filter(|_| !edge.any() && self.modal.is_none())
-            .and_then(|t| self.scene.context_actions.get(&t.node))
+            .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
         self.pointer = Some(Pointer {
             start: (x, y),
@@ -1008,7 +1034,7 @@ impl App {
                 && !self.in_stage()
                 && self.overlays.mini_visible()
                 && matches!(
-                    target.as_ref().map(|t| &t.action),
+                    target.as_ref().and_then(|t| self.scene.bound(t)),
                     Some(Action::Go(Route { name: "player", .. }))
                 ))
             .then_some(false),
@@ -1026,14 +1052,14 @@ impl App {
         self.mouse = (x, y);
         let Some(mut p) = self.pointer.take() else {
             let target = self.scene.hit(engine, x, y);
-            if self.hover.as_ref().map(|t| t.node) != target.as_ref().map(|t| t.node) {
+            if self.hover.as_ref().map(|t| t.binding_id) != target.as_ref().map(|t| t.binding_id) {
                 let picker = self.screen.route.name == "favorites"
                     && (!s(&self.screen.route.params["pick"]).is_empty()
                         || self.screen.route.params["srcFolderId"]
                             .as_u64()
                             .unwrap_or(0)
                             > 0);
-                let tile = |t: &Target| match &t.action {
+                let tile = |t: &Target| match self.scene.bound(t).unwrap_or(&Action::None) {
                     Action::Run("ui.tile" | "history.articleNotice", _) => true,
                     Action::Run("ui.params", _) if picker => true,
                     Action::Menu(_) => {
@@ -1359,9 +1385,10 @@ impl App {
             if self
                 .scene
                 .hit(engine, x, y)
-                .is_some_and(|v| v.action == t.action)
+                .is_some_and(|v| v.same_binding(&t))
+                && let Some(action) = self.scene.bound(&t).cloned()
             {
-                self.dispatch(engine, t.action)
+                self.dispatch(engine, action)
             }
         } else if self.editor.active && self.modal.is_none() {
             self.blur()
@@ -1454,10 +1481,10 @@ impl App {
         };
         let (x, y) = p.start;
         let still_here = self.modal.is_none()
-            && self
-                .scene
-                .hit(engine, x, y)
-                .is_some_and(|t| self.scene.context_actions.get(&t.node) == Some(&action));
+            && self.scene.hit(engine, x, y).is_some_and(|t| {
+                p.target.as_ref().is_some_and(|down| down.same_binding(&t))
+                    && self.scene.context_actions.get(&t.binding_id) == Some(&action)
+            });
         self.pointer_cancel(engine);
         if still_here {
             self.dispatch(engine, action);
@@ -1488,20 +1515,10 @@ impl App {
         }
         if self.suggest_at.is_some_and(|at| at <= now) {
             self.suggest_at = None;
-            if !self.editor.active || self.modal.is_some() || self.editor.composing {
-                return;
-            }
-            let (host, tx, id, text) = (
-                self.host.clone(),
-                self.tx.clone(),
-                self.generation,
-                self.editor.text.clone(),
+            self.program_event(
+                json!({"type":"due","page":self.generation,"text":self.editor.text,
+                "focused":self.editor.active && self.modal.is_none() && !self.editor.composing}),
             );
-            self.runtime.spawn(async move {
-                if let Ok(v) = call(&host, "search.suggest", json!({"term":text})).await {
-                    let _ = tx.send(Event::Suggested(id, text, v["items"].clone()));
-                }
-            });
         }
     }
 }

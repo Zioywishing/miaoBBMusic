@@ -1,8 +1,8 @@
-# MiaoBili LIM 插件 · MBX 2
+# MiaoBili LIM 插件 · MBX 3
 
-日常版和两个 Android 测试变体共用一套加载器。LIM 0.2.0 的默认安装包不含插件。导入和启用是两次独立操作。旧 MBX 1、独立插件 APK 和旧网页插件不会加载。
+日常版和两个 Android 测试变体共用一套加载器。LIM 0.4.0 的默认安装包不含插件。导入和启用是两次独立操作。仅加载按 MBX 3 打包且通过校验的插件。
 
-[开发接口与复测步骤](mbx/README.md) · [架构与验证范围](../docs/architecture/lim-mbx-2.md)
+[开发接口与复测步骤](mbx/README.md) · [接口和数据边界](../docs/mbx-0.4.0.md)
 
 ## 在平板上使用
 

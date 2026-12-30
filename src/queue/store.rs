@@ -1,171 +1,191 @@
-//! Local NativeHost operations run in issue order. In particular a late
-//! queue.save must never overtake a newer save or disabling restore.
-use super::{Host, Mode, Result, Value, call, json};
+//! Execute only the operations issued by the queue controller, in order.
+//! The worker never holds a VM handle or calls into the script.
+use super::{
+    Host, Item, Result, Value, call,
+    context::{id, millis, rows},
+    json,
+};
 use miaobb_native_core::infrastructure::storage::sqlite::SavedQueueState;
-use std::collections::HashMap;
+use serde::Deserialize;
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::mpsc::{self, Receiver, Sender},
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Settings {
-    pub enabled: bool,
-    pub mode: Mode,
-    pub auto: bool,
-    pub restore: bool,
-    pub resume: bool,
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub(super) enum Command {
+    Load,
+    Refresh,
+    Restore,
+    Progress,
+    Clear,
+    Update {
+        patch: Value,
+    },
+    Save {
+        state: SavedQueueState,
+    },
+    History {
+        entry: Item,
+        position: u64,
+    },
+    Bookmarks {
+        session: u64,
+        method: BookmarkOp,
+        payload: Value,
+    },
 }
-
-impl Settings {
-    pub fn patch(mut self, value: &Value) -> Self {
-        if let Some(enabled) = value["enablePlayQueue"].as_bool() {
-            self.enabled = enabled;
-        }
-        if let Some(mode) = value["playMode"].as_str().and_then(Mode::parse) {
-            self.mode = mode;
-        }
-        if let Some(auto) = value["autoPlayNext"]
-            .as_bool()
-            .or_else(|| value["autoNext"].as_bool())
-        {
-            self.auto = auto;
-        }
-        if let Some(restore) = value["restoreQueueOnLaunch"].as_bool() {
-            self.restore = restore;
-        }
-        if !self.enabled {
-            self.restore = false;
-        }
-        self
-    }
-
-    fn read(value: &Value) -> Self {
-        let mut prefs = Self::default().patch(value);
-        prefs.resume = value["resumePlayback"]
-            .as_bool()
-            .or_else(|| value["resume_playback"].as_bool())
-            .unwrap_or(true);
-        prefs
-    }
-}
-
-pub(super) struct Progress {
-    pub part: String,
-    pub position: u64,
-    pub duration: u64,
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum BookmarkOp {
+    List,
+    Save,
+    Remove,
 }
 
 pub(super) enum Request {
-    Load,
-    Refresh,
-    Update(Value),
-    Save(SavedQueueState),
+    Command(Command),
     History(u64, Value),
-    Bookmarks(u64, &'static str, Value),
 }
-
 pub(super) enum Event {
-    Settings(Result<Settings>, bool),
+    Settings(&'static str, Result<Value>),
     Restored(Result<SavedQueueState>),
-    Progress(HashMap<String, Progress>),
+    Progress(Result<Value>),
     Saved(Result<()>),
-    HistoryError(String, u64, Value),
-    Bookmarks(u64, &'static str, Value, Result<Vec<Value>>),
+    HistoryError(u64, Value),
+    Bookmarks(u64, BookmarkOp, Value, Result<Value>),
 }
 
 pub(super) struct Store {
-    tx: UnboundedSender<Request>,
-    pub events: UnboundedReceiver<Event>,
+    tx: Sender<Request>,
+    pub events: Receiver<Event>,
+}
+fn preferences(v: &Value) -> Value {
+    let mut out = json!({});
+    for key in [
+        "enablePlayQueue",
+        "autoPlayNext",
+        "autoNext",
+        "restoreQueueOnLaunch",
+        "resumePlayback",
+        "resume_playback",
+    ] {
+        out[key] = json!(v[key].as_bool());
+    }
+    out["playMode"] = json!(v["playMode"].as_str());
+    out
+}
+
+fn progress(data: Value) -> Value {
+    Value::Array(
+        rows(&data["items"])
+            .filter_map(|entry| {
+                let video = entry["videoId"].as_str()?;
+                let part = id(&entry["partId"])?;
+                let position = millis(&entry["positionMs"])?;
+                Some(json!({"videoId":video,"partId":part,"positionMs":position,
+                    "durationMs":millis(&entry["durationMs"]).unwrap_or_default()}))
+            })
+            .collect(),
+    )
+}
+
+fn bookmarks(data: Value) -> Value {
+    Value::Array(rows(&data["items"]).filter_map(|entry| {
+        let video=entry["videoId"].as_str()?;
+        let key=entry["id"].as_str()?;
+        let start=millis(&entry["startMs"])?;
+        let end=millis(&entry["endMs"])?;
+        Some(json!({"videoId":video,"partId":id(&entry["partId"]),
+            "id":key,"label":entry["label"].as_str().unwrap_or_default(),
+            "startMs":start,"endMs":end,"createdAt":millis(&entry["createdAt"]).unwrap_or_default()}))
+    }).collect())
+}
+
+async fn execute(host: &Host, request: Request) -> Option<Event> {
+    let cmd = match request {
+        Request::Command(cmd) => cmd,
+        Request::History(started, payload) => {
+            return checkpoint(host, started, &payload)
+                .await
+                .err()
+                .map(|_| Event::HistoryError(started, payload));
+        }
+    };
+    Some(match cmd {
+        Command::Load | Command::Refresh => {
+            let source = if matches!(cmd, Command::Load) {
+                "load"
+            } else {
+                "refresh"
+            };
+            let result = call(host, "app.getStoredState", json!({"key":"settings"}))
+                .await
+                .map(|v| preferences(&v["value"]));
+            Event::Settings(source, result)
+        }
+        Command::Restore => {
+            let saved = call(host, "queue.getSaved", json!({}))
+                .await
+                .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
+            Event::Restored(saved)
+        }
+        Command::Progress => {
+            Event::Progress(call(host, "history.list", json!({})).await.map(progress))
+        }
+        Command::Update { patch } => Event::Settings(
+            "update",
+            call(host, "settings.update", patch)
+                .await
+                .map(|v| preferences(&v)),
+        ),
+        Command::Save { state } => {
+            Event::Saved(call(host, "queue.save", json!(state)).await.map(|_| ()))
+        }
+        Command::Clear => Event::Saved(call(host, "queue.clearSaved", json!({})).await.map(|_| ())),
+        Command::Bookmarks {
+            session,
+            method,
+            payload,
+        } => {
+            let rpc = match method {
+                BookmarkOp::List => "bookmarks.list",
+                BookmarkOp::Save => "bookmarks.save",
+                BookmarkOp::Remove => "bookmarks.remove",
+            };
+            let result = call(host, rpc, payload.clone()).await.map(bookmarks);
+            Event::Bookmarks(session, method, payload, result)
+        }
+        Command::History { .. } => unreachable!("history requires the native clock sample"),
+    })
 }
 
 impl Store {
     pub fn new(host: Host, runtime: &Handle, wake: crate::wakeup::WakeupHub) -> Self {
-        let (tx, mut requests) = mpsc::unbounded_channel();
-        let (send, events) = mpsc::unbounded_channel();
+        let (tx, mut requests) = mpsc::channel(256);
+        let (send, events) = mpsc::channel(256);
         runtime.spawn(async move {
-            let emit = |event: Event| {
-                let _ = send.send(event);
-                wake.wake();
-            };
             while let Some(request) = requests.recv().await {
-                let event = match request {
-                    Request::Load | Request::Refresh => {
-                        // Fetch just this setting group. A full snapshot rebuilds
-                        // proxy URLs for the entire favorites library.
-                        let settings = call(&host, "app.getStoredState", json!({"key":"settings"}))
-                            .await
-                            .map(|value| Settings::read(&value["value"]));
-                        let load = matches!(request, Request::Load);
-                        let restore = load && settings.as_ref().is_ok_and(|s| s.enabled && s.restore);
-                        let resume = load && settings.as_ref().is_ok_and(|s| s.resume);
-                        emit(Event::Settings(settings, false));
-                        if restore {
-                            let saved = call(&host, "queue.getSaved", json!({}))
-                                .await
-                                .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
-                            emit(Event::Restored(saved));
-                        }
-                        if resume && let Ok(data) = call(&host, "history.list", json!({})).await {
-                            let progress = data["items"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|entry| {
-                                    Some((
-                                        entry["videoId"].as_str()?.to_owned(),
-                                        Progress {
-                                            part: entry["partId"].as_str()?.to_owned(),
-                                            position: entry["positionMs"].as_u64()?,
-                                            duration: entry["durationMs"].as_u64().unwrap_or(0),
-                                        },
-                                    ))
-                                })
-                                .collect();
-                            emit(Event::Progress(progress));
-                        }
-                        continue;
-                    }
-                    Request::Update(patch) => {
-                        let result = call(&host, "settings.update", patch)
-                            .await
-                            .map(|v| Settings::read(&v));
-                        Event::Settings(result, true)
-                    }
-                    Request::Save(state) => {
-                        let result = if state.items.is_empty() {
-                            call(&host, "queue.clearSaved", json!({})).await
-                        } else {
-                            call(&host, "queue.save", json!(state)).await
-                        };
-                        Event::Saved(result.map(|_| ()))
-                    }
-                    Request::History(started, payload) => {
-                        match checkpoint(&host, started, &payload).await {
-                            Ok(()) => continue,
-                            Err(error) => Event::HistoryError(error, started, payload),
-                        }
-                    }
-                    Request::Bookmarks(epoch, method, payload) => {
-                        let result = call(&host, method, payload.clone()).await.map(|mut data| {
-                            data["items"]
-                                .as_array_mut()
-                                .map(std::mem::take)
-                                .unwrap_or_default()
-                        });
-                        Event::Bookmarks(epoch, method, payload, result)
-                    }
-                };
-                emit(event);
+                if let Some(event) = execute(&host, request).await {
+                    let _ = send.send(event).await;
+                    wake.wake();
+                }
             }
         });
-        let store = Self { tx, events };
-        store.submit(Request::Load);
-        store
+        Self { tx, events }
     }
 
-    pub fn submit(&self, request: Request) {
-        let _ = self.tx.send(request);
+    // A full worker must reject an edit before the optimistic settings/AB
+    // transition. Leave room for a media handoff and the final checkpoint.
+    pub fn busy(&self) -> bool {
+        self.tx.is_closed() || self.tx.capacity() < 6
+    }
+
+    pub fn submit(&self, request: Request) -> Result<()> {
+        self.tx
+            .try_send(request)
+            .map_err(|_| "播放记录存储暂不可用".into())
     }
 }
 

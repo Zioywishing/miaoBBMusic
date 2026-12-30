@@ -1,137 +1,185 @@
-//! The catalog already owns the fetched parts, season and filtered related
-//! cards. Use that data at a queue boundary without another network request.
-use super::{Item, Queue, Value, item, list, same};
+//! The VM only sees opaque cover references and the subset of catalog fields
+//! needed to resolve a row. The host retains and rehydrates image resources.
+use super::{Item, Value, json};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-pub(super) struct Context {
-    pub video_id: String,
-    parts: Vec<Value>,
-    previous: Option<Item>,
-    next: Option<Item>,
+pub(super) struct Covers {
+    serial: u64,
+    resources: HashMap<String, String>,
+    tokens: HashMap<String, String>,
 }
 
-impl Context {
-    pub fn new(target: &Item, detail: &Value, related: &Value) -> Self {
-        let mut previous = None;
-        let mut next = None;
-        let mut found = false;
-        let sections = detail["season"]["sections"]
-            .as_array()
-            .into_iter()
-            .flatten();
-        for ep in sections.flat_map(|s| s["episodes"].as_array().into_iter().flatten()) {
-            let mut episode = ep.clone();
-            if ep["isPgc"] == true
-                && let Some(id) = list::id(&ep["epId"])
-            {
-                episode["videoId"] = Value::String(format!("ep{id}"));
-            }
-            let Some(entry) = item(&episode) else {
-                continue;
-            };
-            if entry.video_id == target.video_id {
-                found = true;
-            } else if found {
-                next = Some(entry);
-                break;
-            } else {
-                previous = Some(entry);
-            }
+pub(super) fn id(v: &Value) -> Option<String> {
+    tile_id(v)
+        .map(str::to_owned)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn tile_id(v: &Value) -> Option<&str> {
+    text(v).filter(|s| !s.contains(['/', '\\', ':', '?', '#', '&', '=']))
+}
+
+pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+pub(super) fn millis(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n <= MAX_SAFE_INTEGER)
+}
+
+impl Covers {
+    fn token(&mut self, resource: &str) -> String {
+        if let Some(token) = self.tokens.get(resource) {
+            return token.clone();
         }
-        if !found {
-            previous = None;
-        }
-        if next.is_none() {
-            next = related.as_array().into_iter().flatten().find_map(|row| {
-                if !row.is_object() {
-                    return None;
-                }
-                let mut tile = row.clone();
-                if !tile["videoId"].is_string() {
-                    tile["videoId"] = row["bvid"].clone();
-                }
-                item(&tile).filter(|v| v.video_id != target.video_id)
-            });
-        }
-        Self {
-            video_id: target.video_id.clone(),
-            parts: detail["parts"].as_array().cloned().unwrap_or_default(),
-            previous,
-            next,
-        }
+        self.serial += 1;
+        let token = format!("q{}", self.serial);
+        self.tokens.insert(resource.into(), token.clone());
+        self.resources.insert(token.clone(), resource.into());
+        token
     }
 
-    pub fn adjacent(&self, current: &Item, forward: bool) -> Option<Item> {
-        if self.video_id != current.video_id {
-            return None;
+    pub fn expand(&self, item: &mut Item) {
+        item.cover_id = item
+            .cover_id
+            .as_ref()
+            .and_then(|token| self.resources.get(token).cloned());
+    }
+
+    pub fn prune<'a>(
+        &mut self,
+        count: usize,
+        visible: impl Iterator<Item = &'a Item>,
+        retained: &[String],
+    ) {
+        if self.tokens.len() <= count + 64 {
+            return;
         }
-        let part = self
-            .parts
-            .iter()
-            .position(|v| v["id"] == current.part_id)
-            .and_then(|i| {
-                if forward {
-                    i.checked_add(1)
-                } else {
-                    i.checked_sub(1)
-                }
+        let mut keep: HashSet<_> = retained.iter().cloned().collect();
+        for entry in visible {
+            if let Some(key) = entry.cover_id.as_ref().and_then(|v| self.tokens.get(v)) {
+                keep.insert(key.clone());
+            }
+        }
+        self.tokens.retain(|_, v| keep.contains(v));
+        self.resources.retain(|key, _| keep.contains(key));
+    }
+
+    pub fn row(&mut self, v: &Value) -> Value {
+        let cover = text(&v["coverId"]).or_else(|| text(&v["coverResourceId"]));
+        json!({
+            "videoId":tile_id(&v["videoId"]), "partId":id(&v["partId"]),
+            "authorName":text(&v["authorName"]), "creator":text(&v["creator"]),
+            "title":text(&v["title"]), "authorId":id(&v["authorId"]),
+            "coverId":cover.map(|s|self.token(s)), "durationMs":millis(&v["durationMs"])
+        })
+    }
+    pub fn restore(&mut self, mut row: Item) -> Item {
+        row.cover_id = row.cover_id.as_deref().map(|s| self.token(s));
+        row
+    }
+    pub fn detail(&mut self, v: &Value) -> Value {
+        let mut data = self.row(v);
+        data["bvid"] = json!(tile_id(&v["bvid"]));
+        data["epId"] = json!(id(&v["pgc"]["epId"]));
+        data["parts"] = Value::Array(
+            rows(&v["parts"])
+                .map(|part| {
+                    json!({
+                        "id":id(&part["id"]).unwrap_or_default(),
+                        "durationMs":millis(&part["durationMs"]).unwrap_or_default()
+                    })
+                })
+                .collect(),
+        );
+        data["episodes"] = Value::Array(
+            rows(&v["season"]["sections"])
+                .flat_map(|s| rows(&s["episodes"]))
+                .map(|episode| {
+                    let mut row = self.row(episode);
+                    row["epId"] = json!(id(&episode["epId"]));
+                    row["isPgc"] = json!(episode["isPgc"] == true);
+                    row
+                })
+                .collect(),
+        );
+        data
+    }
+    pub fn context(&mut self, extra: &Value) -> Value {
+        let related: Vec<_> = rows(&extra["related"])
+            .map(|v| {
+                let mut row = self.row(v);
+                row["bvid"] = json!(tile_id(&v["bvid"]));
+                row
             })
-            .and_then(|i| self.parts.get(i));
-        if let Some(part) = part
-            && let Some(part_id) = list::id(&part["id"])
-        {
-            return Some(Item {
-                part_id,
-                duration_ms: part["durationMs"].as_u64().unwrap_or_default(),
-                ..current.clone()
-            });
-        }
-        if forward {
-            self.next.clone()
-        } else {
-            self.previous.clone()
-        }
+            .collect();
+        let chapters: Vec<_> = rows(&extra["chapters"])
+            .take(64)
+            .map(|v| {
+                json!({
+                    "title":v["title"].as_str().unwrap_or_default(),
+                    "fromMs":millis(&v["fromMs"]).unwrap_or_default(),
+                    "toMs":millis(&v["toMs"]).unwrap_or_default()
+                })
+            })
+            .collect();
+        json!({"type":"context","detail":self.detail(&extra["detail"]),"related":related,
+            "videoId":tile_id(&extra["videoId"]), "partId":id(&extra["partId"]),
+            "showRelated":extra["settings"]["showRelated"]!=false,"chapters":chapters})
     }
-}
-
-impl Queue {
-    /// Supply the catalog detail Page.extra when it is available. Ignore
-    /// late supplements for a different video.
-    pub fn context(&mut self, extra: &Value) {
-        let Some(target) = &mut self.playing else {
-            return;
-        };
-        let detail = &extra["detail"];
-        if !detail.is_object()
-            || extra["videoId"] != target.video_id
-            || extra["partId"].is_string() && extra["partId"] != target.part_id
-        {
-            return;
+    pub fn payload(&mut self, method: &str, v: &Value) -> Value {
+        if method == "queue.insertNext" {
+            return if v["items"].is_array() {
+                json!({"items":rows(&v["items"]).map(|row|self.row(row)).collect::<Vec<_>>()})
+            } else {
+                self.row(v)
+            };
         }
-        let related = if extra["settings"]["showRelated"] == false {
-            &Value::Null
-        } else {
-            &extra["related"]
-        };
-        self.context = Context::new(target, detail, related);
-        if self
-            .context
-            .parts
-            .iter()
-            .any(|part| part["id"] == target.part_id)
-            && let Ok(updated) = list::resolve(target.clone(), detail, Some(&target.part_id))
-            && same(&updated, target)
-            && updated != *target
-        {
-            *target = updated;
-            let updated_item = target.clone();
-            if self.queue_enabled()
-                && let Some(entry) = self.list.items.iter_mut().find(|v| same(v, &updated_item))
-            {
-                *entry = updated_item;
-                self.changed();
+        let mut out = json!({});
+        if method == "queue.play" && v.get("revision").is_some() {
+            // Preserve an invalid type as null so it cannot become an
+            // unversioned local click. Never parse this decimal as a number.
+            out["revision"] = json!(v["revision"].as_str());
+        }
+        for key in [
+            "index",
+            "to",
+            "session",
+            "positionMs",
+            "startMs",
+            "endMs",
+            "deltaMs",
+            "mode",
+            "playMode",
+            "enabled",
+            "autoPlayNext",
+            "restoreQueueOnLaunch",
+            "label",
+            "id",
+        ] {
+            if let Some(field) = v.get(key) {
+                out[key] = match field {
+                    Value::Number(n)
+                        if n.as_i64()
+                            .is_some_and(|v| v.unsigned_abs() <= MAX_SAFE_INTEGER) =>
+                    {
+                        field.clone()
+                    }
+                    Value::String(_) | Value::Bool(_) => field.clone(),
+                    _ => Value::Null,
+                };
             }
         }
-        self.dirty = true;
+        if v["videoId"].is_string() {
+            out["videoId"] = json!(tile_id(&v["videoId"]).unwrap_or_default());
+            out["partId"] = json!(id(&v["partId"]));
+        }
+        out
     }
+}
+pub(super) fn rows(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
 }

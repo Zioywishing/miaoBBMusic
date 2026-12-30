@@ -97,12 +97,7 @@ final class ExtensionWindows {
         }
     }
 
-    float[] separate(float[] stereo, int rate, long startUs, CancellationSignal cancel)
-            throws Exception {
-        return separate(stereo, rate, startUs, cancel, false, null);
-    }
-
-    /** Two planes, each interleaved stereo. Never change the v1 single-output request. */
+    /** One window request layout. The negotiated plane count only sizes the output. */
     float[] separate(float[] stereo, int rate, long startUs, CancellationSignal cancel,
                      boolean dualStems, float[] parameters) throws Exception {
         cancel.throwIfCanceled();
@@ -118,7 +113,7 @@ final class ExtensionWindows {
             Wire.requireFinite(stereo);
             int bytes = stereo.length * Float.BYTES;
             int outputs = dualStems ? 2 : 1;
-            if (dualStems && stream != cancel) {
+            if (stream != cancel) {
                 stream = cancel;
                 epoch++;
             }
@@ -141,11 +136,9 @@ final class ExtensionWindows {
                         data.writeLong(startUs);
                         input.writeToParcel(data, 0);
                         output.writeToParcel(data, 0);
-                        if (dualStems) {
-                            data.writeLong(epoch);
-                            data.writeLong(deadline);
-                            Wire.writeParameters(data, parameters == null ? new float[0] : parameters);
-                        }
+                        data.writeLong(epoch);
+                        data.writeLong(deadline);
+                        Wire.writeParameters(data, parameters);
                     }, cancel, deadline);
                     if (!published) return new float[0];
                     float[] voice = new float[stereo.length * outputs];
@@ -162,12 +155,6 @@ final class ExtensionWindows {
         }
     }
 
-    private static void header(Parcel data, long id) {
-        data.writeInt(Wire.VOCAL_WINDOW);
-        data.writeInt(Wire.WINDOW_VERSION);
-        data.writeLong(id);
-    }
-
     private boolean request(int code, Consumer<Parcel> body, CancellationSignal cancel, long deadline)
             throws Exception {
         Call call = new Call(serial.incrementAndGet());
@@ -176,7 +163,7 @@ final class ExtensionWindows {
         try {
             remaining(cancel, deadline);
             sender.send(code, data -> {
-                header(data, call.id);
+                data.writeLong(call.id);
                 if (body != null) body.accept(data);
             });
             sent = true;
@@ -196,7 +183,7 @@ final class ExtensionWindows {
         } finally {
             if (active.compareAndSet(call, null) && sent && !closed) {
                 try {
-                    sender.send(Wire.WINDOW_CANCEL, data -> header(data, call.id));
+                    sender.send(Wire.WINDOW_CANCEL, data -> data.writeLong(call.id));
                 } catch (RemoteException | RuntimeException ignored) {
                     // Local invalidation is final even if the peer has died.
                 }

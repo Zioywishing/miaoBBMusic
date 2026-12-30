@@ -2,6 +2,8 @@ package com.miaobili.lim.imeprobe;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.UiAutomation;
+import android.provider.Settings;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -21,6 +23,7 @@ public final class ImeProbe extends Instrumentation {
     private EditText editor;
     private InputConnection ic;
     private int checks;
+    private Integer restoreRotation;
     private volatile Throwable failure;
 
     @Override public void onCreate(Bundle arguments) {
@@ -98,12 +101,25 @@ public final class ImeProbe extends Instrumentation {
     private void rotate(boolean portrait) {
         ui(() -> activity.setRequestedOrientation(portrait
                 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
-        long until = SystemClock.uptimeMillis() + 4000;
+        // Some tablets ignore an app orientation request when rotation is
+        // locked. Drive the actual display with the test runner in that case.
+        long until = SystemClock.uptimeMillis() + 6000;
+        boolean forced = false;
         while (SystemClock.uptimeMillis() < until) {
             settle();
             boolean[] ok = new boolean[1];
             ui(() -> ok[0] = (root().getHeight() > root().getWidth()) == portrait);
             if (ok[0]) break;
+            if (!forced && SystemClock.uptimeMillis() > until - 4500) {
+                if (restoreRotation == null) {
+                    android.content.ContentResolver resolver = activity.getContentResolver();
+                    restoreRotation = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1) == 1
+                            ? UiAutomation.ROTATION_UNFREEZE
+                            : Settings.System.getInt(resolver, Settings.System.USER_ROTATION, 0);
+                }
+                getUiAutomation().setRotation(portrait ? UiAutomation.ROTATION_FREEZE_0 : UiAutomation.ROTATION_FREEZE_90);
+                forced = true;
+            }
         }
         ui(() -> {
             check((root().getHeight() > root().getWidth()) == portrait, "orientation");
@@ -171,7 +187,10 @@ public final class ImeProbe extends Instrumentation {
         settle();
         ui(() -> {
             check(root().getWidth() > root().getHeight(), "landscape tablet required");
-            tap(root().getWidth() * 0.48f, 27f * activity.getResources().getDisplayMetrics().density);
+            // Search is the last button on the centred, vertical tablet rail.
+            float dp = activity.getResources().getDisplayMetrics().density;
+            float margin = root().getWidth() < 1280 * dp ? 24f : 32f;
+            tap((margin + 30f) * dp, root().getHeight() / 2f + 124f * dp);
         });
         settle();
         ui(() -> {
@@ -260,6 +279,7 @@ public final class ImeProbe extends Instrumentation {
     }
 
     private void releaseWindow() {
+        if (restoreRotation != null) getUiAutomation().setRotation(restoreRotation);
         if (activity != null) runOnMainSync(() -> activity.getWindow().clearFlags(
                 android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
     }

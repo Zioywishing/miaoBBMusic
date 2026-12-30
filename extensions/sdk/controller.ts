@@ -1,5 +1,5 @@
 /**
- * MBX controller API v2. Export a synchronous default function taking
+ * MBX controller API v3. Export a synchronous default function taking
  * PluginContext from main.ts. The MBX packer bundles the function into main.js.
  *
  * The controller lives for the enabled package revision, independently of
@@ -22,6 +22,8 @@ export interface QueueEntry {
 }
 
 export interface QueueSnapshot {
+  /** Opaque decimal string. Keep it with the displayed rows, never convert to Number. */
+  readonly revision: string;
   readonly items: readonly QueueEntry[];
   /** -1 when no item is selected. */
   readonly currentIndex: number;
@@ -73,7 +75,7 @@ export interface PlayerSnapshot {
 /** Read-only capabilities reported by the host on its last device update. */
 export interface DeviceSnapshot {
   readonly platform: string;
-  readonly hostApi: number;
+  readonly hostApi: 3;
   readonly features: readonly string[];
   readonly frameProcessing: boolean;
   readonly abis: readonly string[];
@@ -225,8 +227,9 @@ export interface PlayerController {
   setAudioQuality(id: number, epoch: number): boolean;
   next(epoch: number): boolean;
   previous(epoch: number): boolean;
-  /** Zero-based index in the latest queue snapshot. */
-  select(index: number, epoch: number): boolean;
+  /** Use the zero-based index, playback epoch and queue revision from the same snapshot.
+   * A queue edit invalidates the selection even if the original order is restored. */
+  select(index: number, epoch: number, revision: string): boolean;
 }
 
 export interface PluginContext {
@@ -240,7 +243,7 @@ export interface PluginContext {
     broadcast(topic: string, value: Json): boolean;
   };
   readonly host: {
-    api(): number;
+    api(): 3;
     supports(feature: string): boolean;
     stats(): RuntimeStats;
   };

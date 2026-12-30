@@ -5,34 +5,124 @@ use crate::model::*;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::bindings::Program;
+mod controller;
+use controller::{BATCH, decide, project};
+pub(crate) use controller::{Controller, Decision};
 mod account;
 mod activity;
 mod favorites;
+mod picker;
 mod preferences;
+mod selection;
+pub(crate) use activity::download_row;
+pub(crate) use favorites::cloud_edit_buttons;
+pub(crate) use picker::Picker;
 #[cfg(test)]
 mod tests;
 
-pub async fn load(host: &Host, route: &Route) -> Result<Page> {
+pub(crate) async fn load(host: &Host, route: &Route, ctl: &Controller) -> Result<Page> {
     let params = &route.params;
     match route.name {
-        "favorites" => favorites::load(host, params).await,
-        "me" => activity::recent(host).await,
-        "history" => activity::history(host, params).await,
-        "later" => activity::later(host, params).await,
-        "messages" => activity::messages(host, params).await,
-        "downloads" => activity::downloads(host, params).await,
-        "settings" => preferences::load(host, params).await,
-        "plugins" | "plugin" => Ok(page("插件管理")),
-        "login" => account::load(host).await,
-        _ => Err("找不到这个页面".into()),
+        "settings" => return preferences::load(host, params, ctl).await,
+        "plugins" | "plugin" => return Ok(page("插件管理")),
+        "login" => return account::load(host, ctl).await,
+        _ => {}
     }
+    let mut event =
+        json!({"op":"request","name":route.name,"p":controller::params(params),"status":null});
+    let mut plan: Value = ctl.decide(event.clone()).await?;
+    let mut core = Value::Null;
+    if plan["kind"] == "snapshot" {
+        core = snapshot(host).await?;
+        event["status"] = json!(s(&core["auth"]["status"]));
+        plan = ctl.decide(event).await?;
+    }
+    let access = plan["access"].clone();
+    let mut result = match s(&plan["kind"]) {
+        "gate" => {
+            let mut p = match route.name {
+                "favorites" => favorites::header(params),
+                "history" => activity::history_header(true),
+                "later" => page("稍后再看"),
+                _ => page("消息"),
+            };
+            p.extra = json!({"auth":core["auth"],"authRequired":true});
+            p.blocks.push(Block::Empty("登录 B 站后即可查看。".into()));
+            p.blocks.push(Block::Buttons(vec![
+                Button::new("扫码登录", go("login", Value::Null)).active(true),
+            ]));
+            Ok(p)
+        }
+        "messages" => activity::messages(host, params, core).await,
+        "local" | "folders" | "timeline" | "followed" => {
+            favorites::load(host, params, ctl, plan, core).await
+        }
+        "me" | "history" | "cursor" | "search" | "later" | "downloads" => {
+            activity::load(host, params, ctl, plan).await
+        }
+        _ => Err("找不到这个页面".into()),
+    }?;
+    if result.extra.is_object() {
+        result.extra["_access"] = access;
+    }
+    Ok(result)
 }
 
-pub async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
+pub(crate) fn local_view(
+    vm: &Program,
+    from: &Route,
+    to: &Route,
+    current: &Page,
+) -> Result<Option<(Page, bool)>> {
+    let data = &current.extra;
+    let guard: Value = decide(
+        vm,
+        json!({"op":"local","name":to.name,"from":controller::params(&from.params),
+        "to":controller::params(&to.params),"items":data["items"].is_array(),"days":!list(&data["days"]).is_empty(),"tree":data["favorites"].is_object()}),
+    )?;
+    if guard["apply"] != true {
+        return Ok(None);
+    }
+    let plan = &guard;
+    let page = match s(&plan["kind"]) {
+        "local" | "timeline" => favorites::present(vm, &to.params, plan, data.clone())?,
+        "history" | "later" | "downloads" => {
+            let mut columns = data.clone();
+            // Compact snapshots may retain titles only in the original rows.
+            // Join them before filtering so subsequent switches also have them.
+            if let Some(items) = columns["items"].as_array_mut() {
+                let titles = current.blocks.iter().filter_map(|b| match b {
+                    Block::Row { title, .. } => Some(title),
+                    _ => None,
+                });
+                for (item, title) in items
+                    .iter_mut()
+                    .filter(|item| item["_library"]["visible"] != false)
+                    .zip(titles)
+                {
+                    if item["title"].is_null() {
+                        item["title"] = json!(title);
+                    }
+                }
+            }
+            activity::present(vm, &to.params, plan, columns)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((page, guard["reset"] == true)))
+}
+
+pub(crate) async fn run(
+    host: &Host,
+    method: &str,
+    payload: Value,
+    ctl: &Controller,
+) -> Result<String> {
     match method {
         "history.articleNotice" => return Ok("专栏暂不支持在应用内直接播放，可在网页端阅读".into()),
-        "favorite.applySelection" => return favorites::apply_selection(host, payload).await,
-        "cloudFavorites.importLocal" => return favorites::import_local(host, payload).await,
+        "favorite.applySelection" => return selection::apply_selection(host, payload, ctl).await,
+        "cloudFavorites.importLocal" => return selection::import_local(host, payload, ctl).await,
         "blocklist.addUp" if number(&payload["mid"]) == 0 => {
             return Err("请输入有效的 UP 主 UID".into());
         }
@@ -40,7 +130,7 @@ pub async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
             regex::Regex::new(s(&payload["pattern"])).map_err(|_| "请输入有效的正则表达式")?;
         }
         "auth.startQrLogin" | "auth.pollQrLogin" | "auth.logout" => {
-            return account::change(host, method).await;
+            return account::change(host, method, &payload, ctl).await;
         }
         "library.importJson" | "library.exportJson" | "library.exportM3u8" => {
             return preferences::backup(host, method, payload).await;
@@ -93,6 +183,17 @@ pub async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
         _ => "已更新",
     };
     Ok(message.into())
+}
+
+pub(crate) fn access(vm: &Program, route: &Route, status: &str) -> Result<Value> {
+    let p = project(
+        &route.params,
+        &["tab", "readOnly", "subscribed", "folderId"],
+    );
+    decide(
+        vm,
+        json!({"op":"access","name":route.name,"p":p,"status":status}),
+    )
 }
 
 fn page(title: impl Into<String>) -> Page {
@@ -224,25 +325,33 @@ async fn snapshot(host: &Host) -> Result<Value> {
     call(host, "app.getCoreSnapshot", json!({})).await
 }
 
-fn login_required(page: &mut Page, auth: &Value) -> bool {
-    if auth["status"] == "authenticated" {
-        return false;
+fn next_page(
+    vm: &Program,
+    page: &mut Page,
+    name: &'static str,
+    params: &Value,
+    data: &Value,
+    kind: &str,
+) -> Result<()> {
+    let keys = ["max", "viewAt", "cursorBusiness"];
+    let changed = keys.iter().any(|&k| params[k] != data[k]);
+    let next: Option<String> = decide(
+        vm,
+        json!({"op":"next","p":project(params,&["page"]),"more":data["hasMore"]==true,"changed":changed,"kind":kind}),
+    )?;
+    if let Some(value) = next {
+        let mut route = params.clone();
+        if value == "cursor" {
+            for key in keys {
+                route[key] = data[key].clone();
+            }
+            more_page(page, "更早的记录", name, route);
+        } else {
+            route["page"] = json!(value.parse::<u64>().map_err(|_| "无效页码")?);
+            more_page(page, "下一页", name, route);
+        }
     }
-    page.extra = json!({"auth":auth,"authRequired":true});
-    page.blocks
-        .push(Block::Empty("登录 B 站后即可查看。".into()));
-    page.blocks.push(Block::Buttons(vec![
-        Button::new("扫码登录", go("login", Value::Null)).active(true),
-    ]));
-    true
-}
-
-fn next_page(page: &mut Page, name: &'static str, params: &Value, more: bool) {
-    if more {
-        let mut next = params.clone();
-        next["page"] = json!(number(&params["page"]).max(1).saturating_add(1));
-        more_page(page, "下一页", name, next);
-    }
+    Ok(())
 }
 
 fn more_page(page: &mut Page, label: &str, name: &'static str, params: Value) {

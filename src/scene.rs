@@ -199,10 +199,29 @@ pub struct ImageRef {
 
 #[derive(Clone)]
 pub struct Target {
-    pub node: NodeId,
-    pub action: Action,
+    /// A generational LIM node is the binding id, valid only in this view.
+    pub binding_id: NodeId,
+    pub view_generation: u64,
+    pub item_key: u64,
     pub rect: Rect,
     pub slider: Option<Slider>,
+}
+
+impl Target {
+    pub fn same_binding(&self, other: &Target) -> bool {
+        self.view_generation == other.view_generation
+            && self.binding_id == other.binding_id
+            && self.item_key == other.item_key
+    }
+}
+
+fn item_key(action: &Action) -> u64 {
+    // Private to this process. No route payload, URL or label crosses the
+    // pointer boundary, even when the bound item is an entire nested menu.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    action.hash(&mut hash);
+    hash.finish()
 }
 
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
@@ -261,6 +280,8 @@ pub struct Scene {
     pub search_chrome_shift: Slot<sk::Matrix>,
     pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
+    pub(crate) search_controls: crate::search_ui::ControlCache,
+    pub(crate) feed_controls: crate::tiles::FeedCache,
     pub mini_shift: Slot<sk::Matrix>,
     pub switches: crate::components::SwitchBank,
     pub disclosures: crate::components::DisclosureBank,
@@ -305,7 +326,8 @@ pub struct Scene {
     pub show_field: bool,
     pub script: Script,
     pub root: NodeId,
-    pub layers: Vec<NodeId>,
+    pub layers: HashMap<NodeId, Vec<NodeId>>,
+    pub view_generation: u64,
     pub actions: HashMap<NodeId, Action>,
     pub context_actions: HashMap<NodeId, Action>,
     pub order: Vec<NodeId>,
@@ -434,6 +456,8 @@ impl Scene {
             search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_alpha: engine.create_slot(1.),
             search_rect: None,
+            search_controls: Default::default(),
+            feed_controls: Default::default(),
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             switches: Default::default(),
             disclosures: Default::default(),
@@ -474,12 +498,13 @@ impl Scene {
             root,
             script: Script::new_at(clock_origin)?,
             fonts,
-            layers: vec![],
+            layers: HashMap::new(),
             images: vec![],
             cover_slots: vec![],
             cover_tweens: vec![],
             order: vec![],
             live_anchors: [None; 2],
+            view_generation: 0,
             actions: HashMap::new(),
             context_actions: HashMap::new(),
             lanes: HashMap::new(),
@@ -531,7 +556,7 @@ impl Scene {
                 ..Default::default()
             },
         );
-        self.layers.push(node);
+        self.layers.entry(parent).or_default().push(node);
         node
     }
 
@@ -901,10 +926,14 @@ impl Scene {
         self.poster_node = None;
         self.composite_node = None;
         *self.poster_draw.borrow_mut() = None;
-        self.router.on_nodes_removed(&self.layers);
         self.field = None;
-        for id in self.layers.drain(..) {
-            engine.remove_node(id)?;
+        // The Signals parent and all its siblings are owned by the VM.
+        // Remove just the roots registered at each native attachment.
+        for (_, children) in self.layers.drain() {
+            self.router.on_nodes_removed(&children);
+            for id in children.into_iter().rev() {
+                engine.remove_node(id)?;
+            }
         }
         self.cover_tweens.clear();
         for (_, slot) in self.cover_slots.drain(..) {
@@ -1252,10 +1281,26 @@ impl Scene {
             .ok()
     }
 
+    #[cfg(test)]
+    pub fn action_at(&mut self, engine: &mut UiEngine, x: f32, y: f32) -> Option<Action> {
+        let binding = self.hit(engine, x, y)?;
+        self.bound(&binding).cloned()
+    }
+
+    pub fn bound(&self, target: &Target) -> Option<&Action> {
+        if self.view_generation != target.view_generation {
+            return None;
+        }
+        self.actions
+            .get(&target.binding_id)
+            .filter(|a| item_key(a) == target.item_key)
+    }
+
     pub fn target(&mut self, engine: &mut UiEngine, id: NodeId) -> Option<Target> {
         Some(Target {
-            node: id,
-            action: self.actions.get(&id)?.clone(),
+            binding_id: id,
+            view_generation: self.view_generation,
+            item_key: item_key(self.actions.get(&id)?),
             rect: self.bounds(engine, id)?,
             slider: self.sliders.get(&id).cloned(),
         })

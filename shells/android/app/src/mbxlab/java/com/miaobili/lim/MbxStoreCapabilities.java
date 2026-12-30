@@ -11,7 +11,7 @@ import java.util.Set;
 /** One source of truth for install-time negotiation and the controller snapshot.
  * Capabilities describe host contracts, never a guarantee about vendor drivers. */
 final class MbxStoreCapabilities {
-    static final int API = 2;
+    static final int API = 3;
     static final String FRAMES = "video.frames";
 
     static boolean frames() {

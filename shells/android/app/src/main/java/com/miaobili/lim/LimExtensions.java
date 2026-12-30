@@ -288,7 +288,7 @@ final class LimExtensions implements AutoCloseable {
             activity.extensionsChanged();
         });
         store = (MbxApplication) activity.getApplicationContext();
-        prefs = activity.getSharedPreferences("mbx_session_v2", Context.MODE_PRIVATE);
+        prefs = activity.getSharedPreferences("mbx_session_v3", Context.MODE_PRIVATE);
         try {
             JSONArray ids = new JSONArray(prefs.getString("order", "[]"));
             for (int i = 0; i < ids.length(); i++) {
@@ -646,11 +646,6 @@ final class LimExtensions implements AutoCloseable {
         }
         if (method.equals("enable")) {
             if (loading || picking || preview != null) return "请先完成当前插件操作";
-            if (item.effect && args.has("initial") && !prefs.contains("last." + item.entry.id)) {
-                float[] initial = item.entry.patch(item.values, args.getJSONObject("initial"));
-                System.arraycopy(initial, 0, item.values, 0, initial.length);
-                item.save();
-            }
             item.enable(true);
             return item.enabled || item.transfer != null ? "" : item.error;
         }

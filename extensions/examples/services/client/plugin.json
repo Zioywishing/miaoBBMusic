@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "id": "dev.miaobili.meter",
   "name": "检查信号分析服务",
   "version": "2.0.0",

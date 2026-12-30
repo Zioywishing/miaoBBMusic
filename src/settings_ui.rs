@@ -1,7 +1,9 @@
 //! Account and preferences inside the shell's PageFrame.
 //! Dimensions here include borders. The caller owns the scroll offset and page padding.
+use crate::bindings::view::Destination;
 use crate::model::{Action, Block, Button, Page, Route};
 use crate::ui::{Palette, Ui};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use skia_safe::{
     Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
@@ -14,7 +16,6 @@ const BODY: f32 = 14.0;
 const META: f32 = 13.0;
 const MICRO: f32 = 12.0;
 const HINT_LINE: f32 = 17.390625; // 12px at 1.45
-const ACCORDION: f32 = rem(3.35);
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 44.0;
 const SPINNER_WIDTH: f32 = 16.0 + rem(0.45);
@@ -389,33 +390,6 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
     }
 }
 
-fn trigger(ui: &mut Ui<'_>, r: Rect, label: &str, key: &str, open: bool) {
-    let weight = if ui.route.name == "settings" {
-        450
-    } else {
-        500
-    };
-    line(
-        ui,
-        label,
-        area(r.left, r.top, r.width() - 26.0, r.height()),
-        BODY,
-        weight,
-        ui.p.ink,
-        TextAlign::Left,
-    );
-    line(
-        ui,
-        if open { "−" } else { "+" },
-        area(r.right - 16.0, r.top, 16.0, r.height()),
-        16.0,
-        500,
-        ui.p.muted,
-        TextAlign::Right,
-    );
-    hit(ui, r, params(json!({(key):!open})));
-}
-
 fn text_field(ui: &mut Ui<'_>, r: Rect, value: &str, placeholder: &str, size: f32, action: Action) {
     let (label, color) = if value.is_empty() {
         (placeholder, ui.p.tertiary)
@@ -436,17 +410,6 @@ fn text_field(ui: &mut Ui<'_>, r: Rect, value: &str, placeholder: &str, size: f3
     hit(ui, r, action);
 }
 
-pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    if ui.route.name == "login" {
-        return login(ui, page, x, y, w);
-    }
-    if ui.route.name != "settings" {
-        return 0.;
-    }
-    let top = if compact(ui) { 4.0 } else { 12.0 };
-    top + settings(ui, page, x, y + top, w) + 24.0
-}
-
 // LoginPageView.vue. An expired ticket can remain in the previous page
 // snapshot while the host dispatches its replacement.
 fn login_qr(page: &Page) -> Option<&Block> {
@@ -458,17 +421,26 @@ fn login_qr(page: &Page) -> Option<&Block> {
         .find(|b| matches!(b, Block::Qr(url) if !url.is_empty()))
 }
 
-fn is_signed_in_account(ui: &Ui<'_>, page: &Page) -> bool {
-    let page_auth = &page.extra["auth"];
-    let renewing = matches!(s(&page_auth["status"]), "waiting" | "expired" | "anonymous")
-        || login_qr(page).is_some()
-        || ui.settings["sessionExpired"] == true;
-    let auth = if page_auth.is_object() {
-        page_auth
-    } else {
-        ui.auth
-    };
-    !renewing && auth["status"] == "authenticated"
+#[derive(Deserialize)]
+struct LoginLink {
+    dest: Destination,
+    label: String,
+    tab: Option<String>,
+}
+#[derive(Deserialize)]
+struct Login {
+    signed: bool,
+    poll: bool,
+    requesting: bool,
+    busy: bool,
+    label: String,
+    later: String,
+    dest: Destination,
+    links: Vec<LoginLink>,
+}
+
+fn controller_error(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    unavailable_retry(ui, "控件加载失败，请重试。", x, y, w, true)
 }
 
 fn logout_action(page: &Page) -> Action {
@@ -480,7 +452,14 @@ fn logout_action(page: &Page) -> Action {
     })
 }
 
-fn signed_in_account(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+fn signed_in_account(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    shortcuts: &[LoginLink],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
     let auth = if page.extra["auth"].is_object() {
         &page.extra["auth"]
     } else {
@@ -573,21 +552,18 @@ fn signed_in_account(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f3
     }
     top += profile_h + 16.0;
 
-    // Quick links group matching library/account.rs signed_in().
-    let shortcuts: &[(&str, &str, Route)] = &[
-        ("favorites", "我的收藏", Route::root("favorites")),
-        (
-            "history",
-            "云端历史",
-            Route::new("history", json!({"tab":"cloud"})),
-        ),
-        ("later", "稍后再看", Route::root("later")),
-        ("messages", "我的消息", Route::root("messages")),
-    ];
     let group_h = shortcuts.len() as f32 * 56.0;
     let group_r = area(left, top, width, group_h);
     fill(ui, group_r, 20.0, ui.p.surface, Some(ui.p.line));
-    for (idx, (icon_name, label, route)) in shortcuts.iter().enumerate() {
+    for (idx, link) in shortcuts.iter().enumerate() {
+        let label = &link.label;
+        let icon_name = link.dest.0;
+        let route = Route::new(
+            link.dest.0,
+            link.tab
+                .as_ref()
+                .map_or(Value::Null, |tab| json!({"tab":tab})),
+        );
         let ry = top + idx as f32 * 56.0;
         if idx > 0 {
             divider(ui, left + 16.0, ry, width - 32.0);
@@ -613,7 +589,7 @@ fn signed_in_account(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f3
             18.0,
             ui.p.muted,
         );
-        hit(ui, row_r, Action::Go(route.clone()));
+        hit(ui, row_r, Action::Go(route));
     }
     top += group_h + pad;
 
@@ -638,14 +614,22 @@ fn signed_in_account(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f3
     (top + cta_h + 24.0) - y
 }
 
-fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    if is_signed_in_account(ui, page) {
-        return signed_in_account(ui, page, x, y, w);
-    }
+pub(crate) fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let qr = login_qr(page);
-    let expired = page.extra["auth"]["status"] == "expired";
-    let requesting =
-        qr.is_none() && (ui.pending || (ui.loading && ui.auth["status"] != "authenticated"));
+    let auth = if page.extra["auth"].is_object() {
+        &page.extra["auth"]
+    } else {
+        ui.auth
+    };
+    let Ok(plan)=ui.scene.script.program().preferences::<Login>(&json!({
+        "type":"login","status":s(&auth["status"]),"sessionExpired":ui.settings["sessionExpired"]==true,
+        "hasQr":qr.is_some(),"authenticated":ui.auth["status"]=="authenticated",
+        "loading":ui.loading,"pending":ui.pending,
+    })) else { return controller_error(ui,x,y,w); };
+    if plan.signed {
+        return signed_in_account(ui, page, &plan.links, x, y, w);
+    }
+    let requesting = plan.requesting;
     let width = w.min(384.0);
     let inner = width - if compact(ui) { 42.0 } else { 58.0 };
     let center = x + w * 0.5;
@@ -734,37 +718,31 @@ fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         );
         error.draw(ui, center - error.w * 0.5, top + frame_bottom + 8.0);
     }
-    let action = if qr.is_some() {
+
+    let action = if plan.poll {
         "auth.pollQrLogin"
     } else {
         "auth.startQrLogin"
     };
-    let label = if expired {
-        "重新获取二维码"
-    } else if qr.is_some() {
-        "刷新状态"
-    } else {
-        "获取二维码"
-    };
-    let tone = if qr.is_some() {
+    let tone = if plan.poll {
         Tone::Normal
     } else {
         Tone::Primary
     };
     busy_button(
         ui,
-        label,
+        &plan.label,
         area(center - 76.0, top + actions_top, 152.0, cta_h),
         tone,
         command(page, action).unwrap_or_else(|| Action::Run(action, json!({}))),
-        requesting || ui.pending,
+        plan.busy,
     );
     button(
         ui,
-        "稍后登录",
+        &plan.later,
         area(center - 39.6, top + actions_top + cta_h + 24.0, 79.2, cta_h),
         Tone::Link,
-        Action::Replace(Route::root("search")),
+        Action::Replace(Route::root(plan.dest.0)),
     );
     section
 }
@@ -788,253 +766,82 @@ fn qr_icon(ui: &mut Ui<'_>, x: f32, y: f32) {
     });
 }
 
-// SettingsPageView.vue. Keep these groups in document order even while an
-// optional host query is pending or the "comment badges" switch is disabled.
-type Options = &'static [(&'static str, &'static str)];
-const THEMES: Options = &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
-const GLASS: Options = &[
-    ("auto", "自动"),
-    ("liquid", "液态玻璃 · 质量"),
-    ("liquidPerformance", "液态玻璃 · 性能"),
-    ("blur", "高斯模糊"),
-    ("tint", "半透明底色"),
-];
-const VIDEO: Options = &[
-    ("highest", "最高画质"),
-    ("1080p60", "1080P60"),
-    ("1080p+", "1080P 高码率"),
-    ("1080p", "1080P"),
-    ("720p", "720P"),
-    ("480p", "480P"),
-];
-const AUDIO: Options = &[
-    ("auto", "自动最高"),
-    ("flac", "Hi-Res 无损"),
-    ("high", "高品质"),
-    ("standard", "标准"),
-];
-type IntOptions = &'static [(u64, &'static str)];
-const LIVE_QUALITY: IntOptions = &[
-    (0, "自动"),
-    (80, "流畅"),
-    (150, "高清"),
-    (250, "超清"),
-    (400, "蓝光"),
-    (10000, "原画"),
-    (20000, "4K"),
-];
+// Both the library command list and the native control use these bindings.
 
-#[derive(Clone, Copy)]
-enum Control {
-    Account,
-    Segments(&'static str, Options),
-    Toggle(&'static str),
-    Select(&'static str, Options),
-    SelectInt(&'static str, IntOptions),
-    Accordion(&'static str),
-    Link(&'static str, &'static str),
-    Backup,
-    Cache,
+#[derive(Deserialize)]
+pub(crate) struct OptionItem {
+    label: String,
+    active: bool,
+    patch: Value,
 }
 
-type Setting = (&'static str, &'static str, Control);
-use Control::*;
-
-const ACCOUNT: &[Setting] = &[
-    ("账号", "", Account),
-    ("外观", "", Segments("themeMode", THEMES)),
-    (
-        "材质",
-        "质量版以全分辨率渲染，性能版降低模糊层采样精度",
-        Select("glassMode", GLASS),
-    ),
-    ("快捷键说明", "", Accordion("shortcutsOpen")),
-];
-
-const CONTENT: &[Setting] = &[
-    (
-        "首页分类栏",
-        "在首页顶部显示分区切换",
-        Toggle("showHomeCategories"),
-    ),
-    (
-        "搜索历史",
-        "打开搜索时列出最近的搜索记录",
-        Toggle("showSearchHistory"),
-    ),
-    (
-        "热门搜索",
-        "在历史记录下方显示热门词",
-        Toggle("showSearchDiscovery"),
-    ),
-    (
-        "显示评论区",
-        "在播放页下方展示评论与回复",
-        Toggle("showComments"),
-    ),
-    (
-        "评论等级与属地",
-        "在评论中显示用户等级与 IP 属地",
-        Toggle("showCommentBadges"),
-    ),
-    (
-        "显示相关推荐",
-        "在播放页展示相关视频推荐",
-        Toggle("showRelated"),
-    ),
-    (
-        "视频章节分段",
-        "在带章节的长视频上显示进度条刻度与章节目录",
-        Toggle("showVideoChapters"),
-    ),
-    ("屏蔽管理", "", Accordion("blocklistOpen")),
-];
-
-const PLAYBACK: &[Setting] = &[
-    (
-        "Wi-Fi 默认画质",
-        "Wi-Fi 或宽带下自动匹配不高于此档位的清晰度（最高画质封顶 4K）",
-        Select("preferredVideoQualityWifi", VIDEO),
-    ),
-    (
-        "流量默认画质",
-        "移动数据及按流量计费网络下自动匹配不高于此档位的清晰度",
-        Select("preferredVideoQualityCellular", VIDEO),
-    ),
-    (
-        "首选音质",
-        "支持设备将优先匹配 Hi-Res 无损 FLAC 音轨",
-        Select("preferredAudioQuality", AUDIO),
-    ),
-    (
-        "默认直播画质",
-        "进入直播间时自动匹配不高于此档位的清晰度",
-        SelectInt("preferredLiveQuality", LIVE_QUALITY),
-    ),
-    (
-        "本地播放队列",
-        "启用会话内播放队列与加入队列入口；关闭后仅按当前视频的分 P、合集或推荐播放",
-        Toggle("enablePlayQueue"),
-    ),
-    (
-        "启动时恢复上次播放队列",
-        "仅恢复列表与位置，不会自动播放声音；关闭后立即清除本地记录",
-        Toggle("restoreQueueOnLaunch"),
-    ),
-    (
-        "弹幕显示",
-        "在视频画面上显示弹幕及快捷开关",
-        Toggle("showDanmaku"),
-    ),
-    (
-        "视频字幕",
-        "在视频画面上显示字幕浮层与字幕列表",
-        Toggle("showSubtitles"),
-    ),
-    (
-        "自动连播",
-        "当前视频结束后自动播放下一个",
-        Toggle("autoPlayNext"),
-    ),
-    (
-        "后台迷你播放条",
-        "离开播放页时在底部保持迷你播放条",
-        Toggle("enableMiniPlayer"),
-    ),
-    (
-        "播放器触控手势",
-        "触屏观影时支持横滑调进度，全屏支持左滑亮度与右滑音量，不影响桌面鼠标与边缘返回",
-        Toggle("enablePlayerGestures"),
-    ),
-    (
-        "旋转屏幕自动全屏",
-        "横屏视频随手机旋转自动切换全屏，竖屏视频保持竖屏",
-        Toggle("autoRotateFullscreen"),
-    ),
-    (
-        "断点续播",
-        "打开已看视频时自动从上次播放位置继续",
-        Toggle("resumePlayback"),
-    ),
-    (
-        "显示续播提示",
-        "自动续播后在播放器底部显示提示和从头播放按钮",
-        Toggle("showResumePrompt"),
-    ),
-    (
-        "同步 B 站云端播放进度",
-        "已登录时定时向 B 站云端历史同步播放位置",
-        Toggle("syncCloudHistory"),
-    ),
-];
-
-const STORAGE: &[Setting] = &[
-    (
-        "音效与插件",
-        "",
-        Link("plugins", "导入与管理音效、视频及其他插件"),
-    ),
-    ("离线缓存", "", Link("downloads", "管理已缓存视频与音频")),
-    // Give SkParagraph the same optional break before the leading dot as CSS.
-    (
-        "备份与迁移",
-        "备份或合并导入本地收藏夹与片段书签 (.miaobili.json / \u{200b}.miaomusic.json)",
-        Backup,
-    ),
-    ("本地缓存", "", Cache),
-    ("关于与诊断", "", Accordion("diagnosticsOpen")),
-];
-
-fn selected<'a>(settings: &'a Value, key: &str) -> &'a str {
-    let normalize_video = |v: &'a str| if v == "2160p" { "highest" } else { v };
-    if key == "preferredVideoQualityWifi" {
-        if let Some(v) = settings[key].as_str() {
-            return normalize_video(v);
-        }
-        if let Some(legacy) = settings["preferredVideoQuality"]
-            .as_str()
-            .filter(|v| *v != "auto")
-        {
-            return normalize_video(legacy);
-        }
-        return "highest";
-    }
-    if key == "preferredVideoQualityCellular" {
-        return settings[key]
-            .as_str()
-            .map(normalize_video)
-            .unwrap_or("720p");
-    }
-    let fallback = if key == "themeMode" {
-        if settings["followSystem"] == true {
-            "system"
-        } else {
-            "light"
-        }
-    } else {
-        "auto"
-    };
-    field(settings, key, fallback)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupButtons {
+    import_label: String,
+    export_label: String,
+    import_prompt: String,
+    export_prompt: String,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Control {
+    Toggle {
+        key: String,
+        on: bool,
+        patch: Option<Value>,
+    },
+    Select {
+        label: String,
+        items: Vec<OptionItem>,
+    },
+    Backup(BackupButtons),
+    Cache {
+        value: Option<String>,
+        retry: Option<String>,
+        label: String,
+    },
 }
 
-fn setting_on(settings: &Value, key: &str) -> bool {
-    settings[key].as_bool().unwrap_or_else(|| match key {
-        "autoPlayNext" => settings["autoNext"] == true,
-        "showSearchHistory"
-        | "showComments"
-        | "showRelated"
-        | "enableMiniPlayer"
-        | "enablePlayerGestures"
-        | "autoRotateFullscreen"
-        | "resumePlayback"
-        | "syncCloudHistory" => true,
-        _ => false,
-    })
+#[derive(Deserialize)]
+pub(crate) struct Setting {
+    pub(crate) title: String,
+    pub(crate) hint: String,
+    pub(crate) control: Control,
+}
+#[derive(Deserialize)]
+struct Theme {
+    label: String,
+    active: bool,
+    dark: [bool; 2],
+    patch: Value,
+}
+#[derive(Deserialize)]
+struct Appearance {
+    themes: [Theme; 3],
+    title: String,
+    rows: Vec<Setting>,
+}
+#[derive(Deserialize)]
+struct Link {
+    dest: Destination,
+    section: Option<String>,
+    label: String,
+    value: String,
+    pending: bool,
+}
+#[derive(Deserialize)]
+struct Hub {
+    signed: bool,
+    name: String,
+    tip: String,
+    account: Destination,
+    logout: String,
+    groups: Vec<Vec<Link>>,
 }
 
-fn update(key: &str, value: impl Into<Value>) -> Action {
-    let value: Value = value.into();
-    Action::Run("settings.update", json!({(key):value}))
+pub(crate) fn update(patch: &Value) -> Action {
+    Action::Run("settings.update", patch.clone())
 }
 
 fn byte_label(bytes: u64) -> String {
@@ -1045,33 +852,6 @@ fn byte_label(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", bytes as f64 / 1e9)
     }
-}
-
-fn segments(ui: &mut Ui<'_>, r: Rect, key: &'static str, items: Options, value: &str) {
-    let entries: Vec<_> = items
-        .iter()
-        .map(|&(id, label)| {
-            crate::tabs::Entry::new(
-                label,
-                value == id,
-                if ui.pending {
-                    Action::None
-                } else {
-                    update(key, id)
-                },
-            )
-        })
-        .collect();
-    crate::tabs::segmented(
-        ui,
-        key,
-        r.left,
-        r.top,
-        r.width(),
-        r.height(),
-        &entries,
-        META,
-    );
 }
 
 fn select_trigger(ui: &mut Ui<'_>, r: Rect, label: &str) {
@@ -1098,159 +878,107 @@ fn select_trigger(ui: &mut Ui<'_>, r: Rect, label: &str) {
     ui.icon("down", center - 7.0, r.center_y() - 7.0, 14.0, ui.p.muted);
 }
 
-fn select(ui: &mut Ui<'_>, r: Rect, key: &str, items: Options, value: &str, label: &str) {
+impl OptionItem {
+    pub(crate) fn button(&self) -> Button {
+        Button::new(self.label.as_str(), update(&self.patch)).active(self.active)
+    }
+}
+
+impl BackupButtons {
+    pub(crate) fn import(&self) -> Button {
+        Button::new(
+            self.import_label.as_str(),
+            input(
+                &self.import_prompt,
+                "",
+                Action::Run("library.importJson", json!({"path":"$input"})),
+            ),
+        )
+    }
+    pub(crate) fn export(&self) -> Button {
+        Button::new(
+            self.export_label.as_str(),
+            input(
+                &self.export_prompt,
+                "",
+                Action::Run("library.exportJson", json!({"path":"$input"})),
+            ),
+        )
+    }
+}
+
+fn select(ui: &mut Ui<'_>, r: Rect, items: &[OptionItem], label: &str) {
     select_trigger(ui, r, label);
     if !ui.pending {
-        let options = items
-            .iter()
-            .map(|&(id, label)| Button::new(label, update(key, id)).active(id == value))
-            .collect();
+        let options = items.iter().map(OptionItem::button).collect();
         hit(ui, r, Action::Menu(options));
     }
 }
 
-fn select_int(ui: &mut Ui<'_>, r: Rect, key: &str, items: IntOptions, value: u64, label: &str) {
-    select_trigger(ui, r, label);
-    if !ui.pending {
-        let options = items
-            .iter()
-            .map(|&(id, label)| Button::new(label, update(key, id)).active(id == value))
-            .collect();
-        hit(ui, r, Action::Menu(options));
-    }
-}
-
-fn account_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
-    let auth = if page.extra["auth"].is_object() {
-        &page.extra["auth"]
-    } else {
-        ui.auth
-    };
-    let signed_in = auth["status"] == "authenticated";
-    let user = &auth["user"];
-    let name = if signed_in {
-        field(user, "displayName", s(&user["name"]))
-    } else {
-        "未登录"
-    };
-    let (label, tone, action) = if signed_in {
-        ("退出", Tone::Normal, logout_action(page))
-    } else {
-        ("登录", Tone::Primary, Action::Replace(Route::root("login")))
-    };
-    let bw = 26.0 + 2.0 * (1.0 + rem(0.9));
-    let [value, _, btn_r] = crate::components::row(r, [None, Some(8.0), Some(bw)]);
-    line(ui, name, value, META, 400, ui.p.muted, TextAlign::Right);
-    button(ui, label, btn_r, tone, action);
-}
-
-fn cache_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
+fn cache_control(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    r: Rect,
+    value: Option<&str>,
+    retry: Option<&str>,
+    label: &str,
+) {
     let bw = 52.0 + 2.0 * (1.0 + rem(0.9));
     let right = r.right - bw - 8.0;
-    let bytes = page.extra["storage"]["mediaCacheBytes"].as_u64();
-    if let Some(bytes) = bytes {
+
+    if let Some(text) = value {
         line(
             ui,
-            &byte_label(bytes),
+            text,
             area(r.left, r.top, right - r.left, r.height()),
             META,
             400,
             ui.p.muted,
             TextAlign::Right,
         );
-    } else if ui.loading {
-        ui.rect(right - 72.0, r.center_y() - 6.8, 72.0, 13.6, 6.0, ui.p.soft);
-    } else {
+    } else if let Some(retry) = retry {
         button(
             ui,
-            "重新读取",
+            retry,
             area(right - bw, r.top, bw, r.height()),
             Tone::Normal,
             Action::Refresh,
         );
+    } else {
+        ui.rect(right - 72.0, r.center_y() - 6.8, 72.0, 13.6, 6.0, ui.p.soft);
     }
     let action = command(page, "cache.clear")
-        .filter(|_| bytes.is_some())
+        .filter(|_| value.is_some())
         .unwrap_or(Action::None);
     button(
         ui,
-        "清理缓存",
+        label,
         area(r.right - bw, r.top, bw, r.height()),
         Tone::Normal,
         action,
     );
 }
 
-fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect) {
+fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect, buttons: &BackupButtons) {
     let [import_r, _, export_r] = crate::components::row(r, [None, Some(8.0), None]);
-    let import_action = command(page, "library.importJson").unwrap_or_else(|| {
-        input(
-            "输入要合并的 .json 备份文件完整路径",
-            "",
-            Action::Run("library.importJson", json!({"path":"$input"})),
-        )
-    });
-    let export_action = command(page, "library.exportJson").unwrap_or_else(|| {
-        input(
-            "保存到新的 .json 文件，输入完整路径",
-            "",
-            Action::Run("library.exportJson", json!({"path":"$input"})),
-        )
-    });
-    button(ui, "导入备份", import_r, Tone::Normal, import_action);
-    button(ui, "导出备份", export_r, Tone::Normal, export_action);
-}
-
-fn accordion(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    key: &'static str,
-    title: &str,
-    r: Rect,
-    draw: bool,
-) -> f32 {
-    let state = &ui.route.params;
-    let open = state[key].as_bool().unwrap_or_else(|| {
-        key == "diagnosticsOpen" && matches!(s(&state["section"]), "diagnostics" | "about")
-            || key == "diagnosticsOpen" && state["tab"] == "diagnostics"
-            || key == "blocklistOpen" && state["tab"] == "blocklist"
-    });
-    if draw {
-        let mut label = title.to_owned();
-        if key == "blocklistOpen" && page.extra["blocklist"].is_object() {
-            let rules = &page.extra["blocklist"];
-            let n = list(&rules["keywords"]).len() + list(&rules["ups"]).len();
-            label = format!("屏蔽管理 · 共 {n} 条规则");
-        }
-        trigger(ui, r, &label, key, open);
-    }
-    let (x, y, w) = (r.left, r.bottom + 8.0, r.width());
-    if !draw {
-        if !open {
-            return ACCORDION;
-        }
-        let h = match key {
-            "shortcutsOpen" => shortcuts(ui, x, y, w, false),
-            "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, false),
-            "diagnosticsOpen" => diagnostics(ui, page, x, y, w, false) + 4.0,
-            _ => 0.0,
-        };
-        return ACCORDION + 8.0 + h + 16.0;
-    }
-    let mut h = 0.0;
-    crate::components::disclosure(ui, key, open, |ui| {
-        h = match key {
-            "shortcutsOpen" => shortcuts(ui, x, y, w, true),
-            "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, true),
-            "diagnosticsOpen" => diagnostics(ui, page, x, y, w, true) + 4.0,
-            _ => 0.0,
-        };
-    });
-    if !open {
-        ACCORDION
-    } else {
-        ACCORDION + 8.0 + h + 16.0
-    }
+    let import_action =
+        command(page, "library.importJson").unwrap_or_else(|| buttons.import().action);
+    let export_action =
+        command(page, "library.exportJson").unwrap_or_else(|| buttons.export().action);
+    button(
+        ui,
+        &buttons.import_label,
+        import_r,
+        Tone::Normal,
+        import_action,
+    );
+    button(
+        ui,
+        &buttons.export_label,
+        export_r,
+        Tone::Normal,
+        export_action,
+    );
 }
 
 // Both passes use the same intrinsic widths and text layout. The first gives
@@ -1262,98 +990,37 @@ fn setting_rows(
     x: f32,
     y: f32,
     w: f32,
-    nested: bool,
+
     draw: bool,
 ) -> f32 {
-    // The preferences page includes the host snapshot from this load.
-    // The shell's separate snapshot arrives later and can still be stale.
-    let settings = if page.extra["settings"].is_object() {
-        &page.extra["settings"]
-    } else {
-        ui.settings
-    };
-    let inset = if nested {
-        4.0
-    } else if compact(ui) {
-        rem(0.9)
-    } else {
-        16.0
-    };
+    let inset = if compact(ui) { rem(0.9) } else { 16.0 };
     let inner = w - inset * 2.0;
     let mut dy = 0.0;
-    for (i, &(title, hint, control)) in rows.iter().enumerate() {
-        if i > 0 {
-            if draw {
-                let skip = if nested { 0.0 } else { 16.0 };
-                divider(ui, x + skip, y + dy, w - skip);
-            }
-            if nested {
-                dy += 1.0;
-            }
+
+    for (
+        i,
+        Setting {
+            title,
+            hint,
+            control,
+        },
+    ) in rows.iter().enumerate()
+    {
+        if i > 0 && draw {
+            divider(ui, x + 16., y + dy, w - 16.);
         }
         let top = y + dy;
         let left = x + inset;
-        if let Accordion(key) = control {
-            dy += accordion(
-                ui,
-                page,
-                key,
-                title,
-                area(left, top, inner, ACCORDION),
-                draw,
-            );
-            continue;
-        }
-        let mut selection = "";
-        let mut int_selection = 0u64;
         let (cw, ch) = match control {
-            Toggle(_) => (SWITCH_W, SWITCH_H),
-            Segments(key, items) => {
-                // The shell can override the host's saved appearance. Its
-                // active theme drives both the palette and the selected pill.
-                selection = if key == "themeMode" && ui.settings[key].is_string() {
-                    selected(ui.settings, key)
-                } else {
-                    selected(settings, key)
-                };
-                let max_cell = items
-                    .iter()
-                    .map(|&(_, label)| intrinsic(ui, label, META, 600) + 2.0 * (rem(0.65) + 1.0))
-                    .fold(52.0f32, f32::max);
-                let width = (max_cell * items.len() as f32 + 6.0).min(inner);
-                (width, 40.0)
+            Control::Toggle { .. } => (SWITCH_W, SWITCH_H),
+            Control::Select { label, .. } => {
+                (intrinsic(ui, label, META, 500) + SELECT_TRIM, control_h(ui))
             }
-            Select(key, items) => {
-                selection = items
-                    .iter()
-                    .find(|(id, _)| *id == selected(settings, key))
-                    .map_or("请选择", |(_, label)| *label);
-                let width = intrinsic(ui, selection, META, 500) + SELECT_TRIM;
-                (width, control_h(ui))
-            }
-            SelectInt(key, items) => {
-                int_selection = settings[key]
-                    .as_u64()
-                    .or_else(|| settings[key].as_str()?.parse().ok())
-                    .unwrap_or(0);
-                selection = items
-                    .iter()
-                    .find(|(id, _)| *id == int_selection)
-                    .map_or("自动", |(_, label)| *label);
-                let width = intrinsic(ui, selection, META, 500) + SELECT_TRIM;
-                (width, control_h(ui))
-            }
-            Link(_, label) => (
-                intrinsic(ui, label, META, 400) + 2.0 * rem(0.65) + rem(0.3) + rem(0.95)
-                    - rem(0.45),
-                pill_h(ui),
-            ),
-            Backup => (2.0 * (52.0 + 2.0 * (1.0 + rem(0.9))) + 8.0, pill_h(ui)),
-            Account | Cache => (inner - intrinsic(ui, title, BODY, 450) - 16.0, pill_h(ui)),
-            Accordion(_) => unreachable!(),
+            Control::Backup(_) => (2.0 * (52.0 + 2.0 * (1.0 + rem(0.9))) + 8., pill_h(ui)),
+            Control::Cache { .. } => (inner - intrinsic(ui, title, BODY, 450) - 16., pill_h(ui)),
         };
-        let may_wrap = compact(ui) && matches!(control, Segments(..) | Backup);
-        let gap = if may_wrap { rem(0.85) } else { 16.0 };
+        let may_wrap = compact(ui) && matches!(control, Control::Backup(_));
+        let gap = if may_wrap { rem(0.85) } else { 16. };
         let wrap = may_wrap
             && intrinsic(ui, title, BODY, 450).max(intrinsic(ui, hint, MICRO, 400)) + cw + gap
                 > inner;
@@ -1362,10 +1029,8 @@ fn setting_rows(
         } else {
             (inner - cw - gap).max(1.0)
         };
-        let disabled = (matches!(control, Toggle("showCommentBadges"))
-            && !setting_on(settings, "showComments"))
-            || (matches!(control, Toggle("restoreQueueOnLaunch"))
-                && !setting_on(settings, "enablePlayQueue"));
+
+        let disabled = matches!(control, Control::Toggle { patch: None, .. });
         let alpha = if disabled { 0.45 } else { 1.0 };
         let help = (!hint.is_empty()).then(|| {
             Label::new(
@@ -1390,14 +1055,9 @@ fn setting_rows(
             TextRole::Wrap,
         );
         let label_h = title_text.h + help.as_ref().map_or(0.0, |v| rem(0.15) + v.h);
-        let pad = if nested { rem(0.65) } else { 12.0 };
-        let min_h: f32 = if nested {
-            52.0
-        } else if compact(ui) {
-            60.0
-        } else {
-            56.0
-        };
+
+        let pad = 12.;
+        let min_h: f32 = if compact(ui) { 60. } else { 56. };
         let content = if wrap {
             label_h + rem(0.6) + ch
         } else {
@@ -1418,81 +1078,53 @@ fn setting_rows(
         } else {
             area(left + inner - cw, top + (row_h - ch) * 0.5, cw, ch)
         };
+
         match control {
-            Toggle(key) => {
-                let on = setting_on(settings, key);
+            Control::Toggle { key, on, patch } => {
                 crate::components::switch_keyed(
                     ui,
                     &format!("settings.{key}"),
                     rect.left,
                     rect.center_y(),
-                    on,
+                    *on,
                     alpha,
                     true,
                 );
-                if !disabled {
-                    hit(ui, area(x, top, w, row_h), update(key, !on));
+                if let Some(patch) = patch {
+                    hit(ui, area(x, top, w, row_h), update(patch));
                 }
             }
-            Account => account_control(ui, page, rect),
-            Cache => cache_control(ui, page, rect),
-            Backup => backup_control(ui, page, rect),
-            Segments(key, items) => segments(ui, rect, key, items, selection),
-            Select(key, items) => select(ui, rect, key, items, selected(settings, key), selection),
-            SelectInt(key, items) => select_int(ui, rect, key, items, int_selection, selection),
-            Link(name, label) => {
-                let text_w = rect.width() + rem(0.45) - rem(0.95) - rem(0.3) - 2.0 * rem(0.65);
-                let link = area(rect.left, rect.top, rect.width() + rem(0.45), rect.height());
-                line(
-                    ui,
-                    label,
-                    area(link.left + rem(0.65), link.top, text_w + 1.0, link.height()),
-                    META,
-                    400,
-                    ui.p.muted,
-                    TextAlign::Left,
-                );
-                let icon_s = rem(0.95);
-                ui.icon(
-                    "chevron",
-                    link.right - rem(0.65) - icon_s,
-                    link.center_y() - icon_s * 0.5,
-                    icon_s,
-                    ui.p.muted,
-                );
-                let target = if cfg!(target_os = "android") {
-                    area(x, top, w, row_h)
-                } else {
-                    link
-                };
-                hit(ui, target, Action::Go(Route::root(name)));
-            }
-            Accordion(_) => unreachable!(),
+            Control::Cache {
+                value,
+                retry,
+                label,
+            } => cache_control(ui, page, rect, value.as_deref(), retry.as_deref(), label),
+            Control::Backup(buttons) => backup_control(ui, page, rect, buttons),
+            Control::Select { items, label } => select(ui, rect, items, label),
         }
     }
     dy
 }
 
 fn preference_group(ui: &mut Ui<'_>, page: &Page, rows: &[Setting], x: f32, y: f32, w: f32) -> f32 {
-    let h = setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false, false) + 2.;
+    let h = setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false) + 2.;
     card(ui, area(x, y, w, h));
-    setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false, true);
+    setting_rows(ui, page, rows, x + 1., y + 1., w - 2., true);
     h
 }
 
-fn appearance(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let current = selected(ui.settings, "themeMode");
+fn appearance(ui: &mut Ui<'_>, page: &Page, plan: &Appearance, x: f32, y: f32, w: f32) -> f32 {
     let cw = (w - 24.) / 3.;
     let ch = (cw * 1.26).clamp(108., 172.);
     let p = ui.p;
-    for (i, &(id, label)) in THEMES.iter().enumerate() {
+    for (i, item) in plan.themes.iter().enumerate() {
         let left = x + (cw + 12.) * i as f32;
-        let active = id == current;
+        let active = item.active;
         if active {
             ui.border(left - 3., y - 3., cw + 6., ch + 6., 18., p.ink);
         }
         for side in 0..2 {
-            let theme = Palette::new(id == "dark" || id == "system" && side == 1);
+            let theme = Palette::new(item.dark[side]);
             let rx = left + cw / 2. * side as f32;
             let tw = cw / 2.;
             ui.paint(rx, y, tw, ch, |c| {
@@ -1528,54 +1160,118 @@ fn appearance(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 p.secondary,
             );
         }
-        ui.center(label, left, y + ch + 8., cw, 28., 14., active, p.ink);
+        ui.center(&item.label, left, y + ch + 8., cw, 28., 14., active, p.ink);
         if !ui.pending {
-            ui.hit(left, y, cw, ch + 36., update("themeMode", id));
+            ui.hit(left, y, cw, ch + 36., update(&item.patch));
         }
     }
     let mut top = y + ch + 60.;
-    ui.text("玻璃效果", x, top, w, 16., true, p.ink, 1);
+    ui.text(&plan.title, x, top, w, 16., true, p.ink, 1);
     top += 36.;
-    top += preference_group(ui, page, &ACCOUNT[2..3], x, top, w);
+    top += preference_group(ui, page, &plan.rows, x, top, w);
     top - y
 }
 
-fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let state = &ui.route.params;
-    let section = state["section"]
-        .as_str()
-        .or_else(|| state["tab"].as_str())
-        .unwrap_or("");
-    let rows = match section {
-        "appearance" => return appearance(ui, page, x, y, w),
-        "content" => &CONTENT[..CONTENT.len() - 1],
-        "playback" => PLAYBACK,
-        "storage" => &STORAGE[3..4],
-        "backup" => &STORAGE[2..3],
-        "diagnostics" | "about" => return diagnostics(ui, page, x, y, w, true),
-        "shortcuts" => return shortcuts(ui, x, y, w, true),
-        "blocklist" => return blocklist(ui, &page.extra["blocklist"], x, y, w, true),
-        _ => &[],
+// Project only scalars for the requested controls. The host snapshot may also
+// contain plugins, system paths and other private state that must stay native.
+fn control_input(keys: &[String], settings: &Value, cache: Option<u64>, loading: bool) -> Value {
+    let mut fields = json!({});
+    for key in keys {
+        match key.as_str() {
+            "preferredLiveQuality" => {
+                fields[key.as_str()] = json!(
+                    settings[key.as_str()]
+                        .as_u64()
+                        .map(|v| v.to_string())
+                        .or_else(|| settings[key.as_str()].as_str().map(str::to_owned))
+                )
+            }
+            "preferredVideoQualityWifi"
+            | "preferredVideoQualityCellular"
+            | "preferredAudioQuality" => {
+                fields[key.as_str()] = json!(settings[key.as_str()].as_str())
+            }
+            "cache" | "backup" => {}
+            _ => fields[key.as_str()] = json!(settings[key.as_str()].as_bool()),
+        }
+        match key.as_str() {
+            "preferredVideoQualityWifi" => {
+                fields["preferredVideoQuality"] = json!(settings["preferredVideoQuality"].as_str())
+            }
+            "autoPlayNext" => fields["autoNext"] = json!(settings["autoNext"].as_bool()),
+            "showSubtitles" => {
+                fields["subtitleEnabled"] = json!(settings["subtitleEnabled"].as_bool())
+            }
+            _ => {}
+        }
+    }
+    json!({"type":"controls","keys":keys,"settings":fields,"loading":loading,"cache":cache.map(byte_label)})
+}
+
+pub(crate) fn settings(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    group: &crate::bindings::view::Group,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    use crate::bindings::view::Group;
+    let vm = ui.scene.script.program();
+    let current = if page.extra["settings"].is_object() {
+        &page.extra["settings"]
+    } else {
+        ui.settings
     };
-    if !rows.is_empty() {
-        return preference_group(ui, page, rows, x, y, w);
+    let theme = || json!({"themeMode":ui.settings["themeMode"].as_str(),"followSystem":ui.settings["followSystem"].as_bool()});
+    match group {
+        Group::Appearance => {
+            let mut fields = theme();
+            fields["glassMode"] = json!(current["glassMode"].as_str());
+            let Ok(plan) =
+                vm.preferences::<Appearance>(&json!({"type":"appearance","settings":fields}))
+            else {
+                return controller_error(ui, x, y, w);
+            };
+            return appearance(ui, page, &plan, x, y, w);
+        }
+        Group::Diagnostics => return diagnostics(ui, page, x, y, w, true),
+        Group::Shortcuts => {
+            let Ok(groups) = vm.preferences::<Vec<ShortcutGroup>>(&json!({"type":"shortcuts"}))
+            else {
+                return controller_error(ui, x, y, w);
+            };
+            return shortcuts(ui, &groups, x, y, w, true);
+        }
+        Group::Blocklist => return blocklist(ui, &page.extra["blocklist"], x, y, w, true),
+        Group::Controls { keys } => {
+            let input = control_input(
+                keys,
+                current,
+                page.extra["storage"]["mediaCacheBytes"].as_u64(),
+                ui.loading,
+            );
+            let Ok(rows) = vm.preferences::<Vec<Setting>>(&input) else {
+                return controller_error(ui, x, y, w);
+            };
+            return preference_group(ui, page, &rows, x, y, w);
+        }
+        Group::Hub => {}
     }
     let p = ui.p;
-    let auth = ui.auth;
-    let user = &auth["user"];
-    let signed = auth["status"] == "authenticated";
-    let name = if signed { s(&user["name"]) } else { "登录" };
-    let tip = if signed {
-        format!(
-            "UID {}",
-            user["id"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| user["id"].to_string())
-        )
-    } else {
-        "登录后同步账号数据".into()
-    };
+    let user = &ui.auth["user"];
+    let rules = &page.extra["blocklist"];
+    let uid = user["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| user["id"].to_string());
+    let Ok(hub)=vm.preferences::<Hub>(&json!({"type":"hub","settings":theme(),"loading":ui.loading,
+        "rules":rules.is_object().then(||list(&rules["keywords"]).len()+list(&rules["ups"]).len()),
+        "status":s(&ui.auth["status"]),"name":s(&user["name"]),"uid":uid,
+    })) else{return controller_error(ui,x,y,w)};
+    let signed = hub.signed;
+    let name = &hub.name;
+    let tip = &hub.tip;
     let account_r = area(x, y, w, 84.);
     card(ui, account_r);
     let logout_w = if signed { 64. } else { 0. };
@@ -1609,7 +1305,7 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         1,
     );
     ui.text(
-        &tip,
+        tip,
         info_r.left,
         y + 44.,
         (info_r.width() - 8.).max(1.),
@@ -1620,11 +1316,11 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     );
     if signed {
         let tap_w = (trailing_r.left - x - 8.).max(1.);
-        ui.hit(x, y, tap_w, 84., Action::Go(Route::root("login")));
+        ui.hit(x, y, tap_w, 84., Action::Go(Route::root(hub.account.0)));
         let bh = pill_h(ui);
         button(
             ui,
-            "退出",
+            &hub.logout,
             area(
                 trailing_r.left,
                 y + (84. - bh) * 0.5,
@@ -1642,32 +1338,15 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
             18.,
             p.muted,
         );
-        ui.hit(x, y, w, 84., Action::Go(Route::root("login")));
+        ui.hit(x, y, w, 84., Action::Go(Route::root(hub.account.0)));
     }
-    let groups: &[&[(&str, &str)]] = &[
-        &[
-            ("appearance", "外观"),
-            ("content", "界面与内容"),
-            ("shortcuts", "快捷键说明"),
-        ],
-        &[
-            ("playback", "播放体验"),
-            ("blocklist", "屏蔽管理"),
-            ("plugins", "插件管理"),
-        ],
-        &[
-            ("storage", "存储空间"),
-            ("downloads", "离线缓存"),
-            ("backup", "备份与迁移"),
-        ],
-        &[("diagnostics", "关于与诊断")],
-    ];
     let mut top = y + 84.;
     let gap = if ui.w >= 1280. { 32. } else { 24. };
-    for items in groups {
+    for items in &hub.groups {
         top += gap;
         card(ui, area(x, top, w, items.len() as f32 * 56.));
-        for (idx, &(key, label)) in items.iter().enumerate() {
+        for (idx, item) in items.iter().enumerate() {
+            let label = &item.label;
             if idx > 0 {
                 divider(ui, x + 16., top, w - 32.);
             }
@@ -1685,31 +1364,18 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 1,
             );
             ui.icon("chevron", chev_r.left, chev_r.center_y() - 9., 18., p.muted);
-            let value = match key {
-                "appearance" => THEMES
-                    .iter()
-                    .find(|(k, _)| *k == selected(ui.settings, "themeMode"))
-                    .map_or("", |v| v.1)
-                    .to_owned(),
-                "blocklist" if page.extra["blocklist"].is_object() => {
-                    let rules = &page.extra["blocklist"];
-                    format!(
-                        "{} 条规则",
-                        list(&rules["keywords"]).len() + list(&rules["ups"]).len()
-                    )
-                }
-                _ => String::new(),
-            };
-            if !value.is_empty() {
-                line(ui, &value, val_r, 13., 400, p.muted, TextAlign::Right);
-            } else if key == "blocklist" && ui.loading {
+
+            if !item.value.is_empty() {
+                line(ui, &item.value, val_r, 13., 400, p.muted, TextAlign::Right);
+            } else if item.pending {
                 ui.rect(val_r.right - 56., top + 21., 56., 13., 6., p.soft);
             }
-            let target = match key {
-                "plugins" => Route::root("plugins"),
-                "downloads" => Route::root("downloads"),
-                _ => Route::new("settings", json!({"section":key})),
-            };
+            let target = Route::new(
+                item.dest.0,
+                item.section
+                    .as_ref()
+                    .map_or(Value::Null, |section| json!({"section":section})),
+            );
             ui.hit(x, top, w, 56., Action::Go(target));
             top += 56.;
         }
@@ -1717,56 +1383,11 @@ fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     top - y
 }
 
-type ShortcutGroup = (&'static str, &'static [(&'static str, &'static str)]);
-const SHORTCUTS: &[ShortcutGroup] = &[
-    (
-        "播放控制",
-        &[
-            ("Space / K", "播放 / 暂停"),
-            ("← / →", "快退 / 快进 5 秒"),
-            ("J / L", "快退 / 快进 10 秒"),
-            ("0–9", "跳转至 0%–90% 进度"),
-            ("[ / ]", "降低 / 提高播放速度"),
-            ("长按 →", "2.0× 倍速快进（松手恢复）"),
-        ],
-    ),
-    (
-        "声音与画面",
-        &[
-            ("↑ / ↓", "增大 / 减小音量"),
-            ("M", "静音 / 取消静音"),
-            ("F", "切换全屏"),
-            ("D", "开关弹幕（开启弹幕后可用）"),
-            ("C", "开关字幕（开启字幕后可用）"),
-            ("S", "截取当前画面（PNG）"),
-            ("Esc", "关闭面板 / 退出全屏"),
-        ],
-    ),
-    (
-        "播放与队列",
-        &[
-            ("A", "设定 A-B 循环起点"),
-            ("B", "设定 A-B 循环终点"),
-            ("X", "清除 A-B 循环"),
-            ("N / P", "下一个 / 上一个"),
-            ("Alt + ↑ / ↓", "调整队列顺序（聚焦队列时）"),
-        ],
-    ),
-    (
-        "导航与效率",
-        &[
-            ("Ctrl / Cmd + K", "打开快捷命令"),
-            ("Ctrl / Cmd + Shift + M", "桌面端小窗置顶"),
-            ("R", "刷新当前列表"),
-            ("?", "快捷键说明（播放页）"),
-        ],
-    ),
-];
-
-fn shortcuts(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+type ShortcutGroup = (String, Vec<(String, String)>);
+fn shortcuts(ui: &mut Ui<'_>, groups: &[ShortcutGroup], x: f32, y: f32, w: f32, draw: bool) -> f32 {
     const KEY_H: f32 = rem(0.72 * 1.5) + 2.0 * (1.0 + rem(0.15));
     let mut h = 0.0;
-    for &(title, items) in SHORTCUTS {
+    for (title, items) in groups {
         if h > 0.0 {
             h += 16.0;
         }
@@ -1784,7 +1405,7 @@ fn shortcuts(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
         h += 18.0 + rem(0.35);
         let mut height = 8.0;
         let mut rows = Vec::with_capacity(items.len());
-        for (i, &(keys, description)) in items.iter().enumerate() {
+        for (i, (keys, description)) in items.iter().enumerate() {
             let key = Label::new(
                 ui,
                 keys,
@@ -2027,6 +1648,43 @@ fn blocklist_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f3
 
 // Only the host's allowlisted summary is copyable. Manifest display strings,
 // identifiers, account names, and file paths never enter the clipboard payload.
+
+#[derive(Deserialize)]
+struct Diagnostic {
+    checking: bool,
+    check: String,
+    busy: String,
+    copy: String,
+    note: String,
+    rows: [(String, String); 4],
+}
+
+fn diagnostic_input(settings: &Value, data: &Value) -> Value {
+    let build = &settings["buildInfo"];
+    let plugins = list(&settings["installedMbx"])
+        .iter()
+        .map(|p| {
+            json!({
+                "name":s(&p["name"]),"version":s(&p["version"]),"enabled":p["enabled"]==true,
+            })
+        })
+        .collect::<Vec<_>>();
+    let counts = [
+        "folders",
+        "favoriteVideos",
+        "watchHistory",
+        "bookmarks",
+        "audioScenes",
+        "localLyrics",
+    ]
+    .map(|key| data["counts"][key].as_u64().unwrap_or_default().to_string());
+    json!({"type":"diagnostics","app":s(&data["appName"]),"fallback":miaobb_native_host::app_name(false),
+        "version":s(&data["appVersion"]),"platform":s(&data["platform"]),
+        "build":{"version":s(&build["version"]),"commit":s(&build["commit"]),"channel":s(&build["channel"]),"android":build["isAndroid"]==true},
+        "checking":settings["updateChecking"]==true,"plugins":plugins,"counts":counts,
+        "cache":byte_label(data["storageBytes"].as_u64().unwrap_or_default())})
+}
+
 fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let data = &page.extra["diagnostics"];
     if !data.is_object() {
@@ -2035,83 +1693,27 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
         }
         return unavailable_retry(ui, "暂时无法读取诊断信息，请重试。", x, y, w, draw);
     }
-    let app = match s(&data["appName"]).trim() {
-        "" | "MiaoMusic" => miaobb_native_host::app_name(false),
-        name => name,
+
+    let Ok(plan) = ui
+        .scene
+        .script
+        .program()
+        .preferences::<Diagnostic>(&diagnostic_input(ui.settings, data))
+    else {
+        return controller_error(ui, x, y, w);
     };
-    let build = &ui.settings["buildInfo"];
-    let raw_version = build["version"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| s(&data["appVersion"]));
-    let commit = s(&build["commit"]);
-    let channel = s(&build["channel"]);
-    let mut version = format!("{app} v{raw_version}");
-    if !commit.is_empty() {
-        version.push_str(" · ");
-        version.push_str(commit);
-    }
-    if build["isAndroid"] == true && channel == "debug" {
-        version.push_str(" (debug)");
-    }
-    let checking = ui.settings["updateChecking"] == true;
-    let check_label = if checking { "检查中…" } else { "检查更新" };
-    let check_w = (intrinsic(ui, "检查更新", META, 500) + 2.0 * (1.0 + rem(0.75)))
-        .max(intrinsic(ui, "检查中…", META, 500) + SPINNER_WIDTH + 2.0 * (1.0 + rem(0.7)));
+    let checking = plan.checking;
+    let check_label = if checking { &plan.busy } else { &plan.check };
+    let check_w = (intrinsic(ui, &plan.check, META, 500) + 2.0 * (1.0 + rem(0.75)))
+        .max(intrinsic(ui, &plan.busy, META, 500) + SPINNER_WIDTH + 2.0 * (1.0 + rem(0.7)));
     let touch = touch_controls(ui.w, ui.settings);
     let check_h = if touch { 36.0 } else { 30.0 };
     let check_min_row = if touch { 44.0 } else { check_h };
-    let platform = match s(&data["platform"]).trim().to_ascii_lowercase().as_str() {
-        "desktop" | "electron" | "linux" | "macos" | "windows" => "Desktop · LIM",
-        "mobile" | "android" => "Android",
-        _ => s(&data["platform"]),
-    };
-    let plugins = list(&ui.settings["installedMbx"]);
-    let (plugin_title, plugin_names) = if plugins.is_empty() {
-        ("已安装插件".to_owned(), "未安装扩展插件".to_owned())
-    } else {
-        let names = plugins
-            .iter()
-            .map(|v| {
-                let mut text = s(&v["name"]).to_owned();
-                let version = s(&v["version"]).trim_start_matches(['v', 'V']);
-                if !version.is_empty() {
-                    text.push_str(" v");
-                    text.push_str(version);
-                }
-                if v["enabled"] != true {
-                    text.push_str("（已停用）");
-                }
-                text
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        (format!("已安装插件（{}）", plugins.len()), names)
-    };
-    let counts = &data["counts"];
-    let local = format!(
-        "收藏夹 {} · 收藏视频 {} · 历史记录 {} · 片段书签 {} · 音频场景 {} · 本地歌词 {} · 缓存 {}",
-        counts["folders"].as_u64().unwrap_or(0),
-        counts["favoriteVideos"].as_u64().unwrap_or(0),
-        counts["watchHistory"].as_u64().unwrap_or(0),
-        counts["bookmarks"].as_u64().unwrap_or(0),
-        counts["audioScenes"].as_u64().unwrap_or(0),
-        counts["localLyrics"].as_u64().unwrap_or(0),
-        byte_label(data["storageBytes"].as_u64().unwrap_or(0))
-    );
     let stacked = ui.w <= 480.0;
     let pad = rem(0.85);
     let mut h = 8.0;
     let mut rows = Vec::new();
-    for (i, (title, text)) in [
-        ("应用版本", version.as_str()),
-        ("运行平台", platform),
-        (plugin_title.as_str(), plugin_names.as_str()),
-        ("本地数据概览", local.as_str()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, (title, text)) in plan.rows.iter().enumerate() {
         let width = if i == 0 {
             if stacked {
                 (w - 2.0 * pad - check_w - 12.0).max(60.0)
@@ -2282,7 +1884,7 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
     if let Some(action) = command(page, "ui.copy") {
         let bh = pill_h(ui);
         if draw {
-            let label = "复制诊断摘要";
+            let label = &plan.copy;
             let bw = intrinsic(ui, label, META, 400) + 2.0 * (1.0 + rem(0.9));
             button(ui, label, area(x, y + h, bw, bh), Tone::Normal, action);
         }
@@ -2290,7 +1892,7 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
     }
     let note = Label::new(
         ui,
-        "仅包含版本与本地统计，不含账号、Cookie 或私密路径",
+        &plan.note,
         w,
         11.52,
         400,
@@ -2304,9 +1906,50 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
     h + note.h
 }
 
-// BlocklistSettingsSection.vue
-const PREVIEW: usize = 6;
-const RULE_LIMIT: usize = 200;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RuleKind {
+    Keywords,
+    Ups,
+}
+#[derive(Deserialize)]
+struct Rules {
+    kind: RuleKind,
+    label: String,
+    empty: String,
+    all: bool,
+    count: String,
+    add: bool,
+    preview: usize,
+    expand: Option<String>,
+    patch: Value,
+}
+#[derive(Deserialize)]
+struct Blocklist {
+    error: Option<String>,
+    primary: bool,
+    toggle: Value,
+    groups: [Rules; 2],
+}
+
+// Keep patterns, user ids and rule identifiers on the native side. The VM
+// needs only the check results and counts for this draft.
+fn rule_input(keywords: &[Value], ups: usize, state: &Value) -> Value {
+    let pattern = s(&state["draftPattern"]).trim();
+    let regex = state["draftIsRegex"] == true;
+    let length = pattern.chars().count();
+    let folded = pattern.to_lowercase();
+    let duplicate = keywords
+        .iter()
+        .any(|r| r["isRegex"] == regex && s(&r["pattern"]).trim().to_lowercase() == folded);
+    let error = if regex && (1..=80).contains(&length) {
+        regex_error(pattern)
+    } else {
+        None
+    };
+    json!({"type":"blocklist","keywords":keywords.len(),"ups":ups,"showAllKeywords":state["showAllKeywords"]==true,
+        "showAllUps":state["showAllUps"]==true,"length":length,"regexError":error,"duplicate":duplicate,"regex":regex})
+}
 
 // Match the inline errors in utils/blocklist.ts before sending a rule to
 // NativeHost, which validates it again at the storage boundary.
@@ -2412,33 +2055,28 @@ fn regex_error(pattern: &str) -> Option<&'static str> {
         .then_some("正则表达式语法无效")
 }
 
-fn keyword_submit(keywords: &[Value], pattern: &str, regex: bool) -> Action {
-    let pattern = pattern.trim();
-    let folded = pattern.to_lowercase();
-    let invalid = if pattern.is_empty() {
-        Some("请输入屏蔽词")
-    } else if pattern.chars().count() > 80 {
-        Some("屏蔽词长度不能超过 80 个字符")
-    } else if regex && let Some(error) = regex_error(pattern) {
-        Some(error)
-    } else if keywords
-        .iter()
-        .any(|r| r["isRegex"] == regex && s(&r["pattern"]).trim().to_lowercase() == folded)
-    {
-        Some("该屏蔽规则已存在")
-    } else {
-        None
-    };
-    if let Some(error) = invalid {
+fn keyword_submit(plan: &Blocklist, enabled: bool, pattern: &str, regex: bool) -> Action {
+    if !enabled {
+        return Action::None;
+    }
+    if let Some(error) = &plan.error {
         return params(json!({"keywordError":error}));
     }
     Action::Run(
         "blocklist.addKeyword",
-        json!({"pattern":pattern,"isRegex":regex}),
+        json!({"pattern":pattern.trim(),"isRegex":regex}),
     )
 }
 
-fn keyword_form(ui: &mut Ui<'_>, keywords: &[Value], x: f32, y: f32, w: f32, draw: bool) -> f32 {
+fn keyword_form(
+    ui: &mut Ui<'_>,
+    plan: &Blocklist,
+    enabled: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    draw: bool,
+) -> f32 {
     let state = &ui.route.params;
     let stacked = ui.w <= 480.0;
     let h = if touch_controls(ui.w, ui.settings) {
@@ -2491,20 +2129,13 @@ fn keyword_form(ui: &mut Ui<'_>, keywords: &[Value], x: f32, y: f32, w: f32, dra
             1.0,
             true,
         );
-        hit(
-            ui,
-            r,
-            params(json!({"draftIsRegex":!regex,"keywordError":""})),
-        );
-        let submit = if keywords.len() >= RULE_LIMIT {
-            Action::None
-        } else {
-            keyword_submit(keywords, pattern, regex)
-        };
-        let tone = if pattern.trim().is_empty() {
-            Tone::Normal
-        } else {
+
+        hit(ui, r, params(plan.toggle.clone()));
+        let submit = keyword_submit(plan, enabled, pattern, regex);
+        let tone = if plan.primary {
             Tone::Primary
+        } else {
+            Tone::Normal
         };
         button(ui, "添加", area(x + w - add_w, cy, add_w, h), tone, submit);
     }
@@ -2696,25 +2327,24 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
     }
     let gap = rem(0.65);
     let mut h = 0.0;
-    for (key, label, more, disc_key, empty) in [
-        (
-            "keywords",
-            "关键词屏蔽",
-            "showAllKeywords",
-            "blocklist.keywords.more",
-            "暂无关键词屏蔽规则，添加后将静默过滤推荐、搜索、弹幕与评论",
-        ),
-        (
-            "ups",
-            "UP 主屏蔽",
-            "showAllUps",
-            "blocklist.ups.more",
-            "暂无已屏蔽的 UP 主，可在上方添加 UID 或在视频卡片「⋯」菜单中屏蔽",
-        ),
-    ] {
-        let keywords = key == "keywords";
+
+    let event = rule_input(
+        list(&rules["keywords"]),
+        list(&rules["ups"]).len(),
+        &ui.route.params,
+    );
+    let Ok(plan) = ui.scene.script.program().preferences::<Blocklist>(&event) else {
+        return controller_error(ui, x, y, w);
+    };
+    for group in &plan.groups {
+        let (key, disc_key, keywords) = match group.kind {
+            RuleKind::Keywords => ("keywords", "blocklist.keywords.more", true),
+            RuleKind::Ups => ("ups", "blocklist.ups.more", false),
+        };
+        let label = &group.label;
+        let empty = &group.empty;
+        let all = group.all;
         let entries = list(&rules[key]);
-        let all = ui.route.params[more] == true;
         if !keywords {
             h += rem(1.15);
             if draw {
@@ -2727,7 +2357,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
             line(ui, label, row, META, 500, ui.p.secondary, TextAlign::Left);
             line(
                 ui,
-                &format!("{} / {RULE_LIMIT}", entries.len()),
+                &group.count,
                 row,
                 MICRO,
                 400,
@@ -2737,7 +2367,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
         }
         h += 19.5 + gap;
         if keywords {
-            h += keyword_form(ui, entries, x, y + h, w, draw) + gap;
+            h += keyword_form(ui, &plan, group.add, x, y + h, w, draw) + gap;
         } else {
             let bh = if touch_controls(ui.w, ui.settings) {
                 rem(2.65)
@@ -2746,7 +2376,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
             };
             if draw {
                 let bw = intrinsic(ui, "添加 UP 主", META, 500) + 2.0 * (1.0 + rem(0.95));
-                let add_up = if entries.len() >= RULE_LIMIT {
+                let add_up = if !group.add {
                     Action::None
                 } else {
                     input(
@@ -2765,7 +2395,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
             }
             h += bh + gap;
         }
-        let preview_end = entries.len().min(PREVIEW);
+        let preview_end = entries.len().min(group.preview);
         let head = &entries[..preview_end];
         let rest = &entries[preview_end..];
         if head.is_empty() {
@@ -2815,7 +2445,7 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
                 }
             }
         }
-        if entries.len() > PREVIEW {
+        if let Some(label) = group.expand.as_deref() {
             h += gap;
             let bh = if touch_controls(ui.w, ui.settings) {
                 44.0
@@ -2823,17 +2453,11 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
                 36.0
             };
             if draw {
-                let label = match (keywords, all) {
-                    (true, true) => "收起关键词列表".to_owned(),
-                    (false, true) => "收起 UP 主列表".to_owned(),
-                    (true, false) => format!("展开全部 {} 条", entries.len()),
-                    (false, false) => format!("展开全部 {} 位", entries.len()),
-                };
-                let bw = intrinsic(ui, &label, MICRO, 400) + 2.0 * rem(0.7);
+                let bw = intrinsic(ui, label, MICRO, 400) + 2.0 * rem(0.7);
                 let r = area(x, y + h, bw, bh);
                 crate::components::pill(ui, r, ui.p.soft, None);
-                line(ui, &label, r, MICRO, 400, ui.p.secondary, TextAlign::Center);
-                hit(ui, r, params(json!({(more):!all})));
+                line(ui, label, r, MICRO, 400, ui.p.secondary, TextAlign::Center);
+                hit(ui, r, params(group.patch.clone()));
             }
             h += bh;
         }
@@ -2858,24 +2482,35 @@ mod tests {
 
     #[test]
     fn all_switches_send_native_settings_keys_and_match_vue_fallbacks() {
-        let settings = Value::Null;
-        let toggles: Vec<_> = CONTENT
-            .iter()
-            .chain(PLAYBACK)
-            .filter_map(|(_, _, control)| {
-                if let Toggle(key) = control {
-                    Some(*key)
-                } else {
-                    None
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut toggles = Vec::new();
+        for section in ["content", "playback"] {
+            let plan:crate::bindings::view::Composition=vm.composition(&json!({"route":"settings","params":{"section":section},"w":600,"loading":false})).unwrap();
+            let keys = plan
+                .rows
+                .into_iter()
+                .find_map(|row| match row {
+                    crate::bindings::view::Row::Preferences {
+                        group: crate::bindings::view::Group::Controls { keys },
+                    } => Some(keys),
+                    _ => None,
+                })
+                .unwrap();
+            let rows: Vec<Setting> = vm
+                .preferences(&control_input(&keys, &Value::Null, None, false))
+                .unwrap();
+            for row in rows {
+                if let Control::Toggle { key, on, .. } = row.control {
+                    toggles.push((key, on));
                 }
-            })
-            .collect();
+            }
+        }
         assert_eq!(toggles.len(), 18);
         assert_eq!(
             toggles
                 .iter()
-                .copied()
-                .filter(|key| setting_on(&settings, key))
+                .filter(|(_, on)| *on)
+                .map(|(key, _)| key.as_str())
                 .collect::<Vec<_>>(),
             [
                 "showSearchHistory",
@@ -2888,14 +2523,58 @@ mod tests {
                 "syncCloudHistory"
             ]
         );
-        for key in toggles {
-            let value = !setting_on(&settings, key);
+        let row = |key: &str, settings: Value| {
+            let mut keys = vec![key.to_owned()];
+            if key == "restoreQueueOnLaunch" {
+                keys.push("enablePlayQueue".into());
+            }
+            let mut rows: Vec<Setting> = vm
+                .preferences(&control_input(&keys, &settings, None, false))
+                .unwrap();
+            rows.remove(0).control
+        };
+        let setting_on = |settings: &Value, key: &str| {
+            let Control::Toggle { on, .. } = row(key, settings.clone()) else {
+                panic!("missing toggle")
+            };
+            on
+        };
+        for (key, on) in toggles {
+            let value = !on;
+            let mut settings = json!({"enablePlayQueue":true});
+            settings[&key] = json!(on);
+            let Control::Toggle {
+                patch: Some(patch), ..
+            } = row(&key, settings.clone())
+            else {
+                panic!("missing patch {key}")
+            };
             assert_eq!(
-                update(key, value),
-                Action::Run("settings.update", json!({(key):value}))
+                update(&patch),
+                Action::Run("settings.update", json!({(key.as_str()):value}))
             );
-            assert_eq!(setting_on(&json!({ (key):value }), key), value);
+            settings[&key] = json!(value);
+            assert_eq!(setting_on(&settings, &key), value);
         }
+        let selected = |settings: &Value, key: &str| {
+            let control = if matches!(key, "themeMode" | "glassMode") {
+                let mut plan: Appearance = vm
+                    .preferences(&json!({"type":"appearance","settings":settings}))
+                    .unwrap();
+                if key == "themeMode" {
+                    return s(&plan.themes.iter().find(|v| v.active).unwrap().patch[key])
+                        .to_owned();
+                }
+                plan.rows.remove(0).control
+            } else {
+                row(key, settings.clone())
+            };
+            let Control::Select { items, .. } = control else {
+                panic!("missing selector")
+            };
+            s(&items.iter().find(|v| v.active).unwrap().patch[key]).to_owned()
+        };
+        let settings = Value::Null;
         assert_eq!(
             selected(&json!({"followSystem":true}), "themeMode"),
             "system"
@@ -2907,15 +2586,21 @@ mod tests {
             ),
             "dark"
         );
-        assert_eq!(selected(&settings, "glassMode"), "auto");
+        assert_eq!(selected(&json!({}), "glassMode"), "auto");
         assert_eq!(selected(&settings, "preferredVideoQualityWifi"), "highest");
         assert_eq!(selected(&settings, "preferredVideoQualityCellular"), "720p");
         assert_eq!(
-            selected(&json!({"preferredVideoQuality":"2160p"}), "preferredVideoQualityWifi"),
+            selected(
+                &json!({"preferredVideoQuality":"2160p"}),
+                "preferredVideoQualityWifi"
+            ),
             "highest"
         );
         assert_eq!(
-            selected(&json!({"preferredVideoQuality":"1080p60"}), "preferredVideoQualityWifi"),
+            selected(
+                &json!({"preferredVideoQuality":"1080p60"}),
+                "preferredVideoQualityWifi"
+            ),
             "1080p60"
         );
         assert_eq!(selected(&settings, "preferredAudioQuality"), "auto");
@@ -2975,6 +2660,16 @@ mod tests {
 
     #[test]
     fn keyword_errors_stay_local_and_plain_rules_are_not_regexes() {
+        let vm = crate::script::Script::new().unwrap().program();
+        let keyword_submit = |rules: &[Value], pattern: &str, regex: bool| {
+            let input = rule_input(
+                rules,
+                0,
+                &json!({"draftPattern":pattern,"draftIsRegex":regex}),
+            );
+            let plan: Blocklist = vm.preferences(&input).unwrap();
+            super::keyword_submit(&plan, plan.groups[0].add, pattern, regex)
+        };
         let rules = [json!({"pattern":" Spam ","isRegex":false})];
         assert_eq!(
             keyword_submit(&rules, "spam", false),
@@ -3088,7 +2783,25 @@ mod tests {
             select_all: false,
             cursor: 0,
         };
-        let height = render(&mut ui, page, 16., 0., w - 32.);
+        use crate::bindings::view::{Composition, Row};
+        let plan: Composition = ui
+            .scene
+            .script
+            .program()
+            .composition(&json!({
+            "route":route.name,"params":route.params,"w":w,"loading":loading}))
+            .unwrap();
+        let mut height = 0.;
+        for row in plan.rows {
+            height += match row {
+                Row::Gap { height } => height,
+                Row::Preferences { group } => {
+                    super::settings(&mut ui, page, &group, 16., height, w - 32.)
+                }
+                Row::LoginQr => login(&mut ui, page, 16., height, w - 32.),
+                _ => panic!("unexpected preference component"),
+            };
+        }
         engine
             .set_viewport_size(lim_ui_core::ViewportId(0), skia_safe::Size::new(w, h), 1.)
             .unwrap();
@@ -3178,7 +2891,7 @@ mod tests {
             pb_scene
                 .actions
                 .values()
-                .any(|a| matches!(a, Action::Menu(opts) if opts.len() == LIVE_QUALITY.len())),
+                .any(|a| matches!(a, Action::Menu(opts) if opts.len() == 7 && opts[6].action == Action::Run("settings.update",json!({"preferredLiveQuality":20000})))),
             "playback section must surface preferredLiveQuality selector"
         );
         assert!(

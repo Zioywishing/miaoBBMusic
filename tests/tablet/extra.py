@@ -90,7 +90,9 @@ def gestures():
     tap("player.fullscreen", delay=.5)
     check("gesture-fullscreen", full=True, frame=True)
     _, _, fx, fy, fw, fh = hits(read(), "player.controls")[0]
-    fvx = fx + fw // 4
+    # The probe returns a hittable point, not necessarily the centre.
+    # A central play button can displace fx to the left-hand brightness zone.
+    fvx = read()["width"] * 3 // 4
     swipe(fvx, fy, fvx, fy + step * (fh // 5), 400)
     check("vertical-volume", full=True, frame=True, pred=lambda s: abs(volume - s["volume"]) > .15)
     swipe(fvx, fy, fvx, fy - step * (fh // 5), 400)

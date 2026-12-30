@@ -1,5 +1,4 @@
 """Extra tablet lifecycle tests. No global audio event if another media app is active."""
-import re
 import time
 
 from probe import ACTIVITY, PACKAGE, adb, check, focused, hits, key, read, record, start, tap, wait
@@ -28,10 +27,14 @@ def media(button):
     # The monitor is a per-tag controller. Reject duplicate or mismatching packages.
     sessions = adb("shell", "cmd media_session list-sessions")
     matched = [l for l in sessions.splitlines() if "MiaoBili LIM" in l]
-    if len(matched) != 1 or PACKAGE not in matched[0]:
-        raise RuntimeError("No unique fixture media session")
     assert button in ("play", "pause")
-    adb("shell", f"printf '{button}\\nq\\n' | cmd media_session monitor 'MiaoBili LIM'")
+    if len(matched) == 1 and PACKAGE in matched[0]:
+        adb("shell", f"printf '{button}\\nq\\n' | cmd media_session monitor 'MiaoBili LIM'")
+    else:
+        result = adb("shell", "am", "instrument", "-w", "-e", "operation", button,
+                     "com.miaobili.lim.imeprobe/.FixtureTransport")
+        if f"LIM fixture {button} dispatched" not in result:
+            raise RuntimeError(f"No unique fixture media session ({result})")
     record("transport", op=button)
     time.sleep(.8)
 

@@ -14,7 +14,14 @@ async fn fixture(settings: Value) -> (TempDir, Tracks) {
     .await
     .unwrap();
     call(&host, "settings.update", settings).await.unwrap();
-    (dir, Tracks::new(host, Handle::current()))
+    (
+        dir,
+        Tracks::new(
+            host,
+            Handle::current(),
+            crate::script::Script::new().unwrap().program(),
+        ),
+    )
 }
 
 async fn settle(tracks: &mut Tracks) {
@@ -574,6 +581,17 @@ fn cue_boundaries_gaps_and_nested_overlaps() {
     assert_eq!(cues.at(20), "inner");
 }
 
+fn filter_policy() -> danmaku::Filter {
+    let owner = crate::script::Script::new().unwrap().program();
+    let plan:Value=owner.tracks(&json!({"type":"sync",
+        "selection":{"primary":null,"secondary":null,"page":null,"offset":0},
+        "resources":{"catalog":"idle","lyrics":"idle","chapters":"idle","comments":"idle",
+            "tracks":[],"local":false,"bilingual":false},
+        "preferences":{"language":"zh-CN","chapters":false,"subtitles":false,"danmaku":true,"showDanmaku":true},
+        "chapterResult":null})).unwrap();
+    serde_json::from_value(plan["filter"].clone()).unwrap()
+}
+
 #[test]
 fn danmaku_filtering_modes_duration_and_density() {
     let page = json!({"items":[
@@ -590,6 +608,7 @@ fn danmaku_filtering_modes_duration_and_density() {
         &json!({"keywords":[
             {"pattern":"Blocked.*"},{"pattern":"spoiler[0-9]+","isRegex":true}
         ]}),
+        filter_policy(),
     )
     .unwrap();
     let mut style = Style::read(&json!({"opacity":0.5}));
@@ -616,7 +635,7 @@ fn danmaku_filtering_modes_duration_and_density() {
     assert!(stream.at(6000).is_empty());
 
     let burst = vec![json!({"timeMs":0,"mode":1,"text":"弹幕"}); 100];
-    let mut dense = Stream::parse(&json!({"items":burst}), &json!({})).unwrap();
+    let mut dense = Stream::parse(&json!({"items":burst}), &json!({}), filter_policy()).unwrap();
     dense.layout(Style::read(&json!({"area":0.25})), false);
     let visible = dense.at(1);
     assert_eq!(visible.len(), 2);
@@ -914,7 +933,7 @@ fn scrolling_danmaku_enters_and_exits_fully_outside_edges_and_fixed_fades() {
             {"timeMs": 2000, "mode": 5, "color": "#fb7299", "text": "顶部固定弹幕"}
         ]
     });
-    let mut stream = danmaku::Stream::parse(&page, &json!([])).unwrap();
+    let mut stream = danmaku::Stream::parse(&page, &json!([]), filter_policy()).unwrap();
     let style = danmaku::Style::read(&json!({
         "opacity": 0.85, "speed": 1.0, "fontSize": 20.0, "area": 1.0
     }));
@@ -955,4 +974,64 @@ fn scrolling_danmaku_enters_and_exits_fully_outside_edges_and_fixed_fades() {
     assert_eq!(a_full, 0xd9);
     assert!(a_mid_out > 0 && a_mid_out < a_full);
     assert!(top_alpha(6000).is_none());
+}
+
+#[tokio::test]
+async fn stale_export_reloads_native_revision_before_creating_the_file() {
+    let (dir, mut t) = fixture(json!({"showSubtitles":true})).await;
+    t.open("BV1FIXTURE001", "1000");
+    settle(&mut t).await;
+    enter(&mut t, "粘贴歌词", "[00:00.00]旧内容").await;
+    let export = action(&t, "导出 .lrc");
+    let path = dir.path().join("stale.lrc");
+    call(
+        &t.host,
+        "subtitles.local.save",
+        json!({
+            "videoId":"BV1FIXTURE001","partId":"1000","format":"lrc",
+            "cues":[{"text":"新内容","fromMs":0,"toMs":1000}]
+        }),
+    )
+    .await
+    .unwrap();
+    submit(&mut t, export, path.to_str().unwrap()).unwrap();
+    settle(&mut t).await;
+    assert!(!path.exists());
+    assert_eq!(t.subtitle(0), "新内容");
+    assert!(
+        t.blocks()
+            .iter()
+            .any(|b| matches!(b,Block::Text(message) if message.contains("更改")))
+    );
+    assert!(t.take_settings_patch().is_none());
+}
+
+#[tokio::test]
+async fn owner_rejects_lossy_track_keys_and_preserves_explicit_toggles() {
+    let (_dir, mut t) = fixture(json!({"showSubtitles":true,"showDanmaku":true})).await;
+    t.open("BV1FIXTURE001", "1000");
+    settle(&mut t).await;
+    let original = t.primary;
+    assert!(
+        t.handle("tracks.primary", json!({"track":u64::MAX}))
+            .is_err()
+    );
+    assert!(
+        t.handle("tracks.secondary", json!({"track":"/private/example"}))
+            .is_err()
+    );
+    assert!(t.handle("tracks.danmaku", json!({"enabled":null})).is_err());
+    assert_eq!(t.primary, original);
+    assert!(t.take_settings_patch().is_none());
+    t.handle("tracks.danmaku", json!({"enabled":false}))
+        .unwrap();
+    assert_eq!(
+        t.take_settings_patch().unwrap()["danmaku"]["enabled"],
+        false
+    );
+    t.handle("tracks.danmaku", json!({"enabled":false}))
+        .unwrap();
+    assert!(t.take_settings_patch().is_none());
+    assert!(!t.should_flush(true, true).unwrap());
+    assert!(t.should_flush(false, true).unwrap());
 }

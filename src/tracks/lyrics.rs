@@ -1,10 +1,25 @@
 //! Keep the current track live while loading, saving or exporting. Every
 //! input/confirmation is bound to the part and stored revision it opened on.
+use super::planner::{Selection, token};
 use super::{Choice, Host, Load, Lyrics, Result, Target, Tracks, call, format};
 use crate::model::{Action, Block, Button};
 use miaobb_native_core::domain::catalog::SubtitleCue;
 use miaobb_native_core::infrastructure::storage::sqlite::MAX_LOCAL_LYRICS_LABEL_CHARS;
 use serde_json::{Value, json};
+
+#[derive(serde::Deserialize)]
+struct Intent {
+    op: Option<String>,
+    selection: Option<Selection>,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Completion {
+    selection: Selection,
+    notice: String,
+}
 
 enum Outcome {
     Saved(Lyrics, bool),
@@ -175,68 +190,61 @@ impl Tracks {
     }
 
     pub(super) fn edit_lyrics(&mut self, payload: Value) -> Result<()> {
-        if !self.subtitles_enabled() {
-            return Err("请先开启字幕与歌词".into());
+        let input = payload["input"].as_str();
+        let intent:Intent=self.decide(json!({
+            "type":"lyric","op":payload["op"].as_str().map(token),
+            "selection":self.selection(),"enabled":self.subtitles_enabled(),"busy":self.editor.busy(),
+            "samePart":payload["videoId"]==self.media.video_id && payload["partId"]==self.media.part_id,
+            "sameRevision":payload.get("version")==Some(&json!(self.local().map(|l|l.updated_at))),
+            "hasInput":input.is_some(),"blank":input.is_some_and(|v|v.trim().is_empty()),
+            "canExport":self.cues(self.primary).is_some_and(|c|!c.lines.is_empty()),
+            "ready":self.lyrics.get().is_some(),"local":self.local().is_some(),
+            "bilingual":self.local().is_some_and(|l|!l.translation.lines.is_empty()),
+        }))?;
+        if let Some(message) = intent.error {
+            return Err(message);
         }
-        if self.editor.busy() {
-            return Err("正在处理歌词，请稍候".into());
-        }
-        if payload["videoId"] != self.media.video_id
-            || payload["partId"] != self.media.part_id
-            || payload.get("version") != Some(&json!(self.local().map(|l| l.updated_at)))
-        {
-            return Err("视频或歌词已更改，请重新打开编辑框".into());
-        }
-        let op = payload["op"].as_str().ok_or("缺少歌词操作")?;
-        if op == "edit" {
-            let local = self.local().ok_or("未找到本地歌词")?;
-            let bilingual = !local.translation.lines.is_empty();
-            if self.primary != Some(Choice::Lyrics) {
-                self.primary = Some(Choice::Lyrics);
-                self.secondary = bilingual.then_some(Choice::Translation);
-            }
-            self.line_page = Some(0);
+        if let Some(selection) = intent.selection {
+            self.select(selection);
             return Ok(());
         }
+        let op = intent.op.ok_or("缺少歌词操作")?;
         let input = if op == "remove" {
             ""
         } else {
-            payload["input"].as_str().ok_or("缺少歌词输入")?
+            input.ok_or("缺少歌词输入")?
         };
         format::check_input(input)?;
         let index = payload["line"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok());
-        let mut export = None;
-        let pending = match op {
-            "export" => {
-                let cues = self
-                    .cues(self.primary)
-                    .filter(|c| !c.lines.is_empty())
-                    .ok_or("没有可导出的字幕")?;
-                let label = if self.primary == Some(Choice::Lyrics) {
-                    self.local().map(|l| l.label.as_str()).unwrap_or_default()
-                } else {
-                    &self.media.video_id
-                };
-                export = Some(format::export_lrc(
-                    label,
-                    cues,
-                    self.cues(self.secondary),
-                    self.offset_ms,
-                ));
-                "正在导出歌词…"
-            }
-            "file" | "paste" if self.lyrics.get().is_some() => "正在导入歌词…",
-            "remove" if self.local().is_some() => "正在移除本地歌词…",
-            "line" | "translation" | "time" | "rename" if self.local().is_some() => "正在保存歌词…",
-            _ => return Err("无效的本地歌词操作".into()),
+        let export = if op == "export" {
+            let cues = self.cues(self.primary).ok_or("没有可导出的字幕")?;
+            let label = if self.primary == Some(Choice::Lyrics) {
+                self.local().map(|l| l.label.as_str()).unwrap_or_default()
+            } else {
+                &self.media.video_id
+            };
+            Some(format::export_lrc(
+                label,
+                cues,
+                self.cues(self.secondary),
+                self.offset_ms,
+            ))
+        } else {
+            None
         };
-        self.editor.retry = Some(self.lyric_action(op, index, "请修改后重试", input));
-        self.editor.notice = pending.into();
+        self.editor.retry = Some(self.lyric_action(
+            payload["op"].as_str().ok_or("缺少歌词操作")?,
+            index,
+            "请修改后重试",
+            input,
+        ));
+        self.editor.notice = intent.notice.ok_or("缺少歌词处理状态")?;
         self.editor.job = self.start_load(apply(
             self.host.clone(),
             self.media.clone(),
+            op,
             payload,
             export,
         ));
@@ -254,57 +262,28 @@ impl Tracks {
             return false;
         };
         self.editor.retry = None;
-        match outcome {
-            Outcome::Changed(item) => {
-                self.lyrics = Load::Ready(item);
-                if self.primary == Some(Choice::Lyrics) {
-                    self.primary = None;
-                    self.secondary = None;
-                    self.line_page = None;
-                } else if self.secondary == Some(Choice::Lyrics) && self.local().is_none() {
-                    self.secondary = None;
-                }
-                self.editor.notice = "本地歌词已被更改，已重新读取，请重新编辑".into();
+        let had_translation = self.local().map(|item| !item.translation.lines.is_empty());
+        let (result, update) = match outcome {
+            Outcome::Changed(item) => ("changed", Some(item)),
+            Outcome::Saved(item, true) => ("imported", Some(Some(item))),
+            Outcome::Saved(item, false) => ("saved", Some(Some(item))),
+            Outcome::Removed => ("removed", Some(None)),
+            Outcome::Exported => ("exported", None),
+        };
+        if let Some(item) = update {
+            self.lyrics = Load::Ready(item);
+        }
+        let completion=self.decide::<Completion>(json!({
+            "type":"lyricResult","selection":self.selection(),"outcome":result,
+            "hadTranslation":had_translation,"lines":self.local().map_or(0,|l|l.primary.lines.len()),
+            "bilingual":self.local().is_some_and(|l|!l.translation.lines.is_empty())
+        }));
+        match completion {
+            Ok(plan) => {
+                self.select(plan.selection);
+                self.editor.notice = plan.notice;
             }
-            Outcome::Saved(item, imported) => {
-                let bilingual = !item.translation.lines.is_empty();
-                if imported {
-                    self.primary = Some(Choice::Lyrics);
-                    self.secondary = bilingual.then_some(Choice::Translation);
-                    self.offset_ms = 0;
-                    self.line_page = None;
-                } else if self.primary == Some(Choice::Lyrics) {
-                    if !bilingual && self.secondary == Some(Choice::Translation) {
-                        self.secondary = None;
-                    } else if bilingual
-                        && self.secondary.is_none()
-                        && self
-                            .local()
-                            .is_some_and(|previous| previous.translation.lines.is_empty())
-                    {
-                        self.secondary = Some(Choice::Translation);
-                    }
-                }
-                self.editor.notice = if imported {
-                    format!("已导入 {} 句歌词", item.primary.lines.len())
-                } else {
-                    "已保存本地歌词".into()
-                };
-                self.lyrics = Load::Ready(Some(item));
-            }
-            Outcome::Removed => {
-                self.lyrics = Load::Ready(None);
-                if self.primary == Some(Choice::Lyrics) {
-                    self.primary = None; // sync() will select a valid online track.
-                    self.secondary = None;
-                    self.offset_ms = 0;
-                    self.line_page = None;
-                } else if self.secondary == Some(Choice::Lyrics) {
-                    self.secondary = None;
-                }
-                self.editor.notice = "已移除本地歌词".into();
-            }
-            Outcome::Exported => self.editor.notice = "已导出 .lrc 文件".into(),
+            Err(error) => self.editor.job = Load::Error(error),
         }
         true
     }
@@ -350,7 +329,7 @@ fn edit(doc: &mut format::Document, op: &str, line: Option<u64>, text: &str) -> 
                 doc.translations[i].to_ms = to;
             }
         }
-        "translation" if text.is_empty() => {
+        "clearTranslation" => {
             if let Some(i) = paired {
                 doc.translations.remove(i);
             }
@@ -374,18 +353,12 @@ fn edit(doc: &mut format::Document, op: &str, line: Option<u64>, text: &str) -> 
 async fn apply(
     host: Host,
     media: Target,
+    operation: String,
     payload: Value,
     export: Option<String>,
 ) -> Result<Outcome> {
-    let op = payload["op"].as_str().ok_or("缺少歌词操作")?;
+    let op = operation.as_str();
     let input = payload["input"].as_str().unwrap_or_default().to_owned();
-    if let Some(text) = export {
-        tokio::task::spawn_blocking(move || format::write_new(&input, &text))
-            .await
-            .map_err(|_| "文件写入已中断")??;
-        return Ok(Outcome::Exported);
-    }
-
     // Validate files before touching the current lyrics. Re-check the native
     // revision after parsing, including for the formerly empty case.
     let imported = match op {
@@ -406,8 +379,20 @@ async fn apply(
             stored.map(Lyrics::from_stored).transpose()?,
         ));
     }
+    if let Some(text) = export {
+        tokio::task::spawn_blocking(move || format::write_new(&input, &text))
+            .await
+            .map_err(|_| "文件写入已中断")??;
+        return Ok(Outcome::Exported);
+    }
+
+    let mut params = media.payload();
+    params["expectedVersion"] = payload["version"].clone();
     if op == "remove" {
-        let response = call(&host, "subtitles.local.remove", media.payload()).await?;
+        let response = call(&host, "subtitles.local.remove", params).await?;
+        if response["conflict"] == true {
+            return Ok(Outcome::Changed(media.lyrics(host).await?));
+        }
         if response["removed"] != true {
             return Err("未能移除本地歌词".into());
         }
@@ -422,12 +407,14 @@ async fn apply(
         edit(&mut doc, op, payload["line"].as_u64(), &input)?;
         doc
     };
-    let mut params = media.payload();
     params["label"] = json!(doc.label);
     params["format"] = json!(doc.format);
     params["cues"] = json!(doc.cues);
     params["secondaryCues"] = json!(doc.translations);
     let mut response = call(&host, "subtitles.local.save", params).await?;
+    if response["conflict"] == true {
+        return Ok(Outcome::Changed(media.lyrics(host).await?));
+    }
     let saved = serde_json::from_value(response["item"].take()).map_err(|_| "无法读取保存结果")?;
     Ok(Outcome::Saved(Lyrics::from_stored(saved)?, is_import))
 }

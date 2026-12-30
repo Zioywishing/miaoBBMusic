@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "id": "dev.miaobili.rewind",
   "name": "回退 10 秒",
   "version": "1.0.0",

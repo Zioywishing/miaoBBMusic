@@ -50,6 +50,8 @@ def community():
     nav("home")
     tap("go.detail", delay=.6)
     check("detail-with-replies", "detail", frame=True, has="watch.thread")
+    if not hits(read(), "player.toggle"):
+        tap("player.controls", delay=.55)
     tap("player.toggle")
     tap("watch.thread", delay=.48)
     check("authenticated-thread", "detail", auth=True, has="watch.threadBack", shot=True)

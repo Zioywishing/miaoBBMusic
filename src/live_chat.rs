@@ -1,12 +1,16 @@
 //! Room-scoped counterpart of LiveDanmakuClient.ts. NativeHost supplies the
 //! authenticated room ticket, endpoints, blocklist and user-initiated post RPC.
 //! Chat notifications arrive on /sub, not the host's invalidation stream.
-use crate::model::{Host, Page, Route, call};
+use crate::{
+    bindings::Program,
+    model::{Host, Page, Route, call},
+};
 use anyhow::{Result, ensure};
 use flate2::read::ZlibDecoder;
 use futures_util::{SinkExt, StreamExt};
 use miaobb_native_core::domain::catalog::{LiveDanmuHost, LiveDanmuInfo};
 use regex::{RegexSet, RegexSetBuilder};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use skia_safe::{
     self as sk,
@@ -51,7 +55,6 @@ const BEAT: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(75);
 const RENEW: Duration = Duration::from_secs(3600);
 const POLL_LEASE: Duration = Duration::from_secs(90);
-const RETRY_SECONDS: [u64; 5] = [1, 2, 4, 8, 15];
 
 fn number(v: &Value) -> u64 {
     v.as_u64()
@@ -180,9 +183,20 @@ impl Feed {
             self.push(msg);
         }
     }
-    fn publish(&mut self, page: &mut Page) {
+    fn publish(&mut self, page: &mut Page, replace: bool) {
         page.extra["danmakuStatus"] = json!(self.status);
-        page.extra["messages"] = Value::Array(self.messages.iter().cloned().collect());
+        if !replace && let Some(rows) = page.extra["messages"].as_array_mut() {
+            rows.extend(
+                self.messages
+                    .iter()
+                    .skip(self.messages.len() - self.unpublished)
+                    .cloned(),
+            );
+            rows.drain(..rows.len().saturating_sub(HISTORY));
+        } else {
+            page.extra["messages"] = Value::Array(self.messages.iter().cloned().collect());
+        }
+        self.unpublished = 0;
         if let Some(count) = self.online {
             page.extra["room"]["online"] = json!(count);
         }
@@ -218,10 +232,52 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Observation {
+    requested: bool,
+    room: u64,
+    live: bool,
+    active: u64,
+    offline: bool,
+    refresh: bool,
+    fresh: bool,
+    finished: bool,
+    status: &'static str,
+}
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Intent {
+    Stop,
+    Suspend,
+    Start { retry_seconds: Vec<u64> },
+    Reconnect { retry_seconds: Vec<u64> },
+    Keep,
+    Error,
+}
+
+fn room_id(n: u64) -> String {
+    if n == 0 { String::new() } else { n.to_string() }
+}
+impl Observation {
+    fn intent(&self, program: &Program) -> crate::model::Result<Intent> {
+        program.social(&json!({"type":"liveChat","requested":self.requested,"room":room_id(self.room),
+            "active":room_id(self.active),"live":self.live,"fresh":self.fresh,"finished":self.finished,
+            "status":self.status,"refresh":self.refresh,"offline":self.offline}))
+            .map_err(|_|"直播弹幕连接状态异常，请重试".to_owned())
+    }
+}
+
 #[derive(Default)]
 pub struct LiveChat {
     active: Option<Session>,
     wake: crate::wakeup::WakeupHub,
+    last: Option<Observation>,
+    offline: bool,
+    refresh: bool,
 }
 
 impl LiveChat {
@@ -257,93 +313,134 @@ impl LiveChat {
 
     pub fn disconnect(&mut self) {
         self.active = None;
+        self.last = None;
+        self.refresh = false;
     }
 
-    /// Immediately aborts any stale WebSocket/backoff task and reconnects with
-    /// a fresh ticket while preserving already-received room messages.
-    pub fn reconnect(&mut self, host: &Host, runtime: &Handle) {
-        let Some(active) = self.active.as_mut() else {
-            return;
+    pub(crate) fn network_changed(&mut self, available: bool) {
+        self.offline = !available;
+        self.refresh = available && self.active.is_some();
+        self.last = None;
+    }
+
+    fn start(&mut self, host: &Host, runtime: &Handle, room: u64, retry: Vec<u64>, resume: bool) {
+        let mut next = Feed {
+            status: "connecting",
+            dirty: true,
+            wake: self.wake.clone(),
+            ..Feed::default()
         };
-        active.task.abort();
-        let room = active.room;
-        if let Ok(mut feed) = active.feed.lock() {
-            feed.status("connecting");
-            feed.unpublished = 0;
+        let mut enabled = true;
+        if let Some(old) = self.active.take()
+            && resume
+            && old.room == room
+        {
+            old.task.abort();
+            enabled = old.enabled;
+            if let Ok(mut previous) = old.feed.lock() {
+                next.messages = std::mem::take(&mut previous.messages);
+                next.online = previous.online;
+            }
         }
-        *active.overlay.get_mut() = Overlay::default();
-        active.task = runtime.spawn(subscribe(host.clone(), room, active.feed.clone()));
+        // Each attempt owns a distinct queue. Late reads from an aborted
+        // socket cannot publish into the replacement session.
+        let feed = Arc::new(Mutex::new(next));
+        let task = runtime.spawn(subscribe(host.clone(), room, feed.clone(), retry));
+        self.active = Some(Session {
+            room,
+            task,
+            feed,
+            publish_at: Instant::now(),
+            enabled,
+            overlay: RefCell::default(),
+        });
     }
 
-    /// Poll from App::tick. Replacing the room DTO while changing qualities
-    /// retains the active stream. Leaving the room disposes it immediately.
-    pub fn poll(&mut self, host: &Host, runtime: &Handle, route: &Route, page: &mut Page) -> bool {
+    /// Sample structural changes only. Heartbeats, incoming messages and
+    /// overlay frames never enter the VM or hold a lock while it executes.
+    pub(crate) fn poll(
+        &mut self,
+        program: &Program,
+        host: &Host,
+        runtime: &Handle,
+        route: &Route,
+        page: &mut std::rc::Rc<Page>,
+    ) -> crate::model::Result<bool> {
+        if route.name != "live" && self.active.is_none() {
+            return Ok(false);
+        }
         let detail = &page.extra["room"];
         let room = number(&detail["roomId"]);
-        if route.name != "live"
-            || number(&route.params["roomId"]) == 0
-            || room == 0
-            || number(&detail["liveStatus"]) != 1
-        {
-            self.active = None;
-            if route.name == "live" && page.extra.get("messages").is_some() {
-                if let Some(data) = page.extra.as_object_mut() {
-                    data.remove("messages");
-                    data.remove("danmakuStatus");
-                }
-                return true;
-            }
-            return false;
-        }
         let fresh = !page.extra["messages"].is_array();
-        let start = self
-            .active
-            .as_ref()
-            .is_none_or(|s| s.room != room || (fresh && s.task.is_finished()));
-        if start {
-            self.active = None;
-            let feed = Arc::new(Mutex::new(Feed {
-                status: "connecting",
-                dirty: true,
-                wake: self.wake.clone(),
-                ..Feed::default()
-            }));
-            let task = runtime.spawn(subscribe(host.clone(), room, feed.clone()));
-            self.active = Some(Session {
-                room,
-                task,
-                feed,
-                publish_at: Instant::now(),
-                enabled: true,
-                overlay: RefCell::default(),
-            });
+        let active = self.active.as_ref();
+        let seen = Observation {
+            requested: route.name == "live" && number(&route.params["roomId"]) > 0,
+            room,
+            live: number(&detail["liveStatus"]) == 1,
+            active: active.map_or(0, |s| s.room),
+            offline: self.offline,
+            refresh: self.refresh,
+            fresh,
+            finished: active.is_some_and(|s| s.task.is_finished()),
+            status: active
+                .and_then(|s| s.feed.lock().ok().map(|f| f.status))
+                .unwrap_or_default(),
+        };
+        let mut replace = fresh;
+        if self.last != Some(seen) {
+            self.last = Some(seen);
+            self.refresh = false;
+            let intent = match seen.intent(program) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.active = None;
+                    return Err(e);
+                }
+            };
+            match intent {
+                Intent::Stop => {
+                    self.active = None;
+                    if route.name == "live" && page.extra.get("messages").is_some() {
+                        if let Some(data) = std::rc::Rc::make_mut(page).extra.as_object_mut() {
+                            data.remove("messages");
+                            data.remove("danmakuStatus");
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                Intent::Suspend => {
+                    if let Some(session) = self.active.as_ref() {
+                        session.task.abort();
+                        update(&session.feed, |f| f.status("disconnected"));
+                    }
+                }
+                Intent::Start { retry_seconds } => {
+                    self.start(host, runtime, room, retry_seconds, false);
+                    replace = true;
+                }
+                Intent::Reconnect { retry_seconds } => {
+                    self.start(host, runtime, room, retry_seconds, true);
+                    replace = true;
+                }
+                Intent::Error => {
+                    if let Some(session) = self.active.as_ref() {
+                        update(&session.feed, |f| f.status("error"));
+                    }
+                }
+                Intent::Keep => {}
+            }
         }
         let Some(active) = self.active.as_mut() else {
-            return false;
+            return Ok(false);
         };
         let now = Instant::now();
         let Ok(mut feed) = active.feed.lock() else {
-            return false;
+            return Err("无法读取直播弹幕".into());
         };
         feed.last_poll = Some(now);
-        if !fresh && now < active.publish_at {
-            return false;
-        }
-        if active.task.is_finished() {
-            match feed.status {
-                "suspended" => {
-                    // Resume after a background pause with a fresh room ticket.
-                    feed.status("connecting");
-                    feed.unpublished = 0;
-                    *active.overlay.get_mut() = Overlay::default();
-                    active.task = runtime.spawn(subscribe(host.clone(), room, active.feed.clone()));
-                }
-                "error" | "disconnected" => {}
-                _ => feed.status("error"),
-            }
-        }
-        if !fresh && !feed.dirty {
-            return false;
+        if !replace && (now < active.publish_at || !feed.dirty) {
+            return Ok(false);
         }
         if active.enabled {
             let overlay = active.overlay.get_mut();
@@ -361,23 +458,33 @@ impl LiveChat {
                 }
             }
         }
-        feed.unpublished = 0;
-        feed.publish(page);
+        feed.publish(std::rc::Rc::make_mut(page), replace);
         // Coalesce bursts instead of rebuilding all retained nodes per event.
         active.publish_at = now + Duration::from_millis(80);
-        true
+        Ok(true)
     }
 
     /// Called by the mutation completion handler only after NativeHost has
     /// acknowledged the user's submission. Never echoes a failed post.
-    pub fn sent(&self, auth: &Value, payload: &Value) {
-        let Some(active) = &self.active else { return };
-        if active.room != number(&payload["roomId"]) {
-            return;
-        }
-        let Some(msg) = user_message(payload) else {
-            return;
+    pub(crate) fn sent(
+        &self,
+        program: &Program,
+        auth: &Value,
+        payload: &Value,
+    ) -> crate::model::Result<()> {
+        let Some(active) = &self.active else {
+            return Ok(());
         };
+        let echo: bool = program
+            .social(
+                &json!({"type":"liveEcho","room":room_id(number(&payload["roomId"])),
+            "active":room_id(active.room)}),
+            )
+            .map_err(|_| "弹幕已发送，本地显示失败")?;
+        if !echo {
+            return Ok(());
+        }
+        let msg = message(payload);
         let user = &auth["user"];
         let author = ["displayName", "name"]
             .into_iter()
@@ -393,34 +500,52 @@ impl LiveChat {
                 "color":"#ffffff","timestamp":timestamp}),
             );
         });
+        Ok(())
     }
 }
 
-fn user_message(payload: &Value) -> Option<&str> {
-    payload["msg"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| (1..=40).contains(&s.chars().count()))
+fn message(payload: &Value) -> &str {
+    payload["msg"].as_str().unwrap_or_default().trim()
 }
 
-/// Only the explicit composer submission invokes this function. The
-/// subscription below never posts, retries a post, or replays a draft.
-pub async fn send(host: &Host, payload: Value) -> crate::model::Result<String> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PostPlan {
+    Invalid { error: String },
+    Send(Post),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Post {
+    timeout_ms: u64,
+    success: String,
+    failure: String,
+    timeout: String,
+}
+
+pub(crate) fn prepare(program: &Program, payload: &Value) -> crate::model::Result<Post> {
+    let input = json!({"type":"livePost","room":room_id(number(&payload["roomId"])),
+        "length":message(payload).chars().count()});
+    match program.social(&input).map_err(|_| "直播弹幕发送请求无效")? {
+        PostPlan::Invalid { error } => Err(error),
+        PostPlan::Send(plan) => Ok(plan),
+    }
+}
+
+/// A single explicit submission. Never replay after a timeout.
+pub(crate) async fn send(host: &Host, payload: Value, plan: Post) -> crate::model::Result<String> {
     let room = number(&payload["roomId"]);
-    if room == 0 {
-        return Err("无效的直播间号".into());
-    }
-    let msg = user_message(&payload).ok_or("请输入 1 至 40 个字的弹幕")?;
+    let msg = message(&payload);
     let reply = timeout(
-        Duration::from_secs(20),
+        Duration::from_millis(plan.timeout_ms),
         call(host, "live.sendDanmaku", json!({"roomId":room,"msg":msg})),
     )
     .await
-    .map_err(|_| "发送超时，无法确认弹幕是否已发送")??;
+    .map_err(|_| plan.timeout)??;
     if reply["sent"] != true {
-        return Err("发送失败，请稍后重试".into());
+        return Err(plan.failure);
     }
-    Ok("弹幕已发送".into())
+    Ok(plan.success)
 }
 
 // Only allow the TLS relay names supplied by the Bilibili source. Don't let
@@ -674,8 +799,8 @@ impl<'a> Decoder<'a> {
 
 // Some platforms pause UI ticks without dropping the native window. Bound
 // such a session too, including any in-progress handshake or reconnect timer.
-async fn subscribe(host: Host, room: u64, feed: Shared) {
-    let running = listen(host, room, feed.clone());
+async fn subscribe(host: Host, room: u64, feed: Shared, retry: Vec<u64>) {
+    let running = listen(host, room, feed.clone(), retry);
     tokio::pin!(running);
     loop {
         let last_poll = match feed.lock() {
@@ -704,7 +829,7 @@ async fn subscribe(host: Host, room: u64, feed: Shared) {
     }
 }
 
-async fn listen(host: Host, room: u64, feed: Shared) {
+async fn listen(host: Host, room: u64, feed: Shared, retry: Vec<u64>) {
     let mut failures = 0;
     let mut server = 0;
     let mut sequence = 0;
@@ -720,7 +845,7 @@ async fn listen(host: Host, room: u64, feed: Shared) {
             continue;
         }
         // Rotate servers and obtain a fresh ticket on each attempt.
-        let Some(&seconds) = RETRY_SECONDS.get(failures) else {
+        let Some(&seconds) = retry.get(failures) else {
             update(&feed, |f| f.status("error"));
             return;
         };
@@ -1067,13 +1192,16 @@ impl LiveChat {
     pub fn enabled(&self) -> bool {
         self.active.as_ref().is_some_and(|s| s.enabled)
     }
-    pub fn toggle(&mut self) {
+    pub(crate) fn toggle(&mut self, program: &Program) -> crate::model::Result<()> {
         if let Some(active) = self.active.as_mut() {
-            active.enabled = !active.enabled;
+            active.enabled = program
+                .social(&json!({"type":"liveToggle","enabled":active.enabled}))
+                .map_err(|_| "弹幕开关操作失败")?;
             let overlay = active.overlay.get_mut();
             overlay.pending.clear();
             overlay.fade.to(if active.enabled { 1. } else { 0. }, false);
         }
+        Ok(())
     }
     /// Called with the same clipped, local canvas as the video surface.
     #[allow(clippy::too_many_arguments)]
@@ -1202,6 +1330,87 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn incremental_publish_keeps_only_new_rows_and_caps_history() {
+        let mut feed = Feed::default();
+        let mut page = Page::default();
+        for i in 0..HISTORY {
+            feed.push(json!({"id":i}));
+        }
+        feed.publish(&mut page, true);
+        feed.push(json!({"id":HISTORY}));
+        feed.publish(&mut page, false);
+        feed.status("disconnected");
+        feed.publish(&mut page, false);
+        let messages = page.extra["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), HISTORY);
+        assert_eq!(messages[0]["id"], 1);
+        assert_eq!(messages[HISTORY - 1]["id"], HISTORY);
+        assert_eq!(feed.unpublished, 0);
+    }
+
+    #[tokio::test]
+    async fn owner_room_session_preserves_history_across_network_and_rejects_late_echo() {
+        use miaobb_native_host::{HostConfig, NativeHost};
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHost::new(HostConfig {
+            data_dir: dir.path().to_owned(),
+            platform: "desktop".into(),
+            source_mode: Some("fixture".into()),
+        })
+        .await
+        .unwrap();
+        let owner = crate::script::Script::new().unwrap().program();
+        let mut chat = LiveChat::default();
+        let mut page = std::rc::Rc::new(Page {
+            extra: json!({"room":{"roomId":42,"liveStatus":1}}),
+            ..Default::default()
+        });
+        let route = Route::new("live", json!({"roomId":42}));
+        let runtime = Handle::current();
+        assert!(
+            chat.poll(&owner, &host, &runtime, &route, &mut page)
+                .unwrap()
+        );
+        let previous = chat.active.as_ref().unwrap().feed.clone();
+        let payload = json!({"roomId":42,"msg":"  测试  "});
+        let post = prepare(&owner, &payload).unwrap();
+        assert_eq!(
+            send(&host, payload.clone(), post).await.unwrap(),
+            "弹幕已发送"
+        );
+        chat.sent(&owner, &Value::Null, &payload).unwrap();
+        chat.network_changed(false);
+        chat.poll(&owner, &host, &runtime, &route, &mut page)
+            .unwrap();
+        chat.network_changed(true);
+        assert!(
+            chat.poll(&owner, &host, &runtime, &route, &mut page)
+                .unwrap()
+        );
+        assert!(!Arc::ptr_eq(&previous, &chat.active.as_ref().unwrap().feed));
+        assert_eq!(page.extra["messages"][0]["text"], "测试");
+        std::rc::Rc::make_mut(&mut page).extra["room"]["roomId"] = json!(43);
+        let next = Route::new("live", json!({"roomId":43}));
+        chat.poll(&owner, &host, &runtime, &next, &mut page)
+            .unwrap();
+        chat.sent(&owner, &Value::Null, &payload).unwrap();
+        assert!(
+            chat.active
+                .as_ref()
+                .unwrap()
+                .feed
+                .lock()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        chat.poll(&owner, &host, &runtime, &Route::root("home"), &mut page)
+            .unwrap();
+        assert!(chat.active.is_none());
+        assert!(chat.next_deadline().is_none());
     }
 
     #[test]
@@ -1363,10 +1572,15 @@ mod tests {
     }
     #[test]
     fn user_posts_are_trimmed_and_validated_without_network_io() {
-        assert_eq!(user_message(&json!({"msg":"  现场  "})), Some("现场"));
-        assert!(user_message(&json!({"msg":" "})).is_none());
-        assert!(user_message(&json!({"msg":"弹".repeat(40)})).is_some());
-        assert!(user_message(&json!({"msg":"弹".repeat(41)})).is_none());
+        let owner = crate::script::Script::new().unwrap().program();
+        let post = |msg: &str| prepare(&owner, &json!({"roomId":99,"msg":msg}));
+        assert_eq!(message(&json!({"msg":"  现场  "})), "现场");
+        assert!(post("  现场  ").is_ok());
+        assert!(post(" ").is_err());
+        assert!(post(&"弹".repeat(40)).is_ok());
+        assert!(post(&"弹".repeat(41)).is_err());
+        assert!(post(&"🐈".repeat(40)).is_ok());
+        assert!(post(&"🐈".repeat(41)).is_err());
     }
 
     #[tokio::test]
@@ -1386,7 +1600,7 @@ mod tests {
                 enabled: true,
                 overlay: RefCell::new(Overlay::default()),
             }),
-            wake: crate::wakeup::WakeupHub::default(),
+            ..Default::default()
         };
         chat.active
             .as_mut()
@@ -1430,7 +1644,8 @@ mod tests {
         let x1 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
         assert!(x1 < x0 * (800. / 640.));
         // Toggle off: smoothly fades out over 120 ms rather than wiping immediately.
-        chat.toggle();
+        chat.toggle(&crate::script::Script::new().unwrap().program())
+            .unwrap();
         assert!(chat.moving(&settings));
         {
             let _f = crate::motion::Frame::at(t0 + Duration::from_millis(60));

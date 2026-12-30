@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "id": "org.miaobb.pitch",
   "version": "2.0.0",
   "author": "MiaoBili",
@@ -20,8 +20,7 @@
       "min": -12,
       "max": 12,
       "step": 1,
-      "unit": " st",
-      "slot": 0
+      "unit": " st"
     },
     {
       "id": "cents",
@@ -30,8 +29,7 @@
       "min": -50,
       "max": 50,
       "step": 5,
-      "unit": " ct",
-      "slot": 1
+      "unit": " ct"
     },
     {
       "id": "leveling",
@@ -40,8 +38,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "unit": "",
-      "slot": 2
+      "unit": ""
     },
     {
       "id": "targetLufs",
@@ -50,8 +47,7 @@
       "min": -20,
       "max": -12,
       "step": 1,
-      "unit": " LUFS",
-      "slot": 3
+      "unit": " LUFS"
     },
     {
       "id": "limiter",
@@ -60,8 +56,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "unit": "",
-      "slot": 5
+      "unit": ""
     }
   ],
   "presets": [

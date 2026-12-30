@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 #[path = "android.rs"]
 pub(crate) mod android;
+mod commands;
 mod cover;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod desktop_store;
@@ -13,6 +14,9 @@ mod extension_controllers;
 mod extensions;
 mod following;
 mod gpu_warmup;
+#[cfg(all(feature = "fixtures", not(target_os = "android")))]
+#[path = "test_driver.rs"]
+pub mod test_driver;
 pub(crate) use discussion::Discussion;
 pub(crate) use following::Following;
 mod gesture;
@@ -24,8 +28,10 @@ mod navigation;
 mod overlay_motion;
 pub(crate) mod popup;
 mod render;
+mod router;
 pub(crate) mod shortcuts;
 mod update;
+mod writes;
 
 use crate::{
     catalog,
@@ -96,7 +102,7 @@ pub struct LaunchOptions {
     pub coarse: bool,
     pub reduced_motion: bool,
     pub force_dark: bool,
-    pub initial_route: Option<Route>,
+    pub initial_route: Option<(&'static str, Value)>,
     pub import_mbx: Option<PathBuf>,
     pub raster_color_type: Option<sk::ColorType>,
     pub renderer_is_gpu: bool,
@@ -559,7 +565,7 @@ pub struct App {
     rx: Receiver<Event>,
     path: PathBuf,
     screen: Screen,
-    stack: Vec<Screen>,
+    retained_pages: std::collections::BTreeMap<u64, Screen>,
     previous: Option<(Route, Instant)>,
     leaving_dialog: Option<Screen>,
     dialog_motion: popup::DialogMotion,
@@ -580,7 +586,7 @@ pub struct App {
     last_leave: Option<Instant>,
     fills: u8,
     navigation: crate::chrome::NavigationBar,
-    tab_cache: navigation::TabCache,
+    tab_cache: router::Resources,
     need_snapshot: bool,
     detail_part_switch: bool,
     generation: u64,
@@ -588,7 +594,8 @@ pub struct App {
     fetching: bool,
     appending: bool,
     mutation: Option<(&'static str, Value)>,
-    optimistic: Option<navigation::OptimisticRollback>,
+    operation: Option<u64>,
+    optimistic: Option<u64>,
     request: Option<AbortHandle>,
     extras: Option<AbortHandle>,
     refresh: Option<Instant>,
@@ -605,6 +612,7 @@ pub struct App {
     settings: Value,
     auth: Value,
     dismissed_session: Option<u64>,
+    tasks: crate::bindings::Tasks,
     inbox: inbox::Inbox,
     following: Following,
     discussion: Discussion,
@@ -702,10 +710,6 @@ impl App {
         let host = runtime.block_on(NativeHost::new(config))?;
         let snapshot = runtime.block_on(host.dispatch("app.getCoreSnapshot", json!({})))?;
         let settings = snapshot["settings"].clone();
-        let mut home = Route::root("home");
-        if settings["showHomeCategories"] == true && settings["lastFeedCategory"].is_string() {
-            home.params = json!({"category":settings["lastFeedCategory"]});
-        }
         let (tx, rx) = mpsc::channel();
         let tx = UiSender {
             send: tx,
@@ -713,15 +717,24 @@ impl App {
         };
         let now = Instant::now();
         let scene = Scene::new_at(engine, view.viewport, now)?;
+        let program = scene.script.program();
+        let home = Route::new(
+            "home",
+            program.navigation(
+                &json!({"op":"boot","categories":settings["showHomeCategories"]==true,
+            "last":settings["lastFeedCategory"]}),
+            )?,
+        );
+        let tab_cache = router::Resources::new(program);
         let mut images = Images::new(handle.clone())?;
         images.attach_host(host.clone());
         images.set_avif_decoder(options.avif_decoder.clone());
         images.set_wakeup(wake.clone());
         let mut player = Playback::new(host.clone(), handle.clone());
         player.set_wakeup(wake.clone());
-        let mut tracks = Tracks::new(host.clone(), handle.clone());
+        let mut tracks = Tracks::new(host.clone(), handle.clone(), scene.script.program());
         tracks.set_wakeup(wake.clone());
-        let queue = Queue::with_wakeup(host.clone(), handle, wake.clone());
+        let queue = Queue::with_wakeup(host.clone(), handle, wake.clone(), scene.script.program());
         let mut live_chat = crate::live_chat::LiveChat::default();
         live_chat.set_wakeup(wake.clone());
 
@@ -750,7 +763,7 @@ impl App {
             scene,
             images,
             screen: Screen::new(home),
-            stack: vec![],
+            retained_pages: Default::default(),
             previous: None,
             leaving_dialog: None,
             outgoing: None,
@@ -769,7 +782,7 @@ impl App {
             search_flight: None,
             last_leave: None,
             fills: 0,
-            tab_cache: navigation::TabCache::default(),
+            tab_cache,
             need_snapshot: false,
             detail_part_switch: false,
             generation: 0,
@@ -777,6 +790,7 @@ impl App {
             fetching: false,
             appending: false,
             mutation: None,
+            operation: None,
             optimistic: None,
             request: None,
             extras: None,
@@ -794,6 +808,7 @@ impl App {
             settings,
             auth: snapshot["auth"].clone(),
             dismissed_session: None,
+            tasks: Default::default(),
             inbox: Default::default(),
             read_at: now,
             audio_progress_at: None,
@@ -862,8 +877,9 @@ impl App {
         }
         app.apply_platform_settings(platform_settings);
         app.apply_metrics(engine, metrics);
-        if let Some(route) = options.initial_route {
-            app.navigate(engine, route, true);
+        if let Some((name, params)) = options.initial_route {
+            let destination = crate::bindings::routes::route_name(name)?;
+            app.navigate(engine, Route::new(destination, params), true);
         } else if imported_mbx {
             app.navigate(engine, Route::root("plugins"), false);
         } else {
@@ -1116,27 +1132,24 @@ impl App {
                 command,
                 position_ms,
             } => {
-                if !self.media.playing() {
+                use commands::Transport;
+                let status = &self.player.status;
+                let event = json!({"op":"transport","command":command,
+                    "playing":self.media.playing(),
+                    "paused":status.paused||status.ended||status.error.is_some(),
+                    "next":self.queue.can_next(),"prev":self.queue.can_prev(),
+                    "seekable":!status.live&&position_ms>=0});
+                let Some(Some(intent)) = self.command::<Option<Transport>>(event) else {
                     return false;
-                }
-                let s = &self.player.status;
-                let paused = s.paused || s.ended || s.error.is_some();
-                match command.as_str() {
-                    "play" if paused => self.media_action(engine, "player.toggle", Value::Null),
-                    "pause" if !paused => self.media_action(engine, "player.toggle", Value::Null),
-                    "toggle" => self.media_action(engine, "player.toggle", Value::Null),
-                    "next" if self.queue.can_next() => {
-                        self.media_action(engine, "player.next", Value::Null)
-                    }
-                    "prev" if self.queue.can_prev() => {
-                        self.media_action(engine, "player.prev", Value::Null)
-                    }
-                    "seek" if !s.live && position_ms >= 0 => {
-                        self.media_action(engine, "player.seek", json!(position_ms as u64))
-                    }
-                    "stop" => self.media_action(engine, "player.close", Value::Null),
-                    _ => return false,
-                }
+                };
+                let (key, payload) = match intent {
+                    Transport::Toggle => ("player.toggle", Value::Null),
+                    Transport::Next => ("player.next", Value::Null),
+                    Transport::Prev => ("player.prev", Value::Null),
+                    Transport::Seek => ("player.seek", json!(position_ms as u64)),
+                    Transport::Close => ("player.close", Value::Null),
+                };
+                self.run_command(engine, key, payload);
                 true
             }
             PlatformEvent::VideoColorMatrix(matrix) => {
@@ -1220,6 +1233,8 @@ impl App {
         if let Some(task) = self.extras.take() {
             task.abort();
         }
+        self.program_event(json!({"type":"close"}));
+        self.tasks.close();
         self.updater.abort_all();
         self.player.stop();
         self.live_chat.disconnect();
@@ -1464,7 +1479,7 @@ impl App {
             || self.modal.is_some()
             || self.discussion.thread.is_some()
             || self.editor.active
-            || !self.stack.is_empty()
+            || !self.retained_pages.is_empty()
     }
     pub(crate) fn animated(&self) -> bool {
         let fast = self.navigation.active()
@@ -1555,8 +1570,28 @@ impl App {
     /// Non-visual async queue draining and due timer dispatch (zero GPU access).
     pub(crate) fn tick_async(&mut self, engine: &mut UiEngine, now: Instant) -> bool {
         self.poll_extensions(engine, now);
-        while let Ok(e) = self.rx.try_recv() {
-            self.receive(engine, e)
+        // A worker may enqueue its next owner continuation immediately after
+        // receiving the last one. Bound turns so input and deadlines run too.
+        const EVENTS_PER_TICK: usize = 32;
+        for index in 0..EVENTS_PER_TICK {
+            let Ok(event) = self.rx.try_recv() else {
+                break;
+            };
+            self.receive(engine, event);
+            if index + 1 == EVENTS_PER_TICK {
+                self.wake.wake();
+            }
+        }
+        if self.tasks.ready() {
+            let results = self.tasks.drain();
+            if !results.is_empty() {
+                self.program_event(json!({"type":"complete","results":results}))
+            }
+            // Keep draining bounded batches even when the surface is detached.
+            // Async completions must not suppress a future monotonic deadline.
+            if self.tasks.ready() {
+                self.wake.wake();
+            }
         }
         let rejected = self.host.session_rejection();
         let expired = self.auth["status"] == "authenticated"
@@ -1602,18 +1637,9 @@ impl App {
         }
         if self.auth["status"] == "authenticated" && self.read_at <= now {
             self.read_at = now + Duration::from_secs(60);
-            self.poll_unread();
+            self.program_event(json!({"type":"poll"}));
         }
-        if self.screen.route.name != "live" {
-            self.live_chat.disconnect();
-        } else if self.live_chat.poll(
-            &self.host,
-            self.runtime.handle(),
-            &self.screen.route,
-            std::rc::Rc::make_mut(&mut self.screen.page),
-        ) {
-            self.invalidate()
-        }
+        self.poll_live_chat();
         self.poll_input(engine, now);
         self.poll_media(engine, now);
         let playing_non_continuous = {
@@ -1769,6 +1795,7 @@ impl Drop for App {
         if let Some(task) = self.extras.take() {
             task.abort()
         }
+        self.tasks.close();
         self.updater.abort_all();
         self.player.stop()
     }

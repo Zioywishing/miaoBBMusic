@@ -2,7 +2,7 @@
 use miaobb_native_host::NativeHost;
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Route {
     pub name: &'static str,
     pub params: Value,
@@ -16,7 +16,7 @@ impl Route {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Go(Route),      // push new screen
     Replace(Route), // change tab/page in place
@@ -45,7 +45,7 @@ pub enum Action {
     None,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Button {
     pub label: String,
     pub action: Action,

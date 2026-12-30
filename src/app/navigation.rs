@@ -45,223 +45,6 @@ fn num(v: &Value) -> u64 {
         .unwrap_or_default()
 }
 
-fn search_tab_id(params: &Value) -> &'static str {
-    match s(&params["tab"]) {
-        "user" | "users" => "user",
-        "bangumi" => "bangumi",
-        "ft" => "ft",
-        "live" => "live",
-        _ => "video",
-    }
-}
-
-pub(super) fn tab_cache_key(route: &Route) -> Option<String> {
-    let p = &route.params;
-    match route.name {
-        "me" => Some("me".into()),
-        "home" if num(&p["page"]) <= 1 => {
-            let cat = p["category"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("rcmd");
-            Some(format!("home:{cat}"))
-        }
-        "ranking" if num(&p["page"]) <= 1 => {
-            let board = p["board"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("popular");
-            Some(format!("ranking:{board}:{}", num(&p["weeklyNumber"])))
-        }
-        "live" if p["roomId"].is_null() && num(&p["page"]) <= 1 => {
-            let tab = p["tab"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("popular");
-            Some(format!(
-                "live:{tab}:{}:{}",
-                num(&p["parentAreaId"]),
-                num(&p["areaId"])
-            ))
-        }
-        "space" if num(&p["page"]) <= 1 && p["offset"].is_null() => {
-            let tab = p["tab"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("videos");
-            let order = p["order"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("pubdate");
-            Some(format!(
-                "space:{}:{}:{tab}:{order}:{}",
-                num(&p["mid"]),
-                p["standalone"] == true,
-                s(&p["keyword"])
-            ))
-        }
-        "favorites"
-            if num(&p["page"]) <= 1 && s(&p["pick"]).is_empty() && num(&p["srcFolderId"]) == 0 =>
-        {
-            match s(&p["tab"]) {
-                "" | "local" => Some("favorites:local".into()),
-                "timeline" => Some(format!(
-                    "favorites:timeline:{}",
-                    num(&p["timelineType"]).max(1)
-                )),
-                "cloud" => Some(format!(
-                    "favorites:cloud:{}:{}:{}:{}",
-                    num(&p["folderId"]),
-                    s(&p["order"]),
-                    s(&p["keyword"]),
-                    p["readOnly"] == true
-                )),
-                "pgc" => Some(format!(
-                    "favorites:pgc:{}:{}",
-                    num(&p["followType"]).max(1),
-                    num(&p["followStatus"])
-                )),
-                _ => None,
-            }
-        }
-        "later" => {
-            let unwatched = p["pending"] == true || s(&p["filter"]) == "unwatched";
-            (!unwatched).then(|| "later:full".into())
-        }
-        "downloads" => {
-            let tab = s(&p["tab"]);
-            (tab.is_empty() || tab == "all").then(|| "downloads:full".into())
-        }
-        "history" if num(&p["page"]) <= 1 && p["max"].is_null() => match s(&p["tab"]) {
-            "" | "local" => {
-                let kw = s(&p["keyword"]);
-                let q = s(&p["query"]);
-                (kw.is_empty() && q.is_empty()).then(|| "history:local".into())
-            }
-            "cloud" => {
-                let biz = p["business"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("all");
-                Some(format!("history:cloud:{biz}:{}", s(&p["keyword"])))
-            }
-            _ => None,
-        },
-        "messages" if p["cursorId"].is_null() => {
-            let tab = p["tab"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("reply");
-            Some(format!("messages:{tab}"))
-        }
-        "search" if !s(&p["query"]).is_empty() && num(&p["page"]) <= 1 && p["cursor"].is_null() => {
-            Some(format!(
-                "search:{}:{}:{}:{}:{}:{}:{}",
-                s(&p["query"]),
-                search_tab_id(p),
-                s(&p["order"]),
-                num(&p["duration"]),
-                s(&p["pubtimeRange"]),
-                num(&p["tid"]),
-                num(&p["userType"])
-            ))
-        }
-        "comments" if num(&p["page"]) <= 1 && p["next"].is_null() && p["offset"].is_null() => {
-            let sort = p["sort"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("hot");
-            Some(format!(
-                "comments:{}:{}:{}:{}:{sort}",
-                s(&p["oidStr"]),
-                s(&p["videoId"]),
-                num(&p["replyType"]),
-                num(&p["root"])
-            ))
-        }
-        _ => None,
-    }
-}
-
-#[derive(Default)]
-pub(super) struct TabCache {
-    entries: Vec<(String, Rc<Page>, Offsets)>,
-}
-
-impl TabCache {
-    const MAX: usize = 24;
-
-    pub(super) fn get(&mut self, key: &str) -> Option<(Rc<Page>, Offsets)> {
-        let idx = self.entries.iter().position(|(k, _, _)| k == key)?;
-        let entry = self.entries.remove(idx);
-        let result = (entry.1.clone(), entry.2.clone());
-        self.entries.push(entry);
-        Some(result)
-    }
-
-    pub(super) fn insert(&mut self, key: String, page: Rc<Page>, offsets: Offsets) {
-        self.entries.retain(|(k, _, _)| k != &key);
-        self.entries.push((key, page, offsets));
-        if self.entries.len() > Self::MAX {
-            self.entries.remove(0);
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub(super) fn invalidate_prefix(&mut self, prefix: &str) {
-        self.entries
-            .retain(|(k, _, _)| k != prefix && !k.starts_with(&format!("{prefix}:")));
-    }
-
-    pub(super) fn invalidate_where(&mut self, mut pred: impl FnMut(&str) -> bool) {
-        self.entries.retain(|(k, _, _)| !pred(k));
-    }
-
-    pub(super) fn for_each_page_mut(&mut self, mut f: impl FnMut(&str, &mut Page)) {
-        for (k, page, _) in &mut self.entries {
-            f(k, Rc::make_mut(page));
-        }
-    }
-}
-
-fn changes_page(old: &Route, new: &Route) -> bool {
-    if crate::social_ui::is_drawer(old) != crate::social_ui::is_drawer(new) {
-        return true;
-    }
-    let library = |r: &Route| matches!(r.name, "favorites" | "later");
-    if old.name != new.name {
-        return !(library(old) && library(new));
-    }
-    let (a, b) = (&old.params, &new.params);
-    let plugin_id = |p: &Value| {
-        p["id"]
-            .as_str()
-            .or_else(|| p["pluginId"].as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    match new.name {
-        "favorites" => a["folderId"].is_null() != b["folderId"].is_null(),
-        "settings" => a["section"] != b["section"],
-        "search" => {
-            a["query"].as_str().unwrap_or_default().is_empty()
-                != b["query"].as_str().unwrap_or_default().is_empty()
-        }
-        "detail" => a["videoId"] != b["videoId"],
-        "live" => a["roomId"] != b["roomId"],
-        "space" => a["mid"] != b["mid"] || a["standalone"] != b["standalone"],
-        "comments" => {
-            a["root"] != b["root"] || a["oidStr"] != b["oidStr"] || a["videoId"] != b["videoId"]
-        }
-        "plugin" => plugin_id(a) != plugin_id(b),
-        "collection" => a["id"] != b["id"] || a["mid"] != b["mid"],
-        "dynamic" => a["dynamicId"] != b["dynamicId"],
-        _ => false,
-    }
-}
 pub(super) struct Screen {
     pub route: Route,
     pub page: std::rc::Rc<Page>,
@@ -313,78 +96,71 @@ impl Modal {
             && matches!(self, Self::Drawer(tab) if !crate::drawer::live_selector(live, tab))
     }
 }
-pub(super) enum OptimisticRollback {
-    CommentLike {
-        payload: Value,
-        prev_liked: bool,
-    },
-    DynamicLike {
-        dyn_id: String,
-        prev_liked: bool,
-    },
-    VideoLike {
-        video_id: String,
-        prev_liked: bool,
-    },
-    Follow {
-        mid: String,
-        prev_following: bool,
-    },
-    PgcFollow {
-        season_id: u64,
-        prev_following: bool,
-    },
-    PgcFollowStatus {
-        season_id: u64,
-        prev_status: Value,
-    },
-}
-
 pub(super) enum Event {
+    Social(
+        Value,
+        tokio::sync::oneshot::Sender<crate::model::Result<Value>>,
+    ),
+    Library(library::Decision),
+    Downloads(crate::download_batch::Decision),
     Loaded(u64, crate::model::Result<Page>, bool),
+    Detail(u64, Box<catalog::DetailEvent>),
     Extra(u64, u64, crate::model::Result<Value>),
     DynamicExtra(u64, u64, crate::model::Result<Value>),
     FocusComment(u64, crate::model::Result<Value>),
     Chapters(u64, crate::model::Result<Value>),
-    Posted(u64, Value),
-    Mutated(u64, &'static str, crate::model::Result<String>),
+    Posted(u64, u64, Value),
+    Mutated(u64, u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, &'static str, crate::model::Result<Value>),
     Tile(u64, u64, Value, Value),
-    LaterButton(u64, u64, Value, usize, Button),
+    LaterButton(u64, u64, Value, usize, Value),
     TrackSaved(crate::model::Result<Value>),
     DownloadOptions(u64, u64, crate::model::Result<Value>),
     Snapshot(u64, u64, Value),
     Replies(u64, bool, crate::model::Result<Value>),
     Emotes(u64, crate::model::Result<Value>),
     Portal(u64, crate::model::Result<Value>),
-    Unread(u64, crate::model::Result<Value>),
-    Suggested(u64, String, Value),
     UpdateChecked(u64, Result<crate::updater::CheckOutcome, String>),
     UpdateProgress(u64, u64, u64),
     UpdateDownloaded(u64, Result<PathBuf, String>),
     #[cfg(target_os = "android")]
     ScreenshotSaved(PathBuf, crate::model::Result<()>),
 }
-fn library_route(name: &str) -> bool {
-    matches!(
-        name,
-        "favorites"
-            | "me"
-            | "history"
-            | "later"
-            | "messages"
-            | "downloads"
-            | "login"
-            | "settings"
-            | "plugins"
-            | "plugin"
-    )
+pub(super) fn download_controller(send: &UiSender) -> crate::download_batch::Controller {
+    let tx = send.clone();
+    crate::download_batch::Controller::new(move |decision| tx.send(Event::Downloads(decision)))
 }
-async fn fetch(host: &Host, route: &Route) -> crate::model::Result<Page> {
-    if library_route(route.name) {
-        library::load(host, route).await
+
+fn library_controller(send: &UiSender) -> library::Controller {
+    let tx = send.clone();
+    library::Controller::new(move |decision| tx.send(Event::Library(decision)))
+}
+
+impl catalog::SocialOwner for UiSender {
+    async fn decide<T: serde::de::DeserializeOwned + Send>(
+        &self,
+        input: Value,
+    ) -> crate::model::Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if !self.send(Event::Social(input, tx)) {
+            return Err("页面已退出".into());
+        }
+        let result = rx.await.map_err(|_| "社交请求已取消")??;
+        serde_json::from_value(result).map_err(|_| "社交页面数据无效，请重试".into())
+    }
+}
+
+async fn fetch(
+    host: &Host,
+    route: &Route,
+    plan: (bool, crate::model::Result<catalog::LoadPlan>),
+    send: &UiSender,
+) -> crate::model::Result<Page> {
+    let (library, plan) = plan;
+    if library {
+        library::load(host, route, &library_controller(send)).await
     } else {
-        catalog::load(host, route).await
+        catalog::load(host, route, plan, send).await
     }
 }
 fn append_page(page: &mut Page, mut more: Page) {
@@ -459,15 +235,15 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| Route::root("home"));
         }
+        if route.name == "space"
+            && (reuse_shared || self.screen.stale)
+            && self.screen.page.extra["profile"].is_object()
+        {
+            route.params["_profile"] = self.screen.page.extra["profile"].clone();
+        }
         if reuse_shared {
             let old = &self.screen.page.extra;
             match route.name {
-                "space"
-                    if old["profile"].is_object()
-                        && num(&old["profile"]["mid"]) == num(&route.params["mid"]) =>
-                {
-                    route.params["_profile"] = old["profile"].clone();
-                }
                 "live"
                     if route.params["roomId"].is_null()
                         && route.params["tab"] != "followed"
@@ -539,11 +315,25 @@ impl App {
             || (route.name == "home"
                 && self.settings["showHomeCategories"] == true
                 && !s(&route.params["category"]).is_empty());
+        let program = self.scene.script.program();
+        let plan = match program.navigation::<bool>(&json!({"op":"source","name":route.name})) {
+            Ok(library) => (library, catalog::plan(&program, &route, &self.settings)),
+            Err(e) => (false, Err(e.to_string())),
+        };
         self.request = Some(
             self.runtime
                 .spawn(async move {
-                    let page = fetch(&host, &route).await;
-                    let _ = send.send(Event::Loaded(id, page, false));
+                    if route.name == "detail" {
+                        let detail = match plan.1 {
+                            Ok(_) => catalog::fetch_detail(&host, &route).await,
+                            Err(error) => Err(error),
+                        };
+                        let event = catalog::DetailEvent::Fetched(detail);
+                        let _ = send.send(Event::Detail(id, Box::new(event)));
+                    } else {
+                        let page = fetch(&host, &route, plan, &send).await;
+                        let _ = send.send(Event::Loaded(id, page, false));
+                    }
                     if fetch_snapshot
                         && let Ok(v) = call(&host, "app.getCoreSnapshot", json!({})).await
                     {
@@ -563,10 +353,19 @@ impl App {
         self.appending = true;
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
+        let program = self.scene.script.program();
+        let plan = match program.navigation::<bool>(&json!({"op":"source","name":route.name})) {
+            Ok(library) => (library, catalog::plan(&program, &route, &self.settings)),
+            Err(e) => (false, Err(e.to_string())),
+        };
         self.request = Some(
             self.runtime
                 .spawn(async move {
-                    let _ = send.send(Event::Loaded(id, fetch(&host, &route).await, true));
+                    let _ = send.send(Event::Loaded(
+                        id,
+                        fetch(&host, &route, plan, &send).await,
+                        true,
+                    ));
                 })
                 .abort_handle(),
         );
@@ -585,7 +384,7 @@ impl App {
         self.error = None;
         self.refresh = None;
     }
-    fn supplement(&mut self) {
+    pub(super) fn supplement(&mut self) {
         self.request_extra(false, None)
     }
     pub(super) fn refresh_comments(&mut self) {
@@ -628,6 +427,13 @@ impl App {
         }
         self.discussion.supplement += 1;
         let serial = self.discussion.supplement;
+        let query = match catalog::comment_query(&self.scene.script.program(), &route, &extra) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.notify(error);
+                return;
+            }
+        };
         self.extras = Some(
             self.runtime
                 .spawn(async move {
@@ -635,13 +441,13 @@ impl App {
                         let _ = tx.send(Event::DynamicExtra(
                             id,
                             serial,
-                            catalog::dynamic_supplement(&host, &route, &extra).await,
+                            catalog::dynamic_supplement(&host, &route, &extra, query).await,
                         ));
                     } else {
                         let _ = tx.send(Event::Extra(
                             id,
                             serial,
-                            catalog::detail_supplement(&host, &route, &extra).await,
+                            catalog::detail_supplement(&host, &route, &extra, query).await,
                         ));
                     }
                 })
@@ -672,6 +478,44 @@ impl App {
     }
     pub(super) fn receive(&mut self, engine: &mut UiEngine, event: Event) {
         match event {
+            Event::Downloads(decision) => decision.resolve(&self.scene.script.program()),
+            Event::Library(decision) => decision.resolve(&self.scene.script.program()),
+            Event::Social(input, response) => {
+                if !response.is_closed() {
+                    let result = self
+                        .scene
+                        .script
+                        .program()
+                        .social(&input)
+                        .map_err(|_| "社交页面加载失败，请重试".to_owned());
+                    let _ = response.send(result);
+                }
+            }
+            Event::Detail(id, event) if id == self.generation => match *event {
+                catalog::DetailEvent::Fetched(result) => {
+                    let page = result.and_then(|data| data.present(&self.scene.script.program()));
+                    if let Ok(page) = &page
+                        && let Some(request) = catalog::DetailEvent::panel_request(page)
+                    {
+                        let (host, tx) = (self.host.clone(), self.tx.clone());
+                        self.request = Some(
+                            self.runtime
+                                .spawn(async move {
+                                    let panel = catalog::detail_panel(&host, request).await;
+                                    let event = catalog::DetailEvent::Panel(panel);
+                                    let _ = tx.send(Event::Detail(id, Box::new(event)));
+                                })
+                                .abort_handle(),
+                        );
+                    }
+                    self.receive(engine, Event::Loaded(id, page, false));
+                }
+                catalog::DetailEvent::Panel(Ok(panel)) => {
+                    catalog::DetailEvent::merge_panel(self.screen.edit(), panel);
+                    self.invalidate();
+                }
+                catalog::DetailEvent::Panel(Err(error)) => self.notify(error),
+            },
             Event::Loaded(id, result, append) if id == self.generation => {
                 let initial = self.loading;
                 let part_switch = std::mem::take(&mut self.detail_part_switch);
@@ -694,7 +538,7 @@ impl App {
                             {
                                 self.scene.clear_text();
                                 crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
-                                for old in &mut self.stack {
+                                for old in self.retained_pages.values_mut() {
                                     old.stale = true
                                 }
                                 self.tab_cache.clear();
@@ -777,7 +621,7 @@ impl App {
                             }
                             self.screen.page = page.into();
                             self.screen.stale = false;
-                            if let Some(key) = tab_cache_key(&self.screen.route)
+                            if let Some(key) = self.tab_cache.key(&self.screen.route)
                                 && !matches!(name, "downloads" | "messages")
                             {
                                 self.tab_cache.insert(
@@ -878,13 +722,14 @@ impl App {
                     && matches!(self.screen.route.name, "detail" | "player")
                 {
                     self.screen.edit().extra["chapters"] = data["chapters"].clone();
+                    self.queue.context(&self.screen.page.extra);
                     self.invalidate();
                 }
             }
             Event::Replies(id, append, result) => self.replies_received(id, append, result),
             Event::FocusComment(id, result) => self.focus_comment_received(id, result),
             Event::Emotes(id, result) => self.emotes_received(id, result),
-            Event::Posted(id, comment) => {
+            Event::Posted(id, ticket, comment) if self.operation == Some(ticket) => {
                 if id == self.generation
                     && (self.discussion.sending
                         || matches!(
@@ -896,7 +741,7 @@ impl App {
                 }
                 self.receive(
                     engine,
-                    Event::Mutated(id, "comments.post", Ok("评论已发送".into())),
+                    Event::Mutated(id, ticket, "comments.post", Ok("评论已发送".into())),
                 );
             }
             Event::Extra(id, serial, result)
@@ -933,14 +778,21 @@ impl App {
             {
                 self.receive_scene(engine, key, result);
             }
-            Event::LaterButton(id, menu_id, auth, index, button)
-                if id == self.generation && menu_id == self.menu_id && auth == self.auth =>
+            Event::LaterButton(id, menu_id, item, index, state)
+                if id == self.generation
+                    && menu_id == self.menu_id
+                    && item["auth"] == self.auth =>
             {
                 if let Some(Modal::Menu(items, _)) = &mut self.modal
                     && let Some(target) = items.get_mut(index)
                     && matches!(target.action, Action::None)
                 {
-                    *target = button;
+                    *target = crate::tile_menu::later_button(
+                        &self.scene.script.program(),
+                        &item,
+                        Some(&state),
+                    )
+                    .unwrap_or_else(|error| Button::new(error, Action::None));
                     self.invalidate();
                 }
             }
@@ -950,10 +802,21 @@ impl App {
                     && item["auth"] == self.auth =>
             {
                 if let Some(Modal::Menu(items, _)) = &mut self.modal {
-                    let next = crate::tile_menu::buttons(&item, Some(&state));
-                    if *items != next {
-                        *items = next;
+                    let next = match crate::tile_menu::buttons(
+                        &self.scene.script.program(),
+                        &self.host,
+                        &item,
+                        Some(&state),
+                    ) {
+                        Ok(menu) => menu,
+                        Err(error) => return self.notify(error),
+                    };
+                    if *items != next.buttons {
+                        *items = next.buttons;
                         self.invalidate()
+                    }
+                    if let Some(notice) = next.notice {
+                        self.notify(notice);
                     }
                 }
             }
@@ -1010,7 +873,7 @@ impl App {
                     self.reset_account_views();
                     self.scene.clear_text();
                     crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
-                    for old in &mut self.stack {
+                    for old in self.retained_pages.values_mut() {
                         old.stale = true
                     }
                 }
@@ -1050,27 +913,33 @@ impl App {
                     self.invalidate();
                 }
             }
-            Event::Unread(epoch, counts) if epoch == self.inbox.epoch => {
-                self.received_counts(counts);
-            }
-            Event::Suggested(id, term, v)
-                if id == self.generation
-                    && self.modal.is_none()
-                    && self.editor.active
-                    && !self.editor.composing
-                    && self.editor.text == term =>
-            {
-                self.screen.route.params["_suggestions"] = v;
-                self.invalidate();
-            }
             Event::UpdateChecked(id, result) => self.handle_update_checked(id, result),
             Event::UpdateProgress(id, downloaded, total) => {
                 self.handle_update_progress(id, downloaded, total)
             }
             Event::UpdateDownloaded(id, result) => self.handle_update_downloaded(id, result),
-            Event::Mutated(id, method, result) => {
+            Event::Mutated(id, ticket, method, result) if self.operation == Some(ticket) => {
+                let view = json!({"current":id==self.generation,"route":self.screen.route.name,
+                    "tab":s(&self.screen.route.params["tab"]),
+                    "picking":!s(&self.screen.route.params["pick"]).is_empty(),
+                    "posting":self.discussion.sending,"detail":self.screen.page.extra["detail"].is_object()});
+                let receipt: writes::Receipt = match self.scene.script.program().writes(
+                    &json!({"op":"finish","id":ticket,"success":result.is_ok(),"view":view}),
+                ) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        self.invalidate_mutation_domain(method, None, false);
+                        self.reset_writes();
+                        self.notify(format!("保存结果待确认，{error}"));
+                        return;
+                    }
+                };
+                if !receipt.accepted {
+                    return;
+                }
+                self.operation = None;
+                self.optimistic = None;
                 let prev = self.mutation.take();
-                let rollback = self.optimistic.take();
                 self.invalidate();
                 if self.platform.uses_native_document_picker()
                     && self.processed_document(
@@ -1080,306 +949,94 @@ impl App {
                 {
                     return;
                 }
+                let payload = prev.as_ref().map(|(_, p)| p);
                 match result {
                     Ok(msg) => {
-                        let was_optimistic = rollback.is_some();
-                        if method == "cache.clear" {
+                        if receipt.clear_images {
                             self.images.clear_persistent_memory();
                         }
-                        if let Some((_, payload)) = prev.as_ref() {
-                            crate::tile_menu::changed(&self.host, method, payload)
+                        if let Some(p) = payload {
+                            crate::tile_menu::changed(&self.host, method, p);
                         }
-                        if let Some(("blocklist.addUp", payload)) = prev.as_ref()
-                            && let Some(mid) = payload.get("mid")
+                        if let Some(p) =
+                            payload.filter(|p| receipt.undo_block && p.get("mid").is_some())
                         {
-                            let author = s(&payload["name"]);
-                            let message = if author.is_empty() {
+                            let author = s(&p["name"]);
+                            let msg = if author.is_empty() {
                                 msg
                             } else {
                                 format!("已屏蔽 UP 主「{author}」")
                             };
                             self.offer(
-                                message,
+                                msg,
                                 "撤回",
-                                Action::Run("blocklist.removeUp", json!({"mid":mid})),
+                                Action::Run("blocklist.removeUp", json!({"mid":p["mid"]})),
                                 5000,
                             );
                         } else {
                             self.notify(msg);
                         }
-                        let changes_following = method.starts_with("blocklist.")
-                            || method == "video.interact"
-                                && prev.as_ref().is_some_and(|(_, v)| {
-                                    matches!(s(&v["action"]), "follow" | "unfollow")
-                                });
-                        if changes_following {
+                        if receipt.clear_following {
                             self.following.clear();
                         }
-                        if method == "dynamic.like"
-                            && !was_optimistic
-                            && let Some((_, payload)) = prev.as_ref()
+                        if receipt.dynamic
+                            && let Some(p) = payload
                         {
-                            let dyn_id = s(&payload["dynamicId"]);
-                            let like = payload["like"] == true;
-                            if !dyn_id.is_empty() {
-                                self.apply_dynamic_like(dyn_id, like);
+                            let key = s(&p["dynamicId"]);
+                            if !key.is_empty() {
+                                self.apply_dynamic_like(key, p["like"] == true);
                             }
                         }
-                        // Domain-scoped invalidation for stack & TabCache.
-                        self.invalidate_mutation_domain(
-                            method,
-                            prev.as_ref().map(|(_, p)| p),
-                            changes_following,
-                        );
+                        self.invalidate_mutation_domain(method, payload, receipt.clear_following);
                         if id != self.generation {
                             return;
                         }
-                        match method {
-                            "comments.like" => {
-                                if !was_optimistic
-                                    && let Some((_, payload)) = prev
-                                {
-                                    self.apply_comment_like(&payload, payload["liked"] == true);
-                                }
+                        if let Some(follow) = receipt.follow
+                            && let Some(p) = payload
+                        {
+                            let mid = resolve_follow_mid(p, &self.screen.page.extra);
+                            if !mid.is_empty() {
+                                self.apply_follow(&mid, follow);
                             }
-                            "comments.delete" | "comments.post"
-                                if matches!(
-                                    self.screen.route.name,
-                                    "detail" | "player" | "dynamic" | "comments"
-                                ) =>
-                            {
-                                if let Some((_, payload)) = prev {
-                                    self.comment_changed(method, &payload);
-                                }
-                            }
-                            "dynamic.like"
-                                if matches!(
-                                    self.screen.route.name,
-                                    "following" | "space" | "dynamic"
-                                ) => {}
-                            "video.interact" => {
-                                if let Some((_, payload)) = prev.as_ref() {
-                                    let act = s(&payload["action"]);
-                                    if matches!(act, "follow" | "unfollow") {
-                                        if !was_optimistic {
-                                            let mid = resolve_follow_mid(
-                                                payload,
-                                                &self.screen.page.extra,
-                                            );
-                                            if !mid.is_empty() {
-                                                self.apply_follow(&mid, act == "follow");
-                                            }
-                                        }
-                                        if !matches!(
-                                            self.screen.route.name,
-                                            "detail" | "player" | "space" | "live" | "dynamic"
-                                                | "search"
-                                        ) {
-                                            self.load(true);
-                                        }
-                                    } else if matches!(self.screen.route.name, "detail" | "player")
-                                        && self.screen.page.extra["detail"].is_object()
-                                    {
-                                        if !(was_optimistic && matches!(act, "like" | "unlike")) {
-                                            patch_detail_mutation(
-                                                self.screen.edit(),
-                                                method,
-                                                payload,
-                                            );
-                                        }
-                                    } else {
-                                        self.load(true);
-                                    }
-                                }
-                            }
-                            "pgc.follow"
-                            | "pgc.updateFollowStatus"
-                            | "pgc.followStatusUpdate" => {
-                                if let Some((_, payload)) = prev.as_ref() {
-                                    let handled = if matches!(
-                                        self.screen.route.name,
-                                        "detail" | "player"
-                                    ) && self.screen.page.extra["detail"].is_object()
-                                    {
-                                        if !was_optimistic {
-                                            patch_detail_mutation(
-                                                self.screen.edit(),
-                                                method,
-                                                payload,
-                                            );
-                                        }
-                                        true
-                                    } else if self.screen.route.name == "favorites"
-                                        && self.screen.route.params["tab"] == "pgc"
-                                    {
-                                        if was_optimistic && method != "pgc.follow" {
-                                            true
-                                        } else {
-                                            patch_favorites_pgc_mutation(
-                                                self.screen.edit(),
-                                                method,
-                                                payload,
-                                            )
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if !handled {
-                                        self.load(true);
-                                    }
-                                }
-                            }
-                            "watchLater.add" | "watchLater.remove" => {
-                                if matches!(self.screen.route.name, "detail" | "player")
-                                    && self.screen.page.extra["detail"].is_object()
-                                {
-                                    let in_later = method == "watchLater.add";
-                                    let page = self.screen.edit();
-                                    page.extra["detail"]["relation"]["watchLater"] =
-                                        json!(in_later);
-                                    page.extra["watchLater"] = json!(in_later);
-                                    page.extra["_relationDirty"] = json!(true);
-                                } else if method == "watchLater.remove"
-                                    && self.screen.route.name == "later"
-                                    && let Some((_, payload)) = prev.as_ref()
-                                    && patch_later_remove(self.screen.edit(), payload)
-                                {
-                                    self.tab_cache.invalidate_prefix("later");
-                                } else if matches!(self.screen.route.name, "later" | "favorites") {
-                                    self.load(true);
-                                }
-                            }
-                            "history.remove" | "history.cloudRemove"
-                                if self.screen.route.name == "history" =>
-                            {
-                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
-                                    patch_history_remove(self.screen.edit(), payload)
-                                });
-                                if !patched {
-                                    self.load(true);
-                                }
-                            }
-                            "favorite.removeVideo"
-                                if self.screen.route.name == "favorites"
-                                    && matches!(
-                                        s(&self.screen.route.params["tab"]),
-                                        "" | "local"
-                                    )
-                                    && s(&self.screen.route.params["pick"]).is_empty() =>
-                            {
-                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
-                                    patch_local_favorite_remove(self.screen.edit(), payload)
-                                });
-                                if !patched {
-                                    self.load(true);
-                                }
-                            }
-                            "cloudFavorites.deal"
-                                if self.screen.route.name == "favorites"
-                                    && self.screen.route.params["tab"] == "cloud"
-                                    && s(&self.screen.route.params["pick"]).is_empty() =>
-                            {
-                                let route_params = self.screen.route.params.clone();
-                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
-                                    patch_cloud_favorite_remove(
-                                        self.screen.edit(),
-                                        &route_params,
-                                        payload,
-                                    )
-                                });
-                                if !patched {
-                                    self.load(true);
-                                }
-                            }
-                            "search.history.remove" if self.screen.route.name == "search" => {
-                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
-                                    patch_search_history_remove(self.screen.edit(), payload)
-                                });
-                                if !patched {
-                                    self.load(true);
-                                }
-                            }
-                            "blocklist.removeKeyword" | "blocklist.removeUp"
-                                if matches!(self.screen.route.name, "settings" | "space") =>
-                            {
-                                let route_name = self.screen.route.name;
-                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
-                                    patch_blocklist_remove(
-                                        self.screen.edit(),
-                                        route_name,
-                                        method,
-                                        payload,
-                                    )
-                                });
-                                if !patched {
-                                    self.load(true);
-                                }
-                            }
-                            "danmaku.send" | "player.downloadBatch" | "downloads.start" => {
-                                self.close_modal(true);
-                            }
-                            "live.sendDanmaku" => {
-                                if let Some((_, payload)) = prev.as_ref() {
-                                    self.live_chat.sent(&self.auth, payload)
-                                }
-                            }
-                            "auth.logout" => {
-                                self.scene.clear_text();
-                                self.stack.clear();
-                                self.auth = Value::Null;
-                                self.tab_cache.clear();
-                                self.reset_account_views();
-                                self.need_snapshot = true;
-                                self.navigate(engine, Route::root("login"), true)
-                            }
-                            "favorite.applySelection" => {
-                                if !self.back(engine) {
-                                    self.load(true)
-                                }
-                            }
-                            _ => {
-                                if method == "settings.update" {
-                                    self.need_snapshot = true;
-                                    self.screen.route.params["qualityMenu"] = Value::Null;
-                                    let _ = self.queue.handle("queue.refresh", Value::Null, 0);
-                                }
-                                if method == "blocklist.addKeyword" {
-                                    self.screen.route.params["draftPattern"] = Value::Null;
-                                }
-                                if method == "library.importJson" {
-                                    self.need_snapshot = true;
-                                }
-                                self.load(true)
-                            }
+                        }
+                        if let Some(update) = receipt.update {
+                            self.apply_write_update(engine, method, payload, update);
+                        } else {
+                            self.notify("保存结果待确认");
                         }
                     }
                     Err(e) => {
-                        if let Some(rb) = rollback {
-                            self.rollback_optimistic(rb);
-                            self.notify(format!("操作失败，已恢复：{e}"));
-                            return;
-                        }
-                        if method == "comments.post"
-                            && self.discussion.sending
-                            && id == self.generation
-                        {
-                            self.discussion.sending = false;
-                            self.discussion.failed = true;
-                            self.notify(e);
-                            return;
-                        }
-                        if method == "favorite.applySelection" {
-                            for old in &mut self.stack {
-                                old.stale = true
+                        if receipt.expire {
+                            for old in self.retained_pages.values_mut() {
+                                old.stale = true;
                             }
                         }
-                        if id == self.generation {
-                            if let Some((m, p)) = prev {
-                                self.modal =
-                                    Some(Modal::Confirm(format!("{e}。重试？"), Action::Run(m, p)))
+                        use writes::Failure;
+                        match receipt.failure {
+                            Some(Failure::Rollback)
+                                if receipt.rollback.is_some() && payload.is_some() =>
+                            {
+                                if let (Some(rb), Some(p)) = (receipt.rollback, payload) {
+                                    self.patch_write(rb, p);
+                                    self.notify(format!("操作失败，已恢复：{e}"));
+                                }
                             }
-                        } else {
-                            self.notify(e)
+                            Some(Failure::Draft) => {
+                                self.discussion.sending = false;
+                                self.discussion.failed = true;
+                                self.notify(e);
+                            }
+                            Some(Failure::Retry) => {
+                                if let Some((m, p)) = prev {
+                                    self.modal = Some(Modal::Confirm(
+                                        format!("{e}。重试？"),
+                                        Action::Run(m, p),
+                                    ));
+                                } else {
+                                    self.notify(e);
+                                }
+                            }
+                            _ => self.notify(e),
                         }
                     }
                 }
@@ -1391,9 +1048,11 @@ impl App {
     /// second navigation during a flight must not record either partly drawn tree.
     fn begin_change(&mut self, next: &Route) -> bool {
         let now = crate::motion::now();
-        let changed = changes_page(&self.screen.route, next);
-        let gallery = self.screen.route.name == "image" || next.name == "image";
-        if !gallery && discussion_scope(&self.screen.route) != discussion_scope(next) {
+        let router::Change{changed,gallery,leave}=match self.scene.script.program().navigation(
+            &json!({"op":"change","from":router::identity(&self.screen.route),"to":router::identity(next)})) {
+            Ok(value)=>value,Err(e)=>{self.notify(e.to_string());return false;}
+        };
+        if leave {
             self.discussion.leave()
         }
         if !changed {
@@ -1443,42 +1102,39 @@ impl App {
         }
         animate
     }
-    pub fn navigate(&mut self, engine: &mut UiEngine, mut route: Route, replace: bool) {
+    pub(crate) fn navigate(&mut self, engine: &mut UiEngine, mut route: Route, replace: bool) {
         // Recognize a Home tab re-tap even during loading or after a refresh
         // has added pagination parameters to the current route.
         let home_tab = self.screen.route.name == "home" && route == Route::root("home");
-        if route.name == "following" && route.params["feedType"].is_null() {
-            route.params["feedType"] = json!("video");
+        let program = self.scene.script.program();
+        let target:router::Target=match program.navigation(&json!({
+            "op":"target","to":router::identity(&route),"authenticated":self.auth["status"]=="authenticated",
+            "categories":self.settings["showHomeCategories"]==true,"last":self.settings["lastFeedCategory"],
+            "session":self.media.route.is_some(),"dormant":route.name=="player" && self.queue.dormant_item().is_some()
+        })){
+            Ok(value)=>value,Err(e)=>{self.notify(e.to_string());return;}
+        };
+        if let Some(patch) = target.patch {
+            merge(&mut route.params, patch)
         }
         if replace && self.switch_following(engine, &route) {
             return;
         }
-        if route.name == "live"
-            && route.params["roomId"].is_null()
-            && route.params["tab"].is_null()
-            && self.auth["status"] == "authenticated"
-        {
-            route.params["tab"] = json!("followed")
-        }
-        if route.name == "home"
-            && route.params["category"].is_null()
-            && self.settings["showHomeCategories"] == true
-        {
-            route.params["category"] = self.settings["lastFeedCategory"].clone()
-        }
-        if route.name == "player" {
-            if let Some(mut r) = self.media.route.clone() {
-                // Dock the current session. Its original start is not a new seek.
-                if let Some(params) = r.params.as_object_mut() {
-                    params.remove("startMs");
+        match target.resume.as_deref() {
+            Some("session") => {
+                if let Some(mut media) = self.media.route.clone() {
+                    if let Some(params) = media.params.as_object_mut() {
+                        params.remove("startMs");
+                    }
+                    self.navigate(engine, media, false);
+                    return;
                 }
-                self.navigate(engine, r, false);
-                return;
             }
-            if self.queue.dormant_item().is_some() {
+            Some("queue") => {
                 self.media_action(engine, "queue.current", Value::Null);
                 return;
             }
+            _ => {}
         }
         if replace && self.try_in_page_replace(engine, &route) {
             return;
@@ -1529,15 +1185,12 @@ impl App {
         }
         self.return_page = None;
         let mut new = Screen::new(route);
-        // Seed `profile` when opening a `space` relations drawer from the same
-        // UP's space so the drawer header never flashes "UP 主的社交关系".
         if new.route.name == "space"
             && self.screen.route.name == "space"
-            && new.route.params["mid"] == self.screen.route.params["mid"]
-            && self.screen.page.extra["profile"].is_object()
+            && self.reuse_profile(&new.route)
         {
-            Rc::make_mut(&mut new.page).extra["profile"] =
-                self.screen.page.extra["profile"].clone();
+            let profile = self.screen.page.extra["profile"].clone();
+            Rc::make_mut(&mut new.page).extra["profile"] = profile;
         }
         // Like Vue's ensureLoaded, switching primary tabs restores the last
         // successful bucket for home, following, and me.
@@ -1546,8 +1199,8 @@ impl App {
             && new.route.params["freshIdx"].is_null()
             && new.route.params["page"].is_null()
             && let Some(saved) = self
-                .stack
-                .iter()
+                .retained_pages
+                .values()
                 .rev()
                 .find(|s| s.matches_feed(&new.route, &self.settings))
         {
@@ -1648,9 +1301,20 @@ impl App {
         let old = std::mem::replace(&mut self.screen, new);
         self.previous = changes_view.then(|| (old.route.clone(), crate::motion::now()));
         if !replace {
-            self.stack.push(old);
-            if self.stack.len() > 32 {
-                self.stack.remove(0);
+            match program.navigation::<router::Push>(
+                &json!({"op":"push","from":router::identity(&old.route)}),
+            ) {
+                Ok(token) => {
+                    if let Some(id) = token.evict {
+                        self.retained_pages.remove(&id);
+                    }
+                    self.retained_pages.insert(token.id, old);
+                }
+                Err(e) => {
+                    self.screen = old;
+                    self.notify(e.to_string());
+                    return;
+                }
             }
         }
         self.reset_input(engine);
@@ -1681,37 +1345,54 @@ impl App {
         }
     }
     pub(super) fn back(&mut self, engine: &mut UiEngine) -> bool {
-        if matches!(&self.modal, Some(Modal::Drawer(t)) if t == "extension") {
-            self.media_action(engine, "player.more", json!("plugins"));
-            return true;
-        }
-        if self.modal.is_some() {
-            self.dismiss();
-            return true;
-        }
-        if self.editor.active {
-            self.blur();
-            return true;
-        }
-        if self.pip {
-            self.set_pip(false);
-            return true;
-        }
-        if self.fullscreen() {
-            if self.media.locked {
+        use router::Back;
+        let response=self.scene.script.program().navigation::<Back>(&json!({
+            "op":"back","extension":matches!(&self.modal, Some(Modal::Drawer(t)) if t=="extension"),
+            "modal":self.modal.is_some(),"editing":self.editor.active,"pip":self.pip,"fullscreen":self.fullscreen(),
+            "locked":self.media.locked,"thread":self.discussion.thread.is_some(),"image":self.screen.route.name=="image"
+        }));
+        let prev = match response {
+            Err(e) => {
+                self.notify(e.to_string());
+                return true;
+            }
+            Ok(Back::Host) => return false,
+            Ok(Back::Plugins) => {
+                self.media_action(engine, "player.more", json!("plugins"));
+                return true;
+            }
+            Ok(Back::Dismiss) => {
+                self.dismiss();
+                return true;
+            }
+            Ok(Back::Blur) => {
+                self.blur();
+                return true;
+            }
+            Ok(Back::Dock) => {
+                self.set_pip(false);
+                return true;
+            }
+            Ok(Back::Lock) => {
                 self.media.show();
                 self.invalidate();
                 return true;
             }
-            self.set_fullscreen(false);
-            return true;
-        }
-        if self.screen.route.name != "image" && self.discussion.thread.is_some() {
-            self.thread_back();
-            return true;
-        }
-        let Some(prev) = self.stack.pop() else {
-            return false;
+            Ok(Back::Window) => {
+                self.set_fullscreen(false);
+                return true;
+            }
+            Ok(Back::Thread) => {
+                self.thread_back();
+                return true;
+            }
+            Ok(Back::Pop { id }) => match self.retained_pages.remove(&id) {
+                Some(prev) => prev,
+                None => {
+                    self.notify("页面已失效");
+                    return true;
+                }
+            },
         };
         // Only a pop back to the origin of this exact cover can reverse.
         // Other interruptions still go through the normal navigation veto.
@@ -1845,6 +1526,7 @@ impl App {
             self.invalidate();
         }
         self.images.on_network_changed();
+        self.live_chat.network_changed(available);
         if !available {
             return false;
         }
@@ -1886,7 +1568,6 @@ impl App {
         if self.player.on_network_changed(true) {
             self.invalidate();
         }
-        self.live_chat.reconnect(&self.host, self.runtime.handle());
         true
     }
     pub(super) fn open_prompt(&mut self, modal: Modal) {
@@ -1912,106 +1593,129 @@ impl App {
     /// re-sliding the underlying drawer, or routes the closing modal through
     /// `popup.hide(old)` when animated.
     pub(super) fn close_modal(&mut self, animate: bool) {
-        let Some(old) = self.modal.take() else {
-            if !animate {
-                self.popup.cancel();
-            }
+        let Some(commands::Close { mode, abort }) = self.command(json!({"op":"close",
+            "open":self.modal.is_some(),"update":matches!(self.modal,Some(Modal::Update(_))),
+            "parent":self.drawer_parent.is_some(),"playing":self.media.playing(),
+            "animate":animate,"reduced":self.reduced}))
+        else {
             return;
         };
-        if matches!(old, Modal::Update(_)) {
+        if abort {
             self.updater.abort_download();
         }
-        if let Some((section, offsets)) = self.drawer_parent.take()
-            && self.media.playing()
-        {
-            self.modal = Some(Modal::Drawer(section));
-            self.offsets = Some(offsets);
-            self.media.show();
-            self.popup.keep_sheet();
-            self.invalidate();
-            return;
+        let old = self.modal.take();
+        if old.is_some() && !matches!(mode, commands::Mode::Restore) {
+            self.drawer_parent = None;
         }
-        if animate && !self.reduced {
-            self.popup.hide(old);
-        } else {
-            self.popup.cancel();
+        match mode {
+            commands::Mode::Keep => return,
+            commands::Mode::Cancel => self.popup.cancel(),
+            commands::Mode::Animate => {
+                if let Some(old) = old {
+                    self.popup.hide(old);
+                }
+            }
+            commands::Mode::Restore => self.return_to_drawer(),
         }
         self.invalidate();
     }
     pub(super) fn dismiss(&mut self) {
-        if self.discussion.composer.is_some() {
-            if !self.discussion.sending {
-                self.close_comment(true);
-            }
-            return;
+        match self.command::<commands::Dismiss>(json!({"op":"dismiss","composer":self.discussion.composer.is_some(),"sending":self.discussion.sending})){
+            Some(commands::Dismiss::Composer)=>{self.close_comment(true);return;}
+            None|Some(commands::Dismiss::Keep)=>return,
+            Some(commands::Dismiss::Modal)=>{}
         }
         self.close_input_session();
-        self.suggest_at = None;
         self.close_modal(true);
         self.editor = Editor::from_route(&self.screen.route);
         self.focus = None;
         self.invalidate()
     }
     pub(super) fn mutate(&mut self, key: &'static str, payload: Value) {
-        if let Some((active_key, _)) = &self.mutation {
-            if self.optimistic.is_some() && *active_key == key {
+        let response = match self.begin_write(key, &payload) {
+            Ok(v) => v,
+            Err(e) => {
+                self.notify(e.to_string());
                 return;
             }
-            self.notify("上一项操作正在保存，请稍候再试");
-            return;
+        };
+        let (ticket, service, patch) = match response {
+            writes::Begin::Duplicate => return,
+            writes::Begin::Busy => {
+                self.notify("上一项操作正在保存，请稍候再试");
+                return;
+            }
+            writes::Begin::Submit { id, service, patch } => (id, service, patch),
+        };
+        if let Some(patch) = patch {
+            if self.patch_write(patch, &payload) {
+                self.optimistic = Some(ticket)
+            } else if let Err(error) = self
+                .scene
+                .script
+                .program()
+                .writes::<()>(&json!({"op":"unchanged","id":ticket}))
+            {
+                self.reset_writes();
+                self.notify(error.to_string());
+                return;
+            }
         }
-        self.optimistic = self.apply_optimistic(key, &payload);
+        self.operation = Some(ticket);
         self.mutation = Some((key, payload.clone()));
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
-        let lib = library_route(self.screen.route.name)
-            || key.starts_with("settings.")
-            || key.starts_with("favorite.")
-            || key.starts_with("auth.");
-        let post = key == "comments.post"
-            && (self.discussion.sending
-                || matches!(
-                    self.screen.route.name,
-                    "detail" | "player" | "dynamic" | "comments"
-                ));
+        use writes::Service;
+        let live_post = matches!(&service, Service::Chat)
+            .then(|| crate::live_chat::prepare(&self.scene.script.program(), &payload));
         self.runtime.spawn(async move {
-            let res = if post {
-                match call(&host, key, payload).await {
+            let res = match service {
+                Service::Post => match call(&host, key, payload).await {
                     Ok(mut data) => {
-                        let _ = send.send(Event::Posted(id, data["comment"].take()));
+                        let _ = send.send(Event::Posted(id, ticket, data["comment"].take()));
                         return;
                     }
                     Err(error) => Err(error),
+                },
+                Service::Batch => {
+                    crate::download_batch::start(&host, payload, &download_controller(&send)).await
                 }
-            } else if key == "player.downloadBatch" {
-                crate::download_batch::start(&host, payload).await
-            } else if key == "downloads.start" {
-                crate::download_batch::start(&host, json!({"items":[payload]})).await
-            } else if key == "danmaku.send" {
-                call(&host, key, payload).await.map(|_| "弹幕已发送".into())
-            } else if key == "live.sendDanmaku" {
-                crate::live_chat::send(&host, payload).await
-            } else if lib {
-                library::run(&host, key, payload).await
-            } else {
-                catalog::run(&host, key, payload).await
+                Service::Download => {
+                    crate::download_batch::start(
+                        &host,
+                        json!({"items":[payload]}),
+                        &download_controller(&send),
+                    )
+                    .await
+                }
+                Service::Danmaku => call(&host, key, payload).await.map(|_| "弹幕已发送".into()),
+                Service::Chat => match live_post {
+                    Some(Ok(post)) => crate::live_chat::send(&host, payload, post).await,
+                    Some(Err(error)) => Err(error),
+                    None => Err("缺少直播弹幕请求".into()),
+                },
+                Service::Library => {
+                    library::run(&host, key, payload, &library_controller(&send)).await
+                }
+                Service::Catalog => catalog::run(&host, key, payload).await,
             };
-            let _ = send.send(Event::Mutated(id, key, res));
+            let _ = send.send(Event::Mutated(id, ticket, key, res));
         });
     }
-    pub fn dispatch(&mut self, engine: &mut UiEngine, action: Action) {
-        if matches!(self.modal, Some(Modal::Menu(..)))
-            && !matches!(action, Action::None | Action::Run("ui.dismiss", _))
-        {
-            if matches!(
-                action,
-                Action::Menu(_) | Action::Confirm(..) | Action::Input { .. }
-            ) {
-                // Immediately opening another modal; keep drawer_parent intact.
-                let _ = self.modal.take();
-                self.invalidate();
-            } else {
-                self.close_modal(true);
+    pub(crate) fn dispatch(&mut self, engine: &mut UiEngine, action: Action) {
+        if matches!(self.modal, Some(Modal::Menu(..))) {
+            let kind = match &action {
+                Action::None => "none",
+                Action::Menu(_) => "menu",
+                Action::Confirm(..) => "confirm",
+                Action::Input { .. } => "input",
+                _ => "command",
+            };
+            match self.command::<commands::Menu>(json!({"op":"menu","kind":kind,"dismiss":matches!(action,Action::Run("ui.dismiss",_))})){
+                Some(commands::Menu::Keep)=>{},
+                Some(commands::Menu::Replace)=>{self.modal.take();self.invalidate();}
+                Some(commands::Menu::Close)=>self.close_modal(true),
+                None=>return,
             }
         }
         match action {
@@ -2027,7 +1731,14 @@ impl App {
                     if let Action::Run("ui.detailLater", value) = &button.action {
                         let mut item = value.clone();
                         item["auth"] = self.auth.clone();
-                        *button = Button::new("正在查询稍后再看…", Action::None);
+                        *button = match crate::tile_menu::later_button(
+                            &self.scene.script.program(),
+                            &item,
+                            None,
+                        ) {
+                            Ok(pending) => pending,
+                            Err(error) => return self.notify(error),
+                        };
                         let (tx, host, id, menu) = (
                             self.tx.clone(),
                             self.host.clone(),
@@ -2035,9 +1746,8 @@ impl App {
                             self.menu_id,
                         );
                         self.runtime.spawn(async move {
-                            let next = crate::tile_menu::later_button(&host, &item).await;
-                            let auth = item["auth"].take();
-                            let _ = tx.send(Event::LaterButton(id, menu, auth, index, next));
+                            let state = crate::tile_menu::state(&host, &item).await;
+                            let _ = tx.send(Event::LaterButton(id, menu, item, index, state));
                         });
                     }
                 }
@@ -2054,168 +1764,16 @@ impl App {
                 initial,
                 submit,
             } => {
-                if self.platform.uses_native_document_picker()
-                    && self.pick_document(engine, &submit)
-                {
+                if self.pick_document(engine, &submit) {
                     self.return_to_drawer();
                     return;
                 }
                 self.close_input_session();
-                self.suggest_at = None;
                 self.editor = Editor::input(initial);
                 self.open_prompt(Modal::Input(label, *submit))
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(engine, a),
-            Action::Run(key, v) => match key {
-                _ if key.starts_with("watch.") => self.watch_action(engine, key, v),
-                _ if key.starts_with("extension.") => self.extension_action(engine, key, v),
-                _ if key.starts_with("audioScenes.") => self.audio_scene(key, v),
-                "player.downloadBatch" => self.mutate(key, v),
-                "ui.loginHint" => self.offer(
-                    "请先登录 B 站账号",
-                    "去登录",
-                    Action::Go(Route::root("login")),
-                    3500,
-                ),
-                "ui.retrySystem" => {
-                    if self.screen.route.name == "messages"
-                        && self.screen.route.params["tab"] == "system"
-                    {
-                        self.refresh_page()
-                    } else {
-                        self.navigate(
-                            engine,
-                            Route::new("messages", json!({"tab":"system"})),
-                            false,
-                        )
-                    }
-                }
-                "ui.notice" => {
-                    if let Some(n) = self.notice.take() {
-                        self.closing_notice = None;
-                        self.scene.sync_notice(false);
-                        self.invalidate();
-                        if crate::motion::now() < n.expires {
-                            self.dispatch(engine, n.action)
-                        }
-                    }
-                }
-                "ui.dismiss" => self.dismiss(),
-                "ui.submit" => self.submit(engine),
-                "ui.update.check" => self.check_update(),
-                "ui.update.start" => self.start_update_action(),
-                "ui.update.browser" => self.open_update_in_browser(),
-                "ui.update.cancel" => self.close_modal(true),
-                "ui.focus" => self.focus_search(),
-                "ui.cancelSearch" => {
-                    self.blur();
-                    if !self.back(engine) {
-                        self.navigate(engine, Route::root("home"), true);
-                    }
-                }
-                "ui.clear" => {
-                    self.navigate(engine, Route::root("search"), true);
-                    self.focus_search()
-                }
-                "ui.append" => {
-                    self.error = None;
-                    self.append()
-                }
-                "ui.dismissSessionExpired" => {
-                    self.dismissed_session = self.host.session_rejection();
-                    self.settings["sessionExpired"] = json!(false);
-                    self.invalidate()
-                }
-                "ui.params" | "ui.watch" => {
-                    if v.get("commentSort").is_none()
-                        && (v["commentNext"].is_number() || v["commentOffset"].is_string())
-                    {
-                        let data = &self.screen.page.extra["comments"];
-                        if data["next"] == v["commentNext"]
-                            && data["nextOffset"] == v["commentOffset"]
-                        {
-                            self.fetch_comment_page(
-                                v["commentNext"].clone(),
-                                v["commentOffset"].clone(),
-                            );
-                        }
-                        return;
-                    }
-                    if v.get("commentSort").is_some() {
-                        if v["commentSort"] == self.screen.route.params["commentSort"]
-                            || v["commentSort"] == "hot"
-                                && self.screen.route.params["commentSort"] != "time"
-                        {
-                            return;
-                        }
-                        let mut pos = self.scene.offsets();
-                        pos.remove("watch.read.comments");
-                        self.offsets = Some(pos);
-                    }
-                    if v.get("watchQueue").is_some() {
-                        if v["watchQueue"] == "season"
-                            && let Some(params) = self.screen.route.params.as_object_mut()
-                        {
-                            params.remove("watchSection");
-                        }
-                        self.scene.watch.inline_episode.reset();
-                    }
-                    if v.get("drawerQueueTab").is_some() {
-                        self.scene.watch.drawer_episode.reset();
-                    }
-                    let comments = v.get("commentSort").is_some()
-                        || v.get("commentOffset").is_some()
-                        || v.get("commentNext").is_some();
-                    merge(&mut self.screen.route.params, v);
-                    self.invalidate();
-                    if comments {
-                        self.supplement()
-                    }
-                }
-                "ui.copy" | "ui.openUrl" => {
-                    let result = if key == "ui.copy" {
-                        self.copy_text(s(&v["text"]))
-                    } else {
-                        self.platform.open_external_url(s(&v["url"]))
-                    };
-                    self.notify(match result {
-                        Ok(()) => {
-                            if key == "ui.copy" {
-                                "已复制".into()
-                            } else {
-                                "已打开链接".into()
-                            }
-                        }
-                        Err(e) => e,
-                    })
-                }
-                "ui.tile" => {
-                    let mut item = v;
-                    item["auth"] = self.auth.clone();
-                    item["enablePlayQueue"] = json!(self.settings["enablePlayQueue"] == true);
-                    self.dispatch(engine, Action::Menu(crate::tile_menu::buttons(&item, None)));
-                    let (tx, host, id, menu_id) = (
-                        self.tx.clone(),
-                        self.host.clone(),
-                        self.generation,
-                        self.menu_id,
-                    );
-                    self.runtime.spawn(async move {
-                        let state = crate::tile_menu::state(&host, &item).await;
-                        if !state.is_null() {
-                            let _ = tx.send(Event::Tile(id, menu_id, item, state));
-                        }
-                    });
-                }
-                _ if key.starts_with("player.")
-                    || key.starts_with("tracks.")
-                    || key.starts_with("queue.")
-                    || key.starts_with("ui.") =>
-                {
-                    self.media_action(engine, key, v)
-                }
-                _ => self.mutate(key, v),
-            },
+            Action::Run(key, v) => self.run_command(engine, key, v),
             Action::None => {}
         }
     }
@@ -2240,186 +1798,55 @@ impl App {
         payload: Option<&Value>,
         changes_following: bool,
     ) {
-        if method.starts_with("auth.") {
-            self.tab_cache.clear();
-            for old in &mut self.stack {
-                old.stale = true;
-            }
-            return;
-        }
-        if method.starts_with("settings.") || matches!(method, "cache.clear" | "library.importJson")
+        let event = json!({"op":"invalidate","method":method,"following":changes_following,
+            "video":payload.map(|p|s(&p["videoId"])).unwrap_or_default()});
+        match self
+            .scene
+            .script
+            .program()
+            .navigation::<router::Invalidation>(&event)
         {
-            self.tab_cache.clear();
-            for old in &mut self.stack {
-                if matches!(
-                    old.route.name,
-                    "settings" | "home" | "search" | "detail" | "favorites" | "history" | "me"
-                ) {
-                    old.stale = true;
+            Ok(changes) => {
+                self.tab_cache.discard(changes.expire);
+                for id in changes.stale {
+                    if let Some(view) = self.retained_pages.get_mut(&id) {
+                        view.stale = true;
+                    }
                 }
             }
-            return;
-        }
-        if method.starts_with("blocklist.") {
-            self.tab_cache.invalidate_where(|k| {
-                ["home", "ranking", "search", "space", "live", "comments"]
-                    .iter()
-                    .any(|p| k == *p || k.starts_with(&format!("{p}:")))
-            });
-            for old in &mut self.stack {
-                if matches!(
-                    old.route.name,
-                    "home"
-                        | "ranking"
-                        | "search"
-                        | "following"
-                        | "space"
-                        | "collection"
-                        | "live"
-                        | "comments"
-                        | "settings"
-                ) {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method == "dynamic.like" {
-            // Already patched in place across screen, following.tabs, stack & tab_cache.
-            return;
-        }
-        if changes_following || method.starts_with("relation.") {
-            self.tab_cache.invalidate_prefix("space");
-            for old in &mut self.stack {
-                if matches!(old.route.name, "following" | "space" | "groups" | "live") {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method == "video.interact" {
-            let vid = payload.map(|p| s(&p["videoId"])).unwrap_or("");
-            self.tab_cache.invalidate_prefix("space");
-            for old in &mut self.stack {
-                if old.route.name == "space"
-                    || (old.route.name == "detail"
-                        && !vid.is_empty()
-                        && s(&old.route.params["videoId"]) == vid)
-                {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("favorite.") || method.starts_with("cloudFavorites.") {
-            self.tab_cache.invalidate_prefix("favorites");
-            for old in &mut self.stack {
-                if matches!(old.route.name, "favorites" | "detail") {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("watchLater.") {
-            self.tab_cache.invalidate_prefix("later");
-            for old in &mut self.stack {
-                if old.route.name == "later" {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("history.") {
-            self.tab_cache.invalidate_prefix("history");
-            self.tab_cache.invalidate_prefix("me");
-            for old in &mut self.stack {
-                if matches!(old.route.name, "history" | "me") {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("downloads.") || method == "player.downloadBatch" {
-            self.tab_cache.invalidate_prefix("downloads");
-            for old in &mut self.stack {
-                if old.route.name == "downloads" {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("pgc.") {
-            self.tab_cache
-                .invalidate_where(|k| k.starts_with("favorites:pgc"));
-            for old in &mut self.stack {
-                if old.route.name == "favorites" && old.route.params["tab"] == "pgc" {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method == "comments.like" {
-            // Already patched in place across screen, stack, discussion & tab_cache.
-            return;
-        }
-        if method.starts_with("comments.") {
-            self.tab_cache.invalidate_prefix("comments");
-            for old in &mut self.stack {
-                if matches!(old.route.name, "comments" | "messages") {
-                    old.stale = true;
-                }
-            }
-            return;
-        }
-        if method.starts_with("search.history.") {
-            for old in &mut self.stack {
-                if old.route.name == "search" {
-                    old.stale = true;
+            Err(e) => {
+                self.notify(e.to_string());
+                self.tab_cache.clear();
+                for view in self.retained_pages.values_mut() {
+                    view.stale = true;
                 }
             }
         }
     }
 
     fn try_in_page_replace(&mut self, _engine: &mut UiEngine, route: &Route) -> bool {
-        if self.screen.route.name != route.name {
-            return false;
-        }
-        // Tier 1: pure local-filter routes (ZERO network fetch, ZERO page wipe).
-        if !self.screen.stale && !self.fetching {
-            match route.name {
-                "later" if self.apply_local_later_filter(route) => return true,
-                "favorites"
-                    if s(&self.screen.route.params["tab"]) == "timeline"
-                        && s(&route.params["tab"]) == "timeline"
-                        && self.apply_local_timeline_date(route) =>
-                {
-                    return true;
-                }
-                "downloads" if self.apply_local_downloads_tab(route) => return true,
-                "favorites"
-                    if matches!(s(&self.screen.route.params["tab"]), "" | "local")
-                        && matches!(s(&route.params["tab"]), "" | "local")
-                        && self.apply_local_favorites_folder(route) =>
-                {
-                    return true;
-                }
-                "history"
-                    if matches!(s(&self.screen.route.params["tab"]), "" | "local")
-                        && matches!(s(&route.params["tab"]), "" | "local")
-                        && self.apply_local_history_filter(route) =>
-                {
-                    return true;
-                }
-                _ => {}
+        let event = json!({"op":"replace","from":router::identity(&self.screen.route),"to":router::identity(route),
+            "ready":!self.screen.stale&&!self.fetching,"detail":!self.screen.page.extra["detail"].is_null()});
+        let plan: router::Replace = match self.scene.script.program().navigation(&event) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.notify(e.to_string());
+                return true;
             }
+        };
+        let applied = match plan.local.as_deref() {
+            Some("later") => self.apply_local_later_filter(route),
+            Some("downloads") => self.apply_local_downloads_tab(route),
+            Some("timeline") => self.apply_local_timeline_date(route),
+            Some("folder") => self.apply_local_favorites_folder(route),
+            Some("history") => self.apply_local_history_filter(route),
+            _ => false,
+        };
+        if applied {
+            return true;
         }
-
-        // Tier 2: Watch `detail` same-videoId `replace.detail` (partId / summary / download / quality / tags).
-        if route.name == "detail"
-            && self.screen.route.params["videoId"] == route.params["videoId"]
-            && !self.screen.page.extra["detail"].is_null()
-        {
-            self.detail_part_switch = self.screen.route.params["partId"] != route.params["partId"];
+        if matches!(plan.mode, router::ReplaceMode::Retain) {
+            self.detail_part_switch = plan.part;
             let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
             self.screen.route = route.clone();
             self.offsets = Some(offsets);
@@ -2431,7 +1858,7 @@ impl App {
         }
 
         // Tier 3: Cached / shared-header in-page switches.
-        if !self.is_cached_in_page_switch(route) {
+        if !matches!(plan.mode, router::ReplaceMode::Cache) {
             return false;
         }
         let current_offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
@@ -2439,7 +1866,7 @@ impl App {
             && !self.loading
             && !self.fetching
             && self.error.is_none()
-            && let Some(old_key) = tab_cache_key(&self.screen.route)
+            && let Some(old_key) = self.tab_cache.key(&self.screen.route)
         {
             self.tab_cache
                 .insert(old_key, self.screen.page.clone(), current_offsets.clone());
@@ -2449,7 +1876,7 @@ impl App {
             .filter_map(|&k| current_offsets.get(k).copied().map(|v| (k, v)))
             .collect();
 
-        let new_key = tab_cache_key(route);
+        let new_key = self.tab_cache.key(route);
         self.focus = None;
         self.hover = None;
         self.retry = None;
@@ -2521,567 +1948,52 @@ impl App {
         true
     }
 
-    fn is_cached_in_page_switch(&self, next: &Route) -> bool {
-        let old = &self.screen.route;
-        if old.name != next.name {
-            return false;
-        }
-        match next.name {
-            "space" => {
-                old.params["mid"] == next.params["mid"]
-                    && crate::social_ui::is_drawer(old) == crate::social_ui::is_drawer(next)
-                    && old.params["standalone"] == next.params["standalone"]
-            }
-            "live" => old.params["roomId"].is_null() && next.params["roomId"].is_null(),
-            "favorites" => {
-                s(&old.params["pick"]).is_empty()
-                    && s(&next.params["pick"]).is_empty()
-                    && num(&old.params["srcFolderId"]) == 0
-                    && num(&next.params["srcFolderId"]) == 0
-            }
-            "history" | "messages" | "home" | "ranking" => true,
-            "search" => {
-                let q = s(&old.params["query"]);
-                !q.is_empty() && q == s(&next.params["query"])
-            }
-            "comments" => {
-                old.params["root"] == next.params["root"]
-                    && old.params["oidStr"] == next.params["oidStr"]
-                    && old.params["videoId"] == next.params["videoId"]
-            }
-            _ => false,
-        }
-    }
-
     fn apply_local_later_filter(&mut self, route: &Route) -> bool {
-        if !self.screen.page.extra["items"].is_array() {
-            return false;
-        }
-        let old_pending = self.screen.route.params["pending"] == true
-            || s(&self.screen.route.params["filter"]) == "unwatched";
-        let new_pending =
-            route.params["pending"] == true || s(&route.params["filter"]) == "unwatched";
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        if !old_pending {
-            self.tab_cache.insert(
-                "later:full".into(),
-                self.screen.page.clone(),
-                offsets.clone(),
-            );
-        }
-        let full = if !old_pending {
-            Some(self.screen.page.clone())
-        } else {
-            self.tab_cache.get("later:full").map(|(p, _)| p)
-        };
-        let Some(full) = full else {
-            self.offsets = Some(offsets);
-            return false;
-        };
-        let mut next_page = (*full).clone();
-        let all_items = next_page.extra["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut row_idx = 0usize;
-        let mut kept = 0usize;
-        let mut blocks = Vec::with_capacity(next_page.blocks.len());
-        for mut block in next_page.blocks.drain(..) {
-            match &mut block {
-                Block::Buttons(btns) if blocks.is_empty() => {
-                    if let Some(b) = btns.get_mut(0) {
-                        b.active = !new_pending;
-                    }
-                    if let Some(b) = btns.get_mut(1) {
-                        b.active = new_pending;
-                    }
-                    blocks.push(block);
-                }
-                Block::Row { .. } => {
-                    let keep = !new_pending
-                        || all_items
-                            .get(row_idx)
-                            .is_none_or(|item| item["watched"] != true);
-                    row_idx += 1;
-                    if keep {
-                        kept += 1;
-                        blocks.push(block);
-                    }
-                }
-                Block::Empty(_) => {}
-                _ => blocks.push(block),
-            }
-        }
-        if kept == 0 {
-            blocks.push(Block::Empty(
-                if new_pending {
-                    "列表里的视频都看完了"
-                } else {
-                    "稍后再看中还没有视频"
-                }
-                .into(),
-            ));
-        }
-        next_page.blocks = blocks;
-        self.screen.route = route.clone();
-        self.screen.page = Rc::new(next_page);
-        self.offsets = Some(offsets);
-        self.focus = None;
-        self.hover = None;
-        self.invalidate();
-        true
+        self.apply_library_view(route)
     }
 
     fn apply_local_timeline_date(&mut self, route: &Route) -> bool {
-        if num(&self.screen.route.params["timelineType"]).max(1)
-            != num(&route.params["timelineType"]).max(1)
-        {
-            return false;
-        }
-        let Some(days) = self.screen.page.extra["days"].as_array() else {
-            return false;
-        };
-        if days.is_empty() {
-            return false;
-        }
-        let selected = days
-            .iter()
-            .find(|d| !route.params["date"].is_null() && d["date"] == route.params["date"])
-            .or_else(|| days.iter().find(|d| d["isToday"] == true))
-            .unwrap_or(&days[0])
-            .clone();
-        let selected_date = selected["date"].clone();
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        let mut next_page = (*self.screen.page).clone();
-        let mut blocks = Vec::new();
-        for mut block in next_page.blocks.drain(..) {
-            match &mut block {
-                Block::Buttons(btns) => {
-                    if btns.iter().any(
-                        |b| matches!(&b.action, Action::Replace(r) if !r.params["date"].is_null()),
-                    ) {
-                        for b in btns.iter_mut() {
-                            if let Action::Replace(r) = &b.action {
-                                b.active = r.params["date"] == selected_date;
-                            }
-                        }
-                    }
-                    blocks.push(block);
-                }
-                Block::Row { .. } | Block::Empty(_) => {}
-                _ => blocks.push(block),
-            }
-        }
-        let episodes = selected["episodes"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for item in episodes {
-            let published = item["published"] == true;
-            let meta = [
-                s(&item["pubTime"]),
-                s(&item["pubIndex"]),
-                s(&item["delayIndex"]),
-                s(&item["delayReason"]),
-            ]
-            .into_iter()
-            .filter(|v| !v.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-            let id = if published && item["delayed"] != true && num(&item["epId"]) > 0 {
-                format!("ep{}", num(&item["epId"]))
-            } else {
-                format!("ss{}", num(&item["seasonId"]))
-            };
-            let cover = ["coverResourceId", "coverUrl", "coverId"]
-                .iter()
-                .map(|k| s(&item[*k]))
-                .find(|v| !v.is_empty())
-                .unwrap_or_default();
-            blocks.push(Block::Row {
-                title: s(&item["title"]).to_owned(),
-                meta,
-                image: cover.to_owned(),
-                action: Action::Go(Route::new("detail", json!({"videoId": id}))),
-                buttons: vec![],
-            });
-        }
-        if episodes.is_empty() {
-            blocks.push(Block::Empty("这天暂无更新".into()));
-        }
-        next_page.blocks = blocks;
-        self.screen.route = route.clone();
-        self.screen.page = Rc::new(next_page);
-        self.offsets = Some(offsets);
-        self.focus = None;
-        self.hover = None;
-        self.invalidate();
-        true
+        self.apply_library_view(route)
     }
 
     fn apply_local_downloads_tab(&mut self, route: &Route) -> bool {
-        if !self.screen.page.extra["items"].is_array() {
-            return false;
-        }
-        let old_tab = s(&self.screen.route.params["tab"]);
-        let new_tab = s(&route.params["tab"]);
-        let new_tab_norm = if new_tab.is_empty() { "all" } else { new_tab };
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        if old_tab.is_empty() || old_tab == "all" {
-            self.tab_cache.insert(
-                "downloads:full".into(),
-                self.screen.page.clone(),
-                offsets.clone(),
-            );
-        }
-        let full = if old_tab.is_empty() || old_tab == "all" {
-            Some(self.screen.page.clone())
-        } else {
-            self.tab_cache.get("downloads:full").map(|(p, _)| p)
-        };
-        let Some(full) = full else {
-            self.offsets = Some(offsets);
-            return false;
-        };
-        let mut next_page = (*full).clone();
-        let all_items = next_page.extra["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut row_idx = 0usize;
-        let mut shown = 0usize;
-        let mut blocks = Vec::with_capacity(next_page.blocks.len());
-        for mut block in next_page.blocks.drain(..) {
-            match &mut block {
-                Block::Buttons(btns)
-                    if btns.iter().any(
-                        |b| matches!(&b.action, Action::Replace(r) if r.name == "downloads"),
-                    ) =>
-                {
-                    for b in btns.iter_mut() {
-                        if let Action::Replace(r) = &b.action {
-                            let bt = s(&r.params["tab"]);
-                            let bt_norm = if bt.is_empty() { "all" } else { bt };
-                            b.active = bt_norm == new_tab_norm;
-                        }
-                    }
-                    blocks.push(block);
-                }
-                Block::Row { .. } => {
-                    let complete = all_items
-                        .get(row_idx)
-                        .is_some_and(|item| item["status"] == "completed");
-                    row_idx += 1;
-                    let keep = match new_tab_norm {
-                        "active" => !complete,
-                        "completed" => complete,
-                        _ => true,
-                    };
-                    if keep {
-                        shown += 1;
-                        blocks.push(block);
-                    }
-                }
-                Block::Empty(_) => {}
-                _ => blocks.push(block),
-            }
-        }
-        if shown == 0 {
-            blocks.push(Block::Empty(
-                if all_items.is_empty() {
-                    "可在视频详情页下载音频或视频。"
-                } else {
-                    "这个分类下还没有任务"
-                }
-                .into(),
-            ));
-        }
-        next_page.blocks = blocks;
-        self.screen.route = route.clone();
-        self.screen.page = Rc::new(next_page);
-        self.offsets = Some(offsets);
-        self.focus = None;
-        self.hover = None;
-        self.invalidate();
-        true
+        self.apply_library_view(route)
     }
 
     fn apply_local_favorites_folder(&mut self, route: &Route) -> bool {
-        if !s(&self.screen.route.params["pick"]).is_empty()
-            || !s(&route.params["pick"]).is_empty()
-            || num(&self.screen.route.params["srcFolderId"]) > 0
-            || num(&route.params["srcFolderId"]) > 0
-            || !self.screen.page.extra["favorites"].is_object()
-        {
-            return false;
-        }
-        fn find_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
-            if !id.is_empty() && node["id"] == id {
-                return Some(node);
-            }
-            node["children"]
-                .as_array()
-                .and_then(|arr| arr.iter().find_map(|c| find_folder(c, id)))
-        }
-        let root = &self.screen.page.extra["favorites"];
-        let target_folder = find_folder(root, s(&route.params["folderId"]))
-            .or_else(|| root["children"].as_array().and_then(|c| c.first()))
-            .unwrap_or(root)
-            .clone();
-        let target_id = s(&target_folder["id"]).to_owned();
-        let mut offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        let saved_folders_scroll = offsets.get("local-folders").copied();
-        let mut next_page = (*self.screen.page).clone();
-        next_page.extra["folderId"] = json!(target_id);
-
-        let ids: Vec<String> = target_folder["videoIds"]
-            .as_array()
-            .map(|a| a.iter().map(|v| s(v).to_owned()).collect())
-            .unwrap_or_default();
-        let videos: std::collections::HashMap<String, &Value> = next_page.extra["favoriteVideos"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|v| {
-                        let id = ["videoId", "id", "bvid"]
-                            .iter()
-                            .map(|k| s(&v[*k]))
-                            .find(|x| !x.is_empty())
-                            .unwrap_or_default()
-                            .to_owned();
-                        (id, v)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Keep tabs block and folder rows; rebuild folder action buttons & video rows.
-        let mut blocks = Vec::new();
-        let mut folder_rows = Vec::new();
-        for (i, block) in next_page.blocks.iter().enumerate() {
-            if i == 0 {
-                blocks.push(block.clone());
-            } else if let Block::Row {
-                action: Action::Go(r),
-                ..
-            } = block
-                && r.name == "favorites"
-            {
-                folder_rows.push(block.clone());
-            }
-        }
-        let mut actions = vec![Button::new(
-            "新建收藏夹",
-            Action::Input {
-                label: "收藏夹名称".into(),
-                initial: String::new(),
-                submit: Box::new(Action::Run(
-                    "favorite.createFolder",
-                    json!({"parentId": target_id, "name": "$input"}),
-                )),
-            },
-        )];
-        if !ids.is_empty() {
-            actions.push(Button::new(
-                "导出播放列表",
-                Action::Input {
-                    label: "保存到新的 .m3u8 文件，输入完整路径".into(),
-                    initial: String::new(),
-                    submit: Box::new(Action::Run(
-                        "library.exportM3u8",
-                        json!({"nodeId": target_id, "path": "$input"}),
-                    )),
-                },
-            ));
-        }
-        blocks.push(Block::Buttons(actions));
-        if target_id != s(&root["id"]) {
-            blocks.push(Block::Section(s(&target_folder["name"]).to_owned()));
-        }
-        blocks.extend(folder_rows);
-        if ids.is_empty() {
-            blocks.push(Block::Empty(
-                "还没有本地收藏。可在视频详情页选择收藏夹。".into(),
-            ));
-        } else {
-            blocks.push(Block::Section(format!("视频 · {}", ids.len())));
-            for vid in &ids {
-                let item = videos.get(vid).copied().unwrap_or(&Value::Null);
-                let title = s(&item["title"]);
-                let dur = num(&item["durationMs"]);
-                let time = if dur > 0 {
-                    let sec = dur / 1000;
-                    if sec >= 3600 {
-                        format!("{}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
-                    } else {
-                        format!("{:02}:{:02}", sec / 60, sec % 60)
-                    }
-                } else {
-                    String::new()
-                };
-                let meta = [s(&item["creator"]), time.as_str()]
-                    .into_iter()
-                    .filter(|x| !x.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let cover = ["coverResourceId", "coverUrl", "coverId"]
-                    .iter()
-                    .map(|k| s(&item[*k]))
-                    .find(|x| !x.is_empty())
-                    .unwrap_or_default();
-                blocks.push(Block::Row {
-                    title: if title.is_empty() {
-                        vid.clone()
-                    } else {
-                        title.to_owned()
-                    },
-                    meta,
-                    image: cover.to_owned(),
-                    action: Action::Go(Route::new("detail", json!({"videoId": vid}))),
-                    buttons: vec![Button::new(
-                        "移除",
-                        Action::Confirm(
-                            "从当前收藏夹移除这个视频？".into(),
-                            Box::new(Action::Run(
-                                "favorite.removeVideo",
-                                json!({"folderId": target_id, "videoId": vid}),
-                            )),
-                        ),
-                    )],
-                });
-            }
-        }
-        next_page.blocks = blocks;
-        offsets.insert("page", [0., 0.]);
-        if let Some(pos) = saved_folders_scroll {
-            offsets.insert("local-folders", pos);
-        }
-        self.screen.route = route.clone();
-        self.screen.page = Rc::new(next_page);
-        self.offsets = Some(offsets);
-        self.focus = None;
-        self.hover = None;
-        self.invalidate();
-        true
+        self.apply_library_view(route)
     }
 
     fn apply_local_history_filter(&mut self, route: &Route) -> bool {
-        if !self.screen.page.extra["items"].is_array() {
-            return false;
-        }
-        let old_kw = {
-            let k = s(&self.screen.route.params["keyword"]);
-            if k.is_empty() {
-                s(&self.screen.route.params["query"])
-            } else {
-                k
+        self.apply_library_view(route)
+    }
+
+    fn apply_library_view(&mut self, route: &Route) -> bool {
+        let result = library::local_view(
+            &self.scene.script.program(),
+            &self.screen.route,
+            route,
+            &self.screen.page,
+        );
+        let (page, reset) = match result {
+            Ok(Some(view)) => view,
+            Ok(None) => return false,
+            Err(error) => {
+                self.notify(error);
+                return true;
             }
         };
-        let new_kw = {
-            let k = s(&route.params["keyword"]);
-            if k.is_empty() {
-                s(&route.params["query"])
-            } else {
-                k
-            }
-        };
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        if old_kw.is_empty() {
-            self.tab_cache.insert(
-                "history:local".into(),
-                self.screen.page.clone(),
-                offsets.clone(),
-            );
+        let mut offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
+        if reset {
+            offsets.insert("page", [0., 0.]);
         }
-        let full = if old_kw.is_empty() {
-            Some(self.screen.page.clone())
-        } else {
-            self.tab_cache.get("history:local").map(|(p, _)| p)
-        };
-        let Some(full) = full else {
-            self.offsets = Some(offsets);
-            return false;
-        };
-        let mut next_page = (*full).clone();
-        let all_items = next_page.extra["items"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let needle = new_kw.to_lowercase();
-        let mut row_idx = 0usize;
-        let mut kept = 0usize;
-        let mut blocks = Vec::with_capacity(next_page.blocks.len());
-        for (idx, mut block) in next_page.blocks.drain(..).enumerate() {
-            match &mut block {
-                Block::Buttons(btns) if idx == 1 => {
-                    // Refresh search prompt initial value and clear-filter chip.
-                    btns.retain(|b| !b.label.starts_with("清除“"));
-                    for b in btns.iter_mut() {
-                        if let Action::Input { initial, .. } = &mut b.action {
-                            *initial = new_kw.to_owned();
-                        }
-                    }
-                    if !new_kw.is_empty() {
-                        let insert_at = 1.min(btns.len());
-                        btns.insert(
-                            insert_at,
-                            Button::new(
-                                format!("清除“{new_kw}”"),
-                                Action::Replace(Route::new("history", json!({}))),
-                            ),
-                        );
-                    }
-                    blocks.push(block);
-                }
-                Block::Row { .. } => {
-                    let keep = needle.is_empty()
-                        || all_items.get(row_idx).is_some_and(|item| {
-                            ["title", "authorName", "videoId"]
-                                .iter()
-                                .any(|f| s(&item[*f]).to_lowercase().contains(&needle))
-                        });
-                    row_idx += 1;
-                    if keep {
-                        kept += 1;
-                        blocks.push(block);
-                    }
-                }
-                Block::Empty(_) => {}
-                _ => blocks.push(block),
-            }
-        }
-        if kept == 0 {
-            blocks.push(Block::Empty(
-                if new_kw.is_empty() {
-                    "还没有观看记录"
-                } else {
-                    "没有匹配的观看记录"
-                }
-                .into(),
-            ));
-        }
-        next_page.blocks = blocks;
         self.screen.route = route.clone();
-        self.screen.page = Rc::new(next_page);
+        self.screen.page = Rc::new(page);
         self.offsets = Some(offsets);
         self.focus = None;
         self.hover = None;
         self.invalidate();
         true
-    }
-}
-
-fn discussion_scope(route: &Route) -> Option<String> {
-    match route.name {
-        "detail" | "player" => Some(format!("video:{}", s(&route.params["videoId"]))),
-        "dynamic" => Some(format!("dynamic:{}", s(&route.params["dynamicId"]))),
-        "comments" => Some(format!(
-            "comments:{}:{}:{}",
-            s(&route.params["oidStr"]),
-            s(&route.params["videoId"]),
-            num(&route.params["replyType"]),
-        )),
-        _ => None,
     }
 }
 
@@ -3104,192 +2016,219 @@ fn resolve_follow_mid(payload: &Value, extra: &Value) -> String {
 }
 
 impl App {
-    fn apply_optimistic(&mut self, key: &'static str, payload: &Value) -> Option<OptimisticRollback> {
-        match key {
-            "comments.like" => {
-                let rpid = num(&payload["rpid"]);
-                if rpid == 0 {
-                    return None;
+    pub(super) fn reset_writes(&mut self) {
+        if let Err(e) = self
+            .scene
+            .script
+            .program()
+            .writes::<()>(&json!({"op":"reset"}))
+        {
+            eprintln!("{e}")
+        }
+        self.operation = None;
+        self.optimistic = None;
+        self.mutation = None;
+    }
+    // Apply a typed projection to native retained handles. The VM decides
+    // which projection is current, including whether a request needs a retry.
+    fn apply_write_update(
+        &mut self,
+        engine: &mut UiEngine,
+        method: &'static str,
+        payload: Option<&Value>,
+        update: writes::Update,
+    ) {
+        use writes::Update::*;
+        let applied = match update {
+            Retain => return,
+            Reload => false,
+            CommentLike => {
+                if let Some(p) = payload {
+                    self.apply_comment_like(p, p["liked"] == true);
                 }
-                let liked = payload["liked"] == true;
-                if self.apply_comment_like(payload, liked) {
-                    Some(OptimisticRollback::CommentLike {
-                        payload: payload.clone(),
-                        prev_liked: !liked,
-                    })
-                } else {
-                    None
-                }
+                return;
             }
-            "dynamic.like" => {
-                let dyn_id = s(&payload["dynamicId"]).to_owned();
-                if dyn_id.is_empty() {
-                    return None;
+            Comments => {
+                if let Some(p) = payload {
+                    self.comment_changed(method, p);
                 }
-                let like = payload["like"] == true;
-                if self.apply_dynamic_like(&dyn_id, like) {
-                    Some(OptimisticRollback::DynamicLike {
-                        dyn_id,
-                        prev_liked: !like,
-                    })
-                } else {
-                    None
-                }
+                return;
             }
-            "video.interact" => match s(&payload["action"]) {
-                "like" | "unlike" => {
-                    if !matches!(self.screen.route.name, "detail" | "player")
-                        || !self.screen.page.extra["detail"].is_object()
-                    {
-                        return None;
-                    }
-                    let liked = s(&payload["action"]) == "like";
-                    let video_id = s(&payload["videoId"]).to_owned();
-                    patch_detail_mutation(self.screen.edit(), "video.interact", payload);
-                    Some(OptimisticRollback::VideoLike {
-                        video_id,
-                        prev_liked: !liked,
-                    })
+            Detail => payload.is_some_and(|p| {
+                patch_detail_mutation(self.screen.edit(), method, p);
+                true
+            }),
+            Pgc => {
+                payload.is_some_and(|p| patch_favorites_pgc_mutation(self.screen.edit(), method, p))
+            }
+            LaterAdd | LaterDelete => {
+                let queued = matches!(update, LaterAdd);
+                let page = self.screen.edit();
+                page.extra["detail"]["relation"]["watchLater"] = json!(queued);
+                page.extra["watchLater"] = json!(queued);
+                page.extra["_relationDirty"] = json!(true);
+                return;
+            }
+            LaterRemove => {
+                let changed = payload.is_some_and(|p| patch_later_remove(self.screen.edit(), p));
+                if changed {
+                    self.tab_cache.invalidate_prefix("later");
                 }
-                "follow" | "unfollow" => {
-                    let mid = resolve_follow_mid(payload, &self.screen.page.extra);
-                    if mid.is_empty() {
-                        return None;
-                    }
-                    let following = s(&payload["action"]) == "follow";
-                    if self.apply_follow(&mid, following) {
-                        Some(OptimisticRollback::Follow {
-                            mid,
-                            prev_following: !following,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
-            "pgc.follow" => {
-                let season_id = num(&payload["seasonId"]);
-                if season_id == 0
-                    || !matches!(self.screen.route.name, "detail" | "player")
-                    || !self.screen.page.extra["detail"].is_object()
+                changed
+            }
+            History => payload.is_some_and(|p| patch_history_remove(self.screen.edit(), p)),
+            Local => payload.is_some_and(|p| patch_local_favorite_remove(self.screen.edit(), p)),
+            Cloud => {
+                let params = self.screen.route.params.clone();
+                payload.is_some_and(|p| patch_cloud_favorite_remove(self.screen.edit(), &params, p))
+            }
+            Search => payload.is_some_and(|p| patch_search_history_remove(self.screen.edit(), p)),
+            Block => {
+                let route = self.screen.route.name;
+                payload
+                    .is_some_and(|p| patch_blocklist_remove(self.screen.edit(), route, method, p))
+            }
+            Close => {
+                self.close_modal(true);
+                return;
+            }
+            Chat => {
+                if let Some(p) = payload
+                    && let Err(error) =
+                        self.live_chat
+                            .sent(&self.scene.script.program(), &self.auth, p)
                 {
-                    return None;
+                    self.notify(error);
                 }
-                let follow = payload["follow"] == true;
-                patch_detail_mutation(self.screen.edit(), "pgc.follow", payload);
-                Some(OptimisticRollback::PgcFollow {
-                    season_id,
-                    prev_following: !follow,
-                })
+                return;
             }
-            "pgc.updateFollowStatus" | "pgc.followStatusUpdate" => {
-                let season_id = num(&payload["seasonId"]);
-                if season_id == 0 {
-                    return None;
-                }
-                if matches!(self.screen.route.name, "detail" | "player")
-                    && self.screen.page.extra["detail"].is_object()
+            Logout => {
+                self.scene.clear_text();
+                if let Err(err) = self
+                    .scene
+                    .script
+                    .program()
+                    .navigation::<()>(&json!({"op":"clear"}))
                 {
-                    let prev_status =
-                        self.screen.page.extra["detail"]["pgc"]["followStatus"].clone();
-                    patch_detail_mutation(self.screen.edit(), key, payload);
-                    Some(OptimisticRollback::PgcFollowStatus {
-                        season_id,
-                        prev_status,
-                    })
-                } else if self.screen.route.name == "favorites"
-                    && self.screen.route.params["tab"] == "pgc"
-                {
-                    let prev_status = self.screen.page.extra["items"]
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter()
-                                .find(|item| num(&item["seasonId"]) == season_id)
-                                .map(|item| item["followStatus"].clone())
-                        })
-                        .unwrap_or(json!(0));
-                    if patch_favorites_pgc_mutation(self.screen.edit(), key, payload) {
-                        Some(OptimisticRollback::PgcFollowStatus {
-                            season_id,
-                            prev_status,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                    self.notify(err.to_string());
                 }
+                self.retained_pages.clear();
+                self.auth = Value::Null;
+                self.tab_cache.clear();
+                self.reset_account_views();
+                self.need_snapshot = true;
+                self.navigate(engine, Route::root("login"), true);
+                return;
             }
-            _ => None,
+            Back => self.back(engine),
+            Settings => {
+                self.need_snapshot = true;
+                self.screen.route.params["qualityMenu"] = Value::Null;
+                let _ = self.queue.handle("queue.refresh", Value::Null, 0);
+                false
+            }
+            Keyword => {
+                self.screen.route.params["draftPattern"] = Value::Null;
+                false
+            }
+            Import => {
+                self.need_snapshot = true;
+                false
+            }
+        };
+        if !applied {
+            self.load(true);
         }
     }
 
-    fn rollback_optimistic(&mut self, rollback: OptimisticRollback) {
-        match rollback {
-            OptimisticRollback::CommentLike {
-                mut payload,
-                prev_liked,
-            } => {
-                payload["liked"] = json!(prev_liked);
-                self.apply_comment_like(&payload, prev_liked);
-            }
-            OptimisticRollback::DynamicLike { dyn_id, prev_liked } => {
-                self.apply_dynamic_like(&dyn_id, prev_liked);
-            }
-            OptimisticRollback::VideoLike {
-                video_id,
-                prev_liked,
-            } => {
-                let payload = json!({
-                    "videoId": video_id,
-                    "action": if prev_liked { "like" } else { "unlike" },
-                });
-                if matches!(self.screen.route.name, "detail" | "player")
-                    && self.screen.page.extra["detail"].is_object()
-                {
-                    patch_detail_mutation(self.screen.edit(), "video.interact", &payload);
-                }
-            }
-            OptimisticRollback::Follow {
-                mid,
-                prev_following,
-            } => {
-                self.apply_follow(&mid, prev_following);
-            }
-            OptimisticRollback::PgcFollow {
-                season_id,
-                prev_following,
-            } => {
-                let payload = json!({"seasonId": season_id, "follow": prev_following});
-                if matches!(self.screen.route.name, "detail" | "player")
-                    && self.screen.page.extra["detail"].is_object()
-                {
-                    patch_detail_mutation(self.screen.edit(), "pgc.follow", &payload);
-                }
-            }
-            OptimisticRollback::PgcFollowStatus {
-                season_id,
-                prev_status,
-            } => {
-                let payload = json!({"seasonId": season_id, "status": prev_status});
-                if matches!(self.screen.route.name, "detail" | "player")
-                    && self.screen.page.extra["detail"].is_object()
-                {
+    fn begin_write(&self, method: &str, p: &Value) -> Result<writes::Begin> {
+        let extra = &self.screen.page.extra;
+        let detail = &extra["detail"];
+        let series = &detail["pgc"];
+        let season = num(&p["seasonId"]);
+        let row = if season != 0 && self.screen.route.name == "favorites" {
+            extra["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| num(&item["seasonId"]) == season))
+        } else {
+            None
+        };
+        let mid = resolve_follow_mid(p, extra);
+        let before = if method.starts_with("pgc.") {
+            series["following"].as_bool()
+        } else if mid == writes::decimal(&detail["authorId"]) {
+            detail["relation"]["following"].as_bool()
+        } else {
+            None
+        };
+        self.scene.script.program().writes(&json!({
+            "op":"begin","route":self.screen.route.name,"tab":s(&self.screen.route.params["tab"]),
+            "method":method,"posting":self.discussion.sending,"detail":detail.is_object(),"action":s(&p["action"]),
+            "rpid":num(&p["rpid"]).to_string(),"seasonId":season.to_string(),"mid":mid,
+            "videoId":s(&p["videoId"]),"dynamicId":s(&p["dynamicId"]),
+            "like":p["like"]==true,"liked":p["liked"]==true,"follow":p["follow"]==true,
+            "status":p["status"].as_u64(),"wasLiked":detail["relation"]["liked"].as_bool(),
+            "wasFollowing":before,"wasStatus":row.unwrap_or(series)["followStatus"].as_u64()
+        }))
+    }
+
+    fn patch_write(&mut self, patch: writes::Patch, original: &Value) -> bool {
+        use writes::Field;
+        let on = patch.value == true;
+        let id = &patch.id;
+        match patch.field {
+            Field::Comment => self.apply_comment_like(original, on),
+            Field::Dynamic => self.apply_dynamic_like(id, on),
+            Field::Following => self.apply_follow(id, on),
+            Field::Video | Field::Season | Field::Status => {
+                let apply = |page: &mut Page| {
+                    let detail = &page.extra["detail"];
+                    if matches!(patch.field, Field::Video) {
+                        if !detail.is_object()
+                            || !(detail["bvid"] == *id || page.extra["videoId"] == *id)
+                        {
+                            return false;
+                        }
+                        patch_detail_mutation(
+                            page,
+                            "video.interact",
+                            &json!({"videoId":id,"action":if on{"like"}else{"unlike"}}),
+                        );
+                        return true;
+                    }
+                    let is_status = matches!(patch.field, Field::Status);
+                    let args = json!({"seasonId":id,"follow":on,"status":patch.value});
+                    if !detail.is_object() {
+                        return is_status
+                            && patch_favorites_pgc_mutation(page, "pgc.followStatusUpdate", &args);
+                    }
+                    if writes::decimal(&detail["pgc"]["seasonId"]) != *id {
+                        return false;
+                    }
                     patch_detail_mutation(
-                        self.screen.edit(),
-                        "pgc.updateFollowStatus",
-                        &payload,
+                        page,
+                        if is_status {
+                            "pgc.updateFollowStatus"
+                        } else {
+                            "pgc.follow"
+                        },
+                        &args,
                     );
-                } else if self.screen.route.name == "favorites"
-                    && self.screen.route.params["tab"] == "pgc"
-                {
-                    patch_favorites_pgc_mutation(
-                        self.screen.edit(),
-                        "pgc.followStatusUpdate",
-                        &payload,
-                    );
+                    if let Some(prev) = patch.previous_follow {
+                        page.extra["detail"]["pgc"]["following"] = json!(prev)
+                    }
+                    if let Some(prev) = patch.previous_status {
+                        page.extra["detail"]["pgc"]["followStatus"] = json!(prev)
+                    }
+                    true
+                };
+                let mut changed = apply(self.screen.edit());
+                for old in self.retained_pages.values_mut() {
+                    changed |= apply(old.edit());
                 }
+                self.tab_cache
+                    .for_each_page_mut(|page| changed |= apply(page));
+                changed
             }
         }
     }
@@ -3301,10 +2240,10 @@ impl App {
         let mut changed = false;
         changed |= self.patch_discussion_like(&p);
         changed |= patch_page_comment_like(self.screen.edit(), &p, rpid, liked);
-        for old in &mut self.stack {
+        for old in self.retained_pages.values_mut() {
             changed |= patch_page_comment_like(old.edit(), &p, rpid, liked);
         }
-        self.tab_cache.for_each_page_mut(|_, page| {
+        self.tab_cache.for_each_page_mut(|page| {
             changed |= patch_page_comment_like(page, &p, rpid, liked);
         });
         changed
@@ -3316,10 +2255,10 @@ impl App {
         for (page, _) in self.following.tabs.values_mut() {
             changed |= patch_dynamic_like(Rc::make_mut(page), dyn_id, like);
         }
-        for old in &mut self.stack {
+        for old in self.retained_pages.values_mut() {
             changed |= patch_dynamic_like(old.edit(), dyn_id, like);
         }
-        self.tab_cache.for_each_page_mut(|_, page| {
+        self.tab_cache.for_each_page_mut(|page| {
             changed |= patch_dynamic_like(page, dyn_id, like);
         });
         changed
@@ -3328,10 +2267,10 @@ impl App {
     fn apply_follow(&mut self, mid: &str, following: bool) -> bool {
         let mut changed = false;
         changed |= patch_page_follow(self.screen.edit(), mid, following);
-        for old in &mut self.stack {
+        for old in self.retained_pages.values_mut() {
             changed |= patch_page_follow(old.edit(), mid, following);
         }
-        self.tab_cache.for_each_page_mut(|_, page| {
+        self.tab_cache.for_each_page_mut(|page| {
             changed |= patch_page_follow(page, mid, following);
         });
         changed
@@ -3354,9 +2293,7 @@ fn patch_page_comment_like(page: &mut Page, payload: &Value, rpid: u64, liked: b
     }
     if let Some(items) = page.extra["items"].as_array_mut() {
         for item in items.iter_mut() {
-            if num(&item["target"]["rpid"]) == rpid
-                && item["target"]["liked"] != json!(liked)
-            {
+            if num(&item["target"]["rpid"]) == rpid && item["target"]["liked"] != json!(liked) {
                 item["target"]["liked"] = json!(liked);
                 changed = true;
             }
@@ -3403,7 +2340,9 @@ fn patch_dynamic_like(page: &mut Page, dyn_id: &str, like: bool) -> bool {
             }
         }
     }
-    if page.extra["article"].is_object() && patch_dynamic_item(&mut page.extra["article"], dyn_id, like) {
+    if page.extra["article"].is_object()
+        && patch_dynamic_item(&mut page.extra["article"], dyn_id, like)
+    {
         updated_count = Some(num(&page.extra["article"]["likeCount"]));
         changed = true;
     }
@@ -3461,7 +2400,10 @@ fn patch_follow_buttons(buttons: &mut [Button], mid: &str, following: bool) -> b
         if !is_match {
             continue;
         }
-        let target_val = mid.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(mid));
+        let target_val = mid
+            .parse::<u64>()
+            .map(|n| json!(n))
+            .unwrap_or_else(|_| json!(mid));
         let next_run = Action::Run(
             "video.interact",
             json!({
@@ -3483,11 +2425,7 @@ fn patch_follow_buttons(buttons: &mut [Button], mid: &str, following: bool) -> b
 
 fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
     let mut changed = false;
-    let matches_mid = |v: &Value| {
-        v.as_u64()
-            .is_some_and(|n| n.to_string() == mid)
-            || s(v) == mid
-    };
+    let matches_mid = |v: &Value| v.as_u64().is_some_and(|n| n.to_string() == mid) || s(v) == mid;
     if page.extra["detail"].is_object() && matches_mid(&page.extra["detail"]["authorId"]) {
         if page.extra["detail"]["relation"]["following"] != json!(following) {
             page.extra["detail"]["relation"]["following"] = json!(following);
@@ -3566,10 +2504,8 @@ fn patch_favorites_pgc_mutation(page: &mut Page, method: &str, payload: &Value) 
             if let Block::Row { buttons, .. } = block {
                 if row_idx == pos {
                     for btn in buttons.iter_mut() {
-                        if let Action::Run(
-                            "pgc.followStatusUpdate" | "pgc.updateFollowStatus",
-                            p,
-                        ) = &btn.action
+                        if let Action::Run("pgc.followStatusUpdate" | "pgc.updateFollowStatus", p) =
+                            &btn.action
                         {
                             btn.active = num(&p["status"]) == new_status;
                         }
@@ -3591,8 +2527,7 @@ fn patch_later_remove(page: &mut Page, payload: &Value) -> bool {
     };
     let Some(pos) = items.iter().position(|item| {
         (!target_vid.is_empty()
-            && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])]
-                .contains(&target_vid))
+            && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])].contains(&target_vid))
             || (target_aid > 0 && num(&item["aid"]) == target_aid)
     }) else {
         return false;
@@ -3639,8 +2574,7 @@ fn patch_history_remove(page: &mut Page, payload: &Value) -> bool {
     let Some(pos) = items.iter().position(|item| {
         (!target_kid.is_empty() && s(&item["kid"]) == target_kid)
             || (!target_vid.is_empty()
-                && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])]
-                    .contains(&target_vid))
+                && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])].contains(&target_vid))
             || (target_aid > 0 && num(&item["aid"]) == target_aid)
     }) else {
         return false;
@@ -3720,9 +2654,7 @@ fn patch_local_favorite_remove(page: &mut Page, payload: &Value) -> bool {
     let remaining_rows = page
         .blocks
         .iter()
-        .filter(|b| {
-            matches!(b, Block::Row { action: Action::Go(r), .. } if r.name == "detail")
-        })
+        .filter(|b| matches!(b, Block::Row { action: Action::Go(r), .. } if r.name == "detail"))
         .count();
     for block in &mut page.blocks {
         if let Block::Section(title) = block
@@ -3762,8 +2694,7 @@ fn patch_cloud_favorite_remove(page: &mut Page, params: &Value, payload: &Value)
     let Some(pos) = items.iter().position(|item| {
         (target_aid > 0 && num(&item["aid"]) == target_aid)
             || (!target_vid.is_empty()
-                && [s(&item["bvid"]), s(&item["videoId"]), s(&item["id"])]
-                    .contains(&target_vid))
+                && [s(&item["bvid"]), s(&item["videoId"]), s(&item["id"])].contains(&target_vid))
     }) else {
         return false;
     };

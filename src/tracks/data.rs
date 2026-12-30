@@ -65,6 +65,15 @@ impl<T: Send + 'static> Load<T> {
         }
     }
 
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading(_) => "loading",
+            Self::Ready(_) => "ready",
+            Self::Error(_) => "error",
+        }
+    }
+
     pub fn idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
@@ -177,30 +186,10 @@ pub(super) struct Catalog {
     pub chapters: Result<Vec<VideoChapter>>,
 }
 
-impl Catalog {
-    pub fn preferred(&self, language: &str) -> Option<usize> {
-        self.tracks
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, t)| {
-                if !language.is_empty() && t.language.eq_ignore_ascii_case(language) {
-                    0
-                } else if !t.ai && t.language.to_ascii_lowercase().starts_with("zh") {
-                    1
-                } else if t.ai && t.language.to_ascii_lowercase().contains("zh") {
-                    2
-                } else {
-                    3
-                }
-            })
-            .map(|(index, _)| index)
-    }
-}
-
 pub(super) struct Remote {
     pub label: String,
     pub language: String,
-    ai: bool,
+    pub ai: bool,
     url: String,
     pub cues: Load<Cues>,
 }

@@ -712,16 +712,15 @@ mod tests {
         let (raw, hz) = render(&[]);
         assert!(hz.abs_diff(500) <= 3);
         let (boosted, _) = render(&[
-            json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","parameters":{"4":6,"13":0}}),
+            json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","parameters":{"band4":0.75,"limiter":0}}),
         ]);
         assert!((boosted / raw - 2.).abs() < 0.05);
-        let (gained, _) = render(&[
-            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":3.0,"limiter":false}}),
-        ]);
+        let (gained, _) =
+            render(&[json!({"pluginId":"org.miaobb.gain","parameters":{"gain":0.75,"limiter":0}})]);
         assert!((gained / raw - 3.).abs() < 0.05);
         let (limited, _) = render(&[
-            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":4.0,"limiter":false}}),
-            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":4.0,"limiter":true}}),
+            json!({"pluginId":"org.miaobb.gain","parameters":{"gain":1,"limiter":0}}),
+            json!({"pluginId":"org.miaobb.gain","parameters":{"gain":1,"limiter":1}}),
         ]);
         assert!(
             limited / raw > 8. && limited / raw < 11.,
@@ -732,7 +731,7 @@ mod tests {
             json!({"pluginId":"org.miaobb.reverb","nodeId":"reverb","configuration":{"preset":"hall"}}),
             json!({"pluginId":"org.miaobb.dynamics","nodeId":"dynamics","configuration":{"preset":"night"}}),
             json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","configuration":{"preset":"pop"}}),
-            json!({"pluginId":"org.miaobb.pitch","nodeId":"pitch","configuration":{"semitones":12,"leveling":true}}),
+            json!({"pluginId":"org.miaobb.pitch","nodeId":"pitch","parameters":{"semitones":1,"leveling":1}}),
         ]);
         assert!(
             processed > 0. && shifted.abs_diff(1000) < 15,

@@ -34,10 +34,7 @@ final class WindowSession {
     }
 
     void receive(int code, Parcel data) {
-        if (data.dataAvail() < 16 || data.readInt() != Wire.VOCAL_WINDOW
-                || data.readInt() != Wire.WINDOW_VERSION) {
-            throw new IllegalArgumentException("window protocol");
-        }
+        if (data.dataAvail() < Long.BYTES) throw new IllegalArgumentException("window header");
         long ticket = data.readLong();
         if (ticket <= 0) throw new IllegalArgumentException("window id");
         if (code == Wire.WINDOW_CANCEL) {
@@ -59,13 +56,13 @@ final class WindowSession {
                 }
                 next.input = SharedMemory.CREATOR.createFromParcel(data);
                 next.output = SharedMemory.CREATOR.createFromParcel(data);
-                if (dual) {
-                    if (data.dataAvail() < 20) throw new IllegalArgumentException("window options");
-                    next.epoch = data.readLong();
-                    if (next.epoch <= 0) throw new IllegalArgumentException("window epoch");
-                    next.deadlineNs = data.readLong();
-                    next.parameters = Wire.readParameters(data, null);
+                if (data.dataAvail() < 2 * Long.BYTES + Integer.BYTES) {
+                    throw new IllegalArgumentException("window options");
                 }
+                next.epoch = data.readLong();
+                if (next.epoch <= 0) throw new IllegalArgumentException("window epoch");
+                next.deadlineNs = data.readLong();
+                next.parameters = Wire.readParameters(data, null);
                 int bytes = next.frames * 2 * Float.BYTES;
                 if (next.input == null || next.output == null
                         || next.input.getSize() != bytes || next.output.getSize() != bytes * (dual ? 2 : 1)) {
@@ -85,7 +82,7 @@ final class WindowSession {
         } finally {
             if (!accepted) next.release();
         }
-        if (!accepted) reply.accept(ticket, dual ? Wire.WINDOW_NOT_READY : "上一窗口尚未结束");
+        if (!accepted) reply.accept(ticket, Wire.WINDOW_NOT_READY);
     }
 
     private void cancelCurrent() {
@@ -127,7 +124,7 @@ final class WindowSession {
         }
 
         void check() {
-            if (discard || (dual && input != null && System.nanoTime() >= deadlineNs)) {
+            if (discard || (input != null && deadlineNs - System.nanoTime() <= 0)) {
                 throw new OperationCanceledException();
             }
             cancel.throwIfCanceled();
@@ -151,9 +148,7 @@ final class WindowSession {
             }
             Wire.requireFinite(stereo);
             check();
-            float[] voice = dual
-                    ? processor.separate(stereo, rate, startUs, cancel, parameters, epoch, deadlineNs)
-                    : processor.separate(stereo, rate, startUs, cancel);
+            float[] voice = processor.separate(stereo, rate, startUs, cancel, parameters, epoch, deadlineNs);
             check();
             if (dual && voice != null && voice.length == 0) return false;
             if (voice == null || voice.length != stereo.length * (dual ? 2 : 1)) {
@@ -179,8 +174,8 @@ final class WindowSession {
                 error = Wire.WINDOW_UNSUPPORTED;
             } catch (OperationCanceledException cancelled) {
                 // Explicit host cancellations are discarded below, so an
-                // expired dual window can safely yield the following window.
-                error = dual ? Wire.WINDOW_NOT_READY : "长窗处理已取消";
+                // expired window can safely yield the following window.
+                error = Wire.WINDOW_NOT_READY;
             } catch (OutOfMemoryError exhausted) {
                 error = "人声处理内存不足";
             } catch (Throwable failure) {

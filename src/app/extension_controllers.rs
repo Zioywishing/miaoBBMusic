@@ -1,4 +1,4 @@
-//! Android owner-thread side of the controller bridge. The worker has no
+//! Owner-thread side of the controller bridge. The worker has no
 //! reference to App, Media3, JNI, the gateway or the application JS runtime.
 use super::*;
 use crate::extension_controller::{Dialog, Request};
@@ -10,14 +10,6 @@ fn label(value: &str) -> String {
     value.chars().take(160).collect()
 }
 
-fn queue_item(item: &Value) -> Value {
-    json!({
-        "videoId":s(&item["videoId"]), "partId":s(&item["partId"]),
-        "title":label(s(&item["title"])), "author":label(s(&item["authorName"])),
-        "authorId":s(&item["authorId"]), "durationMs":item["durationMs"].as_u64().unwrap_or(0)
-    })
-}
-
 impl App {
     pub(super) fn sync_controllers(&mut self) {
         self.controllers.set_device(self.extensions.device());
@@ -27,9 +19,20 @@ impl App {
         let mut resolved = std::collections::HashMap::new();
         let mut ready_inventory = Vec::with_capacity(inventory.len());
         for item in inventory.iter() {
-            if item["enabled"] == true && item["controller"] == true {
+            if item["enabled"] == true
+                && item["controller"] == true
+                && self.controllers.compatible(item)
+            {
                 let target = json!({"id": item["id"], "revision": item["revision"]});
-                match self.fetch_extension_script("controller", &target, "未找到插件控制器") {
+                if self
+                    .controllers
+                    .has_instance(s(&item["id"]), s(&item["revision"]))
+                {
+                    ready_inventory.push(item.clone());
+                    continue;
+                }
+                match self.fetch_extension_script("controller", &target, "未找到插件控制器")
+                {
                     Some(res) => {
                         resolved.insert(
                             (s(&item["id"]).to_owned(), s(&item["revision"]).to_owned()),
@@ -38,7 +41,9 @@ impl App {
                         ready_inventory.push(item.clone());
                     }
                     None => {
-                        // Still awaiting async PlatformEvent::ExtensionReply on Android.
+                        // A pending script is still installed. Omitting the ID
+                        // here would purge its private store on every upgrade.
+                        ready_inventory.push(json!({"id":item["id"],"enabled":false}));
                     }
                 }
             } else {
@@ -53,7 +58,10 @@ impl App {
                 wake.wake();
             },
             |target| {
-                let key = (s(&target["id"]).to_owned(), s(&target["revision"]).to_owned());
+                let key = (
+                    s(&target["id"]).to_owned(),
+                    s(&target["revision"]).to_owned(),
+                );
                 resolved
                     .get(&key)
                     .cloned()
@@ -67,12 +75,7 @@ impl App {
 
     fn controller_snapshot(&self) -> Value {
         let status = &self.player.status;
-        let q = self.queue.extra();
-        let queue: Vec<_> = items(&q["items"])
-            .iter()
-            .take(100)
-            .map(queue_item)
-            .collect();
+        let q = self.queue.controller();
         let mut media = Value::Null;
         if let Some(current) = &self.media.current {
             let (video, part, room, title, cover) = match current {
@@ -96,29 +99,14 @@ impl App {
                 } => ("", "", *room_id, title.as_str(), cover.as_str()),
                 _ => ("", "", 0, "", ""),
             };
-            let row = items(&q["items"])
-                .iter()
-                .find(|v| v["videoId"] == video && v["partId"] == part)
-                .unwrap_or(&Value::Null);
-            let extra = &self.screen.page.extra;
-            let focused = room == 0 && extra["videoId"] == video && extra["partId"] == part;
-            let detail = if focused {
-                &extra["detail"]
-            } else {
-                &Value::Null
-            };
-            let author = q["authorName"]
-                .as_str()
-                .or_else(|| detail["creator"].as_str())
-                .unwrap_or_default();
-            let chapters:Vec<_> = items(&extra["chapters"]).iter().take(if focused {64} else {0}).map(|v|json!({
-                "title":label(s(&v["title"])), "fromMs":v["fromMs"].as_u64().unwrap_or_default(),
-                "toMs":v["toMs"].as_u64().unwrap_or_default()
-            })).collect();
+            let matched = room == 0 && q["videoId"] == video && q["partId"] == part;
+            let author = if matched { s(&q["author"]) } else { "" };
+            let author_id = if matched { s(&q["authorId"]) } else { "" };
+            let chapters = if matched { items(&q["chapters"]) } else { &[] };
             media = json!({
                 "kind":if room>0 {"live"} else {"video"}, "videoId":video, "partId":part, "roomId":room,
                 "title":label(title), "author":label(author),
-                "authorId":row["authorId"].as_str().unwrap_or_else(||s(&detail["authorId"])),
+                "authorId":author_id,
                 "durationMs":status.duration_ms,
                 "coverRef":(!cover.is_empty()).then(||format!("cover:{}",self.media.controller_epoch)),
                 "chapters":chapters
@@ -126,7 +114,11 @@ impl App {
         }
         let loaded = media.is_object();
         // Only current, already-filtered on-screen text is visible to scripts.
-        let subtitle = self.tracks.subtitle(status.position_ms);
+        let subtitle = if loaded {
+            self.tracks.subtitle(status.position_ms)
+        } else {
+            Default::default()
+        };
         let danmaku: Vec<_> = if loaded && !status.live {
             self.tracks
                 .danmaku(status.position_ms)
@@ -148,32 +140,24 @@ impl App {
             "qualities":status.qualities, "audioQualities":status.audio_qualities,
             "offline":status.offline, "audioOnly":status.audio_only,
             "tracks":{"subtitle":subtitle.chars().take(512).collect::<String>(),"danmaku":danmaku},
-            "queue":{"items":queue,"currentIndex":q["currentIndex"],"playMode":q["playMode"],
-                "canNext":q["canNext"],"canPrevious":q["canPrev"]}
+            "queue":q["queue"]
         })
     }
 
     pub(super) fn controller_action(&mut self, data: Value) {
         if !self.extensions.accepts(&data)
-            || !self
-                .extensions
-                .items()
-                .iter()
-                .any(|v| v["id"] == data["id"] && v["enabled"] == true && v["controller"] == true)
+            || !self.extensions.items().iter().any(|v| {
+                v["id"] == data["id"]
+                    && v["enabled"] == true
+                    && v["controller"] == true
+                    && self.controllers.compatible(v)
+            })
         {
             return;
         }
-        // A message may originate only from the mounted panel. Registered
-        // menu actions are also available when that panel is closed.
-        if data.get("message").is_some() {
-            let id = s(&data["id"]);
-            let shown = matches!(&self.modal,Some(Modal::Drawer(t)) if t=="extension" && self.extensions.drawer_id==id)
-                || (self.screen.route.name == "plugin"
-                    && self.screen.route.params["extension"] == true
-                    && self.screen.route.params["id"] == id);
-            if !shown {
-                return;
-            }
+        if data.get("message").is_some() && !self.extensions.mounted(&data) {
+            self.notify("插件面板已关闭或重载");
+            return;
         }
         let player = self.controller_snapshot();
         if let Err(error) = self.controllers.invoke(&data, &player) {
@@ -194,13 +178,23 @@ impl App {
         }
         let (changed, commands) = self.controllers.drain();
         while let Some(check) = self.controllers.activation_result() {
-            if self.extensions.items().iter().any(|item| {
+            let pending = self.extensions.items().iter().any(|item| {
                 item["pendingController"] == true
                     && item["id"] == check["id"]
                     && item["revision"] == check["revision"]
                     && item["enabled"] == true
-            }) {
-                self.extension_request("controllerChecked", &check);
+            });
+            match self.plugin_decision(
+                &json!({"type":"activation","pending":pending,"ok":check["ok"]==true}),
+            ) {
+                Ok(plan) if pending && matches!(s(&plan["op"]), "commit" | "recover") => {
+                    if let Some(message) = plan["message"].as_str() {
+                        self.notify(message.to_owned());
+                    }
+                    self.extension_request("controllerChecked", &check);
+                }
+                Ok(_) => {}
+                Err(e) => self.notify(e),
             }
         }
         for request in commands {
@@ -233,70 +227,42 @@ impl App {
         self.controllers.document_result(ticket, result);
     }
 
-    fn apply_controller_command(&mut self, engine: &mut UiEngine, request: &Request) -> &'static str {
+    fn apply_controller_command(
+        &mut self,
+        engine: &mut UiEngine,
+        request: &Request,
+    ) -> &'static str {
         let mut target = request.target();
         if !request.current() || !self.extensions.accepts(&target) {
             return "stale";
         }
         let Some(item) = self.extensions.items().iter().find(|item| {
-            item["id"] == request.id() && item["enabled"] == true && item["controller"] == true
+            item["id"] == request.id()
+                && item["enabled"] == true
+                && item["controller"] == true
+                && self.controllers.compatible(item)
         }) else {
             return "stale";
         };
         let command = &request.data;
         let key = s(&command["command"]);
         let value = &command["value"];
-        // Only a declared parameter or task of this exact package can be
-        // changed. No script-provided method name reaches the JNI bridge.
+        // Only project facts relevant to this single request. The original
+        // request (including files, URLs and overlay text) remains native.
+        let mut event = json!({"type":"command","command":key});
         match key {
-            "connect" | "get" => {
-                let wake = self.wake.clone();
-                return match self.controllers.start_network(
-                    request,
-                    self.runtime.handle(),
-                    move || {
-                        wake.wake();
-                    },
-                ) {
-                    Ok(()) => "accepted",
-                    Err(_) => "invalid",
-                };
-            }
-            "send" | "close" => return self.controllers.socket_command(request),
-            "open" | "save" if request.gesture => {
-                return match self.controllers.begin_document(request, &self.path) {
-                    Ok(Some(dialog)) => {
-                        self.show_controller_dialog(dialog);
-                        "accepted"
-                    }
-                    Ok(None) => "accepted",
-                    Err(e) => {
-                        self.notify(e.to_string());
-                        "invalid"
-                    }
-                };
+            "connect" | "get" | "send" | "close" => {}
+            "open" | "save" => {
+                if !request.gesture {
+                    return "invalid";
+                }
+                event["gesture"] = json!(true);
             }
             "setMany" => {
-                let Some(patch) = value.as_object() else {
-                    return "invalid";
-                };
-                if patch.is_empty()
-                    || patch.iter().any(|(key, v)| {
-                        !v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
-                            || !items(&item["parameters"])
-                                .iter()
-                                .any(|p| p["id"] == key.as_str())
-                    })
-                {
+                if !super::extensions::valid_patch(item, value) {
                     return "invalid";
                 }
                 target["values"] = value.clone();
-                self.extension_request("setMany", &target);
-                return "accepted";
-            }
-            "resetParameters" => {
-                self.extension_request("resetParameters", &target);
-                return "accepted";
             }
             "set" => {
                 let Some(index) = items(&item["parameters"])
@@ -305,44 +271,135 @@ impl App {
                 else {
                     return "invalid";
                 };
-                let Some(normalized) = value.as_f64().filter(|n| (0.0..=1.0).contains(n)) else {
+                let Some(num) = value.as_f64().filter(|n| (0.0..=1.).contains(n)) else {
                     return "invalid";
                 };
                 target["index"] = json!(index);
-                target["value"] = json!(normalized);
-                self.extension_request("set", &target);
-                return "accepted";
+                target["value"] = json!(num);
             }
-            "run" => {
-                if item["running"] == true {
-                    return "busy";
+            "resetParameters" => {}
+            "run" | "cancel" => {
+                if key == "run" {
+                    if !super::extensions::declared(item, "tasks", &command["id"]) {
+                        return "invalid";
+                    }
+                    target["task"] = command["id"].clone();
                 }
-                if !items(&item["tasks"])
-                    .iter()
-                    .any(|task| task["id"].is_string() && task["id"] == command["id"])
+                event["running"] = json!(item["running"] == true);
+            }
+            "play" | "pause" | "seek" | "volume" | "speed" | "quality" | "audioQuality"
+            | "overlay" | "previous" | "next" | "select" => {
+                if command["epoch"].as_u64() != Some(self.media.controller_epoch) {
+                    return "stale";
+                }
+                let status = &self.player.status;
+                let mut player = json!({"active":self.media.playing()});
+                match key {
+                    "play" | "pause" => {
+                        player["paused"] = json!(status.paused);
+                        player["ended"] = json!(status.ended);
+                        player["failed"] = json!(status.error.is_some());
+                        if key == "play" && !self.media.playing() {
+                            player["dormant"] = json!(self.queue.dormant_item().is_some());
+                        }
+                    }
+                    "previous" => player["available"] = json!(self.queue.can_prev()),
+                    "next" => player["available"] = json!(self.queue.can_next()),
+                    "select" => {
+                        let Some(index) =
+                            value["index"].as_u64().and_then(|v| u32::try_from(v).ok())
+                        else {
+                            return "invalid";
+                        };
+                        if !value["revision"].is_string()
+                            || !value["videoId"].is_string()
+                            || !value["partId"].is_string()
+                        {
+                            return "invalid";
+                        }
+                        // Read the latest owner-thread projection at dispatch, never
+                        // the worker's sampled queue. Only this row crosses the VM.
+                        let queue = &self.queue.controller()["queue"];
+                        player["selection"] = json!({"index":index,"revision":value["revision"],"videoId":value["videoId"],"partId":value["partId"]});
+                        if let Some(row) = items(&queue["items"]).get(index as usize) {
+                            player["row"] = json!({"index":index,"revision":queue["revision"],"videoId":row["videoId"],"partId":row["partId"]});
+                        }
+                    }
+                    "overlay" => {}
+                    _ => {
+                        let Some(n) = value.as_f64().filter(|v| v.abs() <= 9007199254740991.)
+                        else {
+                            return "invalid";
+                        };
+                        if matches!(key, "seek" | "quality" | "audioQuality") && !value.is_u64() {
+                            return "invalid";
+                        }
+                        event["value"] = json!(n);
+                        player["live"] = json!(status.live);
+                        player["failed"] = json!(status.error.is_some());
+                        if matches!(key, "quality" | "audioQuality") {
+                            player["offline"] = json!(status.offline);
+                            player["loading"] = json!(status.loading);
+                            let (current, options) = if key == "quality" {
+                                (status.quality, &status.qualities)
+                            } else {
+                                (status.audio_quality, &status.audio_qualities)
+                            };
+                            player["current"] = json!(current);
+                            player["options"] = json!(options);
+                        }
+                    }
+                }
+                event["player"] = player;
+            }
+            _ => return "unavailable",
+        }
+        let plan = match self.plugin_decision(&event) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.notify(e);
+                return "unavailable";
+            }
+        };
+        match s(&plan["status"]) {
+            "accepted" => {}
+            "invalid" => return "invalid",
+            "busy" => return "busy",
+            "stale" => return "stale",
+            "unavailable" => return "unavailable",
+            _ => {
+                self.notify("无效的控制器回执");
+                return "unavailable";
+            }
+        }
+        match (s(&plan["intent"]), key) {
+            ("network", "connect" | "get") => {
+                let wake = self.wake.clone();
+                if self
+                    .controllers
+                    .start_network(request, self.runtime.handle(), move || {
+                        wake.wake();
+                    })
+                    .is_err()
                 {
                     return "invalid";
                 }
-                target["task"] = command["id"].clone();
-                self.extension_request("run", &target);
-                return "accepted";
             }
-            "cancel" => {
-                if item["running"] != true {
-                    return "unavailable";
+            ("socket", "send" | "close") => return self.controllers.socket_command(request),
+            ("document", "open" | "save") => {
+                match self.controllers.begin_document(request, &self.path) {
+                    Ok(Some(dialog)) => self.show_controller_dialog(dialog),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.notify(e.to_string());
+                        return "invalid";
+                    }
                 }
-                self.extension_request("cancel", &target);
-                return "accepted";
             }
-            _ => {}
-        }
-        if command["epoch"].as_u64() != Some(self.media.controller_epoch) {
-            return "stale";
-        }
-        let active = self.media.playing();
-        let status = &self.player.status;
-        match key {
-            "overlay" if active => {
+            ("parameter", "set" | "setMany" | "resetParameters") | ("task", "run" | "cancel") => {
+                self.extension_request(key, &target)
+            }
+            ("overlay", "overlay") => {
                 if self
                     .controllers
                     .set_overlays(request, self.media.controller_epoch)
@@ -352,81 +409,126 @@ impl App {
                 }
                 self.invalidate();
             }
-            "play" => {
-                if !active && self.queue.dormant_item().is_none() {
-                    return "unavailable";
-                }
-                if !active || status.paused || status.ended || status.error.is_some() {
-                    self.media_action(engine, "player.toggle", Value::Null);
-                }
+            ("toggle", "play" | "pause") => self.media_action(engine, "player.toggle", Value::Null),
+            ("seek", "seek") => self.media_action(engine, "player.seek", value.clone()),
+            ("speed", "speed") => self.media_action(engine, "player.speed", value.clone()),
+            ("volume", "volume") => self.media_action(engine, "player.volume", value.clone()),
+            ("quality", "quality") => self.media_action(engine, "player.quality", value.clone()),
+            ("audioQuality", "audioQuality") => {
+                self.media_action(engine, "player.audioQuality", value.clone())
             }
-            "pause" if active => {
-                if !status.paused && !status.ended && status.error.is_none() {
-                    self.media_action(engine, "player.toggle", Value::Null);
-                }
-            }
-            "seek" if active && !status.live && status.error.is_none() => {
-                let Some(ms) = value.as_u64().filter(|n| *n <= i64::MAX as u64) else {
-                    return "invalid";
-                };
-                self.media_action(engine, "player.seek", json!(ms));
-            }
-            "speed" if active && !status.live => {
-                if !value.as_f64().is_some_and(|v| (0.25..=4.).contains(&v)) {
-                    return "invalid";
-                }
-                self.media_action(engine, "player.speed", value.clone());
-            }
-            "volume" if active => {
-                if !value.as_f64().is_some_and(|v| (0.0..=1.).contains(&v)) {
-                    return "invalid";
-                }
-                self.media_action(engine, "player.volume", value.clone());
-            }
-            "quality" | "audioQuality" if active && !status.offline && !status.loading => {
-                let Some(q) = value.as_u64().and_then(|v| u32::try_from(v).ok()) else {
-                    return "invalid";
-                };
-                let (options, current, action) = if key == "quality" {
-                    (&status.qualities, status.quality, "player.quality")
-                } else if !status.live {
-                    (
-                        &status.audio_qualities,
-                        status.audio_quality,
-                        "player.audioQuality",
-                    )
-                } else {
-                    return "unavailable";
-                };
-                if !options.contains(&q) {
-                    return "unavailable";
-                }
-                if q != current {
-                    self.media_action(engine, action, value.clone());
-                }
-            }
-            "previous" if self.queue.can_prev() => self.media_action(engine, "player.prev", Value::Null),
-            "next" if self.queue.can_next() => self.media_action(engine, "player.next", Value::Null),
-            "select" => {
-                if !value["index"].is_u64()
-                    || !value["videoId"].is_string()
-                    || !value["partId"].is_string()
+            ("previous", "previous") => self.media_action(engine, "player.prev", Value::Null),
+            ("next", "next") => self.media_action(engine, "player.next", Value::Null),
+            ("select", "select") => {
+                // Queue's TS handler rechecks revision and identity at mutation.
+                let row = &event["player"]["selection"];
+                if let Err(error) =
+                    self.queue
+                        .handle("queue.play", row.clone(), self.player.status.position_ms)
                 {
-                    return "invalid";
-                }
-                // Queue::handle also checks the old BV and CID against this
-                // index, covering edits that did not change the play epoch.
-                if self
-                    .queue
-                    .handle("queue.play", value.clone(), status.position_ms)
-                    .is_err()
-                {
-                    return "stale";
+                    self.notify(error);
+                    return "unavailable";
                 }
                 self.invalidate();
             }
-            _ => return "unavailable",
+            ("", "play" | "pause" | "quality" | "audioQuality") => {}
+            _ => {
+                self.notify("无效的控制器操作");
+                return "unavailable";
+            }
         }
         "accepted"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m01_delayed_select_is_stale_after_aba_and_only_fresh_action_plays() {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = UiEngine::new();
+        let mut app = App::new_for_test(root.path().into(), true, &mut engine).unwrap();
+        app.runtime
+            .block_on(
+                app.host
+                    .dispatch("settings.update", json!({"enablePlayQueue":true})),
+            )
+            .unwrap();
+        app.queue.handle("queue.refresh", Value::Null, 0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.queue.enabled() {
+            assert!(Instant::now() < deadline, "queue settings not applied");
+            app.queue.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.queue.enqueue(
+            vec![
+                json!({"videoId":"BV1","partId":"1"}),
+                json!({"videoId":"BV1","partId":u64::MAX,"coverId":"fixture-private-cover"}),
+            ],
+            false,
+        );
+        let id = "test.select";
+        let item = json!({"api":3,"id":id,"revision":"r1","controller":true,"enabled":true});
+        app.extensions
+            .update(json!({"device":{"hostApi":3},"items":[item],"scanned":true,"complete":true}));
+        app.controllers.set_device(app.extensions.device());
+        app.controllers.sync(root.path(), &[item], || {}, |_| Ok(r#"
+            globalThis.__mbxActivate = ctx => {
+              const results = [];
+              ctx.on('result', r => { results.push(r.status); ctx.publish({results}); });
+              ctx.player.action('pick','选曲', () => {
+                const {queue,epoch} = ctx.player.snapshot();
+                if (ctx.host.api() !== 3 || JSON.stringify(queue).includes('fixture-private-cover') ||
+                    !ctx.player.select(1,epoch,queue.revision)) throw Error('select failed');
+              });
+            };
+        "#.into()));
+        let mut poll = |app: &mut App, count: usize| {
+            loop {
+                app.poll_controllers(&mut engine, Instant::now());
+                assert!(
+                    app.controllers.error(id).is_none(),
+                    "{:?}",
+                    app.controllers.error(id)
+                );
+                if !app.controllers.actions(id).is_empty()
+                    && items(&app.controllers.state(id)["results"]).len() >= count
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing controller result {count}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        poll(&mut app, 0);
+        let pick = json!({"id":id,"revision":"r1","action":"pick"});
+        let epoch = app.media.controller_epoch;
+        app.controller_action(pick.clone());
+        // The worker already owns the snapshot. Restore the very same row
+        // before the owner thread drains its request.
+        app.queue.handle("queue.up", json!({"index":1}), 0).unwrap();
+        app.queue
+            .handle("queue.down", json!({"index":0}), 0)
+            .unwrap();
+        assert_eq!(app.media.controller_epoch, epoch);
+        poll(&mut app, 1);
+        assert_eq!(app.controllers.state(id)["results"], json!(["stale"]));
+        assert!(app.queue.take_action().is_none());
+        app.controller_action(pick);
+        poll(&mut app, 2);
+        assert_eq!(
+            app.controllers.state(id)["results"],
+            json!(["stale", "accepted"])
+        );
+        assert!(
+            matches!(app.queue.take_action(), Some(Action::Play { part_id, .. }) if part_id == u64::MAX.to_string())
+        );
+        assert!(app.queue.take_action().is_none());
     }
 }

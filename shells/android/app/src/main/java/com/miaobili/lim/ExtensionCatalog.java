@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 
 /** Metadata only. Discovery does not load JavaScript or native libraries. */
 final class ExtensionCatalog {
-    static final String ACTION = "com.miaobili.lim.AUDIO_PLUGIN_V1";
+    static final String ACTION = "com.miaobili.lim.MBX3_WORKER";
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9._-]{1,40}");
     private static final Pattern UNSAFE_TEXT = Pattern.compile("[\\p{Cc}\\u202a-\\u202e\\u2066-\\u2069]");
     final List<Entry> entries = new ArrayList<>();
@@ -48,10 +48,14 @@ final class ExtensionCatalog {
             this.id = id;
             this.revision = revision;
             this.script = script;
-            if (!(manifest.opt("api") instanceof Number api) || api.doubleValue() != 2
+            Object api = manifest.opt("api");
+            if (!(api instanceof Long || api instanceof Integer)
+                    || ((Number) api).longValue() != MbxStoreCapabilities.API
                     || script.indexOf(0) >= 0) {
-                throw new JSONException("需要 MBX 2，请用新 SDK 重新打包");
+                throw new JSONException("需要 MBX 3，请用新 SDK 重新打包");
             }
+            JSONObject effect = manifest.optJSONObject("effect");
+            if (effect != null && effect.has("presetSlot")) throw new JSONException("不支持旧版音效预设槽位");
             JSONArray parameters = fields(manifest, "parameters", new HashSet<>());
             defaults = new float[parameters.length()];
             for (int i = 0; i < defaults.length; i++) {
@@ -63,6 +67,12 @@ final class ExtensionCatalog {
                     .put("author", text(manifest, "author", 80, true))
                     .put("description", text(manifest, "description", 512, true))
                     .put("parameters", parameters).put("tasks", fields(manifest, "tasks", tasks));
+            if (manifest.has("presets")) {
+                JSONArray presets = manifest.getJSONArray("presets");
+                for (int i = 0; i < presets.length(); ++i) {
+                    patch(defaults, presets.getJSONObject(i).getJSONObject("values"));
+                }
+            }
         }
 
         // Build the whole update before publishing. A bad key must never change an earlier one.
@@ -97,7 +107,8 @@ final class ExtensionCatalog {
             // Entry validates defaults when building the audio parameter array.
             if ("parameters".equals(key)) {
                 field.put("default",item.get("default"));
-                for(String meta:new String[]{"min","max","step","unit","slot","source"})
+                if (item.has("slot") || item.has("source")) throw new JSONException("请使用命名音效参数");
+                for(String meta:new String[]{"min","max","step","unit"})
                     if(item.has(meta))field.put(meta,item.get(meta));
             }
             out.put(field);

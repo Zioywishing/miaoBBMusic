@@ -1,126 +1,338 @@
 use super::*;
+use crate::{
+    bindings::Program,
+    search_ui::{Controls, bind_query, search_projection},
+};
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
 use reqwest::Url;
+use serde::{Deserialize, de::DeserializeOwned};
+use std::rc::Rc;
 
-const CATEGORIES: &[(&str, &str)] = &[
-    ("rcmd", "推荐"),
-    ("popular", "热门"),
-    ("rank_anime", "动画"),
-    ("rank_game", "游戏"),
-    ("rank_knowledge", "知识"),
-    ("rank_tech", "科技"),
-    ("music", "音乐"),
-    ("rank_life", "生活"),
-];
-const BOARDS: &[(&str, &str)] = &[
-    ("popular", "全站热门"),
-    ("weekly", "每周必看"),
-    ("precious", "入站必刷"),
-    ("rank_all", "全站榜"),
-    ("rank_anime", "动画"),
-    ("rank_music", "音乐"),
-    ("rank_game", "游戏"),
-    ("rank_knowledge", "知识"),
-    ("rank_tech", "科技"),
-    ("rank_life", "生活"),
-    ("rank_food", "美食"),
-    ("rank_kichiku", "鬼畜"),
-    ("rank_cinephile", "影视"),
-    ("rank_doc", "纪录片"),
-];
+// One cache entry per widget survives Scene::clear. A failed projection can
+// retry on the next load transition without polling QuickJS during animation.
+pub(crate) struct DiscoveryCache<T>(Option<(Value, bool, Result<Rc<T>>)>);
 
-pub(super) async fn feed(host: &Host, route: &Route) -> Result<Page> {
-    let ranking = route.name == "ranking";
-    let mut out = page(if ranking { "排行榜" } else { "发现" });
-    let mut resolved = route.clone();
-    let method = if ranking {
-        out.blocks.push(tabs(route, "board", BOARDS));
-        "feed.ranking"
-    } else {
-        let stored = call(host, "app.getStoredState", json!({"key":"settings"})).await?;
-        let settings = &stored["value"];
-        let categories = yes(&settings["showHomeCategories"]);
-        let saved = if categories {
-            s(&settings["lastFeedCategory"])
-        } else {
-            "rcmd"
-        };
-        let requested = s(&route.params["category"]).if_empty(saved);
-        let category = CATEGORIES
-            .iter()
-            .find(|(id, _)| *id == requested)
-            .map_or("rcmd", |(id, _)| *id);
-        resolved.params = merge(
-            &route.params,
-            json!({
-                "category":category, "page":num(&route.params["page"]).max(1),
-                "freshIdx":num(&route.params["freshIdx"]).max(1)
-            }),
-        );
-        out.blocks.push(tabs(&resolved, "category", CATEGORIES));
-        out.extra = json!({"showHomeCategories":categories,"category":category});
-        if categories && !s(&route.params["category"]).is_empty() && saved != category {
-            call(
-                host,
-                "settings.update",
-                json!({"lastFeedCategory":category}),
-            )
-            .await?;
+impl<T> Default for DiscoveryCache<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: DeserializeOwned> DiscoveryCache<T> {
+    pub(crate) fn get(&mut self, program: &Program, input: Value, loading: bool) -> Result<Rc<T>> {
+        if let Some((key, was_loading, result)) = &self.0
+            && key == &input
+            && (result.is_ok() || *was_loading == loading)
+        {
+            return result.clone();
         }
-        "feed.recommended"
+        let result = program
+            .discovery::<T>(&input)
+            .map(Rc::new)
+            .map_err(|_| "页面控件加载失败，点按重试".to_owned());
+        self.0 = Some((input, loading, result.clone()));
+        result
+    }
+}
+
+// Plans are owned by the request. No JS value or callable crosses into Tokio.
+pub(crate) struct LoadPlan(Plan);
+enum Plan {
+    Other,
+    Feed(FeedPlan),
+    Search(SearchPlan),
+    Following(social::Feed),
+    Space(social::Space),
+    Groups(groups::Mode),
+    Comments(CommentQuery),
+    Live(LivePlan),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FeedPlan {
+    title: String,
+    method: FeedMethod,
+    payload: Value,
+    save: Option<String>,
+    pub(crate) show: bool,
+    pub(crate) queue: bool,
+    pub(crate) empty: String,
+    tabs: Vec<Tab>,
+    pub(crate) picker: Option<Picker>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum FeedMethod {
+    Recommended,
+    Ranking,
+}
+
+#[derive(Deserialize)]
+struct Tab {
+    label: String,
+    active: bool,
+    params: Value,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Picker {
+    source: IssueSource,
+    selected: Option<u32>,
+    params: Value,
+    pub(crate) title: String,
+    failure: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum IssueSource {
+    Cached,
+    Skip,
+    Fetch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchPlan {
+    show_discovery: bool,
+    #[serde(flatten)]
+    mode: SearchMode,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum SearchMode {
+    Idle(IdleOptions),
+    Link {
+        keyword: Value,
+    },
+    Results {
+        method: SearchMethod,
+        payload: Value,
+        record: bool,
+        cursor: bool,
+        view: Box<Controls>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdleOptions {
+    suggest: bool,
+    history: bool,
+    hot: bool,
+    edit: bool,
+    keyword: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SearchMethod {
+    Videos,
+    Users,
+    Pgc,
+    Live,
+}
+
+// Only protocol tokens are projected. Never forward route extras, saved paths,
+// arbitrary URL text, suggestion contents or a media DTO to the controller.
+pub(crate) fn token(value: &Value) -> &str {
+    let raw = s(value);
+    if raw.len() <= 64 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        raw
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn feed_input(route: &Route, settings: &Value) -> Value {
+    let p = &route.params;
+    let index = |v: &Value| u32::try_from(num(v)).ok();
+    if route.name == "ranking" {
+        json!({
+            "type":"feed", "ranking":true, "page":index(&p["page"]),
+            "board":token(&p["board"]), "queue":yes(&settings["enablePlayQueue"]),
+            "weeklyNumber":index(p.get("weeklyNumber").unwrap_or(&p["weekly_number"])),
+            "cached":p["_weeklyIssues"].is_array(), "skipIssues":yes(&p["_skipWeeklyIssues"]),
+        })
+    } else {
+        json!({
+            "type":"feed", "ranking":false, "page":index(&p["page"]),
+            "category":token(&p["category"]), "saved":token(&settings["lastFeedCategory"]),
+            "showCategories":yes(&settings["showHomeCategories"]), "freshIdx":index(&p["freshIdx"]),
+        })
+    }
+}
+
+pub(crate) fn plan(program: &Program, route: &Route, settings: &Value) -> Result<LoadPlan> {
+    let plan = match route.name {
+        "home" | "ranking" => Plan::Feed(
+            program
+                .discovery(&feed_input(route, settings))
+                .map_err(|_| "无法生成内容列表，请重试")?,
+        ),
+        "search" => {
+            let p = &route.params;
+            let query = s(&p["query"]);
+            let mut params = search_projection(p);
+            for key in ["literal", "edit", "_skipHistory"] {
+                if p[key].is_boolean() {
+                    params[key] = p[key].clone();
+                }
+            }
+            if !p["page"].is_null() {
+                params["page"] = json!(u32::try_from(num(&p["page"])).map_err(|_| "搜索页码无效")?);
+            }
+            let input = json!({
+                "type":"search", "params":params, "hasQuery":!query.is_empty(),
+                "hasSuggest":!s(&p["suggest"]).is_empty(),
+                "link":!yes(&p["literal"]) && classify_query(query).is_some(),
+                "showHistory":settings["showSearchHistory"]!=false,
+                "showDiscovery":yes(&settings["showSearchDiscovery"]),
+            });
+            Plan::Search(
+                program
+                    .discovery(&input)
+                    .map_err(|_| "无法生成搜索请求，请重试")?,
+            )
+        }
+        "following" => Plan::Following(social::feed_plan(program, route)?),
+        "space" | "collection" => Plan::Space(social::space_plan(program, route)?),
+        "groups" => Plan::Groups(groups::plan(program, route)?),
+        "comments" => Plan::Comments(comment_query(program, route, &Value::Null)?),
+        "live" => {
+            let p = &route.params;
+            Plan::Live(
+                program
+                    .social(&json!({
+                        "type":"liveList","room":num(&p["roomId"])>0,"tab":token(&p["tab"]),
+                        "cached":p["_areas"].is_array(),"skip":yes(&p["_skipAreas"]),
+                    }))
+                    .map_err(|_| "直播请求生成失败，请重试")?,
+            )
+        }
+        _ => Plan::Other,
     };
-    let params = &resolved.params;
-    let weekly = ranking && params["board"] == "weekly";
-    let skip_issues = yes(&params["_skipWeeklyIssues"]);
+    Ok(LoadPlan(plan))
+}
+
+pub(super) async fn load(
+    host: &Host,
+    route: &Route,
+    plan: LoadPlan,
+    owner: &impl SocialOwner,
+) -> Result<Page> {
+    match (route.name, plan.0) {
+        ("home" | "ranking", Plan::Feed(plan)) => feed(host, route, plan).await,
+        ("search", Plan::Search(plan)) => search(host, route, plan).await,
+        ("following", Plan::Following(plan)) => social::following(host, route, plan, owner).await,
+        ("space" | "collection", Plan::Space(plan)) => {
+            social::space(host, route, plan, owner).await
+        }
+        ("groups", Plan::Groups(mode)) => groups::load(host, route, mode, owner).await,
+        ("comments", Plan::Comments(query)) => comments::list(host, route, query, owner).await,
+        ("dynamic", Plan::Other) => social::article(host, route, owner).await,
+        ("live", Plan::Live(plan)) => live(host, route, plan, owner).await,
+        _ => Err("页面与请求不匹配，请重试".into()),
+    }
+}
+
+impl FeedPlan {
+    pub(crate) fn buttons(&self, name: &'static str) -> Vec<Button> {
+        self.tabs
+            .iter()
+            .map(|tab| {
+                Button::new(
+                    &tab.label,
+                    Action::Replace(Route::new(name, tab.params.clone())),
+                )
+                .active(tab.active)
+            })
+            .collect()
+    }
+}
+
+impl Picker {
+    // Bind a list returned after the controller has yielded. The same binding
+    // is used for the retained header while changing issues.
+    pub(crate) fn choices(&self, issues: &[Value]) -> (Vec<Button>, String) {
+        let mut name = String::new();
+        let choices = issues
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let n = num(&item["number"]);
+                let active = self
+                    .selected
+                    .map_or(i == 0, |selected| u64::from(selected) == n);
+                let subject = s(&item["subject"]).if_empty(s(&item["name"]));
+                let mut label = format!("第 {n} 期");
+                if !subject.is_empty() {
+                    label.push_str(" · ");
+                    label.push_str(subject);
+                }
+                if active {
+                    name = s(&item["name"]).to_owned();
+                }
+                let params = merge(
+                    &self.params,
+                    json!({"weeklyNumber":n,"weeklyName":item["name"]}),
+                );
+                Button::new(label, Action::Replace(Route::new("ranking", params))).active(active)
+            })
+            .collect();
+        (choices, name)
+    }
+}
+
+async fn feed(host: &Host, route: &Route, plan: FeedPlan) -> Result<Page> {
+    let mut out = page(&plan.title);
+    out.blocks.push(Block::Buttons(plan.buttons(route.name)));
+    let method = match plan.method {
+        FeedMethod::Recommended => {
+            out.extra = json!({"showHomeCategories":plan.show,"category":plan.payload["category"]});
+            "feed.recommended"
+        }
+        FeedMethod::Ranking => "feed.ranking",
+    };
+    if let Some(category) = plan.save {
+        call(
+            host,
+            "settings.update",
+            json!({"lastFeedCategory":category}),
+        )
+        .await
+        .map_err(|_| "无法保存首页分类，请重试")?;
+    }
+    let resolved = Route::new(route.name, merge(&route.params, plan.payload.clone()));
     let issues = async {
-        if !weekly {
-            Ok(Value::Null)
-        } else if params["_weeklyIssues"].is_array() {
-            Ok(json!({"items": params["_weeklyIssues"]}))
-        } else if skip_issues {
-            Ok(Value::Null)
-        } else {
-            call(host, "feed.weeklyIssues", json!({})).await
+        match plan.picker.as_ref().map(|p| &p.source) {
+            Some(IssueSource::Cached) => Ok(route.params["_weeklyIssues"].clone()),
+            Some(IssueSource::Fetch) => call(host, "feed.weeklyIssues", json!({}))
+                .await
+                .map(|mut list| list["items"].take()),
+            _ => Ok(Value::Null),
         }
     };
     let (data, blocked, issues) = tokio::join!(
-        call(host, method, params.clone()),
+        call(host, method, plan.payload),
         Blocklist::read(host),
         issues
     );
     let data = data?;
-    if weekly {
+    if let Some(picker) = plan.picker {
         match issues {
-            Ok(list) if !items(&list["items"]).is_empty() => {
-                let all = items(&list["items"]);
-                let selected = num(&params["weeklyNumber"]);
-                out.extra["weeklyIssues"] = list["items"].clone();
-                let mut choices = Vec::with_capacity(all.len());
-                for (i, item) in all.iter().enumerate() {
-                    let n = num(&item["number"]);
-                    let active = if selected == 0 { i == 0 } else { selected == n };
-                    let subject = s(&item["subject"]).if_empty(s(&item["name"]));
-                    let label = if subject.is_empty() {
-                        format!("第 {n} 期")
-                    } else {
-                        format!("第 {n} 期 · {subject}")
-                    };
-                    if active {
-                        out.extra["weeklyName"] = item["name"].clone();
-                    }
-                    choices.push(
-                        Button::new(
-                            label,
-                            filter(route, json!({"weeklyNumber":n,"weeklyName":item["name"]})),
-                        )
-                        .active(active),
-                    );
-                }
+            Ok(list) if !items(&list).is_empty() => {
+                let (choices, name) = picker.choices(items(&list));
+                out.extra["weeklyIssues"] = list;
+                out.extra["weeklyName"] = json!(name);
                 out.blocks.push(Block::Buttons(choices));
             }
-            Err(error) => unavailable(&mut out, "往期列表", error),
+            Err(error) => unavailable(&mut out, &picker.failure, error),
             _ => {}
         }
     }
@@ -130,20 +342,24 @@ pub(super) async fn feed(host: &Host, route: &Route) -> Result<Page> {
         out.blocks
             .push(Block::Section(s(&data["chartLabel"]).into()));
     }
-    blocked?.clips(&mut out, &data);
-    pager(&mut out, &resolved, &data);
+    blocked
+        .map_err(|_| "无法读取屏蔽规则，请重试")?
+        .clips(&mut out, &data);
+    discovery_pager(&mut out, &resolved, &data);
+    if let Some(next) = &mut out.next
+        && out.extra["weeklyIssues"].is_array()
+    {
+        // Appending keeps the existing picker. Do not carry its full list
+        // through every page request, or fetch it a second time.
+        if let Some(params) = next.params.as_object_mut() {
+            params.remove("_weeklyIssues");
+            params.insert("_skipWeeklyIssues".into(), json!(true));
+        }
+    }
     Ok(out)
 }
 
-const SEARCH_TABS: &[(&str, &str)] = &[
-    ("video", "视频"),
-    ("bangumi", "番剧"),
-    ("ft", "影视"),
-    ("live", "直播"),
-    ("user", "UP 主"),
-];
-
-pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
+async fn search(host: &Host, route: &Route, plan: SearchPlan) -> Result<Page> {
     let p = &route.params;
     let q = s(&p["query"]);
     let mut out = page(if q.is_empty() {
@@ -151,98 +367,66 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     } else {
         format!("搜索 · {q}")
     });
-    let stored = call(host, "app.getStoredState", json!({"key":"settings"})).await?;
-    out.extra = json!({"query":q,"showSearchDiscovery":yes(&stored["value"]["showSearchDiscovery"]), "history":[],"hot":[],"items":[]});
-    let search_button = Button::new(
-        if q.is_empty() {
-            "搜索视频、番剧、影视或粘贴链接"
-        } else {
-            "修改关键词"
-        },
-        input(
-            "搜索视频、番剧、影视或粘贴链接",
-            q,
-            go("search", json!({"query":"$input"})),
-        ),
-    );
-    if q.is_empty() {
-        out.blocks.push(Block::Buttons(vec![search_button]));
-        let history = stored["value"]["showSearchHistory"] != false;
-        if yes(&stored["value"]["showSearchDiscovery"]) || !s(&p["suggest"]).is_empty() {
-            discovery(host, route, &mut out, history).await;
-        } else if history && let Ok(data) = call(host, "search.history.list", json!({})).await {
-            out.extra["history"] = data["items"].clone();
+    out.extra = json!({"query":q,"showSearchDiscovery":plan.show_discovery,"history":[],"hot":[],"items":[]});
+    let search_button = || {
+        Button::new(
+            if q.is_empty() {
+                "搜索视频、番剧、影视或粘贴链接"
+            } else {
+                "修改关键词"
+            },
+            input(
+                "搜索视频、番剧、影视或粘贴链接",
+                q,
+                go("search", json!({"query":"$input"})),
+            ),
+        )
+    };
+    let (method, mut payload, record_history, cursor, view) = match plan.mode {
+        SearchMode::Idle(options) => {
+            out.blocks.push(Block::Buttons(vec![search_button()]));
+            discovery(host, route, &mut out, options).await;
+            return Ok(out);
         }
-        return Ok(out);
-    }
-
-    if !yes(&p["literal"])
-        && let Some(target) = search_jump(host, q).await
-    {
-        out.blocks.push(Block::Buttons(vec![
-            search_button,
-            Button::new("按关键词搜索", replace(route, json!({"literal":true}))),
-        ]));
-        match target {
-            Ok((title, action)) => out.blocks.push(Block::Row {
-                title,
-                meta: q.to_owned(),
-                image: String::new(),
-                action,
-                buttons: vec![],
-            }),
-            Err(error) => unavailable(&mut out, "链接", error),
+        SearchMode::Link { keyword } => {
+            let target = search_jump(host, q).await.ok_or("无法识别链接，请重试")?;
+            out.extra["link"] = json!(true);
+            out.blocks.push(Block::Buttons(vec![
+                search_button(),
+                Button::new("按关键词搜索", bind_query(&keyword, q)),
+            ]));
+            match target {
+                Ok((title, action)) => out.blocks.push(Block::Row {
+                    title,
+                    meta: q.to_owned(),
+                    image: String::new(),
+                    action,
+                    buttons: vec![],
+                }),
+                Err(error) => unavailable(&mut out, "链接", error),
+            }
+            return Ok(out);
         }
-        return Ok(out);
-    }
-
-    let tab = if p["tab"] == "users" {
-        "user"
-    } else {
-        s(&p["tab"]).if_empty("video")
+        SearchMode::Results {
+            method,
+            payload,
+            record,
+            cursor,
+            view,
+        } => (method, payload, record, cursor, view),
     };
-    out.extra["tab"] = json!(tab);
-    let buttons = SEARCH_TABS
-        .iter()
-        .map(|&(id, label)| {
-            let params = json!({"query":q,"tab":id,"literal":p["literal"],"_skipHistory":true});
-            Button::new(label, Action::Replace(Route::new("search", params))).active(id == tab)
-        })
-        .collect::<Vec<_>>();
-    out.blocks.push(Block::Buttons(buttons));
-    search_filters(&mut out, route, tab);
-    let filtered = if tab == "user" {
-        num(&p["userType"]) > 0 || matches!(s(&p["order"]), "fans" | "level")
-    } else {
-        num(&p["duration"]) > 0
-            || num(&p["tid"]) > 0
-            || matches!(s(&p["order"]), "click" | "pubdate" | "dm" | "stow")
-            || matches!(s(&p["pubtimeRange"]), "1d" | "7d" | "180d")
-    };
-    if filtered {
-        out.blocks.push(Block::Buttons(vec![Button::new(
-            "重置筛选",
-            Action::Replace(Route::new(
-                "search",
-                json!({"query":q,"tab":tab,"_skipHistory":true}),
-            )),
-        )]));
+    out.extra["tab"] = json!(view.active);
+    view.append_controls(&mut out, q);
+    payload["query"] = json!(q);
+    if cursor && p["cursor"].is_string() {
+        payload["cursor"] = p["cursor"].clone();
     }
-    let method = match tab {
-        "user" => "search.users",
-        "bangumi" | "ft" => "search.pgc",
-        "live" => "search.live",
-        _ => "search.videos",
+    let endpoint = match method {
+        SearchMethod::Users => "search.users",
+        SearchMethod::Videos => "search.videos",
+        SearchMethod::Pgc => "search.pgc",
+        SearchMethod::Live => "search.live",
     };
-    let mut payload = p.clone();
-    if method == "search.pgc" {
-        payload["searchType"] = json!(tab);
-    }
-    let record_history = num(&p["page"]) <= 1
-        && match p["_skipHistory"].as_bool() {
-            Some(skip) => !skip,
-            None => tab == "video" && !filtered,
-        };
     let add_history = async {
         if record_history {
             call(host, "search.history.add", json!({"keyword":q})).await?;
@@ -250,24 +434,24 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
         Ok::<_, String>(())
     };
     let (data, blocked, history) = tokio::join!(
-        call(host, method, payload),
+        call(host, endpoint, payload),
         Blocklist::read(host),
         add_history
     );
     let mut data = data?;
-    let blocked = blocked?;
+    let blocked = blocked.map_err(|_| "无法读取屏蔽规则，请重试")?;
     // Filter the DTO and the rendered rows together. Keep the server cursor
     // and total, even when this page contains only hidden items.
     if let Some(results) = data["items"].as_array_mut() {
-        results.retain(|item| match tab {
-            "user" => !blocked.creators.contains(&num(&item["mid"])),
-            "live" => !blocked.hides(&item["uid"], s(&item["title"])),
-            "bangumi" | "ft" => true,
-            _ => !blocked.hides(&item["authorId"], s(&item["title"])),
+        results.retain(|item| match method {
+            SearchMethod::Users => !blocked.creators.contains(&num(&item["mid"])),
+            SearchMethod::Live => !blocked.hides(&item["uid"], s(&item["title"])),
+            SearchMethod::Pgc => true,
+            SearchMethod::Videos => !blocked.hides(&item["authorId"], s(&item["title"])),
         });
     }
-    if let Err(error) = history {
-        unavailable(&mut out, "搜索历史", error);
+    if history.is_err() {
+        unavailable(&mut out, "搜索历史", "无法保存本次搜索记录".into());
     }
     out.extra["items"] = data["items"].clone();
     out.extra["total"] = data["total"].clone();
@@ -280,14 +464,14 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
             "没有匹配的内容，试试其他关键词或筛选条件".into(),
         ));
     } else {
-        match tab {
-            "user" => {
+        match method {
+            SearchMethod::Users => {
                 for item in list {
                     out.blocks.push(user_row(item));
                 }
             }
-            "live" => rooms(&mut out, &data),
-            "bangumi" | "ft" => {
+            SearchMethod::Live => rooms(&mut out, &data),
+            SearchMethod::Pgc => {
                 for item in list {
                     let score = s(&item["score"]);
                     let score = if score.is_empty() {
@@ -313,20 +497,29 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
                     });
                 }
             }
-            _ => grid(
+            SearchMethod::Videos => grid(
                 &mut out,
                 list.iter().map(clip_card).collect(),
                 "暂无可显示的视频",
             ),
         }
     }
-    pager(&mut out, route, &data);
+    discovery_pager(&mut out, route, &data);
     Ok(out)
 }
 
-async fn discovery(host: &Host, route: &Route, out: &mut Page, history_enabled: bool) {
+fn discovery_pager(out: &mut Page, route: &Route, data: &Value) {
+    pager(out, route, data);
+    if out.next.is_some() {
+        out.blocks.retain(|block| !matches!(block, Block::Empty(_)));
+    }
+}
+
+async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOptions) {
     let term = s(&route.params["suggest"]);
-    if !term.is_empty() {
+    let search_chip = |query: &str| Button::new(query, bind_query(&options.keyword, query));
+    let edit = options.edit;
+    if options.suggest {
         match call(host, "search.suggest", json!({"term":term})).await {
             Ok(data) => {
                 out.blocks.push(Block::Section(format!("与「{term}」相关")));
@@ -347,18 +540,26 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, history_enabled: 
     }
     let (history, hot) = tokio::join!(
         async {
-            if history_enabled {
+            if options.history {
                 call(host, "search.history.list", json!({})).await
             } else {
                 Ok(Value::Null)
             }
         },
-        call(host, "search.hot", json!({}))
+        async {
+            if options.hot {
+                call(host, "search.hot", json!({})).await
+            } else {
+                Ok(Value::Null)
+            }
+        }
     );
     match history {
         Ok(data) if !items(&data["items"]).is_empty() => {
             out.extra["history"] = data["items"].clone();
-            let edit = yes(&route.params["edit"]);
+            if !options.hot {
+                return;
+            }
             out.blocks.push(Block::Section("搜索历史".into()));
             let mut controls = items(&data["items"])
                 .iter()
@@ -389,8 +590,11 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, history_enabled: 
             }
             out.blocks.push(Block::Buttons(controls));
         }
-        Err(error) => unavailable(out, "搜索历史", error),
+        Err(_) => unavailable(out, "搜索历史", "无法读取本机搜索记录".into()),
         _ => {}
+    }
+    if !options.hot {
+        return;
     }
     match hot {
         Ok(data) => {
@@ -403,93 +607,12 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, history_enabled: 
                     title: format!("{:02}   {}", i + 1, s(&item["showName"]).if_empty(term)),
                     meta: String::new(),
                     image: s(&item["iconResourceId"]).into(),
-                    action: go("search", json!({"query":term,"_search":item})),
+                    action: bind_query(&merge(&options.keyword, json!({"_search":item})), term),
                     buttons: vec![],
                 });
             }
         }
         Err(error) => unavailable(out, "热门搜索", error),
-    }
-}
-
-fn search_chip(query: &str) -> Button {
-    Button::new(query, go("search", json!({"query":query})))
-}
-
-fn search_filters(out: &mut Page, route: &Route, tab: &str) {
-    if tab == "user" {
-        out.blocks.push(tabs(
-            route,
-            "order",
-            &[
-                ("default", "默认排序"),
-                ("fans", "粉丝数最多"),
-                ("level", "等级最高"),
-            ],
-        ));
-        out.blocks.push(tabs(
-            route,
-            "userType",
-            &[
-                ("0", "全部"),
-                ("1", "UP 主"),
-                ("2", "普通用户"),
-                ("3", "认证用户"),
-            ],
-        ));
-    } else if tab == "video" {
-        out.blocks.push(tabs(
-            route,
-            "order",
-            &[
-                ("totalrank", "综合"),
-                ("click", "最多播放"),
-                ("pubdate", "最新发布"),
-                ("dm", "最多弹幕"),
-                ("stow", "最多收藏"),
-            ],
-        ));
-        out.blocks.push(tabs(
-            route,
-            "duration",
-            &[
-                ("0", "全部"),
-                ("1", "10分钟内"),
-                ("2", "10-30分钟"),
-                ("3", "30-60分钟"),
-                ("4", "60分钟以上"),
-            ],
-        ));
-        out.blocks.push(tabs(
-            route,
-            "pubtimeRange",
-            &[
-                ("all", "全部时间"),
-                ("1d", "一天内"),
-                ("7d", "一周内"),
-                ("180d", "半年内"),
-            ],
-        ));
-        out.blocks.push(tabs(
-            route,
-            "tid",
-            &[
-                ("0", "全部"),
-                ("1", "动画"),
-                ("4", "游戏"),
-                ("36", "知识"),
-                ("188", "科技"),
-                ("3", "音乐"),
-                ("160", "生活"),
-                ("211", "美食"),
-                ("181", "影视"),
-                ("177", "纪录片"),
-                ("119", "鬼畜"),
-                ("129", "舞蹈"),
-                ("234", "运动"),
-                ("223", "汽车"),
-            ],
-        ));
     }
 }
 
@@ -525,7 +648,11 @@ pub(super) fn user_row(item: &Value) -> Block {
 
 // Reuse the host's exact allowlist for short links. Ordinary pasted links
 // never make a request to the pasted URL, only the classified ID is used.
-pub async fn search_jump(host: &Host, query: &str) -> Option<Result<(String, Action)>> {
+enum Link {
+    Local(Value),
+    Short(Url),
+}
+fn classify_query(query: &str) -> Option<Link> {
     let identifier = query.get(..2).unwrap_or_default().to_ascii_lowercase();
     let bare = match identifier.as_str() {
         "ep" | "ss" => Some(format!("https://www.bilibili.com/bangumi/play/{query}")),
@@ -555,16 +682,33 @@ pub async fn search_jump(host: &Host, query: &str) -> Option<Result<(String, Act
     if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let target = match url.host_str()?.trim_end_matches('.') {
+    match url.host_str()?.trim_end_matches('.') {
         "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "space.bilibili.com"
-        | "live.bilibili.com" => serde_json::to_value(classify_bilibili_url(&url)).ok()?,
-        _ if validate_short_link_entry(&url).is_ok() => {
+        | "live.bilibili.com" => {
+            let target = classify_bilibili_url(&url);
+            if bare_id(query) && !matches!(target.target_kind.as_str(), "video" | "pgc") {
+                return None;
+            }
+            Some(Link::Local(serde_json::to_value(target).ok()?))
+        }
+        _ if validate_short_link_entry(&url).is_ok()
+            && !url.path().trim_matches('/').is_empty() =>
+        {
+            Some(Link::Short(url))
+        }
+        _ => None,
+    }
+}
+
+pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(String, Action)>> {
+    let target = match classify_query(query)? {
+        Link::Local(value) => value,
+        Link::Short(url) => {
             match call(host, "link.resolveShort", json!({"url":url.as_str()})).await {
-                Ok(data) => data,
-                Err(error) => return Some(Err(error)),
+                Ok(value) => value,
+                Err(_) => return Some(Err("短链解析失败，请重试".into())),
             }
         }
-        _ => return None,
     };
     let start_ms = num(&target["startSeconds"]).saturating_mul(1000);
     let (label, action) = match s(&target["targetKind"]) {
@@ -608,129 +752,179 @@ fn bare_id(query: &str) -> bool {
     !query.contains('/') && !query.contains(':')
 }
 
-pub(super) async fn live(host: &Host, route: &Route) -> Result<Page> {
+#[derive(Deserialize)]
+struct LivePlan {
+    source: LiveSource,
+    areas: AreaSource,
+    tabs: Vec<Tab>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LiveSource {
+    Room,
+    Followed,
+    Popular,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AreaSource {
+    Reuse,
+    Skip,
+    Fetch,
+}
+#[derive(Deserialize)]
+struct RoomActions {
+    play: bool,
+    follow: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveRows {
+    visible: Vec<usize>,
+    parent: isize,
+    all_parents: bool,
+    children: bool,
+    all_children: bool,
+    child: isize,
+}
+
+async fn live(
+    host: &Host,
+    route: &Route,
+    plan: LivePlan,
+    owner: &impl SocialOwner,
+) -> Result<Page> {
     let p = &route.params;
     let room_id = num(&p["roomId"]);
-    if room_id > 0 {
-        let mut out = page("直播间");
-        let data = call(host, "live.roomDetail", json!({"roomId":room_id})).await?;
-        out.extra["room"] = data.clone();
-        let mut card = room_card(&data);
-        if num(&data["liveStatus"]) == 1 {
-            card.action = Action::Live {
-                room_id: num(&data["roomId"]),
-                title: card.title.clone(),
-                cover: card.cover.clone(),
-            };
-        } else {
-            card.action = Action::None;
+    let method = match plan.source {
+        LiveSource::Room => {
+            let mut out = page("直播间");
+            let data = call(host, "live.roomDetail", json!({"roomId":room_id})).await?;
+            let actions:RoomActions=owner.decide(json!({
+            "type":"liveRoom","live":num(&data["liveStatus"])==1,"follow":data["following"].is_boolean()
+        })).await?;
+            out.extra["room"] = data.clone();
+            let mut card = room_card(&data);
+            if actions.play {
+                card.action = Action::Live {
+                    room_id: num(&data["roomId"]),
+                    title: card.title.clone(),
+                    cover: card.cover.clone(),
+                };
+            } else {
+                card.action = Action::None;
+            }
+            out.blocks.push(Block::Hero(card));
+            let mut buttons = Vec::new();
+            if actions.follow {
+                buttons.push(follow_button(&data["uid"], yes(&data["following"])));
+            }
+            out.blocks.push(Block::Row {
+                title: s(&data["uname"]).to_owned(),
+                meta: format!("直播间 {}", num(&data["roomId"])),
+                image: s(&data["avatarResourceId"]).into(),
+                action: space_action(&data["uid"]),
+                buttons,
+            });
+            if !s(&data["description"]).is_empty() {
+                out.blocks.push(Block::Text(s(&data["description"]).into()));
+            }
+            return Ok(out);
         }
-        out.blocks.push(Block::Hero(card));
-        let mut buttons = Vec::new();
-        if data["following"].is_boolean() {
-            buttons.push(follow_button(&data["uid"], yes(&data["following"])));
-        }
-        out.blocks.push(Block::Row {
-            title: s(&data["uname"]).to_owned(),
-            meta: format!("直播间 {}", num(&data["roomId"])),
-            image: s(&data["avatarResourceId"]).into(),
-            action: space_action(&data["uid"]),
-            buttons,
-        });
-        if !s(&data["description"]).is_empty() {
-            out.blocks.push(Block::Text(s(&data["description"]).into()));
-        }
-        return Ok(out);
-    }
-    let mut out = page("直播");
-    let followed = p["tab"] == "followed";
-    out.blocks.push(Block::Buttons(vec![
-        Button::new("热门直播", filter(route, json!({"tab":"popular"}))).active(!followed),
-        Button::new(
-            "我的关注",
-            filter(
-                route,
-                json!({"tab":"followed","parentAreaId":null,"areaId":null}),
-            ),
-        )
-        .active(followed),
-    ]));
-    let method = if followed {
-        "live.followed"
-    } else {
-        "live.popular"
+        LiveSource::Followed => "live.followed",
+        LiveSource::Popular => "live.popular",
     };
-    let skip_areas = yes(&p["_skipAreas"]);
+    let mut out = page("直播");
+    out.blocks.push(Block::Buttons(
+        plan.tabs
+            .into_iter()
+            .map(|tab| Button::new(tab.label, filter(route, tab.params)).active(tab.active))
+            .collect(),
+    ));
     let (data, blocked, areas) = tokio::join!(
         call(host, method, p.clone()),
         Blocklist::read(host),
         async {
-            if followed {
-                Ok(Value::Null)
-            } else if p["_areas"].is_array() {
-                Ok(json!({"items": p["_areas"]}))
-            } else if skip_areas {
-                Ok(Value::Null)
-            } else {
-                call(host, "live.areas", json!({})).await
+            match plan.areas {
+                AreaSource::Reuse => Ok(json!({"items":p["_areas"]})),
+                AreaSource::Skip => Ok(Value::Null),
+                AreaSource::Fetch => call(host, "live.areas", json!({})).await,
             }
         }
     );
-    if !followed {
-        match areas {
-            Ok(areas) if areas["items"].is_array() => {
-                out.extra["areas"] = areas["items"].clone();
-                area_tabs(&mut out, route, items(&areas["items"]));
-            }
-            Ok(_) => {}
-            Err(error) => unavailable(&mut out, "直播分区", error),
+    let areas = match areas {
+        Ok(mut areas) => areas.get_mut("items").map(Value::take).unwrap_or_default(),
+        Err(error) => {
+            unavailable(&mut out, "直播分区", error);
+            Value::Null
         }
-    }
+    };
     let mut data = data?;
     let blocked = blocked?;
-    if let Some(rooms) = data["items"].as_array_mut() {
-        rooms.retain(|item| !blocked.hides(&item["uid"], s(&item["title"])));
+    let flags: Vec<_> = items(&data["items"])
+        .iter()
+        .map(|room| blocked.hides(&room["uid"], s(&room["title"])))
+        .collect();
+    let selectors:Vec<_>=items(&areas).iter().map(|area|json!({
+        "id":social_id(&area["id"]),
+        "sub":items(&area["subAreas"]).iter().map(|v|social_id(&v["id"])).collect::<Vec<_>>(),
+    })).collect();
+    let view: LiveRows = owner
+        .decide(json!({
+            "type":"liveRows","parent":social_id(&p["parentAreaId"]),"area":social_id(&p["areaId"]),
+            "areas":selectors,"blocked":flags,
+        }))
+        .await?;
+    if let Some(list) = areas.as_array() {
+        area_tabs(&mut out, route, list, &view);
+        out.extra["areas"] = areas;
     }
-    out.extra["items"] = data["items"].clone();
+    if let Some(rooms) = data["items"].as_array_mut() {
+        *rooms = social::select(rooms, view.visible)?;
+    }
     rooms(&mut out, &data);
+    out.extra["items"] = data["items"].take();
     pager(&mut out, route, &data);
     Ok(out)
 }
 
-fn area_tabs(out: &mut Page, route: &Route, areas: &[Value]) {
-    let parent = num(&route.params["parentAreaId"]);
-    let area = num(&route.params["areaId"]);
+fn area_tabs(out: &mut Page, route: &Route, areas: &[Value], view: &LiveRows) {
     let mut parents = vec![
         Button::new(
             "全部分区",
             filter(route, json!({"parentAreaId":null,"areaId":null})),
         )
-        .active(parent == 0),
+        .active(view.all_parents),
     ];
-    for item in areas {
-        let id = num(&item["id"]);
+    for (i, item) in areas.iter().enumerate() {
         parents.push(
             Button::new(
                 s(&item["name"]),
-                filter(route, json!({"parentAreaId":id,"areaId":null})),
+                filter(
+                    route,
+                    json!({"parentAreaId":num(&item["id"]),"areaId":null}),
+                ),
             )
-            .active(parent == id),
+            .active(view.parent == i as isize),
         );
     }
     out.blocks.push(Block::Buttons(parents));
-    if let Some(selected) = areas.iter().find(|a| num(&a["id"]) == parent) {
-        let mut sub =
-            vec![Button::new("全部", filter(route, json!({"areaId":null}))).active(area == 0)];
-        for item in items(&selected["subAreas"]) {
-            let id = num(&item["id"]);
+    if view.children
+        && let Some(selected) = areas.get(view.parent as usize)
+    {
+        let mut sub = vec![
+            Button::new("全部", filter(route, json!({"areaId":null}))).active(view.all_children),
+        ];
+        for (i, item) in items(&selected["subAreas"]).iter().enumerate() {
             sub.push(
-                Button::new(s(&item["name"]), filter(route, json!({"areaId":id})))
-                    .active(area == id),
+                Button::new(
+                    s(&item["name"]),
+                    filter(route, json!({"areaId":num(&item["id"])})),
+                )
+                .active(view.child == i as isize),
             );
         }
-        if sub.len() > 1 {
-            out.blocks.push(Block::Buttons(sub));
-        }
+        out.blocks.push(Block::Buttons(sub));
     }
 }
 

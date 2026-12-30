@@ -4,7 +4,6 @@ import androidx.annotation.RequiresApi;
 import android.content.Intent;
 import android.os.Build;
 import android.os.CancellationSignal;
-import android.os.SystemClock;
 import android.util.Log;
 
 import com.miaobili.extension.AudioPluginService;
@@ -15,7 +14,6 @@ import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.concurrent.TimeUnit;
 
 /** Only this private process loads author code. The URI names a binding, not a package. */
 @RequiresApi(27)
@@ -35,17 +33,8 @@ public final class MbxService extends AudioPluginService {
     private static native String task(long ref, String id, float[] args, CancellationSignal signal);
     private static native void destroy(long ref);
 
-    @Override protected boolean independentBindings() { return true; }
-
     @Override protected Processor createProcessor(Intent binding) throws Exception {
         String id = binding.getStringExtra("mbx_id"), revision = binding.getStringExtra("mbx_rev");
-        if (id == null || revision == null || binding.getData() == null
-                || !"mbx".equals(binding.getData().getScheme())
-                || !"plugin".equals(binding.getData().getAuthority())
-                || binding.getData().getPathSegments().size() != 2
-                || !revision.equals(binding.getData().getPathSegments().get(0))) {
-            throw new IllegalArgumentException("Missing plugin identity");
-        }
         MbxApplication.Bundle bundle = ((MbxApplication) getApplication()).resolve(id, revision);
         if (bundle == null || !id.equals(bundle.entry.id) || !revision.equals(bundle.entry.revision)) {
             throw new IllegalStateException("Stale plugin binding");
@@ -77,7 +66,7 @@ public final class MbxService extends AudioPluginService {
         return mask;
     }
 
-    private final class Session implements BoundProcessor {
+    private final class Session implements Processor {
         private final MbxApplication.Bundle bundle;
         private final int flags;
         private final String[] ids;
@@ -165,10 +154,6 @@ public final class MbxService extends AudioPluginService {
                 @Override public boolean dualStems() { return (flags & PORTS) != 0; }
                 @Override public void prepare(CancellationSignal signal) throws Exception {
                     initialize(signal);
-                }
-                @Override public float[] separate(float[] input, int hz, long ptsUs,
-                                                  CancellationSignal signal) {
-                    return separate(input, hz, ptsUs, signal, null, 0, 0);
                 }
                 @Override public float[] separate(float[] input, int hz, long ptsUs,
                                                   CancellationSignal signal, float[] values,

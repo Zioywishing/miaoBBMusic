@@ -1,6 +1,7 @@
 //! The Signals shell owns the viewport, route layout, motion and z-order.
 //! Native widgets attach to its persistent content, chrome and overlay nodes.
 use super::*;
+use crate::bindings::view::{Composition, Header, Row, Surface};
 use crate::{
     chrome,
     scene::{PosterOverlay, crop, fill},
@@ -129,11 +130,11 @@ impl Animation {
 }
 pub(super) use crate::motion::RectFlight as SearchFlight;
 
-fn screen(
+fn mount_content(
     ui: &mut Ui<'_>,
     layout: &Layout,
     page: &Page,
-    _top: f32,
+    plan: &Composition,
     bottom: f32,
     error: Option<(&str, Action)>,
     playing: bool,
@@ -144,14 +145,14 @@ fn screen(
 ) -> Option<[f32; 4]> {
     let _scope = lim_ui_core::profile::scope("Body");
     let Layout { x, y, w, h, .. } = *layout;
-    if layout.view == "watch" {
+    if plan.surface == Surface::Stage {
         return crate::watch::render(ui, page, x, y, w, h, playing).1;
     }
     // Keep initial content below the status bar / top bar while letting
     // scrolled rows pass smoothly underneath the top fade mask.
     let window_height = ui.h;
     let mut bottom = bottom;
-    if layout.view == "search" {
+    if plan.keyboard {
         // Keep the full-size canvas. Only the scroll lane and the field's
         // resting anchor depend on the keyboard. A modal owns its own IME.
         let ime = ui.settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
@@ -164,64 +165,64 @@ fn screen(
         }
     }
     let height = ui.h.max(1.);
-    let live = ui.route.name == "live" && ui.route.params["roomId"].as_u64().is_some_and(|n| n > 0);
-    if live {
+    if plan.surface == Surface::Stream {
         let stage = social_ui::live_stage(ui, x, y, w);
         social_ui::render(ui, page, x, y, w);
         return Some(stage);
     }
-    if matches!(ui.route.name, "dynamic" | "comments") {
+    if plan.surface == Surface::Discussion {
         social_ui::render_full_page(ui, page, x, y, w, height, bottom);
         return None;
     }
-    let fixed_following = if ui.route.name == "following" {
+    let fixed_following = if plan.pinned == Some(Header::Creators) {
         social_ui::following_header_height(ui, page)
     } else {
         0.
     };
-    let fixed_messages = if ui.route.name == "messages" {
+    let fixed_messages = if plan.pinned == Some(Header::Messages) {
         crate::library_ui::messages_header_height(ui, page)
     } else {
         0.
     };
-    chrome::page_scaffold(ui, x, height, |ui| {
+    chrome::page_scaffold(ui, x, height, plan, |ui| {
         let mut range = y;
         if error.is_none() || page.blocks.iter().any(|b| !matches!(b, Block::Text(_))) {
-            range += match layout.view.as_str() {
-                "home" => crate::tiles::home(ui, page, x, y, w),
-                "ranking" => crate::tiles::ranking(ui, page, x, y, w),
-                "search" => crate::search_ui::render(ui, page, x, y, w),
-                "library" if ui.route.name == "me" => crate::me::render(ui, page, x, y, w),
-                "library" if fixed_messages > 0. => {
-                    let body_top = fixed_messages + 8.;
-                    body_top + crate::library_ui::messages_content(ui, page, x, y + body_top, w)
-                }
-                "library" => crate::library_ui::render(ui, page, x, y, w),
-                "settings"
-                    if ui.route.name == "plugins"
-                        || ui.route.name == "plugin" && ui.route.params["extension"] == true =>
-                {
-                    extensions.page(ui, x, y, w, dpr, audible, attached)
-                }
-                "settings" => crate::settings_ui::render(ui, page, x, y, w),
-                "social" if fixed_following > 0. => {
-                    let gap = if ui.w <= chrome::NARROW {
-                        16.
-                    } else {
-                        18.390625
-                    };
-                    let body_top = fixed_following + gap;
-                    body_top + social_ui::following_content(ui, page, x, y + body_top, w)
-                }
-                "social" => social_ui::render(ui, page, x, y, w),
-                _ => {
-                    let mut py = y;
-                    for b in &page.blocks {
-                        py += ui.block(b, x, py, w)
+            for row in &plan.rows {
+                let y = range;
+                range += match row {
+                    Row::Gap { height } => *height,
+                    Row::Profile(style) => crate::me::profile(ui, style, x, y, w),
+                    Row::Links { items } => crate::me::links(ui, items, x, y, w),
+                    Row::Shortcuts { items } => crate::me::shortcuts(ui, items, x, y, w),
+                    Row::Recent { pending, columns } => {
+                        crate::me::recent(ui, page, x, y, w, *pending, *columns)
                     }
-                    py - y
-                }
-            };
+                    Row::Tiles(style) => crate::tiles::feed(ui, page, x, y, w, style),
+                    Row::SearchField => crate::search_ui::render(ui, page, x, y, w),
+                    Row::Inbox if fixed_messages > 0. => {
+                        let dy = fixed_messages + plan.spacing;
+                        dy + crate::library_ui::messages_content(ui, page, x, y + dy, w)
+                    }
+                    Row::Inbox | Row::Library => crate::library_ui::render(ui, page, x, y, w),
+                    Row::Extensions => extensions.page(ui, x, y, w, dpr, audible, attached),
+                    Row::Preferences { group } => {
+                        crate::settings_ui::settings(ui, page, group, x, y, w)
+                    }
+                    Row::LoginQr => crate::settings_ui::login(ui, page, x, y, w),
+                    Row::Activity if fixed_following > 0. => {
+                        let dy = fixed_following + plan.spacing;
+                        dy + social_ui::following_content(ui, page, x, y + dy, w)
+                    }
+                    Row::Activity | Row::Community => social_ui::render(ui, page, x, y, w),
+                    Row::Blocks => {
+                        let mut top = y;
+                        for block in &page.blocks {
+                            top += ui.block(block, x, top, w)
+                        }
+                        top - y
+                    }
+                };
+            }
         }
         if let Some((message, action)) = error {
             let bw = w.min(448.);
@@ -306,8 +307,7 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
         crate::watch::comment_editor(ui);
         return;
     }
-    if let Modal::Input(_, Action::Run(method @ ("live.sendDanmaku" | "danmaku.send"), _)) =
-        dialog
+    if let Modal::Input(_, Action::Run(method @ ("live.sendDanmaku" | "danmaku.send"), _)) = dialog
     {
         let touch_inline = w <= crate::chrome::NARROW
             || ui.settings["coarsePointer"]
@@ -519,7 +519,15 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
     };
     let notes_h = ((safe.height() - 230. - status_h).clamp(84., 156.)).max(64.);
     let footer_h = 44.;
-    let height = (pad + 28. + 22. + 14. + notes_h + if has_status { 12. + status_h } else { 0. } + 16. + footer_h + pad)
+    let height = (pad
+        + 28.
+        + 22.
+        + 14.
+        + notes_h
+        + if has_status { 12. + status_h } else { 0. }
+        + 16.
+        + footer_h
+        + pad)
         .min((safe.height() - 24.).max(220.));
     let x = safe.center_x() - width * 0.5;
     let y = safe.center_y() - height * 0.5;
@@ -535,7 +543,10 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
         format!("发现新版本 v{}", m.version)
     };
     let meta = if dialog.can_install {
-        format!("安装包 {} · ARM64", crate::updater::format_bytes(m.apk_size))
+        format!(
+            "安装包 {} · ARM64",
+            crate::updater::format_bytes(m.apk_size)
+        )
     } else {
         format!(
             "安装包 {} · 前往浏览器下载",
@@ -554,11 +565,21 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
     } else {
         m.notes.as_str()
     };
-    let avail_notes_h = (y + height - pad - footer_h - 16. - if has_status { 12. + status_h } else { 0. } - top)
-        .max(48.);
+    let avail_notes_h =
+        (y + height - pad - footer_h - 16. - if has_status { 12. + status_h } else { 0. } - top)
+            .max(48.);
     ui.rect(x + pad, top, inner, avail_notes_h, 12., p.soft);
     ui.scroll("update.notes", x + pad, top, inner, avail_notes_h, |ui| {
-        let th = ui.text(notes_text, 12., 10., (inner - 24.).max(1.), 13., false, p.ink, 0);
+        let th = ui.text(
+            notes_text,
+            12.,
+            10.,
+            (inner - 24.).max(1.),
+            13.,
+            false,
+            p.ink,
+            0,
+        );
         th + 20.
     });
     top += avail_notes_h;
@@ -631,9 +652,11 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
         update::UpdateStage::Downloading { .. } | update::UpdateStage::Installing { .. } => None,
         update::UpdateStage::ReadyToInstall { .. } => Some("继续安装"),
         update::UpdateStage::Failed { .. } => Some("重试"),
-        update::UpdateStage::Available => {
-            Some(if dialog.can_install { "立即更新" } else { "前往下载" })
-        }
+        update::UpdateStage::Available => Some(if dialog.can_install {
+            "立即更新"
+        } else {
+            "前往下载"
+        }),
     };
     let cancel_label = if dialog.can_install || dialog.is_busy() {
         "取消"
@@ -1036,13 +1059,13 @@ impl App {
             }),
         );
         let backing_index = if drawer {
-            self.stack
-                .iter()
+            self.retained_pages
+                .values()
                 .rposition(|screen| !social_ui::is_drawer(&screen.route))
         } else {
             None
         };
-        let backing = backing_index.and_then(|idx| self.stack.get(idx));
+        let backing = backing_index.and_then(|idx| self.retained_pages.values().nth(idx));
         let current = backing.unwrap_or(&self.screen);
         if current.route.name == "settings" {
             settings["installedMbx"] = Value::Array(
@@ -1085,7 +1108,7 @@ impl App {
                     "safeRight": sr,
                     "desktopMini": self.pip,
                     "pipSupported": self.platform.supports_pip() && !self.player.status.live,
-                    "activePluginCount": self.player.active_nodes().len(),
+                    "activePluginCount": self.extensions.active_nodes().len(),
                     "reducedMotion": self.reduced
                 }),
             );
@@ -1105,7 +1128,7 @@ impl App {
             ) {
                 let meta = &current.page.extra;
                 let names = self
-                    .player
+                    .extensions
                     .active_nodes()
                     .iter()
                     .map(|node| {
@@ -1124,7 +1147,7 @@ impl App {
                         "partId": meta["partId"],
                         "videoId": meta["videoId"],
                         "audioScenes": self.media.scenes,
-                        "activeNodes": self.player.active_nodes(),
+                        "activeNodes": self.extensions.active_nodes(),
                         "streamInfo": self.player.status.stream_info,
                         "activePluginNames": names,
                         "pluginsBypassed": !self.media.bypassed.is_empty(),
@@ -1256,6 +1279,7 @@ impl App {
             }
             self.images.retain_for_remount(engine, scene);
             scene.clear(engine)?;
+            scene.view_generation = self.generation;
             self.search_bg_node = None;
             self.outgoing_node = None;
             self.pending_search_soften = None;
@@ -1316,8 +1340,20 @@ impl App {
             };
             let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
             // Fullscreen has no watch body. Avoid cloning the page and
-            // building queue and track DTOs that screen() will never read.
-            if !full && layout.view == "watch" {
+            // building queue and track DTOs for invisible content.
+            let plan:Composition=ui.scene.script.program().composition(&json!({
+                "route":route.name,"params":{"roomId":route.params["roomId"],"extension":route.params["extension"],
+                    "section":route.params["section"],"tab":route.params["tab"],"pick":route.params["pick"],
+                    "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
+                "w":w,"snapshot":{
+                    "empty":page.blocks.is_empty(),
+                    "hasGrid":page.blocks.iter().any(|b|matches!(b,Block::Grid(cards) if !cards.is_empty())),
+                    "next":page.next.is_some(),"pending":ui.loading,
+                    "authenticated":ui.auth["status"]=="authenticated",
+                    "userId":writes::decimal(&ui.auth["user"]["id"])
+                }
+            }))?;
+            if !full && plan.surface == Surface::Stage {
                 let page = page.to_mut();
                 page.extra["queue"] = self.queue.extra();
                 if in_stage {
@@ -1325,7 +1361,7 @@ impl App {
                 }
             } else if route.name == "plugin" {
                 let page = page.to_mut();
-                page.extra["activeNodes"] = json!(self.player.active_nodes());
+                page.extra["activeNodes"] = json!(self.extensions.active_nodes());
                 page.extra["hasSource"] = playing.into();
             }
             if route.name == "settings" && page.extra["diagnostics"].is_object() {
@@ -1438,11 +1474,11 @@ impl App {
             } else if drawer && backing.is_none() {
                 None
             } else {
-                screen(
+                mount_content(
                     &mut ui,
                     &layout,
                     &page,
-                    top,
+                    &plan,
                     bottom + mini_h + reserve + sb,
                     if drawer { None } else { error },
                     in_stage,
@@ -1798,9 +1834,9 @@ impl App {
                 // drawer so forward drawer-to-drawer navigation (e.g.
                 // dynamic -> comments / image) keeps the parent visible.
                 let parent_start = backing_index.map_or(0, |i| i + 1);
-                let parent_drawers = &self.stack[parent_start..];
-                let has_parent_drawer = !parent_drawers.is_empty();
-                for (idx, ancestor) in parent_drawers.iter().enumerate() {
+                let parent_drawers = self.retained_pages.values().skip(parent_start);
+                let has_parent_drawer = parent_drawers.len() > 0;
+                for (idx, ancestor) in parent_drawers.enumerate() {
                     let saved_route = ui.route;
                     let saved_loading = ui.loading;
                     ui.route = &ancestor.route;
@@ -1906,7 +1942,6 @@ impl App {
                         &self.player.status,
                         &self.tracks.blocks(),
                         &self.queue.page(),
-                        &self.media.plugins,
                         if split {
                             [0., 0., w, h]
                         } else {
@@ -2249,7 +2284,7 @@ impl App {
                 .hover
                 .as_ref()
                 .filter(|_| !self.coarse && self.pointer.is_none())
-                .map(|t| t.node);
+                .map(|t| t.binding_id);
             let focus = self.focus.and_then(|i| self.scene.order.get(i).copied());
             crate::menu_ui::highlight(engine, &mut self.scene, items, p, hover, focus);
             true
@@ -2273,11 +2308,7 @@ impl App {
                 .focus
                 .and_then(|index| self.scene.order.get(index))
                 .and_then(|id| self.scene.actions.get(id));
-            let hover = self
-                .hover
-                .as_ref()
-                .filter(|h| self.scene.actions.contains_key(&h.node))
-                .map(|h| &h.action);
+            let hover = self.hover.as_ref().and_then(|h| self.scene.bound(h));
             let card = hover.filter(|_| {
                 !self.reduced && self.modal.is_none() && (!self.coarse || self.pointer.is_some())
             });
@@ -2351,14 +2382,12 @@ impl App {
         let hover_more = if !is_composite
             && let Some(t) = &self.hover
             && (!self.coarse || self.pointer.is_some())
-            && self.scene.actions.contains_key(&t.node)
-            && t.action != Action::None
             && !self.coarse
             && !matches!(
                 self.screen.route.name,
                 "history" | "favorites" | "downloads" | "later" | "messages"
             )
-            && matches!(t.action, Action::Menu(_))
+            && matches!(self.scene.bound(t), Some(Action::Menu(_)))
             && t.rect.width() <= 44.
             && t.rect.height() <= 44.
         {

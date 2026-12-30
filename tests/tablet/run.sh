@@ -11,6 +11,14 @@ restore_fixture() {
     adb shell "am force-stop $pkg; run-as $pkg sh -ec '
         test -f $hold/ready
         mkdir $done
+        if test -e $hold/plugins; then
+            if test -d no_backup/mbx3; then mv no_backup/mbx3 $done/; fi
+            if test -d cache/mbx; then mv cache/mbx $done/; fi
+            if test -d $hold/mbx3; then mv $hold/mbx3 no_backup/; fi
+            if test -d $hold/mbx; then mv $hold/mbx cache/; fi
+            rm -f files/import-040.mbx files/import-040.sha256
+            rm $hold/plugins
+        fi
         if test -d files/fixtures; then mv files/fixtures $done/; fi
         if test -d shared_prefs; then mv shared_prefs $done/; fi
         if test -d $hold/fixtures; then mv $hold/fixtures files/; fi
@@ -74,6 +82,22 @@ run_group() (
     adb shell -T "run-as $pkg tee files/fixtures/fixture-media.mp4 >/dev/null" < "$out/fixture-media.mp4"
     if [[ $name != fallback ]]; then
         adb shell -T "run-as $pkg tee files/fixtures/fixture-cover.jpg >/dev/null" < "$out/fixture-cover.jpg"
+    fi
+    if [[ -n ${LIM_TABLET_MBX_DIR:-} && ( $name == prism || $name == vocals ) ]]; then
+        local plugin=prism
+        [[ $name != vocals ]] || plugin=separation
+        local archive="$LIM_TABLET_MBX_DIR/$plugin.mbx"
+        test -s "$archive"
+        # Use only the debuggable import inbox. Do not consume any pre-existing request.
+        adb shell "run-as $pkg sh -ec '
+            mkdir -p no_backup cache
+            for request in files/import*.sha256 files/import-040.mbx; do test ! -e \$request; done
+            if test -d no_backup/mbx3; then mv no_backup/mbx3 $hold/; fi
+            if test -d cache/mbx; then mv cache/mbx $hold/; fi
+            touch $hold/plugins
+        '"
+        adb shell -T "run-as $pkg tee files/import-040.mbx >/dev/null" < "$archive"
+        sha256sum "$archive" | cut -d' ' -f1 | adb shell -T "run-as $pkg tee files/import-040.sha256 >/dev/null"
     fi
     case "$name" in
         accept) python3 -Bu "$here/accept.py" ;;

@@ -1,5 +1,6 @@
 //! Native search page. Dimensions follow SearchPageView, EditorialTabs and the
 //! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
+use crate::bindings::Program;
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, VisualSpec};
@@ -8,108 +9,175 @@ use miaobb_native_core::infrastructure::bilibili::{
 };
 use regex::Regex;
 use reqwest::Url;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use skia_safe::{Color, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect, TileMode};
+#[cfg(test)]
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 const GAP: f32 = 13.6;
-const TABS: &[(&str, &str)] = &[
-    ("video", "视频"),
-    ("bangumi", "番剧"),
-    ("ft", "影视"),
-    ("live", "直播"),
-    ("user", "UP 主"),
-];
 
-struct Filter {
-    rail: &'static str,
-    key: &'static str,
-    label: &'static str,
-    options: &'static [(&'static str, &'static str)],
+#[derive(Deserialize)]
+pub(crate) struct Controls {
+    pub(crate) active: String,
+    tabs: [Choice; 5],
+    rows: Vec<Filter>,
+    reset: Option<Value>,
+    open: bool,
+    keyword: Value,
+    repeat: Value,
+    unit: String,
+    busy: String,
+    empty: String,
 }
 
-const VIDEOS: &[Filter] = &[
-    Filter {
-        rail: "search.sort",
-        key: "order",
-        label: "排序",
-        options: &[
-            ("totalrank", "综合"),
-            ("click", "最多播放"),
-            ("pubdate", "最新发布"),
-            ("dm", "最多弹幕"),
-            ("stow", "最多收藏"),
-        ],
-    },
-    Filter {
-        rail: "search.duration",
-        key: "duration",
-        label: "时长",
-        options: &[
-            ("0", "全部"),
-            ("1", "10分钟内"),
-            ("2", "10-30分钟"),
-            ("3", "30-60分钟"),
-            ("4", "60分钟以上"),
-        ],
-    },
-    Filter {
-        rail: "search.pubtime",
-        key: "pubtimeRange",
-        label: "时间",
-        options: &[
-            ("all", "全部时间"),
-            ("1d", "一天内"),
-            ("7d", "一周内"),
-            ("180d", "半年内"),
-        ],
-    },
-    Filter {
-        rail: "search.tid",
-        key: "tid",
-        label: "分区",
-        options: &[
-            ("0", "全部"),
-            ("1", "动画"),
-            ("4", "游戏"),
-            ("36", "知识"),
-            ("188", "科技"),
-            ("3", "音乐"),
-            ("160", "生活"),
-            ("211", "美食"),
-            ("181", "影视"),
-            ("177", "纪录片"),
-            ("119", "鬼畜"),
-            ("129", "舞蹈"),
-            ("234", "运动"),
-            ("223", "汽车"),
-        ],
-    },
-];
+#[derive(Deserialize)]
+struct Filter {
+    rail: RailKey,
+    label: String,
+    options: Vec<Choice>,
+}
 
-const USERS: &[Filter] = &[
-    Filter {
-        rail: "search.userOrder",
-        key: "order",
-        label: "排序",
-        options: &[
-            ("default", "默认排序"),
-            ("fans", "粉丝数最多"),
-            ("level", "等级最高"),
-        ],
-    },
-    Filter {
-        rail: "search.userType",
-        key: "userType",
-        label: "身份",
-        options: &[
-            ("0", "全部"),
-            ("1", "UP 主"),
-            ("2", "普通用户"),
-            ("3", "认证用户"),
-        ],
-    },
-];
+// LIM retains lane keys across page replacements. Only bind known static
+// keys. Do not intern strings supplied by a script for the lifetime of the app.
+struct RailKey(&'static str);
+impl<'de> Deserialize<'de> for RailKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        [
+            "search.sort",
+            "search.duration",
+            "search.pubtime",
+            "search.tid",
+            "search.userOrder",
+            "search.userType",
+        ]
+        .into_iter()
+        .find(|&id| id == key)
+        .map(Self)
+        .ok_or_else(|| serde::de::Error::custom("未知筛选栏"))
+    }
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    label: String,
+    active: bool,
+    params: Value,
+    visible: Option<bool>,
+}
+
+pub(crate) fn bind_query(params: &Value, query: &str) -> Action {
+    let mut params = params.clone();
+    params["query"] = json!(query.trim());
+    Action::Replace(Route::new("search", params))
+}
+
+impl Choice {
+    fn button(&self, query: &str) -> Button {
+        Button::new(&self.label, bind_query(&self.params, query)).active(self.active)
+    }
+}
+
+impl Controls {
+    pub(crate) fn append_controls(&self, page: &mut Page, query: &str) {
+        page.blocks.push(Block::Buttons(
+            self.tabs.iter().map(|t| t.button(query)).collect(),
+        ));
+        for row in &self.rows {
+            page.blocks.push(Block::Buttons(
+                row.options.iter().map(|o| o.button(query)).collect(),
+            ));
+        }
+        if let Some(params) = &self.reset {
+            page.blocks.push(Block::Buttons(vec![Button::new(
+                "重置筛选",
+                bind_query(params, query),
+            )]));
+        }
+    }
+
+    fn keyword(&self, route: &Route, term: &str) -> Action {
+        match term_state(route, term) {
+            Term::Empty => Action::None,
+            Term::Same => bind_query(&self.repeat, term),
+            Term::New => bind_query(&self.keyword, term),
+        }
+    }
+
+    fn reset(&self, query: &str) -> Action {
+        self.reset
+            .as_ref()
+            .map_or(Action::None, |p| bind_query(p, query))
+    }
+
+    fn status(&self, total: u64, loading: bool) -> String {
+        if loading {
+            self.busy.clone()
+        } else if total > 0 {
+            format!("{total} {}", self.unit)
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub(crate) fn search_projection(p: &Value) -> Value {
+    let mut params = json!({});
+    for key in ["tab", "order", "_videoOrder", "_userOrder", "pubtimeRange"] {
+        let raw = if key == "pubtimeRange" {
+            p.get(key).unwrap_or(&p["pubtime_range"])
+        } else {
+            &p[key]
+        };
+        let value = crate::catalog::token(raw);
+        if !value.is_empty() {
+            params[key] = json!(value);
+        }
+    }
+    for key in ["duration", "tid", "userType"] {
+        let raw = if key == "userType" {
+            p.get(key).unwrap_or(&p["user_type"])
+        } else {
+            &p[key]
+        };
+        if !raw.is_null()
+            && let Ok(n) = u32::try_from(number(raw))
+        {
+            params[key] = json!(n);
+        }
+    }
+    if p["filterOpen"] == true {
+        params["filterOpen"] = json!(true);
+    }
+    params
+}
+
+pub(crate) type ControlCache = crate::catalog::DiscoveryCache<Controls>;
+
+fn control_input(params: &Value) -> Value {
+    json!({"type":"controls","params":search_projection(params)})
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Term {
+    Empty,
+    Same,
+    New,
+}
+
+fn term_state(route: &Route, term: &str) -> Term {
+    let term = term.trim();
+    if term.is_empty() {
+        Term::Empty
+    } else if term == s(&route.params["query"]) {
+        Term::Same
+    } else {
+        Term::New
+    }
+}
 
 fn s(value: &Value) -> &str {
     value.as_str().unwrap_or_default().trim()
@@ -124,118 +192,6 @@ fn number(value: &Value) -> u64 {
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-
-fn tab(params: &Value) -> &'static str {
-    match s(&params["tab"]) {
-        "user" | "users" => "user",
-        "bangumi" => "bangumi",
-        "ft" => "ft",
-        "live" => "live",
-        _ => "video",
-    }
-}
-
-fn filters(tab: &str) -> &'static [Filter] {
-    match tab {
-        "video" => VIDEOS,
-        "user" => USERS,
-        _ => &[],
-    }
-}
-
-impl Filter {
-    fn selected(&self, params: &Value) -> &'static str {
-        let value = &params[self.key];
-        self.options
-            .iter()
-            .find(|(id, _)| {
-                s(value) == *id || value.as_u64().is_some_and(|n| id.parse::<u64>() == Ok(n))
-            })
-            .unwrap_or(&self.options[0])
-            .0
-    }
-}
-
-// The host names both sort parameters "order". Retain the inactive tab's choice
-// separately so it never leaks into the active request. A new request has no cursor.
-fn search_params(route: &Route, query: &str, next_tab: &str) -> Value {
-    let p = &route.params;
-    let trimmed = query.trim();
-    let mut next = json!({"query":trimmed, "tab":next_tab, "literal":true});
-    for key in [
-        "duration",
-        "tid",
-        "pubtimeRange",
-        "userType",
-        "_userOrder",
-        "_videoOrder",
-    ] {
-        if !p[key].is_null() {
-            next[key] = p[key].clone();
-        }
-    }
-    if p["filterOpen"] == true {
-        next["filterOpen"] = json!(true);
-    }
-    if !trimmed.is_empty() {
-        let same_query = trimmed == s(&p["query"]);
-        next["_skipHistory"] = json!(same_query);
-    }
-    let order_key = |kind: &str| {
-        if kind == "user" {
-            "_userOrder"
-        } else {
-            "_videoOrder"
-        }
-    };
-    if matches!(tab(p), "video" | "user") {
-        let key = order_key(tab(p));
-        if let Some(order) = p["order"].as_str() {
-            next[key] = json!(order);
-        } else {
-            next.as_object_mut().unwrap().remove(key);
-        }
-    }
-    if !filters(next_tab).is_empty() {
-        let value = next.as_object_mut().unwrap().remove(order_key(next_tab));
-        if let Some(order) = value {
-            next["order"] = order;
-        }
-    }
-    next
-}
-
-fn keyword(route: &Route, query: &str, target_tab: &str) -> Action {
-    if query.trim().is_empty() {
-        return Action::None;
-    }
-    Action::Replace(Route::new(
-        "search",
-        search_params(route, query, target_tab),
-    ))
-}
-
-fn change_filter(route: &Route, query: &str, option: Option<(&Filter, &str)>) -> Action {
-    let active = tab(&route.params);
-    let mut params = search_params(route, query, active);
-    let map = params.as_object_mut().unwrap();
-    if let Some((filter, id)) = option {
-        if id == filter.options[0].0 {
-            map.remove(filter.key);
-        } else {
-            let value = id
-                .parse::<u64>()
-                .map(Value::from)
-                .unwrap_or_else(|_| json!(id));
-            map.insert(filter.key.to_owned(), value);
-        }
-    } else {
-        for filter in filters(active) {
-            map.remove(filter.key);
-        }
-    }
-    Action::Replace(Route::new("search", params))
 }
 
 // Direct links and bare IDs share the preview. Only URLs intercept Enter. The
@@ -426,20 +382,70 @@ pub(crate) fn is_jump(draft: &str) -> bool {
     jump(draft).is_some()
 }
 
-pub(crate) fn submit(route: &Route, draft: &str) -> Action {
+#[derive(Deserialize)]
+#[serde(tag = "source", rename_all = "camelCase")]
+enum Submission {
+    Jump,
+    Push,
+    Draft { params: Value },
+    Suggestion { params: Value },
+    None,
+}
+
+pub(crate) fn submit(program: &Program, route: &Route, draft: &str) -> anyhow::Result<Action> {
+    selection(program, route, draft, jump(draft), false)
+}
+
+pub(crate) fn palette_jump(program: &Program, input: &str) -> anyhow::Result<Option<Action>> {
+    let Some(candidate) = jump(input) else {
+        return Ok(None);
+    };
+    let action = selection(
+        program,
+        &Route::root("search"),
+        input,
+        Some(candidate),
+        true,
+    )?;
+    Ok((action != Action::None).then_some(action))
+}
+
+fn selection(
+    program: &Program,
+    route: &Route,
+    draft: &str,
+    candidate: Option<Jump>,
+    palette: bool,
+) -> anyhow::Result<Action> {
     let p = &route.params;
-    if let Some(preview) = jump(draft) {
-        if preview.direct {
-            return preview.action;
-        }
-    } else if let Some(i) = p["_activeSuggestion"].as_u64()
-        && let Some(item) = items(&p["_suggestions"])
-            .get(i as usize)
-            .and_then(Value::as_str)
-    {
-        return keyword(route, item, tab(p));
-    }
-    keyword(route, draft, tab(p))
+    let suggestion = p["_activeSuggestion"]
+        .as_u64()
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| items(&p["_suggestions"]).get(i))
+        .and_then(Value::as_str);
+    let input = json!({
+        "type":"submit", "palette":palette, "params":search_projection(p), "draft":term_state(route,draft),
+        "suggestion":suggestion.map(|term|term_state(route,term)),
+        "jump":candidate.as_ref().map(|c|if c.direct{"direct"}else{"bare"}),
+    });
+    let validated = || {
+        candidate
+            .ok_or_else(|| anyhow::anyhow!("无效的直达目标"))
+            .map(|jump| jump.action)
+    };
+    Ok(match program.discovery::<Submission>(&input)? {
+        Submission::None => Action::None,
+        Submission::Jump => validated()?,
+        Submission::Push => match validated()? {
+            Action::Replace(route) => Action::Go(route),
+            other => other,
+        },
+        Submission::Draft { params } => bind_query(&params, draft),
+        Submission::Suggestion { params } => bind_query(
+            &params,
+            suggestion.ok_or_else(|| anyhow::anyhow!("搜索建议已失效"))?,
+        ),
+    })
 }
 
 pub(crate) use crate::motion::transform;
@@ -571,12 +577,23 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let params = &route.params;
     let query = s(&params["query"]);
     let draft = ui.draft.trim();
-    let active = tab(params);
+    let view = match ui.scene.search_controls.get(
+        &ui.scene.script.program(),
+        control_input(params),
+        ui.loading,
+    ) {
+        Ok(view) => view,
+        Err(message) => {
+            ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
+            ui.hit(x, y, w, 52., Action::Refresh);
+            return 52.;
+        }
+    };
     let preview = jump(draft);
     let short = preview.as_ref().is_some_and(|p| p.kind == JumpKind::Short);
-    let link_page = params["literal"] != true && !query.is_empty()
-        && (page.blocks.iter().any(|b| matches!(b, Block::Buttons(buttons) if buttons.iter().any(|b| b.label == "按关键词搜索")))
-            || (ui.loading && short && draft == query));
+    let link_page = params["literal"] != true
+        && !query.is_empty()
+        && (page.extra["link"] == true || (ui.loading && short && draft == query));
     let idle = query.is_empty() || link_page;
     let field_w = w.min(640.);
     let field_x = x + (w - field_w) * 0.5;
@@ -647,18 +664,32 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 );
             }
             if idle {
-                if draft.is_empty() && preview.is_none() {
-                    bottom += discovery(ui, page, field_x, bottom, field_w);
+                if link_page && preview.is_none() && draft == query {
+                    // A classified route can have no editable-field preview,
+                    // e.g. a space link or an unsupported Bilibili URL.
+                    for block in &page.blocks {
+                        if matches!(block, Block::Row { .. } | Block::Buttons(_)) {
+                            bottom += ui.block(block, field_x, bottom, field_w);
+                        }
+                    }
+                } else if draft.is_empty() && preview.is_none() {
+                    bottom += discovery_inner(ui, page, field_x, bottom, field_w, Some(&view));
                 }
             } else {
                 bottom += 8.;
-                bottom += tabs(ui, query, active, x, bottom, w) + 12.;
+                bottom += tabs(ui, query, &view, x, bottom, w) + 12.;
                 crate::tabs::route_body(ui, "search", |ui| {
-                    bottom += results(ui, page, query, active, x, bottom, w);
+                    bottom += results(ui, page, query, &view, x, bottom, w);
                 });
             }
             if preview.is_none() && !draft.is_empty() && ui.editing {
-                bottom = bottom.max(suggestions(ui, field_x, field_y + field_h + 12., field_w));
+                bottom = bottom.max(suggestions(
+                    ui,
+                    &view,
+                    field_x,
+                    field_y + field_h + 12.,
+                    field_w,
+                ));
             }
         },
     );
@@ -717,15 +748,15 @@ fn line(ui: &mut Ui<'_>, label: &str, bounds: Rect, font: (f32, f32, i32), color
     run.width
 }
 
-struct Pill {
-    label: &'static str,
+struct Pill<'a> {
+    label: &'a str,
     selected: bool,
     font: (f32, f32, i32),
     caption: Caption,
 }
 
-impl Pill {
-    fn new(ui: &Ui<'_>, label: &'static str, selected: bool, size: f32, leading: f32) -> Self {
+impl<'a> Pill<'a> {
+    fn new(ui: &Ui<'_>, label: &'a str, selected: bool, size: f32, leading: f32) -> Self {
         let font = (size, leading, if selected { 600 } else { 500 });
         let color = if selected { ui.p.ink } else { ui.p.muted };
         Self {
@@ -748,29 +779,30 @@ impl Pill {
     }
 }
 
-fn tabs(ui: &mut Ui<'_>, query: &str, active: &str, x: f32, y: f32, w: f32) -> f32 {
-    let filter = !filters(active).is_empty();
+fn tabs(ui: &mut Ui<'_>, query: &str, view: &Controls, x: f32, y: f32, w: f32) -> f32 {
+    let filter = !view.rows.is_empty();
     let bw = if filter {
         if w < 320. { 48. } else { 62. }
     } else {
         0.
     };
-    const N: usize = TABS.len();
+    const N: usize = 5;
     let span = (w - bw).clamp(0., N as f32 * 80.);
     let slots = crate::components::row(Rect::from_xywh(x, y, span, 44.), [None; N]);
-    for (&(id, label), r) in TABS.iter().zip(slots) {
-        let selected = id == active;
+    for (choice, r) in view.tabs.iter().zip(slots) {
+        let selected = choice.active;
+        let label = &choice.label;
         let item = crate::tabs::TabItem::new(r, selected);
         item.label(ui, label, if w < 320. { 13. } else { 15. }, 10., 0.);
         if selected {
             crate::tabs::route_line(ui, "search", x, y + 36., w, [r.left - x + 4., 22.]);
         } else {
-            let action = keyword(ui.route, query, id);
+            let action = bind_query(&choice.params, query);
             item.hit(ui, || action);
         }
     }
     if filter {
-        let open = ui.route.params["filterOpen"] == true;
+        let open = view.open;
         let xx = x + w - bw;
         if w >= 320. {
             ui.icon("sliders", xx, y + 13., 16., ui.p.ink);
@@ -866,21 +898,17 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
     if w <= 0. {
         return;
     }
-    let selected = filter.selected(&ui.route.params);
     let mut entries = Vec::with_capacity(filter.options.len());
     let (mut total, mut active_left, mut active_width) = (0., 0., 0.);
     let min_w = if touch(ui) { 44. } else { 0. };
-    for &(id, label) in filter.options {
-        if filter.key == "userType" && id == "2" && selected != "2" {
-            continue;
-        }
-        let pill = Pill::new(ui, label, id == selected, 12.8, 1.5);
+    for option in filter.options.iter().filter(|o| o.visible != Some(false)) {
+        let pill = Pill::new(ui, &option.label, option.active, 12.8, 1.5);
         let width = (pill.caption.width + 24.).max(min_w);
         if pill.selected {
             active_left = total;
             active_width = width;
         }
-        entries.push((id, pill, total, width));
+        entries.push((option, pill, total, width));
         total += width + 4.;
     }
     total = (total - 4.).max(0.);
@@ -891,7 +919,7 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
         if active_width > 0. {
             let slot = ui.scene.tab_line.select(
                 ui.engine,
-                filter.rail,
+                filter.rail.0,
                 total,
                 [active_left, active_width],
                 ui.scene.reduced,
@@ -908,12 +936,12 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
                 slot,
             );
         }
-        for (id, pill, offset, width) in entries {
+        for (option, pill, offset, width) in entries {
             let left = x + offset;
             let rect = Rect::from_xywh(left, y, width, h);
             pill.draw_label(ui, rect);
             let item = crate::tabs::TabItem::new(rect, pill.selected);
-            let action = change_filter(ui.route, query, Some((filter, id)));
+            let action = bind_query(&option.params, query);
             item.hit(ui, || action);
         }
         total
@@ -923,8 +951,8 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
         return;
     }
     let desired = scroll_target(active_left, active_width, total, w);
-    let offset = ui.rail_offset(filter.rail, desired, total, w);
-    ui.hscroll(filter.rail, bounds.left, bounds.top, w, h, |ui| {
+    let offset = ui.rail_offset(filter.rail.0, desired, total, w);
+    ui.hscroll(filter.rail.0, bounds.left, bounds.top, w, h, |ui| {
         draw(ui, 0., 0.)
     });
     let left = offset > 1.;
@@ -949,14 +977,14 @@ fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
 fn filter_panel(
     ui: &mut Ui<'_>,
     query: &str,
-    active: &str,
+    view: &Controls,
     reset: bool,
     x: f32,
     y: f32,
     w: f32,
 ) -> f32 {
-    let rows = filters(active);
-    let user = active == "user";
+    let rows = &view.rows;
+    let user = view.active == "user";
     let mobile = ui.w <= 600.;
     let px = layout_px(if mobile { 11.2 } else { 13.6 }) + 1.;
     let py = layout_px(if mobile { 9.6 } else { 10.4 }) + 1.;
@@ -986,7 +1014,7 @@ fn filter_panel(
                 0.
             };
         let p = ui.p;
-        Caption::inline(ui, filter.label, (12.16, 1.5, 500), p.muted).align(
+        Caption::inline(ui, &filter.label, (12.16, 1.5, 500), p.muted).align(
             ui,
             Rect::from_xywh(x + px, top, 36., row_h),
             false,
@@ -1018,13 +1046,7 @@ fn filter_panel(
                 Rect::from_xywh(lx + reset_pad + reset_icon + gap, ty, text.width, reset_h),
                 false,
             );
-            ui.hit(
-                lx,
-                ty,
-                reset_w,
-                reset_h,
-                change_filter(ui.route, query, None),
-            );
+            ui.hit(lx, ty, reset_w, reset_h, view.reset(query));
         }
     }
     h
@@ -1166,7 +1188,7 @@ fn quick_jump(
     top + height - y
 }
 
-fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 {
     let route = ui.route;
     let values = items(&route.params["_suggestions"]);
     if values.is_empty() {
@@ -1213,13 +1235,7 @@ fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
             (13.76, 1.5, 400),
             p.ink,
         );
-        ui.hit(
-            x + 7.,
-            top,
-            w - 14.,
-            40.,
-            keyword(route, item, tab(&route.params)),
-        );
+        ui.hit(x + 7., top, w - 14., 40., view.keyword(route, item));
     }
     y + height
 }
@@ -1260,19 +1276,26 @@ pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
         Some(ui.scene.search_body_alpha),
         false,
         |ui| {
-            discovery_inner(ui, page, rect.left, rect.bottom, field_w, false);
+            discovery_inner(ui, page, rect.left, rect.bottom, field_w, None);
         },
     );
 }
 
-fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    discovery_inner(ui, page, x, y, w, true)
-}
-
-fn discovery_inner(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, interactive: bool) -> f32 {
+fn discovery_inner(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    view: Option<&Controls>,
+) -> f32 {
+    let interactive = view.is_some();
     let p = ui.p;
     let mobile = ui.w <= 600.;
     let mut bottom = y;
+    if interactive {
+        bottom += failures(ui, page, x, bottom, w);
+    }
     let history = items(&page.extra["history"]);
     if !history.is_empty() && ui.settings["showSearchHistory"] != false {
         bottom += 12.;
@@ -1300,20 +1323,14 @@ fn discovery_inner(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, interac
                 Action::Run("search.history.clear", json!({})),
             );
         }
-        if interactive {
+        if let Some(view) = view {
             ui.scroll("search-history", x, bottom + 40., w, h - 46., |ui| {
                 for (index, value) in history.iter().enumerate() {
                     let term = s(value);
                     let y = index as f32 * 48.;
                     ui.icon("history", 18., y + 16., 16., p.muted);
                     ui.text(term, 48., y + 11., w - 100., 15., false, p.ink, 1);
-                    ui.hit(
-                        4.,
-                        y,
-                        w - 52.,
-                        48.,
-                        keyword(ui.route, term, tab(&ui.route.params)),
-                    );
+                    ui.hit(4., y, w - 52., 48., view.keyword(ui.route, term));
                     ui.icon("close", w - 32., y + 17., 14., p.muted);
                     if !ui.pending {
                         ui.hit(
@@ -1377,14 +1394,8 @@ fn discovery_inner(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, interac
                 (13.44, 1.5, 400),
                 p.ink,
             );
-            if interactive {
-                ui.hit(
-                    left,
-                    top,
-                    col_w,
-                    42.,
-                    keyword(ui.route, term, tab(&ui.route.params)),
-                );
+            if let Some(view) = view {
+                ui.hit(left, top, col_w, 42., view.keyword(ui.route, term));
             }
         }
         bottom += panel_h;
@@ -1423,32 +1434,16 @@ fn spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
     }
 }
 
-fn status(active: &str, total: u64, loading: bool) -> String {
-    let (busy, unit) = match active {
-        "bangumi" => ("搜索番剧中…", "部番剧"),
-        "ft" => ("搜索影视中…", "部影视"),
-        "live" => ("搜索直播间中…", "个直播间"),
-        "user" => ("搜索 UP 主中…", "位 UP 主"),
-        _ => ("搜索中…", "个结果"),
-    };
-    if loading {
-        busy.to_owned()
-    } else if total > 0 {
-        format!("{total} {unit}")
-    } else {
-        String::new()
-    }
-}
-
-fn empty(ui: &mut Ui<'_>, active: &str, query: &str, reset: bool, x: f32, y: f32, w: f32) -> f32 {
-    let title = match active {
-        "bangumi" => "没有找到相关番剧",
-        "ft" => "没有找到相关影视",
-        "live" => "没有找到相关直播间",
-        "user" if reset => "当前筛选条件下没有找到相关 UP 主",
-        "user" => "没有找到相关 UP 主",
-        _ => "没有找到相关视频",
-    };
+fn empty(
+    ui: &mut Ui<'_>,
+    view: &Controls,
+    query: &str,
+    reset: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let title = &view.empty;
     let button_h = if touch(ui) { 44. } else { 36. };
     let message = Caption::new(ui, title, w - 32., (13.76, 1.5, 400), 1, ui.p.muted);
     let h = message.height + if reset { layout_px(GAP) + button_h } else { 0. };
@@ -1478,28 +1473,45 @@ fn empty(ui: &mut Ui<'_>, active: &str, query: &str, reset: bool, x: f32, y: f32
             if hover { p.strong } else { p.line },
         );
         label.align(ui, Rect::from_xywh(left, top, width, button_h), true);
-        ui.hit(
-            left,
-            top,
-            width,
-            button_h,
-            change_filter(ui.route, query, None),
-        );
+        ui.hit(left, top, width, button_h, view.reset(query));
     }
     224.
 }
 
-fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f32, w: f32) -> f32 {
+fn failures(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let mut height = 0.;
+    for block in &page.blocks {
+        if matches!(
+            block,
+            Block::Row {
+                action: Action::Refresh,
+                ..
+            }
+        ) {
+            height += ui.block(block, x, y + height, w);
+        }
+    }
+    height
+}
+
+fn results(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    query: &str,
+    view: &Controls,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let active = view.active.as_str();
     let gap = layout_px(GAP);
-    let rows = filters(active);
-    let reset = rows
-        .iter()
-        .any(|row| row.selected(&ui.route.params) != row.options[0].0);
+    let reset = view.reset.is_some();
     let mut top = y;
-    let filter_open = !rows.is_empty() && ui.route.params["filterOpen"] == true;
+    let filter_open = view.open;
     crate::components::disclosure(ui, "search.filters", filter_open, |ui| {
-        top += filter_panel(ui, query, active, reset, x, top, w) + gap;
+        top += filter_panel(ui, query, view, reset, x, top, w) + gap;
     });
+    top += failures(ui, page, x, top, w);
     let p = ui.p;
     let entries = (active != "video").then(|| result_items(page, active));
     let has_loaded = if active == "video" {
@@ -1512,7 +1524,7 @@ fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f
     // Render the status row consistently during loading and when results are
     // present so the result grid never jumps upward by 37.6 dp on load.
     if ui.loading || has_loaded {
-        let label = status(active, number(&page.extra["total"]), ui.loading);
+        let label = view.status(number(&page.extra["total"]), ui.loading);
         if !label.is_empty() {
             let inset = layout_px(3.2);
             line(
@@ -1570,7 +1582,7 @@ fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f
     // A fully blocked response can still have another page. Leave the sentinel
     // visible so it loads before we conclude that the search has no matches.
     if !has_results && !ui.loading && page.next.is_none() {
-        top += empty(ui, active, query, reset, x, top, w);
+        top += empty(ui, view, query, reset, x, top, w);
     } else if page.next.is_some() {
         if ui.loading && has_results {
             top += gap;
@@ -2461,6 +2473,70 @@ fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn controls(route: &Route) -> Rc<Controls> {
+        ControlCache::default()
+            .get(
+                &crate::script::Script::new().unwrap().program(),
+                control_input(&route.params),
+                false,
+            )
+            .unwrap()
+    }
+
+    fn submit(route: &Route, text: &str) -> Action {
+        super::submit(
+            &crate::script::Script::new().unwrap().program(),
+            route,
+            text,
+        )
+        .unwrap()
+    }
+
+    fn click(route: &Route, label: &str) -> Action {
+        let view = controls(route);
+        let query = s(&route.params["query"]);
+        let mut page = Page::default();
+        view.append_controls(&mut page, query);
+        page.blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Buttons(buttons) => buttons
+                    .iter()
+                    .find(|b| b.label == label)
+                    .map(|b| b.action.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    #[test]
+    fn projection_keeps_opaque_inputs_native_and_controls_stable() {
+        let params = json!({"tab":"users","query":"秘密","cursor":"opaque","_suggestions":["词"],
+            "_search":{"url":"https://example.invalid/media"},"tid":u64::MAX,"order":"/private/key","mid":u64::MAX});
+        assert_eq!(search_projection(&params), json!({"tab":"users"}));
+        let mut cache = ControlCache::default();
+        let program = crate::script::Script::new().unwrap().program();
+        let first = cache.get(&program, control_input(&params), false).unwrap();
+        let second = cache
+            .get(
+                &program,
+                control_input(&json!({"tab":"users","query":"另一个词","page":2})),
+                true,
+            )
+            .unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(first.active, "user");
+        let Action::Go(r) = super::submit(
+            &program,
+            &Route::root("search"),
+            "https://live.bilibili.com/18446744073709551615?from=share",
+        )
+        .unwrap() else {
+            panic!("missing live target")
+        };
+        assert_eq!(r.params, json!({"roomId":u64::MAX}));
+    }
+
     fn replace(action: Action) -> Route {
         let Action::Replace(route) = action else {
             panic!("expected a search update")
@@ -2478,7 +2554,7 @@ mod tests {
                 "page":2, "cursor":"page-2", "_suggestions":["现场版"], "_activeSuggestion":0
             }),
         );
-        let user = replace(keyword(&video, "现场", "user"));
+        let user = replace(click(&video, "UP 主"));
         for key in [
             "order",
             "page",
@@ -2488,20 +2564,20 @@ mod tests {
         ] {
             assert!(user.params[key].is_null());
         }
-        let user = replace(change_filter(&user, "现场", Some((&USERS[0], "fans"))));
-        let user = replace(change_filter(&user, "现场", Some((&USERS[1], "3"))));
+        let user = replace(click(&user, "粉丝数最多"));
+        let user = replace(click(&user, "认证用户"));
         assert_eq!(user.params["userType"], 3);
-        let video = replace(keyword(&user, "现场", "video"));
+        let video = replace(click(&user, "视频"));
         assert_eq!(video.params["order"], "click");
         assert_eq!(video.params["tid"], 3);
-        let reset = replace(change_filter(&video, "现场", None));
+        let reset = replace(click(&video, "重置筛选"));
         for key in ["order", "tid", "duration", "pubtimeRange"] {
             assert!(reset.params[key].is_null());
         }
-        let user = replace(keyword(&reset, "现场", "user"));
+        let user = replace(click(&reset, "UP 主"));
         assert_eq!(user.params["order"], "fans");
         assert_eq!(user.params["userType"], 3);
-        let reset = replace(change_filter(&user, "现场", None));
+        let reset = replace(click(&user, "重置筛选"));
         assert!(reset.params["order"].is_null() && reset.params["userType"].is_null());
     }
 
@@ -2644,6 +2720,9 @@ mod tests {
     fn metadata_matches_web_card_labels() {
         assert_eq!(count(&json!(20_000)), "2.0万");
         assert_eq!(count(&json!(125_000_000)), "1.3亿");
+        let status = |tab: &str, total, loading| {
+            controls(&Route::new("search", json!({"tab":tab}))).status(total, loading)
+        };
         assert_eq!(status("user", 12, false), "12 位 UP 主");
         assert_eq!(status("ft", 0, true), "搜索影视中…");
         assert_eq!(status("live", 0, false), "");
@@ -2660,18 +2739,18 @@ mod tests {
             "search",
             json!({"query":"现场", "tab":"video", "filterOpen":true}),
         );
-        let filtered = replace(change_filter(&route, "现场", Some((&VIDEOS[0], "click"))));
+        let filtered = replace(click(&route, "最多播放"));
         assert_eq!(filtered.params["filterOpen"], true);
         assert_eq!(filtered.params["order"], "click");
         assert_eq!(filtered.params["_skipHistory"], true);
-        let switched = replace(keyword(&filtered, "现场", "user"));
+        let switched = replace(click(&filtered, "UP 主"));
         assert_eq!(switched.params["filterOpen"], true);
         assert_eq!(switched.params["_skipHistory"], true);
-        let fresh = replace(keyword(&filtered, "新关键词", "video"));
+        let fresh = replace(submit(&filtered, "新关键词"));
         assert_eq!(fresh.params["filterOpen"], true);
         assert_eq!(fresh.params["_skipHistory"], false);
         let closed = Route::new("search", json!({"query":"现场", "tab":"video"}));
-        let unchanged = replace(change_filter(&closed, "现场", Some((&VIDEOS[1], "2"))));
+        let unchanged = replace(click(&closed, "10-30分钟"));
         assert!(unchanged.params["filterOpen"].is_null());
     }
 

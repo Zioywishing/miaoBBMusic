@@ -22,9 +22,9 @@ mv "$work/native/arm64-v8a" "$arm"
 "$tools/llvm-strip" --strip-unneeded "$arm/libplugin.so"
 test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mbx_query
 bun build ./panel.ts --target=browser --format=iife --minify --outfile "$work/panel.js"
-python3 -IB - "$work" "$dest" <<'PY'
-import hashlib, json, os, pathlib, sys, zipfile
-work, dest = map(pathlib.Path, sys.argv[1:])
+python3 -IB - "$work" <<'PY'
+import hashlib, json, os, pathlib, sys
+work = pathlib.Path(sys.argv[1])
 manifest = json.loads(pathlib.Path('plugin.json').read_text())
 manifest.update(id='dev.miaobili.separation', version='2.1.0', name='人声分离',
                 native={'abi':2, 'preload':['libc++_shared.so','libMNN.so','libMNNConvertDeps.so'],
@@ -47,10 +47,5 @@ manifest['description'] = '选择模型后下载或导入一次，即可离线�
 files = sorted(p for p in work.rglob('*') if p.is_file())
 if any(p.suffix in ('.onnx', '.mnn', '.f32', '.f64') for p in files):
     raise SystemExit('Model weights and reference tensors must stay outside the release MBX.')
-with zipfile.ZipFile(work/'pending.zip','w') as z:
-    for p in files:
-        z.writestr(zipfile.ZipInfo(p.relative_to(work).as_posix()), p.read_bytes(),
-                   compress_type=zipfile.ZIP_DEFLATED, compresslevel=5)
-os.replace(work/'pending.zip', dest)
-print(hashlib.sha256(dest.read_bytes()).hexdigest(), dest, dest.stat().st_size)
 PY
+READELF="$tools/llvm-readelf" python3 -B "$sdk/pack.py" "$work" "$dest"

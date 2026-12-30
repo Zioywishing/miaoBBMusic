@@ -7,11 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::VecDeque,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use miaobb_native_host::NativeHost;
 use serde_json::{Value, json};
@@ -233,6 +229,7 @@ struct ClockAnchor {
 }
 
 pub struct Playback {
+    startup: crate::media::Startup,
     pub status: Status,
     epoch: u64,
     commands: Vec<PlatformCommand>,
@@ -240,14 +237,14 @@ pub struct Playback {
     anchor: Option<ClockAnchor>,
     trace_frames: bool,
     wake: WakeupHub,
-    nodes: Vec<Value>,
     listen_only: bool,
     flac_retry: bool,
+    host: Arc<NativeHost>,
     resolver: gateway::Resolver,
     pending: Option<gateway::Pending>,
     payload: Value,
     source: Option<gateway::Source>,
-    pending_cloud_resume: Option<crate::catalog::CloudResumeResolved>,
+    pending_cloud_resume: Option<crate::media::CloudResumeResolved>,
     user_seeked: bool,
     failed_lines: usize,
     network_retries: u8,
@@ -256,6 +253,7 @@ pub struct Playback {
 impl Playback {
     pub fn new(host: Arc<NativeHost>, runtime: Handle) -> Self {
         Self {
+            startup: crate::media::Startup::default(),
             status: Status::default(),
             epoch: 0,
             commands: Vec::new(),
@@ -263,9 +261,9 @@ impl Playback {
             anchor: None,
             trace_frames: false,
             wake: WakeupHub::new(),
-            nodes: Vec::new(),
             listen_only: false,
             flac_retry: false,
+            host: host.clone(),
             resolver: gateway::Resolver::new(host, runtime),
             pending: None,
             payload: Value::Null,
@@ -277,7 +275,16 @@ impl Playback {
         }
     }
 
-    pub fn take_cloud_resume(&mut self) -> Option<crate::catalog::CloudResumeResolved> {
+    pub(crate) fn set_startup(
+        &mut self,
+        program: crate::bindings::Program,
+        settings: &Value,
+        auth: &Value,
+    ) {
+        self.startup.set(program, settings, auth);
+    }
+
+    pub fn take_cloud_resume(&mut self) -> Option<crate::media::CloudResumeResolved> {
         self.pending_cloud_resume.take()
     }
 
@@ -299,14 +306,6 @@ impl Playback {
 
     pub fn play_live(&mut self, payload: Value) {
         self.start(payload, true);
-    }
-
-    pub fn sync_effects(&mut self, items: &[Value]) {
-        self.nodes = crate::plugin_support::active(items);
-    }
-
-    pub fn active_nodes(&self) -> &[Value] {
-        &self.nodes
     }
 
     pub fn set_audio_only(&mut self, enabled: bool) -> Result<(), String> {
@@ -446,9 +445,21 @@ impl Playback {
         self.status.ended = false;
         self.status.stream_info = Value::Null;
         self.failed_lines = 0;
+        self.pending_cloud_resume = None;
+        let start = self.trace_frames.then(Instant::now);
+        let command = match self
+            .startup
+            .command(&self.host, self.payload.clone(), self.status.live)
+        {
+            Ok(command) => command,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         self.pending = Some(self.resolver.request(
-            self.payload.clone(),
-            self.status.live,
+            command,
+            start.map_or(0, |t| t.elapsed().as_nanos() as i64),
             self.trace_frames,
             self.wake.clone(),
         ));
@@ -519,7 +530,10 @@ impl Playback {
         self.user_seeked = true;
         self.payload["startMs"] = json!(target);
         self.status.position_ms = target;
-        if self.status.ended {
+        if self.pending.is_some() && self.payload["cloudResume"].is_object() {
+            self.payload.as_object_mut().unwrap().remove("cloudResume");
+            self.resolve();
+        } else if self.status.ended {
             self.status.paused = false;
             self.resolve();
         } else {
@@ -708,7 +722,7 @@ impl Playback {
             self.pending = None;
             match result {
                 Err(error) => self.fail(error),
-                Ok(source) => {
+                Ok(mut source) => {
                     if let Some(timing) = &source.startup {
                         self.commands.push(PlatformCommand::MediaTraceResolve {
                             queue: timing.queue_ns.max(0) as u64,
@@ -718,7 +732,7 @@ impl Playback {
                             poll: timing.sent.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                         });
                     }
-                    if let Some(cloud_resume) = source.cloud_resume.clone() {
+                    if let Some(cloud_resume) = source.cloud_resume.take() {
                         if let Some(obj) = self.payload.as_object_mut() {
                             obj.remove("cloudResume");
                         }
@@ -827,23 +841,19 @@ impl Drop for Playback {
 mod gateway {
     use crate::wakeup::WakeupHub;
     use miaobb_native_host::NativeHost;
-    use serde_json::{Value, json};
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
+    use serde_json::Value;
+    use std::{sync::Arc, time::Instant};
     use tokio::{
         runtime::Handle,
         sync::{mpsc, oneshot},
-        time::timeout,
     };
 
     pub(super) struct Resolver(mpsc::UnboundedSender<Request>);
     pub(super) type Pending = oneshot::Receiver<Result<Source, String>>;
 
     struct Request {
-        payload: Value,
-        live: bool,
+        command: crate::media::Command,
+        settings_ns: i64,
         queued: Option<Instant>,
         wake: WakeupHub,
         reply: oneshot::Sender<Result<Source, String>>,
@@ -862,10 +872,10 @@ mod gateway {
     pub(super) struct Source {
         pub info: Value,
         pub resume_ms: Option<u64>,
-        pub cloud_resume: Option<crate::catalog::CloudResumeResolved>,
+        pub cloud_resume: Option<crate::media::CloudResumeResolved>,
         pub startup: Option<Startup>,
         progress: mpsc::UnboundedSender<Progress>,
-        last: Option<(Instant, u64, bool)>,
+        clock: Option<crate::media::Checkpoints>,
     }
 
     struct Progress {
@@ -876,16 +886,12 @@ mod gateway {
 
     impl Source {
         pub(super) fn save(&mut self, position: u64, duration: u64, ended: bool, force: bool) {
-            if position == 0
-                || (!force && position <= 1000)
-                || self.last.is_some_and(|(at, pos, done)| {
-                    (pos == position && done == ended)
-                        || (!force && at.elapsed() < Duration::from_secs(15))
-                })
-            {
+            let Some(clock) = &mut self.clock else {
+                return;
+            };
+            if !clock.due(position, ended, force) {
                 return;
             }
-            self.last = Some((Instant::now(), position, ended));
             let _ = self.progress.send(Progress {
                 position,
                 duration,
@@ -909,16 +915,16 @@ mod gateway {
 
         pub(super) fn request(
             &self,
-            payload: Value,
-            live: bool,
+            command: crate::media::Command,
+            settings_ns: i64,
             trace_frames: bool,
             wake: WakeupHub,
         ) -> Pending {
             let (reply, receiver) = oneshot::channel();
             let _ = self.0.send(Request {
-                payload,
-                live,
-                queued: (!live && trace_frames).then(Instant::now),
+                queued: (!command.live && trace_frames).then(Instant::now),
+                command,
+                settings_ns,
                 wake,
                 reply,
             });
@@ -926,141 +932,49 @@ mod gateway {
         }
     }
 
-    fn preferences(payload: &mut Value, settings: &Value, unmetered: bool, live: bool) {
-        if live {
-            if payload["qn"].is_null() && settings["preferredLiveQuality"].as_u64().unwrap_or(0) > 0
-            {
-                payload["qn"] = settings["preferredLiveQuality"].clone();
-            }
-            return;
-        }
-        if payload["epId"].is_null()
-            && let Some(ep) = payload["videoId"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("ep"))
-                .and_then(|id| id.parse::<u64>().ok())
-                .filter(|id| *id > 0)
-        {
-            payload["epId"] = json!(ep);
-        }
-        if payload["quality"].is_null() || payload["quality"].as_u64() == Some(0) {
-            payload["quality"] = json!(miaobb_native_host::host::video_quality_for_settings(
-                settings, unmetered
-            ));
-        }
-        if payload["audioQuality"].is_null() {
-            let quality = match settings["preferredAudioQuality"].as_str() {
-                Some("flac") => 30251,
-                Some("high") => 30280,
-                Some("standard") => 30232,
-                _ => return,
-            };
-            payload["audioQuality"] = json!(quality);
-        }
-    }
-
-    async fn resume(host: &NativeHost, payload: &Value) -> Option<u64> {
-        let history = host.dispatch("history.list", json!({})).await.ok()?;
-        let item = history["items"].as_array()?.iter().find(|item| {
-            item["videoId"] == payload["videoId"] && item["partId"] == payload["partId"]
-        })?;
-        let position = item["positionMs"].as_u64()?;
-        (position < item["durationMs"].as_u64()?).then_some(position)
-    }
-
     async fn serve(host: &Arc<NativeHost>, request: Request) {
         let Request {
-            mut payload,
-            live,
+            command,
+            settings_ns,
             queued,
             wake,
             mut reply,
         } = request;
-        if reply.is_closed() {
-            return;
-        }
         let started = queued.map(|_| Instant::now());
-        let core = host
-            .dispatch("app.getCoreSnapshot", json!({}))
-            .await
-            .unwrap_or_default();
-        let settings = &core["settings"];
-        preferences(&mut payload, settings, host.is_unmetered(), live);
-        let restore = !live && payload["startMs"].is_null() && settings["resumePlayback"] == true;
-        let method = if live {
-            "live.playInfo"
-        } else {
-            "media.resolve"
+        let result = tokio::select! {
+            biased;
+            _ = reply.closed() => return,
+            result = command.resolve(host) => result,
         };
-        let resolving = started.map(|_| Instant::now());
-        let elapsed = |at: Option<Instant>| at.map_or(0, |t| t.elapsed().as_nanos() as i64);
-        let mut resolve_payload = payload.clone();
-        let stream = async {
-            let result: Option<(Result<Value, String>, Option<crate::catalog::CloudResumeResolved>)> =
-                if live {
-                    tokio::select! {
-                        biased;
-                        _ = reply.closed() => None,
-                        result = timeout(Duration::from_secs(45), host.dispatch(method, resolve_payload.clone())) => {
-                            let mapped = result
-                                .map_err(|_| "播放地址请求超时，请重试".to_owned())
-                                .and_then(|res| res.map_err(|e| e.to_string()));
-                            Some((mapped, None))
-                        }
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = reply.closed() => None,
-                        result = crate::catalog::resolve_media_with_cloud_resume(host, &mut resolve_payload) => Some(result),
-                    }
-                };
-            (result, elapsed(resolving), resolve_payload)
-        };
-        let history = async {
-            if !restore {
-                return (None, 0);
-            }
-            let reading = started.map(|_| Instant::now());
-            let position = resume(host, &payload).await;
-            (position, elapsed(reading))
-        };
-        let ((result, resolve_ns, resolved_payload), (resume_ms, history_ns)) =
-            tokio::join!(biased; stream, history);
-        let Some((result, cloud_resume)) = result else {
-            return;
-        };
-        payload = resolved_payload;
-        let info = match result {
-            Ok(info) => info,
+        let crate::media::Resolved {
+            source,
+            resume_ms,
+            cloud_resume,
+            progress: mut writer,
+            history_ns,
+            resolve_ns,
+        } = match result {
+            Ok(value) => value,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 wake.wake();
                 return;
             }
         };
-        let cloud = !live
-            && info["offline"] != true
-            && core["auth"]["status"] == "authenticated"
-            && settings["syncCloudHistory"] != false;
-        let release = release_request(&info, live);
         let (progress, mut updates) = mpsc::unbounded_channel();
         let _ = reply.send(Ok(Source {
-            info,
+            info: source.info.clone(),
             resume_ms,
             cloud_resume,
-            startup: queued
-                .zip(started)
-                .zip(resolving)
-                .map(|((queued, started), resolving)| Startup {
-                    queue_ns: (started - queued).as_nanos() as i64,
-                    settings_ns: (resolving - started).as_nanos() as i64,
-                    history_ns,
-                    resolve_ns,
-                    sent: Instant::now(),
-                }),
+            startup: queued.zip(started).map(|(queued, started)| Startup {
+                queue_ns: (started - queued).as_nanos() as i64,
+                settings_ns,
+                history_ns,
+                resolve_ns,
+                sent: Instant::now(),
+            }),
             progress,
-            last: None,
+            clock: writer.as_ref().map(|writer| writer.clock),
         }));
         wake.wake();
         while let Some(Progress {
@@ -1069,41 +983,10 @@ mod gateway {
             ended,
         }) = updates.recv().await
         {
-            payload["positionMs"] = json!(position);
-            payload["durationMs"] = json!(duration);
-            let _ = host.dispatch("history.upsert", payload.clone()).await;
-            if cloud
-                && let Some(cid) = payload["partId"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-            {
-                let host = host.clone();
-                let report = json!({"videoId":payload["videoId"], "aid":payload["aid"], "cid":cid,
-                    "playedTimeSec":position / 1000, "ended":ended});
-                tokio::spawn(async move {
-                    let _ = host.dispatch("history.reportProgress", report).await;
-                });
+            if let Some(writer) = &mut writer {
+                writer.save(host, position, duration, ended).await;
             }
         }
-        let _ = host.dispatch(release.0, release.1).await;
-    }
-
-    fn release_request(info: &Value, live: bool) -> (&'static str, Value) {
-        if !live {
-            return ("media.release", json!({ "sourceId": info["sourceId"] }));
-        }
-        let mut ids = Vec::new();
-        let lines = info["lines"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for entry in std::iter::once(info).chain(lines) {
-            if let Some(id) = entry["sourceId"].as_str().filter(|id| !id.is_empty())
-                && !ids.contains(&id)
-            {
-                ids.push(id);
-            }
-        }
-        ("live.releasePlay", json!({ "sourceIds": ids }))
+        drop(source);
     }
 }

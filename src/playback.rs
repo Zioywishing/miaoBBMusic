@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(test)]
+use crate::media::preferences;
+
 mod mpv;
 mod stream;
 #[cfg(test)]
@@ -89,7 +92,7 @@ struct Session {
     switch_line: Option<usize>,
     stopped: bool,
     dirty: bool,
-    cloud_resume: Option<crate::catalog::CloudResumeResolved>,
+    cloud_resume: Option<crate::media::CloudResumeResolved>,
     wake: crate::wakeup::WakeupHub,
     waiter: Arc<mpv::Waiter>,
     #[cfg(test)]
@@ -120,16 +123,16 @@ impl Default for Session {
 type Shared = Arc<Mutex<Session>>;
 
 pub struct Playback {
+    startup: crate::media::Startup,
     host: Arc<NativeHost>,
     runtime: Handle,
     wake: crate::wakeup::WakeupHub,
     gate: Arc<tokio::sync::Mutex<()>>,
     cancel_resolve: Option<oneshot::Sender<()>>,
-    nodes: Vec<Value>,
     filters: Arc<str>,
     request: Option<Value>,
     active: Option<Shared>,
-    pending_cloud_resume: Option<crate::catalog::CloudResumeResolved>,
+    pending_cloud_resume: Option<crate::media::CloudResumeResolved>,
     pub status: Status,
     pub frame: Option<Frame>,
 }
@@ -137,12 +140,12 @@ pub struct Playback {
 impl Playback {
     pub fn new(host: Arc<NativeHost>, runtime: Handle) -> Self {
         Self {
+            startup: crate::media::Startup::default(),
             host,
             runtime,
             wake: crate::wakeup::WakeupHub::new(),
             gate: Arc::default(),
             cancel_resolve: None,
-            nodes: Vec::new(),
             filters: Arc::from(""),
             request: None,
             active: None,
@@ -152,7 +155,16 @@ impl Playback {
         }
     }
 
-    pub fn take_cloud_resume(&mut self) -> Option<crate::catalog::CloudResumeResolved> {
+    pub(crate) fn set_startup(
+        &mut self,
+        program: crate::bindings::Program,
+        settings: &Value,
+        auth: &Value,
+    ) {
+        self.startup.set(program, settings, auth);
+    }
+
+    pub fn take_cloud_resume(&mut self) -> Option<crate::media::CloudResumeResolved> {
         self.pending_cloud_resume.take()
     }
 
@@ -163,10 +175,8 @@ impl Playback {
         }
     }
 
-    /// Apply the same node and numeric parameter format as audioScenes.list.
-    /// Reject an unsupported chain before changing the current one.
+    /// The decoder retains only the compiled filter graph.
     pub fn sync_effects(&mut self, items: &[Value]) {
-        self.nodes = crate::plugin_support::active(items);
         let mut effects: Vec<_> = items
             .iter()
             .filter(|i| i["enabled"] == true && i["effect"].is_object())
@@ -193,10 +203,6 @@ impl Playback {
                 waiter.notify();
             }
         }
-    }
-
-    pub fn active_nodes(&self) -> &[Value] {
-        &self.nodes
     }
 
     /// Encode only the last decoded picture, without drawing the player UI.
@@ -297,7 +303,18 @@ impl Playback {
             video_ready: self.frame.is_some(),
             ..Status::default()
         };
+        self.pending_cloud_resume = None;
         self.request = payload.is_object().then(|| payload.clone());
+        let command = match self.startup.command(&self.host, payload, live) {
+            Ok(command) => command,
+            Err(error) => {
+                self.status.error = Some(error);
+                self.status.loading = false;
+                self.status.paused = true;
+                self.wake.wake();
+                return;
+            }
+        };
         let session = Arc::new(Mutex::new(Session {
             status: self.status.clone(),
             filters: self.filters.clone(),
@@ -320,7 +337,7 @@ impl Playback {
             if session.lock().unwrap().stopped {
                 return;
             }
-            if let Err(error) = run(host, payload, live, session.clone(), cancelled).await {
+            if let Err(error) = run(host, command, session.clone(), cancelled).await {
                 {
                     let mut state = session.lock().unwrap();
                     state.status.error = Some(error);
@@ -431,7 +448,15 @@ impl Playback {
             0 => position_ms,
             end => position_ms.min(end),
         };
-        if self.status.ended {
+        if let Some(req) = &mut self.request
+            && req["cloudResume"].is_object()
+        {
+            // A seek on the visible part supersedes an in-flight cross-part plan.
+            req.as_object_mut().unwrap().remove("cloudResume");
+            req["startMs"] = json!(target);
+            let req = req.clone();
+            self.start(req, false, self.status.paused, true);
+        } else if self.status.ended {
             if let Some(mut req) = self.request.clone() {
                 req["startMs"] = json!(target);
                 self.start(req, false, false, true);
@@ -555,134 +580,48 @@ impl Drop for Playback {
     }
 }
 
-fn preferences(req: &mut Value, settings: &Value, unmetered: bool, live: bool) {
-    if live {
-        if req["qn"].is_null()
-            && settings["preferredLiveQuality"]
-                .as_u64()
-                .is_some_and(|v| v > 0)
-        {
-            req["qn"] = settings["preferredLiveQuality"].clone();
-        }
-        return;
-    }
-    if req["epId"].is_null()
-        && let Some(ep) = req["videoId"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("ep"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&id| id > 0)
-    {
-        req["epId"] = json!(ep);
-    }
-    if req["quality"].is_null() || req["quality"].as_u64() == Some(0) {
-        req["quality"] = json!(miaobb_native_host::host::video_quality_for_settings(
-            settings, unmetered
-        ));
-    }
-    if req["audioQuality"].is_null() {
-        let quality = match settings["preferredAudioQuality"].as_str() {
-            Some("flac") => 30251,
-            Some("high") => 30280,
-            Some("standard") => 30232,
-            _ => return,
-        };
-        req["audioQuality"] = json!(quality);
-    }
-}
-
 async fn run(
     host: Arc<NativeHost>,
-    mut request: Value,
-    live: bool,
+    command: crate::media::Command,
     session: Shared,
     cancelled: oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    if !request.is_object() {
-        return Err("播放参数无效".into());
-    }
-    let core = host
-        .dispatch("app.getCoreSnapshot", json!({}))
-        .await
-        .unwrap_or_default();
-    let settings = &core["settings"];
-    preferences(&mut request, settings, host.is_unmetered(), live);
-    // An explicit zero comes from the detail screen's “从头播放” action.
-    if !live
-        && request["startMs"].is_null()
-        && settings["resumePlayback"] == true
-        && let Ok(history) = host.dispatch("history.list", json!({})).await
-        && let Some(item) = history["items"].as_array().and_then(|items| {
-            items.iter().find(|item| {
-                item["videoId"] == request["videoId"] && item["partId"] == request["partId"]
-            })
-        })
-        && let Some(pos) = item["positionMs"]
-            .as_u64()
-            .filter(|&p| p < item["durationMs"].as_u64().unwrap_or(0))
-    {
+    let live = command.live;
+    let crate::media::Resolved {
+        source,
+        cloud_resume,
+        resume_ms,
+        progress: mut writer,
+        ..
+    } = tokio::select! {
+        biased;
+        _ = cancelled => return Ok(()),
+        result = command.resolve(&host) => result?,
+    };
+    if let Some(position) = cloud_resume.as_ref().map(|cr| cr.start_ms).or(resume_ms) {
         let wake = {
             let mut state = session.lock().unwrap();
-            if state.seek.is_none() {
-                state.status.position_ms = pos;
-                state.dirty = true;
-                Some(state.wake.clone())
-            } else {
-                None
+            if state.stopped {
+                return Ok(());
             }
-        };
-        if let Some(wake) = wake {
-            wake.wake();
-        }
-    }
-    if session.lock().unwrap().stopped {
-        return Ok(());
-    }
-
-    let (resolve, release) = if live {
-        ("live.playInfo", "live.releasePlay")
-    } else {
-        ("media.resolve", "media.release")
-    };
-    let (source, cloud_resume) = if live {
-        let source = tokio::select! {
-            biased;
-            _ = cancelled => return Ok(()),
-            result = tokio::time::timeout(Duration::from_secs(45), host.dispatch(resolve, request.clone())) =>
-                result.map_err(|_| "获取播放地址超时，请重试")?.map_err(|e| e.to_string())?,
-        };
-        (source, None)
-    } else {
-        let (res, cloud_resume) = tokio::select! {
-            biased;
-            _ = cancelled => return Ok(()),
-            result = crate::catalog::resolve_media_with_cloud_resume(&host, &mut request) => result,
-        };
-        (res?, cloud_resume)
-    };
-    if let Some(cr) = cloud_resume {
-        let wake = {
-            let mut state = session.lock().unwrap();
             if state.seek.is_none() {
-                state.status.position_ms = cr.start_ms;
+                state.status.position_ms = position;
             }
-            state.cloud_resume = Some(cr);
+            state.cloud_resume = cloud_resume;
             state.dirty = true;
             state.wake.clone()
         };
         wake.wake();
     }
-    let release_payload = json!({"sourceId":source["sourceId"]});
     #[cfg(test)]
     {
-        session.lock().unwrap().source_id = source["sourceId"].as_str().map(str::to_owned);
+        session.lock().unwrap().source_id = source.info["sourceId"].as_str().map(str::to_owned);
     }
-    let cloud = !live
-        && source["offline"] != true
-        && core["auth"]["status"] == "authenticated"
-        && settings["syncCloudHistory"] != false;
     let (tx, mut progress) = mpsc::unbounded_channel();
-    let history = (!live).then_some(History { tx, last: None });
+    let history = writer.as_ref().map(move |writer| History {
+        tx,
+        clock: writer.clock,
+    });
 
     // Dropping a Tokio runtime cancels async tasks before waiting for
     // blocking workers. Stop a live stream even if its UI outlives the runtime.
@@ -698,37 +637,19 @@ async fn run(
         }
     }
     let _cancel = CancelWorker(session.clone());
-    // Once resolve succeeds, every exit (including cancellation, decoder
-    // errors and a panicking worker) passes through the release below.
-    let worker = tokio::task::spawn_blocking(move || play_source(&session, &source, live, history));
-    // Write local progress in order, without making rendering wait for SQLite
-    // or the cloud heartbeat. Drain the final checkpoint before re-opening.
+    // The worker owns the registration while decoding. Return it through
+    // JoinHandle so that even a runtime shutdown cannot release a live URL
+    // under the decoder, and normal handoff drains the last write first.
+    let worker = tokio::task::spawn_blocking(move || {
+        let result = play_source(&session, &source.info, live, history);
+        (result, source)
+    });
     while let Some((position, duration, ended)) = progress.recv().await {
-        request["positionMs"] = json!(position);
-        request["durationMs"] = json!(duration);
-        let _ = host.dispatch("history.upsert", request.clone()).await;
-        if cloud
-            && let Some(cid) = request["partId"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-        {
-            let host = host.clone();
-            let report = json!({
-                "videoId":request["videoId"], "aid":request["aid"], "cid":cid,
-                "playedTimeSec":position / 1000, "ended":ended,
-            });
-            tokio::spawn(async move {
-                let _ = host.dispatch("history.reportProgress", report).await;
-            });
+        if let Some(writer) = &mut writer {
+            writer.save(&host, position, duration, ended).await;
         }
     }
-    let result = worker.await;
-    if release_payload["sourceId"]
-        .as_str()
-        .is_some_and(|id| !id.is_empty())
-    {
-        let _ = host.dispatch(release, release_payload).await;
-    }
+    let result = worker.await.map(|(result, _lease)| result);
     result.map_err(|e| format!("播放器线程异常：{e}"))?
 }
 
@@ -853,8 +774,7 @@ fn decode(
             state.waiter.clone(),
         )
     };
-    let mut player =
-        mpv::Player::open_with_waiter(url, audio, &current, &filters, waiter.clone())?;
+    let mut player = mpv::Player::open_with_waiter(url, audio, &current, &filters, waiter.clone())?;
     let mut next_filter_update = Instant::now();
     let mut loaded = false;
     let mut has_audio = false;
@@ -1111,22 +1031,15 @@ fn decode(
 
 struct History {
     tx: mpsc::UnboundedSender<(u64, u64, bool)>,
-    last: Option<(Instant, u64)>,
+    clock: crate::media::Checkpoints,
 }
 
 impl History {
     fn save(&mut self, status: &Status, force: bool) {
         let position = status.position_ms;
-        if position == 0
-            || (!force && position <= 1000)
-            || self.last.is_some_and(|(time, pos)| {
-                (!force && time.elapsed() < Duration::from_secs(15))
-                    || (position == pos && !status.ended)
-            })
-        {
+        if !self.clock.due(position, status.ended, force) {
             return;
         }
-        self.last = Some((Instant::now(), position));
         let _ = self.tx.send((position, status.duration_ms, status.ended));
     }
 }

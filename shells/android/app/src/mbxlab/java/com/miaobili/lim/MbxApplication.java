@@ -189,16 +189,6 @@ public final class MbxApplication extends Application implements ExtensionCatalo
         return read(id, ref).describe(slot);
     }
 
-    // Compatibility with the original single-window lab adapter.
-    synchronized Bundle active() throws Exception {
-        for (String id : store().ids()) {
-            Slot slot = store().read(id);
-            Bundle b = read(id, slot.active).describe(slot);
-            if (b.entry.metadata.optBoolean("window")) return b;
-        }
-        return null;
-    }
-
     private String assetHash(String path) throws Exception {
         try (InputStream in = getAssets().open(path)) {
             StringBuilder hash = new StringBuilder();

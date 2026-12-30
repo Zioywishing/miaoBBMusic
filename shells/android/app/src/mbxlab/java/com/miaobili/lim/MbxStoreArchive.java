@@ -25,7 +25,7 @@ import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-/** MBX 2 wire format, also implemented by extensions/mbx/pack.py. No plugin code runs here. */
+/** MBX 3 wire format, also implemented by extensions/mbx/pack.py. No plugin code runs here. */
 final class MbxStoreArchive {
     static final long LIMIT = 256L << 20;
     static final String PROOF = "META-INF/MBX.SIG";

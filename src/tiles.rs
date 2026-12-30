@@ -1,6 +1,7 @@
 //! VideoTile, HomePageView and RankingPageView. All lengths are logical pixels
 //! (the web app's root em is 16). Media queries use the window width, while
 //! the auto-fill calculation uses the width left by the navigation shell.
+use crate::catalog::{FeedPlan, feed_input};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
@@ -835,63 +836,14 @@ pub fn placeholders_for(
     draw_placeholders(ui, x, y, layout, count, ranking_style) + layout.row_gap
 }
 
-// Only used before the catalog request resolves. Once loaded the catalog
-// supplies both the labels and the exact Replace actions in the first block.
-const HOME_TABS: &[(&str, &str)] = &[
-    ("rcmd", "推荐"),
-    ("popular", "热门"),
-    ("rank_anime", "动画"),
-    ("rank_game", "游戏"),
-    ("rank_knowledge", "知识"),
-    ("rank_tech", "科技"),
-    ("music", "音乐"),
-    ("rank_life", "生活"),
-];
-const RANK_TABS: &[(&str, &str)] = &[
-    ("popular", "全站热门"),
-    ("weekly", "每周必看"),
-    ("precious", "入站必刷"),
-    ("rank_all", "全站榜"),
-    ("rank_anime", "动画"),
-    ("rank_music", "音乐"),
-    ("rank_game", "游戏"),
-    ("rank_knowledge", "知识"),
-    ("rank_tech", "科技"),
-    ("rank_life", "生活"),
-    ("rank_food", "美食"),
-    ("rank_kichiku", "鬼畜"),
-    ("rank_cinephile", "影视"),
-    ("rank_doc", "纪录片"),
-];
+pub(crate) type FeedCache = crate::catalog::DiscoveryCache<FeedPlan>;
 
-fn tabs<'a>(page: &'a Page, route: &Route, settings: &Value, ranked: bool) -> Cow<'a, [Button]> {
+// The controls are also present during the initial placeholder pass.
+fn tabs<'a>(page: &'a Page, route: &Route, plan: &FeedPlan) -> Cow<'a, [Button]> {
     if let Some(Block::Buttons(buttons)) = page.blocks.first() {
-        return Cow::Borrowed(buttons.as_slice());
+        return Cow::Borrowed(buttons);
     }
-    let (options, key) = if ranked {
-        (RANK_TABS, "board")
-    } else {
-        (HOME_TABS, "category")
-    };
-    let mut selected = string(&route.params[key]);
-    if !ranked && selected.is_empty() {
-        selected = string(&settings["lastFeedCategory"]);
-    }
-    if !options.iter().any(|(id, _)| *id == selected) {
-        selected = options[0].0;
-    }
-    Cow::Owned(
-        options
-            .iter()
-            .map(|&(id, label)| {
-                Button::new(
-                    label,
-                    Action::Replace(Route::new(route.name, json!({(key):id}))),
-                )
-                .active(id == selected)
-            })
-            .collect(),
-    )
+    Cow::Owned(plan.buttons(route.name))
 }
 
 // Shared horizontal pill strip with 160 ms sliding active capsule and edge fades.
@@ -919,15 +871,19 @@ fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
     crate::tabs::pill_strip(ui, id, id, x, y, w, h, &entries, font);
 }
 
-fn home_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, gap: f32) -> f32 {
-    let show = page.extra["showHomeCategories"]
-        .as_bool()
-        .or_else(|| ui.settings["showHomeCategories"].as_bool())
-        .unwrap_or(false);
-    if !show {
-        return 0.0;
+fn home_header(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    plan: &FeedPlan,
+    x: f32,
+    y: f32,
+    w: f32,
+    gap: f32,
+) -> f32 {
+    if !plan.show {
+        return 0.;
     }
-    let categories = tabs(page, ui.route, ui.settings, false);
+    let categories = tabs(page, ui.route, plan);
     let height = if large_controls(ui) { 44.0 } else { 34.0 };
     let h = height + 2.0 * layout_px(2.4);
     tab_strip(
@@ -1005,53 +961,6 @@ fn summary(label: &str, count: usize) -> String {
         (true, _) => format!("共 {count} 个视频"),
         _ => format!("{label} · 共 {count} 个视频"),
     }
-}
-
-fn cached_weekly_choices(page: &Page, route: &Route) -> Option<(Vec<Button>, String)> {
-    let issues = page.extra["weeklyIssues"].as_array()?;
-    if issues.is_empty() {
-        return None;
-    }
-    let selected = route.params["weeklyNumber"]
-        .as_u64()
-        .or_else(|| string(&route.params["weeklyNumber"]).parse().ok())
-        .unwrap_or(0);
-    let mut active_name = string(&page.extra["weeklyName"]).to_owned();
-    let mut choices = Vec::with_capacity(issues.len());
-    for (i, item) in issues.iter().enumerate() {
-        let n = item["number"]
-            .as_u64()
-            .or_else(|| string(&item["number"]).parse().ok())
-            .unwrap_or(0);
-        let active = if selected == 0 { i == 0 } else { selected == n };
-        let subject = {
-            let s = string(&item["subject"]);
-            if s.is_empty() {
-                string(&item["name"])
-            } else {
-                s
-            }
-        };
-        let label = if subject.is_empty() {
-            format!("第 {n} 期")
-        } else {
-            format!("第 {n} 期 · {subject}")
-        };
-        if active && active_name.is_empty() {
-            active_name = string(&item["name"]).to_owned();
-        }
-        choices.push(
-            Button::new(
-                label,
-                Action::Replace(Route::new(
-                    "ranking",
-                    json!({"board":"weekly","weeklyNumber":n,"weeklyName":item["name"]}),
-                )),
-            )
-            .active(active),
-        );
-    }
-    Some((choices, active_name))
 }
 
 fn weekly_picker_height(viewport: f32) -> f32 {
@@ -1150,27 +1059,30 @@ fn weekly_picker(ui: &mut Ui<'_>, choices: &[Button], meta: &str, x: f32, y: f32
 fn ranking_header(
     ui: &mut Ui<'_>,
     page: &Page,
+    plan: &FeedPlan,
     count: usize,
     x: f32,
     y: f32,
     w: f32,
     gap: f32,
 ) -> f32 {
-    let boards = tabs(page, ui.route, ui.settings, true);
-    let reserve_play =
-        ui.settings["enablePlayQueue"] == true && (count > 0 || ui.loading || page.blocks.is_empty());
+    let boards = tabs(page, ui.route, plan);
+    let reserve_play = plan.queue && (count > 0 || ui.loading || page.blocks.is_empty());
     let top = ranking_bar(ui, &boards, reserve_play, count > 0, x, y, w) + gap;
     let x = x + layout_px(3.2);
     let w = (w - 2.0 * layout_px(3.2)).max(0.0);
-    let weekly = ui.route.params["board"] == "weekly";
-    let h = if weekly {
+    let h = if let Some(picker) = &plan.picker {
         if let Some(Block::Buttons(choices)) = page.blocks.get(1)
             && !choices.is_empty()
             && choices.iter().any(|b| b.active)
         {
             let span = weekly_span(string(&page.extra["weeklyName"]));
             weekly_picker(ui, choices, &summary(&span, count), x, y + top, w)
-        } else if let Some((choices, name)) = cached_weekly_choices(page, ui.route) {
+        } else if let Some(list) = page.extra["weeklyIssues"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+        {
+            let (choices, name) = picker.choices(list);
             let span = weekly_span(&name);
             weekly_picker(ui, &choices, &summary(&span, count), x, y + top, w)
         } else if ui.loading || page.blocks.is_empty() {
@@ -1178,7 +1090,7 @@ fn ranking_header(
         } else {
             let mut label = Label::new(
                 ui,
-                &summary("每周必看", count),
+                &summary(&picker.title, count),
                 &numeric_style(12.8, 1.5, 400, muted(ui)),
             );
             label.draw(ui, x, y + top, w, label.height);
@@ -1202,18 +1114,21 @@ fn ranking_header(
     top + h + gap
 }
 
-fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f32 {
+pub(crate) fn feed(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    x: f32,
+    y: f32,
+    w: f32,
+    style: &crate::bindings::view::Tiles,
+) -> f32 {
+    use crate::bindings::view::Contents;
+    let ranked = style.ranked;
     if w <= 0.0 {
         return 0.0;
     }
     let layout = Grid::new(ui.route.name, ui.w, w);
-    let gap = if ui.w <= MOBILE {
-        16.0
-    } else if ranked {
-        18.0
-    } else {
-        20.0
-    };
+    let gap = style.gap;
     // Pagination can append another block. Keep the same grid row and rank
     // sequence across page boundaries without copying the cards or images.
     let cards = page
@@ -1225,10 +1140,22 @@ fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f
         })
         .flatten();
     let count = cards.clone().count();
+    let plan = match ui.scene.feed_controls.get(
+        &ui.scene.script.program(),
+        feed_input(ui.route, ui.settings),
+        ui.loading,
+    ) {
+        Ok(plan) => plan,
+        Err(message) => {
+            ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
+            ui.hit(x, y, w, 52., Action::Refresh);
+            return 52.;
+        }
+    };
     let mut used = if ranked {
-        ranking_header(ui, page, count, x, y, w, gap)
+        ranking_header(ui, page, &plan, count, x, y, w, gap)
     } else {
-        home_header(ui, page, x, y, w, gap)
+        home_header(ui, page, &plan, x, y, w, gap)
     };
     let key = if ranked {
         "ranking.boards"
@@ -1241,18 +1168,18 @@ fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f
                 used += ui.block(block, x, y + used, w);
             }
         }
-        if count == 0 {
-            if ui.loading || page.blocks.is_empty() {
+        if style.content != Contents::Grid {
+            if style.content == Contents::Pending {
                 used += draw_placeholders(ui, x, y + used, layout, 8, ranked) + gap;
                 return;
             }
-            let (message, h) = if ranked {
-                ("该榜单暂无数据", 224.0)
-            } else {
-                ("当前暂无内容，下拉可刷新", 256.0)
-            };
+            if style.content == Contents::Next {
+                used += 1. + gap;
+                return;
+            }
+            let h = style.empty_height;
             ui.center(
-                message,
+                &plan.empty,
                 x + 16.0,
                 y + used,
                 (w - 32.0).max(0.0),
@@ -1267,10 +1194,10 @@ fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f
         used += draw_grid(ui, cards, x, y + used, layout) + gap;
         // The shell owns pagination and pull-to-refresh. The ranking page always
         // includes its 1px sentinel, while Home swaps it for the end label.
-        if ranked || page.next.is_some() {
+        if style.sentinel {
             used += 1.0 + gap;
         }
-        if page.next.is_none() {
+        if style.end {
             let top = y + used + 24.0;
             if ui.visible_band(top, 18.0) {
                 let mut label =
@@ -1283,30 +1210,16 @@ fn feed(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, ranked: bool) -> f
     used
 }
 
-pub fn home(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    feed(ui, page, x, y, w, false)
-}
-
-pub fn ranking(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    feed(ui, page, x, y, w, true)
-}
-
 pub fn skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     if w <= 0.0 {
-        return 0.0;
+        return 0.;
     }
-    match ui.route.name {
-        "home" => home(ui, &Page::default(), x, y, w),
-        "ranking" => ranking(ui, &Page::default(), x, y, w),
-        name => {
-            let count = if name == "search" && ui.route.params["tab"] != "live" {
-                6
-            } else {
-                8
-            };
-            placeholders_for(ui, x, y, w, count, false)
-        }
-    }
+    let count = if ui.route.params["tab"] == "live" {
+        8
+    } else {
+        6
+    };
+    placeholders_for(ui, x, y, w, count, false)
 }
 
 #[cfg(test)]
@@ -1365,10 +1278,26 @@ mod tests {
     fn category_selection_and_weekly_summary() {
         let page = Page::default();
         let settings = json!({"showHomeCategories":true,"lastFeedCategory":"music"});
-        let saved = tabs(&page, &Route::root("home"), &settings, false);
+        let script = crate::script::Script::new().unwrap();
+        let program = script.program();
+        let mut cache = FeedCache::default();
+        let home = Route::root("home");
+        let saved = cache
+            .get(&program, feed_input(&home, &settings), false)
+            .unwrap();
+        assert!(Rc::ptr_eq(
+            &saved,
+            &cache
+                .get(&program, feed_input(&home, &settings), false)
+                .unwrap()
+        ));
+        let saved = tabs(&page, &home, &saved);
         assert_eq!(saved.iter().find(|b| b.active).unwrap().label, "音乐");
         let route = Route::new("home", json!({"category":"popular"}));
-        let explicit = tabs(&page, &route, &settings, false);
+        let explicit = cache
+            .get(&program, feed_input(&route, &settings), false)
+            .unwrap();
+        let explicit = tabs(&page, &route, &explicit);
         assert_eq!(explicit.iter().find(|b| b.active).unwrap().label, "热门");
         let span = weekly_span("每周必看第 371 期 05.01-05.07");
         assert_eq!(summary(&span, 12), "05.01 - 05.07 · 共 12 个视频");

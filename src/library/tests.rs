@@ -2,6 +2,14 @@ use super::*;
 use miaobb_native_host::{HostConfig, NativeHost};
 use tempfile::TempDir;
 
+async fn load(host: &Host, route: &Route) -> Result<Page> {
+    super::load(host, route, &controller::fixture_controller()).await
+}
+
+async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
+    super::run(host, method, payload, &controller::fixture_controller()).await
+}
+
 async fn fixture() -> (TempDir, Host) {
     let dir = tempfile::tempdir().unwrap();
     let host = NativeHost::new(HostConfig {
@@ -268,7 +276,10 @@ async fn settings_and_quota_write_through_native_host() {
     execute(&host, button(&playback, "720P")).await;
     let settings = snapshot(&host).await.unwrap();
     assert_eq!(settings["settings"]["preferredVideoQualityWifi"], "720p");
-    assert_eq!(settings["settings"]["preferredVideoQualityCellular"], "720p");
+    assert_eq!(
+        settings["settings"]["preferredVideoQualityCellular"],
+        "720p"
+    );
     assert_eq!(settings["settings"]["enablePlayQueue"], false);
     assert_eq!(settings["settings"]["themeMode"], "dark");
     assert_eq!(settings["settings"]["followSystem"], false);
@@ -621,4 +632,79 @@ async fn cloud_default_folder_can_change_intro_and_privacy_only() {
     assert_eq!(folder["title"], default["title"]);
     assert_eq!(folder["intro"], "自定义简介");
     assert_eq!(folder["isPrivate"], !private);
+}
+
+#[tokio::test]
+async fn replacing_ticket_invalidates_pending_manual_poll_and_old_logout() {
+    let (_dir, host) = fixture().await;
+    let account = view(&host, "login", Value::Null).await;
+    let Action::Confirm(_, old_logout) = button(&account, "退出登录") else {
+        panic!("missing logout")
+    };
+    execute(&host, old_logout).await;
+    let waiting = view(&host, "login", Value::Null).await;
+    let Action::Run(method, data) = button(&waiting, "刷新状态") else {
+        panic!("missing poll")
+    };
+    run(&host, "auth.startQrLogin", json!({})).await.unwrap();
+    assert!(run(&host, method, data.clone()).await.is_err());
+    assert_eq!(snapshot(&host).await.unwrap()["auth"]["status"], "waiting");
+    account::set_deadlines(&host, false).await;
+    let signed = view(&host, "login", Value::Null).await;
+    assert_eq!(signed.extra["qrCompleted"], true);
+    let Action::Run(method, data) = old_logout.as_ref() else {
+        panic!("missing logout command")
+    };
+    assert!(run(&host, method, data.clone()).await.is_err());
+    assert_eq!(
+        snapshot(&host).await.unwrap()["auth"]["status"],
+        "authenticated"
+    );
+}
+
+#[tokio::test]
+async fn closed_owner_and_cancelled_requests_release_continuations() {
+    let closed = Controller::new(|_| false);
+    assert!(closed.decide::<Value>(json!({})).await.is_err());
+    let dropped = Controller::new(|_| true);
+    assert!(dropped.decide::<Value>(json!({})).await.is_err());
+    let (send, mut receive) = tokio::sync::mpsc::channel(1);
+    let controller = Controller::new(move |decision| send.try_send(decision).is_ok());
+    let task = tokio::spawn(async move {
+        controller
+            .owner::<()>(|_| panic!("cancelled owner must not enter the VM"))
+            .await
+    });
+    let decision = receive.recv().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    decision.resolve(&crate::script::Script::new().unwrap().program());
+}
+
+#[test]
+fn cursor_projection_preserves_native_types_and_skips_private_fields() {
+    let vm = crate::script::Script::new().unwrap().program();
+    let cursor =
+        json!({"max":u64::MAX,"viewAt":"9007199254740993","cursorBusiness":"live","hasMore":true});
+    let mut p = page("历史");
+    next_page(
+        &vm,
+        &mut p,
+        "history",
+        &json!({"tab":"cloud"}),
+        &cursor,
+        "cursor",
+    )
+    .unwrap();
+    let next = p.next.take().unwrap();
+    for key in ["max", "viewAt", "cursorBusiness"] {
+        assert_eq!(next.params[key], cursor[key]);
+    }
+    next_page(&vm, &mut p, "history", &next.params, &cursor, "cursor").unwrap();
+    assert!(p.next.is_none());
+    let route = json!({"folderId":u64::MAX,"path":"private","token":"secret","source":"hidden","max":u64::MAX});
+    assert_eq!(
+        controller::params(&route),
+        json!({"folderId":"18446744073709551615"})
+    );
 }

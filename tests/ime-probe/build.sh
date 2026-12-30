@@ -9,7 +9,7 @@ api="$sdk/platforms/android-35/android.jar"
 mkdir -p "$out"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-javac -encoding UTF-8 --release 17 -classpath "$api" -d "$tmp" ImeProbe.java
+javac -encoding UTF-8 --release 17 -classpath "$api" -d "$tmp" ImeProbe.java FixtureTransport.java
 "$bt/d8" --lib "$api" --min-api 26 --output "$tmp" "$tmp"/com/miaobili/lim/imeprobe/*.class
 "$bt/aapt2" link -I "$api" --manifest AndroidManifest.xml -o "$tmp/base.apk"
 (cd "$tmp" && zip -q base.apk classes.dex)

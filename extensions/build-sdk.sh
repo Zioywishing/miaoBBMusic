@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Source-only MBX 2 author kit, with the same LIM Signals distribution as the app.
+# Source-only MBX 3 author kit, with the same LIM Signals distribution as the app.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-out=$(realpath -m "${1:-$PWD/miaobili-mbx-sdk-2.0.0.tar.gz}")
+out=$(realpath -m "${1:-$PWD/miaobili-mbx-sdk-3.0.0.tar.gz}")
 mkdir -p "$(dirname -- "$out")"
 tar --exclude=node_modules --exclude='__pycache__' --exclude='*.apk' --exclude='*.jks' \
     --exclude='*.keystore' --exclude='*.pem' --exclude='*.mbx' --exclude='*.so' --exclude='*.dll' \

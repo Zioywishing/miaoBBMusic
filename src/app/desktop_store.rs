@@ -55,7 +55,7 @@ fn read_item(file: &Path, store: &Path) -> Result<Item> {
     );
     ensure!(main || service || effect, "插件缺少此平台可用的入口");
     let mut meta = json!({"id":m["id"],"version":m["version"],"revision":p.revision,"name":m["name"],
-        "api":2,"description":m["description"],"author":m["author"],"panel":base.join("panel.js").is_file(),
+        "api":mbx_runtime::API,"description":m["description"],"author":m["author"],"panel":base.join("panel.js").is_file(),
         "signed":p.signer.is_some(),"signer":p.signer,"controller":main||service,"native":has_native,"pcm":effect,"effect":m["effect"],"presets":m["presets"],
         "kind":if service {"service"}else if effect {"effect"}else{"controller"},"sizeBytes":file.metadata()?.len(),"tasks":[],
         "enabled":false,"connected":false,"stats":{},"values":[],"parameters":[]});
@@ -167,7 +167,7 @@ pub(crate) fn pick_desktop_file(save: Option<&str>) -> Result<Option<PathBuf>> {
 impl Store {
     pub(crate) fn open(dir: &Path) -> Self {
         let mut store = Self {
-            base: dir.join("mbx"),
+            base: dir.join("mbx3"),
             ..Self::default()
         };
         if let Err(error) = store.restore() {
@@ -419,12 +419,6 @@ impl Store {
                         next.meta["order"] = old.meta["order"].clone();
                         next.meta["previous"] = Self::saved(old);
                         next.meta["rollback"] = true.into();
-                    } else if let Some(values) = self
-                        .base
-                        .parent()
-                        .and_then(|root| crate::plugin_support::previous_settings(root, &next.meta))
-                    {
-                        initial = values;
                     }
                     for (idx, field) in next.meta["parameters"]
                         .clone()
@@ -524,26 +518,39 @@ impl Store {
         }
         Ok(
             json!({"items":self.entries.values().map(|e|&e.meta).collect::<Vec<_>>(),
-            "device":{"hostApi":2,"abis":[std::env::consts::ARCH],"features":FEATURES,"providers":["controller","mbx.service","audio.effect"]},
+            "device":{"hostApi":mbx_runtime::API,"abis":[std::env::consts::ARCH],"features":FEATURES,"providers":["controller","mbx.service","audio.effect"]},
             "preview":self.preview.as_ref().map(|i|&i.meta),"mbx":true,"complete":true,"scanned":true,"error":self.error}),
         )
     }
 }
 
 #[cfg(test)]
-pub(crate) fn effect_fixture(name: &str, configuration: Value, slots: Value, order: u64) -> Value {
+pub(crate) fn effect_fixture(name: &str, preset: Value, values: Value, order: u64) -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("extensions/examples/effects")
         .join(name);
     let mut meta: Value =
         serde_json::from_slice(&fs::read(root.join("plugin.json")).unwrap()).unwrap();
-    let values = crate::plugin_support::values(&meta, &configuration, &slots);
+    let defaults = meta["presets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["id"] == preset["preset"])
+        .map(|p| &p["values"])
+        .unwrap_or(&Value::Null);
     meta["values"] = Value::Array(
         meta["parameters"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|p| values[s(&p["id"])].clone())
+            .map(|p| {
+                let id = s(&p["id"]);
+                values[id]
+                    .as_f64()
+                    .or_else(|| defaults[id].as_f64())
+                    .map(|v| json!(v.clamp(0., 1.)))
+                    .unwrap_or_else(|| p["default"].clone())
+            })
             .collect(),
     );
     meta["order"] = order.into();
@@ -585,7 +592,17 @@ mod tests {
             db.command("enable", &target).unwrap();
         }
         let mut gain = db.entries["org.miaobb.gain"].meta.clone();
-        assert_eq!(gain["values"][0], 0.75);
+        assert_eq!(
+            gain["values"][0], 0.25,
+            "old physical values must not grant a binding"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("lim-audio.json")).unwrap(),
+            r#"{"org.miaobb.gain":{"gain":3.0}}"#
+        );
+        gain["values"] = json!({"gain":0.75});
+        db.command("setMany", &gain).unwrap();
+        assert_eq!(db.entries["org.miaobb.gain"].meta["values"][0], 0.75);
         gain["values"] = json!({"gain":0.5,"limiter":1});
         db.command("setMany", &gain).unwrap();
         let items = |store: &mut Store| {
@@ -658,6 +675,7 @@ mod tests {
             .find(|i| i["id"] == "dev.miaobili.meter")
             .unwrap();
         let mut c = Controllers::default();
+        c.set_device(&db.command("state", &Value::Null).unwrap()["device"]);
         c.sync(
             temp.path(),
             items,

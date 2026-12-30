@@ -1,9 +1,6 @@
 use super::*;
 use crate::model::{Action, Block, Button};
 
-const PAGE_SIZE: usize = 20;
-const OFFSET_LIMIT: i64 = 5000;
-
 fn toggle(label: &str, method: &'static str, active: bool) -> Button {
     Button::new(label, Action::Run(method, json!({"enabled": !active}))).active(active)
 }
@@ -242,13 +239,7 @@ impl Tracks {
             return;
         }
         let offset = |label: &str, ms: i64| {
-            Button::new(
-                label,
-                Action::Run(
-                    "tracks.offset",
-                    json!({"ms":ms.clamp(-OFFSET_LIMIT, OFFSET_LIMIT)}),
-                ),
-            )
+            Button::new(label, Action::Run("tracks.offset", json!({"ms":ms})))
         };
         let reset = if self.offset_ms == 0 {
             "已同步".into()
@@ -294,195 +285,159 @@ impl Tracks {
         }
         if method == "tracks.lyrics" {
             self.edit_lyrics(payload)?;
-        } else if method == "tracks.retry" {
-            self.retry(payload["target"].as_str().unwrap_or_default())?;
-        } else if method == "tracks.manual" && matches!(self.settings, Load::Error(_)) {
-            self.settings = Load::Ready(Settings::read(&Value::Null));
         } else {
-            self.option(method, &payload)?;
+            let prefs = self.settings.get();
+            let plan:Command=self.decide(json!({
+                "type":"command","method":planner::token(method.strip_prefix("tracks.").unwrap_or("")),
+                "args":arguments(&payload),"empty":payload.is_null()||payload.as_object().is_some_and(|o|o.is_empty()),
+                "selection":self.selection(),"preferences":self.preferences(),"settings":self.settings.status(),
+                "resources":self.resources(),"busy":self.editor.busy(),"needLogin":self.catalog.get().is_some_and(|c|c.need_login),
+                "showStyle":self.show_style,"style":prefs.map(|p|p.style),
+                "lines":self.cues(self.primary).map_or(0,|c|c.lines.len()),
+                "defaultSubtitles":prefs.is_some_and(|p|p.subtitles),
+            }))?;
+            self.execute(plan)?;
         }
-        self.sync();
         self.dirty = true;
-        Ok(())
+        self.sync(false)
     }
 
-    fn option(&mut self, method: &str, payload: &Value) -> Result<()> {
-        // Toolbar shortcuts toggle the current value. Buttons carry an explicit
-        // target state so repeated taps on a stale row remain idempotent.
-        let enabled = |current: bool| match payload.get("enabled") {
-            Some(flag) => flag.as_bool().ok_or("无效的开关状态"),
-            None if payload.is_null() || payload.as_object().is_some_and(|o| o.is_empty()) => {
-                Ok(!current)
-            }
-            None => Err("缺少开关状态"),
-        };
-        // Opening the drawer can race the settings response, the track list
-        // and the cues. Remember the requested view without enabling playback.
-        if method == "tracks.showStyle" {
-            self.show_style = enabled(self.show_style)?;
-            return Ok(());
+    fn execute(&mut self, plan: Command) -> Result<()> {
+        if let Some(message) = plan.error {
+            return Err(message);
         }
-        if method == "tracks.lines" {
-            self.line_page = match payload.get("page") {
-                Some(Value::Null) => None,
-                Some(page) => {
-                    let pages = self
-                        .cues(self.primary)
-                        .map_or(0, |c| c.lines.len().div_ceil(PAGE_SIZE));
-                    Some(
-                        page.as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .filter(|&i| i == 0 || i < pages)
-                            .ok_or("无效的页码")?,
-                    )
-                }
-                None => enabled(self.line_page.is_some())?.then_some(0),
+        if let Some(selection) = plan.selection {
+            self.select(selection)
+        }
+        if let Some(active) = plan.show_style {
+            self.show_style = active
+        }
+        if let Some(active) = plan.subtitles {
+            self.subtitle_override = Some(active)
+        }
+        if let Some(active) = plan.chapters {
+            self.chapter_override = Some(active)
+        }
+        if plan.manual {
+            self.settings = Load::Ready(Settings::read(&Value::Null))
+        }
+        if let Some(target) = plan.retry {
+            match target {
+                Retry::Settings => self.load_settings(),
+                Retry::Danmaku => self.comments = Load::Idle,
+                Retry::Catalog => self.catalog = Load::Idle,
+                Retry::Chapters => self.chapters = Load::Idle,
+                Retry::Lyrics => self.lyrics = Load::Idle,
+            }
+        }
+        if let Some(index) = plan.cue {
+            let Load::Ready(catalog) = &mut self.catalog else {
+                return Err("字幕列表已变化".into());
             };
-            return Ok(());
+            catalog.tracks.get_mut(index).ok_or("字幕列表已变化")?.cues = Load::Idle;
         }
-        let Load::Ready(prefs) = &mut self.settings else {
-            return Err("请先读取播放设置".into());
-        };
-        match method {
-            "tracks.danmaku" | "tracks.style" => {
-                let previous = (prefs.danmaku, prefs.style);
-                if method == "tracks.danmaku" {
-                    prefs.danmaku = enabled(prefs.danmaku)?;
-                } else {
-                    prefs.style.change(payload)?;
-                    self.show_style = true;
+        if let Load::Ready(prefs) = &mut self.settings {
+            if let Some(style) = plan.style {
+                prefs.style = style
+            }
+            if let Some(enabled) = plan.danmaku {
+                prefs.danmaku = enabled
+            }
+            if let Some(patch) = plan.patch {
+                let pending = self.settings_patch.get_or_insert_with(|| json!({}));
+                if let Some(language) = patch.subtitle_preferred_lan {
+                    pending["subtitlePreferredLan"] = json!(language);
+                    prefs.language = language;
                 }
-                // The in-player toggle only controls danmaku.enabled. The
-                // global feature switch belongs to the settings page.
-                if prefs.show_danmaku && previous != (prefs.danmaku, prefs.style) {
-                    self.settings_patch.get_or_insert_with(|| json!({}))["danmaku"] =
-                        prefs.style.settings(prefs.danmaku);
+                if let Some(style) = patch.danmaku {
+                    pending["danmaku"] = json!(style);
                 }
             }
-            "tracks.subtitles" => {
-                let active = enabled(self.subtitle_override.unwrap_or(prefs.subtitles))?;
-                self.subtitle_override = Some(active);
-            }
-            "tracks.chapters" => {
-                self.chapter_override =
-                    Some(enabled(self.chapter_override.unwrap_or(prefs.chapters))?);
-            }
-            "tracks.offset" => {
-                self.offset_ms = payload["ms"]
-                    .as_i64()
-                    .ok_or("无效的时间偏移")?
-                    .clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
-            }
-            "tracks.primary" | "tracks.secondary" => {
-                let secondary = method == "tracks.secondary";
-                let key = payload.get("track").ok_or("缺少字幕轨道")?;
-                if key.is_null() && secondary {
-                    self.secondary = None;
-                    return Ok(());
-                }
-                let choice = match key.as_str() {
-                    Some("lyrics") if self.local().is_some() => Choice::Lyrics,
-                    Some("translation")
-                        if secondary
-                            && self.primary == Some(Choice::Lyrics)
-                            && self
-                                .local()
-                                .is_some_and(|l| !l.translation.lines.is_empty()) =>
-                    {
-                        Choice::Translation
-                    }
-                    _ => Choice::Online(
-                        key.as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .filter(|&i| self.catalog.get().is_some_and(|c| i < c.tracks.len()))
-                            .ok_or("找不到该字幕轨道")?,
-                    ),
-                };
-                if secondary {
-                    if self.primary.is_none() || self.primary == Some(choice) {
-                        return Err("请选择不同的第二字幕".into());
-                    }
-                    self.secondary = Some(choice);
-                } else if self.primary != Some(choice) {
-                    self.primary = Some(choice);
-                    self.line_page = self.line_page.map(|_| 0);
-                    if choice == Choice::Lyrics {
-                        self.secondary = self
-                            .local()
-                            .filter(|l| !l.translation.lines.is_empty())
-                            .map(|_| Choice::Translation);
-                    } else if self.secondary == Some(choice)
-                        || self.secondary == Some(Choice::Translation)
-                    {
-                        self.secondary = None;
-                    }
-                }
-                // Only an explicit online primary selection is a language
-                // preference. Preserve the original language tag's case.
-                if !secondary
-                    && let Choice::Online(index) = choice
-                    && let Some(track) = self.catalog.get().and_then(|c| c.tracks.get(index))
-                    && let Load::Ready(prefs) = &mut self.settings
-                    && prefs.subtitles
-                    && !track.language.is_empty()
-                    && prefs.language != track.language
-                {
-                    prefs.language.clone_from(&track.language);
-                    self.settings_patch.get_or_insert_with(|| json!({}))["subtitlePreferredLan"] =
-                        json!(track.language);
-                }
-            }
-            _ => return Err("未知的播放轨道操作".into()),
         }
         Ok(())
     }
+}
 
-    fn retry(&mut self, target: &str) -> Result<()> {
-        match target {
-            "settings" if matches!(self.settings, Load::Error(_)) => self.load_settings(),
-            "danmaku" if matches!(self.comments, Load::Error(_)) => self.comments = Load::Idle,
-            "chapters" if matches!(self.chapters, Load::Error(_)) => self.chapters = Load::Idle,
-            "catalog"
-                if matches!(self.catalog, Load::Error(_))
-                    || self
-                        .catalog
-                        .get()
-                        .is_some_and(|c| c.need_login || c.tracks.is_empty()) =>
+// Preserve absent, explicit null and invalid values as distinct states.
+// Never serialize the original action (it may contain a file or document).
+fn arguments(payload: &Value) -> Value {
+    let mut args = json!({});
+    for key in ["enabled", "page", "track", "key", "target", "value", "ms"] {
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        args[key] = match (key, value) {
+            ("key" | "target" | "track", Value::String(s)) => json!(planner::token(s)),
+            ("value" | "enabled", Value::Bool(_)) | ("page" | "track", Value::Null) => {
+                value.clone()
+            }
+            ("ms", _) if value.is_i64() => json!(
+                value
+                    .as_i64()
+                    .unwrap()
+                    .clamp(i32::MIN.into(), i32::MAX.into())
+            ),
+            ("page" | "track", _) if value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991) => {
+                value.clone()
+            }
+            ("value", _)
+                if value
+                    .as_f64()
+                    .is_some_and(|n| n.abs() <= 9_007_199_254_740_991.) =>
             {
-                if matches!(self.primary, Some(Choice::Online(_))) {
-                    self.primary = None;
-                    self.line_page = None;
-                }
-                if matches!(self.secondary, Some(Choice::Online(_))) {
-                    self.secondary = None
-                }
-                self.catalog = Load::Idle;
+                value.clone()
             }
-            "lyrics"
-                if matches!(self.lyrics, Load::Error(_) | Load::Ready(_))
-                    && !self.editor.busy()
-                    && self.local().is_none() =>
-            {
-                self.lyrics = Load::Idle;
-            }
-            "primary" | "secondary" => {
-                let selection = if target == "primary" {
-                    self.primary
-                } else {
-                    self.secondary
-                };
-                if let Some(Choice::Online(index)) = selection
-                    && let Load::Ready(catalog) = &mut self.catalog
-                    && let Some(track) = catalog.tracks.get_mut(index)
-                    && matches!(track.cues, Load::Error(_))
-                {
-                    track.cues = Load::Idle;
-                } else {
-                    return Err("当前字幕无需重试".into());
-                }
-            }
-            _ => return Err("当前无法重试该请求".into()),
+            _ => json!({}),
         }
-        Ok(())
     }
+    args
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Retry {
+    Settings,
+    Danmaku,
+    Chapters,
+    Catalog,
+    Lyrics,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Command {
+    error: Option<String>,
+    selection: Option<planner::Selection>,
+    show_style: Option<bool>,
+    subtitles: Option<bool>,
+    chapters: Option<bool>,
+    #[serde(default)]
+    manual: bool,
+    retry: Option<Retry>,
+    cue: Option<usize>,
+    danmaku: Option<bool>,
+    style: Option<Style>,
+    patch: Option<Patch>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Patch {
+    subtitle_preferred_lan: Option<String>,
+    danmaku: Option<StoredStyle>,
+}
+
+// NativeHost stores these fields as floating point even for whole presets.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredStyle {
+    enabled: bool,
+    opacity: f64,
+    area: f64,
+    font_size: f64,
+    speed: f64,
+    block_scroll: bool,
+    block_top: bool,
+    block_bottom: bool,
+    prevent_overlap: bool,
 }

@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod manifest;
+
 pub struct Package {
     pub manifest: Value,
     pub revision: String,
@@ -84,6 +86,7 @@ fn verify(
     .map_err(|_| anyhow::anyhow!("invalid MBX signature"))?;
     Ok(Some(fingerprint))
 }
+
 impl Package {
     pub fn install(file: &Path, store: &Path) -> Result<Self> {
         let mut bytes = Vec::new();
@@ -116,10 +119,14 @@ impl Package {
             }
             let path = stage.path().join(&name);
             let mut buf = Vec::new();
-            member.take(MAX - total + 1).read_to_end(&mut buf)?;
+            let mut limit = MAX - total;
+            if name == "plugin.json" {
+                limit = limit.min(manifest::MAX_BYTES);
+            }
+            member.take(limit + 1).read_to_end(&mut buf)?;
             total += buf.len() as u64;
             ensure!(
-                total <= MAX && !path.exists(),
+                buf.len() as u64 <= limit && !path.exists(),
                 "duplicate or oversized member"
             );
             fs::create_dir_all(path.parent().unwrap())?;
@@ -131,8 +138,7 @@ impl Package {
                 );
             }
         }
-        let manifest: Value = serde_json::from_slice(&fs::read(stage.path().join("plugin.json"))?)?;
-        ensure!(manifest["api"] == super::API, "MBX 2 required");
+        let manifest = manifest::parse(&fs::read(stage.path().join("plugin.json"))?)?;
         let id = manifest["id"]
             .as_str()
             .filter(|id| super::valid_id(id))
@@ -170,5 +176,74 @@ impl Package {
             root,
             signer,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn write_package(path: &Path, manifest: &Value) -> Result<()> {
+        let mut zip = ZipWriter::new(fs::File::create(path)?);
+        zip.start_file("plugin.json", SimpleFileOptions::default())?;
+        serde_json::to_writer(&mut zip, manifest)?;
+        zip.start_file("main.js", SimpleFileOptions::default())?;
+        zip.write_all(b"globalThis.__mbxActivate = ctx => ctx.publish({ready:true});")?;
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_mbx_3_can_publish_a_revision() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("input.mbx");
+        let store = tmp.path().join("store");
+        let mut manifest = json!({
+            "id": "lab.version", "name": "Version", "version": "2.0.0", "main": "main.js"
+        });
+        for api in [
+            None,
+            Some(json!(1)),
+            Some(json!(2)),
+            Some(json!(4)),
+            Some(json!("3")),
+            Some(json!(3.0)),
+            Some(json!(true)),
+            Some(Value::Null),
+        ] {
+            if let Some(api) = api {
+                manifest["api"] = api;
+            }
+            write_package(&file, &manifest)?;
+            let error = Package::install(&file, &store)
+                .err()
+                .context("accepted incompatible package")?;
+            assert!(error.to_string().contains("MBX 3"), "{error}");
+            assert!(fs::read_dir(&store)?.next().is_none());
+        }
+        manifest["api"] = json!(3);
+        write_package(&file, &manifest)?;
+        let installed = Package::install(&file, &store)?;
+        assert_eq!(installed.manifest, manifest);
+        assert!(installed.root.join("main.js").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn native_paths_require_abi_2_independently_of_package_api() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("native").join(crate::target());
+        fs::create_dir_all(&dir)?;
+        let library = dir.join(crate::entry());
+        fs::File::create(&library)?;
+        assert_eq!(crate::paths(tmp.path(), &json!({"abi": 2}))?, [library]);
+        for abi in [1, 3] {
+            let error = crate::paths(tmp.path(), &json!({"abi": abi})).unwrap_err();
+            assert!(error.to_string().contains("native ABI 2"), "{error}");
+        }
+        Ok(())
     }
 }

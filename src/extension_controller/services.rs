@@ -92,6 +92,9 @@ impl Controllers {
     }
     fn reply(&mut self, key: &Key, ticket: u64, result: Result<Value>) {
         let data = match result {
+            Ok(value) if !exact_integers(&value) => {
+                json!({"ticket":ticket,"ok":false,"error":"unsafe integer in service result"})
+            }
             Ok(value) if value.to_string().len() <= MAX_MESSAGE * 4 => {
                 json!({"ticket":ticket,"ok":true,"value":value})
             }
@@ -164,7 +167,7 @@ impl Controllers {
                 names.push(json!({"provider":entry.key.id,"name":name[0],"version":name[1]}));
             }
             if entry.native.as_ref().is_some_and(|n| n.ready) {
-                names.push(json!({"provider":entry.key.id,"name":"mbx.service","version":2}));
+                names.push(json!({"provider":entry.key.id,"name":"mbx.service","version":mbx_runtime::NATIVE_ABI}));
             }
         }
         let catalogue = Value::Array(names);
@@ -201,7 +204,7 @@ impl Controllers {
                 } else {
                     Err(anyhow!("{}", text(&d["error"])))
                 };
-                self.finish_call(&r.key, d["serial"].as_u64().unwrap_or(0), result);
+                self.finish_call(&r.key, text(&d["serial"]).parse().unwrap_or(0), result);
             }
             "$call" => {
                 let ticket = d["ticket"].as_u64().unwrap_or(0);
@@ -231,9 +234,13 @@ impl Controllers {
             "too many pending calls"
         );
         let provider = e.key.clone();
-        self.bus.next += 1;
+        self.bus.next = self
+            .bus
+            .next
+            .checked_add(1)
+            .context("service serial exhausted")?;
         let serial = self.bus.next;
-        if d["name"] == "mbx.service" && d["version"] == 2 {
+        if d["name"] == "mbx.service" && d["version"] == mbx_runtime::NATIVE_ABI {
             let native = e.native.as_ref().context("native service unavailable")?;
             native
                 .tx
@@ -254,7 +261,7 @@ impl Controllers {
             self.deliver(
                 &provider,
                 "$call",
-                json!({"serial":serial,"caller":r.id(),"name":d["name"],
+                json!({"serial":serial.to_string(),"caller":r.id(),"name":d["name"],
                 "version":d["version"],"method":d["method"],"value":d["value"]}),
             );
         }
@@ -283,6 +290,7 @@ mod tests {
     fn dispatch_versioned_calls_broadcasts_and_revoke_pending_calls() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         let client = item("client", "1");
         let server = item("server", "1");
         let load = |target: &Value| {
@@ -322,6 +330,7 @@ mod tests {
             .unwrap();
             assert!(wait(c).is_empty());
         };
+        c.bus.next = 9_007_199_254_740_992;
         call(&mut c, "go");
         step(&mut c);
         step(&mut c);

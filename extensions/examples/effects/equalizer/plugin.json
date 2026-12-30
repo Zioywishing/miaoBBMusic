@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "id": "org.miaobb.equalizer",
   "version": "2.0.0",
   "author": "MiaoBili",
@@ -20,9 +20,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 0,
-      "source": "/bands/0"
+      "unit": " dB"
     },
     {
       "id": "band1",
@@ -31,9 +29,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 1,
-      "source": "/bands/1"
+      "unit": " dB"
     },
     {
       "id": "band2",
@@ -42,9 +38,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 2,
-      "source": "/bands/2"
+      "unit": " dB"
     },
     {
       "id": "band3",
@@ -53,9 +47,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 3,
-      "source": "/bands/3"
+      "unit": " dB"
     },
     {
       "id": "band4",
@@ -64,9 +56,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 4,
-      "source": "/bands/4"
+      "unit": " dB"
     },
     {
       "id": "band5",
@@ -75,9 +65,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 5,
-      "source": "/bands/5"
+      "unit": " dB"
     },
     {
       "id": "band6",
@@ -86,9 +74,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 6,
-      "source": "/bands/6"
+      "unit": " dB"
     },
     {
       "id": "band7",
@@ -97,9 +83,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 7,
-      "source": "/bands/7"
+      "unit": " dB"
     },
     {
       "id": "band8",
@@ -108,9 +92,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 8,
-      "source": "/bands/8"
+      "unit": " dB"
     },
     {
       "id": "band9",
@@ -119,9 +101,7 @@
       "min": -12,
       "max": 12,
       "step": 0.5,
-      "unit": " dB",
-      "slot": 9,
-      "source": "/bands/9"
+      "unit": " dB"
     },
     {
       "id": "bassBoost",
@@ -130,8 +110,7 @@
       "min": 0,
       "max": 100,
       "step": 1,
-      "unit": "%",
-      "slot": 10
+      "unit": "%"
     },
     {
       "id": "stereoWidth",
@@ -140,8 +119,7 @@
       "min": 0,
       "max": 200,
       "step": 1,
-      "unit": "%",
-      "slot": 11
+      "unit": "%"
     },
     {
       "id": "limiter",
@@ -150,8 +128,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "unit": "",
-      "slot": 13
+      "unit": ""
     }
   ],
   "presets": [

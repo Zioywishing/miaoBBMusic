@@ -5,7 +5,52 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-pub(crate) const BATCH_LIMIT: usize = 30;
+use crate::bindings::Program;
+use tokio::sync::oneshot;
+
+pub(crate) const WINDOW: usize = 64;
+const VM_ERROR: &str = "无法处理缓存操作，请重试";
+
+pub(crate) struct Decision(Value, oneshot::Sender<Result<Value>>);
+impl Decision {
+    pub(crate) fn resolve(self, vm: &Program) {
+        if !self.1.is_closed() {
+            let _ = self.1.send(decide(vm, &self.0));
+        }
+    }
+}
+
+pub(crate) fn decide(vm: &Program, event: &Value) -> Result<Value> {
+    let plan: Value = vm.downloads(event).map_err(|_| VM_ERROR)?;
+    if let Some(error) = plan["error"].as_str() {
+        return Err(error.into());
+    }
+    Ok(plan)
+}
+
+pub(crate) struct Controller(Box<dyn Fn(Decision) -> bool + Send + Sync>);
+impl Controller {
+    pub(crate) fn new(send: impl Fn(Decision) -> bool + Send + Sync + 'static) -> Self {
+        Self(Box::new(send))
+    }
+    async fn decide(&self, event: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        if !(self.0)(Decision(event, tx)) {
+            return Err("缓存页面已关闭".into());
+        }
+        rx.await.map_err(|_| "缓存操作已取消")?
+    }
+}
+
+#[cfg(test)]
+fn fixture_controller() -> Controller {
+    thread_local! {static VM:Program=crate::script::Script::new().unwrap().program();}
+    Controller::new(|decision| {
+        VM.with(|vm| decision.resolve(vm));
+        true
+    })
+}
+
 const UNKNOWN: &str = "无法确认缓存状态，请重试";
 const MISSING_PART: &str = "无法确认视频或分 P，请刷新详情后重试";
 
@@ -78,311 +123,341 @@ fn allowed(status: &str, existing_mode: &str, mode: &str) -> bool {
 }
 
 pub(crate) fn selectable(item: &Value, mode: &str) -> bool {
-    allowed(text(&item["status"]), text(&item["existingMode"]), mode)
-}
-
-fn episode_id(episode: &Value) -> String {
-    if episode["isPgc"] == true
-        && let Some(ep) = id(&episode["epId"]).parse::<u64>().ok().filter(|n| *n > 0)
-    {
-        format!("ep{ep}")
-    } else {
-        id(&episode["videoId"])
-    }
+    item["options"][mode]["enabled"] == true
 }
 
 fn part_id(part: &Value) -> String {
     id(part.get("partId").unwrap_or(&part["id"]))
 }
 
-// Use the same identities as catalog/video: an ep ID for PGC, the BV for UGC.
-fn targets(input: &Value) -> Result<Vec<Value>> {
+fn safe_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if error.contains(['/', '\\'])
+        || [
+            "token",
+            "cookie",
+            "sessdata",
+            "authorization",
+            "bearer",
+            "password",
+            "bili_jct",
+            "access_key",
+            "credential",
+            "secret",
+            "signature",
+            "://",
+            "=",
+            "?",
+        ]
+        .iter()
+        .any(|key| lower.contains(*key))
+    {
+        if lower.contains("quota") || error.contains("配额") || error.contains("空间不足") {
+            "存储空间不足".into()
+        } else {
+            "缓存请求失败，请重试".into()
+        }
+    } else {
+        error.chars().take(180).collect()
+    }
+}
+
+// A candidate references a native row. Only IDs, labels and the matching
+// offline state enter the VM. Never serialize covers, credentials or a table.
+struct Source<'a> {
+    raw: &'a Value,
+    section: usize,
+    video: String,
+    part: String,
+}
+
+async fn episode_sources<'a>(
+    owner: &Controller,
+    detail: &'a Value,
+    video: &str,
+) -> Result<Vec<Source<'a>>> {
+    let sections = list(&detail["season"]["sections"]);
+    let mut sources: Vec<_> = sections
+        .iter()
+        .enumerate()
+        .flat_map(|(section, s)| {
+            list(&s["episodes"]).iter().map(move |raw| Source {
+                raw,
+                section,
+                video: String::new(),
+                part: id(&raw["partId"]),
+            })
+        })
+        .collect();
+    let mut active = None;
+    for batch in sources.chunks_mut(WINDOW) {
+        let rows: Vec<_> = batch
+            .iter()
+            .map(|e| {
+                let ep = id(&e.raw["epId"])
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                json!({"video":id(&e.raw["videoId"]),"ep":ep,"pgc":e.raw["isPgc"]==true,
+                "section":e.section,"count":list(&sections[e.section]["episodes"]).len()})
+            })
+            .collect();
+        let plan = owner
+            .decide(json!({"op":"episodes","video":video,"rows":rows}))
+            .await?;
+        if active.is_none() {
+            active = plan["section"].as_u64();
+        }
+        let ids = list(&plan["ids"]);
+        if ids.len() != batch.len() {
+            return Err(VM_ERROR.into());
+        }
+        for (source, vid) in batch.iter_mut().zip(ids) {
+            source.video = text(vid).into();
+        }
+    }
+    if let Some(section) = active {
+        sources.retain(|e| e.section as u64 == section);
+    }
+    Ok(sources)
+}
+
+async fn checked(owner: &Controller, input: &Value, snapshot: &Value) -> Result<Value> {
+    let records = index(snapshot)?;
     let detail = input.get("detail").unwrap_or(input);
     let session = input
         .get("session")
         .filter(|v| v.is_object())
         .unwrap_or(input);
     let parts = list(&detail["parts"]);
-    let mut video = id(&session["videoId"]);
-    let canonical = if let Some(ep) = detail["pgc"]["epId"].as_u64().filter(|n| *n > 0) {
-        format!("ep{ep}")
-    } else {
-        ["bvid", "videoId", "id"]
-            .iter()
-            .map(|k| id(&detail[*k]))
-            .find(|s| !s.is_empty())
-            .unwrap_or_default()
-    };
-    if video.is_empty() {
-        video = canonical;
-    } else if !canonical.is_empty() && video != canonical {
-        return Err(MISSING_PART.into());
-    }
-    let mut current = id(&session["partId"]);
-    if current.is_empty() {
-        current = parts
-            .first()
-            .map(part_id)
-            .unwrap_or_else(|| id(&detail["partId"]));
-    }
+    let ep = detail["pgc"]["epId"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let plan=owner.decide(json!({"op":"source","video":id(&session["videoId"]),"part":id(&session["partId"]),
+        "ep":ep,"bvid":id(&detail["bvid"]),"videoId":id(&detail["videoId"]),"id":id(&detail["id"]),
+        "first":parts.first().map(part_id).unwrap_or_else(||id(&detail["partId"])),"parts":parts.len()})).await?;
+    let video = text(&plan["video"]);
+    let current = text(&plan["part"]);
     let cover = detail.get("coverResourceId").unwrap_or(&detail["coverId"]);
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    if parts.len() <= 1 {
-        let sections = list(&detail["season"]["sections"]);
-        let active = sections.iter().find(|s| {
-            let episodes = list(&s["episodes"]);
-            episodes.len() > 1
-                && episodes.iter().any(|ep| {
-                    (ep["isPgc"] == true || video.starts_with("ep")) && episode_id(ep) == video
+    let mut episodes = plan["episodes"] == true;
+    loop {
+        let mut sources = if episodes {
+            episode_sources(owner, detail, video).await?
+        } else if parts.is_empty() {
+            vec![Source {
+                raw: detail,
+                section: 0,
+                video: video.into(),
+                part: current.into(),
+            }]
+        } else {
+            parts
+                .iter()
+                .enumerate()
+                .map(|(section, raw)| Source {
+                    raw,
+                    section,
+                    video: video.into(),
+                    part: part_id(raw),
                 })
-        });
-        let sections = active.map_or(sections, std::slice::from_ref);
-        for ep in sections.iter().flat_map(|s| list(&s["episodes"])) {
-            let vid = episode_id(ep);
-            let pid = id(&ep["partId"]);
-            let k = key(&vid, &pid)?;
-            if !seen.insert(k.clone()) {
-                continue;
+                .collect()
+        };
+        let mut seen = HashSet::new();
+        sources.retain(|row| seen.insert((row.video.clone(), row.part.clone())));
+        let mut items = Vec::with_capacity(sources.len());
+        for batch in sources.chunks(WINDOW) {
+            let rows: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .map(|(offset, row)| {
+                    let raw = row.raw;
+                    let label = if episodes {
+                        text(&raw["title"])
+                    } else if parts.is_empty() {
+                        ""
+                    } else {
+                        text(raw.get("label").unwrap_or(&raw["title"]))
+                    };
+                    let record = records
+                        .get(&format!("{}::{}", row.video, row.part))
+                        .copied()
+                        .unwrap_or(Record::NONE);
+                    json!({"video":row.video,"part":row.part,"label":label,
+                    "index":if episodes{items.len()+offset}else{row.section},
+                    "raw":record.raw,"mode":record.mode})
+                })
+                .collect();
+            let mut result = owner
+                .decide(json!({"op":"rows","video":video,"part":current,
+                "episodes":episodes,"rows":rows}))
+                .await?;
+            let projected = result["items"]
+                .as_array_mut()
+                .filter(|v| v.len() == batch.len())
+                .ok_or(VM_ERROR)?;
+            for (row, item) in batch.iter().zip(projected) {
+                let raw = row.raw;
+                if item["videoId"] != row.video || item["partId"] != row.part {
+                    return Err(VM_ERROR.into());
+                }
+                let source = if episodes { raw } else { detail };
+                let poster = source
+                    .get("coverResourceId")
+                    .or_else(|| source.get("coverId"))
+                    .filter(|v| !text(v).is_empty())
+                    .unwrap_or(cover);
+                item["coverUrl"] = poster.clone();
+                item["title"] = if episodes {
+                    item["partTitle"].clone()
+                } else {
+                    detail["title"].clone()
+                };
+                item["durationMs"] = raw["durationMs"].clone();
+                item["aid"] = source["aid"].clone();
+                for field in ["creator", "authorId"] {
+                    item[field] = detail[field].clone();
+                }
+                items.push(item.take());
             }
-            let mut title = text(&ep["title"]).to_owned();
-            if title.is_empty() {
-                title = format!("第 {} 集", items.len() + 1);
-            }
-            let poster = ep
-                .get("coverResourceId")
-                .or_else(|| ep.get("coverId"))
-                .filter(|v| !text(v).is_empty())
-                .unwrap_or(cover);
-            items.push(json!({
-                "key":k, "videoId":vid, "partId":pid, "title":title, "partTitle":title,
-                "displayTitle":title, "coverUrl":poster, "durationMs":ep["durationMs"],
-                "aid":ep["aid"], "creator":detail["creator"], "authorId":detail["authorId"],
-                "isCurrent":vid==video && (current.is_empty() || current==pid)
-            }));
         }
-        if items.len() > 1 {
-            return Ok(items);
-        }
-        items.clear();
-        seen.clear();
-    }
-
-    // A single video still needs a checked target for both download buttons.
-    let single = [json!({"id":current, "durationMs":detail["durationMs"]})];
-    let parts = if parts.is_empty() { &single[..] } else { parts };
-    for (i, part) in parts.iter().enumerate() {
-        let pid = part_id(part);
-        let k = key(&video, &pid)?;
-        if !seen.insert(k.clone()) {
+        let result = owner
+            .decide(
+                json!({"op":"resolve","episodes":episodes,"count":items.len(),
+            "current":items.iter().filter(|v|v["isCurrent"]==true).count()}),
+            )
+            .await?;
+        if episodes && result["fallback"] == true {
+            episodes = false;
             continue;
         }
-        let prefix = format!("P{}", i + 1);
-        let label = text(part.get("label").unwrap_or(&part["title"]));
-        let name = if label.is_empty() { &prefix } else { label };
-        let display = if name.to_ascii_uppercase().starts_with(&prefix) {
-            name.to_owned()
-        } else {
-            format!("{prefix} · {name}")
-        };
-        items.push(json!({
-            "key":k, "videoId":video, "partId":pid, "isCurrent":pid==current,
-            "title":detail["title"], "partTitle":name, "displayTitle":display,
-            "durationMs":part["durationMs"], "coverUrl":cover, "creator":detail["creator"],
-            "authorId":detail["authorId"], "aid":detail["aid"]
-        }));
+        return Ok(Value::Array(items));
     }
-    Ok(items)
 }
 
-fn checked_targets(detail: &Value, snapshot: &Value) -> Result<Value> {
-    let records = index(snapshot)?;
-    let mut items = targets(detail)?;
-    if items
-        .iter()
-        .filter(|item| item["isCurrent"] == true)
-        .count()
-        != 1
-    {
-        return Err(MISSING_PART.into());
-    }
-    for item in &mut items {
-        let record = records
-            .get(text(&item["key"]))
-            .copied()
-            .unwrap_or(Record::NONE);
-        item["status"] = record.status.into();
-        item["recordStatus"] = record.raw.into();
-        item["existingMode"] = record.mode.into();
-    }
-    Ok(Value::Array(items))
-}
-
-/// Pass the page's {detail, videoId, partId} with the current playback IDs.
-/// A raw video.getDetail DTO also works when no explicit selection is available.
-pub async fn candidates(host: &Host, detail: Value) -> Result<Value> {
+pub(crate) async fn candidates(host: &Host, detail: Value, owner: &Controller) -> Result<Value> {
     let snapshot = call(host, "downloads.list", json!({}))
         .await
-        .map_err(|e| format!("{UNKNOWN}（{e}）"))?;
-    checked_targets(&detail, &snapshot)
+        .map_err(|e| format!("{UNKNOWN}（{}）", safe_error(&e)))?;
+    checked(owner, &detail, &snapshot).await
 }
 
-fn selection(mut payload: Value) -> Result<Vec<(String, Value)>> {
+async fn selection(owner: &Controller, mut payload: Value) -> Result<Vec<(String, Value)>> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
-    for target in payload
-        .get_mut("items")
-        .and_then(Value::as_array_mut)
-        .ok_or("请选择要缓存的分集")?
-    {
-        let video = id(&target["videoId"]);
-        let part = id(&target["partId"]);
-        let k = key(&video, &part)?;
-        if !matches!(target["mode"].as_str(), Some("audio" | "video")) {
-            return Err("无法确认缓存模式，请重新选择".into());
+    let targets = payload.get_mut("items").and_then(Value::as_array_mut);
+    let Some(targets) = targets.filter(|rows| !rows.is_empty()) else {
+        owner.decide(json!({"op":"select","rows":[]})).await?;
+        return Err(VM_ERROR.into());
+    };
+    for batch in targets.chunks_mut(WINDOW) {
+        let rows:Vec<_>=batch.iter().map(|row|json!({"video":id(&row["videoId"]),"part":id(&row["partId"]),"mode":row["mode"].as_str()})).collect();
+        let plan = owner.decide(json!({"op":"select","rows":rows})).await?;
+        let keys = list(&plan["keys"]);
+        if keys.len() != batch.len() {
+            return Err(VM_ERROR.into());
         }
-        if seen.insert(k.clone()) {
-            target["videoId"] = video.into();
-            target["partId"] = part.into();
-            items.push((k, target.take()));
+        for (target, k) in batch.iter_mut().zip(keys) {
+            let k = text(k);
+            if k != record_key(target)? {
+                return Err(VM_ERROR.into());
+            }
+            if seen.insert(k.to_owned()) {
+                target["videoId"] = id(&target["videoId"]).into();
+                target["partId"] = id(&target["partId"]).into();
+                items.push((k.to_owned(), target.take()));
+            }
         }
-    }
-    if items.is_empty() {
-        return Err("请选择要缓存的分集".into());
     }
     Ok(items)
 }
 
-#[derive(Default)]
-struct Summary {
-    added: usize,
-    retried: usize,
-    skipped: usize,
-    failed: usize,
+fn confirmation(saved: &Value, k: &str, mode: &str, retry: bool) -> Value {
+    let fresh = saved["downloadedBytes"]
+        .as_u64()
+        .zip(saved["createdAt"].as_u64())
+        .zip(saved["updatedAt"].as_u64())
+        .map(|((bytes, created), updated)| bytes == 0 && created == updated);
+    json!({"kind":"saved","matching":record_key(saved).as_deref()==Ok(k),"mode":saved["mode"]==mode,
+        "raw":saved["status"].as_str(),"retry":retry,"fresh":fresh})
 }
 
-impl Summary {
-    fn confirm(&mut self, saved: &Value, key: &str, mode: &str, retry: bool) -> Result<()> {
-        if record_key(saved).as_deref() != Ok(key) {
-            return Err(self.error(UNKNOWN));
-        }
-        match saved["status"].as_str() {
-            Some("queued") if saved["mode"] == mode => {
-                // A new host record always starts at zero with equal timestamps.
-                let (Some(bytes), Some(created), Some(updated)) = (
-                    saved["downloadedBytes"].as_u64(),
-                    saved["createdAt"].as_u64(),
-                    saved["updatedAt"].as_u64(),
-                ) else {
-                    return Err(self.error(UNKNOWN));
-                };
-                if retry {
-                    self.retried += 1;
-                } else if bytes > 0 || created != updated {
-                    self.skipped += 1;
-                } else {
-                    self.added += 1;
-                }
-            }
-            // The host can return an existing record unchanged.
-            Some("completed" | "downloading" | "paused") => self.skipped += 1,
-            _ => return Err(self.error(UNKNOWN)),
-        }
-        Ok(())
-    }
-
-    fn message(&self) -> String {
-        [
-            ("新增", self.added),
-            ("重试", self.retried),
-            ("跳过", self.skipped),
-            ("失败", self.failed),
-        ]
-        .into_iter()
-        .filter(|&(_, n)| n > 0)
-        .map(|(label, n)| format!("{label} {n} 项"))
-        .collect::<Vec<_>>()
-        .join("，")
-    }
-
-    fn error(&self, reason: &str) -> String {
-        let message = self.message();
-        if message.is_empty() {
-            reason.to_owned()
-        } else {
-            format!("{message}。{reason}")
-        }
-    }
-}
-
-async fn submit<F, Fut>(payload: Value, mut dispatch: F) -> Result<String>
+async fn submit<F, Fut>(owner: &Controller, payload: Value, mut dispatch: F) -> Result<String>
 where
     F: FnMut(&'static str, Value) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
-    let mut items = selection(payload)?.into_iter();
-    let mut summary = Summary::default();
-    let mut failure = None;
-    for attempt in 0..BATCH_LIMIT {
-        if items.len() == 0 {
-            break;
+    let mut items = selection(owner, payload).await?.into_iter();
+    let mut state = Value::Null;
+    let mut receipt = Value::Null;
+    let mut skipped = 0usize;
+    loop {
+        let mut plan=owner.decide(json!({"op":"step","state":state,"skipped":skipped,"remaining":items.len(),"receipt":receipt})).await?;
+        if let Some(message) = plan["message"].as_str() {
+            return Ok(message.to_owned());
         }
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+        state = plan["state"].take();
+        let delay = plan["delay"].as_u64().ok_or(VM_ERROR)?;
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        // Do not reuse a snapshot across a start or the delay between starts.
-        let snapshot = dispatch("downloads.list", json!({}))
-            .await
-            .map_err(|e| summary.error(&format!("{UNKNOWN}（{e}）")))?;
-        let records = index(&snapshot).map_err(|e| summary.error(&e))?;
+        skipped = 0;
+        // Native exclusion and record integrity form a single preflight.
+        // Do not yield to the owner VM between this read and downloads.start.
+        let snapshot = match dispatch("downloads.list", json!({})).await {
+            Ok(s) => s,
+            Err(e) => {
+                receipt = json!({"kind":"preflight","error":safe_error(&e)});
+                continue;
+            }
+        };
+        let Ok(records) = index(&snapshot) else {
+            receipt = json!({"kind":"preflight","error":""});
+            continue;
+        };
         let Some((k, target)) = items.find(|(k, target)| {
             let record = records.get(k).copied().unwrap_or(Record::NONE);
             let ready = allowed(record.status, record.mode, text(&target["mode"]));
             if !ready {
-                summary.skipped += 1;
+                skipped += 1;
             }
             ready
         }) else {
-            break;
+            receipt = json!({"kind":"exhausted"});
+            continue;
         };
         let retry = records.contains_key(&k);
         let mode = text(&target["mode"]).to_owned();
-        match dispatch("downloads.start", target).await {
-            Ok(saved) => summary.confirm(&saved, &k, &mode, retry)?,
-            Err(e) => {
-                if e.to_ascii_lowercase().contains("quota")
-                    || e.contains("配额")
-                    || e.contains("空间不足")
-                {
-                    return Err(summary.error("存储空间不足，已停止加入缓存队列"));
-                }
-                summary.failed += 1;
-                failure = Some(e);
-            }
-        }
+        receipt = match dispatch("downloads.start", target).await {
+            Ok(saved) => confirmation(&saved, &k, &mode, retry),
+            Err(e) => json!({"kind":"failed","error":safe_error(&e)}),
+        };
     }
-    summary.skipped += items.len();
-    if summary.added + summary.retried == 0 {
-        return Err(summary.error(
-            failure
-                .as_deref()
-                .unwrap_or("已有缓存或下载任务，未覆盖原记录"),
-        ));
-    }
-    Ok(summary.message())
 }
 
-pub async fn start(host: &Host, payload: Value) -> Result<String> {
-    // Prevent two local callers from passing preflight for the same absent key.
+pub(crate) async fn start(host: &Host, payload: Value, owner: &Controller) -> Result<String> {
     static BATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = BATCH.try_lock().map_err(|_| "正在加入缓存队列，请稍候")?;
-    submit(payload, |method, data| call(host, method, data)).await
+    let Ok(_guard) = BATCH.try_lock() else {
+        owner.decide(json!({"op":"busy"})).await?;
+        return Err(VM_ERROR.into());
+    };
+    submit(owner, payload, |method, data| call(host, method, data)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::future::ready;
+
+    fn checked_targets(input: &Value, snapshot: &Value) -> Result<Value> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(checked(&fixture_controller(), input, snapshot))
+    }
 
     fn record(part: u64, status: &str, mode: &str) -> Value {
         json!({"videoId":"BV1", "partId":part.to_string(), "status":status, "mode":mode,
@@ -391,6 +466,95 @@ mod tests {
 
     fn request(part: u64, mode: &str) -> Value {
         json!({"videoId":" BV1 ", "partId":part, "mode":mode, "status":"none", "quality":80})
+    }
+
+    #[tokio::test]
+    async fn windows_keep_exact_ids_without_projecting_host_tables_or_resource_fields() {
+        let resolver = fixture_controller();
+        let owner = Controller::new(move |decision| {
+            let event = &decision.0;
+            assert!(list(&event["rows"]).len() <= WINDOW);
+            assert!(event.get("items").is_none());
+            assert!(!event.to_string().contains("PRIVATE"));
+            (resolver.0)(decision)
+        });
+        let mut episodes: Vec<_> = (1..=WINDOW)
+            .map(|n| {
+                json!({
+                    "isPgc":true, "epId":n, "partId":n, "coverId":"PRIVATE"
+                })
+            })
+            .collect();
+        episodes.push(json!({"isPgc":true,"epId":u64::MAX,"partId":u64::MAX,"aid":u64::MAX,"coverId":"PRIVATE"}));
+        let input = json!({"videoId":format!("ep{}",u64::MAX),"partId":u64::MAX,"detail":{
+        "pgc":{"epId":u64::MAX},"season":{"sections":[
+            {"episodes":[{"videoId":"other","partId":"1"}]},
+            {"episodes":episodes}
+        ]}}});
+        let snapshot = json!({"items":[{"videoId":"PRIVATE","partId":1,"status":"completed","path":"PRIVATE"}]});
+        let items = checked(&owner, &input, &snapshot).await.unwrap();
+        assert_eq!(list(&items).len(), WINDOW + 1);
+        assert_eq!(items[WINDOW]["aid"], u64::MAX);
+        assert_eq!(items[WINDOW]["partId"], u64::MAX.to_string());
+        assert_eq!(items[WINDOW]["isCurrent"], true);
+        assert_eq!(
+            items[WINDOW]["displayTitle"],
+            format!("第 {} 集", WINDOW + 1)
+        );
+        assert_eq!(items[WINDOW]["coverUrl"], "PRIVATE");
+
+        let mut targets: Vec<_> = (1..=WINDOW).map(|n| request(n as u64, "audio")).collect();
+        targets.push(request(1, "video"));
+        targets.push(request(u64::MAX, "video"));
+        targets[0]["coverUrl"] = "PRIVATE".into();
+        let chosen = selection(&owner, json!({"items":targets})).await.unwrap();
+        assert_eq!(chosen.len(), WINDOW + 1);
+        assert_eq!(chosen[0].1["mode"], "audio");
+        assert_eq!(chosen[0].1["coverUrl"], "PRIVATE");
+        assert_eq!(chosen[WINDOW].0, format!("BV1::{}", u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn closed_owner_rejects_before_writing() {
+        for delivered in [true, false] {
+            let owner = Controller::new(move |_| delivered);
+            let result = submit(
+                &owner,
+                json!({"items":[request(1,"video")]}),
+                |_, _| -> std::future::Ready<Result<Value>> {
+                    panic!("owner was gone before preflight")
+                },
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                if delivered {
+                    "缓存操作已取消"
+                } else {
+                    "缓存页面已关闭"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn host_errors_are_redacted_and_freshness_uses_native_timestamps() {
+        for error in [
+            "failed /PRIVATE/file",
+            "https://PRIVATE",
+            "token: PRIVATE",
+            "Cookie PRIVATE",
+        ] {
+            assert!(!safe_error(error).contains("PRIVATE"));
+        }
+        assert_eq!(safe_error("Quota exceeded at /PRIVATE"), "存储空间不足");
+        let mut saved = record(1, "queued", "video");
+        saved["createdAt"] = u64::MAX.into();
+        saved["updatedAt"] = (u64::MAX - 1).into();
+        assert_eq!(
+            confirmation(&saved, "BV1::1", "video", false)["fresh"],
+            false
+        );
     }
 
     #[test]
@@ -514,14 +678,18 @@ mod tests {
     ) -> (Result<String>, Vec<Value>) {
         let mut replies = replies.into_iter();
         let mut starts = Vec::new();
-        let result = submit(json!({"items":items}), |method, payload| {
-            match method {
-                "downloads.list" => assert_eq!(payload, json!({})),
-                "downloads.start" => starts.push(payload),
-                _ => panic!("unexpected method {method}"),
-            }
-            ready(replies.next().expect("unexpected host call"))
-        })
+        let result = submit(
+            &fixture_controller(),
+            json!({"items":items}),
+            |method, payload| {
+                match method {
+                    "downloads.list" => assert_eq!(payload, json!({})),
+                    "downloads.start" => starts.push(payload),
+                    _ => panic!("unexpected method {method}"),
+                }
+                ready(replies.next().expect("unexpected host call"))
+            },
+        )
         .await;
         assert_eq!(replies.len(), 0);
         (result, starts)
@@ -567,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_input_or_unavailable_preflight_makes_no_start_calls() {
         for invalid in [Value::Null, json!([]), json!({"items": []})] {
-            assert!(selection(invalid).is_err());
+            assert!(selection(&fixture_controller(), invalid).await.is_err());
         }
         for invalid in [
             request(0, "video"),

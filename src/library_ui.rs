@@ -2,6 +2,7 @@
 //! Layout uses the viewport for CSS media queries and the parent content box
 //! for grid tracks. The host owns requests, route changes and pending actions.
 use crate::image_view::{ImageRole, ImageSpec};
+use crate::library::Picker;
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
@@ -99,12 +100,21 @@ fn group<'a>(page: &'a Page, label: &str) -> &'a [Button] {
         .unwrap_or_default()
 }
 
-fn is_gate(ui: &Ui<'_>, page: &Page, auth_required: bool) -> bool {
-    (auth_required && ui.auth["status"] != "authenticated")
-        || page.extra["authRequired"] == true
+fn gate_required(page: &Page) -> bool {
+    page.extra["authRequired"] == true
         || groups(page)
             .flatten()
-            .any(|b| matches!(&b.action, Action::Go(route) if route.name == "login"))
+            .any(|b| matches!(&b.action,Action::Go(route) if route.name=="login"))
+}
+
+fn access(ui: &Ui<'_>, page: &Page) -> crate::model::Result<Value> {
+    let status = s(&ui.auth["status"]);
+    if page.extra["_access"].is_object()
+        && (page.extra["_access"]["status"].is_null() || page.extra["_access"]["status"] == status)
+    {
+        return Ok(page.extra["_access"].clone());
+    }
+    crate::library::access(&ui.scene.script.program(), ui.route, status)
 }
 
 #[derive(Clone)]
@@ -166,65 +176,6 @@ fn loading_spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
             &paint,
         );
     });
-}
-
-fn item_open_action(item: &Value) -> Action {
-    let id = video_id(item);
-    let business = s(&item["business"]);
-    if item["invalid"] == true {
-        return Action::None;
-    }
-    let kid = s(&item["kid"]);
-    if business == "live" || id.starts_with("live_") || kid.starts_with("live_") {
-        let room = match n(&item["roomId"]) {
-            0 => [id, kid]
-                .iter()
-                .find_map(|id| id.strip_prefix("live_")?.parse::<u64>().ok())
-                .unwrap_or(0),
-            room => room,
-        };
-        return if room > 0 {
-            Action::Go(Route::new("live", json!({"roomId": room})))
-        } else {
-            Action::None
-        };
-    }
-    let article = business.starts_with("article")
-        || id.to_ascii_lowercase().starts_with("cv")
-        || kid == "article"
-        || kid.starts_with("article_")
-        || kid.starts_with("article-")
-        || (item["badge"] == "专栏"
-            && !["BV", "av", "ep", "ss"]
-                .iter()
-                .any(|prefix| id.starts_with(prefix)));
-    if article {
-        return Action::Run("history.articleNotice", Value::Null);
-    }
-    let video = if n(&item["epId"]) > 0 {
-        format!("ep{}", n(&item["epId"]))
-    } else if (business == "pgc" || id.is_empty()) && n(&item["seasonId"]) > 0 {
-        format!("ss{}", n(&item["seasonId"]))
-    } else if id.is_empty() {
-        return Action::None;
-    } else {
-        id.to_owned()
-    };
-    let dur = n(&item["durationMs"]);
-    let pos = n(&item["positionMs"]).max(n(&item["progressMs"]));
-    let finished = item["watched"] == true
-        || item["finished"] == true
-        || (dur > 0 && pos > 0 && pos.saturating_add(1500) >= dur);
-    let near_end = !item["progressMs"].is_null() && dur > 0 && pos.saturating_add(10_000) >= dur;
-    let start = if finished || pos <= 5000 || near_end {
-        0
-    } else {
-        pos
-    };
-    Action::Go(Route::new(
-        "detail",
-        json!({"videoId": video, "partId": item["partId"], "startMs": start}),
-    ))
 }
 
 #[derive(Clone, Copy)]
@@ -831,7 +782,7 @@ fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: 
     top + 18. + bottom
 }
 
-fn routes(ui: &Ui<'_>, page: &Page, history: bool) -> Vec<Button> {
+fn routes(ui: &Ui<'_>, page: &Page, history: bool, draft: &Picker) -> Vec<Button> {
     let name = if history { "history" } else { "favorites" };
     let label = if history {
         "本地记录"
@@ -869,7 +820,7 @@ fn routes(ui: &Ui<'_>, page: &Page, history: bool) -> Vec<Button> {
                 let action = if ui.pending {
                     Action::None
                 } else {
-                    picker_tab(&ui.route.params, value)
+                    draft.tab(value)
                 };
                 return Button::new(label, action).active(current == value);
             }
@@ -1786,22 +1737,19 @@ impl QueueBar {
     }
 }
 
-fn later_row(item: &Value) -> RowData {
-    let remove = Action::Run(
-        "watchLater.remove",
-        json!({"videoId": video_id(item), "aid": item["aid"]}),
-    );
-    RowData {
-        title: s(&item["title"]).to_owned(),
-        meta: String::new(),
-        image: cover(item).to_owned(),
-        open: item_open_action(item),
-        buttons: vec![Button::new("移除", remove)],
-    }
+fn activity_entries(page: &Page) -> Vec<Video<'_>> {
+    rows(page)
+        .zip(
+            list(&page.extra["items"])
+                .iter()
+                .filter(|i| i["_library"]["visible"] != false),
+        )
+        .map(|(row, item)| Video { row, item })
+        .collect()
 }
 
 fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if is_gate(ui, page, true) {
+    if gate_required(page) {
         return gate(
             ui,
             b,
@@ -1814,35 +1762,20 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
     }
     let data = &page.extra;
-    let pending = ui.route.params["pending"] == true || ui.route.params["filter"] == "unwatched";
+    let pending = data["_library"]["pending"] == true;
     let all = list(&data["items"]);
-    let watched = all.iter().filter(|i| i["watched"] == true).count();
+    let watched = all
+        .iter()
+        .filter(|i| i["_library"]["watched"] == true)
+        .count();
     let loading = ui.loading && all.is_empty();
     let mobile = ui.w <= 600.;
     let controls = groups(page).next().unwrap_or_default();
-    let mut menu: Vec<Button> = controls
+    let menu: Vec<Button> = controls
         .iter()
         .filter(|b| !matches!(b.action, Action::Replace(_)))
         .cloned()
         .collect();
-    if menu.is_empty() && !all.is_empty() {
-        if watched > 0 {
-            menu.push(Button::new(
-                "清理已看完",
-                Action::Confirm(
-                    "从稍后再看移除所有已看完的视频？".into(),
-                    Box::new(Action::Run("watchLater.clearViewed", json!({}))),
-                ),
-            ));
-        }
-        menu.push(Button::new(
-            "清空列表",
-            Action::Confirm(
-                "清空 B 站稍后再看的全部视频？".into(),
-                Box::new(Action::Run("watchLater.clearAll", json!({}))),
-            ),
-        ));
-    }
     let all_label = if loading {
         "全部".to_owned()
     } else {
@@ -1861,42 +1794,7 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     ];
     crate::tabs::text_tabs(ui, "later.filter", b.x, b.y, b.w, &filter_entries, 14.);
 
-    let row_list: Vec<Row<'_>> = rows(page).collect();
-    let row_by_id: HashMap<&str, Row<'_>> = row_list
-        .iter()
-        .filter_map(|&r| {
-            let vid = r.route().map(|rt| s(&rt.params["videoId"])).unwrap_or("");
-            (!vid.is_empty()).then_some((vid, r))
-        })
-        .collect();
-    let filtered_items: Vec<&Value> = all
-        .iter()
-        .filter(|i| !pending || i["watched"] != true)
-        .collect();
-    let exact_zip = row_list.len() == filtered_items.len();
-    let owned_rows: Vec<RowData> = filtered_items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let vid = video_id(item);
-            if let Some(&r) = row_by_id.get(vid) {
-                RowData::from_row(r)
-            } else if exact_zip {
-                RowData::from_row(row_list[i])
-            } else {
-                later_row(item)
-            }
-        })
-        .collect();
-    let entries: Vec<Video<'_>> = owned_rows
-        .iter()
-        .zip(filtered_items.iter().copied())
-        .map(|(row, item)| Video {
-            row: row.as_row(),
-            item,
-        })
-        .collect();
-
+    let entries = activity_entries(page);
     let bar = QueueBar::new(ui, Source::Later, loading || !menu.is_empty());
     let mut y = 56.;
     let mut body_h = 0.;
@@ -2027,18 +1925,6 @@ fn folder_cards(
     56. + folders.len().div_ceil(2) as f32 * pitch
 }
 
-fn find_local_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
-    if !node.is_object() || id.is_empty() {
-        return None;
-    }
-    if node["id"] == id {
-        return Some(node);
-    }
-    list(&node["children"])
-        .iter()
-        .find_map(|child| find_local_folder(child, id))
-}
-
 fn build_local_folders(page: &Page) -> Vec<RowData> {
     let root = &page.extra["favorites"];
     let row_by_id: HashMap<&str, Row<'_>> = rows(page)
@@ -2111,20 +1997,9 @@ fn build_local_folders(page: &Page) -> Vec<RowData> {
 }
 
 fn active_local_folder_id<'a>(ui: &'a Ui<'_>, page: &'a Page) -> &'a str {
-    let root = &page.extra["favorites"];
-    let param_id = s(&ui.route.params["folderId"]);
-    if !param_id.is_empty() && (!root.is_object() || find_local_folder(root, param_id).is_some()) {
-        return param_id;
-    }
-    let extra_id = s(&page.extra["folderId"]);
-    if !extra_id.is_empty() && (!root.is_object() || find_local_folder(root, extra_id).is_some()) {
-        return extra_id;
-    }
-    list(&root["children"])
-        .first()
-        .map(|n| s(&n["id"]))
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| s(&root["id"]))
+    page.extra["folderId"]
+        .as_str()
+        .unwrap_or_else(|| s(&ui.route.params["folderId"]))
 }
 
 fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
@@ -2219,8 +2094,16 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                     ui.icon("favorites", 20., y + 18., 22., ui.p.muted);
                 } else {
                     ui.image_view(
-                        ImageSpec::new(row.image, ImageRole::Thumbnail, 10., y + 10., 40., 40., 10.)
-                            .with_backdrop(ui.p.soft),
+                        ImageSpec::new(
+                            row.image,
+                            ImageRole::Thumbnail,
+                            10.,
+                            y + 10.,
+                            40.,
+                            40.,
+                            10.,
+                        )
+                        .with_backdrop(ui.p.soft),
                     );
                 }
                 ui.text(
@@ -2578,24 +2461,57 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
         }
         y += 36. + 20.;
     }
-    let query_lower = query.to_lowercase();
-    let mut filtered: Vec<_> = entries
-        .into_iter()
-        .filter(|v| {
-            query_lower.is_empty()
-                || v.row.title.to_lowercase().contains(&query_lower)
-                || v.author().to_lowercase().contains(&query_lower)
-        })
-        .collect();
-    match key.as_str() {
-        "title" => filtered.sort_by_key(|v| v.row.title),
-        "author" => filtered.sort_by(|a, b| {
-            a.author()
-                .cmp(b.author())
-                .then(a.row.title.cmp(b.row.title))
-        }),
-        "duration" => filtered.sort_by_key(|v| std::cmp::Reverse(n(&v.item["durationMs"]))),
-        _ => {}
+    let mut filtered = entries;
+    if !query.is_empty() || !key.is_empty() {
+        #[derive(serde::Deserialize)]
+        struct Order {
+            term: String,
+            columns: Vec<String>,
+            descending: bool,
+        }
+        let order = match ui
+            .scene
+            .script
+            .program()
+            .library::<Order>(&json!({"op":"folderOrder","query":query,"sort":key}))
+        {
+            Ok(plan) => plan,
+            Err(e) => {
+                return y + empty(
+                    ui,
+                    b.down(y),
+                    &e.to_string(),
+                    "",
+                    Some(Button::new("重试", Action::Refresh)),
+                );
+            }
+        };
+        if !order.term.is_empty() {
+            filtered.retain(|v| {
+                v.row.title.to_lowercase().contains(order.term.as_str())
+                    || v.author().to_lowercase().contains(order.term.as_str())
+            });
+        }
+        if !order.columns.is_empty() {
+            filtered.sort_by(|a, b| {
+                let result = order
+                    .columns
+                    .iter()
+                    .map(|key| match key.as_str() {
+                        "title" => a.row.title.cmp(b.row.title),
+                        "author" => a.author().cmp(b.author()),
+                        "duration" => n(&a.item["durationMs"]).cmp(&n(&b.item["durationMs"])),
+                        _ => std::cmp::Ordering::Equal,
+                    })
+                    .find(|c| !c.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                if order.descending {
+                    result.reverse()
+                } else {
+                    result
+                }
+            });
+        }
     }
     if filtered.is_empty() && !ui.loading {
         if !query.is_empty() {
@@ -2624,100 +2540,7 @@ fn create_cloud(page: &Page) -> Action {
     }
 }
 
-fn picker_tab(params: &Value, tab: &str) -> Action {
-    // Avoid copying transient player state from the render-only route.
-    let mut next = json!({"pick":params["pick"],"tab":tab});
-    for (key, value) in params.as_object().into_iter().flatten() {
-        if key.starts_with(PICK_LOCAL) || key.starts_with(PICK_CLOUD) || key == "folderId" {
-            next[key] = value.clone();
-        }
-    }
-    Action::Replace(Route::new("favorites", next))
-}
-
-// App merges ui.params at the top level. One key per folder keeps rapid
-// taps on different rows independent, even before the next paint.
-const PICK_LOCAL: &str = "pick.local.";
-const PICK_CLOUD: &str = "pick.cloud.";
-
-fn picker_choice(params: &Value, button: &Button) -> (bool, Action) {
-    // The model describes the original membership and the native operation.
-    // A checkbox only edits this route. Never forward the row's operation.
-    let key = match &button.action {
-        Action::Run("favorite.addVideo" | "favorite.removeVideo", data) => {
-            let id = s(&data["folderId"]);
-            if id.is_empty() {
-                return (button.active, Action::None);
-            }
-            format!("{PICK_LOCAL}{id}")
-        }
-        Action::Run("cloudFavorites.deal", data) => {
-            let field = if button.active {
-                "delFolderIds"
-            } else {
-                "addFolderIds"
-            };
-            let id = n(&data[field][0]);
-            if id == 0 {
-                return (button.active, Action::None);
-            }
-            format!("{PICK_CLOUD}{id}")
-        }
-        _ => return (button.active, Action::None),
-    };
-    let checked = params[&key].as_bool().unwrap_or(button.active);
-    // A null patch clears the override when the initial value is restored.
-    let next = (checked == button.active).then_some(!checked);
-    (checked, Action::Run("ui.params", json!({(key):next})))
-}
-
-fn picker_submit(params: &Value) -> Action {
-    let (mut add_local, mut del_local) = (Vec::new(), Vec::new());
-    let (mut add_cloud, mut del_cloud) = (Vec::new(), Vec::new());
-    for (key, value) in params.as_object().into_iter().flatten() {
-        let Some(checked) = value.as_bool() else {
-            continue;
-        };
-        if let Some(id) = key.strip_prefix(PICK_LOCAL) {
-            (if checked {
-                &mut add_local
-            } else {
-                &mut del_local
-            })
-            .push(id);
-        } else if let Some(id) = key
-            .strip_prefix(PICK_CLOUD)
-            .and_then(|id| id.parse::<u64>().ok())
-        {
-            (if checked {
-                &mut add_cloud
-            } else {
-                &mut del_cloud
-            })
-            .push(id);
-        }
-    }
-    Action::Run(
-        "favorite.applySelection",
-        json!({
-            "videoId": params["pick"],
-            "addNodeIds": add_local, "removeNodeIds": del_local,
-            "addFolderIds": add_cloud, "delFolderIds": del_cloud,
-        }),
-    )
-}
-
-fn picker_actions(params: &Value, pending: bool, loading: bool) -> (Action, Action) {
-    if pending {
-        (Action::None, Action::None)
-    } else if loading {
-        (Action::Back, Action::None)
-    } else {
-        (Action::Back, picker_submit(params))
-    }
-}
-
-fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
+fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -> f32 {
     let b = b.limit(448.);
     let mode = s(&ui.route.params["mode"]).to_string();
     let organize = n(&ui.route.params["srcFolderId"]) > 0;
@@ -2764,7 +2587,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
             at.y += step;
         }
     }
-    for row in entries.iter() {
+    for (index, row) in entries.iter().enumerate() {
         let count = row.meta.rsplit(SEP).next().unwrap_or_default();
         let (selected, a) = if organize {
             let a = match mode.as_str() {
@@ -2774,9 +2597,11 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
             };
             (false, a)
         } else {
-            row.buttons.first().map_or((false, Action::None), |button| {
-                picker_choice(&ui.route.params, button)
-            })
+            draft
+                .choices
+                .get(index)
+                .cloned()
+                .unwrap_or((false, Action::None))
         };
         if !ui.pending && ui.hovered(at.x, at.y, at.w, 44.) {
             at.fill(ui, 44., 10., ui.p.soft);
@@ -2839,7 +2664,10 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
         let footer = at.down(dp(13.6));
         let width = ((at.w - 8.) * 0.5).clamp(0., 80.);
         let h = control(ui);
-        let (cancel, submit) = picker_actions(&ui.route.params, ui.pending, ui.loading);
+        let (cancel, submit) = draft
+            .buttons
+            .clone()
+            .unwrap_or((Action::None, Action::None));
         let label = if ui.pending { "保存中…" } else { "完成" };
         at.fill(ui, 1., 0., ui.p.line);
         pill(
@@ -2877,64 +2705,10 @@ fn synthesize_cloud_folder_row(folder: &Value) -> RowData {
                 )),
             ),
         )]
+    } else if folder["_library"]["mode"] == "edit" {
+        crate::library::cloud_edit_buttons(folder)
     } else {
-        let default = folder["isDefault"] == true;
-        let private = folder["isPrivate"] == true;
-        let edit = |field: &str, value: Value| {
-            let mut payload = json!({
-                "folderId": id,
-                "title": title,
-                "intro": s(&folder["intro"]),
-                "isPrivate": private,
-                "isDefault": default,
-                "ownership": "created",
-            });
-            payload[field] = value;
-            payload
-        };
-        let mut btns = Vec::new();
-        if !default {
-            btns.push(Button::new(
-                "重命名",
-                input(
-                    "收藏夹新名称",
-                    title,
-                    Action::Run("cloudFavorites.edit", edit("title", json!("$input"))),
-                ),
-            ));
-        }
-        btns.push(Button::new(
-            "编辑简介",
-            input(
-                "收藏夹简介",
-                s(&folder["intro"]),
-                Action::Run("cloudFavorites.edit", edit("intro", json!("$input"))),
-            ),
-        ));
-        let visibility = if private { "公开" } else { "私密" };
-        btns.push(Button::new(
-            format!("设为{visibility}"),
-            Action::Confirm(
-                format!("将“{title}”设为{visibility}收藏夹？"),
-                Box::new(Action::Run(
-                    "cloudFavorites.edit",
-                    edit("isPrivate", json!(!private)),
-                )),
-            ),
-        ));
-        if !default {
-            btns.push(Button::new(
-                "删除",
-                Action::Confirm(
-                    format!("删除 B 站收藏夹“{title}”和其中的所有收藏？"),
-                    Box::new(Action::Run(
-                        "cloudFavorites.delete",
-                        json!({"folderId": id, "isDefault": false, "ownership": "created"}),
-                    )),
-                ),
-            ));
-        }
-        btns
+        vec![]
     };
     RowData {
         title: title.to_owned(),
@@ -3461,11 +3235,8 @@ fn cloud_detail(
     y + body_h
 }
 
-fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let public = ui.route.params["readOnly"] == true
-        && ui.route.params["subscribed"] != true
-        && n(&ui.route.params["folderId"]) > 0;
-    if is_gate(ui, page, !public) {
+fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, public: bool) -> f32 {
+    if gate_required(page) {
         return gate(
             ui,
             b,
@@ -3819,30 +3590,9 @@ fn history_bucket(stamp: &Value, today: chrono::NaiveDate) -> usize {
     }
 }
 
-fn history_row(item: &Value, cloud: bool) -> RowData {
-    let remove = if cloud {
-        Action::Confirm(
-            "从 B 站云端历史中移除这条记录？".into(),
-            Box::new(Action::Run(
-                "history.cloudRemove",
-                json!({"kid": item["kid"], "videoId": item["videoId"], "aid": item["aid"]}),
-            )),
-        )
-    } else {
-        Action::Run("history.remove", json!({"videoId": item["videoId"]}))
-    };
-    RowData {
-        title: s(&item["title"]).to_owned(),
-        meta: String::new(),
-        image: cover(item).to_owned(),
-        open: item_open_action(item),
-        buttons: vec![Button::new("移除", remove)],
-    }
-}
-
 fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let cloud = ui.route.params["tab"] == "cloud";
-    if is_gate(ui, page, cloud) {
+    if gate_required(page) {
         return gate(
             ui,
             b,
@@ -3859,58 +3609,8 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let query = keyword.to_lowercase();
     let (mut y, reset) = history_tools(ui, b, page, cloud, all.len(), &keyword);
     let searching = cloud && !query.is_empty();
-    let row_list: Vec<Row<'_>> = rows(page).collect();
-    let filtered_items: Vec<&Value> = all
-        .iter()
-        .filter(|i| {
-            cloud
-                || query.is_empty()
-                || ["title", "authorName", "videoId"]
-                    .iter()
-                    .any(|key| s(&i[*key]).to_lowercase().contains(&query))
-        })
-        .collect();
-    let row_by_id: HashMap<&str, Row<'_>> = row_list
-        .iter()
-        .filter_map(|&r| {
-            let vid = r.route().map(|rt| s(&rt.params["videoId"])).unwrap_or("");
-            (!vid.is_empty()).then_some((vid, r))
-        })
-        .collect();
-    let exact_zip = row_list.len() == filtered_items.len();
-    let owned_rows: Vec<RowData> = filtered_items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let vid = video_id(item);
-            if let Some(&r) = row_by_id.get(vid) {
-                RowData::from_row(r)
-            } else if exact_zip {
-                RowData::from_row(row_list[i])
-            } else {
-                history_row(item, cloud)
-            }
-        })
-        .collect();
-    let mut entries: Vec<_> = owned_rows
-        .iter()
-        .zip(filtered_items.iter().copied())
-        .map(|(row, item)| Video {
-            row: row.as_row(),
-            item,
-        })
-        .collect();
-    if !searching {
-        if !query.is_empty() {
-            entries.retain(|v| {
-                v.row.title.to_lowercase().contains(&query)
-                    || v.author().to_lowercase().contains(&query)
-            });
-        }
-        entries.sort_by_key(|v| {
-            std::cmp::Reverse(date(&v.item["watchedAt"]).map(|t| t.timestamp_millis()))
-        });
-    }
+    let mut entries = activity_entries(page);
+    entries.sort_by_key(|v| std::cmp::Reverse(n(&v.item["_library"]["order"])));
     let mut body_h = 0.;
     let draw_body = |ui: &mut Ui<'_>| {
         if entries.is_empty() {
@@ -4071,7 +3771,7 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
         });
         return th + 16. + sched_h;
     }
-    if is_gate(ui, page, true) {
+    if gate_required(page) {
         return th
             + 16.
             + gate(
@@ -4291,46 +3991,16 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
 
 // usePgcTimeline exposes a seven-day window even when the host supplies
 // more days. Keep each episode and its host action together while sorting.
-fn week_window(days: &[Value]) -> std::ops::Range<usize> {
-    let today = days.iter().position(|d| d["isToday"] == true).unwrap_or(0);
-    let start = today.saturating_sub(3).min(days.len().saturating_sub(7));
-    start..(start + 7).min(days.len())
-}
-
-fn schedule_episode_row(item: &Value) -> RowData {
-    let published = item["published"] == true;
-    let id = if published && item["delayed"] != true && n(&item["epId"]) > 0 {
-        format!("ep{}", n(&item["epId"]))
-    } else {
-        format!("ss{}", n(&item["seasonId"]))
-    };
-    RowData {
-        title: s(&item["title"]).to_owned(),
-        meta: String::new(),
-        image: cover(item).to_owned(),
-        open: if id == "ss0" {
-            Action::None
-        } else {
-            Action::Go(Route::new("detail", json!({"videoId": id})))
-        },
-        buttons: vec![],
-    }
-}
-
 fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let kind = n(&ui.route.params["timelineType"]).max(1);
     let days = list(&page.extra["days"]);
-    let selected = days
-        .iter()
-        .find(|d| !ui.route.params["date"].is_null() && d["date"] == ui.route.params["date"])
-        .or_else(|| days.iter().find(|d| d["isToday"] == true))
-        .or_else(|| days.first());
+    let selection = &page.extra["_library"];
+    let selected = days.get(n(&selection["index"]) as usize);
     let episodes = selected.map_or(&[][..], |d| list(&d["episodes"]));
-    let mut owned_entries: Vec<(RowData, &Value)> = episodes
-        .iter()
-        .map(|item| (schedule_episode_row(item), item))
+    let owned_entries: Vec<_> = rows(page)
+        .zip(list(&selection["episodes"]))
+        .filter_map(|(row, index)| Some((RowData::from_row(row), episodes.get(n(index) as usize)?)))
         .collect();
-    owned_entries.sort_by_key(|(_, item)| n(&item["pubTs"]));
     let raw_types = group(page, "国创");
     let type_entries = [
         crate::tabs::Entry::new(
@@ -4380,9 +4050,11 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         let width = ui.measure(&count, 12.48, false) + 1.;
         b.right(width)
             .label(ui, &count, th, 12.48, false, ui.p.muted);
-        let window = week_window(days);
+        let window = n(&selection["start"]) as usize..n(&selection["end"]) as usize;
         let selected_date = selected.map(|d| s(&d["date"])).unwrap_or("");
-        let day_labels: Vec<(String, bool, Action)> = days[window]
+        let day_labels: Vec<(String, bool, Action)> = days
+            .get(window)
+            .unwrap_or_default()
             .iter()
             .map(|day| {
                 let today = day["isToday"] == true;
@@ -4959,8 +4631,11 @@ impl<'a> Message<'a> {
 }
 
 pub fn messages_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
-    if is_gate(ui, page, true)
-        || (!ui.loading && page.extra.is_null() && !is_gate(ui, page, false))
+    if !matches!(access(ui,page),Ok(decision) if decision["gate"]!=true) {
+        return 0.;
+    }
+    if gate_required(page)
+        || (!ui.loading && page.extra.is_null() && !gate_required(page))
         || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
     {
         return 0.;
@@ -4987,7 +4662,7 @@ pub fn messages_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) ->
 }
 
 fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if is_gate(ui, page, true) {
+    if gate_required(page) {
         let ctl = control(ui);
         let desktop = ui.w > crate::chrome::NARROW;
         let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
@@ -5699,77 +5374,6 @@ impl<'a> Download<'a> {
     }
 }
 
-fn synthesize_download_row(item: &Value) -> RowData {
-    let status = s(&item["status"]);
-    let title = s(&item["title"]);
-    let part = s(&item["partTitle"]);
-    let full_title = if !part.is_empty() && !title.contains(part) {
-        join(&[title, part])
-    } else {
-        title.to_owned()
-    };
-    let id = json!({"id": item["id"]});
-    let done = status == "completed";
-    let mut controls = vec![];
-    match status {
-        "completed" => {}
-        "paused" | "failed" => {
-            controls.push(Button::new(
-                if status == "failed" {
-                    "重试"
-                } else {
-                    "继续"
-                },
-                Action::Run("downloads.resume", id.clone()),
-            ));
-        }
-        _ => {
-            controls.push(Button::new(
-                "暂停",
-                Action::Run("downloads.pause", id.clone()),
-            ));
-        }
-    }
-    controls.push(if done {
-        Button::new(
-            "删除",
-            Action::Confirm(
-                "删除此分集的离线文件？".into(),
-                Box::new(Action::Run("downloads.remove", id)),
-            ),
-        )
-    } else {
-        Button::new(
-            "取消",
-            Action::Confirm(
-                "取消任务并移除已下载的部分？".into(),
-                Box::new(Action::Run("downloads.cancel", id)),
-            ),
-        )
-    });
-    let open = if done {
-        Action::Play {
-            video_id: video_id(item).into(),
-            part_id: s(&item["partId"]).into(),
-            title: full_title.clone(),
-            cover: cover(item).into(),
-            start_ms: 0,
-        }
-    } else {
-        Action::Go(Route::new(
-            "detail",
-            json!({"videoId": video_id(item), "partId": item["partId"]}),
-        ))
-    };
-    RowData {
-        title: full_title,
-        meta: String::new(),
-        image: cover(item).to_owned(),
-        open,
-        buttons: controls,
-    }
-}
-
 fn downloads_skeleton(ui: &mut Ui<'_>, list: Strip) -> f32 {
     let small = ui.w <= 420.;
     let mobile = ui.w <= 600.;
@@ -5833,64 +5437,24 @@ fn downloads(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let b = b.limit(768.);
     let all = list(&page.extra["items"]);
     let loading = ui.loading && !page.extra["items"].is_array();
-    let done = all.iter().filter(|i| i["status"] == "completed").count();
+    let tab = page.extra["_library"]["tab"].as_str().unwrap_or("all");
+    let completed_items: Vec<_> = all
+        .iter()
+        .filter(|item| item["_library"]["operation"] == "play")
+        .collect();
+    let done = completed_items.len();
     let active = all.len() - done;
-    let tab = match s(&ui.route.params["tab"]) {
-        "completed" => "completed",
-        "active" => "active",
-        _ => "all",
-    };
-    let row_list: Vec<Row<'_>> = rows(page).collect();
-    let row_by_id: HashMap<String, Row<'_>> = row_list
+    let completed_rows: Vec<_> = completed_items
         .iter()
-        .filter_map(|&r| {
-            let id = r.buttons.iter().find_map(|btn| match &btn.action {
-                Action::Run(_, v) => Some(v["id"].to_string()),
-                Action::Confirm(_, inner) => match inner.as_ref() {
-                    Action::Run(_, v) => Some(v["id"].to_string()),
-                    _ => None,
-                },
-                _ => None,
-            })?;
-            (!id.is_empty() && id != "null").then_some((id, r))
-        })
+        .map(|i| crate::library::download_row(i))
         .collect();
-    let build_entries = |filter: fn(&Value) -> bool| -> (Vec<RowData>, Vec<&Value>) {
-        let items: Vec<&Value> = all.iter().filter(|item| filter(item)).collect();
-        let owned: Vec<RowData> = items
-            .iter()
-            .map(|item| {
-                let key = item["id"].to_string();
-                row_by_id
-                    .get(&key)
-                    .map(|&r| RowData::from_row(r))
-                    .unwrap_or_else(|| synthesize_download_row(item))
-            })
-            .collect();
-        (owned, items)
-    };
-    let (completed_rows, completed_items) = build_entries(|i| i["status"] == "completed");
-    let completed_videos: Vec<Video<'_>> = completed_rows
+    let completed_videos: Vec<_> = completed_rows
         .iter()
-        .zip(completed_items.iter().copied())
-        .map(|(row, item)| Video {
-            row: row.as_row(),
-            item,
-        })
+        .filter_map(Row::from_block)
+        .zip(completed_items)
+        .map(|(row, item)| Video { row, item })
         .collect();
-    let (shown_rows, shown_items) = match tab {
-        "completed" => (completed_rows.clone(), completed_items.clone()),
-        "active" => build_entries(|i| i["status"] != "completed"),
-        _ => build_entries(|_| true),
-    };
-    let entries: Vec<Video<'_>> = shown_rows
-        .iter()
-        .zip(shown_items.iter().copied())
-        .map(|(row, item)| Video {
-            row: row.as_row(),
-            item,
-        })
-        .collect();
+    let entries = activity_entries(page);
     let mut y = 8.;
     y += download_header(ui, b.down(y), page, loading) + dp(18.4);
     y += download_tabs(
@@ -5948,11 +5512,42 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         return 0.;
     }
     let b = Strip { x, y, w };
+    let vm = ui.scene.script.program();
     let name = ui.route.name;
+    // A retained snapshot can contain only native columns during replacement.
+    // Resolve it through the same controller used for initial and local reads.
+    let restored;
+    let changed = ui.route.params["tab"] != "cloud"
+        && page.extra["_library"]["count"]
+            .as_u64()
+            .is_some_and(|count| count != list(&page.extra["items"]).len() as u64);
+    let page = if (page.blocks.is_empty() || changed)
+        && !ui.loading
+        && (page.extra["items"].is_array() || page.extra["days"].is_array())
+    {
+        match crate::library::local_view(&vm, ui.route, ui.route, page) {
+            Ok(Some((view, _))) => {
+                restored = view;
+                &restored
+            }
+            Ok(None) => page,
+            Err(error) => {
+                return empty(
+                    ui,
+                    b,
+                    &error,
+                    "",
+                    Some(Button::new("重试", Action::Refresh)),
+                );
+            }
+        }
+    } else {
+        page
+    };
     let tab = s(&ui.route.params["tab"]).to_owned();
     // Preserve generic host blocks on error and the shared VideoTile renderer
     // when the host supplies a Grid instead of the row/action representation.
-    if (!ui.loading && page.extra.is_null() && !is_gate(ui, page, false))
+    if (!ui.loading && page.extra.is_null() && !gate_required(page))
         || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
     {
         let mut h = 0.;
@@ -5964,6 +5559,28 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     if name == "downloads" {
         return downloads(ui, b, page);
     }
+    let permission = match access(ui, page) {
+        Ok(decision) => decision,
+        Err(error) => {
+            return empty(
+                ui,
+                b,
+                &error,
+                "",
+                Some(Button::new("重试", Action::Refresh)),
+            );
+        }
+    };
+    let gate_page;
+    let page = if permission["gate"] == true && !gate_required(page) {
+        gate_page = Page {
+            extra: json!({"authRequired":true}),
+            ..Page::default()
+        };
+        &gate_page
+    } else {
+        page
+    };
     if name == "messages" {
         return messages(ui, b.limit(976.), page) + 16.;
     }
@@ -5981,6 +5598,28 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let pick = !s(&ui.route.params["pick"]).is_empty();
     let organize = n(&ui.route.params["srcFolderId"]) > 0;
     let picker_view = pick || organize;
+    let draft = if pick {
+        match Picker::read(
+            &vm,
+            &ui.route.params,
+            rows(page).map(|r| r.buttons.first()),
+            ui.pending,
+            ui.loading,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return empty(
+                    ui,
+                    b,
+                    &error,
+                    "",
+                    Some(Button::new("重试", Action::Refresh)),
+                );
+            }
+        }
+    } else {
+        Picker::default()
+    };
     let top_key = if history_page {
         "history.top"
     } else if pick {
@@ -5991,7 +5630,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let start = if organize {
         0.
     } else {
-        let source = routes(ui, page, history_page);
+        let source = routes(ui, page, history_page, &draft);
         let entries: Vec<_> = source
             .iter()
             .map(|entry| crate::tabs::Entry::new(&entry.label, entry.active, entry.action.clone()))
@@ -6004,11 +5643,11 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         content = match name {
             "history" => history(ui, body, page),
             "later" => later(ui, body, page),
-            _ if picker_view && !is_gate(ui, page, tab == "cloud") => {
-                picker(ui, body, page, tab == "cloud")
+            _ if picker_view && !gate_required(page) => {
+                picker(ui, body, page, tab == "cloud", &draft)
             }
             _ => match tab.as_str() {
-                "cloud" => cloud_favorites(ui, body, page),
+                "cloud" => cloud_favorites(ui, body, page, permission["external"] == true),
                 "pgc" | "timeline" => follows(ui, body, page, tab == "timeline"),
                 _ => local_favorites(ui, body, page),
             },
@@ -6026,6 +5665,42 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
 mod tests {
     use super::*;
     use chrono::{Days, NaiveDate};
+
+    fn picker_plan(
+        params: &Value,
+        button: Option<&Button>,
+        pending: bool,
+        loading: bool,
+    ) -> Picker {
+        let vm = crate::script::Script::new().unwrap().program();
+        Picker::read(&vm, params, std::iter::once(button), pending, loading).unwrap()
+    }
+
+    fn picker_tab(params: &Value, tab: &str) -> Action {
+        picker_plan(params, None, false, false).tab(tab)
+    }
+
+    fn picker_choice(params: &Value, button: &Button) -> (bool, Action) {
+        picker_plan(params, Some(button), false, false)
+            .choices
+            .remove(0)
+    }
+
+    fn picker_actions(params: &Value, pending: bool, loading: bool) -> (Action, Action) {
+        picker_plan(params, None, pending, loading).buttons.unwrap()
+    }
+
+    fn picker_submit(params: &Value) -> Action {
+        picker_actions(params, false, false).1
+    }
+
+    fn week_window(days: &[Value]) -> std::ops::Range<usize> {
+        let vm = crate::script::Script::new().unwrap().program();
+        let window: Value = vm
+            .library(&json!({"op":"days","days":days,"date":null}))
+            .unwrap();
+        n(&window["start"]) as usize..n(&window["end"]) as usize
+    }
 
     fn stage(params: &mut Value, action: Action) {
         let Action::Run("ui.params", Value::Object(fields)) = action else {

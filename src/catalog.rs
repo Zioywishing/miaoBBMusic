@@ -6,7 +6,30 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 mod browse;
+pub(crate) use browse::{DiscoveryCache, FeedPlan, LoadPlan, feed_input, plan, token};
 mod comments;
+pub(crate) use comments::{CommentQuery, comment_query, discussion_input, id as social_id};
+use serde::{Deserialize, de::DeserializeOwned};
+
+/// Every page has at most one outstanding decision. Dropping an aborted
+/// request also closes its response channel before the VM is entered.
+pub(crate) trait SocialOwner {
+    async fn decide<T: DeserializeOwned + Send>(&self, input: Value) -> Result<T>;
+}
+
+#[cfg(test)]
+impl SocialOwner for crate::bindings::Program {
+    async fn decide<T: DeserializeOwned + Send>(&self, input: Value) -> Result<T> {
+        self.social(&input).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReadPolicy {
+    timeout_ms: u64,
+    retry_ms: Option<u64>,
+}
 
 // Only idempotent page reads qualify. Never resubmit a post, bypass a
 // service rejection, or spin on an exhausted cursor.
@@ -28,27 +51,41 @@ fn transient_page_error(e: &str) -> bool {
         .iter()
         .any(|k| e.contains(k))
 }
-async fn read_discussion(host: &Host, method: &str, payload: &Value) -> Result<Value> {
-    debug_assert!(matches!(method, "comments.list" | "comments.replies"));
+async fn read_discussion(
+    host: &Host,
+    method: &str,
+    payload: &Value,
+    policy: &ReadPolicy,
+) -> Result<Value> {
+    if !matches!(method, "comments.list" | "comments.replies") {
+        return Err("无效的评论读取操作".into());
+    }
     let read = || async {
         tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(policy.timeout_ms),
             call(host, method, payload.clone()),
         )
         .await
         .map_err(|_| "加载超时，请重试".to_owned())?
     };
     match read().await {
-        Err(e) if transient_page_error(&e) => {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Err(e) if policy.retry_ms.is_some() && transient_page_error(&e) => {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                policy.retry_ms.unwrap_or_default(),
+            ))
+            .await;
             read().await
         }
         result => result,
     }
 }
-pub(crate) async fn video_replies(host: &Host, payload: Value) -> Result<Value> {
+pub(crate) async fn video_replies(
+    host: &Host,
+    payload: Value,
+    policy: ReadPolicy,
+) -> Result<Value> {
     let (data, blocked) = tokio::join!(
-        read_discussion(host, "comments.replies", &payload),
+        read_discussion(host, "comments.replies", &payload, &policy),
         Blocklist::read(host)
     );
     let mut page = data?;
@@ -63,22 +100,21 @@ mod tests;
 mod video;
 #[cfg(test)]
 use browse::search_jump;
-pub use video::{
-    CloudResumeResolved, apply_detail_supplement, build_cloud_resume_payload, detail_supplement,
-    resolve_media_with_cloud_resume,
+pub(crate) use video::{
+    DetailEvent, apply_detail_supplement, build_cloud_resume_payload, detail_panel,
+    detail_supplement, fetch_detail,
 };
 
-pub async fn load(host: &Host, route: &Route) -> Result<Page> {
+pub(crate) async fn load(
+    host: &Host,
+    route: &Route,
+    plan: Result<LoadPlan>,
+    owner: &impl SocialOwner,
+) -> Result<Page> {
+    let plan = plan?;
     match route.name {
-        "home" | "ranking" => browse::feed(host, route).await,
-        "search" => browse::search(host, route).await,
-        "live" => browse::live(host, route).await,
-        "following" => social::following(host, route).await,
-        "groups" => groups::load(host, route).await,
-        "dynamic" => social::article(host, route).await,
-        "space" | "collection" => social::space(host, route).await,
-        "detail" => video::detail(host, route).await,
-        "comments" => comments::list(host, route).await,
+        "home" | "ranking" | "search" | "following" | "space" | "collection" | "groups"
+        | "dynamic" | "comments" | "live" => browse::load(host, route, plan, owner).await,
         "image" => Ok(Page::default()),
         _ => Err(format!("无法打开页面 {}", route.name)),
     }

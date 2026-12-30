@@ -4,7 +4,9 @@ use crate::{
     model::{Action, Route},
     ui::Ui,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use skia_safe::{
     self as sk, AutoCanvasRestore, BlurStyle, Canvas, Color, MaskFilter, PaintCap, PaintJoin, Path,
     Rect,
@@ -42,55 +44,6 @@ pub fn metrics(_: f32, _: f32, route: &Route, settings: &Value) -> (f32, f32) {
         (52., 0.)
     }
 }
-pub fn title(route: &Route) -> &'static str {
-    match route.name {
-        "favorites" if route.params["pick"].as_str().is_some_and(|s| !s.is_empty()) => "收藏到",
-        "favorites" => "我的收藏",
-        "later" => "稍后再看",
-        "history" => "观看历史",
-        "downloads" => "离线缓存",
-        "plugins" => "插件管理",
-        "plugin" => "插件详情",
-        "login" => "账号与登录",
-        "settings" => match route.params["section"].as_str() {
-            Some("appearance") => "外观",
-            Some("content") => "界面与内容",
-            Some("playback") => "播放体验",
-            Some("storage") => "存储空间",
-            Some("backup") => "备份与迁移",
-            Some("diagnostics") => "关于与诊断",
-            Some("shortcuts") => "快捷键说明",
-            Some("blocklist") => "屏蔽管理",
-            _ => "设置",
-        },
-        "space" if route.params["standalone"] == true => "关注与粉丝",
-        "space" => "个人空间",
-        "collection" => "合集详情",
-        "groups" => "关注与分组",
-        "dynamic" => "动态详情",
-        "comments" => "评论",
-        "image" => "图片",
-        "live" => "直播",
-        "ranking" => "排行榜",
-        _ => "",
-    }
-}
-pub fn account(auth: &Value) -> Route {
-    if auth["status"] != "authenticated" {
-        return Route::root("login");
-    }
-    let id = &auth["user"]["id"];
-    if let Some(mid) = id
-        .as_u64()
-        .or_else(|| id.as_str()?.parse().ok())
-        .filter(|id| *id > 0)
-    {
-        Route::new("space", json!({"mid":mid}))
-    } else {
-        Route::root("login")
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dock {
     pub track: Rect,
@@ -351,19 +304,12 @@ pub(crate) fn page_scaffold(
     ui: &mut Ui<'_>,
     content_x: f32,
     height: f32,
+    plan: &crate::bindings::view::Composition,
     body: impl FnOnce(&mut Ui<'_>) -> f32,
 ) {
     ui.scroll("page", 0., 0., ui.w, height, body);
     let top = inset(ui.settings, "safeAreaInsetTop");
     let bar_h = metrics(ui.w, ui.h, ui.route, ui.settings).0;
-    let stage = matches!(ui.route.name, "player" | "detail")
-        || (ui.route.name == "live" && !ui.route.params["roomId"].is_null());
-    let idle_search = ui.route.name == "search"
-        && ui.route.params["query"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
     if bar_h > 0. {
         fade_mask(ui, 0., 0., ui.w, top + bar_h, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, top + bar_h, Action::None);
@@ -376,7 +322,7 @@ pub(crate) fn page_scaffold(
         );
         bar.back(ui, ui.p.ink);
         ui.text(
-            title(ui.route),
+            &plan.title,
             bar.title.left,
             top + 11.,
             bar.title.width(),
@@ -385,7 +331,7 @@ pub(crate) fn page_scaffold(
             ui.p.ink,
             1,
         );
-    } else if !stage && !idle_search && top > 0. {
+    } else if plan.fade && top > 0. {
         let fade = top.min(6.);
         fade_mask(ui, 0., 0., ui.w, (top - fade).max(0.), fade, ui.p.bg);
         ui.hit(0., 0., ui.w, top, Action::None);

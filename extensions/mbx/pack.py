@@ -24,6 +24,8 @@ import tempfile
 import zipfile
 
 
+MANIFEST_API = 3
+NATIVE_ABI = 2
 LIMIT = 256 << 20
 PROOF = "META-INF/MBX.SIG"
 LIBS = "native/android-arm64/"
@@ -85,7 +87,7 @@ def validate_name(name, directory=False):
 def unique(pairs):
     data = {}
     for key, value in pairs:
-        require(key not in data and len(key) <= 128, f"invalid or duplicate JSON field {key!r}")
+        require(key not in data and len(key.encode("utf-16-le")) <= 256, "invalid or duplicate JSON field")
         data[key] = value
     return data
 
@@ -94,6 +96,8 @@ def parse_manifest(raw):
     require(len(raw) <= 16384, "plugin.json exceeds 16 KiB")
     data = json.loads(raw.decode("utf8"), object_pairs_hook=unique)
     require(isinstance(data, dict), "expected manifest object")
+    require(type(data.get("api")) is int and data["api"] == MANIFEST_API,
+            f"MBX {MANIFEST_API} required, rebuild this plugin with the current SDK")
     budget = 2048
 
     def visit(v, depth):
@@ -173,7 +177,6 @@ def validate(files):
         validate_name(path)
         require(len(payload) <= MAX_SIZE.get(path, LIMIT), f"{path} exceeds size limit")
     manifest = parse_manifest(files["plugin.json"])
-    require(type(manifest["api"]) is int and manifest["api"] == 2, "MBX 2 required, rebuild this plugin")
     native = manifest.get("native", {})
     require(isinstance(native, dict), "expected native object")
     interfaces = native.get("interfaces", [])
@@ -215,8 +218,18 @@ def validate(files):
             ids.add(key)
             text(entry["label"], 64)
             if field == "parameters":
+                for retired in ("slot", "source"):
+                    require(retired not in entry, f"MBX 3 does not support parameter.{retired}")
                 default = entry["default"]
                 require(type(default) in (int, float) and 0 <= default <= 1, f"invalid default: {key}")
+    presets = manifest.get("presets", [])
+    require(isinstance(presets, list), "invalid presets")
+    parameters = {p["id"] for p in manifest.get("parameters", [])}
+    for preset in presets:
+        values = preset.get("values") if isinstance(preset, dict) else None
+        require(isinstance(values, dict) and values and all(
+            key in parameters and type(value) in (int, float) and 0 <= value <= 1
+            for key, value in values.items()), "expected normalized preset.values by parameter id")
     for role in ("panel", "main"):
         name = role + ".js"
         if role in manifest:
@@ -230,6 +243,7 @@ def validate(files):
     if effect is not None:
         require(isinstance(effect, dict) and isinstance(effect.get("node"), str)
                 and re.fullmatch("[A-Za-z][a-zA-Z0-9._-]*", effect["node"]), "invalid effect node")
+        require("presetSlot" not in effect, "MBX 3 does not support effect.presetSlot")
         android = effect.get("android")
         desktop = files.get("assets/filter.js")
         require(android is not None or desktop, "no audio effect entry")
@@ -242,7 +256,7 @@ def validate(files):
     if "native" not in manifest:
         require(("main.js" in files or effect is not None) and not provided and not desktops, "expected main.js or a declared native entry")
         return manifest
-    require(native.get("abi") == 2 and interfaces, "native ABI 2 and interfaces required")
+    require(native.get("abi") == NATIVE_ABI and interfaces, f"native ABI {NATIVE_ABI} and interfaces required")
     require(provided or desktops, "no native module")
     for folder in desktops:
         platform = folder.split("/")[1]
@@ -334,6 +348,8 @@ def read_source(folder, key):
                 "unpacked size or file count exceeds host limits")
         files[name] = path.read_bytes()
     add(folder / "plugin.json")
+    # Reject incompatible sources before invoking Bun on any entry point.
+    parse_manifest(files["plugin.json"])
     for role in ("main", "panel"):
         src, built = folder / (role + ".ts"), folder / (role + ".js")
         if src.exists() and not built.exists():

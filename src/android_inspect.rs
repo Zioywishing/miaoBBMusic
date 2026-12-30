@@ -197,7 +197,7 @@ pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
             .find(|&(x, y)| {
                 app.scene
                     .hit(engine, x, y)
-                    .is_some_and(|target| target.node == id)
+                    .is_some_and(|target| target.binding_id == id)
             })
         else {
             continue;

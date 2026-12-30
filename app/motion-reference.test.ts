@@ -447,6 +447,14 @@ test('cached cover ticks only change the returned sample, keeping native slots a
   const { engine, skia } = mock.core;
   const original = globalThis.__lim_core;
   const app = Object.getOwnPropertyDescriptor(globalThis, '__app');
+  const port = Object.getOwnPropertyDescriptor(globalThis, '__miaobili');
+  const unexpected = () => {
+    throw new Error('Layout requested an async host operation');
+  };
+  Object.defineProperty(globalThis, '__miaobili', {
+    configurable: true,
+    value: { suggest: unexpected, unread: unexpected, readSystem: unexpected, cancel: unexpected },
+  });
   let sizes = 0;
   let matrices = 0;
   globalThis.__lim_core = {
@@ -509,6 +517,8 @@ test('cached cover ticks only change the returned sample, keeping native slots a
     expect(mock.liveNodeCount()).toBe(1); // host-owned root
   } finally {
     globalThis.__lim_core = original;
+    if (port) Object.defineProperty(globalThis, '__miaobili', port);
+    else Reflect.deleteProperty(globalThis, '__miaobili');
     if (app) Object.defineProperty(globalThis, '__app', app);
     else Reflect.deleteProperty(globalThis, '__app');
   }

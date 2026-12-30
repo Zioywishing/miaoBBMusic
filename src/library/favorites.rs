@@ -1,7 +1,7 @@
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
-pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
+pub(super) fn header(params: &Value) -> Page {
     let pick = s(&params["pick"]);
     let current = s(&params["tab"]);
     let mut p = page(if pick.is_empty() {
@@ -41,84 +41,127 @@ pub(super) async fn load(host: &Host, params: &Value) -> Result<Page> {
         ]);
     }
     p.blocks.push(Block::Buttons(tabs));
-    if current == "timeline" {
-        timeline(host, params, &mut p).await?;
-        return Ok(p);
-    }
-    let core = snapshot(host).await?;
-    let signed_in = core["auth"]["status"] == "authenticated";
-    match current {
-        "cloud"
-            if params["readOnly"] == true
-                && params["subscribed"] != true
-                && number(&params["folderId"]) > 0 =>
-        {
-            // Public folders opened from another user's space do not need the viewer's list.
-            resources(host, params, &mut p, signed_in, &core["favorites"]).await?;
-        }
-        "cloud" | "pgc" if login_required(&mut p, &core["auth"]) => {}
-        "pgc" => followed(host, params, &mut p).await?,
-        "cloud" => {
-            let mut selection = params.clone();
-            let mut folders = Value::Null;
-            let mut show_resources = pick.is_empty() && number(&params["srcFolderId"]) == 0;
-            let keep_folders =
-                params["_keepFolders"] == true && number(&params["folderId"]) > 0 && show_resources;
-            if number(&params["page"]) <= 1 && !keep_folders {
-                if let Err(error) = cloud_folders(host, params, &mut p).await {
-                    if pick.is_empty() {
-                        return Err(error);
-                    }
-                    // Leave the tabs, local draft and cancel button accessible
-                    // while the cloud section is unavailable.
-                    p.extra = json!({"pickerError":true});
-                    return Ok(p);
-                }
-                if show_resources {
-                    folders = p.extra["folders"].take();
-                    let all = list(&folders);
-                    let selected = all
-                        .iter()
-                        .find(|folder| folder["id"] == params["folderId"])
-                        .or_else(|| all.first());
-                    if let Some(folder) = selected {
-                        selection["folderId"] = folder["id"].clone();
-                        let subscribed = folder["ownership"] == "collected";
-                        selection["readOnly"] = json!(subscribed);
-                        selection["subscribed"] = json!(subscribed);
-                    } else {
-                        show_resources = false;
-                    }
-                }
-            }
-            if show_resources {
-                let result = resources(host, &selection, &mut p, true, &core["favorites"]).await;
-                if let Err(error) = result {
-                    if folders.is_null() {
-                        return Err(error);
-                    }
-                    p.extra["folderId"] = selection["folderId"].clone();
-                    p.extra["items"] = json!([]);
-                    p.extra["resourcesError"] = json!(true);
-                    p.blocks.push(row(
-                        "收藏夹内容加载失败",
-                        "请检查网络后重试",
-                        "",
-                        Action::Refresh,
-                        vec![Button::new("重试", Action::Refresh)],
-                    ));
-                }
-            }
-            if !folders.is_null() {
-                p.extra["folders"] = folders;
-            }
-        }
-        _ => local(&core, params, &mut p),
+    p
+}
+
+pub(super) fn present(vm: &Program, params: &Value, plan: &Value, data: Value) -> Result<Page> {
+    let mut p = header(params);
+    match s(&plan["kind"]) {
+        "local" => local(vm, data, params, &mut p)?,
+        "timeline" => timeline(vm, params, &mut p, data, number(&plan["timelineType"]))?,
+        "followed" => followed(
+            vm,
+            params,
+            &mut p,
+            data,
+            number(&plan["followType"]),
+            number(&plan["followStatus"]),
+        )?,
+        _ => return Err("未知收藏类型".into()),
     }
     Ok(p)
 }
 
-fn find_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+pub(super) async fn load(
+    host: &Host,
+    params: &Value,
+    ctl: &Controller,
+    plan: Value,
+    mut core: Value,
+) -> Result<Page> {
+    let data=match s(&plan["kind"]) {
+        "timeline"=>call(host,"pgc.timeline",json!({"timelineType":number(&plan["timelineType"])})).await?,
+        "followed"=>call(host,"pgc.followList",json!({"followType":number(&plan["followType"]),"followStatus":number(&plan["followStatus"]),"page":number(&plan["page"])})).await?,
+        "folders"=>return cloud(host,params,ctl,plan,core["favorites"].take()).await,
+        "local"=>json!({"favorites":core["favorites"].take(),"favoriteVideos":core["favoriteVideos"].take()}),
+        _=>return Err("未知收藏类型".into())
+    };
+    let params = params.clone();
+    ctl.owner(move |vm| present(vm, &params, &plan, data)).await
+}
+
+async fn cloud(
+    host: &Host,
+    params: &Value,
+    ctl: &Controller,
+    plan: Value,
+    root: Value,
+) -> Result<Page> {
+    let mut p = header(params);
+    let mut selection = params.clone();
+    let mut folders = Value::Null;
+    if plan["list"] == true {
+        let data = match call(
+            host,
+            "cloudFavorites.folders",
+            json!({"videoId":s(&params["pick"])}),
+        )
+        .await
+        {
+            Ok(data) => data,
+            Err(_) if plan["picker"] == true => {
+                p.extra = json!({"pickerError":true});
+                return Ok(p);
+            }
+            Err(e) => return Err(e),
+        };
+        let params = params.clone();
+        p = ctl
+            .owner(move |vm| {
+                cloud_folders(vm, &params, &mut p, data)?;
+                Ok(p)
+            })
+            .await?;
+        if plan["show"] == true {
+            folders = p.extra["folders"].take();
+            let all = list(&folders);
+            let requested = all
+                .iter()
+                .position(|f| number(&f["id"]) == number(&selection["folderId"]));
+            let selected:Option<usize>=ctl.decide(json!({"op":"folder","requested":requested,"first":all.first().map(|_|0),"root":null})).await?;
+            let Some(f) = selected.and_then(|i| all.get(i)) else {
+                p.extra["folders"] = folders;
+                return Ok(p);
+            };
+            selection["folderId"] = f["id"].clone();
+            selection["readOnly"] = f["_library"]["readOnly"].clone();
+            selection["subscribed"] = f["_library"]["subscribed"].clone();
+        }
+    }
+    if plan["show"] == true {
+        let body = json!({"folderId":number(&selection["folderId"]),"keyword":s(&selection["keyword"]),
+            "order":plan["order"],"page":number(&plan["page"])});
+        match call(host, "cloudFavorites.resources", body).await {
+            Ok(data) => {
+                let signed = plan["signed"] == true;
+                p = ctl
+                    .owner(move |vm| {
+                        resources(vm, &selection, &mut p, signed, &root, data)?;
+                        Ok(p)
+                    })
+                    .await?;
+            }
+            Err(_) if folders.is_array() => {
+                p.extra =
+                    json!({"folderId":selection["folderId"],"items":[],"resourcesError":true});
+                p.blocks.push(row(
+                    "收藏夹内容加载失败",
+                    "请检查网络后重试",
+                    "",
+                    Action::Refresh,
+                    vec![Button::new("重试", Action::Refresh)],
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !folders.is_null() {
+        p.extra["folders"] = folders;
+    }
+    Ok(p)
+}
+
+pub(super) fn find_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
     if node["id"] == id {
         return Some(node);
     }
@@ -127,7 +170,7 @@ fn find_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
         .find_map(|child| find_folder(child, id))
 }
 
-fn flatten<'a>(node: &'a Value, folders: &mut Vec<&'a Value>) {
+pub(super) fn flatten<'a>(node: &'a Value, folders: &mut Vec<&'a Value>) {
     folders.push(node);
     for child in list(&node["children"]) {
         flatten(child, folders);
@@ -144,16 +187,20 @@ fn local_pick(folder: &Value, video: &str) -> Button {
     }
 }
 
-fn local(core: &Value, params: &Value, p: &mut Page) {
+fn local(vm: &Program, mut core: Value, params: &Value, p: &mut Page) -> Result<()> {
     let root = &core["favorites"];
-    let folder = find_folder(root, s(&params["folderId"]))
-        .or_else(|| list(&root["children"]).first())
-        .unwrap_or(root);
-    let id = s(&folder["id"]);
-    p.extra = json!({"favorites":root,"favoriteVideos":core["favoriteVideos"],"folderId":id});
-    let pick = s(&params["pick"]);
     let mut children = Vec::new();
     flatten(root, &mut children);
+    let requested = children
+        .iter()
+        .position(|f| f["id"] == s(&params["folderId"]));
+    let idx: usize = decide(
+        vm,
+        json!({"op":"folder","requested":requested,"first":children.get(1).map(|_|1),"root":0}),
+    )?;
+    let folder = *children.get(idx).ok_or("收藏夹已不存在")?;
+    let id = s(&folder["id"]);
+    let pick = s(&params["pick"]);
     let ids = list(&folder["videoIds"]);
     let videos: HashMap<_, _> = list(&core["favoriteVideos"])
         .iter()
@@ -243,7 +290,10 @@ fn local(core: &Value, params: &Value, p: &mut Page) {
         ));
     }
     if !pick.is_empty() {
-        return;
+        let id = json!(id);
+        core["folderId"] = id;
+        p.extra = core;
+        return Ok(());
     }
     if ids.is_empty() {
         p.blocks.push(Block::Empty(
@@ -278,6 +328,10 @@ fn local(core: &Value, params: &Value, p: &mut Page) {
             )],
         ));
     }
+    let id = json!(id);
+    core["folderId"] = id;
+    p.extra = core;
+    Ok(())
 }
 
 fn cloud_pick(folder_id: u64, video: &str, exists: bool) -> Button {
@@ -294,180 +348,9 @@ fn cloud_pick(folder_id: u64, video: &str, exists: bool) -> Button {
     .active(exists)
 }
 
-// Validate both parts of the draft before the first write. Identical requests
-// for a folder collapse to one target. Conflicting targets are not actionable.
-fn targets<T: Ord>(
-    data: &Value,
-    add: &str,
-    remove: &str,
-    parse: impl Fn(&Value) -> Option<T>,
-) -> Result<BTreeMap<T, bool>> {
-    let mut wanted = BTreeMap::new();
-    for (key, checked) in [(add, true), (remove, false)] {
-        let Some(ids) = data.get(key) else { continue };
-        for id in ids.as_array().ok_or("收藏夹列表无效")? {
-            let id = parse(id).ok_or("收藏夹编号无效")?;
-            if wanted.insert(id, checked).is_some_and(|old| old != checked) {
-                return Err("同一收藏夹不能同时添加和移除".into());
-            }
-        }
-    }
-    Ok(wanted)
-}
-
-#[derive(Default)]
-struct SaveResult {
-    saved: usize,
-    unchanged: usize,
-    failed: usize,
-    error: Option<String>,
-}
-
-impl SaveResult {
-    fn fail(&mut self, count: usize, error: String) {
-        self.failed += count;
-        self.error.get_or_insert(error);
-    }
-
-    fn summary(&self, name: &str) -> String {
-        let mut parts = Vec::new();
-        if self.saved > 0 {
-            parts.push(format!("已保存 {} 项", self.saved));
-        }
-        if self.unchanged > 0 {
-            parts.push(format!("已有 {} 项符合选择", self.unchanged));
-        }
-        if let Some(error) = &self.error {
-            parts.push(format!("保存失败 {} 项（{error}）", self.failed));
-        }
-        format!("{name}{}", parts.join("，"))
-    }
-}
-
-// The App retries the original payload on error. Compare with fresh state,
-// including successes from a previous attempt, before calling either writer.
-pub(super) async fn apply_selection(host: &Host, data: Value) -> Result<String> {
-    let video = s(&data["videoId"]);
-    if video.is_empty() {
-        return Err("缺少视频编号".into());
-    }
-    let local = targets(&data, "addNodeIds", "removeNodeIds", |id| {
-        let id = s(id);
-        (!id.is_empty()).then(|| id.to_owned())
-    })?;
-    let cloud = targets(&data, "addFolderIds", "delFolderIds", |id| {
-        let id = number(id);
-        (id > 0).then_some(id)
-    })?;
-    let mut messages = Vec::new();
-    let mut failed = false;
-    if !local.is_empty() {
-        let result = apply_local_selection(host, video, local).await;
-        failed |= result.failed > 0;
-        messages.push(result.summary("本地收藏"));
-    }
-    if !cloud.is_empty() {
-        let result = apply_cloud_selection(host, video, cloud).await;
-        failed |= result.failed > 0;
-        messages.push(result.summary("B 站收藏"));
-    }
-    if messages.is_empty() {
-        return Ok("收藏未更改".into());
-    }
-    let message = messages.join(" · ");
-    if failed { Err(message) } else { Ok(message) }
-}
-
-async fn apply_local_selection(
-    host: &Host,
-    video: &str,
-    targets: BTreeMap<String, bool>,
-) -> SaveResult {
-    let mut result = SaveResult::default();
-    let core = match snapshot(host).await {
-        Ok(core) => core,
-        Err(e) => {
-            result.fail(targets.len(), e);
-            return result;
-        }
-    };
-    let mut folders = Vec::new();
-    flatten(&core["favorites"], &mut folders);
-    let by_id: HashMap<_, _> = folders.into_iter().map(|f| (s(&f["id"]), f)).collect();
-    // Add first so that moving between folders keeps the video metadata.
-    for (checked, method) in [(true, "favorite.addVideo"), (false, "favorite.removeVideo")] {
-        for (id, &target) in &targets {
-            if target != checked {
-                continue;
-            }
-            let Some(folder) = by_id.get(id.as_str()) else {
-                result.fail(1, "收藏夹已不存在".into());
-                continue;
-            };
-            if list(&folder["videoIds"]).iter().any(|v| v == video) == checked {
-                result.unchanged += 1;
-                continue;
-            }
-            let body = json!({"videoId":video,"folderId":id});
-            match call(host, method, body).await {
-                Ok(_) => result.saved += 1,
-                Err(e) => result.fail(1, format!("{}，{e}", s(&folder["name"]))),
-            }
-        }
-    }
-    result
-}
-
-async fn apply_cloud_selection(
-    host: &Host,
-    video: &str,
-    targets: BTreeMap<u64, bool>,
-) -> SaveResult {
-    let mut result = SaveResult::default();
-    let folders = match call(host, "cloudFavorites.folders", json!({"videoId":video})).await {
-        Ok(data) => data,
-        Err(e) => {
-            result.fail(targets.len(), e);
-            return result;
-        }
-    };
-    let writable: HashMap<_, _> = list(&folders["folders"])
-        .iter()
-        .filter(|f| f["ownership"] == "created")
-        .filter_map(|f| Some((number(&f["id"]), f["favState"].as_bool()?)))
-        .collect();
-    let (mut add, mut del) = (Vec::new(), Vec::new());
-    for (id, target) in targets {
-        match writable.get(&id) {
-            None => result.fail(1, "收藏夹已不存在或不可编辑".into()),
-            Some(&current) if current == target => result.unchanged += 1,
-            Some(_) if target => add.push(id),
-            Some(_) => del.push(id),
-        }
-    }
-    let requested = add.len() + del.len();
-    if requested == 0 {
-        return result;
-    }
-    let body = json!({"videoId":video,"addFolderIds":add,"delFolderIds":del});
-    match call(host, "cloudFavorites.deal", body).await {
-        Ok(reply) => {
-            for (ids, field) in [(&add, "addedFolderIds"), (&del, "removedFolderIds")] {
-                let done: HashSet<_> = list(&reply[field]).iter().map(number).collect();
-                result.saved += ids.iter().filter(|&id| done.contains(id)).count();
-            }
-            if result.saved < requested {
-                result.fail(requested - result.saved, "B 站未确认全部更改".into());
-            }
-        }
-        Err(e) => result.fail(requested, e),
-    }
-    result
-}
-
 // The default folder permits changes to its description and privacy only.
 // Preserve the other fields when submitting an individual native input.
-fn cloud_edit_buttons(folder: &Value) -> Vec<Button> {
+pub(crate) fn cloud_edit_buttons(folder: &Value) -> Vec<Button> {
     let title = s(&folder["title"]);
     let default = folder["isDefault"] == true;
     let private = folder["isPrivate"] == true;
@@ -480,7 +363,7 @@ fn cloud_edit_buttons(folder: &Value) -> Vec<Button> {
         payload
     };
     let mut buttons = Vec::new();
-    if !default {
+    if folder["_library"]["rename"] == true {
         buttons.push(Button::new(
             "重命名",
             prompt(
@@ -507,7 +390,7 @@ fn cloud_edit_buttons(folder: &Value) -> Vec<Button> {
             edit("isPrivate", json!(!private)),
         ),
     ));
-    if !default {
+    if folder["_library"]["rename"] == true {
         buttons.push(Button::new(
             "删除",
             confirm(
@@ -520,10 +403,27 @@ fn cloud_edit_buttons(folder: &Value) -> Vec<Button> {
     buttons
 }
 
-async fn cloud_folders(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
+fn cloud_folders(vm: &Program, params: &Value, p: &mut Page, mut data: Value) -> Result<()> {
     let pick = s(&params["pick"]);
     let source = number(&params["srcFolderId"]);
-    let data = call(host, "cloudFavorites.folders", json!({"videoId":pick})).await?;
+    if let Some(items) = data["folders"].as_array_mut() {
+        for chunk in items.chunks_mut(BATCH) {
+            let input: Vec<_> = chunk
+                .iter()
+                .map(|f| project(f, &["id", "ownership", "isDefault", "favState"]))
+                .collect();
+            let rules: Vec<Value> = decide(
+                vm,
+                json!({"op":"folders","p":project(params,&["pick","srcFolderId"]),"items":input}),
+            )?;
+            if rules.len() != chunk.len() {
+                return Err("收藏夹数量不一致".into());
+            }
+            for (folder, rule) in chunk.iter_mut().zip(rules) {
+                folder["_library"] = rule;
+            }
+        }
+    }
     if source != 0 {
         p.title = "选择目标收藏夹".into();
     }
@@ -555,16 +455,17 @@ async fn cloud_folders(host: &Host, params: &Value, p: &mut Page) -> Result<()> 
     for folder in list(&data["folders"]) {
         let id = number(&folder["id"]);
         let title = s(&folder["title"]);
-        let collected = folder["ownership"] == "collected";
-        if id == source || (collected && (!pick.is_empty() || source != 0)) {
+        let mode = s(&folder["_library"]["mode"]);
+        let collected = folder["_library"]["subscribed"] == true;
+        if mode == "skip" {
             continue;
         }
         let mut buttons = vec![];
         let mut open = go(
             "favorites",
-            json!({"tab":"cloud","folderId":id,"readOnly":collected,"subscribed":collected}),
+            json!({"tab":"cloud","folderId":id,"readOnly":folder["_library"]["readOnly"],"subscribed":collected}),
         );
-        if source != 0 {
+        if mode == "transfer" {
             open = Action::None;
             let data = json!({"srcFolderId":source,"targetFolderId":id,"aids":[params["aid"]]});
             buttons.push(Button::new(
@@ -579,11 +480,11 @@ async fn cloud_folders(host: &Host, params: &Value, p: &mut Page) -> Result<()> 
                     data,
                 ),
             ));
-        } else if !pick.is_empty() {
-            let toggle = cloud_pick(id, pick, folder["favState"] == true);
+        } else if mode == "pick" {
+            let toggle = cloud_pick(id, pick, folder["_library"]["checked"] == true);
             open = toggle.action.clone();
             buttons.push(toggle);
-        } else if collected {
+        } else if mode == "unsubscribe" {
             buttons.push(Button::new(
                 "取消订阅",
                 confirm(
@@ -592,7 +493,7 @@ async fn cloud_folders(host: &Host, params: &Value, p: &mut Page) -> Result<()> 
                     json!({"folderId":id}),
                 ),
             ));
-        } else {
+        } else if mode == "edit" {
             buttons = cloud_edit_buttons(folder);
         }
         let scope = if collected {
@@ -622,19 +523,21 @@ async fn cloud_folders(host: &Host, params: &Value, p: &mut Page) -> Result<()> 
     Ok(())
 }
 
-async fn resources(
-    host: &Host,
+fn resources(
+    vm: &Program,
     params: &Value,
     p: &mut Page,
     signed_in: bool,
     local_root: &Value,
+    data: Value,
 ) -> Result<()> {
     let folder_id = number(&params["folderId"]);
-    let read_only = params["readOnly"] == true;
     let keyword = s(&params["keyword"]);
     let order = params["order"].as_str().unwrap_or("mtime");
-    let body = json!({"folderId":folder_id,"keyword":keyword,"order":order,"page":number(&params["page"]).max(1)});
-    let data = call(host, "cloudFavorites.resources", body).await?;
+    let policy: Value = decide(
+        vm,
+        json!({"op":"resources","p":controller::params(params),"signed":signed_in,"subscribed":data["isSubscribed"]==true,"count":list(&data["items"]).len()}),
+    )?;
     p.blocks.push(Block::Section(format!(
         "{} · {}",
         s(&data["title"]),
@@ -668,13 +571,13 @@ async fn resources(
             replace("favorites", search),
         ));
     }
-    if !list(&data["items"]).is_empty() {
+    if policy["importable"] == true {
         filters.push(Button::new(
             "导入本地",
             import_menu(local_root, folder_id, s(&data["title"])),
         ));
     }
-    if !read_only {
+    if policy["writable"] == true {
         filters.push(Button::new(
             "清理失效视频",
             confirm(
@@ -683,8 +586,8 @@ async fn resources(
                 json!({"folderId":folder_id}),
             ),
         ));
-    } else if signed_in && params["subscribed"] != true {
-        let subscribed = data["isSubscribed"] == true;
+    } else if policy["subscription"] != "none" {
+        let subscribed = policy["subscription"] == "unsubscribe";
         filters.push(if subscribed {
             Button::new(
                 "取消订阅",
@@ -702,72 +605,75 @@ async fn resources(
         });
     }
     p.blocks.push(Block::Buttons(filters));
-    for item in list(&data["items"]) {
-        let invalid = item["invalid"] == true;
-        let mut buttons = vec![];
-        if !read_only && number(&item["aid"]) > 0 {
-            if !invalid {
+    for chunk in list(&data["items"]).chunks(BATCH) {
+        let input: Vec<_> = chunk
+            .iter()
+            .map(|i| json!({"aid":number(&i["aid"])>0,"invalid":i["invalid"]==true}))
+            .collect();
+        let rules: Vec<Value> = decide(
+            vm,
+            json!({"op":"resourceItems","writable":policy["writable"],"items":input}),
+        )?;
+        if rules.len() != chunk.len() {
+            return Err("收藏条目数量不一致".into());
+        }
+        for (item, rule) in chunk.iter().zip(rules) {
+            let invalid = rule["open"] != true;
+            let mut buttons = vec![];
+            if rule["remove"] == true {
+                if rule["organize"] == true {
+                    buttons.push(Button::new(
+                        "整理",
+                        go(
+                            "favorites",
+                            json!({"tab":"cloud","srcFolderId":folder_id,"aid":item["aid"]}),
+                        ),
+                    ));
+                }
                 buttons.push(Button::new(
-                    "整理",
-                    go(
-                        "favorites",
-                        json!({"tab":"cloud","srcFolderId":folder_id,"aid":item["aid"]}),
+                    "移除",
+                    confirm(
+                        "将视频从这个 B 站收藏夹中移除？",
+                        "cloudFavorites.deal",
+                        json!({"aid":item["aid"],"delFolderIds":[folder_id]}),
                     ),
                 ));
             }
-            buttons.push(Button::new(
-                "移除",
-                confirm(
-                    "将视频从这个 B 站收藏夹中移除？",
-                    "cloudFavorites.deal",
-                    json!({"aid":item["aid"],"delFolderIds":[folder_id]}),
-                ),
+            let time = clock(number(&item["durationMs"]));
+            let meta = if invalid {
+                "视频已失效".into()
+            } else {
+                strings(&[s(&item["creator"]), &time])
+            };
+            p.blocks.push(row(
+                s(&item["title"]),
+                meta,
+                cover(item),
+                if invalid {
+                    Action::None
+                } else {
+                    detail(video_id(item))
+                },
+                buttons,
             ));
         }
-        let time = clock(number(&item["durationMs"]));
-        let meta = if invalid {
-            "视频已失效".into()
-        } else {
-            strings(&[s(&item["creator"]), &time])
-        };
-        p.blocks.push(row(
-            s(&item["title"]),
-            meta,
-            cover(item),
-            if invalid {
-                Action::None
-            } else {
-                detail(video_id(item))
-            },
-            buttons,
-        ));
     }
     if list(&data["items"]).is_empty() {
-        p.blocks.push(Block::Empty(
-            if keyword.is_empty() {
-                "此收藏夹暂无视频"
-            } else {
-                "没有匹配的视频"
-            }
-            .into(),
-        ));
+        p.blocks.push(Block::Empty(s(&policy["empty"]).into()));
     }
-    next_page(p, "favorites", params, data["hasMore"] == true);
+    next_page(vm, p, "favorites", params, &data, "folders")?;
     p.extra = data;
     Ok(())
 }
 
-async fn followed(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
-    let kind = number(&params["followType"]).max(1);
-    let status = number(&params["followStatus"]);
-    let data = call(
-        host,
-        "pgc.followList",
-        json!({
-            "followType":kind,"followStatus":status,"page":number(&params["page"]).max(1)
-        }),
-    )
-    .await?;
+fn followed(
+    vm: &Program,
+    params: &Value,
+    p: &mut Page,
+    data: Value,
+    kind: u64,
+    status: u64,
+) -> Result<()> {
     let mut filters = vec![];
     for (value, label) in [(1, "追番"), (2, "追剧")] {
         filters.push(tab(
@@ -835,14 +741,12 @@ async fn followed(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
         p.blocks
             .push(Block::Empty("当前分类还没有追看的内容".into()));
     }
-    next_page(p, "favorites", params, data["hasMore"] == true);
+    next_page(vm, p, "favorites", params, &data, "followed")?;
     p.extra = data;
     Ok(())
 }
 
-async fn timeline(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
-    let kind = number(&params["timelineType"]).max(1);
-    let data = call(host, "pgc.timeline", json!({"timelineType":kind})).await?;
+fn timeline(vm: &Program, params: &Value, p: &mut Page, mut data: Value, kind: u64) -> Result<()> {
     p.blocks.push(Block::Buttons(vec![
         tab(
             "番剧",
@@ -863,11 +767,18 @@ async fn timeline(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
         p.blocks.push(Block::Empty("近期暂无更新计划".into()));
         return Ok(());
     }
-    let selected = days
+    let days: Vec<_> = days
         .iter()
-        .find(|d| !params["date"].is_null() && d["date"] == params["date"])
-        .or_else(|| days.iter().find(|d| d["isToday"] == true))
-        .unwrap_or(&days[0]);
+        .map(|d| project(d, &["date", "isToday"]))
+        .collect();
+    let window: Value = decide(
+        vm,
+        json!({"op":"days","days":days,"date":s(&params["date"])}),
+    )?;
+    let idx = number(&window["index"]) as usize;
+    data["_library"] = window;
+    let days = list(&data["days"]);
+    let selected = days.get(idx).ok_or("日历日期无效")?;
     p.blocks.push(Block::Buttons(
         days.iter()
             .map(|d| {
@@ -885,30 +796,47 @@ async fn timeline(host: &Host, params: &Value, p: &mut Page) -> Result<()> {
             })
             .collect(),
     ));
-    for item in list(&selected["episodes"]) {
-        let published = item["published"] == true;
+    let mut ordered = Vec::new();
+    for chunk in list(&selected["episodes"]).chunks(BATCH) {
+        let input: Vec<_> = chunk
+            .iter()
+            .map(|i| project(i, &["published", "delayed", "epId", "seasonId", "pubTs"]))
+            .collect();
+        let rules: Vec<Value> = decide(vm, json!({"op":"episodes","items":input}))?;
+        if rules.len() != chunk.len() {
+            return Err("剧集数量不一致".into());
+        }
+        let start = ordered.len();
+        ordered.extend(
+            chunk
+                .iter()
+                .zip(rules)
+                .enumerate()
+                .map(|(i, (item, rule))| (item, rule, start + i)),
+        );
+    }
+    ordered.sort_by_key(|(_, rule, _)| number(&rule["order"]));
+    for (item, rule, _) in &ordered {
         let meta = strings(&[
             s(&item["pubTime"]),
             s(&item["pubIndex"]),
             s(&item["delayIndex"]),
             s(&item["delayReason"]),
         ]);
-        let id = if published && item["delayed"] != true && number(&item["epId"]) > 0 {
-            format!("ep{}", number(&item["epId"]))
-        } else {
-            format!("ss{}", number(&item["seasonId"]))
-        };
+        let id = s(&rule["id"]);
         p.blocks.push(row(
             s(&item["title"]),
             meta,
             cover(item),
-            detail(&id),
+            detail(id),
             vec![],
         ));
     }
-    if list(&selected["episodes"]).is_empty() {
+    if ordered.is_empty() {
         p.blocks.push(Block::Empty("这天暂无更新".into()));
     }
+    let indices: Vec<_> = ordered.iter().map(|(_, _, i)| *i).collect();
+    data["_library"]["episodes"] = json!(indices);
     p.extra = data;
     Ok(())
 }
@@ -947,82 +875,6 @@ fn import_menu(root: &Value, folder_id: u64, title: &str) -> Action {
     ])
 }
 
-// Fetch the complete unfiltered folder before writing any records. The page
-// guard mirrors the original client and also bounds a broken repeating cursor.
-pub(super) async fn import_local(host: &Host, data: Value) -> Result<String> {
-    let folder_id = number(&data["folderId"]);
-    let target = s(&data["targetId"]);
-    let name = s(&data["name"]);
-    if target.is_empty() && name.is_empty() {
-        return Err("请输入本地收藏夹名称".into());
-    }
-    let mut seen = HashSet::new();
-    let mut videos = Vec::new();
-    let mut skipped = 0;
-    let mut has_more = true;
-    for page in 1..=50 {
-        let resources = call(
-            host,
-            "cloudFavorites.resources",
-            json!({"folderId":folder_id,"page":page,"pageSize":20,"order":"mtime"}),
-        )
-        .await?;
-        let items = list(&resources["items"]);
-        for item in items {
-            let id = video_id(item);
-            if id.is_empty() || item["invalid"] == true || !seen.insert(id.to_owned()) {
-                skipped += 1;
-                continue;
-            }
-            let mut video = item.clone();
-            video["videoId"] = json!(id);
-            videos.push(video);
-        }
-        has_more = resources["hasMore"] == true && !items.is_empty();
-        if !has_more {
-            break;
-        }
-    }
-    if videos.is_empty() {
-        return Err("这个收藏夹中没有可导入的有效视频".into());
-    }
-    let id = if target.is_empty() {
-        let created = call(
-            host,
-            "favorite.createFolder",
-            json!({"parentId":data["parentId"],"name":name}),
-        )
-        .await?;
-        created["nodeId"].clone()
-    } else {
-        let core = snapshot(host).await?;
-        let folder = find_folder(&core["favorites"], target).ok_or("目标收藏夹已不存在")?;
-        let existing: HashSet<_> = list(&folder["videoIds"]).iter().map(s).collect();
-        let original = videos.len();
-        videos.retain(|video| !existing.contains(video_id(video)));
-        skipped += original - videos.len();
-        json!(target)
-    };
-    let mut imported = 0;
-    for mut video in videos {
-        video["folderId"] = id.clone();
-        if call(host, "favorite.addVideo", video).await.is_err() {
-            return Err(format!(
-                "已导入 {imported} 个视频，其余视频导入失败。请重试。"
-            ));
-        }
-        imported += 1;
-    }
-    let suffix = if has_more {
-        "，仅处理前 50 页"
-    } else {
-        ""
-    };
-    Ok(format!(
-        "已导入 {imported} 个视频，跳过 {skipped} 个失效或重复项{suffix}"
-    ))
-}
-
 #[cfg(test)]
 mod selection_tests {
     use super::*;
@@ -1038,6 +890,10 @@ mod selection_tests {
         .await
         .unwrap();
         (dir, host)
+    }
+
+    async fn run(host: &Host, method: &str, data: Value) -> Result<String> {
+        crate::library::run(host, method, data, &controller::fixture_controller()).await
     }
 
     const APPLY: &str = "favorite.applySelection";

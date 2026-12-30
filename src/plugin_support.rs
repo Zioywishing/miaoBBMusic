@@ -1,9 +1,6 @@
-//! MBX scenes store the package's parameter names. Numeric slots and preset
-//! names from earlier saved scenes are interpreted using the installed manifest.
+//! Scenes bind normalized parameters by ID and immutable package revision.
+//! Unknown persisted data stays opaque until the user rebinds the effect.
 use crate::model::{Host, call};
-use miaobb_native_core::infrastructure::storage::sqlite::{
-    MAX_AUDIO_SCENE_NAME_CHARS, MAX_AUDIO_SCENE_NODES,
-};
 use serde_json::{Value, json};
 const MISSING_SCENE: &str = "找不到此音效场景，请刷新列表";
 
@@ -21,60 +18,28 @@ pub fn physical(field: &Value, value: f64) -> f64 {
         lo + v
     }
 }
-pub fn normalized(field: &Value, value: f64) -> f64 {
-    let lo = number(field, "min", 0.);
-    let hi = number(field, "max", 1.);
-    if hi > lo {
-        ((value - lo) / (hi - lo)).clamp(0., 1.)
-    } else {
-        0.
+fn named_values<'a>(item: &Value, node: &'a Value) -> Option<&'a Value> {
+    if node
+        .get("parameters")
+        .is_some_and(|v| !v.is_null() && !v.as_object().is_some_and(|p| p.is_empty()))
+    {
+        return None;
     }
-}
-pub fn values(item: &Value, config: &Value, slots: &Value) -> Value {
-    let presets = item["presets"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let preset = item["effect"]["presetSlot"]
-        .as_u64()
-        .and_then(|n| slots.get(n as usize).or_else(|| slots.get(n.to_string())))
-        .and_then(Value::as_u64)
-        .and_then(|n| presets.get(n as usize))
-        .or_else(|| presets.iter().find(|p| p["id"] == config["preset"]));
-    let mut out = json!({});
-    for f in item["parameters"].as_array().into_iter().flatten() {
-        let Some(id) = f["id"].as_str() else { continue };
-        let slot = f["slot"].as_u64().map(|n| n as usize);
-        let raw = slot
-            .and_then(|n| slots.get(n).or_else(|| slots.get(n.to_string())))
-            .or_else(|| config.get(id))
-            .or_else(|| f["source"].as_str().and_then(|path| config.pointer(path)));
-        let value = config["mbx"][id]
-            .as_f64()
-            .or_else(|| {
-                raw.and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_bool().map(|b| if b { 1. } else { 0. }))
-                })
-                .map(|v| normalized(f, v))
-            })
-            .or_else(|| preset.and_then(|p| p["values"][id].as_f64()))
-            .or_else(|| f["default"].as_f64())
-            .unwrap_or_default();
-        out[id] = value.clamp(0., 1.).into();
+    let parameters = item["parameters"].as_array()?;
+    let values = &node["configuration"]["mbx"];
+    let map = values.as_object()?;
+    if map.len() != parameters.len()
+        || !parameters.iter().all(|field| {
+            field["id"]
+                .as_str()
+                .and_then(|id| map.get(id))
+                .and_then(Value::as_f64)
+                .is_some_and(|v| (0.0..=1.0).contains(&v))
+        })
+    {
+        return None;
     }
-    out
-}
-
-/// A pre-0.2 editor saved physical values under the package ID. Import only a
-/// matching settings object on first use. The user's original file stays intact.
-pub fn previous_settings(path: &std::path::Path, item: &Value) -> Option<Value> {
-    item["effect"].as_object()?;
-    let bytes = std::fs::read(path.join("lim-audio.json")).ok()?;
-    let configs: Value = serde_json::from_slice(&bytes).ok()?;
-    let config = configs.get(item["id"].as_str()?)?;
-    config.as_object()?;
-    Some(values(item, config, &Value::Null))
+    Some(values)
 }
 
 pub fn active(items: &[Value]) -> Vec<Value> {
@@ -88,7 +53,7 @@ pub fn active(items: &[Value]) -> Vec<Value> {
         for (idx,f) in i["parameters"].as_array().into_iter().flatten().enumerate(){
             if let Some(key)=f["id"].as_str(){map[key]=i["values"][idx].clone();}
         }
-        json!({"pluginId":i["id"],"nodeId":i["effect"]["node"],"parameters":{},"configuration":{"mbx":map}})
+        json!({"pluginId":i["id"],"nodeId":i["effect"]["node"],"parameters":{},"configuration":{"mbx":map,"mbxRevision":i["revision"]}})
     }).collect()
 }
 pub fn select(nodes: &[Value], installed: &[Value]) -> Result<Vec<Value>, String> {
@@ -102,33 +67,69 @@ pub fn select(nodes: &[Value], installed: &[Value]) -> Result<Vec<Value>, String
                     && item["effect"]["node"] == n["nodeId"]
             })
             .ok_or_else(|| format!("音效 {} 未安装或版本不匹配", n["pluginId"]))?;
+        if n["configuration"]["mbxRevision"] != item["revision"] || !item["revision"].is_string() {
+            return Err("音效版本已变化，请重新选择场景".into());
+        }
         if requested.iter().any(|v: &Value| v["id"] == item["id"]) {
             return Err("主链中每个音效包只可启用一次".into());
         }
-        requested.push(json!({"id":item["id"],"revision":item["revision"],"values":values(item,&n["configuration"],&n["parameters"])}));
+        requested.push(json!({"id":item["id"],"revision":item["revision"],"values":named_values(item,n).ok_or("音效参数不匹配，请重新绑定")?}));
     }
     Ok(requested)
 }
-fn restore(item: &Value, installed: &[Value]) -> Result<Value, String> {
-    let stored = item["nodes"].as_array().ok_or("无法读取场景节点")?;
+
+/// Only identifiers and compatibility facts leave the host. Preserve the raw
+/// configuration for backups and rename, even if the plugin cannot be used.
+pub fn resolve(
+    program: &crate::bindings::Program,
+    method: &str,
+    data: &Value,
+    installed: &[Value],
+    playing: bool,
+) -> Result<(Value, Vec<Value>), String> {
+    let stored = data["nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let matched: Vec<_> = stored
+        .iter()
+        .map(|n| {
+            installed.iter().find(|i| {
+                i["id"] == n["pluginId"]
+                    && i["effect"].is_object()
+                    && i["effect"]["node"] == n["nodeId"]
+                    && i["revision"].is_string()
+            })
+        })
+        .collect();
+    let nodes: Vec<_> = stored
+        .iter()
+        .zip(&matched)
+        .map(|(n, item)| {
+            let Some(item) = item else {
+                return json!({"available":false});
+            };
+            let config = &n["configuration"];
+            let compatible = named_values(item, n).is_some();
+            json!({"id":item["id"],"available":true,"bound":config["mbxRevision"]==item["revision"],
+               "enabled":item["enabled"]==true,"compatible":compatible})
+        })
+        .collect();
+    let plan: Value = program
+        .plugins(&json!({"type":"sceneResult","method":method,"playing":playing,"nodes":nodes}))
+        .map_err(|_| "无法处理音效场景")?;
     let mut selected = Vec::new();
-    for n in stored {
-        if select(std::slice::from_ref(n), installed).is_ok()
-            && !selected
-                .iter()
-                .any(|v: &Value| v["pluginId"] == n["pluginId"])
-        {
-            selected.push(n.clone())
-        }
+    for index in plan["order"].as_array().into_iter().flatten() {
+        let i = index
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("无效的场景节点")?;
+        let item = matched.get(i).copied().flatten().ok_or("音效已变化")?;
+        let mut node = stored[i].clone();
+        node["configuration"]["mbxRevision"] = item["revision"].clone();
+        selected.push(node);
     }
-    Ok(json!({"item":item,"nodes":selected,"skippedCount":stored.len()-selected.len()}))
-}
-fn scene_id(payload: &Value) -> Result<&str, String> {
-    payload["id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| "缺少音效场景 ID".into())
+    Ok((plan, selected))
 }
 
 fn items(data: &Value) -> Result<&[Value], String> {
@@ -145,20 +146,13 @@ fn find_scene<'a>(scenes: &'a [Value], id: &str) -> Result<&'a Value, String> {
         .ok_or_else(|| MISSING_SCENE.into())
 }
 
-// Like the Web scene store, use fresh instance IDs for every manual restore.
-// The host strips transient fields on save. No player state is changed here.
+// The lock covers the read-modify-write for rename as well as concurrent
+// save and remove. Never round-trip unknown configuration through JS.
 async fn save(host: &Host, mut payload: Value, rename: bool) -> Result<Value, String> {
-    let raw = payload["name"].as_str().ok_or("请输入音效场景名称")?;
-    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let name = clean.trim();
-    if !(1..=MAX_AUDIO_SCENE_NAME_CHARS).contains(&name.chars().count()) {
-        return Err(format!(
-            "场景名称应为 1 至 {MAX_AUDIO_SCENE_NAME_CHARS} 个字符"
-        ));
-    }
+    let name = payload["name"].as_str().ok_or("请输入音效场景名称")?;
     let mut request = json!({"name":name});
     if rename || !payload["id"].is_null() {
-        let id = scene_id(&payload)?;
+        let id = payload["id"].as_str().ok_or("缺少音效场景 ID")?;
         let list = call(host, "audioScenes.list", json!({})).await?;
         let scenes = items(&list)?;
         let current = find_scene(scenes, id)?;
@@ -178,15 +172,7 @@ async fn save(host: &Host, mut payload: Value, rename: bool) -> Result<Value, St
             return call(host, "audioScenes.save", request).await;
         }
     }
-    if !payload["edges"].is_null() && !payload["edges"].as_array().is_some_and(Vec::is_empty) {
-        return Err("音效场景只能保存按顺序排列的节点，无法保存自定义连线".into());
-    }
     let nodes = payload["nodes"].as_array_mut().ok_or("缺少音效节点")?;
-    if nodes.is_empty() || nodes.len() > MAX_AUDIO_SCENE_NODES {
-        return Err(format!(
-            "场景应包含 1 至 {MAX_AUDIO_SCENE_NODES} 个音效节点"
-        ));
-    }
     for node in nodes {
         // The desktop player also accepts positional slots. NativeHost stores
         // the equivalent sparse object understood by both players.
@@ -206,37 +192,32 @@ async fn save(host: &Host, mut payload: Value, rename: bool) -> Result<Value, St
     call(host, "audioScenes.save", request).await
 }
 
-/// Manual actions use NativeHost's list/save/remove DTOs. Saving without
-/// an ID updates a matching name (case insensitive). Rename accepts
-/// `{id,name}`. Restore takes `{id}` and returns `{item,nodes,skipped,skippedCount}`.
-/// Show skipped reasons before applying a partial result. Never pass an empty
-/// restoration to set_nodes, where an empty list means deliberate bypass.
-pub async fn scene_action(
-    host: &Host,
-    installed: &[Value],
-    method: &str,
-    payload: Value,
-) -> Result<Value, String> {
-    match method {
-        "audioScenes.list" => call(host, method, json!({})).await,
-        "audioScenes.save" | "audioScenes.rename" | "audioScenes.remove" => {
-            // NativeHost implements rename via list + save. Keep a concurrent
-            // removal or overwrite from racing that read-modify-write pair.
-            static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-            let _guard = WRITES.lock().await;
-            if method == "audioScenes.remove" {
-                call(host, method, json!({"id":scene_id(&payload)?})).await
-            } else {
-                save(host, payload, method == "audioScenes.rename").await
-            }
-        }
-        "audioScenes.restore" => {
-            let id = scene_id(&payload)?;
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoreOp {
+    List,
+    Read,
+    Save,
+    Rename,
+    Remove,
+}
+
+pub async fn store(host: &Host, op: StoreOp, payload: Value) -> Result<Value, String> {
+    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = WRITES.lock().await;
+    match op {
+        StoreOp::List => call(host, "audioScenes.list", json!({})).await,
+        StoreOp::Read => {
             let list = call(host, "audioScenes.list", json!({})).await?;
-            let item = find_scene(items(&list)?, id)?;
-            restore(item, installed)
+            let current = find_scene(
+                items(&list)?,
+                payload["id"].as_str().ok_or("缺少音效场景 ID")?,
+            )?;
+            Ok(json!({"nodes":current["nodes"].as_array().ok_or("无法读取场景节点")?}))
         }
-        _ => Err("未知的音效场景操作".into()),
+        StoreOp::Save => save(host, payload, false).await,
+        StoreOp::Rename => save(host, payload, true).await,
+        StoreOp::Remove => call(host, "audioScenes.remove", json!({"id":payload["id"]})).await,
     }
 }
 
@@ -245,33 +226,47 @@ mod tests {
     use super::*;
     #[test]
     fn arbitrary_effect_metadata_drives_scene_restore() {
-        let effect = json!({"id":"studio.test.echo","revision":"a","effect":{"node":"echo","presetSlot":5},
-            "parameters":[{"id":"delay","min":-5,"max":5,"step":0.5,"default":0.5,"slot":3},
-                {"id":"amount","min":0,"max":100,"source":"/bands/1","default":0}],
-            "presets":[{"id":"bright","values":{"amount":0.75}}]});
-        assert_eq!(
-            values(&effect, &json!({"bands":[0,40]}), &json!({"3":-2})),
-            json!({"delay":0.3,"amount":0.4})
-        );
-        assert_eq!(
-            values(&effect, &json!({"preset":"bright"}), &Value::Null)["amount"],
-            0.75
-        );
-        assert_eq!(
-            values(
-                &effect,
-                &json!({"mbx":{"delay":0.6}}),
-                &json!({"3":-3,"5":0})
-            ),
-            json!({"delay":0.6,"amount":0.75})
-        );
-        let valid = json!({"pluginId":effect["id"],"nodeId":"echo"});
-        let selected = restore(
+        let effect = json!({"id":"studio.test.echo","revision":"a","effect":{"node":"echo"},
+            "parameters":[{"id":"delay","min":-5,"max":5,"step":0.5,"default":0.5},
+                {"id":"amount","min":0,"max":100,"default":0}]});
+        let values = json!({"delay":0.3,"amount":0.4});
+        let valid = json!({"pluginId":effect["id"],"nodeId":"echo","configuration":{"mbx":values}});
+        assert_eq!(named_values(&effect, &valid), Some(&values));
+        for configuration in [
+            json!({"bands":[0,40]}),
+            json!({"preset":"bright"}),
+            json!({"mbx":{"delay":0.6}}),
+            json!({"mbx":{"amount":1.3,"delay":0.6}}),
+        ] {
+            assert_eq!(
+                named_values(
+                    &effect,
+                    &json!({"configuration":configuration,"parameters":{"3":-3,"5":0}})
+                ),
+                None
+            );
+            assert_eq!(
+                named_values(&effect, &json!({"configuration":configuration})),
+                None
+            );
+        }
+        let script = crate::script::Script::new().unwrap();
+        let (plan, selected) = resolve(
+            &script.program(),
+            "audioScenes.restore",
             &json!({"nodes":[valid,valid,{"pluginId":"uninstalled"}]}),
-            &[effect],
+            std::slice::from_ref(&effect),
+            true,
         )
         .unwrap();
-        assert_eq!(selected["nodes"], json!([valid]));
-        assert_eq!(selected["skippedCount"], 2);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["pluginId"], valid["pluginId"]);
+        assert_eq!(selected[0]["nodeId"], valid["nodeId"]);
+        assert_eq!(plan["skippedCount"], 2);
+        assert_eq!(plan["op"], "confirm");
+        assert!(select(&selected, std::slice::from_ref(&effect)).is_ok());
+        let mut changed = effect;
+        changed["revision"] = json!("b");
+        assert!(select(&selected, &[changed]).is_err());
     }
 }

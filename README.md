@@ -12,7 +12,7 @@
   <a href="docs/ui-guidelines.md">UI 规范</a>
 </p>
 
-仓库根目录就是应用目录。页面使用 Rust、Taffy 和 Skia，TypeScript Signals 负责根节点、布局和转场。应用内插件使用 [MBX 2](extensions/README.md)。
+仓库根目录就是应用目录。主应用在 QuickJS 上运行 TypeScript 和 Signals，原生侧使用 Taffy 与 Skia 布局绘制。应用内插件使用 [MBX 3](extensions/README.md)。
 
 ## 发布渠道与共存
 
@@ -87,9 +87,9 @@
 
 MiaoBili 的应用插件用于扩展播放器和其他产品功能。上面的 LIM 框架插件负责输入、绘制、滚动等通用能力。应用插件的安装、授权、版本和播放策略由 MiaoBili 管理，框架核心不识别具体音效和业务插件。
 
-### 应用内插件 MBX 2
+### 应用内插件 MBX 3
 
-LIM 0.3.0 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧 MBX 1 需重打包。详见[使用说明](extensions/README.md)和[跨平台方案与验证范围](docs/architecture/lim-mbx-2.md)。
+LIM 0.4.0 使用 [MBX 3](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧插件需用当前 SDK 重新构建并启用。详见[使用说明](extensions/README.md)和[新版接口和数据边界](docs/mbx-0.4.0.md)。
 
 移调、均衡器、动态、混响和增益分别作为[独立插件](extensions/examples/effects/README.md)分发。Android 从插件加载 DSP，桌面由插件生成 libmpv 滤镜。控制器、LIM 面板、服务发现和原生服务客户端可跨平台复用。Android 播放器支持短块、长窗、分轨、调色及基于真实解码帧的处理。独立的[插帧插件](extensions/examples/interpolation/README.md)自行选择运动估计、工作分辨率和请求帧率。桌面主程序支持 `--import-mbx 文件` 预览包，桌面视频帧适配仍待接入。
 

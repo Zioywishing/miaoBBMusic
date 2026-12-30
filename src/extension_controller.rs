@@ -33,6 +33,7 @@ const MAX_MESSAGE: usize = 4 * 1024;
 const MAX_INPUT: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 128 * 1024;
 const MAX_COMMANDS: usize = 12;
+const MAX_PENDING: usize = 8;
 const LOAD_TIME: Duration = Duration::from_millis(200);
 const EVENT_TIME: Duration = Duration::from_millis(40);
 const SAMPLE_PERIOD: Duration = Duration::from_millis(250);
@@ -42,6 +43,19 @@ fn text(value: &Value) -> &str {
 }
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// MBX 3 uses JS numbers. Refuse unrepresentable integer inputs before
+/// parsing JS so a private setting or identifier can never be rounded and saved.
+pub(crate) fn exact_integers(value: &Value) -> bool {
+    match value {
+        Value::Array(a) => a.iter().all(exact_integers),
+        Value::Object(m) => m.values().all(exact_integers),
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|v| v.abs() <= 9_007_199_254_740_991.0 || v.fract() != 0.0),
+        _ => true,
+    }
 }
 
 fn identifier(id: &str) -> bool {
@@ -196,10 +210,13 @@ const DRIVER: &str = r#"
         current.player.audioQualities.includes(id) && player('audioQuality',epoch,id),
       next: epoch => current.player.queue.canNext && player('next',epoch),
       previous: epoch => current.player.queue.canPrevious && player('previous',epoch),
-      select(index,epoch) {
-        if (!Number.isInteger(index) || index < 0) return false;
-        const row = current.player.queue.items[index];
-        return !!row && player('select',epoch,{index,videoId:row.videoId,partId:row.partId});
+      select(index,epoch,revision) {
+        const queue = current.player.queue;
+        if (!Number.isSafeInteger(index) || index < 0 || typeof revision !== 'string' ||
+            !queue || revision !== queue.revision || !/^(0|[1-9][0-9]*)$/.test(revision) ||
+            index >= queue.items.length) return false;
+        const row = queue.items[index];
+        return !!row && player('select',epoch,{index,revision,videoId:row.videoId,partId:row.partId});
       }
     },
     services: {
@@ -386,6 +403,11 @@ impl Session {
     }
 
     fn run(&self, input: &Value) -> Result<Output> {
+        ensure!(
+            input["snapshot"]["device"]["hostApi"] == mbx_runtime::API,
+            "控制器宿主 API 版本不匹配"
+        );
+        ensure!(exact_integers(input), "控制器输入包含超出安全范围的整数");
         let encoded = serde_json::to_string(input)?;
         ensure!(encoded.len() <= MAX_INPUT, "控制器输入过大");
         self.deadline.set(Instant::now() + EVENT_TIME);
@@ -416,6 +438,9 @@ struct Output {
 }
 impl Output {
     fn read(mut raw: Value) -> Result<Self> {
+        // Reject rounded identifiers before they can reach a panel, another
+        // service, or the controller's private persistent store.
+        ensure!(exact_integers(&raw), "控制器输出包含超出安全范围的整数");
         ensure!(
             raw["actions"].is_array() && raw["commands"].is_array(),
             "控制器返回格式错误"
@@ -669,6 +694,7 @@ fn plugin_state(item: &Value) -> Value {
 }
 
 struct Entry {
+    compatible: bool,
     exports: Value,
     directory: Value,
     native: Option<services::Native>,
@@ -786,6 +812,32 @@ impl Drop for Controllers {
     }
 }
 impl Controllers {
+    pub(crate) fn compatible(&self, item: &Value) -> bool {
+        self.device["hostApi"] == mbx_runtime::API && item["api"] == mbx_runtime::API
+    }
+
+    pub(crate) fn has_instance(&self, id: &str, revision: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.compatible && entry.key.revision == revision)
+    }
+
+    /// A manual retry may drop only a failed VM. Healthy instances keep
+    /// their tasks and subscriptions, even when the panel is reloaded.
+    pub(crate) fn retry_failed(&mut self, id: &str) {
+        if self
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.error.is_some())
+            && let Some(entry) = self.entries.remove(id)
+        {
+            entry.key.cancelled.store(true, Ordering::Relaxed);
+            if let Some(w) = &self.worker {
+                let _ = w.tx.send(Work::Stop(entry.key.token));
+            }
+        }
+    }
+
     pub(crate) fn watches_stats(&self) -> bool {
         self.entries
             .values()
@@ -812,7 +864,7 @@ impl Controllers {
             "hardwareBuffer":source["hardwareBuffer"] == true,
             "pcm16":source["pcm16"] == true, "windowF32":source["windowF32"] == true,
             "videoMatrix":source["videoMatrix"] == true, "providers":strings("providers"),
-            "hostApi":source["hostApi"].as_u64().unwrap_or(mbx_runtime::API.into()),
+            "hostApi":source["hostApi"].as_u64(),
             "features":strings("features"), "frameProcessing":source["frameProcessing"] == true
         });
         if device == self.device {
@@ -964,18 +1016,21 @@ impl Controllers {
                     && identifier(text(&item["id"]))
                     && !text(&item["revision"]).is_empty()
             })
+            .map(|item| (item, self.compatible(item)))
             .collect();
         let removed: Vec<_> = self.installed.difference(&installed).cloned().collect();
         self.installed = installed;
         if self.worker.is_none() && (!enabled.is_empty() || !removed.is_empty()) {
             let wake = wake.clone();
-            self.worker = Worker::spawn(directory.join("mbx-controllers"), move || wake()).ok();
+            self.worker = Worker::spawn(directory.join("mbx3/controllers"), move || wake()).ok();
         }
         let mut changed = false;
         self.entries.retain(|id, entry| {
-            let keep = enabled
-                .iter()
-                .any(|v| v["id"] == *id && v["revision"] == entry.key.revision);
+            let keep = enabled.iter().any(|(v, compatible)| {
+                v["id"] == *id
+                    && v["revision"] == entry.key.revision
+                    && entry.compatible == *compatible
+            });
             if !keep {
                 entry.key.cancelled.store(true, Ordering::Relaxed);
                 if let Some(w) = &self.worker {
@@ -990,9 +1045,13 @@ impl Controllers {
                 let _ = w.tx.send(Work::Purge(id));
             }
         }
-        for item in enabled {
+        for (item, compatible) in enabled {
             let id = text(&item["id"]);
-            let plugin = plugin_state(item);
+            let plugin = if compatible {
+                plugin_state(item)
+            } else {
+                Value::Null
+            };
             if let Some(current) = self.entries.get_mut(id) {
                 if current.plugin != plugin {
                     current.plugin = plugin;
@@ -1007,7 +1066,12 @@ impl Controllers {
                 token: self.serial,
                 cancelled: Arc::default(),
             };
-            let loaded = if self.worker.is_none() {
+            let loaded = if !compatible {
+                Err(format!(
+                    "插件或宿主版本不兼容，需要 MBX {}",
+                    mbx_runtime::API
+                ))
+            } else if self.worker.is_none() {
                 Err("无法启动控制器线程".to_owned())
             } else {
                 load(&json!({"id":key.id,"revision":key.revision})).and_then(|script| {
@@ -1025,7 +1089,7 @@ impl Controllers {
             let native = if error.is_none() && item["nativeService"].is_object() {
                 match services::Native::start(
                     &item["nativeService"],
-                    directory.join("mbx-service-cache").join(id),
+                    directory.join("mbx3/services").join(id),
                     key.clone(),
                     wake.clone(),
                 ) {
@@ -1047,6 +1111,7 @@ impl Controllers {
             self.entries.insert(
                 id.into(),
                 Entry {
+                    compatible,
                     exports: json!([]),
                     directory: self.bus.catalogue.clone(),
                     native,
@@ -1141,7 +1206,7 @@ impl Controllers {
         );
         // Only actions and panel messages may queue behind an in-flight
         // callback. Position updates are always coalesced.
-        ensure!(entry.pending < 8, "控制器繁忙，请稍后重试");
+        ensure!(entry.pending < MAX_PENDING, "控制器繁忙，请稍后重试");
         ensure!(!entry.cancelling, "正在取消任务");
         let packet = if data["cancelTask"] == true && entry.task["running"] == true {
             entry.cancelling = true;
@@ -1240,7 +1305,9 @@ impl Controllers {
             && entry.key.token == request.key.token
             && request.current()
             && entry.subscriptions.contains("result")
-            && entry.results.len() < 32
+            // Up to eight queued gestures can finish before the next sample.
+            // Retain one receipt per accepted dispatch, including rejections.
+            && entry.results.len() < MAX_PENDING * MAX_COMMANDS
         {
             entry
                 .results
@@ -1256,11 +1323,11 @@ mod tests {
     pub(super) fn player() -> Value {
         json!({"tracks":{"subtitle":"","danmaku":[]},"epoch":9,"positionMs":23250,"canSeek":true,"live":false,
             "media":{"kind":"video","title":"示例","videoId":"BV1","partId":"2"},
-            "queue":{"items":[{"videoId":"BV1","partId":"2"}],"canNext":true,"canPrevious":true}
+            "queue":{"revision":"9007199254740993","items":[{"videoId":"BV1","partId":"2"}],"canNext":true,"canPrevious":true}
         })
     }
     pub(super) fn packet() -> Value {
-        json!({"snapshot":{"player":player(),"parameters":{"gain":0.4},"task":{"running":false,"ids":["check"],"result":{}}},
+        json!({"snapshot":{"device":{"hostApi":3},"player":player(),"parameters":{"gain":0.4},"task":{"running":false,"ids":["check"],"result":{}}},
             "store":{},"results":[]})
     }
     pub(super) fn session(script: &str) -> Session {
@@ -1268,10 +1335,10 @@ mod tests {
     }
 
     #[test]
-    fn api2_caps_batch_and_stats_are_scoped() {
+    fn api3_caps_batch_and_stats_are_scoped() {
         let vm = session(
             r#"globalThis.__mbxActivate = ctx => {
-          if (ctx.host.api() !== 2 || !ctx.host.supports('parameters.batch') ||
+          if (ctx.host.api() !== 3 || !ctx.host.supports('parameters.batch') ||
               ctx.host.supports('secret') || !Object.isFrozen(ctx.host.stats()) ||
               ctx.host.stats().path !== undefined) throw Error('bad capability or stats');
           ctx.on('stats', s => ctx.publish({frames:s.frames}));
@@ -1285,7 +1352,7 @@ mod tests {
         let mut input = packet();
         let plugin = plugin_state(&json!({"stats":{"frames":8, "path":"hidden"}}));
         input["snapshot"]["stats"] = plugin["stats"].clone();
-        input["snapshot"]["device"] = json!({"hostApi":2,"features":["parameters.batch"]});
+        input["snapshot"]["device"] = json!({"hostApi":3,"features":["parameters.batch"]});
         vm.run(&input).unwrap();
         input["snapshot"]["stats"]["frames"] = json!(9);
         input["action"] = json!("set");
@@ -1311,9 +1378,9 @@ mod tests {
           p.action('test','测试', () => {
             const e = p.snapshot().epoch;
             p.play(e); p.pause(e); p.seek(1234,e); p.setVolume(0.4,e); p.setSpeed(1.5,e);
-            p.previous(e); p.next(e); p.select(0,e);
+            p.previous(e); p.next(e); p.select(0,e,p.queue().revision);
             ctx.parameters.set('gain',0.75); ctx.task.start('check');
-            if (p.seek(100,first) || p.setVolume(2,e) || p.setSpeed(NaN,e) || p.select(5,e)
+            if (p.seek(100,first) || p.setVolume(2,e) || p.setSpeed(NaN,e) || p.select(5,e,p.queue().revision)
                 || ctx.parameters.set('missing',1) || ctx.task.start('unknown')) throw Error('bad input');
           });
         };"#,
@@ -1339,10 +1406,63 @@ mod tests {
         assert!(commands[..8].iter().all(|v| v["epoch"] == 10));
         assert_eq!(
             commands[7]["value"],
-            json!({"index":0,"videoId":"BV1","partId":"2"})
+            json!({"index":0,"revision":"9007199254740993","videoId":"BV1","partId":"2"})
         );
         assert_eq!(commands[8]["id"], "gain");
         assert_eq!(commands[9]["id"], "check");
+    }
+
+    #[test]
+    fn unsafe_numeric_identifiers_never_cross_the_controller_boundary() {
+        let mut data = packet();
+        data["snapshot"]["player"]["queue"]["revision"] = json!(u64::MAX);
+        let vm = session("globalThis.__mbxActivate = c => c.publish({ok:true})");
+        assert!(vm.run(&data).unwrap_err().to_string().contains("安全范围"));
+        let vm = session("globalThis.__mbxActivate = c => c.store.set('id', 2 ** 53)");
+        assert!(
+            vm.run(&packet())
+                .unwrap_err()
+                .to_string()
+                .contains("安全范围")
+        );
+        let vm =
+            session("globalThis.__mbxActivate = c => c.store.set('id', '18446744073709551615')");
+        let saved = vm.run(&packet()).unwrap().store.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&saved).unwrap()["id"],
+            u64::MAX.to_string()
+        );
+    }
+
+    #[test]
+    fn select_requires_the_displayed_revision_even_when_epoch_and_row_return() {
+        let vm = session(
+            r#"globalThis.__mbxActivate = ctx => {
+              const p = ctx.player, original = p.queue().revision;
+              p.action('choose','选曲', () => {
+                const {epoch, queue} = p.snapshot();
+                if (p.select(0,epoch) || p.select(0,epoch,original) ||
+                    p.select(0,epoch,Number(queue.revision)) || p.select(0,epoch+1,queue.revision) ||
+                    p.select(-1,epoch,queue.revision) || p.select(0.5,epoch,queue.revision) ||
+                    !p.select(0,epoch,queue.revision)) throw Error('revision check');
+              });
+            }"#,
+        );
+        let mut input = packet();
+        vm.run(&input).unwrap();
+        input["snapshot"]["player"]["queue"]["revision"] = json!("9007199254740994");
+        input["snapshot"]["player"]["queue"]["items"][0]["partId"] = json!("3");
+        vm.run(&input).unwrap();
+        input["snapshot"]["player"]["queue"]["revision"] = json!("9007199254740995");
+        input["snapshot"]["player"]["queue"]["items"][0]["partId"] = json!("2");
+        input["action"] = json!("choose");
+        assert_eq!(
+            vm.run(&input).unwrap().commands,
+            vec![json!({
+                "command":"select","epoch":9,
+                "value":{"index":0,"revision":"9007199254740995","videoId":"BV1","partId":"2"}
+            })]
+        );
     }
 
     #[test]
@@ -1408,7 +1528,7 @@ mod tests {
     }
 
     pub(super) fn item(id: &str, revision: &str) -> Value {
-        json!({"id":id,"revision":revision,"enabled":true,"controller":true,"task":{},
+        json!({"api":3,"id":id,"revision":revision,"enabled":true,"controller":true,"task":{},
             "parameters":[{"id":"gain","default":0.1}],"values":[0.5],"tasks":[{"id":"check"}]})
     }
     pub(super) fn wait(c: &mut Controllers) -> Vec<Request> {
@@ -1428,12 +1548,52 @@ mod tests {
     }
 
     #[test]
+    fn package_and_host_must_both_be_api_three_before_loading_any_script() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "dev.test.api";
+        let mut c = Controllers::default();
+        let current = item(id, "same");
+        for (device, api) in [
+            (json!({}), json!(3)),
+            (json!({"hostApi":2}), json!(3)),
+            (json!({"hostApi":"3"}), json!(3)),
+            (json!({"hostApi":3}), json!(2)),
+            (json!({"hostApi":3}), Value::Null),
+            (json!({"hostApi":3}), json!(4)),
+        ] {
+            c.set_device(&device);
+            let mut unsupported = current.clone();
+            unsupported["api"] = api;
+            c.sync(
+                root.path(),
+                &[unsupported],
+                || {},
+                |_| panic!("incompatible script loaded"),
+            );
+            assert!(c.error(id).unwrap().contains("MBX 3"));
+            assert!(!c.due(Instant::now()));
+            assert!(!c.has_instance(id, "same"));
+            c.set_device(&json!({"hostApi":3}));
+            c.sync(
+                root.path(),
+                std::slice::from_ref(&current),
+                || {},
+                |_| Ok("globalThis.__mbxActivate=c=>c.publish({api:c.host.api()})".into()),
+            );
+            c.update(Instant::now(), &player());
+            assert!(wait(&mut c).is_empty());
+            assert_eq!(c.state(id)["api"], 3);
+            assert!(c.has_instance(id, "same"));
+        }
+    }
+
+    #[test]
     fn capabilities_are_filtered_and_quality_options_follow_the_current_source() {
         let root = tempfile::tempdir().unwrap();
         let mut c = Controllers::default();
         let id = "dev.miaobili.capabilities";
         let mut device = json!({
-            "abis":["arm64-v8a"],"sdk":35,"lowRam":false,"memoryClassMiB":512,
+            "hostApi":3,"abis":["arm64-v8a"],"sdk":35,"lowRam":false,"memoryClassMiB":512,
             "availableMiB":912,"pressure":false,"glesVersion":"3.2",
             "hardwareBuffer":true,"pcm16":true,"windowF32":true,"videoMatrix":true,
             "providers":["cpu","opencl"], "privateExtra":"redacted"
@@ -1501,6 +1661,12 @@ mod tests {
           });
         };"#;
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
+        let legacy = dir.path().join("mbx-controllers/dev.demo.a.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let original = r#"{"count":42}"#;
+        fs::write(&legacy, original).unwrap();
+        let store = dir.path().join("mbx3/controllers/dev.demo.a.json");
         let a = item("dev.demo.a", "r1");
         let b = item("dev.demo.b", "r1");
         let sync = |c: &mut Controllers, items: &[Value]| {
@@ -1513,11 +1679,13 @@ mod tests {
         sync(&mut c, &[a.clone(), b.clone()]);
         assert_eq!(c.actions("dev.demo.a").len(), 1);
         assert_eq!(c.state("dev.demo.a")["gain"], json!(0.5));
+        assert_eq!(c.state("dev.demo.a")["saved"], 0);
         assert!(!c.due(Instant::now() + Duration::from_secs(3600)));
         let action = json!({"id":"dev.demo.a","revision":"r1","action":"fire"});
         c.invoke(&action, &player()).unwrap();
         let req = wait(&mut c).pop().unwrap();
         assert!(req.current());
+        assert!(store.is_file());
         let mut disabled = a.clone();
         disabled["enabled"] = json!(false);
         sync(&mut c, &[disabled, b.clone()]);
@@ -1533,7 +1701,8 @@ mod tests {
         sync(&mut c, std::slice::from_ref(&b));
         sync(&mut c, &[a, b]);
         assert_eq!(c.state("dev.demo.a")["saved"], 0);
-        assert!(!dir.path().join("mbx-controllers/dev.demo.a.json").exists());
+        assert!(!store.exists());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), original);
     }
 
     #[test]
@@ -1546,6 +1715,7 @@ mod tests {
             p
         };
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         let run = |c: &mut Controllers, p: Value, source: &str| {
             c.sync(root.path(), &[p], || {}, |_| Ok(source.into()));
             c.update(Instant::now(), &player());
@@ -1595,6 +1765,7 @@ mod tests {
     fn scanning_in_a_different_order_does_not_evict_or_overbook_active_controllers() {
         let root = tempfile::tempdir().unwrap();
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         let sync = |c: &mut Controllers, items: &[Value]| {
             c.sync(
                 root.path(),
@@ -1625,6 +1796,7 @@ mod tests {
     fn stale_or_malformed_actions_never_invoke_author_code() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         let list = [item("../escape", "r1"), item("safe", "r1")];
         c.sync(
             dir.path(),
@@ -1704,6 +1876,7 @@ mod demo_tests {
             c.player.action('start','运行',()=>c.task.start('finish'));
         }"#;
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         c.sync(
             dir.path(),
             &[tests::item(id, "r1")],
@@ -1783,6 +1956,7 @@ mod demo_tests {
         item["parameters"][0]["id"] = json!("height");
         item["values"][0] = json!(0.8);
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":3}));
         c.sync(dir.path(), &[item], || {}, |_| Ok(script.clone()));
         let player = tests::player();
         let mut now = Instant::now();

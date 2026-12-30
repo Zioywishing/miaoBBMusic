@@ -1,5 +1,5 @@
 {
-  "api": 2,
+  "api": 3,
   "id": "org.miaobb.reverb",
   "version": "2.0.0",
   "author": "MiaoBili",
@@ -10,8 +10,7 @@
   ],
   "effect": {
     "node": "reverb",
-    "android": "mbx.effect.Processor",
-    "presetSlot": 7
+    "android": "mbx.effect.Processor"
   },
   "parameters": [
     {
@@ -21,8 +20,7 @@
       "min": 0,
       "max": 80,
       "step": 1,
-      "unit": "%",
-      "slot": 1
+      "unit": "%"
     },
     {
       "id": "roomSize",
@@ -31,8 +29,7 @@
       "min": 0.2,
       "max": 0.92,
       "step": 0.01,
-      "unit": "",
-      "slot": 2
+      "unit": ""
     },
     {
       "id": "damping",
@@ -41,8 +38,7 @@
       "min": 0.1,
       "max": 0.85,
       "step": 0.01,
-      "unit": "",
-      "slot": 3
+      "unit": ""
     },
     {
       "id": "preDelayMs",
@@ -51,8 +47,7 @@
       "min": 0,
       "max": 60,
       "step": 1,
-      "unit": " ms",
-      "slot": 4
+      "unit": " ms"
     },
     {
       "id": "width",
@@ -61,8 +56,7 @@
       "min": 0,
       "max": 100,
       "step": 1,
-      "unit": "%",
-      "slot": 5
+      "unit": "%"
     },
     {
       "id": "limiter",
@@ -71,8 +65,7 @@
       "min": 0,
       "max": 1,
       "step": 1,
-      "unit": "",
-      "slot": 6
+      "unit": ""
     }
   ],
   "presets": [

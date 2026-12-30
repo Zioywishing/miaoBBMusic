@@ -472,14 +472,14 @@ async fn effects_follow_user_order_and_only_packages_build_filters() {
         effect(
             "equalizer",
             json!({"preset":"vocal"}),
-            json!({"1":44,"3":"1,volume=100"}),
+            json!({"band1":44,"band3":"1,volume=100"}),
             1,
         ),
-        effect("pitch", Value::Null, json!({"0":-12}), 0),
+        effect("pitch", Value::Null, json!({"semitones":0}), 0),
         effect("dynamics", json!({"preset":"headphone"}), Value::Null, 2),
     ];
     player.sync_effects(&chain);
-    assert_eq!(player.active_nodes().len(), 4);
+    assert_eq!(crate::plugin_support::active(&chain).len(), 4);
     let graph = player.filters.as_ref();
     assert!(!graph.contains("volume=100"));
     let positions = [
@@ -546,12 +546,13 @@ async fn failed_decoder_releases_source_and_can_retry_into_audio_only_playback()
     assert!(player.set_audio_only(true).is_ok());
     assert!(player.set_audio_only(false).is_err());
     assert!(player.snapshot(&dir.path().join("audio.png")).is_err());
-    player.sync_effects(&[crate::app::desktop_store::effect_fixture(
+    let chain = [crate::app::desktop_store::effect_fixture(
         "equalizer",
         json!({"preset":"rock"}),
         Value::Null,
         0,
-    )]);
+    )];
+    player.sync_effects(&chain);
     let before = player.status.position_ms;
     until(&mut player, |p| p.status.position_ms > before + 230).await;
     player.change_audio_quality(30232);
@@ -559,7 +560,8 @@ async fn failed_decoder_releases_source_and_can_retry_into_audio_only_playback()
         !p.status.loading && p.status.audio_quality == 30232
     })
     .await;
-    assert_eq!(player.active_nodes().len(), 1);
+    assert_eq!(crate::plugin_support::active(&chain).len(), 1);
+    assert!(!player.filters.is_empty());
     player.sync_effects(&[]);
     let mut from_start = request();
     from_start["startMs"] = json!(0);

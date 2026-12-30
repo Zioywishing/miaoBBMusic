@@ -40,6 +40,28 @@ pub(crate) enum UpdateStage {
     },
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+enum Decision {
+    Check,
+    Notice {
+        message: String,
+    },
+    Ignore,
+    Browser,
+    Install,
+    Download,
+    Ready {
+        message: String,
+        keep: bool,
+        notice: Option<String>,
+    },
+    Failed {
+        message: String,
+        notice: Option<String>,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct UpdateController {
     next_id: u64,
@@ -75,12 +97,22 @@ impl UpdateController {
 
 impl App {
     pub(super) fn check_update(&mut self) {
-        if self.updater.checking() {
-            return;
-        }
-        if self.fixture {
-            self.notify("测试模式已禁用在线检查更新");
-            return;
+        match self
+            .scene
+            .script
+            .program()
+            .updater(&json!({"type":"check","busy":self.updater.checking(),"fixture":self.fixture}))
+        {
+            Ok(Decision::Check) => {}
+            Ok(Decision::Notice { message }) => {
+                self.notify(message);
+                return;
+            }
+            Ok(_) => return,
+            Err(e) => {
+                self.notify(e.to_string());
+                return;
+            }
         }
         let id = self.updater.alloc();
         let info = self.build_info.clone();
@@ -125,21 +157,27 @@ impl App {
         let Some(Modal::Update(dialog)) = self.modal.as_mut() else {
             return;
         };
-        if !dialog.can_install {
-            let url = dialog.manifest.release_url.clone();
-            self.close_modal(true);
-            match self.platform.open_external_url(&url) {
-                Ok(()) => self.notify("已在浏览器打开下载页"),
-                Err(error) => self.notify(error),
+        let stage = match dialog.stage {
+            UpdateStage::Downloading { .. } => "downloading",
+            UpdateStage::Installing { .. } => "installing",
+            UpdateStage::ReadyToInstall { .. } => "ready",
+            UpdateStage::Available => "available",
+            UpdateStage::Failed { .. } => "failed",
+        };
+        let decision = self
+            .scene
+            .script
+            .program()
+            .updater(&json!({"type":"start","stage":stage,"canInstall":dialog.can_install}));
+        match decision {
+            Err(e) => self.notify(e.to_string()),
+            Ok(Decision::Browser) => self.open_update_in_browser(),
+            Ok(Decision::Install) => {
+                if let UpdateStage::ReadyToInstall { apk_path, .. } = dialog.stage.clone() {
+                    self.begin_apk_install(apk_path)
+                }
             }
-            return;
-        }
-        match dialog.stage.clone() {
-            UpdateStage::Downloading { .. } | UpdateStage::Installing { .. } => {}
-            UpdateStage::ReadyToInstall { apk_path, .. } => {
-                self.begin_apk_install(apk_path);
-            }
-            UpdateStage::Available | UpdateStage::Failed { .. } => {
+            Ok(Decision::Download) => {
                 let manifest = dialog.manifest.clone();
                 dialog.stage = UpdateStage::Downloading {
                     downloaded: 0,
@@ -167,6 +205,7 @@ impl App {
                 self.updater.download_task = Some((id, handle));
                 self.invalidate();
             }
+            Ok(_) => {}
         }
     }
 
@@ -243,62 +282,61 @@ impl App {
         if self.updater.install_request != Some(request_id) {
             return;
         }
-        // Keep tracking `request_id` after `Launched` so a subsequent system
-        // cancel/failure broadcast from PackageInstaller is still delivered.
-        if status != InstallApkStatus::Launched {
-            self.updater.install_request = None;
-        }
         let Some(Modal::Update(dialog)) = self.modal.as_mut() else {
+            self.updater.install_request = None;
             if let Some(msg) = message {
-                self.notify(msg);
+                self.notify(msg)
             }
             return;
         };
-        let apk_path = match &dialog.stage {
+        let file = match &dialog.stage {
             UpdateStage::Installing { apk_path } | UpdateStage::ReadyToInstall { apk_path, .. } => {
                 Some(apk_path.clone())
             }
             _ => None,
         };
-        match status {
-            InstallApkStatus::Launched => {
-                if let Some(apk_path) = apk_path {
+        let status = match status {
+            InstallApkStatus::Launched => "Launched",
+            InstallApkStatus::NeedsPermission => "NeedsPermission",
+            InstallApkStatus::Cancelled => "Cancelled",
+            InstallApkStatus::Failed => "Failed",
+        };
+        let reply = self.scene.script.program().updater(
+            &json!({"type":"result","status":status,"verified":file.is_some(),"message":message}),
+        );
+        self.updater.install_request = None;
+        let notice = match reply {
+            Ok(Decision::Ready {
+                message,
+                keep,
+                notice,
+            }) => {
+                if keep {
+                    self.updater.install_request = Some(request_id)
+                }
+                if let Some(apk_path) = file {
                     dialog.stage = UpdateStage::ReadyToInstall {
                         apk_path,
-                        hint: Some("已拉起系统安装界面，如未弹出可点「继续安装」".into()),
-                    };
+                        hint: Some(message),
+                    }
                 }
+                notice
             }
-            InstallApkStatus::NeedsPermission => {
-                let hint = message.unwrap_or_else(|| {
-                    "请在系统设置中允许安装未知应用，返回后点「继续安装」".into()
-                });
-                if let Some(apk_path) = apk_path {
-                    dialog.stage = UpdateStage::ReadyToInstall {
-                        apk_path,
-                        hint: Some(hint.clone()),
-                    };
-                } else {
-                    dialog.stage = UpdateStage::Failed {
-                        message: hint.clone(),
-                    };
-                }
-                self.notify("请先允许安装未知应用");
+            Ok(Decision::Failed { message, notice }) => {
+                dialog.stage = UpdateStage::Failed { message };
+                notice
             }
-            InstallApkStatus::Cancelled => {
-                if let Some(apk_path) = apk_path {
-                    dialog.stage = UpdateStage::ReadyToInstall {
-                        apk_path,
-                        hint: Some("已取消安装，可点击「继续安装」重试".into()),
-                    };
-                }
-            }
-            InstallApkStatus::Failed => {
+            Ok(_) => None,
+            Err(e) => {
                 dialog.stage = UpdateStage::Failed {
-                    message: message.unwrap_or_else(|| "无法拉起系统安装，请改用浏览器下载".into()),
+                    message: e.to_string(),
                 };
+                None
             }
+        };
+        if let Some(message) = notice {
+            self.notify(message)
         }
-        self.invalidate();
+        self.invalidate()
     }
 }

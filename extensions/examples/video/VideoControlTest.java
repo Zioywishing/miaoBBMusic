@@ -68,7 +68,7 @@ public final class VideoControlTest {
 
     public static void main(String[] args) throws Exception {
         FakeContext context = new FakeContext();
-        JSONObject data = new JSONObject().put("api",2).put("name","test");
+        JSONObject data = new JSONObject().put("api",3).put("name","test");
         ExtensionCatalog.Entry entry = new ExtensionCatalog.Entry(new ComponentName(context, MbxService.class),
                 "test","revision","1.0.0", data, "");
         entry.metadata.put("video", true);

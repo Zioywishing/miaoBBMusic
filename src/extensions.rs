@@ -26,21 +26,14 @@ fn find<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
 fn same(a: &Value, b: &Value) -> bool {
     a["id"] == b["id"] && a["revision"] == b["revision"] && !s(&a["revision"]).is_empty()
 }
-fn status(item: &Value) -> &'static str {
-    if !s(&item["error"]).is_empty() {
-        "需要检查"
-    } else if item["modelProgress"].is_number() {
-        "下载中"
-    } else if item["running"] == true {
-        "处理中"
-    } else if item["connected"] == true && item["stats"]["ready"] == true {
-        "已启用"
-    } else if item["enabled"] == true {
-        "连接中"
-    } else {
-        "未启用"
+fn consent(prompt: &str, key: &'static str, mut arg: Value) -> Action {
+    if prompt.is_empty() {
+        return Action::None;
     }
+    arg["confirmed"] = prompt.into();
+    Action::Confirm(prompt.into(), Box::new(Action::Run(key, arg)))
 }
+
 fn parameter(item: &Value, index: usize, value: f32) -> Action {
     if !value.is_finite() || index >= list(&item["parameters"]).len() {
         return Action::None;
@@ -60,6 +53,7 @@ fn task(item: &Value, id: &str) -> Action {
 }
 
 struct Session {
+    mount: String,
     key: Value,
     panel: Result<Panel, String>,
     last_input: Option<(Value, f32, f32)>,
@@ -67,8 +61,13 @@ struct Session {
 }
 #[derive(Default)]
 pub(crate) struct Extensions {
-    state: Value,
-    deferred: Option<Value>,
+    pub(crate) state: Value,
+    // Materialize only the ordered, normalized scene for the last complete
+    // catalogue. A partial directory cannot authorize removal or replacement.
+    scene: Vec<Value>,
+    pub(crate) view: Value,
+    serial: u64,
+    deferred: Option<(Value, Value)>,
     controller: (String, Vec<(String, String)>, Value, Option<String>, Value),
     pub(crate) drawer_id: String,
     pub(crate) next_stats: Option<Instant>,
@@ -115,6 +114,12 @@ impl Extensions {
         }
         inventory
     }
+    pub fn active_nodes(&self) -> &[Value] {
+        &self.scene
+    }
+    pub fn project_scene(&mut self) {
+        self.scene = crate::plugin_support::active(self.items());
+    }
     pub fn items(&self) -> &[Value] {
         list(&self.state["items"])
     }
@@ -122,17 +127,24 @@ impl Extensions {
         if state == self.state {
             return false;
         }
+        if !self.controller.0.is_empty()
+            && !find(&state, &self.controller.0).is_some_and(|item| {
+                item["enabled"] == true
+                    && find(&self.state, &self.controller.0).is_some_and(|old| same(item, old))
+            })
+        {
+            self.controller = Default::default();
+        }
         if let Some(old) = &self.session
             && !find(&state, s(&old.key["id"]))
                 .is_some_and(|i| i["enabled"] == true && same(i, &old.key))
         {
             self.session = None;
         }
-        if self
-            .deferred
-            .as_ref()
-            .is_some_and(|key| !same(key, &state["preview"]))
-        {
+        if self.deferred.as_ref().is_some_and(|(key, base)| {
+            !same(key, &state["preview"])
+                || !find(&state, s(&key["id"])).is_some_and(|item| same(item, base))
+        }) {
             self.deferred = None;
         }
         self.state = state;
@@ -143,19 +155,33 @@ impl Extensions {
     // base revision before publishing it. Never persist pending consent.
     pub fn defer(&mut self, key: &Value) -> bool {
         let preview = &self.state["preview"];
-        if !same(key, preview) || find(&self.state, s(&key["id"])).is_none() {
+        let Some(base) = find(&self.state, s(&key["id"])) else {
+            return false;
+        };
+        if !same(key, preview) {
             return false;
         }
-        self.deferred = Some(target(preview));
+        self.deferred = Some((target(preview), target(base)));
         true
     }
     pub fn take_deferred(&mut self) -> Option<Value> {
         self.deferred
             .take()
-            .filter(|key| same(key, &self.state["preview"]))
+            .filter(|(key, base)| same(key, &self.state["preview"]) && self.accepts(base))
+            .map(|(key, _)| key)
     }
     pub fn accepts(&self, arg: &Value) -> bool {
         find(&self.state, s(&arg["id"])).is_some_and(|i| same(i, arg))
+    }
+    pub fn panel_loaded(&self, id: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.key["id"] == id)
+    }
+    pub fn mounted(&self, arg: &Value) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            session.frame.is_some() && same(&session.key, arg) && arg["mount"] == session.mount
+        })
     }
     pub fn release(&mut self) {
         self.session = None;
@@ -185,7 +211,9 @@ impl Extensions {
             }
             Panel::new(&script).map_err(|e| format!("面板加载失败 · {e:#}"))
         });
+        self.serial = self.serial.wrapping_add(1);
         self.session = Some(Session {
+            mount: self.serial.to_string(),
             key,
             panel,
             last_input: None,
@@ -235,7 +263,8 @@ impl Extensions {
             let busy = self.state["loading"] == true;
             let preview = &self.state["preview"];
             if preview.is_object() {
-                let replace = find(&self.state, s(&preview["id"])).is_some();
+                let plan = &self.view["preview"];
+                let replace = plan["replace"] == true;
                 let bytes = preview["sizeBytes"].as_u64().unwrap_or(0);
                 let size = if bytes < 1024 {
                     format!("{bytes} B")
@@ -267,24 +296,29 @@ impl Extensions {
                     ui.p.secondary,
                     3,
                 ) + 10.;
-                let warning = if preview["signerChanged"] == true {
-                    "作者签名已变化。请核实来源，继续会替换当前版本并停用原有实例。"
-                } else if preview["effect"].is_object() {
-                    "音效将处理播放音频。请确认来源可信，安装后需单独启用。"
-                } else if preview["native"] == true {
-                    "含原生代码，启用后可能读取应用私有数据。只安装可信来源。"
-                } else {
-                    "脚本可控制播放。安装后需单独启用。"
-                };
-                cy += ui.text(warning, x + 3., cy, w - 6., 13., false, ui.p.muted, 4) + 10.;
-                let confirm = |action| {
-                    if preview["signerChanged"] == true {
-                        Action::Confirm("确认更换作者签名并替换当前插件？".into(), Box::new(action))
+                cy += ui.text(
+                    s(&plan["warning"]),
+                    x + 3.,
+                    cy,
+                    w - 6.,
+                    13.,
+                    false,
+                    ui.p.muted,
+                    4,
+                ) + 10.;
+                let confirm = |key| {
+                    let prompt = s(&plan["confirm"]);
+                    let mut arg = target(preview);
+                    arg["base"] = find(&self.state, s(&preview["id"]))
+                        .map(|v| v["revision"].clone())
+                        .unwrap_or_default();
+                    if prompt.is_empty() {
+                        Action::Run(key, arg)
                     } else {
-                        action
+                        consent(prompt, key, arg)
                     }
                 };
-                let next = confirm(Action::Run("extension.install", target(preview)));
+                let next = confirm("extension.install");
                 pill(
                     ui,
                     x,
@@ -326,7 +360,7 @@ impl Extensions {
                         cy,
                         w,
                         "本次播放结束后更新",
-                        confirm(Action::Run("extension.defer", target(preview))),
+                        confirm("extension.defer"),
                         false,
                     );
                     cy += 52.;
@@ -414,35 +448,31 @@ impl Extensions {
             }
         }
         for item in self.items() {
-            let kind = match (
-                item["window"] == true,
-                item["pcm"] == true,
-                s(&item["kind"]),
-            ) {
-                (true, _, _) => "分轨",
-                (_, true, _) => "实时音效",
-                (_, _, "task") => "后台任务",
-                (_, _, "service") => "插件服务",
-                (_, _, "video") => "视频处理",
-                _ => "播放控制",
-            };
-            let origin = if item["bundled"] == true {
-                "内置"
-            } else if item["signed"] == true {
-                "已签名"
-            } else {
-                "本地"
-            };
-            let note = format!("{kind}  ·  {origin}  ·  {}", s(&item["version"]));
-            let open = if drawer {
-                Action::Run("extension.open", target(item))
-            } else {
-                Action::Go(Route::new(
+            let view = &self.view["items"][s(&item["id"])];
+            let note = format!(
+                "{}  ·  {}  ·  {}",
+                s(&view["kind"]),
+                s(&view["origin"]),
+                s(&item["version"])
+            );
+            let open = match (drawer, s(&view["drawer"]), s(&view["page"])) {
+                (true, "extension", _) => Action::Run("extension.open", target(item)),
+                (false, _, "plugin") => Action::Go(Route::new(
                     "plugin",
                     json!({"id":item["id"],"extension":true}),
-                ))
+                )),
+                _ => Action::None,
             };
-            tile(ui, x, cy, w, s(&item["name"]), &note, status(item), open);
+            tile(
+                ui,
+                x,
+                cy,
+                w,
+                s(&item["name"]),
+                &note,
+                s(&view["status"]),
+                open,
+            );
             cy += 76.;
         }
         cy - y + 4.
@@ -505,13 +535,8 @@ impl Extensions {
         let models = list(&item["models"]);
         let active = models.iter().find(|m| m["id"] == item["selectedModel"]);
         let progress = item["modelProgress"].as_u64();
-        let button = if progress.is_some() {
-            "取消"
-        } else if enabled {
-            "停用"
-        } else {
-            "启用"
-        };
+        let view = &self.view["items"][id];
+        let button = s(&view["button"]);
         let [head_r, refresh_r, _, toggle_r] = crate::components::row(
             skia_safe::Rect::from_xywh(x, cy, w, 48.),
             [None, Some(44.), Some(6.), Some(76.)],
@@ -544,38 +569,15 @@ impl Extensions {
             p.muted,
             Action::Run("extension.refresh", Value::Null),
         );
-        let toggle = if progress.is_some() {
-            Action::Run("extension.modelCancel", target(item))
-        } else if enabled {
-            Action::Run("extension.disable", target(item))
-        } else {
-            let prompt = if item["window"] == true
-                && self
-                    .items()
-                    .iter()
-                    .any(|p| p["window"] == true && p["enabled"] == true)
-            {
-                "启用后将替换当前分轨效果。原生插件可访问应用私有数据，确认信任并启用？"
-            } else if item["effect"].is_object() {
-                "此音效会处理播放音频，插件代码以应用权限运行。确认信任并启用？"
-            } else if item["native"] == true {
-                "此插件含原生代码，可联网并访问应用私有数据。确认信任来源并启用？"
-            } else {
-                "此插件可读取播放状态、控制播放器和联网。确认信任来源并启用？"
-            };
-            let mut prompt = prompt.to_owned();
-            if let Some(model) = active.filter(|v| v["local"] != true) {
-                prompt = format!(
-                    "将从插件指定的来源下载 {}（{:.1} MB）。{}",
-                    s(&model["name"]),
-                    model["size_bytes"].as_f64().unwrap_or(0.) / 1e6,
-                    prompt
-                );
+        let toggle = match s(&view["toggle"]) {
+            "modelCancel" => Action::Run("extension.modelCancel", target(item)),
+            "disable" => Action::Run("extension.disable", target(item)),
+            "enable" => {
+                let mut arg = target(item);
+                arg["model"] = item["selectedModel"].clone();
+                consent(s(&view["enable"]), "extension.enable", arg)
             }
-            Action::Confirm(
-                prompt,
-                Box::new(Action::Run("extension.enable", target(item))),
-            )
+            _ => Action::None,
         };
         pill(
             ui,
@@ -604,39 +606,28 @@ impl Extensions {
                 "本地导入 · 未签名".into()
             };
             cy += ui.text(&sign, x + 3., cy, w - 6., 12., false, p.muted, 2) + 10.;
-            if item["bundled"] != true || item["rollback"] == true {
+            if !s(&view["remove"]).is_empty() || !s(&view["rollback"]).is_empty() {
                 let mut bx = x;
-                if item["bundled"] != true {
-                    let label = if item["hasBuiltin"] == true {
-                        "恢复内置版"
-                    } else {
-                        "移除插件"
-                    };
+                if !s(&view["remove"]).is_empty() {
                     pill(
                         ui,
                         bx,
                         cy,
                         112.,
-                        label,
-                        Action::Confirm(
-                            format!("{}「{}」并清理已安装的外部版本及其配置？", label, name),
-                            Box::new(Action::Run("extension.remove", target(item))),
-                        ),
+                        s(&view["label"]),
+                        consent(s(&view["remove"]), "extension.remove", target(item)),
                         false,
                     );
                     bx += 120.;
                 }
-                if item["rollback"] == true {
+                if !s(&view["rollback"]).is_empty() {
                     pill(
                         ui,
                         bx,
                         cy,
                         112.,
                         "回退版本",
-                        Action::Confirm(
-                            "切回上一个版本并恢复其参数？".into(),
-                            Box::new(Action::Run("extension.rollback", target(item))),
-                        ),
+                        consent(s(&view["rollback"]), "extension.rollback", target(item)),
                         false,
                     );
                 }
@@ -730,16 +721,10 @@ impl Extensions {
                 }
                 let mut arg = target(item);
                 arg["model"] = current["id"].clone();
-                let (label, action) = if current["local"] == true {
+                let (label, action) = if !s(&view["modelRemove"]).is_empty() {
                     (
                         "移除所选模型",
-                        Action::Confirm(
-                            format!(
-                                "移除 {} 的离线文件？下次使用时需要重新下载。",
-                                s(&current["name"])
-                            ),
-                            Box::new(Action::Run("extension.modelRemove", arg)),
-                        ),
+                        consent(s(&view["modelRemove"]), "extension.modelRemove", arg),
                     )
                 } else {
                     cy += ui.text(
@@ -774,7 +759,7 @@ impl Extensions {
         }
         let ready = item["connected"] == true && item["stats"]["ready"] == true;
         let state = if !ready {
-            status(item).into()
+            s(&view["status"]).into()
         } else if item["running"] == true {
             "后台任务运行中".to_string()
         } else if let Some(phase) = item["stats"]["windowState"]
@@ -823,6 +808,16 @@ impl Extensions {
         if self.controller.0 == id {
             if let Some(e) = &self.controller.3 {
                 cy += ui.text(e, x + 3., cy, w - 6., 13., false, p.danger, 3) + 8.;
+                pill(
+                    ui,
+                    x,
+                    cy,
+                    112.,
+                    "重试控制器",
+                    Action::Run("extension.reload", target(item)),
+                    false,
+                );
+                cy += 52.;
             }
             let task = &self.controller.4;
             if task.as_object().is_some_and(|v| !v.is_empty()) {
@@ -920,7 +915,7 @@ impl Extensions {
                     }
                 }
                 if let Some(frame) = &session.frame {
-                    draw_panel(ui, item, frame, x, cy, w, ready);
+                    draw_panel(ui, item, frame, x, cy, w, ready, &session.mount);
                     cy += frame.height + 14.;
                 } else if let Err(msg) = &session.panel {
                     cy += ui.text(msg, x + 3., cy, w - 6., 13., false, p.danger, 4) + 8.;
@@ -1418,7 +1413,16 @@ fn tile(
     );
     ui.hit(x, y, w, 68., action);
 }
-fn draw_panel(ui: &mut Ui<'_>, item: &Value, frame: &Frame, x: f32, y: f32, w: f32, ready: bool) {
+fn draw_panel(
+    ui: &mut Ui<'_>,
+    item: &Value,
+    frame: &Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    ready: bool,
+    mount: &str,
+) {
     let h = frame.height;
     ui.paint(x, y, w, h, |canvas| {
         canvas.save();
@@ -1446,11 +1450,12 @@ fn draw_panel(ui: &mut Ui<'_>, item: &Value, frame: &Frame, x: f32, y: f32, w: f
             continue;
         }
         let (x, y) = (x + left, y + top);
-        let action = match &hit.action {
+        let mut action = match &hit.action {
             Interaction::Slider(index) => {
                 let index = *index;
                 if index < list(&item["parameters"]).len() {
                     let mut arg = target(item);
+                    arg["mount"] = mount.into();
                     arg["index"] = index.into();
                     ui.slider(x, y, width, height, move |v| {
                         let mut data = arg.clone();
@@ -1472,6 +1477,9 @@ fn draw_panel(ui: &mut Ui<'_>, item: &Value, frame: &Frame, x: f32, y: f32, w: f
             }
             Interaction::Cancel => Action::None,
         };
+        if let Action::Run(_, arg) = &mut action {
+            arg["mount"] = mount.into();
+        }
         if action != Action::None {
             ui.hit(x, y, width, height, action);
         }
@@ -1521,6 +1529,12 @@ mod tests {
             json!({"items":[sample()],"preview":{"id":"test.external","revision":"signed-3"}}),
         );
         assert!(host.take_deferred().is_none());
+        host.update(json!({"items":[sample()],"preview":new}));
+        assert!(host.defer(&new));
+        let mut changed = sample();
+        changed["revision"] = json!("other");
+        host.update(json!({"items":[changed],"preview":new}));
+        assert!(host.take_deferred().is_none());
         host.update(json!({"items":[],"preview":new}));
         assert!(!host.defer(&new));
     }
@@ -1543,6 +1557,36 @@ mod tests {
         host.update(json!({"items":[replacement]}));
         assert!(!host.sync_panel("test.external", |_| panic!("loaded without consent")));
         assert!(!host.connected());
+    }
+
+    #[test]
+    fn panel_mount_changes_even_for_same_revision() {
+        let mut host = Extensions::default();
+        host.update(json!({"items":[sample()]}));
+        let mut old = target(&sample());
+        let mount = |host: &mut Extensions| {
+            assert!(host.sync_panel("test.external", |_| Ok(
+                "__mbxMountPanel(()=>({height:32,hits:[]}))".into()
+            )));
+            let session = host.session.as_mut().unwrap();
+            session.frame = Some(
+                session
+                    .panel
+                    .as_mut()
+                    .unwrap()
+                    .render(&json!({"values":[0.5]}), 320., 1.)
+                    .unwrap(),
+            );
+            session.mount.clone()
+        };
+        old["mount"] = mount(&mut host).into();
+        assert!(host.mounted(&old));
+        host.release();
+        assert!(!host.mounted(&old));
+        let serial = mount(&mut host);
+        assert!(!host.mounted(&old));
+        old["mount"] = serial.into();
+        assert!(host.mounted(&old));
     }
 
     #[test]

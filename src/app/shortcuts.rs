@@ -1,4 +1,4 @@
-//! Cross-platform hardware keyboard & shortcut policy driven purely by `lim_input::KeyEvent`.
+//! Normalizes platform keys and executes the application keyboard effects.
 use super::*;
 use lim_host::EventResult;
 use lim_input::{KeyEvent, KeyPhase, LogicalKey, Modifiers};
@@ -26,7 +26,28 @@ pub(crate) struct Shortcuts {
     pub(crate) restore_speed: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+type PlayerOperation = &'static str;
+fn player_operation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PlayerOperation, D::Error> {
+    use serde::Deserialize;
+    let key = String::deserialize(d)?;
+    [
+        "player.toggle",
+        "player.volume",
+        "player.danmaku",
+        "player.subtitles",
+        "player.screenshot",
+        "queue.loopA",
+        "queue.loopB",
+        "queue.loopClear",
+        "player.next",
+        "player.prev",
+    ]
+    .into_iter()
+    .find(|item| *item == key)
+    .ok_or_else(|| serde::de::Error::custom("unknown player shortcut"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum Shortcut {
     Key(Key),
     Palette,
@@ -37,116 +58,42 @@ pub(crate) enum Shortcut {
     Seek(i64),
     Jump(u8),
     StepRate(i8),
-    Player(&'static str),
+    Player(#[serde(deserialize_with = "player_operation")] PlayerOperation),
 }
 
-pub(crate) fn shortcut_binding(
+fn binding(
+    vm: &crate::bindings::Program,
     key: LogicalKey,
     mods: Modifiers,
     editing: bool,
-) -> Option<Shortcut> {
-    use Shortcut::*;
-    let command = mods.control() || mods.meta();
-    if mods.alt() {
-        if command || mods.shift() {
-            return None;
-        }
-        return match key {
-            LogicalKey::ARROW_LEFT => Some(Key(crate::app::Key::Back)),
-            LogicalKey::ARROW_UP if !editing => Some(MoveQueue(-1)),
-            LogicalKey::ARROW_DOWN if !editing => Some(MoveQueue(1)),
-            _ => None,
-        };
-    }
-    if command {
-        if let Some(ch) = key.as_char() {
-            match ch {
-                'k' | 'K' if !mods.shift() => return Some(Palette),
-                'm' | 'M' if mods.shift() && !editing => return Some(Pip),
-                _ => {}
-            }
-        }
-    } else if !editing && let Some(ch) = key.as_char() {
-        let shortcut = match ch {
-            'k' | 'K' => Player("player.toggle"),
-            'j' | 'J' => Seek(-10_000),
-            'l' | 'L' => Seek(10_000),
-            '0'..='9' if !mods.shift() => Jump((ch as u8) - b'0'),
-            '[' | '<' => StepRate(-1),
-            ']' | '>' => StepRate(1),
-            'm' | 'M' => Player("player.volume"),
-            'd' | 'D' => Player("player.danmaku"),
-            'c' | 'C' => Player("player.subtitles"),
-            's' | 'S' => Player("player.screenshot"),
-            'a' | 'A' => Player("queue.loopA"),
-            'b' | 'B' => Player("queue.loopB"),
-            'x' | 'X' => Player("queue.loopClear"),
-            'n' | 'N' => Player("player.next"),
-            'p' | 'P' => Player("player.prev"),
-            'r' | 'R' if !mods.shift() => RefreshList,
-            '?' => Help,
-            _ => return key_binding(key, mods, editing).map(Key),
-        };
-        return Some(shortcut);
-    }
-    key_binding(key, mods, editing).map(Key)
-}
-
-pub(crate) fn key_binding(key: LogicalKey, mods: Modifiers, editing: bool) -> Option<Key> {
-    if mods.control() || mods.meta() {
-        return match key.as_char() {
-            Some('a' | 'A') if editing => Some(Key::SelectAll),
-            Some('f' | 'F') => Some(Key::Search),
-            Some('k' | 'K') if editing => Some(Key::Search),
-            Some('r' | 'R') => Some(Key::Refresh),
-            _ => None,
-        };
-    }
-    Some(match key {
-        vendor_keys::BROWSER_BACK => Key::Back,
-        LogicalKey::ESCAPE => Key::Escape,
-        LogicalKey::ENTER => Key::Enter,
-        LogicalKey::SPACE | vendor_keys::MEDIA_PLAY_PAUSE if !editing => Key::Space,
-        LogicalKey::TAB if mods.shift() => Key::ShiftTab,
-        LogicalKey::TAB => Key::Tab,
-        LogicalKey::BACKSPACE if !editing => Key::Back,
-        LogicalKey::BACKSPACE => Key::Backspace,
-        LogicalKey::DELETE => Key::Delete,
-        LogicalKey::ARROW_LEFT => Key::Left,
-        LogicalKey::ARROW_RIGHT => Key::Right,
-        LogicalKey::ARROW_UP => Key::Up,
-        LogicalKey::ARROW_DOWN => Key::Down,
-        LogicalKey::HOME => Key::Home,
-        LogicalKey::END => Key::End,
-        LogicalKey::PAGE_UP => Key::PageUp,
-        LogicalKey::PAGE_DOWN => Key::PageDown,
-        vendor_keys::BROWSER_SEARCH => Key::Search,
-        LogicalKey::F5 | vendor_keys::BROWSER_REFRESH => Key::Refresh,
-        LogicalKey::F11 => Key::Fullscreen,
-        _ => match key.as_char() {
-            Some('/') if !editing => Key::Search,
-            Some('f' | 'F') if !editing => Key::Fullscreen,
-            _ => return None,
-        },
-    })
-}
-
-const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
-
-fn step_rate(speed: f64, direction: i8) -> f64 {
-    // The web player steps from 1× when a custom rate isn't on the ladder.
-    let index = RATES
-        .iter()
-        .position(|r| (speed - r).abs() < 0.01)
-        .unwrap_or(5);
-    RATES[index
-        .saturating_add_signed(direction as isize)
-        .min(RATES.len() - 1)]
-}
-
-fn jump_ms(duration: u64, tenth: u8) -> u64 {
-    // The web shortcut rounds to the nearest millisecond.
-    ((u128::from(duration) * u128::from(tenth) + 5) / 10) as u64
+    shortcuts: bool,
+) -> Result<Option<Shortcut>> {
+    let name = match key {
+        vendor_keys::BROWSER_BACK => "Back",
+        LogicalKey::ESCAPE => "Escape",
+        LogicalKey::ENTER => "Enter",
+        LogicalKey::SPACE | vendor_keys::MEDIA_PLAY_PAUSE => "Space",
+        LogicalKey::TAB => "Tab",
+        LogicalKey::BACKSPACE => "Backspace",
+        LogicalKey::DELETE => "Delete",
+        LogicalKey::ARROW_LEFT => "Left",
+        LogicalKey::ARROW_RIGHT => "Right",
+        LogicalKey::ARROW_UP => "Up",
+        LogicalKey::ARROW_DOWN => "Down",
+        LogicalKey::HOME => "Home",
+        LogicalKey::END => "End",
+        LogicalKey::PAGE_UP => "PageUp",
+        LogicalKey::PAGE_DOWN => "PageDown",
+        vendor_keys::BROWSER_SEARCH => "Search",
+        LogicalKey::F5 | vendor_keys::BROWSER_REFRESH => "Refresh",
+        LogicalKey::F11 => "Fullscreen",
+        _ => "",
+    };
+    vm.keyboard(
+        &json!({"op":"key","name":name,"ch":key.as_char().map(|c|c.to_string()).unwrap_or_default(),
+     "editing":editing,"shortcuts":shortcuts,"command":mods.control()||mods.meta(),
+     "shift":mods.shift(),"alt":mods.alt()}),
+    )
 }
 
 impl Shortcuts {
@@ -241,7 +188,15 @@ impl Shortcuts {
                 }
             }
         }
-        if let Some(binding) = shortcut_binding(ev.logical, mods, editing) {
+        let binding = match binding(&app.scene.script.program(), ev.logical, mods, editing, true) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("{error}");
+                app.notify("快捷键处理失败");
+                return EventResult::HANDLED_REDRAW;
+            }
+        };
+        if let Some(binding) = binding {
             let handled = self.press(app, engine, binding, repeat);
             return EventResult {
                 handled,
@@ -388,12 +343,19 @@ impl Shortcuts {
                 });
             }
             S::Jump(tenth) if app.player.status.duration_ms > 0 => {
-                let ms = jump_ms(app.player.status.duration_ms, tenth);
+                let Some(ms) = app.scene.script.program().keyboard::<String>(
+                    &json!({"op":"jump","ms":app.player.status.duration_ms.to_string(),"tenth":tenth})
+                ).ok().and_then(|v|v.parse::<u64>().ok()) else{app.notify("无法跳转");return false;};
                 app.dispatch(engine, Action::Run("player.seek", json!(ms)));
                 app.notify(format!("跳转 {}%", tenth * 10));
             }
             S::StepRate(direction) => {
-                let speed = step_rate(app.player.status.speed, direction);
+                let Ok(speed) = app.scene.script.program().keyboard::<f64>(
+                    &json!({"op":"rate","speed":app.player.status.speed,"step":direction}),
+                ) else {
+                    app.notify("无法调整倍速");
+                    return false;
+                };
                 self.release_right(app);
                 app.dispatch(engine, Action::Run("player.speed", json!(speed)));
                 app.notify(format!("倍速 {speed}×"));
@@ -425,16 +387,10 @@ impl Shortcuts {
 impl App {
     fn can_boost(&self) -> bool {
         let status = &self.player.status;
-        self.in_stage()
-            && !status.live
-            && !status.paused
-            && !status.ended
-            && status.error.is_none()
-            && !status.audio_only
-            && !self.pip()
-            && !self.wants_text()
-            && self.modal.is_none()
-            && self.pointer.is_none()
+        self.scene.script.program().keyboard(&json!({"op":"boost","stage":self.in_stage(),"live":status.live,
+        "paused":status.paused,"ended":status.ended,"error":status.error.is_some(),"audio":status.audio_only,
+        "pip":self.pip(),"editing":self.wants_text(),"modal":self.modal.is_some(),"pointer":self.pointer.is_some()}))
+        .unwrap_or_else(|err| {eprintln!("{err}");false})
     }
 
     fn volume_notice(&mut self) {
@@ -447,15 +403,9 @@ impl App {
     }
 
     fn list_refreshable(&self) -> bool {
-        !self.fetching
-            && !self.appending
-            && self.mutation.is_none()
-            && match self.screen.route.name {
-                "live" => self.screen.route.params["roomId"].is_null(),
-                "home" | "ranking" | "following" | "space" | "favorites" | "history" | "later"
-                | "messages" | "search" | "downloads" => true,
-                _ => false,
-            }
+        self.scene.script.program().keyboard(&json!({"op":"refresh","busy":self.fetching||self.appending||self.mutation.is_some(),
+            "route":self.screen.route.name,"room":!self.screen.route.params["roomId"].is_null()}))
+        .unwrap_or_else(|err|{eprintln!("{err}");false})
     }
 
     fn modal_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
@@ -638,8 +588,10 @@ impl App {
         let draft = self.editor.text.trim();
         let query = draft.to_lowercase();
         let mut items = vec![Button::new(self.command_heading(), Action::None)];
-        if let Some(action) = jump(draft) {
-            items.push(Button::new(format!("直达　{draft}"), action));
+        match crate::search_ui::palette_jump(&self.scene.script.program(), draft) {
+            Ok(Some(action)) => items.push(Button::new(format!("直达　{draft}"), action)),
+            Err(error) => items.push(Button::new(error.to_string(), Action::None)),
+            Ok(None) => {}
         }
         let mut add = |title: &str, keywords: &str, action: Action| {
             let index = format!("{title} {keywords}").to_lowercase();
@@ -812,7 +764,7 @@ impl App {
                     Action::Run("player.timer", json!(0)),
                 );
             }
-            if !self.player.active_nodes().is_empty() {
+            if !self.extensions.active_nodes().is_empty() {
                 add(
                     "全部停用（直通音频输出）",
                     "audio plugins bypass 音效",
@@ -844,31 +796,6 @@ impl App {
         }
         items
     }
-}
-
-fn jump(input: &str) -> Option<Action> {
-    if !crate::search_ui::is_jump(input) {
-        return None;
-    }
-    // Bare IDs are literal on the search page but direct jumps in the palette.
-    // Reuse the same URL validation, time/part parsing and short-link resolver.
-    let url = if input.contains('/') {
-        input.to_owned()
-    } else {
-        let id = input.to_ascii_lowercase();
-        let path = if id.starts_with("ep") || id.starts_with("ss") {
-            "bangumi/play"
-        } else {
-            "video"
-        };
-        format!("https://www.bilibili.com/{path}/{input}")
-    };
-    Some(
-        match crate::search_ui::submit(&Route::root("search"), &url) {
-            Action::Replace(route) => Action::Go(route),
-            other => other,
-        },
-    )
 }
 
 fn help_buttons() -> Vec<Button> {
@@ -910,6 +837,33 @@ const HELP: &[(&str, &str)] = &[
 mod tests {
     use super::*;
     use Shortcut as S;
+
+    thread_local! {static VM:crate::bindings::Program=crate::script::Script::new().unwrap().program();}
+    fn key_binding(key: LogicalKey, mods: Modifiers, editing: bool) -> Option<Key> {
+        match VM.with(|vm| binding(vm, key, mods, editing, false).unwrap()) {
+            Some(Shortcut::Key(k)) => Some(k),
+            None => None,
+            _ => panic!("expected an editing key"),
+        }
+    }
+    fn shortcut_binding(key: LogicalKey, mods: Modifiers, editing: bool) -> Option<Shortcut> {
+        VM.with(|vm| binding(vm, key, mods, editing, true).unwrap())
+    }
+    const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
+    fn step_rate(speed: f64, step: i8) -> f64 {
+        VM.with(|vm| {
+            vm.keyboard(&json!({"op":"rate","speed":speed,"step":step}))
+                .unwrap()
+        })
+    }
+    fn jump_ms(ms: u64, tenth: u8) -> u64 {
+        VM.with(|vm| {
+            vm.keyboard::<String>(&json!({"op":"jump","ms":ms.to_string(),"tenth":tenth}))
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+    }
 
     fn fixture() -> (tempfile::TempDir, UiEngine, App, Shortcuts) {
         let dir = tempfile::tempdir().unwrap();
@@ -1218,6 +1172,9 @@ mod tests {
         assert_eq!(app.screen.route.params["tab"], "live");
         assert_eq!(app.screen.route.params["query"], "测试音乐");
         assert!(!app.wants_text() && app.modal.is_none());
+        let jump = |input: &str| {
+            crate::search_ui::palette_jump(&app.scene.script.program(), input).unwrap()
+        };
         assert!(
             matches!(jump("BV1xx411c7mD"), Some(Action::Go(r)) if r.name == "detail" && r.params["videoId"] == "BV1xx411c7mD")
         );
@@ -1231,7 +1188,10 @@ mod tests {
     fn alt_arrows_only_move_a_focused_queue_row_and_follow_it() {
         let (_dir, mut engine, mut app, mut keys) = fixture();
         app.runtime
-            .block_on(app.host.dispatch("settings.update", json!({"enablePlayQueue": true})))
+            .block_on(
+                app.host
+                    .dispatch("settings.update", json!({"enablePlayQueue": true})),
+            )
             .unwrap();
         let _ = app.queue.handle("queue.refresh", Value::Null, 0);
         let deadline = Instant::now() + Duration::from_secs(2);

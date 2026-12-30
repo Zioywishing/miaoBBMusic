@@ -357,6 +357,7 @@ mod tests {
         let id = "dev.test.proposal";
         let extension = item(id, "r1");
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":mbx_runtime::API}));
         c.sync(
             dir.path(),
             std::slice::from_ref(&extension),
@@ -436,6 +437,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = "dev.test.text";
         let mut c = Controllers::default();
+        c.set_device(&json!({"hostApi":mbx_runtime::API}));
         let script = r#"globalThis.__mbxActivate = c => {
             c.on('network',event=>{
                 c.publish({type:event.type});

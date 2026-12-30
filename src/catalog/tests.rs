@@ -15,6 +15,34 @@ async fn fixture() -> (tempfile::TempDir, Host) {
     (dir, host)
 }
 
+// Exercise the production bundle on the test owner before crossing the
+// asynchronous boundary. Fixtures mutate their settings between requests.
+async fn load(host: &Host, route: &Route) -> Result<Page> {
+    if route.name == "detail" {
+        let data = fetch_detail(host, route).await?;
+        let mut page = data.present(&crate::script::Script::new().unwrap().program())?;
+        if let Some(request) = DetailEvent::panel_request(&page) {
+            let panel = detail_panel(host, request).await?;
+            DetailEvent::merge_panel(&mut page, panel);
+        }
+        return Ok(page);
+    }
+    let settings = if matches!(route.name, "home" | "ranking" | "search") {
+        call(host, "app.getStoredState", json!({"key":"settings"})).await?["value"].clone()
+    } else {
+        Value::Null
+    };
+    let program = crate::script::Script::new().unwrap().program();
+    let request = plan(&program, route, &settings);
+    super::load(host, route, request, &program).await
+}
+
+async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Result<Value> {
+    let program = crate::script::Script::new().unwrap().program();
+    let query = comment_query(&program, route, extra)?;
+    super::detail_supplement(host, route, extra, query).await
+}
+
 fn cards(p: &Page) -> &[Card] {
     p.blocks
         .iter()
@@ -119,6 +147,20 @@ async fn rankings_expose_all_issues_and_retry_failures() {
     assert_eq!(target.params["weeklyName"], "2026第370期 04.24 - 04.30");
     let older = load(&host, target).await.unwrap();
     assert_eq!(older.extra["chartLabel"], "第 370 期 往期精选");
+    let mut cached = target.clone();
+    let selected = items(&weekly.extra["weeklyIssues"])
+        .iter()
+        .find(|item| num(&item["number"]) == 370)
+        .unwrap();
+    cached.params["_weeklyIssues"] = json!([selected]);
+    cached.params["_skipWeeklyIssues"] = json!(true);
+    let retained = load(&host, &cached).await.unwrap();
+    assert_eq!(retained.extra["weeklyIssues"], json!([selected]));
+    assert_eq!(retained.extra["weeklyName"], target.params["weeklyName"]);
+    assert_eq!(
+        route(action(&retained, "音乐")).params,
+        json!({"board":"rank_music"})
+    );
     let bad = Route::new("ranking", json!({"board":"weekly","weeklyNumber":99999}));
     assert!(load(&host, &bad).await.is_err());
 }
@@ -172,6 +214,70 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
     run(&host, "search.history.remove", json!({"keyword":"现场"}))
         .await
         .unwrap();
+    assert_eq!(
+        call(&host, "search.history.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn discovery_plan_leaves_the_owner_before_io_and_reports_failures() {
+    fn assert_send<T: Send>() {}
+    assert_send::<LoadPlan>();
+    let (_dir, host) = fixture().await;
+    let search = Route::new("search", json!({"query":"现场"}));
+    let program = crate::script::Script::new().unwrap().program();
+    let error = super::load(&host, &search, Err("计划失败".into()), &program)
+        .await
+        .unwrap_err();
+    assert_eq!(error, "计划失败");
+    assert_eq!(
+        call(&host, "search.history.list", json!({})).await.unwrap()["items"],
+        json!([])
+    );
+    let settings = json!({"showSearchHistory":false,"showSearchDiscovery":true});
+    let request = plan(&program, &search, &settings);
+    let page = super::load(&host, &search, request, &program)
+        .await
+        .unwrap();
+    assert_eq!(cards(&page).len(), 6);
+    let idle = Route::root("search");
+    let request = plan(&program, &idle, &settings);
+    let hot = super::load(&host, &idle, request, &program).await.unwrap();
+    assert_eq!(hot.extra["history"], json!([]));
+    assert_eq!(items(&hot.extra["hot"]).len(), 2);
+    let history = load(&host, &idle).await.unwrap();
+    assert_eq!(history.extra["history"], json!(["现场"]));
+    assert!(items(&history.extra["hot"]).is_empty());
+}
+
+#[tokio::test]
+async fn link_plan_keeps_ids_and_explicit_zero_without_tracking_fields() {
+    let (_dir, host) = fixture().await;
+    for (query, name, params) in [
+        (
+            "https://www.bilibili.com/video/BV1FIXTURE001?t=0&p=2&from=share#ignore",
+            "detail",
+            json!({"videoId":"BV1FIXTURE001","partNumber":2,"startMs":0}),
+        ),
+        (
+            "https://live.bilibili.com/18446744073709551615?from=share",
+            "live",
+            json!({"roomId":u64::MAX}),
+        ),
+        (
+            "https://space.bilibili.com/9007199254740993?from=share",
+            "space",
+            json!({"mid":9007199254740993_u64}),
+        ),
+    ] {
+        let page = load(&host, &Route::new("search", json!({"query":query})))
+            .await
+            .unwrap();
+        let target = row_routes(&page).next().unwrap();
+        assert_eq!(target.name, name);
+        assert_eq!(target.params, params);
+    }
     assert_eq!(
         call(&host, "search.history.list", json!({})).await.unwrap()["items"],
         json!([])
@@ -458,6 +564,7 @@ async fn hidden_results_keep_source_totals_and_next_page() {
         .await
         .unwrap();
     assert!(items(&hidden.extra["items"]).is_empty());
+    assert!(!hidden.blocks.iter().any(|b| matches!(b, Block::Empty(_))));
     assert_eq!(hidden.next.unwrap().params["cursor"], "page-2");
 }
 
@@ -618,10 +725,25 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
     assert!(
         matches!(&hero(&entry).action,Action::Play{part_id,start_ms:12_000,..} if part_id == "1002")
     );
-    // Exercise the deferred-cloud path (as resolved concurrently with media.resolve).
-    entry.extra["progressChecked"] = json!(false);
-    let deferred = detail_supplement(&host, r, &entry.extra).await.unwrap();
-    apply_detail_supplement(&mut entry, deferred);
+    // Only a new playback request may use an aged-out seek. Exercise the
+    // real TS plan, media resolver and page commit, not a panel re-evaluation.
+    let mut data = fetch_detail(&host, r).await.unwrap();
+    data.data["parts"][0]["durationMs"] = json!(180_000);
+    data.previous["watchedAt"] = json!(1);
+    let mut entry = data
+        .present(&crate::script::Script::new().unwrap().program())
+        .unwrap();
+    let mut payload = json!({
+        "videoId":id, "partId":entry.extra["partId"], "startMs":entry.extra["startMs"],
+        "cloudResume":build_cloud_resume_payload(&entry.extra),
+    });
+    let (lease, outcome) = crate::media::resolve_media_with_cloud_resume(&host, &mut payload)
+        .await
+        .unwrap();
+    let outcome = outcome.unwrap();
+    assert!(crate::media::apply_cloud_resume(&mut entry, &outcome));
+    assert!(!crate::media::apply_cloud_resume(&mut entry, &outcome));
+    drop(lease);
     assert_eq!(entry.extra["cloudProgress"]["positionMs"], 88_000);
     assert_eq!(entry.extra["partId"], "1000");
     assert!(
@@ -664,23 +786,38 @@ async fn resolve_media_with_cloud_resume_runs_concurrently_and_preserves_dirty_r
     .unwrap();
     let id = "BV1FIXTURE001";
     let r = Route::new("detail", json!({"videoId": id}));
-    let mut entry = load(&host, &r).await.unwrap();
+    // Feed the fixture's 88s cloud position an eligible duration before
+    // computing the plan. A stale position on P2 should yield to cloud P1.
+    let mut data = fetch_detail(&host, &r).await.unwrap();
+    data.data["parts"][0]["durationMs"] = json!(180_000);
+    data.previous = json!({"partId":"1001","positionMs":12000,"watchedAt":1});
+    let mut entry = data
+        .present(&crate::script::Script::new().unwrap().program())
+        .unwrap();
     assert_eq!(entry.extra["cloudResumePending"], true);
+    assert_eq!(entry.extra["partId"], "1001");
     assert_eq!(entry.extra["relationLoaded"], false);
     assert!(entry.extra["detail"]["relation"].is_null());
-
-    // Give part 0 a 180s duration so fixture cloud progress (88s on cid 1000) is valid.
-    entry.extra["detail"]["parts"][0]["durationMs"] = json!(180_000);
-    // Simulate a multi-part video starting on part 1001 where cloud points to part 1000.
     let mut play_payload = json!({
-        "videoId": id,
-        "partId": "1001",
-        "startMs": 0,
-        "quality": 64,
+        "videoId": id, "partId": "1001", "startMs": 12_000, "quality": 64,
         "cloudResume": build_cloud_resume_payload(&entry.extra),
     });
-    let (media_res, cloud_res) = resolve_media_with_cloud_resume(&host, &mut play_payload).await;
-    assert!(media_res.is_ok(), "media resolve failed: {media_res:?}");
+    let (lease, cloud_res) =
+        crate::media::resolve_media_with_cloud_resume(&host, &mut play_payload)
+            .await
+            .expect("media resolve failed");
+    let source = json!({"sourceId":lease.info["sourceId"]});
+    assert!(
+        call(&host, "media.getSourceIdentity", source.clone())
+            .await
+            .is_ok()
+    );
+    drop(lease);
+    assert!(
+        call(&host, "media.getSourceIdentity", source)
+            .await
+            .is_err()
+    );
     let cr = cloud_res.expect("cloud resume resolved");
     assert_eq!(cr.part_id, "1000");
     assert_eq!(cr.start_ms, 88_000);
@@ -695,7 +832,17 @@ async fn resolve_media_with_cloud_resume_runs_concurrently_and_preserves_dirty_r
     assert_eq!(supplement["detail"]["relation"]["liked"], false);
     entry.extra["detail"]["relation"]["liked"] = json!(true);
     entry.extra["_relationDirty"] = json!(true);
+    assert!(supplement["cloudProgress"].is_null());
+    let mut other = entry.clone();
+    other.extra["_cloudPlan"]["requestId"] = json!(0);
+    assert!(!crate::media::apply_cloud_resume(&mut other, &cr));
+    assert!(crate::media::apply_cloud_resume(&mut entry, &cr));
+    entry.extra["chapters"] = json!([{"fromMs":19000}]);
     apply_detail_supplement(&mut entry, supplement);
+    assert_eq!(entry.extra["partId"], "1000");
+    assert_eq!(entry.extra["startMs"], 88_000);
+    assert_eq!(entry.extra["chapters"][0]["fromMs"], 19000);
+    assert_eq!(entry.extra["cloudProgress"]["positionMs"], 88_000);
     assert_eq!(entry.extra["detail"]["relation"]["liked"], true);
     assert_eq!(entry.extra["detail"]["relation"]["coined"], 0);
 }
@@ -787,4 +934,78 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
             .blocks
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
+    let (_dir, host) = fixture().await;
+    let owner = crate::script::Script::new().unwrap().program();
+    let draw = Route::new("following", json!({"feedType":"draw","hostMid":"10001"}));
+    let feed = super::load(&host, &draw, plan(&owner, &draw, &Value::Null), &owner)
+        .await
+        .unwrap();
+    let kinds: Vec<_> = items(&feed.extra["dynamics"])
+        .iter()
+        .map(|v| s(&v["kind"]))
+        .collect();
+    assert_eq!(kinds, ["draw", "word"]);
+    let album = route(action(&feed, "评论 19"));
+    assert_eq!(album.params, json!({"replyType":11,"oidStr":"300011"}));
+    let mut relation = Route::new(
+        "space",
+        json!({
+            "mid":"10001","tab":"followings","_profile":{"mid":10001,"name":"缓存资料"}
+        }),
+    );
+    let first = super::load(
+        &host,
+        &relation,
+        plan(&owner, &relation, &Value::Null),
+        &owner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.extra["profile"]["name"], "缓存资料");
+    relation.params["mid"] = json!(999999);
+    let other = super::load(
+        &host,
+        &relation,
+        plan(&owner, &relation, &Value::Null),
+        &owner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(other.extra["profile"]["mid"], "999999");
+    assert_eq!(other.extra["privacyHidden"], true);
+    assert!(other.next.is_none());
+}
+
+#[tokio::test]
+async fn social_album_comments_keep_identity_and_never_replace_article_mutations() {
+    let (_dir, host) = fixture().await;
+    let owner = crate::script::Script::new().unwrap().program();
+    let route = Route::new(
+        "dynamic",
+        json!({
+            "dynamicId":"1111","replyType":11,"oidStr":"9876543210123456789",
+            "focusRootRpid":900002,"focusRpid":900003,"cookie":"private",
+            "commentOffset":"/private/opaque-token","url":"https://private.invalid",
+        }),
+    );
+    let mut page = super::load(&host, &route, plan(&owner, &route, &Value::Null), &owner)
+        .await
+        .unwrap();
+    let projection = discussion_input(&route, &page.extra);
+    assert!(!projection.to_string().contains("private"));
+    assert_eq!(projection["oid"], "9876543210123456789");
+    let query = comment_query(&owner, &route, &page.extra).unwrap();
+    let extra = dynamic_supplement(&host, &route, &page.extra, query)
+        .await
+        .unwrap();
+    page.extra["article"]["liked"] = json!(true);
+    apply_dynamic_supplement(&mut page, extra);
+    assert_eq!(page.extra["article"]["id"], "1111");
+    assert_eq!(page.extra["article"]["liked"], true);
+    assert_eq!(page.extra["comments"]["oidStr"], "9876543210123456789");
+    assert_eq!(page.extra["comments"]["replyType"], 11);
 }

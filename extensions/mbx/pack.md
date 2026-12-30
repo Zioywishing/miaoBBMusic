@@ -21,7 +21,7 @@ python3 -B "$pack" verify /tmp/rewind.mbx
 
 ## 源目录
 
-- `plugin.json` 必须包含 `api: 2`、`id`、`name` 和 `version`。可提供 `author`、`description`、`parameters` 和 `tasks`。参数默认值使用 0 到 1。
+- `plugin.json` 必须包含 `api: 3`、`id`、`name` 和 `version`。可提供 `author`、`description`、`parameters` 和 `tasks`。参数默认值使用 0 到 1。
 - 控制器声明 `"main":"main.js"`。若已有 `main.js`，直接收录。否则从 `main.ts` 编译，将默认导出注册为 `globalThis.__mbxActivate`。示例见 [rewind](../examples/rewind/main.ts)。
 - 自定义面板使用 `panel.js` 或 `panel.ts`。两者同时存在时使用已有的 JS。省略面板时，宿主可以根据参数和任务生成默认控件。
 - [音效包](../examples/effects/README.md)声明 `effect.node`。Android 需要 `effect.android` 和 `assets/classes.dex`，桌面需要 `assets/filter.js`。至少提供一种实现。独立音效可省略 `main.js` 和 `native`。

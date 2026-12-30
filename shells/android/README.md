@@ -71,7 +71,7 @@ Beta 包采用与正式版相同的 R8 混淆、资源精简和原生库无损�
 
 ## 运行边界
 
-标准不透明 `GLSurfaceView` 的独立 GL 线程通过 `AndroidAppDriver` / `AndroidGlHost` 负责 LIM 帧调度与 Skia Ganesh（EGL / OpenGL ES）绘制，所有 Rust/QuickJS JNI 均在 GL 线程执行且不反向同步阻塞主线程。LIM 按逻辑尺寸布局。Media3 与 MBX 2 解码视频帧经 `VideoGlImporter` 导入 3 槽 `GL_TEXTURE_2D` 环后由 Skia 直接参与合成与液态玻璃取样。
+标准不透明 `GLSurfaceView` 的独立 GL 线程通过 `AndroidAppDriver` / `AndroidGlHost` 负责 LIM 帧调度与 Skia Ganesh（EGL / OpenGL ES）绘制，所有 Rust/QuickJS JNI 均在 GL 线程执行且不反向同步阻塞主线程。LIM 按逻辑尺寸布局。Media3 与 MBX 3 解码视频帧经 `VideoGlImporter` 导入 3 槽 `GL_TEXTURE_2D` 环后由 Skia 直接参与合成与液态玻璃取样。
 
 界面使用沉浸模式，LIM 按屏幕开孔和系统手势区域避让控件。键盘独立调整可视高度。播放器全屏时遵循系统旋转偏好，旋转时复用播放器。LIM 绘制输入框外观与按钮，lim-input 的原生 LimEditText 覆盖实际文本区域，处理组词、光标、选区手柄和编辑菜单。lim-text-input 校验文字和选择范围。可使用[真机输入回归](../../tests/ime-probe/README.md)核对。
 
@@ -87,7 +87,7 @@ Beta 包采用与正式版相同的 R8 混淆、资源精简和原生库无损�
 
 ## 应用内插件
 
-LIM 0.3.0（versionCode 8）使用 [MBX 2](../../extensions/mbx/README.md)。主程序默认仅带通用加载器、媒体适配和控制器。进入「设置 → 音效与插件」导入独立发行的 `interpolation.mbx`、`separation.mbx` 等，确认来源后启用。逐帧视频处理需 Android 10 或以上、ARM64 和可用的 GLES 3 与共享缓冲。
+LIM 0.4.0（versionCode 11）使用 [MBX 3](../../extensions/mbx/README.md)。主程序默认仅带通用加载器、媒体适配和控制器。进入「设置 → 音效与插件」导入独立发行的 `interpolation.mbx`、`separation.mbx` 等，确认来源后启用。逐帧视频处理需 Android 10 或以上、ARM64 和可用的 GLES 3 与共享缓冲。
 
 0.3.0 升级至标准 LIM `HostApp` / `AndroidAppDriver` 宿主架构与独立 GL 线程 `GLSurfaceView`，视频帧通过 `VideoGlImporter` 直接导入 Skia Ganesh 合成，并统一应用版本源（`versionCode 8`）；维持 MBX 2 插件协议兼容。
 

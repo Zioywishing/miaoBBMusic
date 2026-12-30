@@ -11,15 +11,11 @@ fn main() -> anyhow::Result<()> {
 #[cfg(not(target_os = "android"))]
 mod cli {
     use anyhow::{Context, Result, anyhow, bail, ensure};
-    use lim_host::{
-        GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics,
-    };
+    use lim_host::{GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics};
     use lim_ui_core::ViewportId;
     #[cfg(not(all(target_os = "macos", feature = "macos-metal")))]
     use miaobili_lim::desktop;
-    use miaobili_lim::{
-        LaunchOptions, MiaoBiliHostApp, model::Route, platform::HeadlessPlatform,
-    };
+    use miaobili_lim::{LaunchOptions, MiaoBiliHostApp, platform::HeadlessPlatform};
     use serde_json::{Value, json};
     use skia_safe::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
     use std::{
@@ -31,9 +27,7 @@ mod cli {
         time::{Duration, Instant},
     };
 
-    const ROUTES: &str = "home ranking search live following groups dynamic article space collection \
-                          detail comments image player favorites history later messages me downloads \
-                          settings plugins plugin login";
+    include!(concat!(env!("OUT_DIR"), "/routes.rs"));
 
     #[derive(Default)]
     struct Options {
@@ -48,17 +42,6 @@ mod cli {
         reduced_motion: bool,
         dark: bool,
         wait: Duration,
-    }
-
-    fn route_name(name: &str) -> Result<&'static str> {
-        // The catalog and Signals shell open full articles in the dynamic drawer.
-        if name == "article" {
-            return Ok("dynamic");
-        }
-        ROUTES
-            .split_ascii_whitespace()
-            .find(|&route| route == name)
-            .with_context(|| format!("Unknown route {name:?}. Choose from {ROUTES}"))
     }
 
     fn size(text: &str) -> Result<(i32, i32)> {
@@ -303,7 +286,7 @@ Available routes include {ROUTES}."
             None => default_data_dir(opts.fixture)?,
         };
         let initial_route = if opts.route.is_some() || opts.params.is_some() {
-            Some(Route::new(
+            Some((
                 opts.route.unwrap_or("home"),
                 opts.params.unwrap_or_else(|| json!({})),
             ))

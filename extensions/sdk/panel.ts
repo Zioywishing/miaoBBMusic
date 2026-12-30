@@ -1,5 +1,5 @@
 /**
- * MiaoBili LIM panel v1. Bundle the author's entry and this module together
+ * MiaoBili LIM panel for MBX 3. Bundle the author's entry and this module together
  * with Bun (--target=browser --format=iife --minify). No DOM or host imports.
  *
  * The factory runs once. Read state(), width() and dpr() inside Signals
@@ -112,8 +112,8 @@ type Render = (
  * after layout. Interactions describe intent and do not invoke native code.
  */
 export function definePanel(factory: (context: PanelContext) => PanelView): void {
-  const register = (globalThis as { __miaobiliPanelV1?: (render: Render) => void })
-    .__miaobiliPanelV1;
+  const register = (globalThis as { __mbxMountPanel?: (render: Render) => void })
+    .__mbxMountPanel;
   if (!register) throw new Error('MiaoBili panel host unavailable');
 
   const zones = new Map<NodeHandle, ActionSource>();

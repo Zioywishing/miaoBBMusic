@@ -20,6 +20,10 @@ def main():
     key("ENTER", delay=.6)
     results = check("search-covers", "search", busy=False, has="go.detail", shot=True)
     # Four rows of filters follow the tabs. Each row omits the selected chip.
+    if not hits(results, "replace.search", {"tab": "video"}):
+        tap("ui.params", delay=.5)
+        results = check("filters-expanded", "search", has="replace.search",
+                        pred=lambda s: bool(hits(s, "replace.search", {"tab": "video"})))
     chips = hits(results, "replace.search", {"tab": "video"})
     by_y = sorted(set(y for _, _, _, y, _, _ in chips))
     durations = sorted((row for row in chips if row[3] == by_y[1]), key=lambda t: t[2])
@@ -35,6 +39,9 @@ def main():
         edit(url + suffix)
         check("preview-" + label, "search", has="go.detail", suggestions=0)
         key("ENTER", delay=.65)
+        ready = check("frame-" + label, "detail", frame=True)
+        if not hits(ready, "player.toggle"):
+            tap("player.controls", delay=.55)
         check("opened-" + label, "detail", frame=True, has="player.toggle")
         if not read()["paused"]:
             tap("player.toggle")
