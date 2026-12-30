@@ -280,13 +280,8 @@ impl Watch<'_> {
                 let options = [("hot", "最热"), ("time", "最新")]
                     .iter()
                     .map(|&(key, name)| {
-                        Button::new(
-                            name,
-                            local(
-                                json!({"commentSort":key,"commentOffset":null,"commentNext":null}),
-                            ),
-                        )
-                        .active(time == (key == "time"))
+                        Button::new(name, local(json!({"kind":"sortComments","order":key})))
+                            .active(time == (key == "time"))
                     })
                     .collect();
                 ui.hit(right - 56., y, 64., 52., Action::Menu(options));

@@ -34,6 +34,20 @@ impl Controller {
         result.await.map_err(|_| "媒体库请求已取消".to_owned())?
     }
 
+    pub(super) async fn login<T: DeserializeOwned + Send + 'static>(
+        &self,
+        event: Value,
+    ) -> Result<T> {
+        self.owner(move |vm| vm.login(&event).map_err(|e| e.to_string()))
+            .await
+    }
+    pub(super) async fn preference_page<T: DeserializeOwned + Send + 'static>(
+        &self,
+        event: Value,
+    ) -> Result<T> {
+        self.owner(move |vm| vm.preference_page(&event).map_err(|e| e.to_string()))
+            .await
+    }
     pub(super) async fn decide<T: DeserializeOwned + Send + 'static>(
         &self,
         event: Value,

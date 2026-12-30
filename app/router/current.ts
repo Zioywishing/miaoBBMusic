@@ -1,3 +1,4 @@
+import { signal, computed } from '@lim/signals-runtime';
 import { delivery, type PageResult } from './delivery';
 import type { Route } from './routes';
 
@@ -12,7 +13,11 @@ export type LoadEvent = {
 // One load epoch per committed screen. Rust cancels resources immediately,
 // while this state controls which results and loading indicators remain valid.
 export class CurrentRoute {
-  private current?: Route;
+  private readonly location = signal<Route | undefined>(undefined);
+  private get current() {
+    return this.location();
+  }
+  readonly address = computed(() => this.location());
   private generation = 0;
   private switched = false;
   private retry: string | null = null;
@@ -29,7 +34,18 @@ export class CurrentRoute {
   get failure() {
     return this.retry;
   }
-  private phase: 'idle' | 'load' | 'retain' | 'append' = 'idle';
+  private readonly status = signal<'idle' | 'load' | 'retain' | 'append'>('idle');
+  private get phase() {
+    return this.status();
+  }
+  private set phase(v: 'idle' | 'load' | 'retain' | 'append') {
+    this.status(v);
+  }
+  readonly progress = computed(() => ({
+    loading: this.phase === 'load',
+    fetching: this.phase === 'load' || this.phase === 'retain',
+    appending: this.phase === 'append',
+  }));
   constructor(private readonly changed?: (r: Route) => void) {}
   get route() {
     return this.current;
@@ -38,7 +54,7 @@ export class CurrentRoute {
     return this.generation;
   }
   commit(route: Route) {
-    this.current = route;
+    this.location(route);
     this.changed?.(route);
   }
   apply(e: LoadEvent) {
@@ -69,60 +85,7 @@ export class CurrentRoute {
       current,
       generation: this.generation,
       partSwitch: this.switched,
-      loading: this.phase === 'load',
-      fetching: this.phase === 'load' || this.phase === 'retain',
-      appending: this.phase === 'append',
+      ...this.progress(),
     };
-  }
-}
-
-export type ViewInput =
-  | { op: 'patchView'; generation: number; patch: Record<string, unknown> }
-  | { op: 'resetView' | 'resetViews' | 'readView' };
-
-// A screen owns its transient fields separately from its URL, request and
-// cache identity. Stacked screens keep immutable records by router handle.
-export class ScreenFields {
-  private shown: Record<string, unknown> = {};
-  private retained = new Map<number, Record<string, unknown>>();
-  save(id: number, evict?: number) {
-    if (evict !== undefined) this.retained.delete(evict);
-    this.retained.set(id, this.shown);
-    this.shown = {};
-  }
-  restore(id: number) {
-    this.shown = this.retained.get(id) ?? {};
-    this.retained.delete(id);
-  }
-  clear() {
-    this.retained.clear();
-    this.shown = {};
-  }
-  event(e: ViewInput, generation: number) {
-    switch (e.op) {
-      case 'resetViews':
-        this.clear();
-        break;
-      case 'resetView':
-        this.shown = {};
-        break;
-      case 'patchView': {
-        if (e.generation !== generation) return null;
-        const next = { ...this.shown };
-        for (const [key, value] of Object.entries(e.patch)) {
-          if (
-            key === '__proto__' ||
-            key === 'constructor' ||
-            key === 'prototype' ||
-            key.startsWith('pick.')
-          )
-            continue;
-          next[key] = value;
-        }
-        this.shown = next;
-        break;
-      }
-    }
-    return { ...this.shown };
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createStrictMockLimCore } from '../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import { createShell, type Shell, type ShellState, type Transition } from './shell';
+import { createShell, type Shell, type ShellState, type Transition } from './layouts/Shell';
 
 // Chromium paused at exact animation times in reference/{size}/motion/*/trace.json.
 // Numbers below are measured logical pixels and computed opacities. Keep this
@@ -478,7 +478,7 @@ test('cached cover ticks only change the returned sample, keeping native slots a
     },
   };
   try {
-    const { bridge } = await import('./main');
+    const { bridge } = await import('./App');
     const root = engine.createViewport(1, { width: 1138, height: 711 }, 2.25);
     const update = (state: ShellState, ms: number) => bridge.update(1, root, state, ms, true);
     const sample = (ms: number) =>

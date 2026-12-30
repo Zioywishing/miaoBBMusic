@@ -177,7 +177,7 @@ fn assignment(
         choices.push(
             Button::new(
                 s(&group["name"]),
-                Action::Run("ui.params", json!({"selectedTagIds":toggled})),
+                Action::Run("ui.control", json!({"kind":"tagSelection","ids":toggled})),
             )
             .active(row.active),
         );
@@ -195,7 +195,7 @@ fn assignment(
         );
         controls.push(Button::new(
             "取消",
-            Action::Run("ui.params", json!({"selectedTagIds":null})),
+            Action::Run("ui.control", json!({"kind":"tagSelection","ids":null})),
         ));
     } else {
         controls.push(Button::new("完成", Action::Back));

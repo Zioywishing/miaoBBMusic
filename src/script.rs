@@ -208,6 +208,110 @@ impl Script {
         }
     }
 
+    /// Called once after the old widget trees have been detached. No host
+    /// handles cross JSON, including for lists and outgoing page pictures.
+    pub(crate) fn present(
+        &self,
+        engine: &mut UiEngine,
+        input: &Value,
+    ) -> Result<crate::bindings::view::Mounted> {
+        use crate::bindings::view::Mounted;
+        let handle = self.vm.engine();
+        let data = serde_json::to_vec(input)?;
+        self.call(engine, |ctx, app| {
+            let output: Object = app
+                .get::<_, Function>("present")?
+                .call((ctx.json_parse(data)?,))?;
+            let read = |value| {
+                handle
+                    .extract_node_id(&value)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
+            };
+            let opt = |name: &str| {
+                output
+                    .get::<_, Option<rquickjs::Value>>(name)?
+                    .map(read)
+                    .transpose()
+            };
+            let nodes: Array = output.get("children")?;
+            let children = nodes
+                .iter::<rquickjs::Value>()
+                .map(|v| read(v?))
+                .collect::<rquickjs::Result<Vec<_>>>()?;
+            let json = ctx
+                .json_stringify(output.get::<_, Object>("view")?)?
+                .ok_or(rquickjs::Error::Unknown)?
+                .to_string()?;
+            let view: crate::bindings::view::Composition =
+                serde_json::from_str(&json).map_err(|e| {
+                    Exception::throw_message(ctx, &format!("invalid widget props: {e}"))
+                })?;
+            if view.rows.len() != children.len() {
+                return Err(Exception::throw_message(ctx, "Widget count mismatch"));
+            }
+            let outlets = output
+                .get::<_, Object>("outlets")?
+                .props::<String, rquickjs::Value>()
+                .map(|pair| {
+                    let (name, value) = pair?;
+                    Ok((name, read(value)?))
+                })
+                .collect::<rquickjs::Result<_>>()?;
+            let positions = output
+                .get::<_, Object>("positions")?
+                .props::<String, rquickjs::Value>()
+                .map(|pair| {
+                    let (name, value) = pair?;
+                    let slot = handle
+                        .extract_slot_matrix(&value)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+                    Ok((name, slot))
+                })
+                .collect::<rquickjs::Result<_>>()?;
+            let media = output
+                .get::<_, Option<Object>>("media")?
+                .map(|obj| -> rquickjs::Result<_> {
+                    let data = ctx
+                        .json_stringify(obj)?
+                        .ok_or(rquickjs::Error::Unknown)?
+                        .to_string()?;
+                    serde_json::from_str::<crate::watch::Plan>(&data)
+                        .map(std::rc::Rc::new)
+                        .map_err(|e| {
+                            Exception::throw_message(ctx, &format!("watch properties: {e}"))
+                        })
+                })
+                .transpose()?;
+            Ok(Mounted {
+                view,
+                media,
+                outlets,
+                positions,
+                children,
+                backdrop: read(output.get("backdrop")?)?,
+                foreground: read(output.get("foreground")?)?,
+                viewport: read(output.get("viewport")?)?,
+                back: opt("back")?,
+                header: opt("header")?,
+                failure: output
+                    .get::<_, Option<Object>>("failure")?
+                    .map(|obj| -> rquickjs::Result<_> {
+                        Ok(crate::bindings::view::Failure {
+                            button: read(obj.get("button")?)?,
+                            message: read(obj.get("message")?)?,
+                            offset: handle
+                                .extract_slot_matrix(&obj.get("offset")?)
+                                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                        })
+                    })
+                    .transpose()?,
+                offset: handle
+                    .extract_slot_vec2(&output.get("offset")?)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+            })
+        })
+    }
+
     pub fn update(
         &mut self,
         engine: &mut UiEngine,
@@ -346,6 +450,54 @@ mod tests {
         state["reduced"] = json!(true);
         script.update(&mut engine, TEST_VP, root, &state)?;
         assert!(!script.animating());
+        script.unmount(&mut engine)?;
+        assert!(engine.children(root)?.is_empty());
+        assert_eq!(engine.slot_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn search_and_retry_are_live_sections_with_scoped_handles() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        state["route"] = json!("search");
+        script.update(&mut engine, TEST_VP, root, &state)?;
+        let mut p = json!({"w":390,"h":844,"route":"search","viewportHeight":844,"generation":"1","loading":false,
+          "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"top":0},"search":{"history":true,"hot":true}}});
+        let history = script.present(&mut engine, &p)?;
+        let bar = history.children[0];
+        let group = engine.parent(bar)?.unwrap();
+        assert_eq!(engine.parent(group)?, Some(history.viewport));
+        assert_eq!(engine.parent(history.outlets["cancelSearch"])?, Some(group));
+        assert_ne!(bar, history.outlets["cancelSearch"]);
+        let entries = history.children[2];
+        assert_eq!(history.children.len(), 5);
+        assert!(history.failure.is_none());
+        let stable = engine.slot_count();
+        p["snapshot"]["search"] = json!({"suggest":true,"editing":true,"draft":true});
+        p["failed"] = true.into();
+        let suggest = script.present(&mut engine, &p)?;
+        assert_eq!(suggest.children.len(), 3);
+        assert_eq!(bar, suggest.children[0]);
+        assert!(engine.layout(entries).is_err());
+        let card = suggest.failure.unwrap();
+        let card_parent = engine.parent(card.button)?.unwrap();
+        assert_eq!(engine.parent(card.message)?, Some(card_parent));
+        assert_eq!(engine.parent(card_parent)?, Some(suggest.viewport));
+        assert!(engine.children(card.message)?.is_empty());
+        assert!(!engine.children(card.button)?.is_empty());
+        engine.set_slot(card.offset, skia_safe::Matrix::translate((16., 242.)))?;
+        p["failed"] = false.into();
+        p["snapshot"]["search"] = json!({"results":true});
+        let results = script.present(&mut engine, &p)?;
+        assert_eq!(results.children.len(), 5);
+        assert!(results.failure.is_none());
+        assert!(engine.layout(card_parent).is_err());
+        assert_eq!(engine.slot_count(), stable);
+        p["route"] = json!("detail");
+        let watch = script.present(&mut engine, &p)?;
+        assert!(engine.layout(bar).is_err());
+        assert_eq!(watch.children.len(), 2);
+        assert!(watch.header.is_none());
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
         assert_eq!(engine.slot_count(), 0);

@@ -148,17 +148,6 @@ pub(crate) async fn run(
         .await
 }
 
-pub(crate) fn access(vm: &Program, route: &Route, status: &str) -> Result<Value> {
-    let p = project(
-        &route.params,
-        &["tab", "readOnly", "subscribed", "folderId"],
-    );
-    decide(
-        vm,
-        json!({"op":"access","name":route.name,"p":p,"status":status}),
-    )
-}
-
 fn page(title: impl Into<String>) -> Page {
     Page {
         title: title.into(),

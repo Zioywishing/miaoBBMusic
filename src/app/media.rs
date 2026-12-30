@@ -802,9 +802,11 @@ impl App {
                 self.forget_drawer();
                 if tab == "queue" {
                     self.scene.watch.drawer_episode.reset();
-                    self.patch_fields(json!({"drawerSeason":null,"drawerQuery":null}));
                 }
                 self.present_modal(Modal::Drawer(tab.into()), false);
+                if tab == "queue" {
+                    self.page_intent(router::PageIntent::OpenQueue);
+                }
                 if matches!(tab, "plugins" | "scenes" | "audioScenes") {
                     self.audio_scene("audioScenes.list", json!({}))
                 }

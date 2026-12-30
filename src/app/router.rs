@@ -39,10 +39,6 @@ pub(super) fn identity(route: &Route) -> Value {
         "query",
         "cursorId",
         "cursor",
-        "duration",
-        "pubtimeRange",
-        "tid",
-        "userType",
         "next",
         "sort",
         "oidStr",
@@ -67,6 +63,13 @@ pub(super) fn identity(route: &Route) -> Value {
                 _ => v.clone(),
             };
             params.insert(key.into(), scalar);
+        }
+    }
+    if route.name == "search" {
+        params.remove("order");
+        params.remove("tab");
+        if let Value::Object(search) = crate::search_ui::search_projection(&route.params) {
+            params.extend(search);
         }
     }
     json!({"name":route.name,"params":params})
@@ -158,6 +161,9 @@ impl Resources {
             }
             Err(e) => eprintln!("{e}"),
         }
+    }
+    pub(super) fn release(&mut self) {
+        self.contents.clear();
     }
     pub(super) fn clear(&mut self) {
         self.invalidate_prefix("*")
@@ -313,8 +319,13 @@ struct PageState {
 
 impl App {
     pub(super) fn page_event(&mut self, step: &'static str, retain: bool) -> bool {
-        let event = json!({"op":"lifecycle","step":step,"generation":self.generation,"retain":retain,
+        let rebind = step == "rebind";
+        let step = if rebind { "select" } else { step };
+        let mut event = json!({"op":"lifecycle","step":step,"generation":self.generation,"retain":retain,
             "route":if matches!(step,"select"|"start"){identity(&self.screen.route)}else{Value::Null}});
+        if rebind {
+            event.as_object_mut().unwrap().remove("generation");
+        }
         match self.scene.script.program().navigation::<PageState>(&event) {
             Ok(page) => {
                 self.generation = page.generation;
@@ -369,6 +380,16 @@ fn field_numbers(value: &mut Value, encode: bool) {
         _ => {}
     }
 }
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(super) enum PageIntent<'a> {
+    WatchTab { tab: &'a str },
+    ClearCursor,
+    DismissFocus,
+    SettingsSaved,
+    KeywordSaved,
+    OpenQueue,
+}
 impl App {
     pub(super) fn reset_fields(&mut self) {
         match self
@@ -381,31 +402,44 @@ impl App {
             Err(e) => self.notify(e.to_string()),
         }
     }
-    pub(super) fn patch_fields(&mut self, mut patch: Value) {
-        // The selected photo owns native URLs and labels. Only its ordinal belongs
-        // in the application. Never pass the photo or its source URL into QuickJS.
+    pub(super) fn page_intent(&mut self, intent: PageIntent<'_>) {
+        self.receive_projection(json!({"op":"intent","generation":self.generation,"stamp":self.tray_stamp,"intent":intent}),None);
+    }
+
+    pub(super) fn activate_control(&mut self, mut intent: Value) -> bool {
         let mut photo = None;
-        if self.screen.route.name == "image" && patch.get("index").is_some() {
-            let Some(index) = patch["index"].as_u64() else {
-                return;
+        if intent["kind"] == "photo" {
+            let Some(index) = intent["index"].as_u64() else {
+                return false;
             };
-            photo = Some(patch);
-            patch = json!({"index":index});
+            if self.screen.route.name != "image" {
+                return false;
+            }
+            intent.as_object_mut().unwrap().remove("kind");
+            photo = Some(intent);
+            intent = json!({"kind":"photo","index":index});
         }
-        field_numbers(&mut patch, true);
-        let event = json!({"op":"patchView","generation":self.generation,"patch":patch});
+        field_numbers(&mut intent, true);
+        self.receive_projection(json!({"op":"intent","generation":self.generation,"stamp":self.tray_stamp,"intent":intent}),photo)
+    }
+    fn receive_projection(&mut self, event: Value, photo: Option<Value>) -> bool {
         match self.scene.script.program().navigation::<Value>(&event) {
-            Ok(mut fields) if fields.is_object() => {
-                field_numbers(&mut fields, false);
+            Ok(mut view) if view.is_object() => {
+                field_numbers(&mut view, false);
                 if let Some(photo) = photo
-                    && fields["index"] == photo["index"]
+                    && view["index"] == photo["index"]
                 {
                     self.patch_route(photo);
                 }
-                self.screen.fields = fields;
+                self.scene.composition.invalidate();
+                self.screen.fields = view;
+                true
             }
-            Ok(_) => {}
-            Err(e) => self.notify(e.to_string()),
+            Ok(_) => false,
+            Err(e) => {
+                self.notify(e.to_string());
+                false
+            }
         }
     }
 }

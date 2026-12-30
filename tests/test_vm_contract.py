@@ -1,6 +1,7 @@
 """Fail CI when the host capability boundary changes without an explicit review."""
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 from PIL import Image
@@ -37,11 +38,31 @@ class VMContract(unittest.TestCase):
             self.assertRegex(group, r"^\s*\w+(?:\s*,\s*\w+)*\s*,?\s*$")
         expected = [name for group in groups for name in re.findall(r"\w+", group)]
         self.assertEqual(len(expected), len(set(expected)))
-        bridge = source("app/main.ts").split("export const bridge = {", 1)[1].split("  update(", 1)[0]
-        installed = re.findall(r"^  (\w+)(?:,|:)", bridge, re.M)
-        self.assertIn("...createEvents(takePort())", bridge)
-        installed.extend(re.findall(r"^    (\w+)\(", source("app/application/events.ts"), re.M))
-        self.assertCountEqual(installed, expected)
+        # Resolve the complete inferred object including all factory spreads.
+        # A new method, even deep in a store, must not silently escape the contract.
+        checker = """
+          import ts from 'typescript';
+          const cfg=ts.parseJsonConfigFileContent(ts.readConfigFile('tsconfig.json',ts.sys.readFile).config,ts.sys,process.cwd());
+          const program=ts.createProgram(cfg.fileNames,cfg.options);
+          const checker=program.getTypeChecker();
+          const source=program.getSourceFile("app/main.ts");
+          const mod=checker.getSymbolAtLocation(source);
+          const sym=checker.getExportsOfModule(mod).find(s=>s.name==='bridge');
+          const type=checker.getTypeOfSymbolAtLocation(sym,source);
+          if(type.getStringIndexType()) throw new Error("open namespace");
+          for (const key of type.getProperties()) {
+            if (!checker.getTypeOfSymbolAtLocation(key,source).getCallSignatures().length)
+              throw new Error("Non-callable bridge property "+key.name);
+            console.log(key.name);
+          }
+        """
+        installed = subprocess.check_output(["bun", "-e", checker], cwd=ROOT, text=True).splitlines()
+        self.assertIn("Object.assign(globalThis, { __app: bridge })", source("app/main.ts"))
+        root = "".join(source("app/App.ts").split())
+        self.assertEqual(root.count("createOwners(newCapabilities(takePort()))"), 1)
+        self.assertIn("exportconstbridge={...owners,", root)
+        self.assertIn("const{selectors,...owners}=", root)
+        self.assertCountEqual(installed, expected + ["present", "update", "unmount"])
         self.assertIn("Rc<LimJsRuntime>", source("src/bindings/mod.rs"))
 
     def test_media_and_headless_drivers_are_independent_of_ui_dispatch(self):

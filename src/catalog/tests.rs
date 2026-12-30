@@ -580,24 +580,31 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     let assign = route(action(&special, "设置分组"));
     let selected = load(&host, assign).await.unwrap();
     assert_eq!(selected.extra["tagIds"], json!([-10, 101]));
-    // Group checkbox toggles must emit local ui.params (never Action::Replace)
+    // Group checkbox toggles must emit local ui.control (never Action::Replace)
     // so checking a box updates immediately without a blank screen or RPC.
-    let Action::Run("ui.params", toggled_params) = action(&selected, "音乐现场") else {
+    let Action::Run("ui.control", toggled_params) = action(&selected, "音乐现场") else {
         panic!(
-            "expected ui.params toggle, got {:?}",
+            "expected ui.control toggle, got {:?}",
             action(&selected, "音乐现场")
         );
     };
-    assert_eq!(toggled_params["selectedTagIds"], json!([-10]));
+    assert_eq!(toggled_params["kind"], "tagSelection");
+    assert_eq!(toggled_params["ids"], json!([-10]));
     let toggled = load(
         &host,
-        &Route::new(assign.name, merge(&assign.params, toggled_params.clone())),
+        &Route::new(
+            assign.name,
+            merge(
+                &assign.params,
+                json!({"selectedTagIds":toggled_params["ids"]}),
+            ),
+        ),
     )
     .await
     .unwrap();
     assert_eq!(
         action(&toggled, "取消"),
-        &Action::Run("ui.params", json!({"selectedTagIds":null}))
+        &Action::Run("ui.control", json!({"kind":"tagSelection","ids":null}))
     );
     let save = action(&toggled, "保存");
     assert!(
@@ -606,16 +613,23 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     execute(&host, save).await;
     let updated = load(&host, assign).await.unwrap();
     assert_eq!(updated.extra["tagIds"], json!([-10]));
-    let Action::Run("ui.params", reset_params) = action(&updated, "默认分组") else {
+    let Action::Run("ui.control", reset_params) = action(&updated, "默认分组") else {
         panic!(
-            "expected ui.params reset, got {:?}",
+            "expected ui.control reset, got {:?}",
             action(&updated, "默认分组")
         );
     };
-    assert_eq!(reset_params["selectedTagIds"], json!([]));
+    assert_eq!(reset_params["kind"], "tagSelection");
+    assert_eq!(reset_params["ids"], json!([]));
     let reset = load(
         &host,
-        &Route::new(assign.name, merge(&assign.params, reset_params.clone())),
+        &Route::new(
+            assign.name,
+            merge(
+                &assign.params,
+                json!({"selectedTagIds":reset_params["ids"]}),
+            ),
+        ),
     )
     .await
     .unwrap();

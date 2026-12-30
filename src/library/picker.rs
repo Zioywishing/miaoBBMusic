@@ -58,7 +58,7 @@ impl Picker {
             )?;
             for choice in list(&plan["choices"]) {
                 let action = if choice["patch"].is_object() {
-                    Action::Run("ui.params", choice["patch"].clone())
+                    Action::Run("ui.favorite", choice["patch"].clone())
                 } else {
                     Action::None
                 };

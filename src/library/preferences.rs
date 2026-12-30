@@ -34,7 +34,7 @@ async fn optional(host: &Host, reads: &Reads, key: &str, method: &'static str) -
 }
 
 pub(super) async fn load(host: &Host, params: &Value, ctl: &Controller) -> Result<Page> {
-    let reads:Reads=ctl.decide(json!({"op":"preferenceReads","section":params["section"].as_str(),"tab":params["tab"].as_str()})).await?;
+    let reads:Reads=ctl.preference_page(json!({"op":"preferenceReads","section":params["section"].as_str(),"tab":params["tab"].as_str()})).await?;
     let (core, usage, downloads, blocked, diagnostic) = tokio::join!(
         account::snapshot_with_generation(host),
         optional(host, &reads, "usage", "storage.getUsage"),
@@ -59,7 +59,7 @@ pub(super) async fn load(host: &Host, params: &Value, ctl: &Controller) -> Resul
     .collect();
     let fields: Vec<_> = reads.fields.iter().map(String::as_str).collect();
     let mut display: Display = ctl
-        .decide(json!({"op":"preferences","sections":reads.sections,
+        .preference_page(json!({"op":"preferences","sections":reads.sections,
         "status":s(&auth["status"]),"settings":project(&settings,&fields),"missing":missing}))
         .await?;
     for (key, value) in display.values {

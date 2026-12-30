@@ -1114,102 +1114,134 @@ fn ranking_header(
     top + h + gap
 }
 
-pub(crate) fn feed(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    x: f32,
-    y: f32,
-    w: f32,
-    style: &crate::bindings::view::Tiles,
-) -> f32 {
-    use crate::bindings::view::Contents;
-    let ranked = style.ranked;
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let layout = Grid::new(ui.route.name, ui.w, w);
-    let gap = style.gap;
-    // Pagination can append another block. Keep the same grid row and rank
-    // sequence across page boundaries without copying the cards or images.
-    let cards = page
-        .blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Grid(cards) => Some(cards.as_slice()),
-            _ => None,
-        })
-        .flatten();
-    let count = cards.clone().count();
-    let plan = match ui.scene.feed_controls.get(
-        &ui.scene.script.program(),
-        feed_input(ui.route, ui.settings),
-        ui.loading,
-    ) {
-        Ok(plan) => plan,
-        Err(message) => {
-            ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
-            ui.hit(x, y, w, 52., Action::Refresh);
-            return 52.;
+#[derive(Default)]
+pub(crate) struct GridState<'a>(Option<(&'a crate::bindings::view::Tiles, Rc<FeedPlan>)>);
+impl<'a> GridState<'a> {
+    pub(crate) fn header(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &Page,
+        x: f32,
+        y: f32,
+        w: f32,
+        style: &'a crate::bindings::view::Tiles,
+    ) -> f32 {
+        if w <= 0. {
+            return 0.;
         }
-    };
-    let mut used = if ranked {
-        ranking_header(ui, page, &plan, count, x, y, w, gap)
-    } else {
-        home_header(ui, page, &plan, x, y, w, gap)
-    };
-    let key = if ranked {
-        "ranking.boards"
-    } else {
-        "home.categories"
-    };
-    crate::tabs::route_body(ui, key, |ui| {
-        for block in &page.blocks {
-            if let Block::Row { .. } = block {
-                used += ui.block(block, x, y + used, w);
+        let count: usize = page
+            .blocks
+            .iter()
+            .map(|b| {
+                if let Block::Grid(cards) = b {
+                    cards.len()
+                } else {
+                    0
+                }
+            })
+            .sum();
+        let plan = match ui.scene.feed_controls.get(
+            &ui.scene.script.program(),
+            feed_input(ui.route, ui.settings),
+            ui.loading,
+        ) {
+            Ok(plan) => plan,
+            Err(message) => {
+                ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
+                ui.hit(x, y, w, 52., Action::Refresh);
+                return 52.;
             }
-        }
-        if style.content != Contents::Grid {
-            if style.content == Contents::Pending {
-                used += draw_placeholders(ui, x, y + used, layout, 8, ranked) + gap;
-                return;
-            }
-            if style.content == Contents::Next {
-                used += 1. + gap;
-                return;
-            }
-            let h = style.empty_height;
-            ui.center(
-                &plan.empty,
-                x + 16.0,
-                y + used,
-                (w - 32.0).max(0.0),
-                h,
-                13.76,
-                false,
-                muted(ui),
-            );
-            used += h + gap;
-            return;
-        }
-        used += draw_grid(ui, cards, x, y + used, layout) + gap;
-        // The shell owns pagination and pull-to-refresh. The ranking page always
-        // includes its 1px sentinel, while Home swaps it for the end label.
-        if style.sentinel {
-            used += 1.0 + gap;
-        }
-        if style.end {
-            let top = y + used + 24.0;
-            if ui.visible_band(top, 18.0) {
-                let mut label =
-                    Label::new(ui, "已浏览全部内容", &text_style(12.0, 1.5, 400, muted(ui)));
-                label.draw(ui, x + (w - label.width).max(0.0) * 0.5, top, w, 18.0);
-            }
-            used += 24.0 + 18.0 + 8.0 + gap;
-        }
-    });
-    used
-}
+        };
 
+        self.0 = Some((style, plan.clone()));
+        if style.ranked {
+            ranking_header(ui, page, &plan, count, x, y, w, style.gap)
+        } else {
+            home_header(ui, page, &plan, x, y, w, style.gap)
+        }
+    }
+    pub(crate) fn cells(&self, ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+        use crate::bindings::view::Contents;
+        let Some((style, plan)) = &self.0 else {
+            return 0.;
+        };
+        let ranked = style.ranked;
+        let key = if ranked {
+            "ranking.boards"
+        } else {
+            "home.categories"
+        };
+        let mut used = 0.;
+        let layout = Grid::new(ui.route.name, ui.w, w);
+        let gap = style.gap;
+        // Pagination can append another block. Keep the same grid row and rank
+        // sequence across page boundaries without copying the cards or images.
+        let cards = page
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Grid(cards) => Some(cards.as_slice()),
+                _ => None,
+            })
+            .flatten();
+
+        crate::tabs::route_body(ui, key, |ui| {
+            for block in &page.blocks {
+                if let Block::Row { .. } = block {
+                    used += ui.block(block, x, y + used, w);
+                }
+            }
+            if style.content != Contents::Grid {
+                if style.content == Contents::Pending {
+                    used += draw_placeholders(ui, x, y + used, layout, 8, ranked) + gap;
+                    return;
+                }
+                if style.content == Contents::Next {
+                    used += 1. + gap;
+                    return;
+                }
+                let h = style.empty_height;
+                ui.center(
+                    &plan.empty,
+                    x + 16.0,
+                    y + used,
+                    (w - 32.0).max(0.0),
+                    h,
+                    13.76,
+                    false,
+                    muted(ui),
+                );
+                used += h + gap;
+                return;
+            }
+            used += draw_grid(ui, cards, x, y + used, layout) + gap;
+            // The shell owns pagination and pull-to-refresh. The ranking page always
+            // includes its 1px sentinel, while Home swaps it for the end label.
+            if style.sentinel {
+                used += 1.0 + gap;
+            }
+        });
+        used
+    }
+    pub(crate) fn footer(&self, ui: &mut Ui<'_>, label: &str, x: f32, y: f32, w: f32) -> f32 {
+        let Some((style, _)) = &self.0 else {
+            return 0.;
+        };
+        let key = if style.ranked {
+            "ranking.boards"
+        } else {
+            "home.categories"
+        };
+        crate::tabs::route_body(ui, key, |ui| {
+            let top = y + 24.;
+            if ui.visible_band(top, 18.) {
+                let mut text = Label::new(ui, label, &text_style(12., 1.5, 400, muted(ui)));
+                text.draw(ui, x + (w - text.width).max(0.) * 0.5, top, w, 18.);
+            }
+        });
+        24. + 18. + 8. + style.gap
+    }
+}
 pub fn skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     if w <= 0.0 {
         return 0.;

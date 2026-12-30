@@ -1,7 +1,8 @@
-import { searchTab } from '../features/discovery';
+import { searchIdentity } from '../contracts/search';
+import type { Filter } from '../contracts/filters';
 import { type Route, numberKey as n, text as s } from './routes';
 
-export function tabKey({ name, params: p }: Route): string | null {
+export function tabKey({ name, params: p }: Route, filters: readonly Filter[] = []): string | null {
   const first = Number(n(p.page)) <= 1;
   const positive = (v: unknown) => (n(v) === '0' ? '1' : n(v));
   const tab = s(p.tab);
@@ -50,15 +51,7 @@ export function tabKey({ name, params: p }: Route): string | null {
       return p.cursorId == null ? key(tab || 'reply') : null;
     case 'search':
       return s(p.query) && first && p.cursor == null
-        ? key(
-            s(p.query),
-            searchTab(p),
-            s(p.order),
-            n(p.duration),
-            s(p.pubtimeRange),
-            n(p.tid),
-            n(p.userType),
-          )
+        ? key(s(p.query), ...searchIdentity(p, filters))
         : null;
     case 'comments':
       return first && p.next == null && p.offset == null

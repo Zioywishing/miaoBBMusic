@@ -394,7 +394,7 @@ impl DialogMotion {
             !leaving,
             |ui| {
                 if gallery {
-                    crate::social_ui::render(ui, page, 0., 0., ui.w);
+                    crate::social_ui::gallery(ui);
                 } else {
                     crate::social_ui::drawer_content(ui, page);
                 }

@@ -287,7 +287,7 @@ def static_scan(sources, names=()):
             if path.endswith(".ts"):
                 for key in re.findall(rf"""(?:case\s+|(?:method|key)\s*===\s*)['"]({KEY})['"]""", line):
                     consumers[key].append(loc)
-                if path == "app/plugins/management.ts":
+                if path == "app/features/plugins/management.ts":
                     for key in re.findall(r"""method\s*===\s*['"](\w+)['"]""", line):
                         consumers["extension." + key].append(loc)
             if m := re.search(r"\bfn (\w+)\(", line):

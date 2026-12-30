@@ -627,6 +627,25 @@ mod fixtures {
                 safe_props(&json!({"partId":part_id,"startMs":start_ms})),
             ),
             Action::Live { .. } => ("live".into(), Value::Null),
+            // Stable names in the read-only tablet fixture protocol.
+            Action::Run("ui.control", v) => {
+                let fields = match v["kind"].as_str().unwrap_or_default() {
+                    "episodeTab" => json!({"watchQueue":v["tab"]}),
+                    "sortComments" => json!({"commentSort":v["order"]}),
+                    "aspect" => json!({"aspectRatio":v["ratio"]}),
+                    "mirror" => json!({"mirrorHorizontal":v["enabled"]}),
+                    "scenes" => json!({"drawerManageScenes":v["enabled"]}),
+                    "expandedInfo" | "descriptionOpen" => {
+                        json!({(v["kind"].as_str().unwrap()):v["value"]})
+                    }
+                    "photo" => json!({"index":v["index"]}),
+                    _ => Value::Null,
+                };
+                ("ui.params".into(), safe_props(&fields))
+            }
+            Action::Run("ui.favorite" | "ui.comments" | "ui.dismissSuggestions", v) => {
+                ("ui.params".into(), safe_props(v))
+            }
             Action::Run(key, v) => (key.to_string(), safe_props(v)),
             Action::Menu(b) => (
                 "menu".into(),

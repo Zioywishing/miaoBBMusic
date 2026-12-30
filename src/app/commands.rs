@@ -54,7 +54,6 @@ pub(super) enum Effect {
     Patch {
         reset: bool,
         inline: bool,
-        section: bool,
         drawer: bool,
         supplement: bool,
     },
@@ -78,12 +77,18 @@ impl App {
         }
     }
     pub(super) fn run_command(&mut self, engine: &mut UiEngine, key: &'static str, v: Value) {
-        if key == "ui.params" && v["dismissSuggestions"] == true {
+        #[cfg(test)]
+        if key == "test.capture" {
+            // The modal tests supply their own result sink.
+            self.screen.fields = v;
+            return;
+        }
+        if key == "ui.dismissSuggestions" {
             self.cancel_suggestions();
             self.invalidate();
             return;
         }
-        if key == "ui.params"
+        if key == "ui.favorite"
             && let Some(edit) = v.get("favoriteEdit")
         {
             if self.screen.route.name == "favorites" && self.operation.is_none() {
@@ -98,20 +103,20 @@ impl App {
         }
         let mut event = json!({"op":"run","key":key,
             "system":self.screen.route.name=="messages"&&self.screen.route.params["tab"]=="system"});
-        if matches!(key, "ui.params" | "ui.watch") {
+        if matches!(key, "ui.comments" | "ui.control") {
             let data = &self.screen.page.extra["comments"];
             let mut params = json!({
                 "current":self.screen.param("commentSort"),
                 "cursor":v["commentNext"].is_number()||v["commentOffset"].is_string(),
                 "matches":data["next"]==v["commentNext"]&&data["nextOffset"]==v["commentOffset"],
-                "drawer":v.get("drawerQueueTab").is_some(),
-                "comments":(["commentSort","commentNext","commentOffset"].iter().any(|k|v.get(*k).is_some()))
+                "drawer":v["kind"]=="chooseList",
+                "comments":v["kind"]=="sortComments"||v["kind"]=="retryPanel"
             });
-            if let Some(sort) = v.get("commentSort") {
-                params["sort"] = sort.clone()
+            if v["kind"] == "sortComments" {
+                params["sort"] = v["order"].clone();
             }
-            if let Some(queue) = v.get("watchQueue") {
-                params["queue"] = queue.clone()
+            if v["kind"] == "episodeTab" {
+                params["queue"] = v["tab"].clone();
             }
             event["params"] = params;
         }
@@ -144,17 +149,16 @@ impl App {
             Effect::Patch {
                 reset,
                 inline,
-                section,
                 drawer,
                 supplement,
             } => {
+                if !self.activate_control(v) {
+                    return;
+                }
                 if reset {
                     let mut pos = self.scene.offsets();
                     pos.remove("watch.read.comments");
                     self.offsets = Some(pos);
-                }
-                if section {
-                    self.patch_fields(json!({"watchSection":null}));
                 }
                 if inline {
                     self.scene.watch.inline_episode.reset();
@@ -162,7 +166,7 @@ impl App {
                 if drawer {
                     self.scene.watch.drawer_episode.reset();
                 }
-                self.patch_fields(v);
+
                 self.invalidate();
                 if supplement {
                     self.supplement()

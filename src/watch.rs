@@ -1,4 +1,4 @@
-//! Native watch page. The media anchor stays outside the information lane.
+//! Measured video anchor, collapsing rail and virtual comment widgets. The media anchor stays outside the information lane.
 //! Only its tab strip counter-scrolls when the information has folded away.
 mod comments;
 mod editor;
@@ -62,7 +62,7 @@ fn touch(ui: &Ui<'_>) -> bool {
 }
 
 fn local(changes: Value) -> Action {
-    Action::Run("ui.params", changes)
+    Action::Run("ui.control", changes)
 }
 
 fn detail_change(route: &Route, patch: Value) -> Action {
@@ -144,54 +144,49 @@ fn date(value: u64, relative: bool) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Debug)]
+#[cfg(test)]
 struct Layout {
     left: f32,
     top: f32,
-    main: f32,
     rail: f32,
     height: f32,
     stage: [f32; 4],
 }
+#[cfg(test)]
 impl Layout {
-    #[cfg(test)]
     fn new(w: f32, h: f32) -> Self {
         Self::with_safe_top(w, h, 0.)
     }
-
-    fn with_safe_top(w: f32, h: f32, safe_top: f32) -> Self {
-        let safe_top = safe_top.max(0.);
-        let wide = w > DESKTOP;
-        let rail = if wide {
-            crate::chrome::rail_width(w)
-        } else {
-            0.
-        };
-        let main = (w - rail).max(1.);
-        let avail_h = (h - safe_top).max(1.);
-        let stage_h = if wide {
-            avail_h
-        } else {
-            (w * 9. / 16.).min(avail_h * 0.52)
+    fn with_safe_top(w: f32, h: f32, top: f32) -> Self {
+        use crate::bindings::view::{Composition, Row};
+        let vm = crate::script::Script::new().unwrap().program();
+        let plan: Composition = vm
+            .composition(&json!({"route":"detail","w":w,"h":h,"snapshot":{"frame":{"top":top}}}))
+            .unwrap();
+        let [
+            Row::VideoAnchor { rect: stage, .. },
+            Row::Reading(Reading {
+                rect: [left, top, width, height],
+                side,
+                ..
+            }),
+        ] = plan.rows.as_slice()
+        else {
+            panic!("stage not mounted")
         };
         Self {
-            left: if wide { main } else { 0. },
-            top: if wide { safe_top } else { safe_top + stage_h },
-            main,
-            rail,
-            height: if wide {
-                avail_h
-            } else {
-                (avail_h - stage_h).max(1.)
-            },
-            stage: [0., safe_top, main, stage_h],
+            stage: *stage,
+            left: *left,
+            top: *top,
+            height: *height,
+            rail: if *side { *width } else { 0. },
         }
     }
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct Plan {
+pub(crate) struct Plan {
     loading: bool,
     stage: bool,
     seek: bool,
@@ -233,8 +228,7 @@ struct Choice {
 struct DiscussionPlan {
     signed: bool,
     disabled: bool,
-    thread: bool,
-    compose: bool,
+
     target: Value,
     focus: String,
     switching: bool,
@@ -270,7 +264,6 @@ struct QueuePlan {
     sections: bool,
     seasons: bool,
     enqueue: bool,
-    section_patch: Value,
     row: RowAction,
     part_patch: Value,
     filter_min: Option<usize>,
@@ -398,7 +391,7 @@ fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
     plan
 }
 
-struct Watch<'a> {
+pub(crate) struct Watch<'a> {
     blocks: &'a [Block],
     tracks: TrackPanel<'a>,
     detail: &'a Value,
@@ -412,13 +405,20 @@ struct Watch<'a> {
 }
 
 impl<'a> Watch<'a> {
-    fn new(ui: &mut Ui<'_>, page: &'a Page, playing: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(ui: &mut Ui<'_>, page: &'a Page, playing: bool) -> Self {
         Self::build(ui, page, playing, false)
     }
     fn new_discussion(ui: &mut Ui<'_>, page: &'a Page) -> Self {
         Self::build(ui, page, false, true)
     }
     fn build(ui: &mut Ui<'_>, page: &'a Page, playing: bool, discussion: bool) -> Self {
+        let mut watch = Self::from_page(page, discussion, Rc::default());
+        watch.plan = project(ui, watch.snapshot(ui, playing, discussion));
+        watch.loading = watch.plan.loading;
+        watch
+    }
+    pub(crate) fn from_page(page: &'a Page, discussion: bool, plan: Rc<Plan>) -> Self {
         let extra = &page.extra;
         let detail = &extra["detail"];
         let (blocks, tracks) = if discussion {
@@ -433,22 +433,18 @@ impl<'a> Watch<'a> {
                 None
             }
         });
-        let mut watch = Self {
+        Self {
             blocks,
             tracks,
             detail,
             extra,
             hero,
-            loading: false,
+            loading: plan.loading,
             chapters: rows(&extra["chapters"]),
             parts: rows(&detail["parts"]),
             sections: rows(&detail["season"]["sections"]),
-            plan: Rc::default(),
-        };
-        let input = watch.snapshot(ui, playing, discussion);
-        watch.plan = project(ui, input);
-        watch.loading = watch.plan.loading;
-        watch
+            plan,
+        }
     }
 
     fn snapshot(&self, ui: &Ui<'_>, playing: bool, discussion: bool) -> Value {
@@ -623,28 +619,43 @@ fn same_part(a: &Value, b: &Value) -> bool {
     (!s(b).is_empty() && a == b) || (n(b) > 0 && n(a) == n(b))
 }
 
-pub fn render(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    playing: bool,
-) -> (f32, Option<[f32; 4]>) {
-    if w <= 0. || h <= 0. {
-        return (h.max(0.), None);
+pub(crate) fn video_input(ui: &Ui<'_>, page: &Page, playing: bool) -> Value {
+    Watch::from_page(page, false, Rc::default()).snapshot(ui, playing, false)
+}
+pub(crate) fn refresh_deadline(plan: &Plan) -> bool {
+    plan.expires
+        .as_deref()
+        .and_then(|t| t.parse::<u64>().ok())
+        .is_some_and(|t| now_ms() >= t)
+}
+pub(crate) fn present(
+    script: &crate::script::Script,
+    engine: &mut lim_ui_core::UiEngine,
+    input: &Value,
+) -> anyhow::Result<crate::bindings::view::Mounted> {
+    if !input["video"].is_object() {
+        return script.present(engine, input);
     }
-    let watch = Watch::new(ui, page, playing);
-    let safe_top = ui.settings["safeAreaInsetTop"]
-        .as_f64()
-        .unwrap_or_default()
-        .max(0.) as f32;
-    let layout = Layout::with_safe_top(ui.w, ui.h, safe_top);
-    let p = ui.p;
-    if let Some(error) = &watch.plan.error {
+    let mut props = input.clone();
+    props["video"]["now"] = json!(now_ms().to_string());
+    script.present(engine, &props)
+}
+
+pub(crate) fn stage_facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if !matches!(ui.route.name, "player" | "detail") {
+        return Value::Null;
+    }
+    let (blocks, _) = TrackPanel::split(&page.blocks);
+    json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default(),"blocks":blocks.len(),"hero":blocks.iter().any(|b|matches!(b,Block::Hero(_))),"detail":page.extra["detail"].is_object()})
+}
+
+impl Watch<'_> {
+    pub(crate) fn error_panel(&self, ui: &mut Ui<'_>, rect: [f32; 4]) {
+        let Some(error) = &self.plan.error else {
+            return;
+        };
         let safe = crate::components::window(ui, false);
-        let row = crate::components::video_row(ui, [x, y, w, h]);
+        let row = crate::components::video_row(ui, rect);
         let top = row.bottom + 4.;
         ui.scroll(
             "watch-error",
@@ -654,32 +665,29 @@ pub fn render(
             (safe.bottom - top).max(1.),
             |ui| detail_error(ui, error, safe.width()),
         );
-        crate::components::TopBar::layout(row, 0., 0.).back(ui, p.ink);
-        return (h, None);
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, ui.p.ink);
     }
-
-    let [sx, sy, sw, sh] = layout.stage;
-    if layout.rail <= 0. && safe_top > 0. {
-        ui.rect(0., 0., ui.w, safe_top, 0., Color::BLACK);
-    }
-    let radius = 0.;
-    if let Some(hero) = watch.hero {
-        // Keep the transition anchor even if the network artwork is missing.
-        ui.cover(hero, sx, sy, sw, sh, radius);
-        if watch.plan.stage {
-            ui.hit(sx, sy, sw, sh, hero.action.clone());
+    pub(crate) fn anchor(&self, ui: &mut Ui<'_>, stage: [f32; 4], safe: bool, back: bool) {
+        let p = ui.p;
+        let [sx, sy, sw, sh] = stage;
+        if safe && sy > 0. {
+            ui.rect(0., 0., ui.w, sy, 0., Color::BLACK);
         }
-    } else {
-        ui.rect(sx, sy, sw, sh, radius, p.soft);
+        let radius = 0.;
+        if let Some(hero) = self.hero {
+            // Keep the transition anchor even if the network artwork is missing.
+            ui.cover(hero, sx, sy, sw, sh, radius);
+            if self.plan.stage {
+                ui.hit(sx, sy, sw, sh, hero.action.clone());
+            }
+        } else {
+            ui.rect(sx, sy, sw, sh, radius, p.soft);
+        }
+        if back {
+            let row = crate::components::video_row(ui, stage);
+            crate::components::TopBar::layout(row, 0., 0.).back(ui, Color::WHITE);
+        }
     }
-    if !playing {
-        let row = crate::components::video_row(ui, layout.stage);
-        crate::components::TopBar::layout(row, 0., 0.).back(ui, Color::WHITE);
-    }
-    watch.content(ui, &layout);
-    // Return the original slot even when docked. The player host uses exactly
-    // this rectangle for both ends of the fullscreen transition.
-    (h, Some(layout.stage))
 }
 
 fn error_description(blocks: &[Block]) -> &str {
@@ -1107,51 +1115,69 @@ fn glyph(ui: &mut Ui<'_>, kind: Glyph, x: f32, y: f32, size: f32, color: Color, 
     });
 }
 
+#[derive(Deserialize, Debug)]
+pub(crate) struct Reading {
+    #[serde(rename = "box")]
+    rect: [f32; 4],
+    viewport: [f32; 4],
+    side: bool,
+    pad: f32,
+    inset: f32,
+    parts: Vec<ReadingPart>,
+    surface: bool,
+}
+#[derive(Deserialize, Debug)]
+struct ReadingPart {
+    name: String,
+    gap: f32,
+}
+
 type Tab = Choice;
 
 impl Watch<'_> {
     fn retry_supplement(&self, panel: &'static str) -> Action {
         let nonce = n(&self.extra["_retryHandled"]) + 1;
-        local(json!({
-            "commentNext": null,
-            "commentOffset": null,
-            "_retryPanel": panel,
-            "_retryNonce": nonce
-        }))
+        local(json!({"kind":"retryPanel","panel":panel,"nonce":nonce}))
     }
 
-    fn content(&self, ui: &mut Ui<'_>, layout: &Layout) {
-        let wide = layout.rail > 0.;
-        let mut tabs = self.plan.tabs.clone();
-        if let Some(tab) = tabs.iter_mut().find(|t| t.id == "comments") {
-            let total = self.total();
-            if total > 0 {
-                tab.count = count(total, true);
-            }
-        }
-        let active = self.plan.active.as_str();
-        let safe_top = if wide { layout.top } else { 0. };
-        let top = layout.top;
-        let bottom = ui.settings["safeAreaInsetBottom"]
-            .as_f64()
-            .unwrap_or_default() as f32;
-        let width = if wide { layout.rail } else { layout.main };
-        let pad = if !wide {
-            16.
-        } else if ui.w < 1280. {
-            20.
-        } else {
-            24.
-        };
-        let inner = (width - 2. * pad).max(1.);
-        let room = (layout.height - bottom).max(1.);
+    pub(crate) fn thread_widget(
+        &self,
+        ui: &mut Ui<'_>,
+        [x, y, w, h]: [f32; 4],
+        pad: f32,
+        bottom: f32,
+    ) {
         ui.scene.watch.remember(ui.offsets);
-        if self.plan.discussion.thread {
-            self.thread_panel(ui, layout.left, top, width, room, pad, bottom);
-            return;
+        self.thread_panel(ui, x, y, w, h, pad, bottom);
+    }
+    pub(crate) fn reply_widget(
+        &self,
+        ui: &mut Ui<'_>,
+        [x, y, w, h]: [f32; 4],
+        pad: f32,
+        skeleton: bool,
+    ) {
+        ui.rect(x, y, w, h, 0., ui.p.surface);
+        if skeleton {
+            self.composer_placeholder(ui, x + pad, y + 8., w - 2. * pad, pad);
+        } else {
+            self.composer(ui, x + pad, y + 8., w - 2. * pad, pad);
         }
-        let compose = self.plan.discussion.compose && room > 168.;
-        let foot = if compose { 64. } else { 0. };
+    }
+    // Only measurement and native scroll bookkeeping cross sections. The TS
+    // column mounts the sticky tab strip above the independently keyed list.
+    pub(crate) fn measure_reading(
+        &self,
+        ui: &mut Ui<'_>,
+        spec: &Reading,
+        view: &crate::bindings::view::Mounted,
+    ) {
+        let [left, top, width, height] = spec.rect;
+        let (wide, pad, safe_top) = (spec.side, spec.pad, spec.inset);
+        let inner = (width - 2. * pad).max(1.);
+        let scroll_h = spec.viewport[3];
+        let active = self.plan.active.as_str();
+        ui.scene.watch.remember(ui.offsets);
         let id = match (wide, active) {
             (true, "comments") => "watch-side-comments",
             (true, "queue") => "watch-side-queue",
@@ -1162,105 +1188,133 @@ impl Watch<'_> {
             (false, "subtitles") => "watch-mobile-subtitles",
             _ => "watch-mobile-related",
         };
-        // The bottom edge belongs to the viewport, never the mounted row window.
+
         ui.rect(
-            layout.left,
+            left,
             top,
             width,
-            room + bottom,
+            height,
             0.,
-            if tabs.is_empty() {
-                ui.p.bg
-            } else {
-                ui.p.surface
-            },
+            if spec.surface { ui.p.surface } else { ui.p.bg },
         );
-        let scroll_top = if wide { 0. } else { top };
-        let scroll_h = if wide {
-            (safe_top + room - foot).max(1.)
-        } else {
-            (room - foot).max(1.)
-        };
-        let mut subtitle_scroll: Option<f32> = None;
-        ui.scroll(id, layout.left, scroll_top, width, scroll_h, |ui| {
-            let parent = ui.parent;
-            // Record the information once, then insert its measured background below.
-            let bg = ui.p.bg;
-            let header = ui.scene.watch.height;
-            ui.scene.add(
-                ui.engine,
-                parent,
-                Rect::from_wh(width, scroll_h),
-                lim_ui_core::VisualSpec {
-                    hit: lim_ui_core::HitMode::IgnoreSubtree,
-                    shape: lim_ui_core::Reactive::dynamic([header.into()], move |ctx| {
-                        Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(
-                            width,
-                            *ctx.read(header)?,
-                        )))
-                    }),
-                    content: vec![lim_ui_core::DrawOp::Shape {
-                        geometry: None,
-                        paint: lim_ui_core::Reactive::Static(crate::scene::fill(bg)),
-                        bounds: lim_ui_core::BoundsPolicy::Auto,
-                    }],
-                    ..Default::default()
-                },
-            );
-            ui.parent = ui.scene.add(
-                ui.engine,
-                parent,
-                Rect::from_xywh(pad, 0., inner, scroll_h),
-                lim_ui_core::VisualSpec {
-                    hit: lim_ui_core::HitMode::PassThroughSelf,
-                    ..Default::default()
-                },
-            );
-            let y = self.info(ui, if wide { safe_top + 20. } else { 16. }, inner, wide) + 10.;
-            ui.parent = parent;
-            if let Err(e) = ui.engine.set_slot(header, y) {
-                ui.scene.error = Some(e.into());
-            }
-            if tabs.is_empty() {
-                return y + 24.;
-            }
-            let fold = (y - safe_top).max(0.);
-            let pos = ui.scene.watch.mount(ui.offsets, id, active, fold);
-            if let Some((_, dy, _)) = ui.window.as_mut() {
-                *dy = pos;
-            }
-            let mut end = y + 52.;
-            crate::tabs::body(ui, ui.discussion.map(|d| &d.tabs), |ui| {
-                end = match active {
-                    "comments" => self.comment_list(ui, pad, end, inner),
-                    "queue" => self.queue_panel(ui, pad, end + 6., inner),
-                    "subtitles" => self.subtitle_panel(
-                        ui,
-                        pad,
-                        end + 6.,
-                        inner,
-                        id,
-                        fold,
-                        &mut subtitle_scroll,
-                    ),
-                    _ => self.related_list(ui, pad, end + 8., inner),
+        let mut subtitle_scroll = None;
+        ui.reading_lane(id, view, spec.viewport, |ui| {
+            let mut y = 0.;
+            let mut end = 0.;
+            let mut fold = 0.;
+            for part in &spec.parts {
+                let Some(&node) = view.outlets.get(&part.name) else {
+                    ui.scene.error = Some(anyhow::anyhow!("detached reading widget"));
+                    return 0.;
                 };
-            });
-            self.tabs_header(ui, &tabs, active, y, pad, inner);
-            (end + 24.).max(y + room - foot)
+                let parent = ui.scene.layer(ui.engine, node, width, scroll_h);
+                ui.parent = parent;
+                match part.name.as_str() {
+                    "information" => {
+                        let bg = ui.p.bg;
+                        let header = ui.scene.watch.height;
+                        ui.scene.add(
+                            ui.engine,
+                            parent,
+                            Rect::from_wh(width, scroll_h),
+                            lim_ui_core::VisualSpec {
+                                hit: lim_ui_core::HitMode::IgnoreSubtree,
+                                shape: lim_ui_core::Reactive::dynamic(
+                                    [header.into()],
+                                    move |ctx| {
+                                        Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(
+                                            width,
+                                            *ctx.read(header)?,
+                                        )))
+                                    },
+                                ),
+                                content: vec![lim_ui_core::DrawOp::Shape {
+                                    geometry: None,
+                                    paint: lim_ui_core::Reactive::Static(crate::scene::fill(bg)),
+                                    bounds: lim_ui_core::BoundsPolicy::Auto,
+                                }],
+                                ..Default::default()
+                            },
+                        );
+
+                        ui.parent = ui.scene.add(
+                            ui.engine,
+                            parent,
+                            Rect::from_xywh(pad, 0., inner, scroll_h),
+                            lim_ui_core::VisualSpec {
+                                hit: lim_ui_core::HitMode::PassThroughSelf,
+                                ..Default::default()
+                            },
+                        );
+                        y = self.info(ui, part.gap, inner, wide) + 10.;
+                        if let Err(err) = ui.engine.set_slot(header, y) {
+                            ui.scene.error = Some(err.into());
+                        }
+                        end = y;
+                        if spec.surface {
+                            fold = (y - safe_top).max(0.);
+                            let pos = ui.scene.watch.mount(ui.offsets, id, active, fold);
+                            if let Some((_, dy, _)) = ui.window.as_mut() {
+                                *dy = pos;
+                            }
+                            end += 52.;
+                        }
+                    }
+                    "tabs" => {
+                        let mut tabs = self.plan.tabs.clone();
+                        if let Some(tab) = tabs.iter_mut().find(|t| t.id == "comments") {
+                            let total = self.total();
+                            if total > 0 {
+                                tab.count = count(total, true);
+                            }
+                        }
+                        self.tabs_header(ui, &tabs, active, y, pad, inner);
+                    }
+                    kind => crate::tabs::body(ui, ui.discussion.map(|d| &d.tabs), |ui| {
+                        let start = end + part.gap;
+                        end = match kind {
+                            "comments" => self.comment_list(ui, pad, start, inner),
+                            "episodes" => self.queue_panel(ui, pad, start, inner),
+                            "subtitles" => self.subtitle_panel(
+                                ui,
+                                pad,
+                                start,
+                                inner,
+                                id,
+                                fold,
+                                &mut subtitle_scroll,
+                            ),
+                            "related" => self.related_list(ui, pad, start, inner),
+                            _ => {
+                                ui.scene.error = Some(anyhow::anyhow!("unknown reading widget"));
+                                start
+                            }
+                        };
+                    }),
+                }
+            }
+            if spec.surface {
+                (end + 24.).max(y + scroll_h - safe_top)
+            } else {
+                end + 24.
+            }
         });
+        let Some(&node) = view.outlets.get("topInset") else {
+            return;
+        };
+        ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
         if wide && safe_top > 0. {
             let fade = safe_top.min(6.);
             crate::chrome::fade_mask(
                 ui,
-                layout.left,
+                left,
                 0.,
                 width,
                 (safe_top - fade).max(0.),
                 fade,
                 ui.p.bg,
             );
-            ui.hit(layout.left, 0., width, safe_top, Action::None);
+            ui.hit(left, 0., width, safe_top, Action::None);
         }
         if active == "queue" {
             ui.scene.reveal_episode(ui.engine, id, safe_top + 52.);
@@ -1284,15 +1338,6 @@ impl Watch<'_> {
                 }
                 Ok(())
             });
-        }
-        if compose {
-            let y = top + room - foot;
-            ui.rect(layout.left, y, width, foot + bottom, 0., ui.p.surface);
-            if self.loading {
-                self.composer_placeholder(ui, layout.left + pad, y + 8., inner, pad);
-            } else {
-                self.composer(ui, layout.left + pad, y + 8., inner, pad);
-            }
         }
     }
 }
@@ -3576,7 +3621,7 @@ impl Watch<'_> {
                     crate::tabs::Entry::new(
                         text,
                         active == t.id,
-                        local(json!({"watchQueue": t.id})),
+                        local(json!({"kind":"episodeTab","tab": t.id})),
                     )
                 })
                 .collect();
@@ -3958,7 +4003,7 @@ impl Watch<'_> {
                 .map(|entry| {
                     Button::new(
                         label_for(entry),
-                        local(json!({"watchSection":entry["sectionId"],"seasonFilter":self.plan.queue.section_patch["seasonFilter"]})),
+                        local(json!({"kind":"section","id":entry["sectionId"]})),
                     )
                     .active(entry["sectionId"] == section["sectionId"])
                 })
@@ -4074,7 +4119,13 @@ impl Watch<'_> {
                 editing,
                 if editing { p.ink } else { p.muted },
             );
-            ui.hit(right, y, width, h, local(json!({"watchReorder":!editing})));
+            ui.hit(
+                right,
+                y,
+                width,
+                h,
+                local(json!({"kind":"reorder","value":!editing})),
+            );
             right -= 4.;
         }
         let mw = ui.measure(mode.0, 12., false) + 42.8;
@@ -4249,12 +4300,20 @@ fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, active: &str) -> (f32, S
         Action::Input {
             label: title.trim_end_matches('…').into(),
             initial: query.clone(),
-            submit: Box::new(local(json!({(key):"$input"}))),
+            submit: Box::new(local(
+                json!({"kind":"detailFilter","target":key,"value":"$input"}),
+            )),
         },
     );
     if !query.is_empty() {
         ui.icon("close", x + w - 30., y + (h - 14.) * 0.5, 14., p.muted);
-        ui.hit(x + w - h, y, h, h, local(json!({(key):""})));
+        ui.hit(
+            x + w - h,
+            y,
+            h,
+            h,
+            local(json!({"kind":"detailFilter","target":key,"value":""})),
+        );
     }
     (
         y + h + if active == "subtitles" { 8. } else { 7.2 },
@@ -4479,8 +4538,10 @@ impl Watch<'_> {
             return y;
         }
         if discussion.more != "end" {
-            let change =
-                local(json!({"commentNext":data["next"],"commentOffset":data["nextOffset"]}));
+            let change = Action::Run(
+                "ui.comments",
+                json!({"commentNext":data["next"],"commentOffset":data["nextOffset"]}),
+            );
             if discussion.more == "retry" {
                 // An append failure belongs under the previous rows. Retry
                 // the same opaque cursor instead of refreshing the video.
@@ -4854,7 +4915,7 @@ mod tests {
             1
         );
         assert!(!hits.iter().any(
-            |a| matches!(a,Action::Run("ui.params",v) if v["commentNext"]==22 && v["commentOffset"]=="opaque")
+            |a| matches!(a,Action::Run("ui.comments",v) if v["commentNext"]==22 && v["commentOffset"]=="opaque")
         ));
     }
 
@@ -5137,7 +5198,22 @@ mod tests {
             select_all: false,
             cursor: 0,
         };
-        render(&mut ui, &empty, 0., 219.375, 390., 624.625, true);
+        let watch = Watch::new(&mut ui, &empty, true);
+        let l = Layout::new(390., 844.);
+        watch.anchor(&mut ui, l.stage, true, false);
+        let shell = json!({"route":"detail","top":0,"bottom":0,"w":390,"h":844,"dpr":1,"systemDark":false,
+           "mini":0,"loading":true,"fullscreen":false,"reduced":true,"settings":{},"params":{}});
+        ui.scene
+            .script
+            .update(ui.engine, ui.scene.viewport, ui.scene.root, &shell)
+            .unwrap();
+        let layout=present(&ui.scene.script,ui.engine,&json!({"route":"detail","w":390,"h":844,"loading":true,
+           "viewportHeight":844,"video":watch.snapshot(&ui,true,false),"snapshot":{"stage":stage_facts(&ui,&empty)}})).unwrap();
+        let crate::bindings::view::Row::Reading(spec) = &layout.rows[1] else {
+            panic!("no loading column")
+        };
+        watch.measure_reading(&mut ui, spec, &layout);
+        assert!(ui.scene.error.is_none());
         scene.teardown(&mut engine).unwrap();
     }
 }

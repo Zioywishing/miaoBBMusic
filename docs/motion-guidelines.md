@@ -6,7 +6,7 @@
 
 ## 1. 运动参数（Tokens）
 
-所有时长与缓动曲线统一定义在 [src/motion.rs](../src/motion.rs)（壳层同步于 [app/shell.ts](../app/shell.ts)），禁止在业务模块散落魔数或重复实现曲线。
+所有时长与缓动曲线统一定义在 [src/motion.rs](../src/motion.rs)（壳层同步于 [app/layouts/Shell.ts](../app/layouts/Shell.ts)），禁止在业务模块散落魔数或重复实现曲线。
 
 ### 1.1 时长三档（按空间跨度与视觉权重分级）
 

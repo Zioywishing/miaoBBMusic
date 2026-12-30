@@ -6,21 +6,31 @@ use std::rc::Rc;
 
 /// One read-only result per pure layout function. Keep the full input so that
 /// even a change to a nested field invalidates it. Never cache command results.
-pub(crate) struct Projection<T>(Option<(Value, Rc<T>)>);
+pub(crate) struct Projection<T>(Option<(Value, Rc<T>)>, bool);
 
 impl<T> Default for Projection<T> {
     fn default() -> Self {
-        Self(None)
+        Self(None, false)
     }
 }
 
 impl<T> Projection<T> {
+    pub(crate) fn invalidate(&mut self) {
+        self.1 = true;
+    }
+    pub(crate) fn matches(&self, input: &Value) -> bool {
+        self.0.as_ref().is_some_and(|(old, _)| old == input)
+    }
+    pub(crate) fn peek(&self) -> Option<&T> {
+        self.0.as_ref().map(|(_, value)| value.as_ref())
+    }
     pub(crate) fn read(
         &mut self,
         input: Value,
         build: impl FnOnce(&Value) -> anyhow::Result<T>,
     ) -> anyhow::Result<Rc<T>> {
         if let Some((key, result)) = &self.0
+            && !self.1
             && *key == input
         {
             return Ok(Rc::clone(result));
@@ -28,6 +38,7 @@ impl<T> Projection<T> {
         self.0 = None;
         let result = Rc::new(build(&input)?);
         self.0 = Some((input, Rc::clone(&result)));
+        self.1 = false;
         Ok(result)
     }
 }
@@ -46,6 +57,34 @@ pub(crate) enum Header {
     Creators,
     Messages,
 }
+/// Handles are extracted using the active EngineHandle, never reconstructed
+/// from integer indices. The Signals scope owns the viewport and scroll slot.
+pub(crate) struct Mounted {
+    pub media: Option<Rc<crate::watch::Plan>>,
+    pub view: Composition,
+    pub positions: std::collections::HashMap<String, lim_ui_core::Slot<skia_safe::Matrix>>,
+    pub outlets: std::collections::HashMap<String, lim_ui_core::NodeId>,
+    pub viewport: lim_ui_core::NodeId,
+    pub offset: lim_ui_core::Slot<[f32; 2]>,
+    pub backdrop: lim_ui_core::NodeId,
+    pub foreground: lim_ui_core::NodeId,
+    pub back: Option<lim_ui_core::NodeId>,
+    pub header: Option<lim_ui_core::NodeId>,
+    pub failure: Option<Failure>,
+    pub children: Vec<lim_ui_core::NodeId>,
+}
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub button: lim_ui_core::NodeId,
+    pub message: lim_ui_core::NodeId,
+    pub offset: lim_ui_core::Slot<skia_safe::Matrix>,
+}
+impl std::ops::Deref for Mounted {
+    type Target = Composition;
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Composition {
@@ -57,31 +96,164 @@ pub(crate) struct Composition {
     pub pinned: Option<Header>,
     #[serde(default)]
     pub spacing: f32,
+    #[serde(default, rename = "headerHeight")]
+    pub header_height: f32,
+    #[serde(rename = "searchControls")]
+    pub search_controls: Option<crate::search_ui::Controls>,
     pub rows: Vec<Row>,
 }
 #[derive(Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Row {
     Profile(Profile),
-    Shortcuts { items: [Link; 4] },
-    Links { items: Vec<Link> },
-    Recent { pending: bool, columns: f32 },
-    Gap { height: f32 },
+    Shortcuts {
+        height: f32,
+        items: [Link; 4],
+    },
+    Links {
+        height: f32,
+        items: Vec<Link>,
+    },
+    Recent {
+        pending: bool,
+        columns: f32,
+    },
+    Gap {
+        height: f32,
+    },
     Tiles(Tiles),
-    SearchField,
+    TileGrid,
+    FeedEnd {
+        label: String,
+    },
+    Search {
+        widget: crate::search_ui::Widget,
+    },
     Inbox,
-    Library,
-    Preferences { group: Group },
-    LoginQr,
-    Extensions,
+    Shelf(crate::library_ui::Shelf),
+    SettingsAccount {
+        account: crate::settings_ui::Hub,
+    },
+    SettingsLinks {
+        items: Vec<crate::settings_ui::Link>,
+    },
+    SettingControls {
+        keys: Vec<String>,
+        controls: Vec<crate::settings_ui::Setting>,
+    },
+    AppearanceChooser {
+        choices: crate::settings_ui::Appearance,
+    },
+    KeyboardHelp {
+        shortcuts: Vec<crate::settings_ui::ShortcutGroup>,
+    },
+    Diagnostics,
+    Blocklist,
+    SignedAccount {
+        links: Vec<crate::settings_ui::LoginLink>,
+    },
+    LoginQr {
+        form: crate::settings_ui::Login,
+    },
+    Extensions {
+        width: f32,
+    },
+    ExtensionPanel {
+        width: f32,
+    },
     Activity,
-    Community,
+    ProfileHeader,
+    ProfileFeed,
+    CollectionVideos,
+    Relations,
+    FeedGate,
+    Errors,
+    GroupList {
+        mode: crate::social_ui::GroupMode,
+        width: f32,
+    },
+    LiveTabs,
+    LiveAreas,
+    LiveRooms,
+    LiveGate,
+    Lightbox,
+    VideoAnchor {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        safe: bool,
+        back: bool,
+    },
+    VideoError,
+    Reading(crate::watch::Reading),
+    VideoThread {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        pad: f32,
+        bottom: f32,
+    },
+    VideoReply {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        pad: f32,
+        skeleton: bool,
+    },
+    RoomStage {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        online: bool,
+        back: bool,
+        safe: bool,
+        offline: String,
+        refresh: String,
+        author: String,
+    },
+    RoomChat {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        online: bool,
+    },
+    ArticleBody {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        offset: f32,
+        edge: f32,
+        #[serde(rename = "maxWidth")]
+        max_width: f32,
+    },
+    DiscussionBar {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        title: String,
+        menu: bool,
+    },
+    DiscussionRail {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        side: bool,
+        pad: f32,
+    },
+    MobileThread {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        pad: f32,
+    },
+    MobileFlow {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        pad: f32,
+        footer: f32,
+    },
+    ReplyBar {
+        #[serde(rename = "box")]
+        rect: [f32; 4],
+        pad: f32,
+    },
     Blocks,
 }
 #[derive(Deserialize, Debug)]
 pub(crate) struct Link {
-    pub dest: Destination,
     pub label: String,
+    pub dest: Destination,
 }
 #[derive(Debug)]
 pub(crate) struct Destination(pub &'static str);
@@ -109,7 +281,7 @@ pub(crate) struct Tiles {
     pub gap: f32,
     pub content: Contents,
     pub sentinel: bool,
-    pub end: bool,
+
     pub empty_height: f32,
 }
 #[derive(Deserialize, Debug, PartialEq)]
@@ -120,17 +292,6 @@ pub(crate) enum Contents {
     Empty,
     Next,
 }
-#[derive(Deserialize, Debug)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub(crate) enum Group {
-    Controls { keys: Vec<String> },
-    Appearance,
-    Shortcuts,
-    Diagnostics,
-    Blocklist,
-    Hub,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

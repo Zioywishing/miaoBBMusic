@@ -90,8 +90,8 @@ impl Vocabulary {
             active: b.active,
             folder: props.get("folderId").is_some(),
             weekly: props.get("weeklyNumber").is_some(),
-            local_sort: props.get("localSort").is_some(),
-            watch_section: props.get("watchSection").is_some(),
+            local_sort: props["kind"] == "localSort",
+            watch_section: props["kind"] == "section",
         }
     }
 }

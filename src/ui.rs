@@ -439,7 +439,9 @@ impl Ui<'_> {
         radius: f32,
         contain: bool,
         card: Option<Card>,
-        custom: Option<Box<dyn FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry>>,
+        custom: Option<
+            Box<dyn FnOnce(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry>,
+        >,
     ) -> Option<NodeId> {
         if w <= 0. || h <= 0. || (url.is_empty() && card.is_none()) {
             return None;
@@ -640,7 +642,9 @@ impl Ui<'_> {
     }
 
     pub fn scrub_image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        self.image_view(ImageSpec::new(url, ImageRole::Scrub, x, y, w, h, r).with_backdrop(self.p.soft));
+        self.image_view(
+            ImageSpec::new(url, ImageRole::Scrub, x, y, w, h, r).with_backdrop(self.p.soft),
+        );
     }
 
     pub fn decorated_cover(&mut self, card: &Card, rect: Rect, radius: f32, decor: CoverDecor) {
@@ -740,6 +744,84 @@ impl Ui<'_> {
         layout: LaneLayout,
         build: impl FnOnce(&mut Self) -> f32,
     ) {
+        self.build_lane(id, x, y, w, h, layout, None, build)
+    }
+    /// An attachment may opt into retention when its complete paint and
+    /// binding inputs are explicit and it owns no time-varying resources.
+    pub(crate) fn static_widget(
+        &mut self,
+        parent: NodeId,
+        inputs: Value,
+        draw: impl FnOnce(&mut Self) -> f32,
+    ) -> f32 {
+        if let Some(old) = self.scene.static_widgets.get(&parent)
+            && old.inputs == inputs
+        {
+            self.scene.order.extend_from_slice(&old.order);
+            return old.height;
+        }
+        if let Err(e) = self.scene.release_widget(self.engine, parent) {
+            self.scene.error = Some(e);
+            return 0.;
+        }
+        let previous = self.parent;
+        self.parent = self.scene.layer(self.engine, parent, self.w, self.h);
+        let bindings = std::mem::take(&mut self.scene.actions);
+        let order = self.scene.order.len();
+        let height = draw(self);
+        let actions = std::mem::replace(&mut self.scene.actions, bindings);
+        self.scene.actions.extend(actions.clone());
+        let roots = self.scene.layers.remove(&parent).unwrap_or_default();
+        self.scene.static_widgets.insert(
+            parent,
+            crate::scene::StaticWidget {
+                roots,
+                actions,
+                order: self.scene.order[order..].to_vec(),
+                inputs,
+                height,
+            },
+        );
+        self.parent = previous;
+        height
+    }
+    pub(crate) fn mounted_lane(
+        &mut self,
+        view: &crate::bindings::view::Mounted,
+        height: f32,
+        build: impl FnOnce(&mut Self) -> f32,
+    ) {
+        self.build_lane(
+            "page",
+            0.,
+            0.,
+            self.w,
+            height,
+            LaneLayout::Vertical,
+            Some(view),
+            build,
+        )
+    }
+    pub(crate) fn reading_lane(
+        &mut self,
+        id: &'static str,
+        view: &crate::bindings::view::Mounted,
+        [x, y, w, h]: [f32; 4],
+        draw: impl FnOnce(&mut Self) -> f32,
+    ) {
+        self.build_lane(id, x, y, w, h, LaneLayout::Vertical, Some(view), draw)
+    }
+    fn build_lane(
+        &mut self,
+        id: &'static str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        layout: LaneLayout,
+        mounted: Option<&crate::bindings::view::Mounted>,
+        build: impl FnOnce(&mut Self) -> f32,
+    ) {
         if w <= 0. || h <= 0. {
             return;
         }
@@ -750,18 +832,31 @@ impl Ui<'_> {
             LaneLayout::IconStrip => (true, Some(0.)),
         };
         let old = self.parent;
-        let slot = self.engine.create_slot([0f32; 2]);
-        let node = self.visual(
-            x,
-            y,
-            w,
-            h,
-            VisualSpec {
-                scroll: Some(slot),
-                clip: ClipScope::Children,
-                ..Default::default()
-            },
-        );
+        let (node, slot) = if let Some(v) = mounted {
+            let Some(node) = (if id == "page" {
+                Some(v.viewport)
+            } else {
+                v.outlets.get("readingViewport").copied()
+            }) else {
+                self.scene.error = Some(anyhow::anyhow!("missing mounted scroll area"));
+                return;
+            };
+            (node, v.offset)
+        } else {
+            let slot = self.engine.create_slot([0f32; 2]);
+            let node = self.visual(
+                x,
+                y,
+                w,
+                h,
+                VisualSpec {
+                    scroll: Some(slot),
+                    clip: ClipScope::Children,
+                    ..Default::default()
+                },
+            );
+            (node, slot)
+        };
         self.parent = node;
         let mouse = self.mouse;
         let [dx, dy] = self.offsets.get(id).copied().unwrap_or_default();
@@ -790,7 +885,22 @@ impl Ui<'_> {
             && id == "page"
             && !images.is_empty()
             && images.iter().all(|i| {
-                i.preview.is_some() && self.engine.parent(i.node).ok() == Some(Some(node))
+                i.preview.is_some()
+                    && self
+                        .engine
+                        .parent(i.node)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|parent| {
+                            parent == node
+                                || mounted.is_some_and(|v| {
+                                    self.engine
+                                        .parent(parent)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|p| v.children.contains(&p))
+                                })
+                        })
             });
         self.window = window;
         self.mouse = mouse;
@@ -823,6 +933,7 @@ impl Ui<'_> {
                 slot,
                 horizontal,
                 card_feed,
+                borrowed_slot: mounted.is_some(),
                 image_window: image_margin
                     .map(|margin| (first_image..self.scene.images.len(), margin)),
             },

@@ -62,7 +62,7 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| [app/main.ts](app/main.ts)、[app/shell.ts](app/shell.ts) | 在 QuickJS 上挂载 Signals 根节点。根据主题、视口和路由计算页面及导航层，控制新旧页面叠放、封面形变和全屏伸缩。 |
+| [app/App.ts](app/App.ts)、[app/layouts/Shell.ts](app/layouts/Shell.ts) | 在 QuickJS 上挂载 Signals 根节点。根据主题、视口和路由计算页面及导航层，控制新旧页面叠放、封面形变和全屏伸缩。 |
 | [src/script.rs](src/script.rs)、[src/scene.rs](src/scene.rs)、[src/ui.rs](src/ui.rs) | 把 TS 层与 LIM 视口连接，在页面节点下挂载 Rust 控件。维护可复用的图片槽、滚动区域、命中测试、文本和绘制。 |
 | [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 路由、编辑和手势、播放与队列状态、异步结果校验、数据查询与写入。首页、搜索、详情、设置等具体页面主要由 Rust 绘制。 |
 | [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、标准不透明 `GLSurfaceView`、JNI、原生文本编辑、系统文件选择器、屏幕旋转、硬件视频纹理导入和 Media3。 |

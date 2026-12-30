@@ -69,7 +69,7 @@ fn field<'a>(data: &'a Value, key: &str, default: &'a str) -> &'a str {
 }
 
 fn params(patch: Value) -> Action {
-    Action::Run("ui.params", patch)
+    Action::Run("ui.control", patch)
 }
 
 fn input(label: &str, initial: &str, submit: Action) -> Action {
@@ -421,22 +421,23 @@ fn login_qr(page: &Page) -> Option<&Block> {
         .find(|b| matches!(b, Block::Qr(url) if !url.is_empty()))
 }
 
-#[derive(Deserialize)]
-struct LoginLink {
+#[derive(Deserialize, Debug)]
+pub(crate) struct LoginLink {
     dest: Destination,
     label: String,
     tab: Option<String>,
 }
-#[derive(Deserialize)]
-struct Login {
-    signed: bool,
+#[derive(Deserialize, Debug)]
+pub(crate) struct Login {
+    title: String,
+    hint: String,
+    width: f32,
     poll: bool,
     requesting: bool,
     busy: bool,
     label: String,
     later: String,
     dest: Destination,
-    links: Vec<LoginLink>,
 }
 
 fn controller_error(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -452,7 +453,7 @@ fn logout_action(page: &Page) -> Action {
     })
 }
 
-fn signed_in_account(
+pub(crate) fn signed_in_account(
     ui: &mut Ui<'_>,
     page: &Page,
     shortcuts: &[LoginLink],
@@ -614,23 +615,22 @@ fn signed_in_account(
     (top + cta_h + 24.0) - y
 }
 
-pub(crate) fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let qr = login_qr(page);
+pub(crate) fn login_facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if ui.route.name != "login" {
+        return Value::Null;
+    }
     let auth = if page.extra["auth"].is_object() {
         &page.extra["auth"]
     } else {
         ui.auth
     };
-    let Ok(plan)=ui.scene.script.program().preferences::<Login>(&json!({
-        "type":"login","status":s(&auth["status"]),"sessionExpired":ui.settings["sessionExpired"]==true,
-        "hasQr":qr.is_some(),"authenticated":ui.auth["status"]=="authenticated",
-        "loading":ui.loading,"pending":ui.pending,
-    })) else { return controller_error(ui,x,y,w); };
-    if plan.signed {
-        return signed_in_account(ui, page, &plan.links, x, y, w);
-    }
+    json!({"status":s(&auth["status"]),"sessionExpired":ui.settings["sessionExpired"]==true,
+    "hasQr":login_qr(page).is_some(),"pending":ui.pending})
+}
+pub(crate) fn qr_form(ui: &mut Ui<'_>, page: &Page, plan: &Login, x: f32, y: f32, w: f32) -> f32 {
+    let qr = login_qr(page);
     let requesting = plan.requesting;
-    let width = w.min(384.0);
+    let width = w.min(plan.width);
     let inner = width - if compact(ui) { 42.0 } else { 58.0 };
     let center = x + w * 0.5;
     let top_pad = if compact(ui) { 29.0 } else { 33.0 };
@@ -668,7 +668,7 @@ pub(crate) fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32
     fill(ui, r, 20.0, ui.p.surface, Some(ui.p.line));
     styled_line(
         ui,
-        "登录",
+        &plan.title,
         area(r.left, top + top_pad, width, 30.0),
         20.0,
         600,
@@ -678,7 +678,7 @@ pub(crate) fn login(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32
     );
     line(
         ui,
-        "使用哔哩哔哩 App 扫码登录",
+        &plan.hint,
         area(r.left, top + top_pad + 30.0 + rem(0.45), width, 19.5),
         META,
         400,
@@ -768,14 +768,14 @@ fn qr_icon(ui: &mut Ui<'_>, x: f32, y: f32) {
 
 // Both the library command list and the native control use these bindings.
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(crate) struct OptionItem {
     label: String,
     active: bool,
     patch: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackupButtons {
     import_label: String,
@@ -783,7 +783,7 @@ pub(crate) struct BackupButtons {
     import_prompt: String,
     export_prompt: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Control {
     Toggle {
@@ -803,41 +803,40 @@ pub(crate) enum Control {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(crate) struct Setting {
     pub(crate) title: String,
     pub(crate) hint: String,
     pub(crate) control: Control,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct Theme {
     label: String,
     active: bool,
     dark: [bool; 2],
     patch: Value,
 }
-#[derive(Deserialize)]
-struct Appearance {
+#[derive(Deserialize, Debug)]
+pub(crate) struct Appearance {
     themes: [Theme; 3],
     title: String,
     rows: Vec<Setting>,
 }
-#[derive(Deserialize)]
-struct Link {
+#[derive(Deserialize, Debug)]
+pub(crate) struct Link {
     dest: Destination,
     section: Option<String>,
     label: String,
     value: String,
     pending: bool,
 }
-#[derive(Deserialize)]
-struct Hub {
+#[derive(Deserialize, Debug)]
+pub(crate) struct Hub {
     signed: bool,
     name: String,
     tip: String,
     account: Destination,
     logout: String,
-    groups: Vec<Vec<Link>>,
 }
 
 pub(crate) fn update(patch: &Value) -> Action {
@@ -984,6 +983,7 @@ fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect, buttons: &BackupButtons
 // Both passes use the same intrinsic widths and text layout. The first gives
 // the clipped, rounded card its final height before creating any hit nodes.
 fn setting_rows(
+    mount: Option<(&[String], &crate::bindings::view::Mounted)>,
     ui: &mut Ui<'_>,
     page: &Page,
     rows: &[Setting],
@@ -1006,6 +1006,16 @@ fn setting_rows(
         },
     ) in rows.iter().enumerate()
     {
+        if let Some((keys, plan)) = mount
+            && draw
+        {
+            let name = format!("preference.{}", keys[i]);
+            let Some(&parent) = plan.outlets.get(&name) else {
+                ui.scene.error = Some(anyhow::anyhow!("missing control {name}"));
+                return 0.;
+            };
+            ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
+        }
         if i > 0 && draw {
             divider(ui, x + 16., y + dy, w - 16.);
         }
@@ -1106,14 +1116,29 @@ fn setting_rows(
     dy
 }
 
-fn preference_group(ui: &mut Ui<'_>, page: &Page, rows: &[Setting], x: f32, y: f32, w: f32) -> f32 {
-    let h = setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false) + 2.;
+pub(crate) fn preference_group(
+    mount: Option<(&[String], &crate::bindings::view::Mounted)>,
+    ui: &mut Ui<'_>,
+    page: &Page,
+    rows: &[Setting],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let h = setting_rows(mount, ui, page, rows, x + 1., y + 1., w - 2., false) + 2.;
     card(ui, area(x, y, w, h));
-    setting_rows(ui, page, rows, x + 1., y + 1., w - 2., true);
+    setting_rows(mount, ui, page, rows, x + 1., y + 1., w - 2., true);
     h
 }
 
-fn appearance(ui: &mut Ui<'_>, page: &Page, plan: &Appearance, x: f32, y: f32, w: f32) -> f32 {
+pub(crate) fn appearance(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    plan: &Appearance,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
     let cw = (w - 24.) / 3.;
     let ch = (cw * 1.26).clamp(108., 172.);
     let p = ui.p;
@@ -1168,12 +1193,13 @@ fn appearance(ui: &mut Ui<'_>, page: &Page, plan: &Appearance, x: f32, y: f32, w
     let mut top = y + ch + 60.;
     ui.text(&plan.title, x, top, w, 16., true, p.ink, 1);
     top += 36.;
-    top += preference_group(ui, page, &plan.rows, x, top, w);
+    top += preference_group(None, ui, page, &plan.rows, x, top, w);
     top - y
 }
 
 // Project only scalars for the requested controls. The host snapshot may also
 // contain plugins, system paths and other private state that must stay native.
+#[cfg(test)]
 fn control_input(keys: &[String], settings: &Value, cache: Option<u64>, loading: bool) -> Value {
     let mut fields = json!({});
     for key in keys {
@@ -1208,91 +1234,23 @@ fn control_input(keys: &[String], settings: &Value, cache: Option<u64>, loading:
     json!({"type":"controls","keys":keys,"settings":fields,"loading":loading,"cache":cache.map(byte_label)})
 }
 
-#[derive(Default)]
-pub(crate) struct Projections {
-    hub: crate::bindings::view::Projection<Hub>,
-    appearance: crate::bindings::view::Projection<Appearance>,
-    shortcuts: crate::bindings::view::Projection<Vec<ShortcutGroup>>,
-    controls: crate::bindings::view::Projection<Vec<Setting>>,
-}
-
-pub(crate) fn settings(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    group: &crate::bindings::view::Group,
-    x: f32,
-    y: f32,
-    w: f32,
-) -> f32 {
-    use crate::bindings::view::Group;
-    let vm = ui.scene.script.program();
-    let current = if page.extra["settings"].is_object() {
-        &page.extra["settings"]
-    } else {
-        ui.settings
-    };
-    let theme = || json!({"themeMode":ui.settings["themeMode"].as_str(),"followSystem":ui.settings["followSystem"].as_bool()});
-    match group {
-        Group::Appearance => {
-            let mut fields = theme();
-            fields["glassMode"] = json!(current["glassMode"].as_str());
-            let input = json!({"type":"appearance","settings":fields});
-            let Ok(plan) = ui
-                .scene
-                .preferences
-                .appearance
-                .read(input, |e| vm.preferences(e))
-            else {
-                return controller_error(ui, x, y, w);
-            };
-            return appearance(ui, page, &plan, x, y, w);
-        }
-        Group::Diagnostics => return diagnostics(ui, page, x, y, w, true),
-        Group::Shortcuts => {
-            let Ok(groups) = ui
-                .scene
-                .preferences
-                .shortcuts
-                .read(json!({"type":"shortcuts"}), |e| vm.preferences(e))
-            else {
-                return controller_error(ui, x, y, w);
-            };
-            return shortcuts(ui, &groups, x, y, w, true);
-        }
-        Group::Blocklist => return blocklist(ui, &page.extra["blocklist"], x, y, w, true),
-        Group::Controls { keys } => {
-            let input = control_input(
-                keys,
-                current,
-                page.extra["storage"]["mediaCacheBytes"].as_u64(),
-                ui.loading,
-            );
-            let Ok(rows) = ui
-                .scene
-                .preferences
-                .controls
-                .read(input, |e| vm.preferences(e))
-            else {
-                return controller_error(ui, x, y, w);
-            };
-            return preference_group(ui, page, &rows, x, y, w);
-        }
-        Group::Hub => {}
+pub(crate) fn account_facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if ui.route.name != "settings" {
+        return Value::Null;
     }
-    let p = ui.p;
     let user = &ui.auth["user"];
     let rules = &page.extra["blocklist"];
     let uid = user["id"]
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| user["id"].to_string());
-    let input = json!({"type":"hub","settings":theme(),"loading":ui.loading,
-        "rules":rules.is_object().then(||list(&rules["keywords"]).len()+list(&rules["ups"]).len()),
+    json!({"rules":rules.is_object().then(||list(&rules["keywords"]).len()+list(&rules["ups"]).len()),
         "status":s(&ui.auth["status"]),"name":s(&user["name"]),"uid":uid,
-    });
-    let Ok(hub) = ui.scene.preferences.hub.read(input, |e| vm.preferences(e)) else {
-        return controller_error(ui, x, y, w);
-    };
+        "cache":page.extra["storage"]["mediaCacheBytes"].as_u64().map(byte_label)})
+}
+pub(crate) fn account_card(ui: &mut Ui<'_>, page: &Page, hub: &Hub, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let user = &ui.auth["user"];
     let signed = hub.signed;
     let name = &hub.name;
     let tip = &hub.tip;
@@ -1364,51 +1322,59 @@ pub(crate) fn settings(
         );
         ui.hit(x, y, w, 84., Action::Go(Route::root(hub.account.0)));
     }
-    let mut top = y + 84.;
-    let gap = if ui.w >= 1280. { 32. } else { 24. };
-    for items in &hub.groups {
-        top += gap;
-        card(ui, area(x, top, w, items.len() as f32 * 56.));
-        for (idx, item) in items.iter().enumerate() {
-            let label = &item.label;
-            if idx > 0 {
-                divider(ui, x + 16., top, w - 32.);
-            }
-            let row_r = area(x, top, w, 56.);
-            let [_, label_r, val_r, chev_r, _] =
-                crate::components::row(row_r, [Some(16.), None, Some(92.), Some(18.), Some(16.)]);
-            ui.text(
-                label,
-                label_r.left,
-                top + 16.,
-                label_r.width(),
-                15.,
-                false,
-                p.ink,
-                1,
-            );
-            ui.icon("chevron", chev_r.left, chev_r.center_y() - 9., 18., p.muted);
+    84.
+}
 
-            if !item.value.is_empty() {
-                line(ui, &item.value, val_r, 13., 400, p.muted, TextAlign::Right);
-            } else if item.pending {
-                ui.rect(val_r.right - 56., top + 21., 56., 13., 6., p.soft);
-            }
-            let target = Route::new(
-                item.dest.0,
-                item.section
-                    .as_ref()
-                    .map_or(Value::Null, |section| json!({"section":section})),
-            );
-            ui.hit(x, top, w, 56., Action::Go(target));
-            top += 56.;
+pub(crate) fn link_card(ui: &mut Ui<'_>, items: &[Link], x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let mut top = y;
+    card(ui, area(x, top, w, items.len() as f32 * 56.));
+    for (idx, item) in items.iter().enumerate() {
+        let label = &item.label;
+        if idx > 0 {
+            divider(ui, x + 16., top, w - 32.);
         }
+        let row_r = area(x, top, w, 56.);
+        let [_, label_r, val_r, chev_r, _] =
+            crate::components::row(row_r, [Some(16.), None, Some(92.), Some(18.), Some(16.)]);
+        ui.text(
+            label,
+            label_r.left,
+            top + 16.,
+            label_r.width(),
+            15.,
+            false,
+            p.ink,
+            1,
+        );
+        ui.icon("chevron", chev_r.left, chev_r.center_y() - 9., 18., p.muted);
+
+        if !item.value.is_empty() {
+            line(ui, &item.value, val_r, 13., 400, p.muted, TextAlign::Right);
+        } else if item.pending {
+            ui.rect(val_r.right - 56., top + 21., 56., 13., 6., p.soft);
+        }
+        let target = Route::new(
+            item.dest.0,
+            item.section
+                .as_ref()
+                .map_or(Value::Null, |section| json!({"section":section})),
+        );
+        ui.hit(x, top, w, 56., Action::Go(target));
+        top += 56.;
     }
     top - y
 }
 
-type ShortcutGroup = (String, Vec<(String, String)>);
-fn shortcuts(ui: &mut Ui<'_>, groups: &[ShortcutGroup], x: f32, y: f32, w: f32, draw: bool) -> f32 {
+pub(crate) type ShortcutGroup = (String, Vec<(String, String)>);
+pub(crate) fn shortcuts(
+    ui: &mut Ui<'_>,
+    groups: &[ShortcutGroup],
+    x: f32,
+    y: f32,
+    w: f32,
+    draw: bool,
+) -> f32 {
     const KEY_H: f32 = rem(0.72 * 1.5) + 2.0 * (1.0 + rem(0.15));
     let mut h = 0.0;
     for (title, items) in groups {
@@ -1709,7 +1675,7 @@ fn diagnostic_input(settings: &Value, data: &Value) -> Value {
         "cache":byte_label(data["storageBytes"].as_u64().unwrap_or_default())})
 }
 
-fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+pub(crate) fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let data = &page.extra["diagnostics"];
     if !data.is_object() {
         if ui.loading {
@@ -2084,7 +2050,7 @@ fn keyword_submit(plan: &Blocklist, enabled: bool, pattern: &str, regex: bool) -
         return Action::None;
     }
     if let Some(error) = &plan.error {
-        return params(json!({"keywordError":error}));
+        return params(json!({"kind":"keywordError","message":error}));
     }
     Action::Run(
         "blocklist.addKeyword",
@@ -2123,7 +2089,7 @@ fn keyword_form(
         let edit = input(
             "添加屏蔽关键词",
             pattern,
-            params(json!({"draftPattern":"$input","keywordError":""})),
+            params(json!({"kind":"pattern","text":"$input"})),
         );
         text_field(
             ui,
@@ -2342,7 +2308,7 @@ fn blocked_ups(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32, draw: b
     h
 }
 
-fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+pub(crate) fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     if !rules.is_object() {
         if ui.loading {
             return blocklist_skeleton(ui, x, y, w, draw);
@@ -2514,9 +2480,7 @@ mod tests {
                 .rows
                 .into_iter()
                 .find_map(|row| match row {
-                    crate::bindings::view::Row::Preferences {
-                        group: crate::bindings::view::Group::Controls { keys },
-                    } => Some(keys),
+                    crate::bindings::view::Row::SettingControls { keys, .. } => Some(keys),
                     _ => None,
                 })
                 .unwrap();
@@ -2697,7 +2661,7 @@ mod tests {
         let rules = [json!({"pattern":" Spam ","isRegex":false})];
         assert_eq!(
             keyword_submit(&rules, "spam", false),
-            params(json!({"keywordError":"该屏蔽规则已存在"}))
+            params(json!({"kind":"keywordError","message":"该屏蔽规则已存在"}))
         );
         assert_eq!(
             keyword_submit(&rules, " spam ", true),
@@ -2715,11 +2679,11 @@ mod tests {
         );
         assert_eq!(
             method(&keyword_submit(&rules, "  ", false)),
-            Some("ui.params")
+            Some("ui.control")
         );
         assert_eq!(
             method(&keyword_submit(&rules, &"中".repeat(81), false)),
-            Some("ui.params")
+            Some("ui.control")
         );
         assert_eq!(
             method(&keyword_submit(&rules, &"中".repeat(80), false)),
@@ -2740,7 +2704,7 @@ mod tests {
         ] {
             assert_eq!(
                 method(&keyword_submit(&rules, pattern, true)),
-                Some("ui.params"),
+                Some("ui.control"),
                 "{pattern}"
             );
         }
@@ -2813,16 +2777,38 @@ mod tests {
             .script
             .program()
             .composition(&json!({
-            "route":route.name,"params":route.params,"w":w,"loading":loading}))
+            "route":route.name,"params":route.params,"w":w,"loading":loading,"preferenceValues":settings,"snapshot":{"account":account_facts(&ui,page),"login":login_facts(&ui,page),"authenticated":auth["status"]=="authenticated"}}))
             .unwrap();
         let mut height = 0.;
         for row in plan.rows {
             height += match row {
                 Row::Gap { height } => height,
-                Row::Preferences { group } => {
-                    super::settings(&mut ui, page, &group, 16., height, w - 32.)
+                Row::SettingControls { controls, .. } => {
+                    preference_group(None, &mut ui, page, &controls, 16., height, w - 32.)
                 }
-                Row::LoginQr => login(&mut ui, page, 16., height, w - 32.),
+                Row::AppearanceChooser { choices } => {
+                    appearance(&mut ui, page, &choices, 16., height, w - 32.)
+                }
+                Row::KeyboardHelp { shortcuts: groups } => {
+                    shortcuts(&mut ui, &groups, 16., height, w - 32., true)
+                }
+                Row::Diagnostics => diagnostics(&mut ui, page, 16., height, w - 32., true),
+                Row::Blocklist => blocklist(
+                    &mut ui,
+                    &page.extra["blocklist"],
+                    16.,
+                    height,
+                    w - 32.,
+                    true,
+                ),
+                Row::SettingsAccount { account } => {
+                    account_card(&mut ui, page, &account, 16., height, w - 32.)
+                }
+                Row::SettingsLinks { items } => link_card(&mut ui, &items, 16., height, w - 32.),
+                Row::LoginQr { form } => qr_form(&mut ui, page, &form, 16., height, w - 32.),
+                Row::SignedAccount { links } => {
+                    signed_in_account(&mut ui, page, &links, 16., height, w - 32.)
+                }
                 _ => panic!("unexpected preference component"),
             };
         }

@@ -142,12 +142,12 @@ impl App {
             // Discard previously rendered content as well as its cache key. A
             // delayed login, menu, or text input must not outlive the owner.
             self.pointer_cancel(engine);
-            self.close_input_session();
+            self.release_ime();
             self.focus = None;
             self.hover = None;
             self.editor = Editor::from_route(&self.screen.route);
             self.retained_pages.clear();
-            self.tab_cache.clear();
+            self.tab_cache.release();
             self.prepared_page = None;
             self.screen.page = Page::default().into();
             self.screen.offsets = Default::default();
@@ -156,6 +156,7 @@ impl App {
             self.scene.clear_text();
             crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
             self.screen.fields = Value::Null;
+            self.page_event("rebind", false);
         }
         if self.auth != auth {
             self.auth = auth;
@@ -193,6 +194,7 @@ impl App {
             restore: policy.restore,
         };
         self.settings = values;
+        self.scene.composition.invalidate();
         self.tracks.apply_settings(&self.settings);
         if self.screen.page.extra["settings"].is_object() {
             self.screen.edit().extra["settings"] = self.settings.clone();

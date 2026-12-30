@@ -28,10 +28,13 @@ impl<T: DeserializeOwned> DiscoveryCache<T> {
         {
             return result.clone();
         }
-        let result = program
-            .discovery::<T>(&input)
-            .map(Rc::new)
-            .map_err(|_| "页面控件加载失败，点按重试".to_owned());
+        let result = if input["type"] == "feed" {
+            program.feed::<T>(&input)
+        } else {
+            program.discovery::<T>(&input)
+        }
+        .map(Rc::new)
+        .map_err(|_| "页面控件加载失败，点按重试".to_owned());
         self.0 = Some((input, loading, result.clone()));
         result
     }
@@ -172,7 +175,7 @@ pub(crate) fn plan(program: &Program, route: &Route, settings: &Value) -> Result
     let plan = match route.name {
         "home" | "ranking" => Plan::Feed(
             program
-                .discovery(&feed_input(route, settings))
+                .feed(&feed_input(route, settings))
                 .map_err(|_| "无法生成内容列表，请重试")?,
         ),
         "search" => {

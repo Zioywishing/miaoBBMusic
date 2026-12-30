@@ -10,6 +10,7 @@ pub(super) struct Message {
 #[derive(Deserialize)]
 struct Open {
     capture: bool,
+    stamp: u64,
 }
 
 impl App {
@@ -41,7 +42,13 @@ impl App {
             Modal::Drawer(_) => "drawer",
             Modal::Update(_) => "update",
         };
-        let Some(plan) = self.overlay::<Open>(json!({"op":"show","kind":kind,"capture":capture}))
+        let section = if let Modal::Drawer(tab) = &modal {
+            Some(tab.as_str())
+        } else {
+            None
+        };
+        let Some(plan) = self
+            .overlay::<Open>(json!({"op":"show","kind":kind,"section":section,"capture":capture}))
         else {
             return;
         };
@@ -51,6 +58,7 @@ impl App {
             let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());
             self.drawer_parent = Some((section.clone(), positions));
         }
+        self.tray_stamp = plan.stamp;
         self.modal = Some(modal);
     }
     pub(super) fn take_modal(&mut self) -> Option<Modal> {

@@ -33,11 +33,16 @@ struct Effects {
 impl App {
     pub(super) fn program_event(&mut self, event: Value) {
         let vm = self.scene.script.program();
-        let effects = vm
-            .dispatch_batch::<()>(&event)
-            .and_then(|()| vm.take_effects::<Effects>(&()));
-        let Ok(effects) = effects else {
+        if vm.dispatch_batch::<()>(&event).is_err() {
             eprintln!("MiaoBili: application event failed ({})", s(&event["type"]));
+            self.notify("应用操作失败，请重试");
+            return;
+        }
+        self.drain_effects();
+    }
+
+    fn drain_effects(&mut self) {
+        let Ok(effects) = self.scene.script.program().take_effects::<Effects>(&()) else {
             self.notify("应用操作失败，请重试");
             return;
         };
@@ -96,13 +101,18 @@ impl App {
     }
 
     pub(super) fn reset_account_views(&mut self) {
-        self.reset_writes();
-        self.cancel_document();
+        // The session owner already advanced the epochs and detached the
+        // requests. Retire native resources without issuing a second reset.
+        self.operation = None;
+        self.optimistic = None;
+        self.mutation = None;
+        self.release_document();
         self.media.downloads = Value::Null;
-        self.clear_portal();
-        self.discussion.reset();
-        self.cancel_suggestions();
-        self.program_event(json!({"type":"reset"}));
+        self.live_chat.disconnect();
+        self.following.clear();
+        self.discussion.release_account();
+        self.suggest_at = None;
+        self.drain_effects();
         self.read_at = crate::motion::now();
     }
     pub(super) fn publish_counts(&mut self, epoch: u64, counts: Value) {

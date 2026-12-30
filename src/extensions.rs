@@ -215,32 +215,6 @@ impl Extensions {
         });
         true
     }
-    pub fn page(
-        &mut self,
-        ui: &mut Ui<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-        dpr: f32,
-        playing: bool,
-        attached: bool,
-    ) -> f32 {
-        let w = width.min(640.);
-        let x = x + (width - w) * 0.5;
-        let id = if ui.route.name == "plugin" {
-            s(&ui.route.params["id"])
-        } else {
-            ""
-        }
-        .to_owned();
-        let mut cy = y + 8.;
-        if id.is_empty() {
-            cy += self.catalog(ui, x, cy, w, false, attached);
-        } else {
-            cy += self.detail(ui, &id, x, cy, w, dpr, playing);
-        }
-        cy - y + 28.
-    }
     /// Returns the same extent during the bottom sheet's measurement and paint passes.
     pub fn catalog(
         &self,
@@ -1646,7 +1620,33 @@ mod tests {
                 select_all: false,
                 cursor: 0,
             };
-            let h = ext.page(&mut ui, 16., 0., 568., 1., false, false);
+            use crate::bindings::view::{Composition, Row};
+            let plan: Composition = ui
+                .scene
+                .script
+                .program()
+                .composition(&json!({"route":route.name,"params":route.params,
+                "w":600,"snapshot":{"pluginId":!s(&route.params["id"]).is_empty()}}))
+                .unwrap();
+            let mut h = 0.;
+            for row in plan.rows {
+                h += match row {
+                    Row::Gap { height } => height,
+                    Row::Extensions { width } => {
+                        ext.catalog(&mut ui, 16., h, width.min(568.), false, false)
+                    }
+                    Row::ExtensionPanel { width } => ext.detail(
+                        &mut ui,
+                        s(&route.params["id"]),
+                        16.,
+                        h,
+                        width.min(568.),
+                        1.,
+                        false,
+                    ),
+                    _ => panic!("unexpected plugin component"),
+                }
+            }
             (h, scene)
         };
 

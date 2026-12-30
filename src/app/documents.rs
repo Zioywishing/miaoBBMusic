@@ -142,6 +142,9 @@ impl App {
             .script
             .program()
             .documents::<()>(&json!({"type":"cancel"}));
+        self.release_document();
+    }
+    pub(super) fn release_document(&mut self) {
         if let Some(Pending {
             phase: Phase::Controller { ticket, .. },
             ..

@@ -68,7 +68,7 @@ fn video_id(item: &Value) -> &str {
 }
 
 fn param(key: &str, value: &str) -> Action {
-    Action::Run("ui.params", json!({(key):value}))
+    Action::Run("ui.control", json!({"kind":key,"value":value}))
 }
 
 fn input(label: &str, value: &str, action: Action) -> Action {
@@ -107,14 +107,16 @@ fn gate_required(page: &Page) -> bool {
             .any(|b| matches!(&b.action,Action::Go(route) if route.name=="login"))
 }
 
-fn access(ui: &Ui<'_>, page: &Page) -> crate::model::Result<Value> {
-    let status = s(&ui.auth["status"]);
-    if page.extra["_access"].is_object()
-        && (page.extra["_access"]["status"].is_null() || page.extra["_access"]["status"] == status)
-    {
-        return Ok(page.extra["_access"].clone());
+pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if !matches!(
+        ui.route.name,
+        "messages" | "favorites" | "history" | "later" | "downloads"
+    ) {
+        return Value::Null;
     }
-    crate::library::access(&ui.scene.script.program(), ui.route, status)
+    json!({"login":gate_required(page),"grid":page.blocks.iter().any(|b|matches!(b,Block::Grid(_))),
+ "missing":page.extra.is_null(),"folderId":n(&ui.route.params["folderId"]).to_string(),
+ "organize":n(&ui.route.params["srcFolderId"])>0})
 }
 
 #[derive(Clone)]
@@ -782,70 +784,38 @@ fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: 
     top + 18. + bottom
 }
 
-fn routes(ui: &Ui<'_>, page: &Page, history: bool, draft: &Picker) -> Vec<Button> {
-    let name = if history { "history" } else { "favorites" };
-    let label = if history {
-        "本地记录"
-    } else {
-        "本地收藏"
-    };
-    let initial = group(page, label);
-    let pick = !s(&ui.route.params["pick"]).is_empty();
-    let choices: &[(&str, &str)] = if history {
-        &[("local", "本地"), ("cloud", "B 站云端")]
-    } else {
-        &[
-            ("local", "本地收藏"),
-            ("cloud", "B 站收藏"),
-            ("later", "稍后再看"),
-            ("pgc", "追番追剧"),
-        ]
-    };
-    let current = if ui.route.name == "later" {
-        "later"
-    } else {
-        match s(&ui.route.params["tab"]) {
-            "" => "local",
-            "timeline" => "pgc",
-            value => value,
-        }
-    };
-    choices
-        .iter()
-        .take(if pick { 2 } else { choices.len() })
-        .map(|&(value, label)| {
-            if pick {
-                // Model tabs predate the draft. Keep both sections' changes
-                // when replacing this screen, including while it is loading.
-                let action = if ui.pending {
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Tab {
+    id: String,
+    label: String,
+    source: String,
+    active: bool,
+    target: crate::bindings::view::Destination,
+    tab: Option<String>,
+}
+fn tab_buttons(ui: &Ui<'_>, page: &Page, draft: &Picker, pick: bool, tabs: &[Tab]) -> Vec<Button> {
+    let initial = group(page, &tabs[0].source);
+    tabs.iter()
+        .map(|tab| {
+            let action = if pick {
+                if ui.pending {
                     Action::None
                 } else {
-                    draft.tab(value)
-                };
-                return Button::new(label, action).active(current == value);
-            }
-            let target = if value == "later" {
-                Route::root("later")
-            } else if history && value == "local" {
-                Route::root("history")
-            } else {
-                Route::new(name, json!({"tab":value}))
-            };
-            let lookup = if history {
-                if value == "local" {
-                    "本地记录"
-                } else {
-                    "B 站云端历史"
+                    draft.tab(&tab.id)
                 }
             } else {
-                label
+                let route = tab.tab.as_ref().map_or_else(
+                    || Route::root(tab.target.0),
+                    |id| Route::new(tab.target.0, json!({"tab":id})),
+                );
+                button(initial, &tab.source).map_or(Action::Replace(route), |btn| {
+                    match &btn.action {
+                        Action::Go(route) => Action::Replace(route.clone()),
+                        other => other.clone(),
+                    }
+                })
             };
-            let a =
-                button(initial, lookup).map_or(Action::Replace(target), |btn| match &btn.action {
-                    Action::Go(route) => Action::Replace(route.clone()),
-                    other => other.clone(),
-                });
-            Button::new(label, a).active(current == value)
+            Button::new(&tab.label, action).active(tab.active)
         })
         .collect()
 }
@@ -4630,19 +4600,6 @@ impl<'a> Message<'a> {
     }
 }
 
-pub fn messages_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
-    if !matches!(access(ui,page),Ok(decision) if decision["gate"]!=true) {
-        return 0.;
-    }
-    if gate_required(page)
-        || (!ui.loading && page.extra.is_null() && !gate_required(page))
-        || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
-    {
-        return 0.;
-    }
-    44.
-}
-
 pub fn messages_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let b = Strip { x, y, w }.limit(976.);
     let active = MESSAGE_TABS
@@ -4661,46 +4618,38 @@ pub fn messages_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) ->
     messages_body(ui, b, page, active) + 16.
 }
 
-fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if gate_required(page) {
-        let ctl = control(ui);
-        let desktop = ui.w > crate::chrome::NARROW;
-        let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
-        let h = (ui.h * 0.5).max(body + 64.);
-        let mut at = b.down((h - body) * 0.5);
-        at.icon(ui, "messages", 32., 32., ui.p.muted);
-        at.y += 45.6;
-        if desktop {
-            at.label(ui, "消息中心", 31.2, 20.8, true, ui.p.ink);
-            at.y += 44.8;
-        }
-        at.label(
-            ui,
-            "登录后查看 B 站回复、@ 与点赞通知",
-            20.64,
-            13.76,
-            false,
-            ui.p.muted,
-        );
-        let login = groups(page)
-            .flatten()
-            .find(|b| matches!(&b.action, Action::Go(r) if r.name == "login"));
-        pill(
-            ui,
-            at.down(34.24).limit(76.),
-            ctl,
-            "去登录",
-            true,
-            login.map_or_else(|| Action::Go(Route::root("login")), |b| b.action.clone()),
-        );
-        return h;
+fn message_gate(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+    let ctl = control(ui);
+    let desktop = ui.w > crate::chrome::NARROW;
+    let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
+    let h = (ui.h * 0.5).max(body + 64.);
+    let mut at = b.down((h - body) * 0.5);
+    at.icon(ui, "messages", 32., 32., ui.p.muted);
+    at.y += 45.6;
+    if desktop {
+        at.label(ui, "消息中心", 31.2, 20.8, true, ui.p.ink);
+        at.y += 44.8;
     }
-    let active = MESSAGE_TABS
-        .iter()
-        .position(|(key, _, _)| ui.route.params["tab"] == *key)
-        .unwrap_or(0);
-    let top = message_tabs(ui, b, page, active) + 8.;
-    top + messages_body(ui, b.down(top), page, active)
+    at.label(
+        ui,
+        "登录后查看 B 站回复、@ 与点赞通知",
+        20.64,
+        13.76,
+        false,
+        ui.p.muted,
+    );
+    let login = groups(page)
+        .flatten()
+        .find(|b| matches!(&b.action, Action::Go(r) if r.name == "login"));
+    pill(
+        ui,
+        at.down(34.24).limit(76.),
+        ctl,
+        "去登录",
+        true,
+        login.map_or_else(|| Action::Go(Route::root("login")), |b| b.action.clone()),
+    );
+    h
 }
 
 fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
@@ -5505,160 +5454,161 @@ fn downloads(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     y + list_h + 24.
 }
 
-/// Paint one library page in the shell's content rectangle. Return the
-/// consumed height, including the space after its last section.
-pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    if w <= 0. {
-        return 0.;
-    }
-    let b = Strip { x, y, w };
-    let vm = ui.scene.script.program();
-    let name = ui.route.name;
-    // A retained snapshot can contain only native columns during replacement.
-    // Resolve it through the same controller used for initial and local reads.
-    let restored;
-    let changed = ui.route.params["tab"] != "cloud"
-        && page.extra["_library"]["count"]
-            .as_u64()
-            .is_some_and(|count| count != list(&page.extra["items"]).len() as u64);
-    let page = if (page.blocks.is_empty() || changed)
-        && !ui.loading
-        && (page.extra["items"].is_array() || page.extra["days"].is_array())
-    {
-        match crate::library::local_view(&vm, ui.route, ui.route, page) {
-            Ok(Some((view, _))) => {
-                restored = view;
-                &restored
-            }
-            Ok(None) => page,
-            Err(error) => {
-                return empty(
-                    ui,
-                    b,
-                    &error,
-                    "",
-                    Some(Button::new("重试", Action::Refresh)),
-                );
-            }
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+enum Key {
+    #[serde(rename = "favorites.top")]
+    Favorites,
+    #[serde(rename = "favorites.pick")]
+    Pick,
+    #[serde(rename = "history.top")]
+    History,
+}
+impl Key {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites.top",
+            Self::Pick => "favorites.pick",
+            Self::History => "history.top",
         }
-    } else {
-        page
-    };
-    let tab = s(&ui.route.params["tab"]).to_owned();
-    // Preserve generic host blocks on error and the shared VideoTile renderer
-    // when the host supplies a Grid instead of the row/action representation.
-    if (!ui.loading && page.extra.is_null() && !gate_required(page))
-        || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
-    {
-        let mut h = 0.;
-        for block in &page.blocks {
-            h += ui.block(block, x, y + h, w);
-        }
-        return h;
     }
-    if name == "downloads" {
-        return downloads(ui, b, page);
-    }
-    let permission = match access(ui, page) {
-        Ok(decision) => decision,
-        Err(error) => {
-            return empty(
-                ui,
-                b,
-                &error,
-                "",
-                Some(Button::new("重试", Action::Refresh)),
-            );
-        }
-    };
-    let gate_page;
-    let page = if permission["gate"] == true && !gate_required(page) {
-        gate_page = Page {
-            extra: json!({"authRequired":true}),
-            ..Page::default()
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum List {
+    LibraryTabs {
+        key: Key,
+        entries: Vec<Tab>,
+        font: f32,
+    },
+    LocalFolders,
+    CloudFolders {
+        external: bool,
+    },
+    FolderPicker {
+        cloud: bool,
+    },
+    Subscriptions {
+        timeline: bool,
+    },
+    WatchLater,
+    History,
+    Downloads,
+    MessageGate,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Shelf {
+    widget: List,
+    max_width: Option<f32>,
+    motion: Option<Key>,
+    gate: bool,
+    draft: bool,
+}
+
+// Temporary join over a native row window. Both mounts use the same read
+// and action bindings. The draft stays in the owner across tab changes.
+#[derive(Default)]
+pub(crate) struct ShelfData(Option<crate::model::Result<(Option<Page>, Picker)>>);
+impl ShelfData {
+    fn read(
+        ui: &Ui<'_>,
+        page: &Page,
+        style: &Shelf,
+    ) -> crate::model::Result<(Option<Page>, Picker)> {
+        let vm = ui.scene.script.program();
+        let changed = ui.route.params["tab"] != "cloud"
+            && page.extra["_library"]["count"]
+                .as_u64()
+                .is_some_and(|count| count != list(&page.extra["items"]).len() as u64);
+        let restored = if (page.blocks.is_empty() || changed)
+            && !ui.loading
+            && (page.extra["items"].is_array() || page.extra["days"].is_array())
+        {
+            crate::library::local_view(&vm, ui.route, ui.route, page)?.map(|(view, _)| view)
+        } else {
+            None
         };
-        &gate_page
-    } else {
-        page
-    };
-    if name == "messages" {
-        return messages(ui, b.limit(976.), page) + 16.;
-    }
-    let history_page = name == "history";
-    let wide = if history_page {
-        tab == "cloud"
-    } else {
-        name == "later" || !matches!(tab.as_str(), "" | "local")
-    };
-    let b = b.limit(if wide || name == "favorites" || name == "later" {
-        1248.
-    } else {
-        976.
-    });
-    let pick = !s(&ui.route.params["pick"]).is_empty();
-    let organize = n(&ui.route.params["srcFolderId"]) > 0;
-    let picker_view = pick || organize;
-    let draft = if pick {
-        match Picker::read(
-            &vm,
-            &ui.route.params,
-            rows(page).map(|r| r.buttons.first()),
-            ui.pending,
-            ui.loading,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                return empty(
-                    ui,
-                    b,
-                    &error,
-                    "",
-                    Some(Button::new("重试", Action::Refresh)),
-                );
-            }
-        }
-    } else {
-        Picker::default()
-    };
-    let top_key = if history_page {
-        "history.top"
-    } else if pick {
-        "favorites.pick"
-    } else {
-        "favorites.top"
-    };
-    let start = if organize {
-        0.
-    } else {
-        let source = routes(ui, page, history_page, &draft);
-        let entries: Vec<_> = source
-            .iter()
-            .map(|entry| crate::tabs::Entry::new(&entry.label, entry.active, entry.action.clone()))
-            .collect();
-        crate::tabs::text_tabs(ui, top_key, b.x, b.y, b.w, &entries, 15.) + 16.
-    };
-    let body = b.down(start);
-    let mut content = 0.;
-    let mut draw_body = |ui: &mut Ui<'_>| {
-        content = match name {
-            "history" => history(ui, body, page),
-            "later" => later(ui, body, page),
-            _ if picker_view && !gate_required(page) => {
-                picker(ui, body, page, tab == "cloud", &draft)
-            }
-            _ => match tab.as_str() {
-                "cloud" => cloud_favorites(ui, body, page, permission["external"] == true),
-                "pgc" | "timeline" => follows(ui, body, page, tab == "timeline"),
-                _ => local_favorites(ui, body, page),
-            },
+
+        let restored = if style.gate && !gate_required(restored.as_ref().unwrap_or(page)) {
+            Some(Page {
+                extra: json!({"authRequired":true}),
+                ..Page::default()
+            })
+        } else {
+            restored
         };
-    };
-    if organize {
-        draw_body(ui);
-    } else {
-        crate::tabs::route_body(ui, top_key, draw_body);
+        let draft = if style.draft {
+            Picker::read(
+                &vm,
+                &ui.route.params,
+                rows(restored.as_ref().unwrap_or(page)).map(|r| r.buttons.first()),
+                ui.pending,
+                ui.loading,
+            )?
+        } else {
+            Picker::default()
+        };
+        Ok((restored, draft))
     }
-    start + content + 20.
+    pub(crate) fn draw(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &Page,
+        style: &Shelf,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        if w <= 0. {
+            return 0.;
+        }
+        let b = Strip { x, y, w }.limit(style.max_width.unwrap_or(w));
+        let first = self.0.is_none();
+        let (restored, draft) = match self.0.get_or_insert_with(|| Self::read(ui, page, style)) {
+            Ok(v) => v,
+            Err(err) if first => {
+                return empty(ui, b, err, "", Some(Button::new("重试", Action::Refresh)));
+            }
+            Err(_) => return 0.,
+        };
+        let page = restored.as_ref().unwrap_or(page);
+        let mut height = 0.;
+        let mut draw = |ui: &mut Ui<'_>| {
+            height = match &style.widget {
+                List::LibraryTabs { key, entries, font } => {
+                    if entries.is_empty() {
+                        return;
+                    }
+                    let source = tab_buttons(ui, page, draft, style.draft, entries);
+                    let tabs = source
+                        .iter()
+                        .map(|entry| {
+                            crate::tabs::Entry::new(
+                                &entry.label,
+                                entry.active,
+                                entry.action.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    crate::tabs::text_tabs(ui, key.id(), b.x, b.y, b.w, &tabs, *font)
+                }
+                List::CloudFolders { external } => cloud_favorites(ui, b, page, *external),
+                List::LocalFolders => local_favorites(ui, b, page),
+                List::FolderPicker { cloud } => picker(ui, b, page, *cloud, draft),
+                List::Subscriptions { timeline } => follows(ui, b, page, *timeline),
+                List::History => history(ui, b, page),
+                List::WatchLater => later(ui, b, page),
+                List::Downloads => downloads(ui, b, page),
+                List::MessageGate => message_gate(ui, b, page),
+            }
+        };
+        if let Some(motion) = style.motion {
+            crate::tabs::route_body(ui, motion.id(), draw);
+        } else {
+            draw(ui);
+        }
+        height
+    }
 }
 
 #[cfg(test)]
@@ -5706,7 +5656,7 @@ mod tests {
     }
 
     fn stage(params: &mut Value, action: Action) {
-        let Action::Run("ui.params", fields) = action else {
+        let Action::Run("ui.favorite", fields) = action else {
             panic!("expected a picker input")
         };
         let input =
@@ -6002,7 +5952,33 @@ mod tests {
             select_all: false,
             cursor: 0,
         };
-        let height = render(&mut ui, page, 16., 0., w - 32.);
+        use crate::bindings::view::{Composition, Row};
+        let plan: Composition = ui
+            .scene
+            .script
+            .program()
+            .composition(&json!({
+              "route":route.name,"params":route.params,"w":w,"h":h,"loading":loading,
+              "snapshot":{"authenticated":auth["status"]=="authenticated","library":facts(&ui,page)}
+            }))
+            .unwrap();
+        let mut shelf = ShelfData::default();
+        let mut height = 0.;
+        let width = w - 32.;
+        for row in plan.rows {
+            height += match row {
+                Row::Shelf(style) => shelf.draw(&mut ui, page, &style, 16., height, width),
+                Row::Inbox => {
+                    let dy = messages_header(&mut ui, page, 16., height, width) + plan.spacing;
+                    dy + messages_content(&mut ui, page, 16., height + dy, width)
+                }
+                Row::Gap { height } => height,
+                Row::Blocks => page.blocks.iter().fold(0., |top, block| {
+                    top + ui.block(block, 16., height + top, width)
+                }),
+                _ => panic!("unexpected library widget"),
+            }
+        }
         engine
             .set_viewport_size(lim_ui_core::ViewportId(0), skia_safe::Size::new(w, h), 1.)
             .unwrap();
@@ -6174,7 +6150,7 @@ mod tests {
         let param_hits = scene
             .actions
             .values()
-            .filter(|a| matches!(a, Action::Run("ui.params", _)))
+            .filter(|a| matches!(a, Action::Run("ui.favorite", _)))
             .count();
         assert_eq!(
             param_hits, 2,

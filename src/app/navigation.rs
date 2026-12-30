@@ -13,12 +13,6 @@ const HORIZONTAL_RAILS: &[&str] = &[
     "favorites.folders",
     "local-folders",
     "favorites.timeline",
-    "search.sort",
-    "search.duration",
-    "search.pubtime",
-    "search.tid",
-    "search.userOrder",
-    "search.userType",
     "following.ups",
 ];
 
@@ -967,6 +961,19 @@ impl App {
                     .search_rect
                     .map(|rect| render::LeavingSearchOverlay {
                         page: self.screen.page.clone(),
+                        parts: self
+                            .scene
+                            .composition
+                            .peek()
+                            .into_iter()
+                            .flat_map(|v| &v.rows)
+                            .filter_map(|row| match row {
+                                crate::bindings::view::Row::Search { widget } => {
+                                    Some(widget.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
                         rect,
                     })
             } else {
@@ -1215,6 +1222,7 @@ impl App {
             self.load(false);
         } else {
             self.cancel_requests();
+            self.page_event("select", false);
             self.retry = None;
             self.invalidate();
         }
@@ -1356,6 +1364,7 @@ impl App {
         }
         self.cancel_requests();
         let mut old = std::mem::replace(&mut self.screen, prev);
+        self.page_event("select", false);
         if closing_dialog {
             old.offsets = self.scene.offsets();
             self.leaving_dialog = Some(old);
@@ -1792,6 +1801,7 @@ impl App {
         }
         let preserved_rails: Vec<(&'static str, [f32; 2])> = HORIZONTAL_RAILS
             .iter()
+            .chain(crate::bindings::routes::SEARCH_RAILS)
             .filter_map(|&k| current_offsets.get(k).copied().map(|v| (k, v)))
             .collect();
 
@@ -2040,12 +2050,12 @@ impl App {
             Back => self.back(engine),
             Settings => {
                 self.need_snapshot = true;
-                self.patch_fields(json!({"qualityMenu":null}));
+                self.page_intent(router::PageIntent::SettingsSaved);
                 let _ = self.queue.handle("queue.refresh", Value::Null, 0);
                 false
             }
             Keyword => {
-                self.patch_fields(json!({"draftPattern":null}));
+                self.page_intent(router::PageIntent::KeywordSaved);
                 false
             }
             Import => {

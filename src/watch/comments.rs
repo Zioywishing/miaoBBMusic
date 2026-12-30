@@ -423,7 +423,14 @@ impl Watch<'_> {
                             } else {
                                 Color::from_rgb(189, 51, 93)
                             };
-                            ui.rect(pad, row_start + 12., 3., (dy - row_start - 20.).max(16.), 1.5, color);
+                            ui.rect(
+                                pad,
+                                row_start + 12.,
+                                3.,
+                                (dy - row_start - 20.).max(16.),
+                                1.5,
+                                color,
+                            );
                         }
                         if band.visible(ui, dy, 1.) {
                             ui.rect(pad + 44., dy, inner - 44., 0.7, 0., p.line);
@@ -465,7 +472,14 @@ impl Watch<'_> {
 }
 
 /// Shared comment sort header used by dynamic detail and standalone comments pages.
-fn comment_sort_header(ui: &mut Ui<'_>, watch: &Watch<'_>, x: f32, y: f32, w: f32, pad: f32) -> f32 {
+fn comment_sort_header(
+    ui: &mut Ui<'_>,
+    watch: &Watch<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    pad: f32,
+) -> f32 {
     let p = ui.p;
     let total = watch.total();
     let heading = if total > 0 {
@@ -475,7 +489,17 @@ fn comment_sort_header(ui: &mut Ui<'_>, watch: &Watch<'_>, x: f32, y: f32, w: f3
     };
     let h = 52.;
     ui.rect(x, y, w, h, 0., p.surface);
-    label(ui, &heading, x + pad, y, (w - 2. * pad - 72.).max(1.), h, 16., true, p.ink);
+    label(
+        ui,
+        &heading,
+        x + pad,
+        y,
+        (w - 2. * pad - 72.).max(1.),
+        h,
+        16.,
+        true,
+        p.ink,
+    );
     if !watch.loading {
         let is_comments_route = ui.route.name == "comments";
         let time = ui.route.params["commentSort"] == "time" || ui.route.params["sort"] == "time";
@@ -506,7 +530,7 @@ fn comment_sort_header(ui: &mut Ui<'_>, watch: &Watch<'_>, x: f32, y: f32, w: f3
                     }
                     Action::Replace(Route::new("comments", next))
                 } else {
-                    local(json!({"commentSort":key,"commentOffset":null,"commentNext":null}))
+                    local(json!({"kind":"sortComments","order":key}))
                 };
                 Button::new(name, action).active(time == (key == "time"))
             })

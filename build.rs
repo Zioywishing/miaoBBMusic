@@ -72,11 +72,13 @@ fn main() {
         "{}",
         String::from_utf8_lossy(&routes.stderr)
     );
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("routes.rs"),
-        routes.stdout,
-    )
-    .expect("write route table");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let source = String::from_utf8(routes.stdout).expect("UTF-8 route table");
+    let (names, filters) = source
+        .split_once("// search contracts")
+        .expect("search schema");
+    fs::write(out.join("routes.rs"), names).expect("write routes");
+    fs::write(out.join("filters.rs"), filters).expect("write filters");
     for input in [
         "app",
         "package.json",

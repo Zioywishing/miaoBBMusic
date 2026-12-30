@@ -6,3 +6,29 @@ console.log("pub(crate) fn route_name(name: &str) -> Result<&'static str> { matc
 for (const name of names)
   console.log(JSON.stringify(name) + '=>Ok(' + JSON.stringify(canonical(name)) + '),');
 console.log('_=>bail!("Unknown route {name:?}. Choose from {ROUTES}"), } }');
+
+import { validate } from '../contracts/filters';
+import { filters, keys } from '../pages/Search/components/SearchFilters';
+validate(filters);
+console.log('// search contracts');
+console.log(
+  'pub(crate) const SEARCH_RAILS:&[&str]=&' + JSON.stringify(filters.map((f) => f.rail)) + ';',
+);
+console.log('pub(crate) const SEARCH_FIELDS:&[(&str,&str,bool,&[&str])]=&[');
+for (const row of keys) {
+  const choices = Array.from(
+    new Set(filters.filter((f) => f.key === row.key).flatMap((f) => f.options.map((o) => o[0]))),
+  );
+  console.log(
+    '(' +
+      JSON.stringify(row.key) +
+      ',' +
+      JSON.stringify(row.alias ?? row.key) +
+      ',' +
+      (row.wire === 'uint') +
+      ',&' +
+      JSON.stringify(choices) +
+      '),',
+  );
+}
+console.log('];');

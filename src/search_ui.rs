@@ -1,4 +1,4 @@
-//! Native search page. Dimensions follow SearchPageView, EditorialTabs and the
+//! Search field geometry, glass, measured rails and windowed result cards. Dimensions follow SearchPageView, EditorialTabs and the
 //! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
 use crate::bindings::Program;
 use crate::model::{Action, Block, Button, Card, Page, Route};
@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 const GAP: f32 = 13.6;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(crate) struct Controls {
     pub(crate) active: String,
     tabs: [Choice; 5],
@@ -32,7 +32,7 @@ pub(crate) struct Controls {
     empty: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct Filter {
     rail: RailKey,
     label: String,
@@ -41,26 +41,21 @@ struct Filter {
 
 // LIM retains lane keys across page replacements. Only bind known static
 // keys. Do not intern strings supplied by a script for the lifetime of the app.
+#[derive(Debug)]
 struct RailKey(&'static str);
 impl<'de> Deserialize<'de> for RailKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let key = String::deserialize(deserializer)?;
-        [
-            "search.sort",
-            "search.duration",
-            "search.pubtime",
-            "search.tid",
-            "search.userOrder",
-            "search.userType",
-        ]
-        .into_iter()
-        .find(|&id| id == key)
-        .map(Self)
-        .ok_or_else(|| serde::de::Error::custom("未知筛选栏"))
+        crate::bindings::routes::SEARCH_RAILS
+            .iter()
+            .copied()
+            .find(|&id| id == key)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom("未知筛选栏"))
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct Choice {
     label: String,
     active: bool,
@@ -125,27 +120,29 @@ impl Controls {
 
 pub(crate) fn search_projection(p: &Value) -> Value {
     let mut params = json!({});
-    for key in ["tab", "order", "_videoOrder", "_userOrder", "pubtimeRange"] {
-        let raw = if key == "pubtimeRange" {
-            p.get(key).unwrap_or(&p["pubtime_range"])
-        } else {
-            &p[key]
-        };
-        let value = crate::catalog::token(raw);
-        if !value.is_empty() {
-            params[key] = json!(value);
+    for key in ["tab", "_videoOrder", "_userOrder"] {
+        let token = crate::catalog::token(&p[key]);
+        if !token.is_empty() {
+            params[key] = json!(token);
         }
     }
-    for key in ["duration", "tid", "userType"] {
-        let raw = if key == "userType" {
-            p.get(key).unwrap_or(&p["user_type"])
-        } else {
-            &p[key]
+    for &(key, alias, numeric, choices) in crate::bindings::routes::SEARCH_FIELDS {
+        let Some(raw) = p.get(key).or_else(|| p.get(alias)) else {
+            continue;
         };
-        if !raw.is_null()
-            && let Ok(n) = u32::try_from(number(raw))
-        {
-            params[key] = json!(n);
+        if numeric {
+            if let Some(value) = raw
+                .as_u64()
+                .or_else(|| raw.as_str()?.trim().parse::<u64>().ok())
+                && let Ok(value) = u32::try_from(value)
+            {
+                params[key] = json!(value);
+            }
+        } else {
+            let value = crate::catalog::token(raw);
+            if choices.contains(&value) {
+                params[key] = json!(value);
+            }
         }
     }
     if p["filterOpen"] == true {
@@ -154,8 +151,10 @@ pub(crate) fn search_projection(p: &Value) -> Value {
     params
 }
 
+#[cfg(test)]
 pub(crate) type ControlCache = crate::catalog::DiscoveryCache<Controls>;
 
+#[cfg(test)]
 fn control_input(params: &Value) -> Value {
     json!({"type":"controls","params":search_projection(params)})
 }
@@ -572,128 +571,220 @@ fn idle_padding(height: f32, top: f32) -> f32 {
     (height * 0.24 - top).clamp(0., (height - top - 344.).max(0.))
 }
 
-pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let route = ui.route;
-    let params = &route.params;
+pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if ui.route.name != "search" {
+        return Value::Null;
+    }
+    let params = &ui.route.params;
     let query = s(&params["query"]);
     let draft = ui.draft.trim();
-    let view = match ui.scene.search_controls.get(
-        &ui.scene.script.program(),
-        control_input(params),
-        ui.loading,
-    ) {
-        Ok(view) => view,
-        Err(message) => {
-            ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
-            ui.hit(x, y, w, 52., Action::Refresh);
-            return 52.;
-        }
-    };
     let preview = jump(draft);
-    let short = preview.as_ref().is_some_and(|p| p.kind == JumpKind::Short);
-    let link_page = params["literal"] != true
-        && !query.is_empty()
-        && (page.extra["link"] == true || (ui.loading && short && draft == query));
-    let idle = query.is_empty() || link_page;
-    let field_w = w.min(640.);
-    let field_x = x + (w - field_w) * 0.5;
-    let field_h = if idle { 52. } else { 48. };
-    let field_y = y + if idle { idle_padding(ui.h, y) } else { 0. };
-    let [leading, rect, _, trailing] = crate::components::row(
-        Rect::from_xywh(field_x, field_y, field_w, field_h),
-        [
-            Some(if idle { 0. } else { 44. }),
-            None,
-            Some(if idle { 12. } else { 0. }),
-            Some(if idle { field_h } else { 0. }),
-        ],
-    );
-    let input_x = rect.left;
-    let input_w = rect.width().max(1.);
-    ui.scene.search_rect = Some(rect);
-    let cancel = Action::Run("ui.cancelSearch", Value::Null);
-    if idle {
-        // Keep the glass plate out of any enclosing SaveLayer so its GPU
-        // Backdrop samples the real blurred background instead of an empty
-        // offscreen layer, while still fading and scaling in lockstep.
-        crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
-            crate::components::glass_icon_button(
-                ui,
-                trailing,
-                "close",
-                !ui.p.dark,
-                Some(ui.scene.search_chrome_alpha),
-                cancel,
+    json!({"filters":search_projection(&ui.route.params),"results":!query.is_empty(),"literal":params["literal"]==true,"link":page.extra["link"]==true,
+       "preview":preview.is_some(),"short":preview.is_some_and(|p|p.kind==JumpKind::Short),
+       "editing":ui.editing,"draft":!draft.is_empty(),"matches":draft==query,
+       "history":!items(&page.extra["history"]).is_empty(),"hot":!items(&page.extra["hot"]).is_empty(),
+       "suggest":!items(&params["_suggestions"]).is_empty(),"pending":ui.loading,
+       "historyEnabled":ui.settings["showSearchHistory"]!=false})
+}
+#[derive(Deserialize, Clone, Debug)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum Widget {
+    SearchBar {
+        idle: bool,
+        height: f32,
+        max_width: f32,
+        leading: f32,
+        trailing: f32,
+        spacing: f32,
+        icon: String,
+    },
+    SearchHistory {
+        heading: String,
+        clear: String,
+        spacing: f32,
+        limit: usize,
+        clear_action: Clear,
+        remove_action: Remove,
+    },
+    Trending {
+        heading: String,
+        spacing: f32,
+        columns: usize,
+    },
+    Direct {
+        link: bool,
+        spacing: f32,
+    },
+    LinkRows,
+    SearchFailures,
+    SearchTabs {
+        before: f32,
+        after: f32,
+    },
+    SearchFilters,
+    SearchResults,
+    SearchSuggestions {
+        offset: f32,
+        minimum: f32,
+        maximum: f32,
+        margin: f32,
+    },
+}
+#[derive(Deserialize, Debug, Clone)]
+pub(crate) enum Clear {
+    #[serde(rename = "search.history.clear")]
+    History,
+}
+#[derive(Deserialize, Debug, Clone)]
+pub(crate) enum Remove {
+    #[serde(rename = "search.history.remove")]
+    History,
+}
+#[derive(Default)]
+pub(crate) struct Field {
+    left: f32,
+    width: f32,
+    end: f32,
+}
+impl Field {
+    pub(crate) fn draw(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &Page,
+        plan: &crate::bindings::view::Mounted,
+        widget: &Widget,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        if let Widget::SearchBar {
+            idle,
+            height,
+            max_width,
+            leading,
+            trailing,
+            spacing,
+            icon,
+        } = widget
+        {
+            let Some(&cancel_node) = plan.outlets.get("cancelSearch") else {
+                return 0.;
+            };
+            let field_parent = ui.parent;
+            ui.parent = ui.scene.layer(ui.engine, cancel_node, ui.w, ui.h);
+            let field_w = w.min(*max_width);
+            let field_x = x + (w - field_w) * 0.5;
+            let field_h = *height;
+            let field_y = y + if *idle { idle_padding(ui.h, y) } else { 0. };
+            let [leading, rect, _, trailing] = crate::components::row(
+                Rect::from_xywh(field_x, field_y, field_w, field_h),
+                [Some(*leading), None, Some(*spacing), Some(*trailing)],
             );
-        });
-    } else {
+            let input_x = rect.left;
+            let input_w = rect.width().max(1.);
+            ui.scene.search_rect = Some(rect);
+            let cancel = Action::Run("ui.cancelSearch", Value::Null);
+            if *idle {
+                // Keep the glass plate out of any enclosing SaveLayer so its GPU
+                // Backdrop samples the real blurred background instead of an empty
+                // offscreen layer, while still fading and scaling in lockstep.
+                crate::controls::layer(ui, Some(ui.scene.search_chrome_shift), None, true, |ui| {
+                    crate::components::glass_icon_button(
+                        ui,
+                        trailing,
+                        icon,
+                        !ui.p.dark,
+                        Some(ui.scene.search_chrome_alpha),
+                        cancel,
+                    );
+                });
+            } else {
+                crate::controls::layer(
+                    ui,
+                    Some(ui.scene.search_chrome_shift),
+                    Some(ui.scene.search_chrome_alpha),
+                    true,
+                    |ui| {
+                        crate::components::icon_button(
+                            ui,
+                            leading.with_offset((-6., 0.)),
+                            icon,
+                            20.,
+                            ui.p.ink,
+                            cancel,
+                        );
+                    },
+                );
+            }
+            ui.parent = field_parent;
+            ui.search_input(input_x, field_y, input_w, field_h);
+
+            self.left = field_x;
+            self.width = field_w;
+            self.end = field_y + field_h;
+            return self.end - y;
+        }
+        let Some(view) = plan.search_controls.as_ref() else {
+            return 0.;
+        };
+        let query = s(&ui.route.params["query"]);
+        let mut bottom = y;
+        let (left, width) = (self.left, self.width);
         crate::controls::layer(
             ui,
-            Some(ui.scene.search_chrome_shift),
-            Some(ui.scene.search_chrome_alpha),
+            Some(ui.scene.search_body_shift),
+            Some(ui.scene.search_body_alpha),
             true,
-            |ui| {
-                crate::components::icon_button(
-                    ui,
-                    leading.with_offset((-6., 0.)),
-                    "back",
-                    20.,
-                    ui.p.ink,
-                    cancel,
-                );
-            },
-        );
-    }
-    ui.search_input(input_x, field_y, input_w, field_h);
-    let mut bottom = field_y + field_h;
-    crate::controls::layer(
-        ui,
-        Some(ui.scene.search_body_shift),
-        Some(ui.scene.search_body_alpha),
-        true,
-        |ui| {
-            if let Some(preview) = &preview {
-                bottom += 12.;
-                bottom += quick_jump(
-                    ui,
-                    preview,
-                    link_page.then_some(page),
-                    field_x,
-                    bottom,
-                    field_w,
-                );
-            }
-            if idle {
-                if link_page && preview.is_none() && draft == query {
-                    // A classified route can have no editable-field preview,
-                    // e.g. a space link or an unsupported Bilibili URL.
+            |ui| match widget {
+                Widget::SearchBar { .. } => unreachable!(),
+                Widget::Direct { link, spacing } => {
+                    if let Some(preview) = jump(ui.draft) {
+                        bottom += *spacing;
+                        bottom +=
+                            quick_jump(ui, &preview, link.then_some(page), left, bottom, width);
+                    }
+                }
+                Widget::LinkRows => {
                     for block in &page.blocks {
                         if matches!(block, Block::Row { .. } | Block::Buttons(_)) {
-                            bottom += ui.block(block, field_x, bottom, field_w);
+                            bottom += ui.block(block, left, bottom, width);
                         }
                     }
-                } else if draft.is_empty() && preview.is_none() {
-                    bottom += discovery_inner(ui, page, field_x, bottom, field_w, Some(&view));
                 }
-            } else {
-                bottom += 8.;
-                bottom += tabs(ui, query, &view, x, bottom, w) + 12.;
-                crate::tabs::route_body(ui, "search", |ui| {
-                    bottom += results(ui, page, query, &view, x, bottom, w);
-                });
-            }
-            if preview.is_none() && !draft.is_empty() && ui.editing {
-                bottom = bottom.max(suggestions(
-                    ui,
-                    &view,
-                    field_x,
-                    field_y + field_h + 12.,
-                    field_w,
-                ));
-            }
-        },
-    );
-    bottom - y + GAP
+                Widget::SearchFailures => bottom += failures(ui, page, left, y, width),
+                Widget::SearchTabs { before, after } => {
+                    bottom += before + tabs(ui, query, view, x, y + before, w) + after
+                }
+                Widget::SearchFilters => crate::tabs::route_body(ui, "search", |ui| {
+                    crate::components::disclosure(ui, "search.filters", view.open, |ui| {
+                        bottom += filter_panel(ui, query, view, view.reset.is_some(), x, y, w)
+                            + layout_px(GAP);
+                    });
+                }),
+                Widget::SearchResults => crate::tabs::route_body(ui, "search", |ui| {
+                    bottom += results(ui, page, query, view, x, y, w);
+                }),
+                Widget::SearchSuggestions {
+                    offset,
+                    minimum,
+                    maximum,
+                    margin,
+                } => {
+                    let top = self.end + offset;
+                    let maximum = (ui.h - top - margin).clamp(*minimum, *maximum);
+                    bottom = bottom.max(suggestions(ui, view, left, top, width, maximum));
+                }
+                Widget::SearchHistory { .. } | Widget::Trending { .. } => {
+                    bottom += discovery_item(ui, page, left, y, width, Some(view), widget)
+                }
+            },
+        );
+        bottom - y
+    }
 }
 
 // Match the fractional layout units of the source, particularly the cumulative
@@ -822,7 +913,7 @@ fn tabs(ui: &mut Ui<'_>, query: &str, view: &Controls, x: f32, y: f32, w: f32) -
             y,
             bw,
             44.,
-            Action::Run("ui.params", json!({"filterOpen":!open})),
+            Action::Run("ui.control", json!({"kind":"searchFilters","value":!open})),
         );
     }
     44.
@@ -1188,7 +1279,7 @@ fn quick_jump(
     top + height - y
 }
 
-fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 {
+fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32, max_h: f32) -> f32 {
     let route = ui.route;
     let values = items(&route.params["_suggestions"]);
     if values.is_empty() {
@@ -1197,7 +1288,7 @@ fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 
     let active = route.params["_activeSuggestion"]
         .as_u64()
         .map(|i| i as usize);
-    let max_h = (ui.h - y - 20.).clamp(58., 234.);
+
     let pitch = 40. + layout_px(2.4);
     let count = (((max_h - 14. + layout_px(2.4)) / pitch).floor() as usize)
         .max(1)
@@ -1216,7 +1307,7 @@ fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 
         y,
         w,
         height,
-        Action::Run("ui.params", json!({"dismissSuggestions":true})),
+        Action::Run("ui.dismissSuggestions", Value::Null),
     );
     for (index, entry) in values.iter().enumerate().skip(first).take(count) {
         let item = s(entry);
@@ -1237,12 +1328,12 @@ fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 
     y + height
 }
 
-fn hot_heading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+fn hot_heading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, label: &str) -> f32 {
     let h = line_height(13.12, 1.5);
     ui.icon("ranking", x + 2.4, y + (h - 14.4) / 2., 14.4, ui.p.muted);
     line(
         ui,
-        "热门搜索",
+        label,
         Rect::from_xywh(x + 23.2, y, w - 23.2, h),
         (13.12, 1.5, 600),
         ui.p.muted,
@@ -1253,7 +1344,7 @@ fn hot_heading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
 /// Non-interactive symmetric exit pass for the idle search close plate (`×`)
 /// and discovery/history card while returning to a primary tab. Driven by the
 /// shared `search_chrome_*` and `search_body_*` slots without creating hit nodes.
-pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
+pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect, parts: &[Widget]) {
     let field_h = rect.height();
     let trailing = Rect::from_xywh(rect.right + 12., rect.top, field_h, field_h);
     let field_w = rect.width() + 12. + field_h;
@@ -1273,35 +1364,44 @@ pub(crate) fn render_leaving_idle(ui: &mut Ui<'_>, page: &Page, rect: Rect) {
         Some(ui.scene.search_body_alpha),
         false,
         |ui| {
-            discovery_inner(ui, page, rect.left, rect.bottom, field_w, None);
+            let mut y = rect.bottom;
+            for part in parts {
+                y += discovery_item(ui, page, rect.left, y, field_w, None, part);
+            }
         },
     );
 }
 
-fn discovery_inner(
+fn discovery_item(
     ui: &mut Ui<'_>,
     page: &Page,
     x: f32,
     y: f32,
     w: f32,
     view: Option<&Controls>,
+    part: &Widget,
 ) -> f32 {
     let interactive = view.is_some();
     let p = ui.p;
     let mobile = ui.w <= 600.;
     let mut bottom = y;
-    if interactive {
-        bottom += failures(ui, page, x, bottom, w);
-    }
     let history = items(&page.extra["history"]);
-    if !history.is_empty() && ui.settings["showSearchHistory"] != false {
-        bottom += 12.;
-        let count = history.len().min(if mobile { 4 } else { 6 });
+    if let Widget::SearchHistory {
+        heading,
+        clear,
+        spacing,
+        limit,
+        clear_action: Clear::History,
+        remove_action: Remove::History,
+    } = part
+    {
+        bottom += *spacing;
+        let count = history.len().min(*limit);
         let h = 46. + count as f32 * 48.;
         crate::components::panel_shadow(ui, x, bottom, w, h, 20., true);
         ui.rect(x, bottom, w, h, 20., p.surface);
         ui.text(
-            "搜索历史",
+            heading,
             x + 18.,
             bottom + 12.,
             w - 100.,
@@ -1310,7 +1410,7 @@ fn discovery_inner(
             p.ink,
             1,
         );
-        ui.center("清空", x + w - 62., bottom, 56., 44., 13., false, p.muted);
+        ui.center(clear, x + w - 62., bottom, 56., 44., 13., false, p.muted);
         if interactive && !ui.pending {
             ui.hit(
                 x + w - 64.,
@@ -1353,10 +1453,15 @@ fn discovery_inner(
         bottom += h;
     }
     let hot = items(&page.extra["hot"]);
-    if !hot.is_empty() {
-        bottom += 28.;
-        bottom += hot_heading(ui, x, bottom, w);
-        let columns = if mobile { 1 } else { 2 };
+    if let Widget::Trending {
+        heading,
+        spacing,
+        columns,
+    } = part
+    {
+        bottom += *spacing;
+        bottom += hot_heading(ui, x, bottom, w, heading);
+        let columns = (*columns).max(1);
         let rows = hot.len().div_ceil(columns);
         let pad = if mobile { layout_px(5.6) + 1. } else { 9. };
         let gap = layout_px(2.4);
@@ -1504,10 +1609,6 @@ fn results(
     let gap = layout_px(GAP);
     let reset = view.reset.is_some();
     let mut top = y;
-    let filter_open = view.open;
-    crate::components::disclosure(ui, "search.filters", filter_open, |ui| {
-        top += filter_panel(ui, query, view, reset, x, top, w) + gap;
-    });
     top += failures(ui, page, x, top, w);
     let p = ui.p;
     let entries = (active != "video").then(|| result_items(page, active));

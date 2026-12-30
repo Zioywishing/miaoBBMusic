@@ -266,7 +266,7 @@ impl Discussion {
         }
     }
     pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
-        self.reset();
+        self.release_account();
         self.tabs.teardown(engine)?;
         self.panel.teardown(engine)?;
         Ok(())
@@ -307,7 +307,8 @@ impl Discussion {
         self.waiting_ime = None;
         self.emotes.used.clear();
     }
-    pub fn reset(&mut self) {
+    pub fn release_account(&mut self) {
+        self.owner = None;
         self.leave();
         self.emotes = Emotes {
             epoch: self.emotes.epoch + 1,
@@ -1051,7 +1052,7 @@ impl App {
             self.request_replies(false)
         }
         if plan.refresh {
-            self.patch_fields(json!({"commentNext":null,"commentOffset":null}));
+            self.page_intent(router::PageIntent::ClearCursor);
             self.refresh_comments();
         }
     }
@@ -1131,7 +1132,7 @@ impl App {
             self.request_replies(false);
         }
         if plan.refresh {
-            self.patch_fields(json!({"commentNext":null,"commentOffset":null}));
+            self.page_intent(router::PageIntent::ClearCursor);
             self.refresh_comments();
         }
     }
@@ -1149,10 +1150,9 @@ impl App {
                     .start(engine, self.reduced, at("from"), at("to"));
                 let name = s(&v["tab"]);
                 if name == "queue" {
-                    self.patch_fields(json!({"watchSection":null}));
                     self.scene.watch.inline_episode.reset();
                 }
-                self.patch_fields(json!({"watchSide":name,"watchMobile":name}));
+                self.page_intent(router::PageIntent::WatchTab { tab: name });
                 self.focus = None;
                 self.hover = None;
             }
@@ -1223,7 +1223,7 @@ impl App {
             }
             "watch.dismissFocus" => {
                 self.discussion.clear_focus();
-                self.patch_fields(json!({"watchFocusDismissed": true}));
+                self.page_intent(router::PageIntent::DismissFocus);
             }
             "watch.send" => self.send_comment(),
             _ => return,

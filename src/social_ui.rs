@@ -187,8 +187,7 @@ struct AllUsers {
 #[serde(rename_all = "camelCase")]
 struct Controls {
     login: Link,
-    feed_gate: bool,
-    gate_on_prompt: bool,
+
     space_login: bool,
     feed_title: String,
     feed_hint: String,
@@ -213,9 +212,9 @@ struct Controls {
     orders: Vec<Tab>,
     relation_tabs: [Tab; 2],
     relation_search: bool,
-    relation_page: bool,
+
     followed: bool,
-    live_gate: bool,
+
     live_tabs: [Tab; 2],
 }
 
@@ -284,12 +283,6 @@ impl Controls {
             0 => Action::None,
             mid => go(self.user.0, json!({"mid":mid})),
         }
-    }
-    fn gated(&self, page: &Page) -> bool {
-        self.feed_gate
-            || (self.gate_on_prompt
-                && buttons(page)
-                    .any(|b| matches!(&b.action,Action::Go(r) if r.name==self.login.dest.0)))
     }
     fn like(&self, v: &Value) -> Action {
         let intent = if v["liked"] == true {
@@ -368,7 +361,7 @@ fn user_link(ui: &Ui<'_>, mid: &Value) -> Action {
     }
 }
 fn local(params: Value) -> Action {
-    Action::Run("ui.params", params)
+    Action::Run("ui.control", params)
 }
 fn input(label: &str, initial: &str, submit: Action) -> Action {
     Action::Input {
@@ -495,10 +488,10 @@ fn surface3(ui: &Ui<'_>) -> Color {
 }
 
 #[derive(Clone, Copy)]
-struct Area {
-    x: f32,
-    y: f32,
-    w: f32,
+pub(crate) struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
 }
 impl Area {
     fn at(self, dx: f32, dy: f32, w: f32) -> Self {
@@ -790,7 +783,7 @@ fn initial_error(ui: &mut Ui<'_>, page: &Page, a: Area) -> Option<f32> {
         .action(ui, "重试", 38., true, Action::Refresh);
     Some(172.)
 }
-fn error_blocks(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn error_blocks(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let mut h = 0.;
     for b in &page.blocks {
         if matches!(
@@ -1437,7 +1430,7 @@ impl<'a> Lightbox<'a> {
             return Action::None;
         };
         local(
-            json!({"index":index,"url":photo.url,"caption":photo.caption,
+            json!({"kind":"photo","index":index,"url":photo.url,"caption":photo.caption,
             "originalUrl":photo.original}),
         )
     }
@@ -1960,7 +1953,7 @@ impl<'a> Body<'a> {
                             &plan.post.expand
                         }
                         .clone(),
-                        local(json!({(key):!expanded})),
+                        local(json!({"kind":"expandPost","id":s(&v["id"]),"open":!expanded})),
                         false,
                     ),
                     if touch(ui) { 44. } else { 36. },
@@ -2424,21 +2417,6 @@ pub(crate) fn indicator(kind: &str) -> [f32; 2] {
     [4., 24.]
 }
 
-pub fn following_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
-    if plan(ui).is_ok_and(|p| p.gated(page)) {
-        return 0.;
-    }
-    let mobile = ui.w <= MOBILE;
-    let gap = if mobile { 16. } else { 18.390625 };
-    let up_h = if ui.following.is_some() {
-        let side = if mobile { 44. } else { 48. };
-        8.78125 + side + 6.390625 + 24.
-    } else {
-        0.
-    };
-    up_h + gap + 44.
-}
-
 pub fn following_header(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     let Some(plan) = controls(ui) else {
         return 0.;
@@ -2481,17 +2459,11 @@ pub fn following_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -
     h
 }
 
-fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn login_prompt(ui: &mut Ui<'_>, a: Area, live: bool) -> f32 {
     let Some(plan) = controls(ui) else {
         return 0.;
     };
-    if plan.gated(page) {
-        return login_gate(ui, &plan, a, false);
-    }
-    let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
-    let mut h = following_header(ui, a.x, a.y, a.w) + gap;
-    h += following_content(ui, page, a.x, a.y + h, a.w);
-    h
+    login_gate(ui, &plan, a, live)
 }
 
 fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
@@ -2638,7 +2610,7 @@ fn toggle(ui: &mut Ui<'_>, a: Area, key: &str, expanded: bool) {
     a.at(-6.4, (28. - hit_h) * 0.5, 53.28_f32.max(44.)).hit(
         ui,
         hit_h,
-        local(json!({(key):!expanded})),
+        local(json!({"kind":key,"open":!expanded})),
     );
 }
 fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) -> f32 {
@@ -2794,7 +2766,7 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
         sign.draw(ui, sign_area);
     }
     if show_toggle {
-        toggle(ui, text.down(off - 28.), "_bio", expanded);
+        toggle(ui, text.down(off - 28.), "bio", expanded);
     }
     for (b, sep, label, vx, value, tab) in stats {
         if sep {
@@ -3106,15 +3078,18 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
     }
     h + 16.
 }
-fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn profile_header(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    space_head(ui, page, a, &plan)
+}
+pub(crate) fn profile_feed(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let Some(plan) = controls(ui) else {
         return 0.;
     };
     let tab = plan.space_tab.as_str();
-    if plan.relation_page {
-        return relations(ui, page, a);
-    }
-    let mut h = space_head(ui, page, a, &plan);
+    let mut h = 0.;
     crate::tabs::route_body(ui, "space.tabs", |ui| {
         if !plan.orders.is_empty() {
             let mobile = ui.w <= MOBILE;
@@ -3246,7 +3221,7 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h
 }
 
-fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let Some(plan) = controls(ui) else {
         return 0.;
     };
@@ -3470,11 +3445,8 @@ fn queue_item(card: &Card) -> Option<Value> {
         "authorName":v["creator"],"authorId":v["authorId"],"durationMs":n(&v["durationMs"])}),
     )
 }
-fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let Some(plan) = controls(ui) else {
-        return 0.;
-    };
-    let mut h = space_head(ui, page, a, &plan);
+pub(crate) fn collection_videos(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let mut h = 0.;
     let small = ui.w <= MOBILE;
     let p = ui.p;
     let back = a.at(0., h, 122.32);
@@ -3666,7 +3638,7 @@ fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h + 16.
 }
 
-fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let choices = list(&page.extra["areas"]);
     let h_parent = if touch(ui) { 44. } else { 34. };
     if choices.is_empty() {
@@ -3782,19 +3754,20 @@ fn room_card(ui: &mut Ui<'_>, v: &Value, a: Area) -> f32 {
         .hit(ui, size * 1.35, user_link(ui, &v["uid"]));
     height
 }
-fn live(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let Some(plan) = controls(ui) else { return 0. };
+pub(crate) fn live_tabs(ui: &mut Ui<'_>, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    let entries = plan.live_tabs.each_ref().map(|t| t.entry(ui.route));
+    crate::tabs::text_tabs(ui, "live.tabs", a.x, a.y, a.w, &entries, 15.)
+}
+pub(crate) fn live_rooms(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
     let followed = plan.followed;
-    let tab_entries = plan.live_tabs.each_ref().map(|t| t.entry(ui.route));
-    let mut h = crate::tabs::text_tabs(ui, "live.tabs", a.x, a.y, a.w, &tab_entries, 15.) + 12.;
+    let mut h = 0.;
     crate::tabs::route_body(ui, "live.tabs", |ui| {
-        if plan.live_gate {
-            h += login_gate(ui, &plan, a.down(h), true);
-            return;
-        }
-        if !followed {
-            h += areas(ui, page, a.down(h));
-        }
         crate::tabs::route_body(ui, "live.areas", |ui| {
             h += error_blocks(ui, page, a.down(h));
             let rooms = list(&page.extra["items"]);
@@ -3923,7 +3896,7 @@ fn live_info(ui: &mut Ui<'_>, _page: &Page, a: Area, v: &Value) -> f32 {
         description.draw(ui, b);
     }
     if button {
-        toggle(ui, b.at(b.w - 48., 0., 48.), "_description", expanded);
+        toggle(ui, b.at(b.w - 48., 0., 48.), "description", expanded);
     }
     pos + h
 }
@@ -4155,8 +4128,11 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
             jump.at(pad + 19., 0., w - pad * 2. - 20.)
                 .center(ui, "回到底部", h, 12., false, p.ink);
             let hit_h = if coarse { 44. } else { h };
-            jump.at(0., (h - hit_h) * 0.5, w)
-                .hit(ui, hit_h, local(json!({"_chatBottom":!reset})));
+            jump.at(0., (h - hit_h) * 0.5, w).hit(
+                ui,
+                hit_h,
+                local(json!({"kind":"chatBottom","open":!reset})),
+            );
         }
     }
     a.inset(1., 47. + body_h).fill(ui, 1., 0., p.line);
@@ -4219,47 +4195,63 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     height
 }
 // The underlay and controls always use the exact same media rectangle.
-pub fn live_stage(ui: &Ui<'_>, x: f32, y: f32, w: f32) -> [f32; 4] {
-    let safe_top = ui.settings["safeAreaInsetTop"]
-        .as_f64()
-        .unwrap_or(0.)
-        .max(0.) as f32;
-    let top = y.max(safe_top);
-    let avail_h = (ui.h - top).max(1.);
-    if ui.w <= crate::chrome::NARROW {
-        [x, top, w, (w * RATIO).min(avail_h * 0.52)]
-    } else {
-        [
-            x,
-            top,
-            (w - crate::chrome::rail_width(ui.w)).max(1.),
-            avail_h,
-        ]
-    }
-}
-fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let p = ui.p;
+pub(crate) fn room_stage(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    [x, y, w, h]: [f32; 4],
+    safe: bool,
+    online: bool,
+    back: bool,
+    [offline, refresh, author]: [&str; 3],
+) {
     let v = &page.extra["room"];
-    let mobile = ui.w <= crate::chrome::NARROW;
-    let [x, y, w, h] = live_stage(ui, a.x, a.y, a.w);
-    if mobile && y > 0. {
+    if safe && y > 0. {
         ui.rect(0., 0., ui.w, y, 0., Color::BLACK);
     }
     let stage = Area { x, y, w };
-    let top = if mobile { y + h } else { y };
-    let side = if mobile { x } else { x + w };
-    let info_w = if mobile { w } else { a.w - w };
-    let safe = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
-    let viewport = (ui.h - top - safe).max(0.);
-    let r = 0.;
     let white = Color::from_rgb(242, 243, 245);
+    let r = 0.;
+    stage.fill(ui, h, r, Color::BLACK);
     if !v.is_object() {
-        // Use the dark stage background immediately to avoid a grey-to-black flash.
-        stage.fill(ui, h, r, Color::BLACK);
+    } else if online {
+        if let Some(Block::Hero(card)) = page.blocks.iter().find(|b| matches!(b, Block::Hero(_))) {
+            with_image_background(ui, Color::TRANSPARENT, |ui| ui.cover(card, x, y, w, h, r));
+            stage.hit(ui, h, card.action.clone());
+        }
+    } else {
+        stage.fill(ui, h, r, Color::from_argb(230, 14, 15, 18));
+        let gap = if ui.w <= 480. { 10. } else { 14.4 };
+        let off = (h - 24. - gap - 38.) / 2.;
+        stage.down(off).center(ui, offline, 24., 16., true, white);
+        let row = stage.limit(210.).down(off + 24. + gap);
+        let retry = row.at(0., 0., 88.);
+        retry.fill(ui, 38., 19., Color::from_rgb(237, 238, 240));
+        retry.center(ui, refresh, 38., 13., true, Color::from_rgb(14, 15, 18));
+        retry.hit(ui, 38., Action::Refresh);
+        let link = row.at(98., 0., 112.);
+        link.fill(ui, 38., 19., Color::WHITE.with_a(20));
+        link.edge(ui, 38., 19., Color::WHITE.with_a(41));
+        link.center(ui, author, 38., 13., false, white);
+        link.hit(ui, 38., user_link(ui, &v["uid"]));
+    }
+    // Avoid duplicating the back button once controls::Stage::header owns the live stage chrome.
+    if back {
         let row = crate::components::video_row(ui, [x, y, w, h]);
         crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
+    }
+}
+pub(crate) fn room_chat(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    [side, top, info_w, height]: [f32; 4],
+    online: bool,
+) {
+    let p = ui.p;
+    let v = &page.extra["room"];
+    let safe = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
+    let viewport = (height - safe).max(0.);
+    if !v.is_object() {
         if ui.loading {
-            let mut content_h = 0.;
             ui.scroll("live.info", side, top, info_w, viewport, |ui| {
                 let b = Area {
                     x: 16.,
@@ -4292,50 +4284,19 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 cb.inset(1., 46.).fill(ui, 1., 0., p.line);
                 skeleton_lines(ui, cb.inset(17., 64.), 4);
                 cb.inset(13., chat_h - 54.).fill(ui, 42., 21., p.soft);
-                content_h = 32. + chat_top + chat_h + 16.;
+                let content_h = 32. + chat_top + chat_h + 16.;
                 content_h
             });
-            return top - a.y + content_h;
+            return;
         }
         let b = Area {
             x: side + 16.,
             y: top + 16.,
             w: (info_w - 32.).max(1.),
         };
-        return top + initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b));
+        initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b));
+        return;
     }
-    stage.fill(ui, h, r, Color::BLACK);
-    let online = n(&v["liveStatus"]) == 1;
-    let has_stage = online && ui.route.params["playerUi"]["danmakuEnabled"].is_boolean();
-    if online {
-        if let Some(Block::Hero(card)) = page.blocks.iter().find(|b| matches!(b, Block::Hero(_))) {
-            with_image_background(ui, Color::TRANSPARENT, |ui| ui.cover(card, x, y, w, h, r));
-            stage.hit(ui, h, card.action.clone());
-        }
-    } else {
-        stage.fill(ui, h, r, Color::from_argb(230, 14, 15, 18));
-        let gap = if ui.w <= 480. { 10. } else { 14.4 };
-        let off = (h - 24. - gap - 38.) / 2.;
-        stage
-            .down(off)
-            .center(ui, "当前主播未开播", 24., 16., true, white);
-        let row = stage.limit(210.).down(off + 24. + gap);
-        let retry = row.at(0., 0., 88.);
-        retry.fill(ui, 38., 19., Color::from_rgb(237, 238, 240));
-        retry.center(ui, "刷新状态", 38., 13., true, Color::from_rgb(14, 15, 18));
-        retry.hit(ui, 38., Action::Refresh);
-        let link = row.at(98., 0., 112.);
-        link.fill(ui, 38., 19., Color::WHITE.with_a(20));
-        link.edge(ui, 38., 19., Color::WHITE.with_a(41));
-        link.center(ui, "前往主播空间", 38., 13., false, white);
-        link.hit(ui, 38., user_link(ui, &v["uid"]));
-    }
-    // Avoid duplicating the back button once controls::Stage::header owns the live stage chrome.
-    if !has_stage {
-        let row = crate::components::video_row(ui, [x, y, w, h]);
-        crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
-    }
-    let mut content_h = 0.;
     ui.scroll("live.info", side, top, info_w, viewport, |ui| {
         let b = Area {
             x: 16.,
@@ -4343,10 +4304,9 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             w: info_w - 32.,
         };
         let info = live_info(ui, page, b, v);
-        content_h = 32. + info + chat(ui, page, b.down(info + 16.), online) + 16.;
+        let content_h = 32. + info + chat(ui, page, b.down(info + 16.), online) + 16.;
         content_h
     });
-    top - a.y + content_h
 }
 
 // Dynamic / Article detail metadata. Merge route seed fields with loaded detail.
@@ -4808,134 +4768,109 @@ fn page_top_bar(
 /// comment rail on wide viewports; warm-grey body + continuous white comment
 /// section + pinned bottom composer on narrow viewports) and standalone
 /// comments fallback page.
-pub fn render_full_page(
+pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
+    if !matches!(
+        ui.route.name,
+        "live" | "following" | "space" | "groups" | "dynamic" | "article"
+    ) {
+        return Value::Null;
+    }
+    let room = &page.extra["room"];
+    let msg = s(&page.extra["commentsError"]);
+    json!({"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
+   "prompt":ui.route.name=="following"&&buttons(page).any(|b|matches!(&b.action,Action::Go(r) if r.name=="login")),
+   "hasRoom":room.is_object(),"online":n(&room["liveStatus"])==1,
+   "controls":ui.route.params["playerUi"]["danmakuEnabled"].is_boolean(),
+   "title":matches!(ui.route.name,"dynamic"|"article")&&!s(&article_info(page,ui.route)["title"]).is_empty(),
+   "thread":ui.discussion.is_some_and(|v|v.thread.is_some()),
+   "closed":msg.contains("关闭评论区")||msg.contains("评论区已不存在"),
+   "mid":n(&ui.route.params["mid"])>0,"tag":ui.route.params["tagId"].is_i64()||ui.route.params["tagId"].as_i64().is_some()})
+}
+
+pub(crate) fn discussion_bar(
     ui: &mut Ui<'_>,
     page: &Page,
-    x: f32,
-    _y: f32,
-    w: f32,
-    h: f32,
+    [x, top, w, _]: [f32; 4],
+    title: &str,
+    menu: bool,
+) {
+    let more = menu.then(|| dynamic_more_menu(ui, &article_info(page, ui.route)));
+    page_top_bar(ui, x, w, top, title, ui.p.bg, more);
+}
+
+pub(crate) fn article_body(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    [x, _, main_w, h]: [f32; 4],
+    offset: f32,
+    edge: f32,
+    max_width: f32,
+    effective_bottom: f32,
+) {
+    ui.rect(x, 0., main_w, h, 0., ui.p.bg);
+    ui.scroll("dynamic-body", x, 0., main_w, h, |ui| {
+        let content_w = (main_w - 2. * edge).min(max_width).max(1.);
+        let content_x = (main_w - content_w) * 0.5;
+        let body_a = Area {
+            x: content_x,
+            y: offset,
+            w: content_w,
+        };
+        let body_h = if let Some(err_h) = initial_error(ui, page, body_a) {
+            err_h
+        } else {
+            article(ui, page, body_a)
+        };
+        offset + body_h + effective_bottom + 32.
+    });
+}
+pub(crate) fn comment_rail(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    [x, top, w, h]: [f32; 4],
+    side: bool,
+    pad: f32,
     bottom: f32,
 ) {
-    if w <= 0. || h <= 0. {
-        return;
-    }
-    let safe_top = ui.settings["safeAreaInsetTop"]
-        .as_f64()
-        .unwrap_or_default()
-        .max(0.) as f32;
-    let safe_bottom = ui.settings["safeAreaInsetBottom"]
-        .as_f64()
-        .unwrap_or_default()
-        .max(0.) as f32;
-    let effective_bottom = bottom.max(safe_bottom);
     let p = ui.p;
-    if ui.route.name == "comments" {
-        ui.rect(x, 0., w, h, 0., p.bg);
-        let top_h = safe_top + 52.;
-        let panel_w = w.min(780.);
-        let panel_x = x + (w - panel_w) * 0.5;
-        let pad = if w <= crate::chrome::NARROW { 16. } else { 24. };
-        crate::watch::render_discussion_rail(
-            ui,
-            page,
-            panel_x,
-            top_h,
-            panel_w,
-            (h - top_h).max(1.),
-            pad,
-            effective_bottom,
-            "comments-list",
-        );
-        page_top_bar(ui, x, w, safe_top, "评论", p.bg, None);
-        return;
-    }
-
-    let info = article_info(page, ui.route);
-    let wide = ui.w > crate::chrome::NARROW;
-    let title = if !s(&info["title"]).is_empty() {
-        "专栏图文"
+    if side {
+        ui.rect(x - 0.75, 0., 0.75, ui.h, 0., p.line);
+        ui.rect(x, 0., w, top, 0., p.surface);
     } else {
-        "动态详情"
-    };
-    let more = Some(dynamic_more_menu(ui, &info));
-
-    if wide {
-        let rail = crate::chrome::rail_width(ui.w);
-        let main_w = (w - rail).max(1.);
-        let edge = crate::chrome::edge(ui.w);
-        let rail_pad = if ui.w < 1280. { 20. } else { 24. };
-        ui.rect(x, 0., main_w, h, 0., p.bg);
-        let top_h = safe_top + 52.;
-        ui.scroll("dynamic-body", x, 0., main_w, h, |ui| {
-            let content_w = (main_w - 2. * edge).min(720.).max(1.);
-            let content_x = (main_w - content_w) * 0.5;
-            let body_a = Area {
-                x: content_x,
-                y: top_h + 12.,
-                w: content_w,
-            };
-            let body_h = if let Some(err_h) = initial_error(ui, page, body_a) {
-                err_h
-            } else {
-                article(ui, page, body_a)
-            };
-            top_h + 12. + body_h + effective_bottom + 32.
-        });
-        page_top_bar(ui, x, main_w, safe_top, title, p.bg, more);
-        ui.rect(x + main_w - 0.75, 0., 0.75, h, 0., p.line);
-        ui.rect(x + main_w, 0., rail, safe_top, 0., p.surface);
-        crate::watch::render_discussion_rail(
-            ui,
-            page,
-            x + main_w,
-            safe_top,
-            rail,
-            (h - safe_top).max(1.),
-            rail_pad,
-            effective_bottom,
-            "dynamic-side-comments",
-        );
-        if safe_top > 0. {
-            let fade = safe_top.min(6.);
-            crate::chrome::fade_mask(
-                ui,
-                x + main_w,
-                0.,
-                rail,
-                (safe_top - fade).max(0.),
-                fade,
-                p.surface,
-            );
-            ui.hit(x + main_w, 0., rail, safe_top, Action::None);
-        }
-        return;
+        ui.rect(x, 0., w, ui.h, 0., p.bg);
     }
-
-    // Narrow / Phone layout: fixed top bar + warm-grey body flowing into
-    // continuous white comment section + pinned bottom composer bar.
-    let top_h = safe_top + 52.;
-    let pad = 16.;
-    ui.rect(x, 0., w, h, 0., p.bg);
-    if ui.discussion.is_some_and(|v| v.thread.is_some()) {
-        crate::watch::render_discussion_thread(
-            ui,
-            page,
-            x,
-            top_h,
-            w,
-            (h - top_h).max(1.),
-            pad,
-            effective_bottom,
-        );
-        page_top_bar(ui, x, w, safe_top, title, p.bg, more);
-        return;
+    crate::watch::render_discussion_rail(
+        ui,
+        page,
+        x,
+        top,
+        w,
+        h,
+        pad,
+        bottom,
+        if side {
+            "dynamic-side-comments"
+        } else {
+            "comments-list"
+        },
+    );
+    if side && top > 0. {
+        let fade = top.min(6.);
+        crate::chrome::fade_mask(ui, x, 0., w, (top - fade).max(0.), fade, p.surface);
+        ui.hit(x, 0., w, top, Action::None);
     }
-    let closed = s(&page.extra["commentsError"]).contains("关闭评论区")
-        || s(&page.extra["commentsError"]).contains("评论区已不存在");
-    let room = (h - top_h - effective_bottom).max(1.);
-    let compose = !closed && room > 168.;
-    let foot = if compose { 64. } else { 0. };
+}
+
+pub(crate) fn mobile_flow(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    [x, top_h, w, room]: [f32; 4],
+    pad: f32,
+    foot: f32,
+    effective_bottom: f32,
+) {
+    let p = ui.p;
+    ui.rect(x, 0., w, ui.h, 0., p.bg);
     let scroll_h = (room - foot).max(1.);
     // Behind the scroll lane: continuous white surface so comments of any height
     // rest cleanly on p.surface with zero paint-order overlap.
@@ -4983,14 +4918,8 @@ pub fn render_full_page(
         let comments_h = crate::watch::render_discussion_inline(ui, page, 0., sheet_y + 1., w, pad);
         (sheet_y + 1. + comments_h).max(scroll_h)
     });
-    if compose {
-        let cy = top_h + room - foot;
-        crate::watch::render_discussion_composer(ui, page, x, cy, w, pad, effective_bottom);
-    }
-    page_top_bar(ui, x, w, safe_top, title, p.bg, more);
 }
-
-fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
+pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
     use crate::components::glass_icon_button;
     let h = (ui.h - a.y).max(0.);
     let ink = Color::from_rgb(242, 243, 245);
@@ -5247,20 +5176,30 @@ fn groups_create_action() -> Action {
     )
 }
 
-fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+#[derive(serde::Deserialize, Debug, Copy, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GroupMode {
+    Members,
+    Groups,
+    Assign,
+}
+pub(crate) fn group_list(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    mode: GroupMode,
+    width: f32,
+) -> f32 {
     let Some(plan) = controls(ui) else { return 0. };
     let p = ui.p;
     let coarse = touch(ui);
-    let a = a.limit(760.);
+    let a = a.limit(width);
     let params = &ui.route.params;
     let mid = n(&params["mid"]);
-    let tag_id = params["tagId"].as_i64();
     let bh = if coarse { 44. } else { 38. };
     let mut h = 0.;
-    h += error_blocks(ui, page, a.down(h));
     let tags = list(&page.extra["groups"]);
-
-    if mid != 0 {
+    if mode == GroupMode::Assign {
         let name = fallback(s(&params["name"]), s(&page.extra["name"]));
         let heading = if name.is_empty() {
             "设置分组".to_owned()
@@ -5346,8 +5285,11 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 1.,
                 true,
             );
-            card.down(top)
-                .hit(ui, row_h, local(json!({"selectedTagIds":toggled})));
+            card.down(top).hit(
+                ui,
+                row_h,
+                local(json!({"kind":"tagSelection","ids":toggled})),
+            );
         }
         h += card_h + 16.;
         let create_w = (inline_width(ui, "新建分组", 13., false) + 32.).max(92.);
@@ -5374,7 +5316,7 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 "取消",
                 bh,
                 false,
-                local(json!({"selectedTagIds":null})),
+                local(json!({"kind":"tagSelection","ids":null})),
             );
         } else {
             a.at(cursor, h, 84.)
@@ -5383,7 +5325,7 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         return h + bh + 20.;
     }
 
-    if let Some(_id) = tag_id {
+    if mode == GroupMode::Members {
         let group = &page.extra["group"];
         let members = list(&page.extra["items"]);
         let title = if group.is_object() {
@@ -5649,51 +5591,28 @@ pub(crate) fn drawer_content(ui: &mut Ui<'_>, page: &Page) {
     };
     drawer(ui, page, a, ui.h, false);
 }
-/// Place the requested page in its parent scroll frame. Article, relation and
-/// comment drawers also accept a full-screen parent at (0, 0) for overlays.
-pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    if w <= 0. {
-        return 0.;
-    }
-    let a = Area { x, y, w };
-    if ui.route.name == "image" {
-        return lightbox(ui, a);
-    }
-    if is_drawer(ui.route) {
-        if x == 0. && y == 0. && (w - ui.w).abs() < 0.5 {
-            return drawer(ui, page, a, ui.h, true);
-        }
-        let (top, bottom) = crate::chrome::metrics(ui.w, ui.h, ui.route, ui.settings);
-        let viewport = (ui.h - top - bottom).max(0.);
-        return drawer(
-            ui,
-            page,
-            Area {
-                x: 0.,
-                y: 0.,
-                w: ui.w,
-            },
-            viewport,
-            true,
-        ) - y;
-    }
-    match ui.route.name {
-        "following" => following(ui, page, a),
-        "space" => space(ui, page, a),
-        "collection" => collection(ui, page, a),
-        "groups" => groups_page(ui, page, a),
-        "live" if n(&ui.route.params["roomId"]) > 0 || page.extra["room"].is_object() => {
-            live_room(ui, page, a)
-        }
-        "live" => live(ui, page, a),
-        _ => {
-            let mut h = 0.;
-            for block in &page.blocks {
-                h += ui.block(block, x, y + h, w);
-            }
-            h
-        }
-    }
+pub(crate) fn relation_sheet(ui: &mut Ui<'_>, page: &Page) {
+    drawer(
+        ui,
+        page,
+        Area {
+            x: 0.,
+            y: 0.,
+            w: ui.w,
+        },
+        ui.h,
+        true,
+    );
+}
+pub(crate) fn gallery(ui: &mut Ui<'_>) {
+    lightbox(
+        ui,
+        Area {
+            x: 0.,
+            y: 0.,
+            w: ui.w,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -5701,7 +5620,7 @@ mod tests {
     use super::*;
 
     fn apply_image_action(route: &mut Route, action: Action) {
-        let Action::Run("ui.params", updates) = action else {
+        let Action::Run("ui.control", updates) = action else {
             panic!("expected a local gallery update")
         };
         route.params = patch(&route.params, updates);

@@ -59,28 +59,54 @@ pub(crate) fn profile(ui: &mut Ui<'_>, style: &Profile, x: f32, top: f32, w: f32
     ui.hit(x, top, w, d, Action::Go(route));
     d
 }
-pub(crate) fn shortcuts(ui: &mut Ui<'_>, items: &[Link; 4], x: f32, top: f32, w: f32) -> f32 {
-    let p = ui.p;
-    ui.rect(x, top, w, 96., 20., p.surface);
-    let shortcuts = crate::components::row(skia_safe::Rect::from_xywh(x, top, w, 96.), [None; 4]);
-    for (slot, item) in shortcuts.into_iter().zip(items) {
-        let key = item.dest.0;
-        let label = &item.label;
-        let cell = slot.width();
-        ui.icon(key, slot.center_x() - 13., top + 22., 26., p.ink);
-        ui.center(
-            label,
-            slot.left,
-            top + 50.,
-            cell,
-            30.,
-            if cell < 65. { 12. } else { 14. },
-            false,
-            p.ink,
-        );
-        ui.hit(slot.left, slot.top, cell, 96., go(key));
+/// The page owns cell bounds, accessibility text, order and target routes.
+/// The host only paints its vector glyphs and registers the scoped hits.
+pub(crate) fn bind_navigation(
+    ui: &mut Ui<'_>,
+    plan: &crate::bindings::view::Mounted,
+    kind: &str,
+    items: &[Link],
+    x: f32,
+    top: f32,
+    w: f32,
+) {
+    let Some(&slot) = plan.positions.get(kind) else {
+        return;
+    };
+    if let Err(e) = ui
+        .engine
+        .set_slot(slot, skia_safe::Matrix::translate((x, top)))
+    {
+        ui.scene.error = Some(e.into());
+        return;
     }
-    96.
+    let inline = kind == "shortcuts";
+    let width = if inline { w / items.len() as f32 } else { w };
+    for (i, item) in items.iter().enumerate() {
+        let name = item.dest.0;
+        let key = format!("{kind}.{name}");
+        let (Some(&hit), Some(&icons)) = (
+            plan.outlets.get(&key),
+            plan.outlets.get(&format!("{key}.icons")),
+        ) else {
+            ui.scene.error = Some(anyhow::anyhow!("missing navigation control"));
+            return;
+        };
+        ui.static_widget(icons, serde_json::json!([width, ui.p.dark, name]), |ui| {
+            if inline {
+                ui.icon(name, width / 2. - 13., 22., 26., ui.p.ink);
+            } else {
+                ui.icon(name, 18., 19., 22., ui.p.ink);
+                ui.icon("chevron", width - 36., 21., 18., ui.p.muted);
+                if i + 1 < items.len() {
+                    ui.rect(54., 60., width - 70., 1., 0., ui.p.line);
+                }
+            }
+            0.
+        });
+        ui.scene.actions.insert(hit, go(name));
+        ui.scene.order.push(hit);
+    }
 }
 pub(crate) fn recent(
     ui: &mut Ui<'_>,
@@ -164,52 +190,6 @@ pub(crate) fn recent(
     });
     top + ch + 54. - y
 }
-pub(crate) fn links(ui: &mut Ui<'_>, items: &[Link], x: f32, y: f32, w: f32) -> f32 {
-    let p = ui.p;
-    let mut top = y;
-    ui.rect(x, top, w, items.len() as f32 * 60., 20., p.surface);
-    for (i, item) in items.iter().enumerate() {
-        let key = item.dest.0;
-        let label = &item.label;
-        let [_, icon_r, _, label_r, _, arrow_r, _] = crate::components::row(
-            skia_safe::Rect::from_xywh(x, top, w, 60.),
-            [
-                Some(18.),
-                Some(22.),
-                Some(14.),
-                None,
-                Some(12.),
-                Some(18.),
-                Some(18.),
-            ],
-        );
-        ui.icon(key, icon_r.left, icon_r.center_y() - 11., 22., p.ink);
-        ui.text(
-            label,
-            label_r.left,
-            top + 18.,
-            label_r.width(),
-            16.,
-            false,
-            p.ink,
-            1,
-        );
-        ui.icon(
-            "chevron",
-            arrow_r.left,
-            arrow_r.center_y() - 9.,
-            18.,
-            p.muted,
-        );
-        ui.hit(x, top, w, 60., go(key));
-        top += 60.;
-        if i + 1 < items.len() {
-            ui.rect(x + 54., top, w - 70., 1., 0., p.line)
-        }
-    }
-    top - y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,11 +260,11 @@ mod tests {
                     y += match row {
                         Row::Profile(ref style) => profile(&mut ui, style, 16., y, w - 32.),
                         Row::Gap { height } => height,
-                        Row::Shortcuts { ref items } => shortcuts(&mut ui, items, 16., y, w - 32.),
+                        Row::Shortcuts { height, .. } => height,
                         Row::Recent { pending, columns } => {
                             recent(&mut ui, page, 16., y, w - 32., pending, columns)
                         }
-                        Row::Links { ref items } => links(&mut ui, items, 16., y, w - 32.),
+                        Row::Links { height, .. } => height,
                         _ => panic!("unexpected account component"),
                     }
                 }

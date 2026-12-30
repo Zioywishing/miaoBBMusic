@@ -585,7 +585,8 @@ fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
 fn cover_from_a_related_video_uses_its_own_radius_and_press_transform() {
     let mut b = inline_video_bench();
     b.resize(1138., 711., 1.);
-    b.app.patch_fields(json!({"watchSide":"related"}));
+    b.app
+        .page_intent(router::PageIntent::WatchTab { tab: "related" });
     b.app.screen.edit().extra = json!({
         "detail":{"bvid":"BV1INLINE"},
         "supplemented":true,
@@ -776,7 +777,7 @@ fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
     let edit = Action::Input {
         label: "场景".into(),
         initial: "".into(),
-        submit: Box::new(Action::Run("ui.params", json!({"draft":"$input"}))),
+        submit: Box::new(Action::Run("test.capture", json!({"draft":"$input"}))),
     };
     b.app.dispatch(
         &mut b.engine,
@@ -1291,7 +1292,7 @@ fn menu_dpad_navigation_skips_the_scrim_and_wraps() {
     b.resize(390., 844., 1.);
     b.app.set_reduced_motion(true);
     b.settled();
-    let option = |v| Button::new("选项", Action::Run("ui.params", json!({"picked":v})));
+    let option = |v| Button::new("选项", Action::Run("test.capture", json!({"picked":v})));
     b.app.dispatch(
         &mut b.engine,
         Action::Menu(vec![option(1), option(2), option(3)]),
@@ -1764,6 +1765,7 @@ fn watch_tabs_share_collapse_and_keep_the_long_list_behind_a_short_one() {
     b.settled();
     b.app.cancel_requests();
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1test"})));
+    assert!(b.app.page_event("select", false));
     b.app.screen.stale = false;
     b.app
         .screen
@@ -2719,7 +2721,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
         &mut b.engine,
         Action::Confirm(
             "确认操作？".into(),
-            Box::new(Action::Run("ui.params", json!({"confirmed": true}))),
+            Box::new(Action::Run("test.capture", json!({"confirmed": true}))),
         ),
     );
     b.draw();
@@ -2740,7 +2742,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
         Action::Input {
             label: "重命名".into(),
             initial: "旧名".into(),
-            submit: Box::new(Action::Run("ui.params", json!({"renamed": "$input"}))),
+            submit: Box::new(Action::Run("test.capture", json!({"renamed": "$input"}))),
         },
     );
     b.draw();
@@ -2760,13 +2762,13 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
         &mut b.engine,
         Action::Menu(vec![Button::new(
             "标记",
-            Action::Run("ui.params", json!({"picked": 9})),
+            Action::Run("test.capture", json!({"picked": 9})),
         )]),
     );
     b.draw();
     b.app.dispatch(
         &mut b.engine,
-        Action::Run("ui.params", json!({"picked": 9})),
+        Action::Run("test.capture", json!({"picked": 9})),
     );
     assert_eq!(b.app.screen.projection().params["picked"], 9);
     assert!(b.app.modal.is_none());
@@ -3578,6 +3580,7 @@ fn inline_video_bench() -> Bench {
     b.settled();
 
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1INLINE"})));
+    assert!(b.app.page_event("select", false));
     b.app.screen.stale = false;
     std::rc::Rc::make_mut(&mut b.app.screen.page)
         .blocks
@@ -4932,7 +4935,9 @@ fn account_switch_discards_private_projections_and_rejects_same_page_aba() {
         .unwrap();
     app.start_read().unwrap();
     let first = app.session_read.clone();
-    app.patch_fields(json!({"filter":"alice"}));
+    app.select_route(Route::new("favorites", json!({"tab":"local"})));
+    assert!(app.activate_control(json!({"kind":"localQuery","value":"alice"})));
+    assert_eq!(app.screen.param("localQuery"), "alice");
     app.screen.edit().extra = json!({"private":"alice"});
     app.notify("old");
     let switched = app
@@ -4995,4 +5000,46 @@ fn failed_mini_preference_keeps_playback_until_a_successful_commit() {
     b.settled();
     assert!(!b.app.playback_policy.mini);
     assert!(!b.app.media.playing());
+}
+
+#[test]
+fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({"section":"blocklist"})),
+        false,
+    );
+    b.settled();
+    let view = b.app.scene.composition.peek().unwrap();
+    let parent = view.header.unwrap();
+    let back = view.back.unwrap();
+    let root = b.engine.children(parent).unwrap()[0];
+    let nodes = b.engine.children(root).unwrap().to_vec();
+    assert!(!nodes.is_empty());
+    let binding = b.app.scene.target(&mut b.engine, back).unwrap();
+    for value in ["first", "second", ""] {
+        b.app.run_command(
+            &mut b.engine,
+            "ui.control",
+            json!({"kind":"pattern","text":value}),
+        );
+        b.draw();
+        assert_eq!(b.app.screen.fields["draftPattern"], value);
+        assert_eq!(b.engine.children(parent).unwrap(), &[root]);
+        assert_eq!(b.engine.children(root).unwrap(), nodes.as_slice());
+        assert_eq!(b.app.scene.composition.peek().unwrap().back, Some(back));
+        assert_eq!(b.app.scene.bound(&binding), Some(&Action::Back));
+        assert_eq!(
+            b.app.scene.order.iter().filter(|&&id| id == back).count(),
+            1
+        );
+    }
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert!(b.app.scene.bound(&binding).is_none());
+    assert!(b.engine.children(root).is_err());
 }

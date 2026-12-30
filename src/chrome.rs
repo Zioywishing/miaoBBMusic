@@ -29,9 +29,6 @@ pub fn edge(w: f32) -> f32 {
         32.
     }
 }
-pub fn rail_width(w: f32) -> f32 {
-    if w >= 1280. { 416. } else { 368. }
-}
 fn inset(settings: &Value, key: &str) -> f32 {
     settings[key].as_f64().unwrap_or(0.).max(0.) as f32
 }
@@ -300,17 +297,10 @@ pub fn fade_mask(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, solid_h: f32, fade_h: 
 
 /// The scrolling lane and its fixed header are siblings on the same page
 /// layer. They share the shell's transform, opacity and outgoing capture.
-pub(crate) fn page_scaffold(
-    ui: &mut Ui<'_>,
-    content_x: f32,
-    height: f32,
-    plan: &crate::bindings::view::Composition,
-    body: impl FnOnce(&mut Ui<'_>) -> f32,
-) {
-    ui.scroll("page", 0., 0., ui.w, height, body);
+pub(crate) fn fixed_header(ui: &mut Ui<'_>, content_x: f32, plan: &crate::bindings::view::Mounted) {
     let top = inset(ui.settings, "safeAreaInsetTop");
-    let bar_h = metrics(ui.w, ui.h, ui.route, ui.settings).0;
-    if bar_h > 0. {
+    if let Some(node) = plan.back {
+        let bar_h = 52.;
         fade_mask(ui, 0., 0., ui.w, top + bar_h, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, top + bar_h, Action::None);
         let safe = crate::components::window(ui, false);
@@ -320,7 +310,15 @@ pub(crate) fn page_scaffold(
             0.,
             0.,
         );
-        bar.back(ui, ui.p.ink);
+        ui.icon(
+            "back",
+            bar.back.center_x() - 10.,
+            bar.back.center_y() - 10.,
+            20.,
+            ui.p.ink,
+        );
+        ui.scene.order.push(node);
+        ui.scene.actions.insert(node, Action::Back);
         ui.text(
             &plan.title,
             bar.title.left,

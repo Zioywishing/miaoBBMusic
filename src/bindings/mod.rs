@@ -13,6 +13,7 @@ pub(crate) mod view;
 pub(crate) mod routes {
     use anyhow::{Result, bail};
     include!(concat!(env!("OUT_DIR"), "/routes.rs"));
+    include!(concat!(env!("OUT_DIR"), "/filters.rs"));
 }
 pub(crate) use tasks::{Port, Tasks, install};
 
@@ -35,7 +36,7 @@ impl Program {
     }
 
     #[cfg(test)]
-    entry!(resume);
+    entry!(resume, composition);
 
     entry!(
         player,
@@ -49,18 +50,20 @@ impl Program {
         social_controls,
         documents,
         tile_menu,
+        login,
+        preference_page,
         preferences,
         tracks,
         downloads,
         keyboard,
         command,
-        composition,
         library,
         plugins,
         social,
         queue,
         startup,
         discovery,
+        feed,
         navigation,
         writes,
         updater,

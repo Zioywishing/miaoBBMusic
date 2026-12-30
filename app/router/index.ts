@@ -1,5 +1,7 @@
+import { addressKeys } from './pages';
 import { destination, type Destination, type PageResult } from './delivery';
-import { CurrentRoute, ScreenFields, type ViewInput, type LoadEvent } from './current';
+import { PageScopes, type ViewInput } from './scopes';
+import { CurrentRoute, type LoadEvent } from './current';
 import { changesPage, discussion, replace, routes, text, type Dest, type Route } from './routes';
 import { affected, tabKey, TabCache, type Entry } from './cache';
 
@@ -44,25 +46,30 @@ type Request =
     }
   | { op: 'invalidate'; method: string; video: string; following: boolean };
 
-export function createRouter(onRoute?: (route: Route) => void) {
+export function createRouter(onRoute?: (route: Route) => void, views = new PageScopes()) {
   const current = new CurrentRoute(onRoute);
-  const fields = new ScreenFields();
+
   const stack: Entry[] = [];
   const cache = new TabCache();
   let next = 0;
   return (e: Request) => {
     switch (e.op) {
-      case 'patchView':
+      case 'intent':
       case 'readView':
       case 'resetView':
       case 'resetViews':
-        return fields.event(e, current.version);
+        return views.event(e, current.version);
       case 'destination':
         return destination(e);
       case 'result':
         return current.result(e);
-      case 'lifecycle':
-        return current.apply(e);
+      case 'lifecycle': {
+        const result = current.apply(e);
+        if (result.current && e.step === 'cancel') views.suspend();
+        else if (result.current && e.route && (e.step === 'start' || e.step === 'select'))
+          views.enter(e.route);
+        return result;
+      }
       case 'load':
         return load(e);
       case 'refresh':
@@ -87,7 +94,7 @@ export function createRouter(onRoute?: (route: Route) => void) {
         return {};
       }
       case 'key':
-        return tabKey(e.to);
+        return tabKey(e.to, addressKeys);
       case 'put':
         return cache.put(e.key);
       case 'get':
@@ -102,6 +109,7 @@ export function createRouter(onRoute?: (route: Route) => void) {
       case 'change': {
         current.replacePart(false);
         current.commit(e.to);
+        views.prepare(e.to);
         const gallery = e.from.name === 'image' || e.to.name === 'image';
         return {
           changed: changesPage(e.from, e.to),
@@ -118,11 +126,12 @@ export function createRouter(onRoute?: (route: Route) => void) {
           video: text(e.from.params.videoId),
         });
         const evict = stack.length > 32 ? stack.shift()?.id : null;
-        fields.save(id, evict ?? undefined);
+        views.save(id, evict ?? undefined);
         return { id, evict };
       }
       case 'clear':
-        fields.clear();
+        current.apply({ op: 'lifecycle', step: 'cancel' });
+        views.clear();
         cache.expire(['*']);
         stack.length = 0;
         return null;
@@ -135,7 +144,7 @@ export function createRouter(onRoute?: (route: Route) => void) {
         if (e.thread && !e.image) return { action: 'thread' };
         if (!stack.length) return { action: 'host' };
         const target = stack.pop()!;
-        fields.restore(target.id);
+        views.restore(target.id);
         return { action: 'pop', id: target.id };
       case 'invalidate': {
         const rule = affected(e.method, e.video, e.following);
@@ -144,6 +153,8 @@ export function createRouter(onRoute?: (route: Route) => void) {
           stale: stack.filter(rule.stale).map((v) => v.id),
         };
       }
+      default:
+        return null;
     }
   };
 }

@@ -1,0 +1,273 @@
+import type { NodeHandle } from '@lim/ui-core';
+import type { Scope, Accessor, LimChild } from '@lim/signals-runtime';
+export interface WidgetTree {
+  dark: Accessor<boolean>;
+  handle: (key: string) => { onMountNode: (n: NodeHandle) => void; onUnmountNode: () => void };
+  position: (scope: Scope, key: string, handle: unknown) => void;
+
+  scope: Scope;
+  state: Accessor<PageInput>;
+  items: Accessor<readonly { key: string; kind: string; row: Row }[]>;
+  widget: (key: string) => LimChild;
+  named: (kind: string) => LimChild;
+  group: (...children: LimChild[]) => LimChild;
+  outlet: (key: string) => LimChild;
+  lane: (key: string, geometry: Accessor<Box>, children: LimChild) => LimChild;
+}
+export type PageTemplate = (tree: WidgetTree) => LimChild;
+export const template = Symbol('pageTemplate');
+export type LoginForm = {
+  signed: boolean;
+  poll: boolean;
+  requesting: boolean;
+  busy: boolean;
+  label: string;
+  later: string;
+  dest: string;
+  links: { dest: string; label: string; tab?: string }[];
+};
+export type LoginInput = {
+  type: 'login';
+  status: string;
+  sessionExpired: boolean;
+  authenticated: boolean;
+  hasQr: boolean;
+  pending: boolean;
+  loading: boolean;
+};
+export type ShelfKey = 'history.top' | 'favorites.pick' | 'favorites.top';
+export type Tab = {
+  id: string;
+  label: string;
+  source: string;
+  active: boolean;
+  target: 'history' | 'favorites' | 'later';
+  tab?: string | undefined;
+};
+export type List =
+  | { kind: 'libraryTabs'; key: ShelfKey; entries: Tab[]; font: number }
+  | { kind: 'folderPicker'; cloud: boolean }
+  | { kind: 'cloudFolders'; external: boolean }
+  | { kind: 'subscriptions'; timeline: boolean }
+  | { kind: 'localFolders' | 'watchLater' | 'history' | 'downloads' | 'messageGate' };
+export type ShelfRow = {
+  kind: 'shelf';
+  widget: List;
+  maxWidth?: number;
+  motion?: ShelfKey | undefined;
+  gate: boolean;
+  draft: boolean;
+};
+export type DiscussionPart =
+  | { kind: 'discussionBar'; box: Box; title: string; menu: boolean }
+  | { kind: 'articleBody'; box: Box; offset: number; edge: number; maxWidth: number }
+  | { kind: 'discussionRail'; box: Box; pad: number; side: boolean }
+  | { kind: 'mobileThread'; box: Box; pad: number }
+  | { kind: 'mobileFlow'; box: Box; pad: number; footer: number }
+  | { kind: 'replyBar'; box: Box; pad: number };
+export type Box = readonly [x: number, y: number, width: number, height: number];
+export type ReadingPart = {
+  name: 'information' | 'comments' | 'episodes' | 'subtitles' | 'related' | 'tabs';
+  gap: number;
+};
+export type PlayerPart =
+  | { kind: 'videoAnchor'; box: Box; safe: boolean; back: boolean }
+  | { kind: 'videoError' }
+  | {
+      kind: 'reading';
+      box: Box;
+      viewport: Box;
+      side: boolean;
+      pad: number;
+      inset: number;
+      parts: ReadingPart[];
+      surface: boolean;
+    }
+  | { kind: 'videoReply'; box: Box; pad: number; skeleton: boolean }
+  | { kind: 'videoThread'; box: Box; pad: number; bottom: number }
+  | {
+      kind: 'roomStage';
+      box: Box;
+      online: boolean;
+      back: boolean;
+      safe: boolean;
+      offline: string;
+      refresh: string;
+      author: string;
+    }
+  | { kind: 'roomChat'; box: Box; online: boolean };
+export type SearchFacts = {
+  filters?: Readonly<Record<string, string | number | boolean>>;
+  results: boolean;
+  literal: boolean;
+  link: boolean;
+  preview: boolean;
+  short: boolean;
+  editing: boolean;
+  draft: boolean;
+  matches: boolean;
+  history: boolean;
+  historyEnabled?: boolean;
+  hot: boolean;
+  suggest: boolean;
+  pending: boolean;
+};
+export type Group =
+  | { type: 'controls'; keys: string[] }
+  | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
+import type { Dest } from '../router/routes';
+export interface PageInput {
+  forceDark?: boolean;
+  w: number;
+  h: number;
+  dpr: number;
+  top: number;
+  bottom: number;
+  mini: number;
+  safeLeft?: number;
+  safeRight?: number;
+  preferenceValues?: Readonly<Record<string, unknown>> | undefined;
+  reading?:
+    | { active: string; loaded: boolean; tabs: boolean; thread: boolean; compose: boolean }
+    | undefined;
+  searchOpen?: boolean | undefined;
+  route: string;
+  snapshot?: Snapshot;
+  params: Record<string, unknown> | null;
+  settings: { themeMode?: string; followSystem?: boolean } | null;
+  systemDark: boolean;
+  fullscreen: boolean;
+  reduced: boolean;
+  loading: boolean;
+  coarse?: boolean;
+}
+export interface Snapshot {
+  account?: {
+    status: string;
+    name: string;
+    uid: string;
+    rules: number | null;
+    cache: string | null;
+  };
+
+  pluginId?: boolean;
+  login?: Pick<LoginInput, 'status' | 'sessionExpired' | 'pending' | 'hasQr'>;
+  attached?: boolean;
+  bar?: boolean;
+  frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
+  stage?: { bottom?: number; hero: boolean; detail: boolean; blocks: number };
+  community?: {
+    upStrip: boolean;
+    known: boolean;
+    prompt: boolean;
+    hasRoom: boolean;
+    online: boolean;
+    controls: boolean;
+    title: boolean;
+    thread: boolean;
+    closed: boolean;
+    mid: boolean;
+    tag: boolean;
+  };
+  library?: {
+    folderId: string;
+    organize: boolean;
+    grid: boolean;
+    missing: boolean;
+    login: boolean;
+  };
+  search?: SearchFacts;
+  empty: boolean;
+  hasGrid: boolean;
+  next: boolean;
+  pending: boolean;
+  authenticated: boolean;
+  userId: string;
+}
+export type Link = { dest: Dest; label: string };
+export type Row =
+  | { kind: 'profile'; guest: boolean; title: string; caption: string; height: number; mid: string }
+  | { kind: 'shortcuts' | 'links'; items: Link[]; height: number; rowHeight: number }
+  | { kind: 'recent'; pending: boolean; columns: number }
+  | { kind: 'gap'; height: number }
+  | {
+      kind: 'tiles';
+      ranked: boolean;
+      gap: number;
+      content: 'grid' | 'pending' | 'empty' | 'next';
+      sentinel: boolean;
+      end: boolean;
+      emptyHeight: number;
+    }
+  | { kind: 'search'; widget: SearchWidget }
+  | {
+      kind:
+        | 'settingsAccount'
+        | 'settingsLinks'
+        | 'appearanceChooser'
+        | 'keyboardHelp'
+        | 'diagnostics'
+        | 'blocklist';
+    }
+  | { kind: 'settingControls'; keys: string[] }
+  | ShelfRow
+  | PlayerPart
+  | DiscussionPart
+  | { kind: 'groupList'; mode: 'members' | 'assign' | 'groups'; width: number }
+  | { kind: 'loginQr'; form: LoginForm & { title: string; hint: string; width: number } }
+  | { kind: 'signedAccount'; links: LoginForm['links'] }
+  | { kind: 'extensions' | 'extensionPanel'; width: number }
+  | { kind: 'tileGrid' }
+  | { kind: 'feedEnd'; label: string }
+  | {
+      kind:
+        | 'inbox'
+        | 'activity'
+        | 'blocks'
+        | 'profileHeader'
+        | 'profileFeed'
+        | 'collectionVideos'
+        | 'relations'
+        | 'feedGate'
+        | 'liveTabs'
+        | 'liveRooms'
+        | 'liveAreas'
+        | 'liveGate'
+        | 'errors'
+        | 'lightbox';
+    };
+export type SearchWidget =
+  | {
+      kind: 'searchBar';
+      idle: boolean;
+      height: number;
+      maxWidth: number;
+      leading: number;
+      trailing: number;
+      spacing: number;
+      icon: string;
+    }
+  | { kind: 'searchTabs'; before: number; after: number }
+  | { kind: 'searchSuggestions'; offset: number; minimum: number; maximum: number; margin: number }
+  | {
+      kind: 'searchHistory';
+      heading: string;
+      clear: string;
+      spacing: number;
+      limit: number;
+      clearAction: string;
+      removeAction: string;
+    }
+  | { kind: 'trending'; heading: string; spacing: number; columns: number }
+  | { kind: 'direct'; link: boolean; spacing: number }
+  | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkRows' };
+export type Plan = {
+  [template]?: PageTemplate;
+  surface: 'scroll' | 'stage' | 'stream' | 'discussion';
+  keyboard?: boolean;
+  pinned?: 'creators' | 'messages';
+  spacing?: number;
+  headerHeight?: number;
+  rows: Row[];
+};
+export const scroll = (...rows: Row[]): Plan => ({ surface: 'scroll', rows });

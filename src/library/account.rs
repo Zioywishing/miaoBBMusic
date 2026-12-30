@@ -75,7 +75,7 @@ async fn resolve(
     auth: &mut Value,
 ) -> Result<Value> {
     let event = session.input(command, auth, host.session_rejection().is_some(), payload);
-    let mut plan: Value = ctl.decide(event).await?;
+    let mut plan: Value = ctl.login(event).await?;
     if let Some(effect) = plan["effect"].as_str() {
         let method = match effect {
             "start" => "auth.startQrLogin",
@@ -100,7 +100,7 @@ async fn resolve(
             }
         }
         let status = result.as_ref().map(|v| s(&v["status"])).unwrap_or_default();
-        let completed:Value=ctl.decide(json!({"op":"loginResult","effect":effect,"failed":result.is_err(),"status":status})).await?;
+        let completed:Value=ctl.login(json!({"op":"loginResult","effect":effect,"failed":result.is_err(),"status":status})).await?;
         if result.is_err() && command != "load" {
             return Err(s(&completed["error"]).into());
         }

@@ -543,6 +543,7 @@ mod tests {
                 slot,
                 state,
                 horizontal: false,
+                borrowed_slot: false,
                 card_feed: true,
                 image_window: None,
             },
@@ -652,9 +653,15 @@ mod tests {
             assert_eq!(poster.unwrap().unique_id(), original);
             assert_eq!(engine.get_slot(scroll)?[1], presented);
             assert!((endpoint.top - (TOP - logical)).abs() < 0.0001);
-            let hit = scene.hit(&mut engine, 50., TOP - presented + 0.001).unwrap();
+            let hit = scene
+                .hit(&mut engine, 50., TOP - presented + 0.001)
+                .unwrap();
             assert!((hit.rect.top - (TOP - presented)).abs() < 0.0001);
-            assert!(scene.hit(&mut engine, 50., TOP - presented - 0.001).is_none());
+            assert!(
+                scene
+                    .hit(&mut engine, 50., TOP - presented - 0.001)
+                    .is_none()
+            );
             let binding = scene.images[0].preview.as_ref().unwrap();
             if expected.is_animating() {
                 assert_eq!(presented, snap(logical, DPR).unwrap());

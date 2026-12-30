@@ -143,6 +143,7 @@ pub struct Lane {
     /// Image range and vertical preload margin for a grid or icon strip.
     pub image_window: Option<(std::ops::Range<usize>, f32)>,
     pub slot: Slot<[f32; 2]>,
+    pub borrowed_slot: bool,
 }
 
 /// Static silhouette shared by the page mask and the GPU snapshot. Page
@@ -258,6 +259,15 @@ fn cover_matrix(scale: f32, w: f32, h: f32) -> sk::Matrix {
     m
 }
 
+// A static widget owns text, shapes and hit bindings. Slot-backed images,
+// scroll controllers and transient menus have their own resource lifetimes.
+pub(crate) struct StaticWidget {
+    pub inputs: serde_json::Value,
+    pub roots: Vec<NodeId>,
+    pub actions: HashMap<NodeId, Action>,
+    pub order: Vec<NodeId>,
+    pub height: f32,
+}
 pub struct Scene {
     pub viewport: ViewportId,
     pub tab_line: crate::tabs::RouteLine,
@@ -280,10 +290,10 @@ pub struct Scene {
     pub search_chrome_shift: Slot<sk::Matrix>,
     pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
-    pub(crate) search_controls: crate::search_ui::ControlCache,
+
     pub(crate) feed_controls: crate::tiles::FeedCache,
-    pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Composition>,
-    pub(crate) preferences: crate::settings_ui::Projections,
+    pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
+
     pub mini_shift: Slot<sk::Matrix>,
     pub switches: crate::components::SwitchBank,
     pub disclosures: crate::components::DisclosureBank,
@@ -328,6 +338,7 @@ pub struct Scene {
     pub show_field: bool,
     pub script: Script,
     pub root: NodeId,
+    pub(crate) static_widgets: HashMap<NodeId, StaticWidget>,
     pub layers: HashMap<NodeId, Vec<NodeId>>,
     pub view_generation: u64,
     pub actions: HashMap<NodeId, Action>,
@@ -458,10 +469,10 @@ impl Scene {
             search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_alpha: engine.create_slot(1.),
             search_rect: None,
-            search_controls: Default::default(),
+
             feed_controls: Default::default(),
             composition: Default::default(),
-            preferences: Default::default(),
+
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             switches: Default::default(),
             disclosures: Default::default(),
@@ -502,6 +513,7 @@ impl Scene {
             root,
             script: Script::new_at(clock_origin)?,
             fonts,
+            static_widgets: HashMap::new(),
             layers: HashMap::new(),
             images: vec![],
             cover_slots: vec![],
@@ -912,14 +924,40 @@ impl Scene {
 
     pub fn clear_text(&mut self) {
         self.composition = Default::default();
-        self.preferences = Default::default();
+
         self.tile_labels.clear();
         self.tile_captions.clear();
         self.library_text.clear();
         self.settings_text.clear();
     }
 
+    pub(crate) fn release_widget(&mut self, engine: &mut UiEngine, parent: NodeId) -> Result<()> {
+        if let Some(widget) = self.static_widgets.remove(&parent) {
+            self.router.on_nodes_removed(&widget.roots);
+            for root in widget.roots {
+                engine.remove_node(root)?;
+            }
+            for id in widget.actions.keys() {
+                self.actions.remove(id);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn release_widgets(&mut self, engine: &mut UiEngine) -> Result<()> {
+        for node in self.static_widgets.keys().copied().collect::<Vec<_>>() {
+            self.release_widget(engine, node)?;
+        }
+        Ok(())
+    }
     pub fn clear(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.release_widgets(engine)?;
+        self.begin_update(engine, self.view_generation)
+    }
+    pub(crate) fn begin_update(&mut self, engine: &mut UiEngine, generation: u64) -> Result<()> {
+        if generation != self.view_generation {
+            self.release_widgets(engine)?;
+            self.view_generation = generation;
+        }
         let _scope = lim_ui_core::profile::scope("Clear");
         self.clock.clear();
         self.tab_line.remount(engine)?;
@@ -956,10 +994,20 @@ impl Scene {
             }
         }
         for (_, l) in self.lanes.drain() {
-            engine.destroy_slot(l.slot)?;
+            if !l.borrowed_slot {
+                engine.destroy_slot(l.slot)?;
+            }
         }
         self.windows.get_mut().clear();
-        self.actions.clear();
+        if self.static_widgets.is_empty() {
+            self.actions.clear();
+        } else {
+            self.actions.retain(|id, _| {
+                self.static_widgets
+                    .values()
+                    .any(|part| part.actions.contains_key(id))
+            });
+        }
         self.context_actions.clear();
         self.order.clear();
         self.live_anchors.fill(None);

@@ -271,6 +271,9 @@ impl App {
     }
     pub(super) fn close_input_session(&mut self) {
         self.cancel_suggestions();
+        self.release_ime();
+    }
+    pub(super) fn release_ime(&mut self) {
         let _ = self.host_io.close_ime(lim_input::ImeCloseReason::AppClosed);
         self.editor.composing = false;
     }
@@ -1076,7 +1079,7 @@ impl App {
                             > 0);
                 let tile = |t: &Target| match self.scene.bound(t).unwrap_or(&Action::None) {
                     Action::Run("ui.tile" | "history.articleNotice", _) => true,
-                    Action::Run("ui.params", _) if picker => true,
+                    Action::Run("ui.favorite", _) if picker => true,
                     Action::Menu(_) => {
                         matches!(
                             self.screen.route.name,

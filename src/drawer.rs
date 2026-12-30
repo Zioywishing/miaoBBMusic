@@ -135,9 +135,9 @@ impl Choice {
             Pick::Speed => Action::Run("player.speed", json!(value.as_f64())),
             Pick::Timer => Action::Run("player.timer", value),
             Pick::TimerEnd => Action::Run("player.timerEnd", value),
-            Pick::Aspect => params(json!({"aspectRatio":value})),
-            Pick::Download => params(json!({"drawerQuality":value})),
-            Pick::Mode => params(json!({"drawerDmMode":value})),
+            Pick::Aspect => params(json!({"kind":"aspect","ratio":value})),
+            Pick::Download => params(json!({"kind":"downloadQuality","value":value})),
+            Pick::Mode => params(json!({"kind":"danmakuMode","value":value})),
             Pick::Area => Action::Run("tracks.style", json!({"key":"area","value":value})),
             Pick::None => Action::None,
         }
@@ -171,7 +171,7 @@ fn more(section: &str) -> Action {
     Action::Run("player.more", json!(section))
 }
 fn params(value: Value) -> Action {
-    Action::Run("ui.params", value)
+    Action::Run("ui.control", value)
 }
 fn run(command: &'static str) -> Action {
     Action::Run(command, Value::Null)
@@ -1515,7 +1515,7 @@ impl Drawer<'_> {
                     hit(
                         ui,
                         [end, y, size, h],
-                        params(json!({"drawerManageScenes":!manage})),
+                        params(json!({"kind":"scenes","enabled":!manage})),
                     );
                     if manage {
                         ui.icon(
@@ -1745,7 +1745,11 @@ impl Drawer<'_> {
                     15.2,
                     theme.muted,
                 );
-                hit(ui, b, params(json!({"drawerPluginOrder":!expanded})));
+                hit(
+                    ui,
+                    b,
+                    params(json!({"kind":"pluginOrder","enabled":!expanded})),
+                );
             });
         }
         f.disclose("drawer.plugins.order", expanded, |f| {
@@ -1835,7 +1839,7 @@ impl Drawer<'_> {
                 (12., 400, theme.muted),
             );
             let on = plan.on;
-            hit(ui, b, params(json!({"mirrorHorizontal":plan.next})));
+            hit(ui, b, params(json!({"kind":"mirror","enabled":plan.next})));
             switch(
                 ui,
                 "drawer.mirror",
@@ -2595,7 +2599,9 @@ impl Drawer<'_> {
                         Action::Input {
                             label: "搜索字幕或歌词…".into(),
                             initial: query.clone(),
-                            submit: Box::new(params(json!({"drawerSubtitleQuery":"$input"}))),
+                            submit: Box::new(params(
+                                json!({"kind":"findSubtitle","text":"$input"}),
+                            )),
                         },
                     );
                     if !query.is_empty() {
@@ -2605,7 +2611,7 @@ impl Drawer<'_> {
                             y,
                             42.,
                             h,
-                            params(json!({"drawerSubtitleQuery":""})),
+                            params(json!({"kind":"findSubtitle","text":""})),
                         );
                     }
                 },
@@ -2932,7 +2938,7 @@ impl Drawer<'_> {
                 .map(|&(key, label, count)| {
                     Button::new(
                         format!("{label} ({count})"),
-                        params(json!({"drawerQueueTab":key,"drawerQuery":""})),
+                        params(json!({"kind":"chooseList","tab":key})),
                     )
                     .active(tab == key)
                 })
@@ -3038,7 +3044,7 @@ impl Drawer<'_> {
                     .map(|(i, v)| {
                         Button::new(
                             s(&v["title"]),
-                            params(json!({"drawerSeason":i,"drawerQuery":""})),
+                            params(json!({"kind":"chooseSeason","index":i})),
                         )
                         .active(i == chosen)
                     })
@@ -3123,12 +3129,18 @@ impl Drawer<'_> {
                         Action::Input {
                             label: hint.into(),
                             initial: query.clone(),
-                            submit: Box::new(params(json!({"drawerQuery":"$input"}))),
+                            submit: Box::new(params(json!({"kind":"findEpisode","text":"$input"}))),
                         },
                     );
                     if !query.is_empty() {
                         ui.icon("close", x + w - 28., y + h / 2. - 7., 14., theme.muted);
-                        ui.hit(x + w - 42., y, 42., h, params(json!({"drawerQuery":""})));
+                        ui.hit(
+                            x + w - 42.,
+                            y,
+                            42.,
+                            h,
+                            params(json!({"kind":"findEpisode","text":""})),
+                        );
                     }
                 },
             );
@@ -3262,7 +3274,11 @@ impl Drawer<'_> {
                     if reorder { "完成" } else { "排序" },
                     (12., 500, if reorder { theme.ink } else { theme.muted }),
                 );
-                hit(ui, r, params(json!({"drawerReorder":!reorder})));
+                hit(
+                    ui,
+                    r,
+                    params(json!({"kind":"drawerReorder","enabled":!reorder})),
+                );
             }
         });
         f.y += 8.;
@@ -3483,9 +3499,21 @@ impl Drawer<'_> {
         f.y += 9.6;
         f.row(38.8, |ui, [x, y, w, h]| {
             let entries = [
-                crate::tabs::Entry::new("滚动", mode == 1, params(json!({"drawerDmMode": 1}))),
-                crate::tabs::Entry::new("顶部", mode == 5, params(json!({"drawerDmMode": 5}))),
-                crate::tabs::Entry::new("底部", mode == 4, params(json!({"drawerDmMode": 4}))),
+                crate::tabs::Entry::new(
+                    "滚动",
+                    mode == 1,
+                    params(json!({"kind":"danmakuMode","value": 1})),
+                ),
+                crate::tabs::Entry::new(
+                    "顶部",
+                    mode == 5,
+                    params(json!({"kind":"danmakuMode","value": 5})),
+                ),
+                crate::tabs::Entry::new(
+                    "底部",
+                    mode == 4,
+                    params(json!({"kind":"danmakuMode","value": 4})),
+                ),
             ];
             crate::tabs::segmented(ui, "drawer.danmaku.mode", x, y, w, h, &entries, 12.);
         });
@@ -3509,7 +3537,13 @@ impl Drawer<'_> {
                     Color::new(0xff000000 | rgb),
                     Color::new(0x5cffffff),
                 );
-                ui.hit(left - 6., y, 34., h, params(json!({"drawerDmColor":value})));
+                ui.hit(
+                    left - 6.,
+                    y,
+                    34.,
+                    h,
+                    params(json!({"kind":"danmakuColor","value":value})),
+                );
             }
         });
         f.y += 14.;
@@ -3955,7 +3989,7 @@ impl Drawer<'_> {
             if plan["canEdit"] != true {
                 Action::None
             } else {
-                params(json!({"drawerAudio":audio}))
+                params(json!({"kind":"downloadAudio","enabled":audio}))
             }
         };
         let modes = [
@@ -3974,7 +4008,7 @@ impl Drawer<'_> {
             .get(..ms(&plan["all"]) as usize)
             .unwrap_or_default();
         let update = |keys: &[&str], limit: bool| {
-            params(json!({"drawerDownloads":keys,"drawerDownloadFor":current,"drawerLimit":limit}))
+            params(json!({"kind":"chooseDownloads","items":keys,"source":current,"limit":limit}))
         };
         f.row(
             if self.touch { 36. } else { 32. },
