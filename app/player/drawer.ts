@@ -1,3 +1,4 @@
+import { selection } from './selection';
 // Only discrete state belongs here. Native resolves opaque labels, scene nodes,
 // track actions and queue rows, and samples playback/drag progress itself.
 type QueueFacts = {
@@ -298,56 +299,39 @@ function hub(e: Hub) {
 function queue(e: Queue) {
   const { enabled, count, episodes, parts } = e;
   const chapters = e.chapters || e.trackChapters;
-  const options: { key: string; label: string }[] = [];
-  function add(key: string, label: string, n: number) {
-    options.push({ key, label: `${label} (${n})` });
-  }
-  if (chapters) add('chapters', '章节', chapters);
-  if (episodes) add('season', '合集', episodes);
-  if (parts > 1) add('parts', '分 P', parts);
-  if (enabled) add('queue', options.length >= 3 ? '队列' : '播放队列', count);
-  const tabs = enabled
-    ? !!((chapters && (episodes || parts > 1 || count)) || (episodes && (parts > 1 || count)))
-    : options.length > 1;
-  const tab =
-    tabs && options.some((x) => x.key === e.tab)
-      ? e.tab
-      : enabled && tabs && count && e.current
-        ? 'queue'
-        : episodes
-          ? 'season'
-          : parts > 1
-            ? 'parts'
-            : chapters
-              ? 'chapters'
-              : enabled
-                ? 'queue'
-                : '';
-  const chosen = e.chosenSection ?? e.playingSection;
+  const {
+    active: tab,
+    tabs,
+    label: mode,
+    section: chosen,
+  } = selection({
+    ...e,
+    surface: 'drawer',
+    chapters: e.chapters || e.trackChapters,
+    items: count,
+    selected: e.tab,
+    currentItem: e.current,
+    preferred: e.chosenSection,
+    playing: e.playingSection,
+  });
+  const options = tabs.map(({ id, title, count }) => ({
+    key: id,
+    label: title + ' (' + count + ')',
+  }));
   const title = enabled
     ? episodes
       ? '合集与队列'
       : '播放队列'
     : queueLabel({ ...e, trackChapters: 0 })[0];
-  const mode =
-    e.playMode === 'single'
-      ? '单曲循环'
-      : enabled
-        ? e.playMode === 'loop'
-          ? '列表循环'
-          : e.playMode === 'shuffle'
-            ? '随机'
-            : '顺序'
-        : '顺序播放';
   const reorder = count > 1 && e.reorder;
   return {
     title,
     tab,
-    options: tabs ? options : [],
+    options,
     mode,
     autoNext: e.autoNext,
     next: !e.autoNext,
-    chosen: chosen < e.sections ? chosen : 0,
+    chosen,
     enqueue: enabled,
     sort: count > 1,
     reorder,

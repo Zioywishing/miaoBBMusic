@@ -93,6 +93,8 @@ pub(super) struct Effects {
 
 #[derive(Deserialize)]
 pub(super) struct Projection {
+    #[serde(rename = "settingsRevision")]
+    pub settings_revision: u64,
     pub view: View,
     pub changes: Vec<Delta>,
     pub controller: Value,

@@ -43,14 +43,18 @@ pub(crate) enum UpdateStage {
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Decision {
-    Check,
+    Check {
+        id: u64,
+    },
     Notice {
         message: String,
     },
     Ignore,
     Browser,
     Install,
-    Download,
+    Download {
+        id: u64,
+    },
     Ready {
         message: String,
         keep: bool,
@@ -97,13 +101,13 @@ impl UpdateController {
 
 impl App {
     pub(super) fn check_update(&mut self) {
-        match self
+        let id = match self
             .scene
             .script
             .program()
-            .updater(&json!({"type":"check","busy":self.updater.checking(),"fixture":self.fixture}))
+            .updater(&json!({"type":"check","fixture":self.fixture}))
         {
-            Ok(Decision::Check) => {}
+            Ok(Decision::Check { id }) => id,
             Ok(Decision::Notice { message }) => {
                 self.notify(message);
                 return;
@@ -113,8 +117,7 @@ impl App {
                 self.notify(e.to_string());
                 return;
             }
-        }
-        let id = self.updater.alloc();
+        };
         let info = self.build_info.clone();
         let tx = self.tx.clone();
         let handle = self
@@ -133,6 +136,16 @@ impl App {
             return;
         }
         self.updater.check_task = None;
+        let event = json!({"type":"checked","id":id,"available":matches!(result,Ok(CheckOutcome::Available(_)))});
+        if !self
+            .scene
+            .script
+            .program()
+            .updater::<bool>(&event)
+            .unwrap_or(false)
+        {
+            return;
+        }
         match result {
             Ok(CheckOutcome::UpToDate) => {
                 self.notify("当前已是最新版本");
@@ -157,18 +170,11 @@ impl App {
         let Some(Modal::Update(dialog)) = self.modal.as_mut() else {
             return;
         };
-        let stage = match dialog.stage {
-            UpdateStage::Downloading { .. } => "downloading",
-            UpdateStage::Installing { .. } => "installing",
-            UpdateStage::ReadyToInstall { .. } => "ready",
-            UpdateStage::Available => "available",
-            UpdateStage::Failed { .. } => "failed",
-        };
         let decision = self
             .scene
             .script
             .program()
-            .updater(&json!({"type":"start","stage":stage,"canInstall":dialog.can_install}));
+            .updater(&json!({"type":"begin","canInstall":dialog.can_install}));
         match decision {
             Err(e) => self.notify(e.to_string()),
             Ok(Decision::Browser) => self.open_update_in_browser(),
@@ -177,13 +183,13 @@ impl App {
                     self.begin_apk_install(apk_path)
                 }
             }
-            Ok(Decision::Download) => {
+            Ok(Decision::Download { id }) => {
                 let manifest = dialog.manifest.clone();
                 dialog.stage = UpdateStage::Downloading {
                     downloaded: 0,
                     total: manifest.apk_size,
                 };
-                let id = self.updater.alloc();
+
                 let dir = self.path.clone();
                 let tx = self.tx.clone();
                 let tx_progress = tx.clone();
@@ -237,6 +243,16 @@ impl App {
             return;
         }
         self.updater.download_task = None;
+        let event = json!({"type":"downloaded","id":id,"verified":result.is_ok()});
+        if !self
+            .scene
+            .script
+            .program()
+            .updater::<bool>(&event)
+            .unwrap_or(false)
+        {
+            return;
+        }
         match result {
             Ok(apk_path) => self.begin_apk_install(apk_path),
             Err(message) => {
@@ -252,23 +268,23 @@ impl App {
 
     fn begin_apk_install(&mut self, apk_path: PathBuf) {
         let req = self.updater.alloc();
+        if !self
+            .scene
+            .script
+            .program()
+            .updater::<bool>(&json!({"type":"installation","id":req}))
+            .unwrap_or(false)
+        {
+            return;
+        }
         if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
             dialog.stage = UpdateStage::Installing {
                 apk_path: apk_path.clone(),
             };
         }
-        match self.platform.install_apk(req, &apk_path) {
-            Ok(()) => {
-                self.updater.install_request = Some(req);
-            }
-            Err(message) => {
-                self.updater.install_request = None;
-                if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
-                    dialog.stage = UpdateStage::Failed { message };
-                } else {
-                    self.notify(message);
-                }
-            }
+        self.updater.install_request = Some(req);
+        if let Err(message) = self.platform.install_apk(req, &apk_path) {
+            self.handle_install_apk_result(req, InstallApkStatus::Failed, Some(message))
         }
         self.invalidate();
     }
@@ -302,7 +318,7 @@ impl App {
             InstallApkStatus::Failed => "Failed",
         };
         let reply = self.scene.script.program().updater(
-            &json!({"type":"result","status":status,"verified":file.is_some(),"message":message}),
+            &json!({"type":"result","id":request_id,"status":status,"verified":file.is_some(),"message":message}),
         );
         self.updater.install_request = None;
         let notice = match reply {

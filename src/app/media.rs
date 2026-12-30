@@ -26,12 +26,6 @@ pub(super) enum Transition {
 }
 pub(super) struct Media {
     pub downloads: Value,
-    pub downloads_key: Option<(String, String)>,
-    pub download_job: u64,
-    pub track_pending: Value,
-    pub track_saving: bool,
-    pub track_revision: u64,
-    pub scene_job: u64,
     pub controller_epoch: u64,
     pub scenes: Value,
     pub dormant_dismissed: bool,
@@ -69,13 +63,7 @@ impl Media {
     pub fn new(_path: &std::path::Path) -> Self {
         Self {
             downloads: Value::Null,
-            downloads_key: None,
-            download_job: 0,
-            track_pending: Value::Null,
-            track_saving: false,
-            track_revision: 0,
             scenes: Value::Null,
-            scene_job: 0,
             controller_epoch: 0,
             dormant_dismissed: false,
             route: None,
@@ -126,24 +114,6 @@ impl Media {
             start: crate::motion::now(),
         })
     }
-    pub fn same(&self, a: &Action) -> bool {
-        match (self.current.as_ref(), a) {
-            (
-                Some(Action::Play {
-                    video_id: a,
-                    part_id: b,
-                    ..
-                }),
-                Action::Play {
-                    video_id: c,
-                    part_id: d,
-                    ..
-                },
-            ) => a == c && b == d,
-            (Some(Action::Live { room_id: a, .. }), Action::Live { room_id: b, .. }) => a == b,
-            _ => false,
-        }
-    }
     pub fn ui(&self, queue: &Queue, tracks: &Tracks, coarse: bool) -> Value {
         let mut v = queue.player_ui();
         merge(
@@ -153,6 +123,44 @@ impl Media {
           "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(crate::motion::now()).as_secs().div_ceil(60)))}),
         );
         v
+    }
+}
+#[derive(serde::Deserialize)]
+pub(super) struct MediaEpoch {
+    epoch: u64,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Intent {
+    Resolve,
+    Replay,
+    Start,
+}
+#[derive(serde::Deserialize)]
+struct Playback {
+    epoch: u64,
+    action: Intent,
+    same: bool,
+    resume: bool,
+}
+fn target(a: &Action) -> Option<Value> {
+    Some(match a {
+        Action::Play {
+            video_id, part_id, ..
+        } => json!({"video":video_id,"part":part_id}),
+        Action::Live { room_id, .. } => json!({"room":room_id.to_string()}),
+        _ => return None,
+    })
+}
+impl App {
+    pub(super) fn matches_media(&self, a: &Action) -> bool {
+        target(a).is_some_and(|target| {
+            self.scene
+                .script
+                .program()
+                .player(&json!({"op":"match","target":target}))
+                .unwrap_or(false)
+        })
     }
 }
 impl App {
@@ -181,9 +189,26 @@ impl App {
     pub(super) fn start_media(&mut self, engine: &mut UiEngine, a: Action) {
         self.player
             .set_startup(self.scene.script.program(), &self.settings, &self.auth);
-        let same = self.media.same(&a);
+        let Some(target) = target(&a) else { return };
+        let resume = matches!(self.screen.route.name, "detail" | "player")
+            && self.screen.page.extra["cloudResumePending"] == true
+            && self.screen.page.extra["videoId"] == target["video"]
+            && self.screen.page.extra["partId"] == target["part"];
+        let plan: Playback = match self
+            .scene
+            .script
+            .program()
+            .player(&json!({"op":"play","target":target,"resume":resume}))
+        {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.notify(e.to_string());
+                return;
+            }
+        };
+        let same = plan.same;
         let stage = self.in_stage();
-        self.drawer_parent = None;
+        self.forget_drawer();
         self.close_modal(true);
         let route = match &a {
             Action::Play {
@@ -193,11 +218,11 @@ impl App {
                 cover,
                 start_ms,
             } => {
-                if part_id.is_empty() {
+                if matches!(plan.action, Intent::Resolve) {
                     self.queue.begin(&a);
                     return;
                 }
-                if same {
+                if matches!(plan.action, Intent::Replay) {
                     self.queue.replay();
                     self.player.seek(*start_ms);
                     if self.player.status.paused {
@@ -213,11 +238,7 @@ impl App {
                         "coverUrl": cover,
                         "startMs": start_ms,
                     });
-                    if matches!(self.screen.route.name, "detail" | "player")
-                        && self.screen.page.extra["cloudResumePending"] == true
-                        && self.screen.page.extra["videoId"] == *video_id
-                        && self.screen.page.extra["partId"] == *part_id
-                    {
+                    if plan.resume {
                         play_payload["cloudResume"] =
                             catalog::build_cloud_resume_payload(&self.screen.page.extra);
                     }
@@ -245,19 +266,17 @@ impl App {
             _ => return,
         };
         self.media.dormant_dismissed = false;
-        self.media.scene_job = self.media.scene_job.wrapping_add(1);
-        if !same || matches!(&a, Action::Live { .. }) {
+        let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
+        if plan.epoch != self.media.controller_epoch {
             self.finish_extension_update();
-            self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
+            self.media.controller_epoch = plan.epoch;
         }
         self.media.current = Some(a);
         self.media.route = Some(route.clone());
         self.media.visible = self.player.status.audio_only;
         if !same {
             self.tab_cache.invalidate_prefix("me");
-            self.media.downloads = Value::Null;
-            self.media.downloads_key = None;
-            self.media.download_job += 1;
+            self.invalidate_downloads();
             self.media.serial = None;
             self.media.frame = None;
             if !matches!(
@@ -278,7 +297,7 @@ impl App {
         {
             // A queue or chapter action can switch parts without leaving a BV.
             // Discard outstanding supplements before publishing the new CID.
-            merge(&mut self.screen.route.params, route.params.clone());
+            self.patch_route(route.params.clone());
             let page = self.screen.edit();
             merge(&mut page.extra, route.params);
             page.extra["autoResume"] = false.into();
@@ -291,13 +310,21 @@ impl App {
         }
     }
     pub(super) fn stop_media(&mut self) {
-        self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
-        self.media.scene_job = self.media.scene_job.wrapping_add(1);
+        match self
+            .scene
+            .script
+            .program()
+            .player::<MediaEpoch>(&json!({"op":"stop"}))
+        {
+            Ok(plan) => self.media.controller_epoch = plan.epoch,
+            Err(e) => self.notify(e.to_string()),
+        }
+        let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
         self.player.stop();
         self.finish_extension_update();
         self.tracks.clear();
         let _ = self.queue.handle("queue.close", Value::Null, 0);
-        self.drawer_parent = None;
+        self.forget_drawer();
         self.pip = false;
         self.media.locked = false;
         self.media.current = None;
@@ -306,8 +333,7 @@ impl App {
             self.media.fullscreen = false;
             self.host_io.request_fullscreen(false);
         }
-        self.media.downloads = Value::Null;
-        self.media.downloads_key = None;
+        self.invalidate_downloads();
         self.media.rect = None;
         self.media.frame = None;
         self.media.poster = None;
@@ -321,7 +347,7 @@ impl App {
         if self.fullscreen() == value || !self.in_stage() {
             return;
         }
-        self.drawer_parent = None;
+        self.forget_drawer();
         self.close_modal(true);
         self.media.transition = if self.reduced {
             None
@@ -406,6 +432,24 @@ impl App {
                 && crate::media::apply_cloud_resume(self.screen.edit(), &cloud_res)
             {
                 if cloud_res.part_changed {
+                    let event = json!({"op":"resolved","epoch":self.media.controller_epoch,"video":cloud_res.video_id,"part":cloud_res.part_id});
+                    match self
+                        .scene
+                        .script
+                        .program()
+                        .player::<Option<MediaEpoch>>(&event)
+                    {
+                        Ok(Some(plan)) => {
+                            self.invalidate_downloads();
+                            self.finish_extension_update();
+                            self.media.controller_epoch = plan.epoch;
+                        }
+                        Ok(None) => return,
+                        Err(e) => {
+                            self.notify(e.to_string());
+                            return;
+                        }
+                    }
                     if let Some(Action::Play {
                         part_id, start_ms, ..
                     }) = &mut self.media.current
@@ -502,13 +546,11 @@ impl App {
                                 )
                         ) || ["watchSide", "watchMobile", "watchQueue"].iter().any(|k| {
                             matches!(
-                                s(&self.screen.route.params[*k]),
+                                s(self.screen.param(k)),
                                 "subtitles" | "chapters" | "tracks" | "lyrics"
                             )
                         }));
-                } else if current.position_ms != status.position_ms
-                    && self.settings["enableMiniPlayer"] != false
-                {
+                } else if current.position_ms != status.position_ms && self.playback_policy.mini {
                     self.dirty = true;
                 }
                 if visual {
@@ -636,7 +678,7 @@ impl App {
                 if self.fullscreen() && !self.pip && self.w > self.h {
                     self.media.locked = !self.media.locked;
                     if self.media.locked {
-                        self.drawer_parent = None;
+                        self.forget_drawer();
                         self.close_modal(true);
                     }
                 }
@@ -757,15 +799,12 @@ impl App {
                     s.jump_to([0., 0.])?;
                     Ok(())
                 });
-                self.drawer_parent = None;
+                self.forget_drawer();
                 if tab == "queue" {
                     self.scene.watch.drawer_episode.reset();
-                    if let Some(p) = self.screen.route.params.as_object_mut() {
-                        p.remove("drawerSeason");
-                        p.remove("drawerQuery");
-                    }
+                    self.patch_fields(json!({"drawerSeason":null,"drawerQuery":null}));
                 }
-                self.modal = Some(Modal::Drawer(tab.into()));
+                self.present_modal(Modal::Drawer(tab.into()), false);
                 if matches!(tab, "plugins" | "scenes" | "audioScenes") {
                     self.audio_scene("audioScenes.list", json!({}))
                 }
@@ -808,28 +847,20 @@ impl App {
             self.notify(e)
         }
         if let Some(patch) = self.tracks.take_settings_patch() {
-            self.media.track_revision += 1;
-            merge(&mut self.media.track_pending, patch);
-            self.flush_track_settings();
+            if let Err(message) = self.submit_settings(json!({"kind":"tracks"}), patch) {
+                self.tracks.apply_settings(&self.settings);
+                self.notify(message)
+            }
         }
         self.invalidate()
     }
-    pub(super) fn flush_track_settings(&mut self) {
-        match self.tracks.should_flush(
-            self.media.track_saving,
-            self.media.track_pending.is_object(),
-        ) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(message) => return self.notify(message),
-        }
-        self.media.track_saving = true;
-        let patch = self.media.track_pending.take();
-        let (host, tx) = (self.host.clone(), self.tx.clone());
-        self.runtime.spawn(async move {
-            let result = call(&host, "settings.update", patch).await;
-            let _ = tx.send(Event::TrackSaved(result));
-        });
+    pub(super) fn invalidate_downloads(&mut self) {
+        let _ = self
+            .scene
+            .script
+            .program()
+            .downloads::<()>(&json!({"op":"invalidate"}));
+        self.media.downloads = Value::Null;
     }
     fn download_options(&mut self) {
         let key = if let Some(Action::Play {
@@ -844,35 +875,25 @@ impl App {
                 writes::decimal(&extra["partId"]),
             )
         };
-        let event = json!({"op":"open",
-            "same":!key.0.is_empty() && self.media.downloads_key.as_ref()==Some(&key),
-            "ready":self.media.downloads["downloadCandidates"].is_array(),
-            "inFlight":self.media.downloads["downloadLoading"]==true &&
-                self.media.downloads["downloadGeneration"]==self.generation.to_string()});
-        match crate::download_batch::decide(&self.scene.script.program(), &event) {
-            Ok(plan) if plan["load"] == true => {}
-            Ok(_) => return,
+        let event = json!({"op":"options","page":self.generation,"video":key.0,"part":key.1});
+        let job = match crate::download_batch::decide(&self.scene.script.program(), &event) {
+            Ok(plan) => match plan["id"].as_u64() {
+                Some(v) => v,
+                None => return,
+            },
             Err(e) => {
                 self.media.downloads = json!({"downloadError":e});
                 return;
             }
-        }
+        };
         let input =
             json!({"detail":self.screen.page.extra["detail"],"videoId":key.0,"partId":key.1});
-        self.media.downloads_key = Some(key);
-        self.media.download_job = self.media.download_job.wrapping_add(1);
-        self.media.downloads =
-            json!({"downloadLoading":true,"downloadGeneration":self.generation.to_string()});
-        let (host, tx, id, job) = (
-            self.host.clone(),
-            self.tx.clone(),
-            self.generation,
-            self.media.download_job,
-        );
+        self.media.downloads = json!({"downloadLoading":true});
+        let (host, tx) = (self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             let owner = super::navigation::download_controller(&tx);
             let result = crate::download_batch::candidates(&host, input, &owner).await;
-            let _ = tx.send(Event::DownloadOptions(id, job, result));
+            let _ = tx.send(Event::DownloadOptions(job, result));
         });
     }
 }

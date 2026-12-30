@@ -63,7 +63,14 @@ struct DraftPlan {
     keep: bool,
 }
 #[derive(Deserialize)]
+struct Delivery {
+    sending: bool,
+    failed: bool,
+}
+#[derive(Deserialize)]
 struct SendPlan {
+    #[serde(flatten)]
+    delivery: Delivery,
     submit: bool,
     prefix: bool,
 }
@@ -496,7 +503,7 @@ impl App {
     }
 
     pub(super) fn ensure_focus_comment(&mut self) {
-        let route = &self.screen.route;
+        let route = &self.screen.projection();
         let extra = &self.screen.page.extra;
         let mut input = catalog::discussion_input(route, extra);
         let p = &route.params;
@@ -680,7 +687,7 @@ impl App {
             more,
             host: extra["detail"].is_object() || extra["article"].is_object(),
             sorted: (extra["commentSort"] == "time")
-                == (self.screen.route.params["commentSort"] == "time"),
+                == (*self.screen.param("commentSort") == "time"),
             cursor: data["next"].as_u64().is_some_and(|v| v > 0)
                 || !s(&data["nextOffset"]).is_empty(),
         };
@@ -885,7 +892,7 @@ impl App {
         self.discussion.closing = None;
         self.discussion.composer = Some(target);
         self.discussion.failed = false;
-        self.modal = Some(Modal::Input("发表评论".into(), run("watch.send")));
+        self.present_modal(Modal::Input("发表评论".into(), run("watch.send")), false);
         // Warm the catalogue while typing. Images are requested only when
         // mounted, and opening the grid joins a pending load or retries it.
         if !grid {
@@ -904,10 +911,11 @@ impl App {
         } else {
             None
         };
+        let retiring = self.take_modal();
         let d = &mut self.discussion;
         if let (Some(target), Some(DraftPlan { key, keep, visible })) = (d.composer.take(), plan) {
             if !self.reduced
-                && let Some(modal) = self.modal.take()
+                && let Some(modal) = retiring
             {
                 self.popup.hide(modal);
                 if self.popup.closing().is_some() {
@@ -937,12 +945,20 @@ impl App {
         d.waiting_ime = None;
         d.failed = false;
         d.sending = false;
-        self.modal = None;
         d.panel.stop();
         self.close_input_session();
         self.editor = Editor::default();
         self.focus = None;
         self.invalidate();
+    }
+    fn project_delivery(&mut self, state: Delivery) {
+        self.discussion.failed = state.failed;
+        self.discussion.sending = state.sending;
+    }
+    pub(super) fn send_failed(&mut self) {
+        if let Some(state) = self.composer_plan::<Delivery>(json!({"type":"sendFailed"})) {
+            self.project_delivery(state);
+        }
     }
     pub(super) fn send_comment(&mut self) {
         let Some(target) = self.discussion.composer.as_ref() else {
@@ -966,8 +982,7 @@ impl App {
         } else {
             json!(msg)
         };
-        self.discussion.sending = true;
-        self.discussion.failed = false;
+        self.project_delivery(plan.delivery);
         self.mutate("comments.post", payload)
     }
     fn apply_posted(&mut self, payload: &Value) {
@@ -1036,10 +1051,7 @@ impl App {
             self.request_replies(false)
         }
         if plan.refresh {
-            merge(
-                &mut self.screen.route.params,
-                json!({"commentNext":null,"commentOffset":null}),
-            );
+            self.patch_fields(json!({"commentNext":null,"commentOffset":null}));
             self.refresh_comments();
         }
     }
@@ -1119,10 +1131,7 @@ impl App {
             self.request_replies(false);
         }
         if plan.refresh {
-            merge(
-                &mut self.screen.route.params,
-                json!({"commentNext":null,"commentOffset":null}),
-            );
+            self.patch_fields(json!({"commentNext":null,"commentOffset":null}));
             self.refresh_comments();
         }
     }
@@ -1139,16 +1148,11 @@ impl App {
                     .tabs
                     .start(engine, self.reduced, at("from"), at("to"));
                 let name = s(&v["tab"]);
-                if name == "queue"
-                    && let Some(params) = self.screen.route.params.as_object_mut()
-                {
-                    params.remove("watchSection");
+                if name == "queue" {
+                    self.patch_fields(json!({"watchSection":null}));
                     self.scene.watch.inline_episode.reset();
                 }
-                merge(
-                    &mut self.screen.route.params,
-                    json!({"watchSide":name,"watchMobile":name}),
-                );
+                self.patch_fields(json!({"watchSide":name,"watchMobile":name}));
                 self.focus = None;
                 self.hover = None;
             }
@@ -1219,10 +1223,7 @@ impl App {
             }
             "watch.dismissFocus" => {
                 self.discussion.clear_focus();
-                merge(
-                    &mut self.screen.route.params,
-                    json!({"watchFocusDismissed": true}),
-                );
+                self.patch_fields(json!({"watchFocusDismissed": true}));
             }
             "watch.send" => self.send_comment(),
             _ => return,

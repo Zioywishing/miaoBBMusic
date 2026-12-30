@@ -22,12 +22,7 @@ impl Picker {
         pending: bool,
         loading: bool,
     ) -> Result<Self> {
-        let mut input = project(params, &["pick"]);
-        for (k, v) in params.as_object().into_iter().flatten() {
-            if (k.starts_with("pick.local.") || k.starts_with("pick.cloud.")) && v.is_boolean() {
-                input[k] = v.clone();
-            }
-        }
+        let input = project(params, &["pick"]);
         let mut choices = Vec::new();
         let mut rows = buttons
             .map(|button| {

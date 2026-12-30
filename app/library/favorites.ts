@@ -134,3 +134,51 @@ export function summary(receipts: readonly Receipt[]) {
     failed: receipts.some(({ receipt: r }) => r.failed > 0),
   };
 }
+
+// The video, not the selected folder tab, bounds the lifetime of the draft.
+// No membership keys are emitted into route or navigation history.
+export class FavoriteDrafts {
+  private owner = '';
+  private epoch = 0;
+  private changes: Record<string, boolean> = {};
+  enter(video: string) {
+    if (this.owner !== video) {
+      this.owner = video;
+      this.epoch++;
+      this.changes = {};
+    }
+  }
+  reset() {
+    this.enter('');
+  }
+  view(video: string, rows: readonly Fields[], pending: boolean, loading: boolean) {
+    this.enter(video);
+    const plan = draft({ pick: video, ...this.changes }, rows, pending, loading);
+    return {
+      ...plan,
+      tabs: { pick: video },
+      choices: plan.choices.map(({ checked, patch }) => ({
+        checked,
+        patch: patch ? { favoriteEdit: { epoch: this.epoch, fields: patch } } : null,
+      })),
+    };
+  }
+  edit(video: string, edit: Fields) {
+    if (
+      !video ||
+      video !== this.owner ||
+      edit.epoch !== this.epoch ||
+      !edit.fields ||
+      typeof edit.fields !== 'object'
+    )
+      return false;
+    const entries = Object.entries(edit.fields);
+    if (entries.length !== 1) return false;
+    const [key, value] = entries[0]!;
+    if (!/^pick\.(?:local|cloud)\..+/.test(key)) return false;
+    if (value === null) delete this.changes[key];
+    else if (typeof value === 'boolean') this.changes[key] = value;
+    else return false;
+    return true;
+  }
+}

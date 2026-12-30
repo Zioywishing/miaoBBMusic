@@ -7,6 +7,9 @@ async fn load(host: &Host, route: &Route) -> Result<Page> {
 }
 
 async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
+    if method == "settings.update" {
+        return call(host, method, payload).await.map(|_| String::new());
+    }
     super::run(host, method, payload, &controller::fixture_controller()).await
 }
 

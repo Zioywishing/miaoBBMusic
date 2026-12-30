@@ -15,8 +15,6 @@ struct PendingEffects {
 }
 
 struct Removal {
-    generation: u64,
-    target: Value,
     ready: bool,
     awaiting: Option<u64>,
 }
@@ -37,7 +35,6 @@ pub(super) struct ExtensionBridgeState {
     script_errors: HashMap<(String, String, String), String>,
     pending_scripts: HashMap<u64, (String, String, String)>,
     pending: HashMap<u64, (String, String)>,
-    applied: Option<u64>,
     removal: Option<Removal>,
     effects: Option<(u64, PendingEffects)>,
     surface_key: Option<(u64, String, String, String, bool, bool, bool)>,
@@ -318,11 +315,18 @@ impl App {
             .iter()
             .any(|k| self.extensions.state[*k] != state[*k]);
         if structural || self.ext_bridge.removal.is_some() {
-            let removal=self.ext_bridge.removal.as_ref().filter(|r|r.awaiting.is_none()).map(|r| json!({
-                "target":r.target,"currentPage":self.generation==r.generation && self.screen.route.name=="plugin"
-                    && self.screen.route.params["id"]==r.target["id"]}));
+            let awaiting = self
+                .ext_bridge
+                .removal
+                .as_ref()
+                .is_none_or(|r| r.awaiting.is_some());
+            let detail = if self.screen.route.name == "plugin" {
+                s(&self.screen.route.params["id"])
+            } else {
+                ""
+            };
             let event = json!({"type":"catalog","scanned":state["scanned"]==true,"complete":state["complete"]==true,
-                "loading":state["loading"]==true,"failed":failed,"removal":removal,
+                "loading":state["loading"]==true,"failed":failed,"awaiting":awaiting,"page":self.generation,"detail":detail,
                 "preview":preview(&state["preview"]),
                 "items":rows(&state["items"]).iter().map(|v|describe(v,"catalog")).collect::<Vec<_>>()});
             let view = match self.plugin_decision(&event) {
@@ -346,6 +350,10 @@ impl App {
         }
         let was_active = self.extensions.active_audio_count();
         let changed = self.extensions.update(state);
+        if structural {
+            self.extensions
+                .observe_preview(&self.scene.script.program());
+        }
         if complete && self.extensions.view["complete"] == true && changed {
             if structural {
                 self.ext_bridge.prune_to_catalog(self.extensions.items());
@@ -374,13 +382,17 @@ impl App {
     }
 
     fn finish_removal(&mut self, engine: &mut UiEngine) {
-        if self.ext_bridge.removal.as_ref().is_some_and(|r| r.ready)
-            && let Some(r) = self.ext_bridge.removal.take()
-            && self.generation == r.generation
-            && self.screen.route.name == "plugin"
-            && self.screen.route.params["id"] == r.target["id"]
-            && self.modal.is_none()
-        {
+        if !self.ext_bridge.removal.as_ref().is_some_and(|r| r.ready) {
+            return;
+        }
+        self.ext_bridge.removal = None;
+        let detail = if self.screen.route.name == "plugin" {
+            s(&self.screen.route.params["id"])
+        } else {
+            ""
+        };
+        let event = json!({"type":"finishRemoval","page":self.generation,"detail":detail,"open":self.modal.is_some()});
+        if self.plugin_decision(&event) == Ok(json!(true)) {
             self.back(engine);
         }
     }
@@ -451,15 +463,13 @@ impl App {
         if method == "effects" && !latest {
             return;
         }
-        // Platform sequence numbers stay u64. The half-range comparison also
-        // covers rollover. Do not let an older catalogue roll the VM back.
-        let stale = self
-            .ext_bridge
-            .applied
-            .is_some_and(|last| seq.wrapping_sub(last) > u64::MAX / 2);
-        if !stale {
-            self.ext_bridge.applied = Some(seq);
-        }
+        let stale = match self.plugin_decision(&json!({"type":"sequence","seq":seq.to_string()})) {
+            Ok(value) => value != true,
+            Err(error) => {
+                self.notify(error);
+                return;
+            }
+        };
         let ok = if stale {
             reply.is_ok_and(|v| {
                 v["items"].is_array()
@@ -526,7 +536,7 @@ impl App {
         match self.scene.script.program().plugins::<Surface>(&event) {
             Ok(plan) => match plan.load.as_deref() {
                 Some("state") => {
-                    self.screen.route.params["extension"] = true.into();
+                    self.patch_route(json!({"extension":true}));
                     self.extensions_changed();
                 }
                 Some("refresh") => self.extension_request("refresh", &json!({})),
@@ -669,7 +679,7 @@ impl App {
     }
 
     pub(super) fn finish_extension_update(&mut self) {
-        if let Some(request) = self.extensions.take_deferred() {
+        if let Some(request) = self.extensions.take_deferred(&self.scene.script.program()) {
             let state = &self.extensions.state;
             let pending = self
                 .ext_bridge
@@ -776,7 +786,7 @@ impl App {
                 return;
             }
             "defer" => {
-                if self.extensions.defer(&arg) {
+                if self.extensions.defer(&self.scene.script.program(), &arg) {
                     self.invalidate()
                 } else {
                     self.notify("插件版本已变，请重新打开。")
@@ -822,9 +832,13 @@ impl App {
             }
             "remove" | "rollback" => {
                 if self.screen.route.name == "plugin" {
+                    if let Err(error) = self.plugin_decision(&json!({"type":"issuedRemoval",
+                        "target":data,"page":self.generation}))
+                    {
+                        self.notify(error);
+                        return;
+                    }
                     self.ext_bridge.removal = Some(Removal {
-                        generation: self.generation,
-                        target: data.clone(),
                         ready: false,
                         awaiting: None,
                     });
@@ -902,12 +916,10 @@ impl App {
         match s(&plan["op"]) {
             "reject" => return Err(s(&plan["error"]).into()),
             "apply" => {
-                if payload["job"].as_u64() != Some(self.media.scene_job)
-                    || payload["epoch"].as_u64() != Some(self.media.controller_epoch)
-                {
+                let event = json!({"type":"applyScene","job":payload["job"],"epoch":payload["epoch"],"current":self.media.controller_epoch});
+                if self.plugin_decision(&event)? != true {
                     return Err("播放或场景已变化，请重新选择".into());
                 }
-                self.media.scene_job = self.media.scene_job.wrapping_add(1);
                 return self.apply_effects(rows(&payload["nodes"]).to_vec(), "apply", Vec::new());
             }
             _ => {}
@@ -918,8 +930,10 @@ impl App {
             plan["nodes"] = payload["nodes"].take();
         }
         let (tx, host, id) = (self.tx.clone(), self.host.clone(), self.generation);
-        self.media.scene_job = self.media.scene_job.wrapping_add(1);
-        let job = self.media.scene_job;
+        let job = self
+            .plugin_decision(&json!({"type":"requestScene"}))?
+            .as_u64()
+            .ok_or("场景请求失败")?;
         let epoch = self.media.controller_epoch;
         self.runtime.spawn(async move {
             let mut result = crate::plugin_support::store(&host, op, plan).await;
@@ -928,7 +942,7 @@ impl App {
             {
                 data["epoch"] = json!(epoch);
             }
-            let _ = tx.send(Event::Scenes(id, job, method, result));
+            let _ = tx.send(Event::Scenes(id, job, epoch, method, result));
         });
         Ok(())
     }
@@ -936,6 +950,7 @@ impl App {
     pub(super) fn receive_scene(
         &mut self,
         engine: &mut UiEngine,
+        job: u64,
         method: &str,
         result: crate::model::Result<Value>,
     ) {
@@ -975,7 +990,7 @@ impl App {
                 self.audio_scene("audioScenes.list", json!({}));
             }
             "apply" | "confirm" => {
-                let payload = json!({"nodes":nodes,"job":self.media.scene_job,"epoch":self.media.controller_epoch});
+                let payload = json!({"nodes":nodes,"job":job,"epoch":self.media.controller_epoch});
                 let action = Action::Run("audioScenes.apply", payload);
                 if plan["op"] == "confirm" {
                     self.dispatch(

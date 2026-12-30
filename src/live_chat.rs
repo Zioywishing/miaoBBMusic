@@ -253,8 +253,14 @@ struct Observation {
 enum Intent {
     Stop,
     Suspend,
-    Start { retry_seconds: Vec<u64> },
-    Reconnect { retry_seconds: Vec<u64> },
+    Start {
+        retry_seconds: Vec<u64>,
+        enabled: bool,
+    },
+    Reconnect {
+        retry_seconds: Vec<u64>,
+        enabled: bool,
+    },
     Keep,
     Error,
 }
@@ -323,20 +329,26 @@ impl LiveChat {
         self.last = None;
     }
 
-    fn start(&mut self, host: &Host, runtime: &Handle, room: u64, retry: Vec<u64>, resume: bool) {
+    fn start(
+        &mut self,
+        host: &Host,
+        runtime: &Handle,
+        room: u64,
+        retry: Vec<u64>,
+        resume: bool,
+        enabled: bool,
+    ) {
         let mut next = Feed {
             status: "connecting",
             dirty: true,
             wake: self.wake.clone(),
             ..Feed::default()
         };
-        let mut enabled = true;
         if let Some(old) = self.active.take()
             && resume
             && old.room == room
         {
             old.task.abort();
-            enabled = old.enabled;
             if let Ok(mut previous) = old.feed.lock() {
                 next.messages = std::mem::take(&mut previous.messages);
                 next.online = previous.online;
@@ -415,12 +427,18 @@ impl LiveChat {
                         update(&session.feed, |f| f.status("disconnected"));
                     }
                 }
-                Intent::Start { retry_seconds } => {
-                    self.start(host, runtime, room, retry_seconds, false);
+                Intent::Start {
+                    retry_seconds,
+                    enabled,
+                } => {
+                    self.start(host, runtime, room, retry_seconds, false, enabled);
                     replace = true;
                 }
-                Intent::Reconnect { retry_seconds } => {
-                    self.start(host, runtime, room, retry_seconds, true);
+                Intent::Reconnect {
+                    retry_seconds,
+                    enabled,
+                } => {
+                    self.start(host, runtime, room, retry_seconds, true, enabled);
                     replace = true;
                 }
                 Intent::Error => {
@@ -1195,7 +1213,7 @@ impl LiveChat {
     pub(crate) fn toggle(&mut self, program: &Program) -> crate::model::Result<()> {
         if let Some(active) = self.active.as_mut() {
             active.enabled = program
-                .social(&json!({"type":"liveToggle","enabled":active.enabled}))
+                .social(&json!({"type":"liveToggle","room":room_id(active.room)}))
                 .map_err(|_| "弹幕开关操作失败")?;
             let overlay = active.overlay.get_mut();
             overlay.pending.clear();
@@ -1644,8 +1662,15 @@ mod tests {
         let x1 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
         assert!(x1 < x0 * (800. / 640.));
         // Toggle off: smoothly fades out over 120 ms rather than wiping immediately.
-        chat.toggle(&crate::script::Script::new().unwrap().program())
+        let owner = crate::script::Script::new().unwrap().program();
+        let plan: Value = owner
+            .social(
+                &json!({"type":"liveChat","requested":true,"live":true,"room":"99",
+           "active":"","fresh":true,"finished":false,"status":"","refresh":false,"offline":false}),
+            )
             .unwrap();
+        assert_eq!(plan["action"], "start");
+        chat.toggle(&owner).unwrap();
         assert!(chat.moving(&settings));
         {
             let _f = crate::motion::Frame::at(t0 + Duration::from_millis(60));

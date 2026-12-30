@@ -780,10 +780,10 @@ fn stage_picture(
     {
         c.draw_rect(Rect::from_wh(w, h), &fill(sk::Color::BLACK));
         let mut dst = crop(w, h, frame, true);
-        match s(&app.screen.route.params["aspectRatio"]) {
+        match s(app.screen.param("aspectRatio")) {
             "fill" => dst = crop(w, h, frame, false),
             "16:9" | "4:3" => {
-                let ratio = if app.screen.route.params["aspectRatio"] == "16:9" {
+                let ratio = if *app.screen.param("aspectRatio") == "16:9" {
                     16. / 9.
                 } else {
                     4. / 3.
@@ -795,7 +795,7 @@ fn stage_picture(
             _ => {}
         }
         c.save();
-        if app.screen.route.params["mirrorHorizontal"] == true {
+        if *app.screen.param("mirrorHorizontal") == true {
             c.translate((w, 0.));
             c.scale((-1., 1.));
         }
@@ -1080,7 +1080,18 @@ impl App {
             settings["updateChecking"] = json!(self.updater.checking());
             settings["buildInfo"] = self.build_info.to_json();
         }
-        let mut route = current.route.clone();
+        let mut route = self.search_projection(current.projection());
+        let active_drawer = drawer.then(|| self.screen.projection());
+        let parent_routes: Vec<_> = if drawer {
+            self.retained_pages
+                .values()
+                .skip(backing_index.map_or(0, |i| i + 1))
+                .map(Screen::projection)
+                .collect()
+        } else {
+            vec![]
+        };
+        let leaving_route = self.leaving_dialog.as_ref().map(Screen::projection);
         let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
         let dormant = if !playing
@@ -1088,7 +1099,7 @@ impl App {
             && !matches!(route.name, "detail" | "player" | "login")
             && settings["enablePlayQueue"] == true
             && settings["restoreQueueOnLaunch"] == true
-            && settings["enableMiniPlayer"] != false
+            && self.playback_policy.mini
         {
             self.queue.dormant_item()
         } else {
@@ -1192,7 +1203,7 @@ impl App {
             && !in_stage
             && !matches!(route.name, "login" | "detail" | "player")
             && route.params["roomId"].is_null()
-            && settings["enableMiniPlayer"] != false
+            && self.playback_policy.mini
             && !full;
         let primary = chrome::primary(&route);
         let from_primary = self
@@ -1844,7 +1855,7 @@ impl App {
                 for (idx, ancestor) in parent_drawers.enumerate() {
                     let saved_route = ui.route;
                     let saved_loading = ui.loading;
-                    ui.route = &ancestor.route;
+                    ui.route = &parent_routes[idx];
                     ui.loading = false;
                     for (&id, &pos) in &ancestor.offsets {
                         ui.offsets.entry(id).or_insert(pos);
@@ -1861,7 +1872,7 @@ impl App {
                     ui.route = saved_route;
                     ui.loading = saved_loading;
                 }
-                ui.route = &self.screen.route;
+                ui.route = active_drawer.as_ref().unwrap_or(&self.screen.route);
                 ui.loading = self.loading;
                 if self.leaving_dialog.is_some() {
                     // Returning via Back from a nested child drawer: keep the
@@ -1888,7 +1899,7 @@ impl App {
             if let Some(leaving) = &self.leaving_dialog {
                 let route = ui.route;
                 let loading = ui.loading;
-                ui.route = &leaving.route;
+                ui.route = leaving_route.as_ref().unwrap_or(&leaving.route);
                 ui.loading = false;
                 for (&id, &pos) in &leaving.offsets {
                     ui.offsets.entry(id).or_insert(pos);
@@ -2065,8 +2076,8 @@ impl App {
                 video_ready: status.video_ready,
                 frame_id: self.media.frame.as_ref().map(sk::Image::unique_id),
                 poster_id: self.media.poster.as_ref().map(sk::Image::unique_id),
-                aspect: s(&self.screen.route.params["aspectRatio"]).to_owned(),
-                mirror: self.screen.route.params["mirrorHorizontal"] == true,
+                aspect: s(self.screen.param("aspectRatio")).to_owned(),
+                mirror: *self.screen.param("mirrorHorizontal") == true,
                 color_matrix: self.media.color_matrix.map(|m| m.map(f32::to_bits)),
                 bars_alpha_q,
                 subtitle,

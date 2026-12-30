@@ -9,7 +9,6 @@ const INVALID: &str = "无法处理文件操作，请重试";
 
 pub(super) struct Pending {
     request: i64,
-    generation: u64,
     phase: Phase,
 }
 
@@ -110,7 +109,48 @@ fn copy_new(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+impl Pending {
+    fn name(&self) -> &'static str {
+        match self.phase {
+            Phase::Choosing(..) => "choosing",
+            Phase::Controller { .. } => "controller",
+            Phase::Processing { export: true, .. } => "export",
+            Phase::Processing { .. } => "import",
+            Phase::Saving(_) => "saving",
+        }
+    }
+}
 impl App {
+    fn document_transition(&self, kind: &str, pending: &Pending) -> bool {
+        self.scene
+            .script
+            .program()
+            .documents::<bool>(&json!({"type":kind,"id":pending.request.to_string(),
+            "phase":pending.name(),"page":self.generation}))
+            .unwrap_or(false)
+    }
+    fn bind_document(&mut self, pending: Pending) {
+        if self.document_transition("bind", &pending) {
+            self.document = Some(pending)
+        } else {
+            self.notify(INVALID)
+        }
+    }
+    pub(super) fn cancel_document(&mut self) {
+        let _ = self
+            .scene
+            .script
+            .program()
+            .documents::<()>(&json!({"type":"cancel"}));
+        if let Some(Pending {
+            phase: Phase::Controller { ticket, .. },
+            ..
+        }) = self.document.take()
+        {
+            self.controller_document_result(ticket, Err("文件操作已取消".into()));
+        }
+    }
+
     fn document_plan(&mut self, event: Value) -> Plan {
         match self.scene.script.program().documents(&event) {
             Ok(plan) => plan,
@@ -169,16 +209,13 @@ impl App {
             _ => Err(INVALID.into()),
         };
         match result {
-            Ok(()) => {
-                self.document = Some(Pending {
-                    request,
-                    generation: self.generation,
-                    phase: Phase::Controller {
-                        ticket,
-                        source: save.map(|(path, _)| path),
-                    },
-                })
-            }
+            Ok(()) => self.bind_document(Pending {
+                request,
+                phase: Phase::Controller {
+                    ticket,
+                    source: save.map(|(path, _)| path),
+                },
+            }),
             Err(error) => {
                 self.notify(error.clone());
                 self.controller_document_result(ticket, Err(error));
@@ -201,13 +238,10 @@ impl App {
             {
                 let request = NEXT.fetch_add(1, Ordering::Relaxed);
                 match self.platform.open_document(request, &kind) {
-                    Ok(()) => {
-                        self.document = Some(Pending {
-                            request,
-                            generation: self.generation,
-                            phase: Phase::Choosing(submit.clone(), target),
-                        })
-                    }
+                    Ok(()) => self.bind_document(Pending {
+                        request,
+                        phase: Phase::Choosing(submit.clone(), target),
+                    }),
                     Err(e) => self.notify(e),
                 }
             }
@@ -282,9 +316,8 @@ impl App {
                 return;
             }
         };
-        self.document = Some(Pending {
+        self.bind_document(Pending {
             request,
-            generation: self.generation,
             phase: Phase::Processing {
                 file,
                 method,
@@ -305,7 +338,7 @@ impl App {
         if let Some(ticket) = operation {
             // A write reset (account change or failed receipt) seals its callback.
             if self.operation != Some(*ticket) {
-                self.document = None;
+                self.cancel_document();
             }
             return;
         }
@@ -324,15 +357,18 @@ impl App {
         {
             return false;
         }
-        let Some(Pending {
+        let pending = self.document.take().unwrap();
+        let current = self.document_transition("settle", &pending);
+        let Pending {
             phase: Phase::Processing { file, export, .. },
-            generation,
             ..
-        }) = self.document.take()
+        } = pending
         else {
             unreachable!()
         };
-        let current = generation == self.generation;
+        if !current {
+            return true;
+        }
         let ready = export && current && result.is_ok() && file.0.is_file();
         let status = if result.is_ok() { "ok" } else { "failed" };
         let plan = self.document_plan(if export {
@@ -369,13 +405,10 @@ impl App {
         let name = file.0.file_name().unwrap_or_default().to_string_lossy();
         let request = NEXT.fetch_add(1, Ordering::Relaxed);
         match self.platform.save_document(request, &file.0, &name) {
-            Ok(()) => {
-                self.document = Some(Pending {
-                    request,
-                    generation: self.generation,
-                    phase: Phase::Saving(file),
-                })
-            }
+            Ok(()) => self.bind_document(Pending {
+                request,
+                phase: Phase::Saving(file),
+            }),
             Err(e) => self.notify(e),
         }
     }
@@ -414,6 +447,7 @@ impl App {
             return;
         }
         let pending = self.document.take().unwrap();
+        let current = self.document_transition("settle", &pending);
         let importing = matches!(
             pending.phase,
             Phase::Choosing(..) | Phase::Controller { source: None, .. }
@@ -428,7 +462,7 @@ impl App {
             self.controller_document_result(ticket, result);
             return;
         }
-        let current = pending.generation == self.generation;
+
         let status = match &result {
             Ok(Some(_)) => "ok",
             Ok(None) => "cancelled",
@@ -535,9 +569,8 @@ mod tests {
         let path = dir.path().join("cache/lim-subtitles/title.lrc");
         fs::write(&path, b"[00:00]test").unwrap();
         let request = i64::MAX;
-        app.document = Some(Pending {
+        app.bind_document(Pending {
             request,
-            generation: app.generation,
             phase: Phase::Processing {
                 file: Temporary(path.clone()),
                 method: "tracks.lyrics",
@@ -558,9 +591,8 @@ mod tests {
         let (_dir, mut engine, mut app) = fixture();
         let path = app.path.join("out.json");
         fs::write(&path, b"{}").unwrap();
-        app.document = Some(Pending {
+        app.bind_document(Pending {
             request: i64::MAX,
-            generation: app.generation,
             phase: Phase::Processing {
                 file: Temporary(path.clone()),
                 method: "library.exportJson",

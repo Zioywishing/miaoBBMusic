@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-/* MBX 2 mbx.audio. No JNI types, C++ ownership or pointers across processes.
+/* mbx.audio native ABI 2. No JNI types, C++ ownership or pointers across processes.
  * Borrowed buffers, paths and callbacks are valid only during the call.
  * All fallible calls return zero on success. Never propagate C++ exceptions.
  * One create/destroy pair per binding. For audio.block the host serializes reset
@@ -89,7 +89,7 @@ typedef struct MbPlugin {
     int32_t (*window)(void *, const MbWindow *, const MbCall *);
     int32_t (*task)(void *, const char *id, const float *params, uint32_t count,
                     char *json, uint32_t capacity, const MbCall *);
-    /* Optional tail. Set size to sizeof(MbPlugin). A short MBX 2 table may end at task.
+    /* Optional tail. Set size to sizeof(MbPlugin). The minimum ABI table ends at task.
      * The C++ default keeps existing aggregate initializers warning-free. */
     int32_t (*ports)(void *, const MbPorts *, const MbCall *)
 #if defined(__cplusplus) && __cplusplus >= 201402L

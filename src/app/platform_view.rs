@@ -824,10 +824,10 @@ mod fixtures {
                 Some(Action::Play { part_id, .. }) => safe_props_scalar(&json!(part_id)),
                 _ => Value::Null,
             };
-            let mut state = json!({"unread":if app.inbox.counts.is_object() { Value::Object(unread) } else { Value::Null },"portalEpoch":app.following.epoch,"navigation":app.navigation.inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&app.screen.route.params),
+            let mut state = json!({"unread":if app.inbox.counts.is_object() { Value::Object(unread) } else { Value::Null },"portalEpoch":app.following.epoch,"navigation":app.navigation.inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&app.screen.projection().params),
         "modal":modal,"focus":focus,"ready":app.settled(),"busy":app.loading||app.mutation.is_some(),
         "error":app.error.is_some(),"auth":app.auth["status"]=="authenticated","settings":safe_props(&app.settings),
-        "suggestions":app.screen.route.params["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.editor.text.chars().count(),
+        "suggestions":app.suggestions["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.editor.text.chars().count(),
         "full":app.fullscreen(),"locked":app.media.locked,"stage":app.in_stage(),"video":app.media.playing(),
         "part":part,"live":p.live,"offline":p.offline,"paused":p.paused,"frame":p.video_ready,
         "position":p.position_ms,"duration":p.duration_ms,"speed":p.speed,"volume":p.volume,"audioOnly":p.audio_only,

@@ -82,6 +82,7 @@ libloading = "0.8"
 bytemuck = "1"
 
 [dev-dependencies]
+rusqlite = { version = "0.38", features = ["bundled"] }
 miaobb-native-host = { path = "src/host", features = ["test-fixtures"] }
 
 [profile.dev]

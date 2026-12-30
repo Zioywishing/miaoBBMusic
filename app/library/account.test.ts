@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { libraryEvent as dispatch } from './index';
+import { createLibrary } from './index';
+import { FavoriteDrafts } from './favorites';
+const dispatch = createLibrary(new FavoriteDrafts());
 import type { LoginRead } from './account';
 import { preferenceReads, preferences } from './preferences';
 

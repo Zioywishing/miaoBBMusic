@@ -2017,6 +2017,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rquickjs",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

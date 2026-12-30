@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { libraryEvent as event } from './index';
+import { createLibrary } from './index';
+import { FavoriteDrafts } from './favorites';
+const event = createLibrary(new FavoriteDrafts());
 import { activity, download, listSummary } from './activity';
 import { confirmed, draft, importPlan, selection, summary, validate } from './favorites';
 import { daySelection, folderPolicy, local, request, resources } from './policy';

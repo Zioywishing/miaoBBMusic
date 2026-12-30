@@ -77,14 +77,6 @@ impl Tracks {
             .tracks(&event)
             .map_err(|_| "播放轨道策略执行失败，请重试".to_owned())
     }
-    pub(super) fn selection(&self) -> Selection {
-        Selection {
-            primary: self.primary,
-            secondary: self.secondary,
-            offset: self.offset_ms,
-            page: self.line_page,
-        }
-    }
     pub(super) fn select(&mut self, selection: Selection) {
         self.primary = selection.primary;
         self.secondary = selection.secondary;
@@ -112,7 +104,7 @@ impl Tracks {
         Some(p)
     }
     pub(super) fn update_preferences(&mut self, next: Settings) -> Result<()> {
-        let plan:PreferencesPlan=self.decide(json!({"type":"settings","selection":self.selection(),
+        let plan:PreferencesPlan=self.decide(json!({"type":"settings",
             "previous":self.settings.get().map(Settings::project),"next":next.project(),"tracks":self.remotes()}))?;
         self.select(plan.selection);
         if plan.reset_subtitles {
@@ -141,8 +133,8 @@ impl Tracks {
             .get()
             .filter(|_| catalog_changed)
             .map(|c| if c.chapters.is_ok() { "ready" } else { "error" });
-        let plan:Plan=self.decide(json!({"type":"sync","preferences":self.preferences(),
-            "resources":self.resources(),"selection":self.selection(),"chapterResult":chapter_result}))?;
+        let plan: Plan = self.decide(json!({"type":"sync","preferences":self.preferences(),
+            "resources":self.resources(),"chapterResult":chapter_result}))?;
         if plan.cues.len() != self.catalog.get().map_or(0, |c| c.tracks.len()) {
             return Err("字幕列表已变化，请重试".into());
         }
@@ -187,6 +179,7 @@ impl Tracks {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn should_flush(&self, saving: bool, pending: bool) -> Result<bool> {
         self.decide(json!({"type":"flush","saving":saving,"pending":pending}))
     }

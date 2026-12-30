@@ -27,6 +27,7 @@ pub(super) enum Begin {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Receipt {
     pub accepted: bool,
+    pub message: Option<String>,
     pub update: Option<Update>,
     pub failure: Option<Failure>,
     pub follow: Option<bool>,

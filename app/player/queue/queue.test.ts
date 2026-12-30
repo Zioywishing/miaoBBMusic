@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
-import { QueueController, queueEvent } from '../queue';
+import { QueueController, createQueueEvent } from '../queue';
+import { Settings } from '../../account/settings';
+const queueEvent = createQueueEvent(new Settings());
 import { List, item, type Fields, type Item } from './list';
 
 type Input = Parameters<typeof queueEvent>[0];
@@ -33,7 +35,8 @@ const context = {
   chapters: [],
 };
 function fixture(settings: Fields = {}) {
-  const q = new QueueController();
+  const preferences = new Settings();
+  const q = new QueueController(preferences);
   const run = (e: Input) => {
     const result = q.event(e);
     if ('invalid' in result) throw new Error(result.invalid);
@@ -44,8 +47,17 @@ function fixture(settings: Fields = {}) {
     run({ type: 'action', method: 'queue.' + name, payload, position });
   const begin = (entry: Item | null, position = 0) => run({ type: 'begin', entry, position });
   const enqueue = (items: Fields[], play = false) => run({ type: 'enqueue', items, play });
-  const settingsReply = (value: Fields | null, source: 'load' | 'refresh' | 'update' = 'refresh') =>
-    run({ type: 'settings', value, source });
+  const settingsReply = (
+    value: Fields | null,
+    source: 'load' | 'refresh' | 'update' = 'refresh',
+  ) => {
+    if (source !== 'update') return run({ type: 'settings', value, source });
+    const work = preferences.next();
+    if (!work) throw new Error('unexpected write completion');
+    const completed = preferences.finish(work.id, value);
+    if (!completed) throw new Error('lost write completion');
+    return run({ type: 'projectSettings', patch: completed.patch, failed: !value });
+  };
   expect(run({ type: 'init' }).effects.store).toEqual([{ op: 'load' }]);
   const loaded = settingsReply({ enablePlayQueue: true, ...settings }, 'load');
   return { run, action, begin, enqueue, settingsReply, loaded };
@@ -513,7 +525,8 @@ test('pending preference acknowledgements cannot change the active mode or postp
 });
 
 test('clear before the first storage completion suppresses restore', () => {
-  const q = new QueueController();
+  const preferences = new Settings();
+  const q = new QueueController(preferences);
   q.event({ type: 'init' });
   q.event({ type: 'action', method: 'queue.clear', payload: {}, position: 0 });
   const loaded = q.event({

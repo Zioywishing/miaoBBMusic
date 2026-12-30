@@ -3,6 +3,7 @@ import { Inbox, type InboxEvent, type InboxView } from '../features/inbox';
 import { Suggestions, type SuggestionEvent } from '../features/suggestions';
 
 type Input =
+  | { type: 'moveSuggestion'; page: number; down: boolean }
   | SuggestionEvent
   | InboxEvent
   | { type: 'complete'; results: Completion[] }
@@ -11,7 +12,8 @@ type Effects = {
   delayMs?: number | null;
   inbox?: InboxView;
   retry?: string;
-  suggestions?: { page: number; term: string; items: string[] };
+  clearSuggestions?: boolean;
+  suggestions?: { index?: number; page: number; term: string; items: string[] };
 };
 
 export function createEvents(api: Capabilities) {
@@ -29,9 +31,18 @@ export function createEvents(api: Capabilities) {
         case 'complete':
           for (const result of event.results) api.complete(result);
           break;
+        case 'moveSuggestion': {
+          const value = suggestions.move(event.page, event.down);
+          if (value) effects.suggestions = value;
+          break;
+        }
         case 'edit':
         case 'due':
         case 'blur':
+          if (event.type !== 'due') {
+            effects.clearSuggestions = true;
+            delete effects.suggestions;
+          }
           effects.delayMs = suggestions.input(event);
           break;
         case 'close':

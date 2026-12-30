@@ -122,60 +122,40 @@ pub(crate) async fn load(
 
 /// Only mutations explicitly produced by these pages are accepted here.
 pub async fn run(host: &Host, method: &str, payload: Value) -> Result<String> {
-    let message = match method {
-        "video.interact" => match s(&payload["action"]) {
-            "like" => "已点赞",
-            "unlike" => "已取消点赞",
-            "coin" => "已投币",
-            "triple" => "已一键三连",
-            "follow" => "已关注",
-            "unfollow" => "已取消关注",
-            _ => return Err("未知的视频操作".into()),
-        },
-        "dynamic.like" => {
-            if yes(&payload["like"]) {
-                "已点赞"
-            } else {
-                "已取消点赞"
-            }
+    // Native capability and payload guards run even for a forged binding.
+    match method {
+        "video.interact"
+            if !matches!(
+                s(&payload["action"]),
+                "like" | "unlike" | "coin" | "triple" | "follow" | "unfollow"
+            ) =>
+        {
+            return Err("未知的视频操作".into());
         }
-        "comments.like" => {
-            if yes(&payload["liked"]) {
-                "已点赞"
-            } else {
-                "已取消点赞"
-            }
-        }
-        "comments.post" => {
-            if s(&payload["message"]).is_empty() {
-                return Err("请输入评论内容".into());
-            }
-            "评论已发送"
-        }
-        "comments.delete" => "评论已删除",
-        "watchLater.add" => "已加入稍后再看",
-        "watchLater.remove" => "已移出稍后再看",
-        "downloads.start" => "已加入下载列表",
-        "pgc.follow" => {
-            if yes(&payload["follow"]) {
-                "已追看"
-            } else {
-                "已取消追看"
-            }
-        }
-        "pgc.updateFollowStatus" | "pgc.followStatusUpdate" => "已更新追看状态",
-        "relation.setUserTags" => "已更新关注分组",
-        "relation.createTag" => "已创建分组",
-        "relation.renameTag" => "已重命名分组",
-        "relation.deleteTag" => "已删除分组",
-        "search.history.remove" => "已移除搜索记录",
-        "search.history.clear" => "已清空搜索记录",
-        "blocklist.addUp" => "已屏蔽此 UP 主",
-        "blocklist.removeUp" => "已取消屏蔽",
+        "comments.post" if s(&payload["message"]).is_empty() => return Err("请输入评论内容".into()),
+        "video.interact"
+        | "dynamic.like"
+        | "comments.like"
+        | "comments.post"
+        | "comments.delete"
+        | "watchLater.add"
+        | "watchLater.remove"
+        | "downloads.start"
+        | "pgc.follow"
+        | "pgc.updateFollowStatus"
+        | "pgc.followStatusUpdate"
+        | "relation.setUserTags"
+        | "relation.createTag"
+        | "relation.renameTag"
+        | "relation.deleteTag"
+        | "search.history.remove"
+        | "search.history.clear"
+        | "blocklist.addUp"
+        | "blocklist.removeUp" => {}
         _ => return Err("不支持的操作".into()),
-    };
+    }
     let result = call(host, method, payload).await?;
-    Ok(s(&result["message"]).if_empty(message).to_owned())
+    Ok(s(&result["message"]).to_owned())
 }
 
 fn page(title: impl Into<String>) -> Page {

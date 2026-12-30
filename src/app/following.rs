@@ -24,7 +24,6 @@ impl Following {
     }
 
     pub(super) fn clear(&mut self) {
-        self.epoch += 1;
         self.portal = Value::Null;
         self.loading = false;
         self.tabs.clear();
@@ -76,16 +75,23 @@ impl App {
         from
     }
 
-    pub(super) fn ensure_portal(&mut self, refresh: bool) {
-        if self.social::<bool>(json!({"type":"portal","refresh":refresh,
-            "signedIn":self.auth["status"]=="authenticated","loading":self.following.loading,
-            "loaded":!self.following.portal.is_null()}))
-            != Some(true)
-        {
-            return;
+    pub(super) fn clear_portal(&mut self) {
+        self.following.clear();
+        if let Some(epoch) = self.social(json!({"type":"clearPortal"})) {
+            self.following.epoch = epoch;
         }
+    }
+    pub(super) fn ensure_portal(&mut self, refresh: bool) {
+        self.request_portal(refresh, false)
+    }
+    pub(super) fn request_portal(&mut self, refresh: bool, force: bool) {
+        let Some(Some(epoch)) = self.social::<Option<u64>>(json!({"type":"requestPortal",
+            "refresh":refresh,"force":force,"signedIn":self.auth["status"]=="authenticated"}))
+        else {
+            return;
+        };
         self.following.loading = true;
-        self.following.epoch += 1;
+        self.following.epoch = epoch;
         let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.following.epoch);
         self.runtime.spawn(async move {
             let _ = tx.send(Event::Portal(
@@ -142,7 +148,7 @@ impl App {
                 crate::social_ui::indicator(&plan.to),
             );
         }
-        self.screen.route = target.clone();
+        self.select_route(target.clone());
         self.focus = None;
         self.hover = None;
         self.retry = None;

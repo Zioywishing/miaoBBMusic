@@ -263,7 +263,8 @@ fn search_stale_results_and_non_ascii_selection() {
     assert_eq!(b.app.input_text(), Some("🐈文"));
     b.app.replace_text("新名字");
     let generation = b.app.generation;
-    b.app.publish_suggestions(generation, "旧名字", json!(["旧名字"]));
+    b.app
+        .publish_suggestions(generation, "旧名字", json!(["旧名字"]));
     assert!(b.app.screen.route.params["_suggestions"].is_null());
     let generation = b.app.generation;
     b.app.navigate(&mut b.engine, Route::root("settings"), true);
@@ -584,7 +585,7 @@ fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
 fn cover_from_a_related_video_uses_its_own_radius_and_press_transform() {
     let mut b = inline_video_bench();
     b.resize(1138., 711., 1.);
-    b.app.screen.route.params["watchSide"] = json!("related");
+    b.app.patch_fields(json!({"watchSide":"related"}));
     b.app.screen.edit().extra = json!({
         "detail":{"bvid":"BV1INLINE"},
         "supplemented":true,
@@ -770,7 +771,7 @@ fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
         cover: String::new(),
         start_ms: 0,
     });
-    b.app.modal = Some(Modal::Drawer("plugins".into()));
+    b.app.present_modal(Modal::Drawer("plugins".into()), false);
     b.app.offsets = Some(Offsets::from([("drawer", [0., 136.])]));
     let edit = Action::Input {
         label: "场景".into(),
@@ -785,7 +786,7 @@ fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
     b.app.offsets = None;
     b.app.replace_text("测试");
     b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.route.params["draft"], "测试");
+    assert_eq!(b.app.screen.projection().params["draft"], "测试");
     assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
     assert_eq!(b.app.offsets.as_ref().unwrap()["drawer"], [0., 136.]);
     assert!(!b.app.wants_text());
@@ -865,7 +866,7 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
     b.tap(search.center_x(), search.center_y());
     assert_eq!(b.app.screen.route.name, "search");
     // Keep I/O and actual user input out of the clock-only portion.
-    b.app.generation += 1;
+    assert!(b.app.page_event("cancel", false));
     b.draw();
     let nodes = b.app.scene.layers.clone();
     let before = b.engine.viewport_stats(VP).unwrap();
@@ -885,9 +886,7 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
             .unwrap()
             .map_point(target.center());
         assert!(matches!(
-            b.app
-                .scene
-                .action_at(&mut b.engine, center.x, center.y),
+            b.app.scene.action_at(&mut b.engine, center.x, center.y),
             Some(Action::Run("ui.focus", _))
         ));
     }
@@ -1227,7 +1226,14 @@ fn poster_can_return_before_autoplay_and_missing_destination_falls_back() {
         b.draw();
         assert!(!b.app.in_stage());
         if stale_target {
-            b.app.retained_pages.values_mut().next_back().unwrap().edit().blocks.clear();
+            b.app
+                .retained_pages
+                .values_mut()
+                .next_back()
+                .unwrap()
+                .edit()
+                .blocks
+                .clear();
         }
         assert!(b.app.back(&mut b.engine));
         assert!(matches!(
@@ -1299,7 +1305,7 @@ fn menu_dpad_navigation_skips_the_scrim_and_wraps() {
     b.app.key(&mut b.engine, Key::ShiftTab);
     assert_eq!(focused(&b.app), option(2).action);
     b.app.key(&mut b.engine, Key::Enter);
-    assert_eq!(b.app.screen.route.params["picked"], 2);
+    assert_eq!(b.app.screen.projection().params["picked"], 2);
 }
 
 #[test]
@@ -1366,9 +1372,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
             .search
             .center();
         assert!(matches!(
-            b.app
-                .scene
-                .action_at(&mut b.engine, point.x, point.y),
+            b.app.scene.action_at(&mut b.engine, point.x, point.y),
             Some(Action::Go(Route { name: "search", .. }))
         ));
     }
@@ -1464,8 +1468,9 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         b.settled();
         let dock = b.app.navigation.dock(w, h, b.app.safe, true);
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
-        let ids =
-            |b: &mut Bench| pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().binding_id);
+        let ids = |b: &mut Bench| {
+            pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().binding_id)
+        };
         let initial = ids(&mut b);
         let before = b.app.retained_pages.len();
         b.app.pointer_down(&mut b.engine, pts[0].x, pts[0].y);
@@ -1633,7 +1638,7 @@ fn system_notifications_acknowledge_only_a_displayed_first_page_and_recount() {
     assert_eq!(after["reply"], initial["reply"]);
     assert_eq!(b.app.inbox.counts, after);
     assert_eq!(b.app.screen.page.extra["unread"], after);
-    b.app.publish_counts(before,initial);
+    b.app.publish_counts(before, initial);
     assert_eq!(b.app.inbox.counts, after);
     let epoch = b.app.inbox.epoch;
     for _ in 0..3 {
@@ -1794,7 +1799,7 @@ fn watch_tabs_share_collapse_and_keep_the_long_list_behind_a_short_one() {
         let center = r.center();
         b.tap(center.x, center.y);
         b.draw();
-        assert_eq!(b.app.screen.route.params["watchSide"], key);
+        assert_eq!(b.app.screen.projection().params["watchSide"], key);
     };
     let fold = b.app.scene.offsets()["watch.fold"][1];
     assert!(fold > 0.);
@@ -1902,7 +1907,12 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     let generation = b.app.generation;
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(generation, b.app.operation.unwrap(), "comments.post", Err("失败".into())),
+        Event::Mutated(
+            generation,
+            b.app.operation.unwrap(),
+            "comments.post",
+            Err("失败".into()),
+        ),
     );
     assert!(b.app.discussion.failed && !b.app.discussion.sending);
     assert_eq!(b.app.input_text(), Some("你好"));
@@ -1912,7 +1922,8 @@ fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
     b.app.receive(
         &mut b.engine,
         Event::Posted(
-            generation,b.app.operation.unwrap(),
+            generation,
+            b.app.operation.unwrap(),
             json!({"rpid":1000,"memberName":"本人","message":"你好"}),
         ),
     );
@@ -2364,7 +2375,8 @@ fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
     b.app.media.fullscreen = false;
     b.app.player.status.paused = true;
     b.app.refresh = Some(t2 - Duration::from_secs(5));
-    b.app.modal = Some(Modal::Confirm("确认？".into(), Action::Back));
+    b.app
+        .present_modal(Modal::Confirm("确认？".into(), Action::Back), false);
     b.app.tick_async(&mut b.engine, t2);
     b.app.dirty = false;
     b.app.rebuild = false;
@@ -2712,7 +2724,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     );
     b.draw();
     b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.route.params["confirmed"], true);
+    assert_eq!(b.app.screen.projection().params["confirmed"], true);
     assert!(b.app.modal.is_none());
     assert!(
         matches!(b.app.popup.closing(), Some(Modal::Confirm(..))),
@@ -2734,7 +2746,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     b.draw();
     b.app.replace_text("新名");
     b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.route.params["renamed"], "新名");
+    assert_eq!(b.app.screen.projection().params["renamed"], "新名");
     assert!(b.app.modal.is_none());
     assert!(
         matches!(b.app.popup.closing(), Some(Modal::Input(..))),
@@ -2756,7 +2768,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
         &mut b.engine,
         Action::Run("ui.params", json!({"picked": 9})),
     );
-    assert_eq!(b.app.screen.route.params["picked"], 9);
+    assert_eq!(b.app.screen.projection().params["picked"], 9);
     assert!(b.app.modal.is_none());
     assert!(
         matches!(b.app.popup.closing(), Some(Modal::Menu(..))),
@@ -2772,7 +2784,7 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
         cover: String::new(),
         start_ms: 0,
     });
-    b.app.modal = Some(Modal::Drawer("plugins".into()));
+    b.app.present_modal(Modal::Drawer("plugins".into()), false);
     b.draw();
     b.settled();
     b.app.dispatch(
@@ -3214,7 +3226,15 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
         !b.app.loading,
         "same-videoId replace.detail must retain page"
     );
-    assert!(b.app.detail_part_switch);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .program()
+            .navigation::<Value>(&json!({"op":"lifecycle","step":"inspect"}))
+            .unwrap()["partSwitch"],
+        true
+    );
     let id = b.app.generation;
     let mut part2 = Page::default();
     part2.extra = json!({
@@ -4459,6 +4479,21 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
             apk_path: apk_path.clone(),
         };
     }
+    let owner = b.app.scene.script.program();
+    let issued: Value = owner
+        .updater(&json!({"type":"begin","canInstall":true}))
+        .unwrap();
+    assert_eq!(issued["action"], "download");
+    assert!(
+        owner
+            .updater::<bool>(&json!({"type":"downloaded","id":issued["id"],"verified":true}))
+            .unwrap()
+    );
+    assert!(
+        owner
+            .updater::<bool>(&json!({"type":"installation","id":42}))
+            .unwrap()
+    );
     b.app.updater.install_request = Some(42);
     b.app.handle_platform_event(
         &mut b.engine,
@@ -4494,7 +4529,8 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
     b.draw();
 
     // Cancel closes via unified popup.hide animation (motion invariant #2).
-    b.app.dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
+    b.app
+        .dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
     assert!(b.app.modal.is_none());
     assert!(
         matches!(b.app.popup.closing(), Some(Modal::Update(_))),
@@ -4509,11 +4545,15 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
     b.app.set_reduced_motion(true);
-    b.app.navigate(&mut b.engine, Route::root("messages"), false);
+    b.app
+        .navigate(&mut b.engine, Route::root("messages"), false);
     b.settled();
 
     let gen_before = b.app.generation;
-    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], false);
+    assert_eq!(
+        b.app.screen.page.extra["items"][0]["target"]["liked"],
+        false
+    );
 
     let like_action = b
         .app
@@ -4537,9 +4577,17 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
     // Simulate a server error: state rolls back cleanly to false and notifies user.
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(gen_before, b.app.operation.unwrap(), "comments.like", Err("网络异常".into())),
+        Event::Mutated(
+            gen_before,
+            b.app.operation.unwrap(),
+            "comments.like",
+            Err("网络异常".into()),
+        ),
     );
-    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], false);
+    assert_eq!(
+        b.app.screen.page.extra["items"][0]["target"]["liked"],
+        false
+    );
     assert!(b.app.optimistic.is_none());
     assert!(
         b.app
@@ -4601,7 +4649,12 @@ fn optimistic_dynamic_like_syncs_count_and_rolls_back_on_error() {
     // Rollback on failure restores exact original liked flag and count.
     b.app.receive(
         &mut b.engine,
-        Event::Mutated(gen_before, b.app.operation.unwrap(), "dynamic.like", Err("点赞失败".into())),
+        Event::Mutated(
+            gen_before,
+            b.app.operation.unwrap(),
+            "dynamic.like",
+            Err("点赞失败".into()),
+        ),
     );
     assert_eq!(
         b.app.screen.page.extra["article"]["liked"],
@@ -4619,7 +4672,8 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
     let mut b = Bench::new();
     b.resize(1280., 800., 1.);
     b.app.set_reduced_motion(true);
-    b.app.navigate(&mut b.engine, Route::root("messages"), false);
+    b.app
+        .navigate(&mut b.engine, Route::root("messages"), false);
     b.settled();
 
     let reply_action = b
@@ -4745,20 +4799,20 @@ fn local_patch_removes_watch_later_without_full_reload() {
 }
 
 #[test]
-fn stale_bindings_are_invalid_after_content_replacement_and_remount(){
-    let mut b=Bench::new();
-    b.resize(390.,844.,1.);
+fn stale_bindings_are_invalid_after_content_replacement_and_remount() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
     b.app.set_reduced_motion(true);
     b.settled();
     let id=b.app.scene.order.iter().copied().find(|node|matches!(b.app.scene.actions.get(node),Some(Action::Go(route)) if route.name=="detail")).unwrap();
-    let hit=b.app.scene.target(&mut b.engine,id).unwrap();
-    let original=b.app.scene.bound(&hit).unwrap().clone();
-    let mut expired=hit.clone();
-    expired.view_generation=expired.view_generation.wrapping_add(1);
+    let hit = b.app.scene.target(&mut b.engine, id).unwrap();
+    let original = b.app.scene.bound(&hit).unwrap().clone();
+    let mut expired = hit.clone();
+    expired.view_generation = expired.view_generation.wrapping_add(1);
     assert!(b.app.scene.bound(&expired).is_none());
-    b.app.scene.actions.insert(id,Action::Back);
+    b.app.scene.actions.insert(id, Action::Back);
     assert!(b.app.scene.bound(&hit).is_none());
-    b.app.scene.actions.insert(id,original);
+    b.app.scene.actions.insert(id, original);
     b.app.invalidate();
     b.settled();
     assert!(b.app.scene.bound(&hit).is_none());
@@ -4796,7 +4850,10 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
     let open = Action::Go(Route::root("settings"));
     b.app.scene.actions.insert(node, open.clone());
     b.app.pointer_down(&mut b.engine, 36., 80.);
-    b.app.scene.actions.insert(node, Action::Go(Route::root("search")));
+    b.app
+        .scene
+        .actions
+        .insert(node, Action::Go(Route::root("search")));
     b.app.pointer_up(&mut b.engine, 36., 80.);
     assert_eq!(b.app.screen.route.name, "home");
     b.app.scene.actions.insert(node, open.clone());
@@ -4832,26 +4889,110 @@ fn reaction_failure_restores_previews_and_retains_newer_counts() {
         ..Default::default()
     });
     let generation = b.app.generation;
-    b.app.mutate("comments.like", json!({"rpid":id,"liked":true}));
+    b.app
+        .mutate("comments.like", json!({"rpid":id,"liked":true}));
     let ticket = b.app.optimistic.expect("optimistic like");
     let main = &b.app.screen.page.extra["comments"];
     assert_eq!(main["items"][0]["repliesPreview"][0]["liked"], true);
     assert_eq!(main["pinned"], already);
     let focus = b.app.discussion.focused.as_mut().unwrap();
-    assert_eq!(focus.replies[0]["likeCount"],3);
+    assert_eq!(focus.replies[0]["likeCount"], 3);
     focus.replies[0]["likeCount"] = json!(8);
     let thread = b.app.discussion.thread.as_mut().unwrap();
-    assert_eq!(thread.page["items"][0]["likeCount"],12);
+    assert_eq!(thread.page["items"][0]["likeCount"], 12);
     thread.page["items"][0]["liked"] = json!(false);
     thread.page["items"][0]["likeCount"] = json!(19);
-    b.app.receive(&mut b.engine, Event::Mutated(generation, ticket, "comments.like", Err("offline".into())));
+    b.app.receive(
+        &mut b.engine,
+        Event::Mutated(generation, ticket, "comments.like", Err("offline".into())),
+    );
     let main = &b.app.screen.page.extra["comments"];
-    assert_eq!(main["items"][0]["repliesPreview"][0],original);
-    assert_eq!(main["pinned"],already);
-    let focus=b.app.discussion.focused.as_ref().unwrap();
-    assert_eq!(focus.root.as_ref().unwrap(),&json!({"rpid":id}));
-    assert_eq!(focus.replies[0],json!({"rpid":id,"liked":false,"likeCount":8}));
-    let thread=b.app.discussion.thread.as_ref().unwrap();
-    assert_eq!(thread.original,original);
-    assert_eq!(thread.page["items"][0]["likeCount"],19);
+    assert_eq!(main["items"][0]["repliesPreview"][0], original);
+    assert_eq!(main["pinned"], already);
+    let focus = b.app.discussion.focused.as_ref().unwrap();
+    assert_eq!(focus.root.as_ref().unwrap(), &json!({"rpid":id}));
+    assert_eq!(
+        focus.replies[0],
+        json!({"rpid":id,"liked":false,"likeCount":8})
+    );
+    let thread = b.app.discussion.thread.as_ref().unwrap();
+    assert_eq!(thread.original, original);
+    assert_eq!(thread.page["items"][0]["likeCount"], 19);
+}
+
+#[test]
+fn account_switch_discards_private_projections_and_rejects_same_page_aba() {
+    let mut b = Bench::new();
+    b.settled();
+    let alice = json!({"status":"authenticated","user":{"id":u64::MAX}});
+    let bob = json!({"status":"authenticated","user":{"id":u64::MAX-1}});
+    let base = json!({"themeMode":"light"});
+    let app = &mut b.app;
+    app.observe_session(&mut b.engine, "page", alice.clone(), &base, &Value::Null)
+        .unwrap();
+    app.start_read().unwrap();
+    let first = app.session_read.clone();
+    app.patch_fields(json!({"filter":"alice"}));
+    app.screen.edit().extra = json!({"private":"alice"});
+    app.notify("old");
+    let switched = app
+        .observe_session(&mut b.engine, "snapshot", bob.clone(), &base, &first)
+        .unwrap();
+    assert!(switched.reload);
+    assert!(app.screen.page.extra.is_null() && app.screen.fields.is_null());
+    assert!(app.toast.is_none());
+    app.start_read().unwrap();
+    let second = app.session_read.clone();
+    app.observe_session(&mut b.engine, "page", alice.clone(), &base, &second)
+        .unwrap();
+    app.receive(
+        &mut b.engine,
+        Event::Snapshot(
+            app.generation,
+            first,
+            json!({"auth":bob,"settings":{"themeMode":"dark"}}),
+        ),
+    );
+    assert_eq!(app.auth, alice);
+    assert_eq!(app.settings, base);
+}
+
+#[test]
+fn failed_mini_preference_keeps_playback_until_a_successful_commit() {
+    let mut b = Bench::new();
+    b.settled();
+    b.app.set_reduced_motion(true);
+    b.app
+        .navigate(&mut b.engine, Route::root("settings"), false);
+    b.settled();
+    let db = rusqlite::Connection::open(b.dir.path().join("user-data.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_preference BEFORE INSERT ON app_state
+          WHEN NEW.state_key='settings' BEGIN SELECT RAISE(ABORT,'fixture: read only'); END;",
+    )
+    .unwrap();
+    let original = b.app.settings.clone();
+    let playing = Action::Play {
+        video_id: "BV1a".to_owned(),
+        part_id: "42".to_owned(),
+        title: "test".to_owned(),
+        cover: String::new(),
+        start_ms: 0,
+    };
+    b.app.media.current = Some(playing.clone());
+    let change = Action::Run("settings.update", json!({"enableMiniPlayer":false}));
+    b.app.dispatch(&mut b.engine, change.clone());
+    assert_eq!(b.app.settings["enableMiniPlayer"], false);
+    assert!(b.app.playback_policy.mini);
+    assert_eq!(b.app.media.current.as_ref(), Some(&playing));
+    b.settled();
+    assert!(b.app.operation.is_none());
+    assert_eq!(b.app.settings, original);
+    assert_eq!(b.app.media.current.as_ref(), Some(&playing));
+    db.execute_batch("DROP TRIGGER fail_preference").unwrap();
+    b.app.dispatch(&mut b.engine, change);
+    assert!(b.app.media.playing());
+    b.settled();
+    assert!(!b.app.playback_policy.mini);
+    assert!(!b.app.media.playing());
 }

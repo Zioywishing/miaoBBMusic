@@ -26,11 +26,13 @@ mod input;
 mod media;
 mod navigation;
 mod overlay_motion;
+mod overlays;
 mod platform_view;
 pub(crate) mod popup;
 mod reactions;
 mod render;
 mod router;
+pub(crate) mod session;
 pub(crate) mod shortcuts;
 mod update;
 mod writes;
@@ -89,6 +91,7 @@ impl UiSender {
 }
 
 struct Notice {
+    ticket: u64,
     text: String,
     label: &'static str,
     action: Action,
@@ -590,7 +593,6 @@ pub struct App {
     navigation: crate::chrome::NavigationBar,
     tab_cache: router::Resources,
     need_snapshot: bool,
-    detail_part_switch: bool,
     generation: u64,
     loading: bool,
     fetching: bool,
@@ -603,6 +605,7 @@ pub struct App {
     refresh: Option<Instant>,
     drawer_parent: Option<(String, Offsets)>,
     notice: Option<Notice>,
+    toast_ticket: u64,
     closing_notice: Option<Notice>,
     error: Option<String>,
     retry: Option<Action>,
@@ -613,7 +616,10 @@ pub struct App {
     updater: update::UpdateController,
     settings: Value,
     auth: Value,
-    dismissed_session: Option<u64>,
+    session_read: Value,
+    playback_policy: session::Policy,
+    settings_io: std::rc::Rc<session::Writer>,
+    reported_rejection: Option<u64>,
     tasks: crate::bindings::Tasks,
     inbox: inbox::Inbox,
     following: Following,
@@ -650,6 +656,7 @@ pub struct App {
     hover: Option<Target>,
     focus: Option<usize>,
     editor: Editor,
+    suggestions: Value,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
     gesture_insets: [f32; 4],
@@ -727,6 +734,9 @@ impl App {
             "last":settings["lastFeedCategory"]}),
             )?,
         );
+        let playback_policy = session::boot(&program, &snapshot["auth"], &settings)?;
+        let settings_io =
+            session::Writer::new(program.clone(), handle.clone(), host.clone(), wake.clone());
         let tab_cache = router::Resources::new(program);
         let mut images = Images::new(handle.clone())?;
         images.attach_host(host.clone());
@@ -736,7 +746,13 @@ impl App {
         player.set_wakeup(wake.clone());
         let mut tracks = Tracks::new(host.clone(), handle.clone(), scene.script.program());
         tracks.set_wakeup(wake.clone());
-        let queue = Queue::with_wakeup(host.clone(), handle, wake.clone(), scene.script.program());
+        let queue = Queue::with_wakeup(
+            host.clone(),
+            handle,
+            wake.clone(),
+            scene.script.program(),
+            settings_io.clone(),
+        );
         let mut live_chat = crate::live_chat::LiveChat::default();
         live_chat.set_wakeup(wake.clone());
 
@@ -786,7 +802,6 @@ impl App {
             fills: 0,
             tab_cache,
             need_snapshot: false,
-            detail_part_switch: false,
             generation: 0,
             loading: true,
             fetching: false,
@@ -799,6 +814,7 @@ impl App {
             refresh: None,
             drawer_parent: None,
             notice: None,
+            toast_ticket: 0,
             closing_notice: None,
             error: None,
             retry: None,
@@ -809,7 +825,10 @@ impl App {
             updater: update::UpdateController::default(),
             settings,
             auth: snapshot["auth"].clone(),
-            dismissed_session: None,
+            session_read: Value::Null,
+            settings_io,
+            playback_policy,
+            reported_rejection: None,
             tasks: Default::default(),
             inbox: Default::default(),
             read_at: now,
@@ -840,6 +859,7 @@ impl App {
             hover: None,
             focus: None,
             editor: Editor::default(),
+            suggestions: Value::Null,
             suggest_at: None,
             safe: [0.; 4],
             gesture_insets: [0.; 4],
@@ -1255,9 +1275,15 @@ impl App {
         action: Action,
         lifetime: u64,
     ) {
+        let Some(overlays::Message { ticket, lifetime }) =
+            self.overlay(json!({"op":"offer","lifetime":lifetime}))
+        else {
+            return;
+        };
         self.toast = None;
         self.closing_notice = None;
         self.notice = Some(Notice {
+            ticket,
             text: text.into(),
             label,
             action,
@@ -1268,6 +1294,7 @@ impl App {
     }
     fn dismiss_notice(&mut self) {
         if let Some(old) = self.notice.take() {
+            self.overlay::<bool>(json!({"op":"dismiss","ticket":old.ticket}));
             if !self.reduced {
                 self.closing_notice = Some(old);
             } else {
@@ -1279,7 +1306,15 @@ impl App {
     }
     fn notify(&mut self, text: impl Into<String>) {
         self.dismiss_notice();
-        self.toast = Some((text.into(), crate::motion::now() + Duration::from_secs(3)));
+        let Some(overlays::Message { ticket, lifetime }) = self.overlay(json!({"op":"notify"}))
+        else {
+            return;
+        };
+        self.toast_ticket = ticket;
+        self.toast = Some((
+            text.into(),
+            crate::motion::now() + Duration::from_millis(lifetime),
+        ));
         self.invalidate()
     }
     fn moved(&mut self) {
@@ -1392,6 +1427,7 @@ impl App {
             && !self.popup.active()
             && !self.overlays.active()
             && !self.fetching
+            && self.operation.is_none()
             && !self.appending
             && self.extras.is_none()
             && !self.scene.script.animating()
@@ -1419,7 +1455,7 @@ impl App {
         self.media.fullscreen = false;
         self.media.locked = false;
         self.media.transition = None;
-        self.drawer_parent = None;
+        self.forget_drawer();
         self.close_modal(true);
         self.media.show();
         self.invalidate()
@@ -1552,6 +1588,7 @@ impl App {
 
     /// Non-visual async queue draining and due timer dispatch (zero GPU access).
     pub(crate) fn tick_async(&mut self, engine: &mut UiEngine, now: Instant) -> bool {
+        self.poll_settings(engine);
         self.poll_extensions(engine, now);
         // A worker may enqueue its next owner continuation immediately after
         // receiving the last one. Bound turns so input and deadlines run too.
@@ -1576,14 +1613,7 @@ impl App {
                 self.wake.wake();
             }
         }
-        let rejected = self.host.session_rejection();
-        let expired = self.auth["status"] == "authenticated"
-            && rejected.is_some()
-            && rejected != self.dismissed_session;
-        if (self.settings["sessionExpired"] == true) != expired {
-            self.settings["sessionExpired"] = json!(expired);
-            self.invalidate();
-        }
+        self.report_rejection(false);
         if self.images.pending() {
             let failed = self.images.failure_stamp();
             if self.images.poll() {
@@ -1607,7 +1637,11 @@ impl App {
         if self.notice.as_ref().is_some_and(|n| now >= n.expires) {
             self.dismiss_notice();
         }
-        if self.toast.as_ref().is_some_and(|t| now >= t.1) {
+        if self.toast.as_ref().is_some_and(|t| now >= t.1)
+            && self
+                .overlay::<bool>(json!({"op":"expire","ticket":self.toast_ticket}))
+                .unwrap_or(false)
+        {
             self.toast = None;
             self.invalidate()
         }

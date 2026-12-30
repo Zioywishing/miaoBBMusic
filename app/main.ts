@@ -1,30 +1,19 @@
+import { createOwners } from './application/owners';
 import { platformEvent } from './application/platform';
 import { controlsEvent } from './player/controls';
 import { watchEvent } from './player/watch';
 import { drawerEvent } from './player/drawer';
-import { composerEvent } from './social/composer';
 import { socialControls } from './social/controls';
-import { documentsEvent } from './features/documents';
 import { tileMenuEvent } from './features/tileMenu';
 import { preferenceControls as preferences } from './features/preferences';
-import { tracksEvent } from './player/tracks';
-import { downloadsEvent } from './downloads';
 import { resumePrompt } from './player/resume';
 import { keyboardEvent } from './application/keyboard';
 import { commandEvent } from './application/commands';
-import { pluginsEvent } from './plugins';
-import { socialEvent } from './social';
-import { libraryEvent } from './library';
 import { compose } from './views/composition';
 import { nativeLayers } from './views/attachments';
 import { takePort } from './native/tasks';
-import { createEvents } from './application/events';
 import { discoveryEvent } from './features/discovery';
-import { queueEvent } from './player/queue';
 import { startupEvent } from './player/startup';
-import { createRouter } from './router';
-import { createWrites } from './application/writes';
-import { updateEvent } from './features/update';
 import {
   engine,
   hexColor4f,
@@ -357,31 +346,20 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
 
 let app: ReturnType<typeof mount> | undefined;
 export const bridge = {
-  ...createEvents(takePort()),
+  ...createOwners(takePort()),
   keyboard: keyboardEvent,
   platform: platformEvent,
   controls: controlsEvent,
   watch: watchEvent,
   drawer: drawerEvent,
-  composer: composerEvent,
   social_controls: socialControls,
   resume: resumePrompt,
   command: commandEvent,
   composition: compose,
-  library: libraryEvent,
-  downloads: downloadsEvent,
   preferences,
-  documents: documentsEvent,
   tile_menu: tileMenuEvent,
-  tracks: tracksEvent,
-  social: socialEvent,
-  plugins: pluginsEvent,
   discovery: discoveryEvent,
-  queue: queueEvent,
   startup: startupEvent,
-  navigation: createRouter(),
-  writes: createWrites(),
-  updater: updateEvent,
   update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');

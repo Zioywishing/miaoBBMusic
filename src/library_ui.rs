@@ -5666,14 +5666,17 @@ mod tests {
     use super::*;
     use chrono::{Days, NaiveDate};
 
+    thread_local! {
+        static PICKER_VM:crate::bindings::Program=crate::script::Script::new().unwrap().program();
+    }
     fn picker_plan(
         params: &Value,
         button: Option<&Button>,
         pending: bool,
         loading: bool,
     ) -> Picker {
-        let vm = crate::script::Script::new().unwrap().program();
-        Picker::read(&vm, params, std::iter::once(button), pending, loading).unwrap()
+        PICKER_VM
+            .with(|vm| Picker::read(vm, params, std::iter::once(button), pending, loading).unwrap())
     }
 
     fn picker_tab(params: &Value, tab: &str) -> Action {
@@ -5703,16 +5706,19 @@ mod tests {
     }
 
     fn stage(params: &mut Value, action: Action) {
-        let Action::Run("ui.params", Value::Object(fields)) = action else {
-            panic!("a picker checkbox must only edit the current route");
+        let Action::Run("ui.params", fields) = action else {
+            panic!("expected a picker input")
         };
-        for (key, value) in fields {
-            if value.is_null() {
-                params.as_object_mut().unwrap().remove(&key);
-            } else {
-                params[key] = value;
-            }
-        }
+        let input =
+            json!({"op":"editFavorite","video":params["pick"],"edit":fields["favoriteEdit"]});
+        assert!(PICKER_VM.with(|vm| vm.library::<bool>(&input).unwrap()));
+        assert!(
+            params
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with("pick."))
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ lint: setup
     bun x oxfmt --check app
 
 check-isolation:
+    python3 -B tests/refactor/ownership.py --check
     @test -z "$(find . \( -name .git -o -name target -o -name node_modules -o -name artifacts \) -prune -o \( -name '*.luau' -o -name '*mlua*' -o -name 'selene.toml' -o -name 'stylua.toml' -o -name 'rokit.toml' -o -name '.luaurc' -o -name 'lim_luau.yml' \) -print -quit)"
     @test ! -d lim/bindings/luau && test ! -d lim/bindings/lim-mlua
     @test -f Cargo.lock && test -f lim/Cargo.lock

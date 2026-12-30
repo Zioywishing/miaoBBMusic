@@ -17,6 +17,7 @@ struct Suggestions {
     page: u64,
     term: String,
     items: Vec<String>,
+    index: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,6 +26,8 @@ struct Effects {
     inbox: Option<Inbox>,
     retry: Option<String>,
     suggestions: Option<Suggestions>,
+    #[serde(default)]
+    clear_suggestions: bool,
 }
 
 impl App {
@@ -55,11 +58,30 @@ impl App {
         if let Some(error) = effects.retry {
             self.offer(error, "重试", run("ui.retrySystem"), 5000)
         }
-        if let Some(Suggestions { page, term, items }) = effects.suggestions {
-            self.publish_suggestions(page, &term, json!(items));
+        if effects.clear_suggestions {
+            self.suggestions = Value::Null;
+        }
+        if let Some(Suggestions {
+            page,
+            term,
+            items,
+            index,
+        }) = effects.suggestions
+        {
+            self.publish_suggestions(
+                page,
+                &term,
+                json!({"_suggestions":items,"_activeSuggestion":index}),
+            );
         }
     }
 
+    pub(super) fn search_projection(&self, mut route: Route) -> Route {
+        if route.name == "search" {
+            merge(&mut route.params, self.suggestions.clone());
+        }
+        route
+    }
     pub(super) fn publish_suggestions(&mut self, page: u64, term: &str, items: Value) {
         if page == self.generation
             && self.screen.route.name == "search"
@@ -68,14 +90,16 @@ impl App {
             && !self.editor.composing
             && self.editor.text == term
         {
-            self.screen.route.params["_suggestions"] = items;
+            self.suggestions = items;
             self.invalidate();
         }
     }
 
     pub(super) fn reset_account_views(&mut self) {
         self.reset_writes();
-        self.following.clear();
+        self.cancel_document();
+        self.media.downloads = Value::Null;
+        self.clear_portal();
         self.discussion.reset();
         self.cancel_suggestions();
         self.program_event(json!({"type":"reset"}));

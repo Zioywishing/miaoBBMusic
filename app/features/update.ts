@@ -55,3 +55,77 @@ export function updateEvent(event: Input) {
     }
   }
 }
+
+type Receipt =
+  | { type: 'checked'; id: number; available: boolean }
+  | { type: 'show' | 'close' | 'dispose' }
+  | { type: 'downloaded'; id: number; verified: boolean }
+  | { type: 'begin'; canInstall: boolean }
+  | { type: 'installation'; id: number }
+  | ({ id: number } & Extract<Input, { type: 'result' }>)
+  | { type: 'check'; fixture: boolean };
+
+// A download grants one installation attempt. Only the verified file handle
+// may be reused after the system sends a permission or cancellation result.
+export function createUpdater() {
+  let next = 0;
+  let checking: number | undefined;
+  let download: number | undefined;
+  let installer: number | undefined;
+  let stage: Stage | undefined;
+  return (e: Receipt) => {
+    switch (e.type) {
+      case 'dispose':
+        checking = download = installer = stage = undefined;
+        return null;
+      case 'close':
+        download = installer = stage = undefined;
+        return null;
+      case 'show':
+        download = installer = undefined;
+        stage = 'available';
+        return null;
+      case 'check': {
+        const plan = updateEvent({ ...e, busy: checking !== undefined });
+        if (plan.action !== 'check') return plan;
+        checking = ++next;
+        return { action: 'check', id: checking };
+      }
+      case 'checked':
+        if (checking !== e.id) return false;
+        checking = undefined;
+        if (e.available) stage = 'available';
+        return true;
+      case 'begin': {
+        if (!stage) return { action: 'ignore' };
+        const plan = updateEvent({ type: 'start', stage, canInstall: e.canInstall });
+        if (plan.action === 'download') {
+          stage = 'downloading';
+          download = ++next;
+          return { action: 'download', id: download };
+        }
+        if (plan.action === 'install') {
+          installer = undefined;
+          stage = 'installing';
+        }
+        return plan;
+      }
+      case 'downloaded':
+        if (e.id !== download || stage !== 'downloading') return false;
+        download = undefined;
+        stage = e.verified ? 'installing' : 'failed';
+        return true;
+      case 'installation':
+        if (stage !== 'installing' || installer !== undefined) return false;
+        installer = e.id;
+        return true;
+      case 'result': {
+        if (e.id !== installer) return { action: 'ignore' };
+        const plan = updateEvent(e);
+        if (!('keep' in plan && plan.keep)) installer = undefined;
+        if (plan.action === 'ready' || plan.action === 'failed') stage = plan.action;
+        return plan;
+      }
+    }
+  };
+}

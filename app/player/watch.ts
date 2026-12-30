@@ -1,6 +1,7 @@
+import { switchValue } from '../account/settings';
 import { discussionEvent, type DiscussionEvent } from '../social/discussion';
 import { resumePrompt, type Prompt } from './resume';
-import { mode } from './queue/list';
+import { selection } from './selection';
 
 type Query = Extract<DiscussionEvent, { type: 'query' }>;
 type Resume = Omit<Prompt, 'now' | 'signed' | 'episode'> & {
@@ -217,36 +218,23 @@ function controls(e: WatchInput) {
 
 function queuePlan(e: WatchInput) {
   const q = e.queue;
-  const tabs: { id: string; title: string; count: string }[] = [];
-  const season = q.episodes > 0 || q.seasons > 1;
-  const count = BigInt(q.declared) > BigInt(q.episodes) ? q.declared : String(q.episodes);
-  if (q.showChapters && q.chapters)
-    tabs.push({ id: 'chapters', title: '章节', count: String(q.chapters) });
-  if (season) tabs.push({ id: 'season', title: e.pgc ? '选集' : '合集', count });
-  if (q.parts > 1) tabs.push({ id: 'parts', title: '分 P', count: String(q.parts) });
-  if (q.items)
-    tabs.push({
-      id: 'queue',
-      title: tabs.length >= 3 ? '队列' : '播放队列',
-      count: String(q.items),
-    });
-  const active = tabs.some((t) => t.id === q.selected)
-    ? q.selected
-    : season
-      ? 'season'
-      : q.parts > 1
-        ? 'parts'
-        : (tabs[0]?.id ?? '');
+  const { active, tabs, count, playMode, label, section } = selection({
+    ...q,
+    surface: 'detail',
+    pgc: e.pgc,
+    chapters: q.showChapters ? q.chapters : 0,
+    playing: q.current,
+    playMode: q.mode,
+  });
   const progress = (BigInt(q.index) + 1n).toString() + '/' + q.items;
   const editing = q.items > 1 && q.editing;
-  const playMode = mode(q.mode) ?? 'order';
-  const auto = q.auto ?? q.setting ?? q.legacyAuto;
+  const auto = switchValue(q.auto, q.setting, q.legacyAuto === true);
   return {
     tabs,
     active,
     count,
     progress,
-    section: q.preferred ?? q.current ?? 0,
+    section,
     sections: q.sections > 1,
     seasons: q.seasons > 1,
     enqueue: q.enabled && q.episodes > 0,
@@ -268,7 +256,7 @@ function queuePlan(e: WatchInput) {
     upFrom: 1,
     downUntil: Math.max(0, q.items - 1),
     mode: playMode,
-    label: { loop: '列表循环', single: '单曲循环', shuffle: '随机', order: '顺序' }[playMode],
+    label,
     auto,
     toggle: e.pending
       ? null

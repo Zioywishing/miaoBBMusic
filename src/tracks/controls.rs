@@ -290,9 +290,9 @@ impl Tracks {
             let plan:Command=self.decide(json!({
                 "type":"command","method":planner::token(method.strip_prefix("tracks.").unwrap_or("")),
                 "args":arguments(&payload),"empty":payload.is_null()||payload.as_object().is_some_and(|o|o.is_empty()),
-                "selection":self.selection(),"preferences":self.preferences(),"settings":self.settings.status(),
+                "preferences":self.preferences(),"settings":self.settings.status(),
                 "resources":self.resources(),"busy":self.editor.busy(),"needLogin":self.catalog.get().is_some_and(|c|c.need_login),
-                "showStyle":self.show_style,"style":prefs.map(|p|p.style),
+                "style":prefs.map(|p|p.style),
                 "lines":self.cues(self.primary).map_or(0,|c|c.lines.len()),
                 "defaultSubtitles":prefs.is_some_and(|p|p.subtitles),
             }))?;

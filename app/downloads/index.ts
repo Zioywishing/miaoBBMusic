@@ -282,3 +282,57 @@ export function downloadsEvent(e: Input) {
       throw new Error('未知缓存操作');
   }
 }
+
+// A list read follows the current player and page. A confirmed batch follows
+// the write, independently of drawer visibility. The executor holds the host
+// lock and performs the last preflight atomically with each native start.
+type DownloadEvent =
+  | Exclude<Input, Step>
+  | { op: 'options'; video: string; part: string; page: number }
+  | { op: 'received'; id: number; page: number; ok: boolean }
+  | { op: 'reset' | 'invalidate' }
+  | (Omit<Step, 'state'> & { id: number | null });
+export function createDownloads() {
+  let serial = 0;
+  let list: { id: number; video: string; part: string; page: number; ready: boolean } | undefined;
+  let batch: { id: number; state: Summary } | undefined;
+  return (e: DownloadEvent) => {
+    switch (e.op) {
+      case 'reset':
+        batch = undefined;
+        list = undefined;
+        return null;
+      case 'invalidate':
+        list = undefined;
+        return null;
+      case 'options': {
+        const same = !!e.video && list?.video === e.video && list.part === e.part;
+        if (list && same && (list.ready || list.page === e.page)) return { load: false };
+        list = { id: ++serial, video: e.video, part: e.part, page: e.page, ready: false };
+        return { load: true, id: list.id };
+      }
+      case 'received':
+        if (!list || list.id !== e.id || list.ready) return false;
+        if (list.page !== e.page) {
+          list = undefined;
+          return false;
+        }
+        if (e.ok) list.ready = true;
+        else list = undefined;
+        return true;
+      case 'step': {
+        if (e.id !== null && batch?.id !== e.id) return invalid('缓存操作已取消');
+        const id = e.id ?? ++serial;
+        const plan = step({ ...e, state: e.id === null ? null : (batch?.state ?? null) });
+        if ('state' in plan && plan.state) {
+          batch = { id, state: plan.state };
+          return { id, delay: plan.delay };
+        }
+        batch = undefined;
+        return plan;
+      }
+      default:
+        return downloadsEvent(e);
+    }
+  };
+}

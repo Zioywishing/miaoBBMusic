@@ -391,15 +391,15 @@ where
     Fut: Future<Output = Result<Value>>,
 {
     let mut items = selection(owner, payload).await?.into_iter();
-    let mut state = Value::Null;
+    let mut id = None;
     let mut receipt = Value::Null;
     let mut skipped = 0usize;
     loop {
-        let mut plan=owner.decide(json!({"op":"step","state":state,"skipped":skipped,"remaining":items.len(),"receipt":receipt})).await?;
+        let plan=owner.decide(json!({"op":"step","id":id,"skipped":skipped,"remaining":items.len(),"receipt":receipt})).await?;
         if let Some(message) = plan["message"].as_str() {
             return Ok(message.to_owned());
         }
-        state = plan["state"].take();
+        id = Some(plan["id"].as_u64().ok_or(VM_ERROR)?);
         let delay = plan["delay"].as_u64().ok_or(VM_ERROR)?;
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;

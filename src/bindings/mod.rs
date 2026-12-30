@@ -38,6 +38,9 @@ impl Program {
     entry!(resume);
 
     entry!(
+        player,
+        overlays,
+        session,
         platform,
         controls,
         watch,

@@ -244,7 +244,7 @@ fn fill_input(a: &mut Action, text: &str) {
 impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
         self.close_input_session();
-        self.drawer_parent = None;
+        self.forget_drawer();
         self.close_modal(false);
         self.pointer_cancel(engine);
         self.focus = None;
@@ -279,12 +279,6 @@ impl App {
         self.editor.active = false;
         self.editor.preedit.clear();
         self.editor.all = false;
-        if self.screen.route.name == "search" {
-            merge(
-                &mut self.screen.route.params,
-                json!({"_suggestions":null,"_activeSuggestion":null}),
-            );
-        }
         self.invalidate()
     }
     pub fn wants_text(&self) -> bool {
@@ -353,10 +347,6 @@ impl App {
     }
     pub(super) fn edited(&mut self) {
         if self.screen.route.name == "search" && self.modal.is_none() {
-            merge(
-                &mut self.screen.route.params,
-                json!({"_suggestions":null,"_activeSuggestion":null}),
-            );
             self.suggest_at = None;
             self.program_event(json!({"type":"edit","page":self.generation,"text":self.editor.text,
                 "composing":self.editor.composing,"direct":crate::search_ui::is_jump(&self.editor.text)}));
@@ -380,7 +370,7 @@ impl App {
             None if self.screen.route.name == "search" => {
                 match crate::search_ui::submit(
                     &self.scene.script.program(),
-                    &self.screen.route,
+                    &self.search_projection(self.screen.route.clone()),
                     &self.editor.text,
                 ) {
                     Ok(action) => action,
@@ -535,17 +525,7 @@ impl App {
                     e.all = false
                 }
                 Key::Up | Key::Down => {
-                    let p = &mut self.screen.route.params;
-                    let n = p["_suggestions"].as_array().map_or(0, Vec::len);
-                    if n > 0 {
-                        let step = if key == Key::Down { 1 } else { n - 1 };
-                        let i = p["_activeSuggestion"]
-                            .as_u64()
-                            .map_or(if key == Key::Down { 0 } else { n - 1 }, |i| {
-                                (i as usize + step) % n
-                            });
-                        p["_activeSuggestion"] = json!(i);
-                    }
+                    self.program_event(json!({"type":"moveSuggestion","page":self.generation,"down":key==Key::Down}));
                 }
                 Key::Tab | Key::ShiftTab => self.blur(),
                 _ => return false,

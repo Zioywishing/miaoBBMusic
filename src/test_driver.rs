@@ -144,16 +144,26 @@ impl App {
     // the installed revision, checks trust and binds the current apply job.
     pub fn fixture_restore_scene(&mut self, engine: &mut UiEngine) {
         assert!(self.fixture);
-        self.receive_scene(
+        let job = self
+            .plugin_decision(&json!({"type":"requestScene"}))
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        self.receive(
             engine,
-            "audioScenes.restore",
-            Ok(json!({
-                "epoch": self.media.controller_epoch,
-                "nodes": [{
-                    "pluginId": "org.test.a",
-                    "configuration": {"mbxRevision": "rev1", "mbx": {"gain": 0.25}}
-                }]
-            })),
+            super::navigation::Event::Scenes(
+                self.generation,
+                job,
+                self.media.controller_epoch,
+                "audioScenes.restore",
+                Ok(json!({
+                    "epoch": self.media.controller_epoch,
+                    "nodes": [{
+                        "pluginId": "org.test.a",
+                        "configuration": {"mbxRevision": "rev1", "mbx": {"gain": 0.25}}
+                    }]
+                })),
+            ),
         );
     }
 

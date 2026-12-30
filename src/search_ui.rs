@@ -1216,10 +1216,7 @@ fn suggestions(ui: &mut Ui<'_>, view: &Controls, x: f32, y: f32, w: f32) -> f32 
         y,
         w,
         height,
-        Action::Run(
-            "ui.params",
-            json!({"_suggestions":[],"_activeSuggestion":-1}),
-        ),
+        Action::Run("ui.params", json!({"dismissSuggestions":true})),
     );
     for (index, entry) in values.iter().enumerate().skip(first).take(count) {
         let item = s(entry);

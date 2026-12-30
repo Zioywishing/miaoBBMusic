@@ -1,3 +1,4 @@
+import { switchValue } from '../account/settings';
 import { type Fields, text } from '../library/policy';
 import { content, playbackSwitches } from '../views/preferences';
 
@@ -48,8 +49,7 @@ export function resolvePreferences(
     showSearchHistory: settings.showSearchDiscovery === false ? false : undefined,
   };
   for (const key of fields) {
-    const v = settings[key] ?? legacy[key];
-    values[key] = typeof v === 'boolean' ? v : enabledByDefault.has(key);
+    values[key] = switchValue(settings[key], legacy[key], enabledByDefault.has(key));
   }
   if (values.showComments === false) disabled.push('showCommentBadges');
   if (values.enablePlayQueue === false) {

@@ -7,6 +7,16 @@ export type SuggestionEvent =
 
 export class Suggestions {
   private edit = 0;
+  private current: { page: number; term: string; items: string[] } | undefined;
+  private index = -1;
+  move(page: number, down: boolean) {
+    const current = this.current;
+    if (!current || current.page !== page || !current.items.length) return;
+    const count = current.items.length;
+    this.index =
+      this.index < 0 ? (down ? 0 : count - 1) : (this.index + (down ? 1 : -1) + count) % count;
+    return { ...current, index: this.index };
+  }
   private request: ReadTask<string[]> | undefined;
   private draft: { page: number; text: string } | undefined;
   constructor(
@@ -26,6 +36,8 @@ export class Suggestions {
         (items) => {
           if (revision === this.edit) {
             this.request = undefined;
+            this.current = { page: draft.page, term: draft.text, items };
+            this.index = -1;
             this.publish(draft.page, draft.text, items);
           }
         },
@@ -37,6 +49,8 @@ export class Suggestions {
       return null;
     }
     this.edit++;
+    this.current = undefined;
+    this.index = -1;
     this.request?.cancel();
     this.request = undefined;
     this.draft = undefined;

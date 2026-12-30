@@ -1,3 +1,4 @@
+import { canCommit } from '../account/settings';
 // Owner-thread decisions only. Native keeps the media clock, cue buffers,
 // storage revisions, file paths and signed subtitle URLs.
 type Status = 'idle' | 'loading' | 'ready' | 'error';
@@ -439,7 +440,7 @@ function lyricResult({ selection: s, outcome, hadTranslation, bilingual, lines }
           secondary: bilingual ? 'translation' : null,
           page: null,
           offset: 0,
-        },
+        } satisfies Selection,
         notice: '已导入 ' + lines + ' 句歌词',
       };
     case 'saved':
@@ -471,8 +472,31 @@ export function tracksEvent(input: unknown) {
     case 'lyricResult':
       return lyricResult(e);
     case 'flush':
-      return e.pending && !e.saving;
+      return canCommit(e.saving, e.pending);
     default:
       throw new Error('未知轨道事件');
   }
+}
+
+// The renderer receives selections, never supplies one on the next event.
+// Resource owners cancel their loads and send reset on part replacement.
+export function createTracks() {
+  const empty = (): Selection => ({ primary: null, secondary: null, page: null, offset: 0 });
+  let selection = empty();
+  let showStyle = false;
+  return (event: TrackEvent | { type: 'reset' }) => {
+    if (event.type === 'reset') {
+      selection = empty();
+      showStyle = false;
+      return null;
+    }
+    const result = tracksEvent({ ...event, selection, showStyle });
+    if (typeof result === 'object') {
+      if ('selection' in result && result.selection && typeof result.selection === 'object')
+        selection = result.selection;
+      if ('showStyle' in result && typeof result.showStyle === 'boolean')
+        showStyle = result.showStyle;
+    }
+    return result;
+  };
 }

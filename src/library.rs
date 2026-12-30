@@ -120,7 +120,10 @@ pub(crate) async fn run(
     ctl: &Controller,
 ) -> Result<String> {
     match method {
-        "history.articleNotice" => return Ok("专栏暂不支持在应用内直接播放，可在网页端阅读".into()),
+        "settings.update" => return Err("设置写入必须由会话提交".into()),
+        "history.articleNotice" => {
+            return ctl.decide(json!({"op":"completion","method":method})).await;
+        }
         "favorite.applySelection" => return selection::apply_selection(host, payload, ctl).await,
         "cloudFavorites.importLocal" => return selection::import_local(host, payload, ctl).await,
         "blocklist.addUp" if number(&payload["mid"]) == 0 => {
@@ -138,51 +141,11 @@ pub(crate) async fn run(
         _ => {}
     }
     let result = call(host, method, payload).await?;
-    let message = match method {
-        "cache.clear" | "downloads.clearAll" => {
-            return Ok(format!("已清理 {}", bytes(number(&result["clearedBytes"]))));
-        }
-        "favorite.createFolder" | "cloudFavorites.create" => "已创建收藏夹",
-        "favorite.addVideo" => "已加入收藏夹",
-        "favorite.removeVideo" => "已移出收藏夹",
-        "favorite.renameNode" | "cloudFavorites.edit" => "已更新收藏夹",
-        "favorite.deleteNode" | "cloudFavorites.delete" => "已删除收藏夹",
-        "cloudFavorites.subscribe" => "已订阅收藏夹",
-        "cloudFavorites.unsubscribe" => "已取消订阅",
-        "cloudFavorites.cleanInvalid" => "已清理失效视频",
-        "cloudFavorites.moveResources" => "已移动视频",
-        "cloudFavorites.copyResources" => "已复制视频",
-        "cloudFavorites.deal" => "已更新 B 站收藏",
-        "history.remove" | "history.cloudRemove" => "已移除观看记录",
-        "history.clear" | "history.cloudClear" => "已清空观看记录",
-        "history.cloudShadowSet" if result["paused"] == true => "已暂停云端记录",
-        "history.cloudShadowSet" => "已恢复云端记录",
-        "watchLater.clearViewed" => "已清理看完的视频",
-        "watchLater.clearAll" => "已清空稍后再看",
-        "watchLater.add" => "已加入稍后再看",
-        "watchLater.remove" => "已从稍后再看移除",
-        "blocklist.addUp" => "已屏蔽 UP 主",
-        "blocklist.removeUp" => "已取消屏蔽 UP 主",
-        "blocklist.addKeyword" => "已保存屏蔽词",
-        "blocklist.removeKeyword" => "已移除屏蔽词",
-        "downloads.pause" if result["paused"] == false => "任务状态已变化",
-        "downloads.resume" if result["resumed"] == false => "任务状态已变化",
-        "downloads.cancel" | "downloads.remove" if result["removed"] == false => "下载任务已移除",
-        "downloads.pause" => "已暂停下载",
-        "downloads.resume" => "已继续下载",
-        "downloads.cancel" => "已取消下载",
-        "downloads.remove" => "已删除下载",
-        "downloads.setQuota" => "已设置下载空间上限",
-        "pgc.follow" => "已更新追番追剧列表",
-        "pgc.followStatusUpdate" => "已更新观看状态",
-        "comments.post" => "已发送回复",
-        "comments.like" if result["liked"] == true => "已点赞",
-        "comments.like" => "已取消点赞",
-        "settings.update" => "设置已保存",
-        "queue.clearSaved" => "已清空保存的队列",
-        _ => "已更新",
-    };
-    Ok(message.into())
+    ctl.decide(json!({"op":"completion","method":method,
+         "paused":result["paused"].as_bool(),"resumed":result["resumed"].as_bool(),
+         "removed":result["removed"].as_bool(),"liked":result["liked"].as_bool(),
+         "cleared":bytes(number(&result["clearedBytes"]))}))
+        .await
 }
 
 pub(crate) fn access(vm: &Program, route: &Route, status: &str) -> Result<Value> {

@@ -17,14 +17,15 @@ import {
 } from './queue/list';
 import { Practice, type Bookmark, type BookmarkOp, type BookmarkRequest } from './queue/practice';
 
-type Prefs = { enabled: boolean; mode: Mode; auto: boolean; restore: boolean; resume: boolean };
+import { type Settings, queueValues } from '../account/settings';
 type Progress = { videoId: string; partId: string; durationMs: number; positionMs: number };
 type Lookup = { id: number; target: Item; queued: boolean; automatic: boolean };
 type Chapter = { title: string; fromMs: number; toMs: number };
 type Source = 'load' | 'refresh' | 'update';
 type Input =
   | { type: 'init' }
-  | { type: 'settings'; source: Source; value: Fields | null }
+  | { type: 'settings'; source: Exclude<Source, 'update'>; value: Fields | null; revision?: number }
+  | { type: 'projectSettings'; patch?: Fields; failed?: boolean }
   | { type: 'restored'; items: Item[]; currentIndex: number; playMode: string }
   | { type: 'progress'; items: Progress[] }
   | { type: 'begin'; entry: Fields | null; position: number }
@@ -75,24 +76,6 @@ type Effects = {
   pause?: boolean;
   loop?: boolean;
 };
-function prefs(v: Fields, base?: Prefs): Prefs {
-  const enabled =
-    typeof v.enablePlayQueue === 'boolean' ? v.enablePlayQueue : (base?.enabled ?? false);
-  const selected = mode(v.playMode) ?? base?.mode ?? 'order';
-  const auto = typeof v.autoPlayNext === 'boolean' ? v.autoPlayNext : v.autoNext;
-  const resume = typeof v.resumePlayback === 'boolean' ? v.resumePlayback : v.resume_playback;
-  return {
-    enabled,
-    mode: enabled || selected === 'single' ? selected : 'order',
-    auto: typeof auto === 'boolean' ? auto : (base?.auto ?? false),
-    restore:
-      enabled &&
-      (typeof v.restoreQueueOnLaunch === 'boolean'
-        ? v.restoreQueueOnLaunch
-        : (base?.restore ?? false)),
-    resume: typeof resume === 'boolean' ? resume : (base?.resume ?? true),
-  };
-}
 function label(s: string) {
   return Array.from(s).slice(0, 160).join('');
 }
@@ -114,9 +97,10 @@ export class QueueController {
   private stopAt: string | null = null;
   private history = new Map<string, Progress | null>();
   private ready = false;
-  private settings = prefs({});
+  constructor(private readonly preferences: Settings) {}
+  private projected = queueValues({});
+  private presented = this.projected;
   private storedMode: Mode = 'order';
-  private updates: Fields[] = [];
   private edited = false;
   private serial = 0;
   private saveId: number | null = null;
@@ -125,7 +109,7 @@ export class QueueController {
   private previousQueue = '';
 
   private get prefs() {
-    return this.updates.reduce<Prefs>((p, patch) => prefs(patch, p), this.settings);
+    return this.preferences.projectQueue(this.projected);
   }
   private changed() {
     this.edited = true;
@@ -397,21 +381,24 @@ export class QueueController {
     } else if (typeof patch.restoreQueueOnLaunch === 'boolean') {
       patch = { restoreQueueOnLaunch: patch.restoreQueueOnLaunch };
     } else throw new Invalid('队列设置无效');
-    this.updates.push(patch);
+    this.preferences.stage({ kind: 'queue' }, patch);
     this.out.store.push({ op: 'update', patch });
   }
-  private receive(source: Source, value: Fields | null) {
-    const previous = this.prefs;
-    const patch = source === 'update' ? this.updates.shift() : undefined;
-    if (!value) {
+  private receive(source: Source, value: Fields | null, revision?: number) {
+    if (value) this.preferences.observeQueue(value, revision);
+    return this.project(source, undefined, !value);
+  }
+  private project(source: Source, patch?: Fields, failed = false) {
+    const previous = this.presented;
+    if (failed) {
       if (!this.prefs.auto || previous.mode !== this.prefs.mode) this.cancelAuto();
       this.out.error = patch
         ? { message: '播放设置保存失败', patch }
         : { message: '播放设置读取失败' };
       return;
     }
-    const before = this.settings;
-    const next = prefs(value);
+    const before = this.projected;
+    const next = this.preferences.queue;
     const stored = next.mode;
     if (this.ready && next.enabled && stored === this.storedMode && !patch?.playMode)
       next.mode = before.mode;
@@ -427,7 +414,7 @@ export class QueueController {
       this.saveId = ++this.serial;
     if (this.ready && !before.restore && next.restore && this.list.items.length) this.changed();
     this.ready = true;
-    this.settings = next;
+    this.projected = next;
     if (!this.prefs.auto || previous.mode !== this.prefs.mode) this.cancelAuto();
     if (source === 'load') {
       if (this.prefs.restore && !this.edited) this.out.store.push({ op: 'restore' });
@@ -574,10 +561,12 @@ export class QueueController {
         this.out.store.push({ op: 'load' });
         return;
       case 'settings':
-        return this.receive(e.source, e.value);
+        return this.receive(e.source, e.value, e.revision);
+      case 'projectSettings':
+        return this.project(e.patch ? 'update' : 'refresh', e.patch, e.failed);
       case 'restored':
         if (!this.edited && this.prefs.restore && e.items.length) {
-          this.settings.mode = mode(e.playMode) ?? 'order';
+          this.projected = { ...this.projected, mode: mode(e.playMode) ?? 'order' };
           this.list.replace(e.items.slice(0, limit), e.currentIndex);
         }
         return;
@@ -628,7 +617,7 @@ export class QueueController {
         this.cancelAuto();
         return;
       case 'save':
-        if (this.saveId === e.id && this.ready && !this.updates.length) this.persist();
+        if (this.saveId === e.id && this.ready && !this.preferences.savingQueue) this.persist();
         return;
       case 'flush':
         this.checkpoint(e.position);
@@ -644,7 +633,8 @@ export class QueueController {
       if (!(error instanceof Invalid)) throw error;
       return { invalid: error.message };
     }
-    const { enabled, mode, auto, restore } = this.prefs;
+    this.presented = this.prefs;
+    const { enabled, mode, auto, restore } = this.presented;
     const { items, current, changes } = this.list;
     const can = (forward: boolean) =>
       !this.live &&
@@ -664,8 +654,8 @@ export class QueueController {
       canNext,
       canPrev,
       ready: this.ready,
-      saveReady: this.ready && !this.updates.length,
-      updating: !!this.updates.length,
+      saveReady: this.ready && !this.preferences.savingQueue,
+      updating: !!this.preferences.savingQueue,
       live: this.live,
       playing: this.playing,
       session: this.session,
@@ -710,12 +700,13 @@ export class QueueController {
         Boolean,
       ),
       lookup: lookup ? { id: lookup.id, videoId: lookup.target.videoId, timeoutMs: 15000 } : null,
+      settingsRevision: this.preferences.revision,
       countdown: this.countdown,
       save: this.saveId !== null ? { id: this.saveId, delayMs: 500 } : null,
     };
   }
 }
-const queue = new QueueController();
-export function queueEvent(input: Input) {
-  return queue.event(input);
+export function createQueueEvent(settings: Settings) {
+  const queue = new QueueController(settings);
+  return (input: Input) => queue.event(input);
 }

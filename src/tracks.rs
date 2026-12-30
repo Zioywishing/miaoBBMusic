@@ -131,6 +131,9 @@ impl Tracks {
     }
 
     pub fn clear(&mut self) {
+        if let Err(error) = self.program.tracks::<()>(&json!({"type":"reset"})) {
+            eprintln!("track reset: {error}");
+        }
         let had_video = !self.media.video_id.is_empty();
         let wake = self.wake.clone();
         *self = Self::new(

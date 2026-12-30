@@ -20,9 +20,7 @@ pub(super) enum Command {
     Restore,
     Progress,
     Clear,
-    Update {
-        patch: Value,
-    },
+    Update,
     Save {
         state: SavedQueueState,
     },
@@ -45,11 +43,11 @@ pub(super) enum BookmarkOp {
 }
 
 pub(super) enum Request {
-    Command(Command),
+    Command(Command, u64),
     History(u64, Value),
 }
 pub(super) enum Event {
-    Settings(&'static str, Result<Value>),
+    Settings(&'static str, u64, Result<Value>),
     Restored(Result<SavedQueueState>),
     Progress(Result<Value>),
     Saved(Result<()>),
@@ -104,8 +102,8 @@ fn bookmarks(data: Value) -> Value {
 }
 
 async fn execute(host: &Host, request: Request) -> Option<Event> {
-    let cmd = match request {
-        Request::Command(cmd) => cmd,
+    let (cmd, revision) = match request {
+        Request::Command(cmd, revision) => (cmd, revision),
         Request::History(started, payload) => {
             return checkpoint(host, started, &payload)
                 .await
@@ -123,7 +121,7 @@ async fn execute(host: &Host, request: Request) -> Option<Event> {
             let result = call(host, "app.getStoredState", json!({"key":"settings"}))
                 .await
                 .map(|v| preferences(&v["value"]));
-            Event::Settings(source, result)
+            Event::Settings(source, revision, result)
         }
         Command::Restore => {
             let saved = call(host, "queue.getSaved", json!({}))
@@ -134,12 +132,7 @@ async fn execute(host: &Host, request: Request) -> Option<Event> {
         Command::Progress => {
             Event::Progress(call(host, "history.list", json!({})).await.map(progress))
         }
-        Command::Update { patch } => Event::Settings(
-            "update",
-            call(host, "settings.update", patch)
-                .await
-                .map(|v| preferences(&v)),
-        ),
+        Command::Update => unreachable!("preference writes are scheduled by the owner"),
         Command::Save { state } => {
             Event::Saved(call(host, "queue.save", json!(state)).await.map(|_| ()))
         }

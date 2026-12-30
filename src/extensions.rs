@@ -67,7 +67,7 @@ pub(crate) struct Extensions {
     scene: Vec<Value>,
     pub(crate) view: Value,
     serial: u64,
-    deferred: Option<(Value, Value)>,
+    deferred: bool,
     controller: (String, Vec<(String, String)>, Value, Option<String>, Value),
     pub(crate) drawer_id: String,
     pub(crate) next_stats: Option<Instant>,
@@ -141,34 +141,28 @@ impl Extensions {
         {
             self.session = None;
         }
-        if self.deferred.as_ref().is_some_and(|(key, base)| {
-            !same(key, &state["preview"])
-                || !find(&state, s(&key["id"])).is_some_and(|item| same(item, base))
-        }) {
-            self.deferred = None;
-        }
         self.state = state;
         true
     }
-    // Only the exact replacement that the user confirmed can cross the
-    // playback boundary. The Android store rechecks the staged archive and
-    // base revision before publishing it. Never persist pending consent.
-    pub fn defer(&mut self, key: &Value) -> bool {
+    fn consent(&mut self, owner: &crate::bindings::Program, op: &str, key: &Value) -> Value {
         let preview = &self.state["preview"];
-        let Some(base) = find(&self.state, s(&key["id"])) else {
-            return false;
-        };
-        if !same(key, preview) {
-            return false;
-        }
-        self.deferred = Some((target(preview), target(base)));
-        true
+        let base = find(&self.state, s(&preview["id"])).map(target);
+        let result = owner
+            .plugins::<Value>(&json!({"type":op,"target":target(key),
+            "preview":target(preview),"base":base}))
+            .unwrap_or(Value::Null);
+        self.deferred = result == true;
+        result
     }
-    pub fn take_deferred(&mut self) -> Option<Value> {
-        self.deferred
-            .take()
-            .filter(|(key, base)| same(key, &self.state["preview"]) && self.accepts(base))
-            .map(|(key, _)| key)
+    pub fn observe_preview(&mut self, owner: &crate::bindings::Program) {
+        self.consent(owner, "observePreview", &Value::Null);
+    }
+    pub fn defer(&mut self, owner: &crate::bindings::Program, key: &Value) -> bool {
+        self.consent(owner, "consent", key) == true
+    }
+    pub fn take_deferred(&mut self, owner: &crate::bindings::Program) -> Option<Value> {
+        let item = self.consent(owner, "consume", &Value::Null);
+        item.is_object().then_some(item)
     }
     pub fn accepts(&self, arg: &Value) -> bool {
         find(&self.state, s(&arg["id"])).is_some_and(|i| same(i, arg))
@@ -342,7 +336,7 @@ impl Extensions {
                     false,
                 );
                 cy += 55.;
-                if self.deferred.is_some() {
+                if self.deferred {
                     cy += ui.text(
                         "本次播放结束或切换曲目时更新。退出应用将取消预约。",
                         x + 3.,
@@ -1517,26 +1511,27 @@ mod tests {
 
     #[test]
     fn update_consent_is_one_shot_and_cannot_follow_a_changed_preview() {
+        let owner = crate::script::Script::new().unwrap().program();
         let mut host = Extensions::default();
         let new = json!({"id":"test.external","revision":"signed-2"});
         host.update(json!({"items":[sample()],"preview":new}));
-        assert!(!host.defer(&target(&sample())));
-        assert!(host.defer(&new));
-        assert_eq!(host.take_deferred(), Some(new.clone()));
-        assert!(host.take_deferred().is_none());
-        assert!(host.defer(&new));
+        assert!(!host.defer(&owner, &target(&sample())));
+        assert!(host.defer(&owner, &new));
+        assert_eq!(host.take_deferred(&owner), Some(new.clone()));
+        assert!(host.take_deferred(&owner).is_none());
+        assert!(host.defer(&owner, &new));
         host.update(
             json!({"items":[sample()],"preview":{"id":"test.external","revision":"signed-3"}}),
         );
-        assert!(host.take_deferred().is_none());
+        assert!(host.take_deferred(&owner).is_none());
         host.update(json!({"items":[sample()],"preview":new}));
-        assert!(host.defer(&new));
+        assert!(host.defer(&owner, &new));
         let mut changed = sample();
         changed["revision"] = json!("other");
         host.update(json!({"items":[changed],"preview":new}));
-        assert!(host.take_deferred().is_none());
+        assert!(host.take_deferred(&owner).is_none());
         host.update(json!({"items":[],"preview":new}));
-        assert!(!host.defer(&new));
+        assert!(!host.defer(&owner, &new));
     }
 
     #[test]

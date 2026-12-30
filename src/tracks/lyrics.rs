@@ -193,7 +193,7 @@ impl Tracks {
         let input = payload["input"].as_str();
         let intent:Intent=self.decide(json!({
             "type":"lyric","op":payload["op"].as_str().map(token),
-            "selection":self.selection(),"enabled":self.subtitles_enabled(),"busy":self.editor.busy(),
+            "enabled":self.subtitles_enabled(),"busy":self.editor.busy(),
             "samePart":payload["videoId"]==self.media.video_id && payload["partId"]==self.media.part_id,
             "sameRevision":payload.get("version")==Some(&json!(self.local().map(|l|l.updated_at))),
             "hasInput":input.is_some(),"blank":input.is_some_and(|v|v.trim().is_empty()),
@@ -274,7 +274,7 @@ impl Tracks {
             self.lyrics = Load::Ready(item);
         }
         let completion=self.decide::<Completion>(json!({
-            "type":"lyricResult","selection":self.selection(),"outcome":result,
+            "type":"lyricResult","outcome":result,
             "hadTranslation":had_translation,"lines":self.local().map_or(0,|l|l.primary.lines.len()),
             "bilingual":self.local().is_some_and(|l|!l.translation.lines.is_empty())
         }));

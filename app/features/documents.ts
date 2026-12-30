@@ -73,3 +73,34 @@ export function documentsEvent(event: Input): Plan {
       }
   }
 }
+
+type Phase = 'choosing' | 'export' | 'import' | 'saving' | 'controller';
+type Binding = { id: string; page: number; phase: Phase };
+type Delivery =
+  | ({ type: 'bind' } & Binding)
+  | { type: 'cancel' }
+  | { type: 'settle'; id: string; page: number; phase: Phase };
+export function createDocuments() {
+  let active: Binding | undefined;
+  return (e: Input | Delivery) => {
+    switch (e.type) {
+      case 'bind':
+        if (active) return false;
+        active = { id: e.id, page: e.page, phase: e.phase };
+        return true;
+      case 'cancel':
+        active = undefined;
+        return null;
+      case 'settle': {
+        if (!active || active.id !== e.id || active.phase !== e.phase) return false;
+        const current = active.page === e.page;
+        active = undefined;
+        return current || e.phase === 'controller' || e.phase === 'saving' || e.phase === 'import';
+      }
+      case 'result':
+        return documentsEvent(e);
+      default:
+        return documentsEvent({ ...e, busy: !!active || e.busy });
+    }
+  };
+}

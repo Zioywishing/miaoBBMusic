@@ -103,13 +103,63 @@ function service(e: WriteInput) {
   return routes[e.route] === 'library' ? 'library' : 'catalog';
 }
 
+const interactions = new Map(
+  Object.entries({
+    like: '已点赞',
+    unlike: '已取消点赞',
+    coin: '已投币',
+    triple: '已一键三连',
+    follow: '已关注',
+    unfollow: '已取消关注',
+  }),
+);
+const completion = new Map(
+  Object.entries({
+    'settings.update': '设置已保存',
+    'danmaku.send': '弹幕已发送',
+    'comments.post': '评论已发送',
+    'comments.delete': '评论已删除',
+    'watchLater.add': '已加入稍后再看',
+    'watchLater.remove': '已移出稍后再看',
+    'downloads.start': '已加入下载列表',
+    'pgc.updateFollowStatus': '已更新追看状态',
+    'pgc.followStatusUpdate': '已更新追看状态',
+    'relation.setUserTags': '已更新关注分组',
+    'relation.createTag': '已创建分组',
+    'relation.renameTag': '已重命名分组',
+    'relation.deleteTag': '已删除分组',
+    'search.history.remove': '已移除搜索记录',
+    'search.history.clear': '已清空搜索记录',
+    'blocklist.addUp': '已屏蔽此 UP 主',
+    'blocklist.removeUp': '已取消屏蔽',
+  }),
+);
+// Preserve the action as submitted even if the focused row or page changes
+// before the host returns. A nonempty server message always takes precedence.
+function successMessage(e: WriteInput) {
+  switch (e.method) {
+    case 'video.interact':
+      return interactions.get(e.action) ?? '';
+    case 'comments.like':
+      return e.liked ? '已点赞' : '已取消点赞';
+    case 'dynamic.like':
+      return e.like ? '已点赞' : '已取消点赞';
+    case 'pgc.follow':
+      return e.follow ? '已追看' : '已取消追看';
+    default:
+      return completion.get(e.method) ?? '';
+  }
+}
+
 // An account replacement invalidates the receipt, never the accepted write.
 // The monotonically increasing id outlives both account and page lifetimes.
 export function createWrites() {
   let serial = 0;
   let journal = new ReactionJournal();
   let failed: { id: number; undo: Patch } | undefined;
-  let active: { id: number; method: string; action: string; undo: Patch | null } | undefined;
+  let active:
+    | { id: number; message: string; method: string; action: string; undo: Patch | null }
+    | undefined;
   return (e: WriteEvent) => {
     switch (e.op) {
       case 'reaction': {
@@ -135,12 +185,13 @@ export function createWrites() {
         return null;
       case 'finish': {
         if (!active || active.id !== e.id) return { accepted: false };
-        const { method, action, undo } = active;
+        const { method, action, undo, message } = active;
         failed = !e.success && undo ? { id: e.id, undo } : undefined;
         if (!failed) journal = new ReactionJournal();
         active = undefined;
         return {
           accepted: true,
+          ...(e.success ? { message } : {}),
           optimistic: undo !== null,
           rollback: e.success ? null : undo,
           ...delivery(method, action, undo !== null, e.success, e.view),
@@ -152,7 +203,13 @@ export function createWrites() {
         failed = undefined;
         journal = new ReactionJournal();
         const update = change(e);
-        active = { method: e.method, action: e.action, id: ++serial, undo: update?.undo ?? null };
+        active = {
+          message: successMessage(e),
+          method: e.method,
+          action: e.action,
+          id: ++serial,
+          undo: update?.undo ?? null,
+        };
         return { kind: 'submit', id: active.id, patch: update?.patch ?? null, service: service(e) };
       }
     }

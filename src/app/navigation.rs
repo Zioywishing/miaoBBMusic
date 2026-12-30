@@ -47,35 +47,33 @@ fn num(v: &Value) -> u64 {
 
 pub(super) struct Screen {
     pub route: Route,
+    pub fields: Value,
     pub page: std::rc::Rc<Page>,
     pub offsets: Offsets,
     pub stale: bool,
 }
 impl Screen {
+    pub(super) fn projection(&self) -> Route {
+        let mut route = self.route.clone();
+        merge(&mut route.params, self.fields.clone());
+        route
+    }
+    pub(super) fn param(&self, key: &str) -> &Value {
+        self.fields.get(key).unwrap_or(&self.route.params[key])
+    }
     pub fn edit(&mut self) -> &mut Page {
         std::rc::Rc::make_mut(&mut self.page)
     }
 
-    fn matches_feed(&self, route: &Route, settings: &Value) -> bool {
-        if self.route.name != "home" || route.name != "home" || self.stale {
-            return false;
-        }
-        let category = route.params["category"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("rcmd");
-        self.page.extra["category"] == category
-            && self.page.extra["showHomeCategories"] == (settings["showHomeCategories"] == true)
-            && self
-                .page
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Block::Grid(cards) if !cards.is_empty()))
+    fn feed(&self, id: u64) -> Value {
+        json!({"name":self.route.name,"id":id,"stale":self.stale,"category":self.page.extra["category"],
+            "categories":self.page.extra["showHomeCategories"],
+            "grid":self.page.blocks.iter().any(|b|matches!(b,Block::Grid(cards) if !cards.is_empty()))})
     }
-
     pub fn new(route: Route) -> Self {
         Self {
             route,
+            fields: Value::Null,
             page: Default::default(),
             offsets: Offsets::new(),
             stale: true,
@@ -111,12 +109,11 @@ pub(super) enum Event {
     Chapters(u64, crate::model::Result<Value>),
     Posted(u64, u64, Value),
     Mutated(u64, u64, &'static str, crate::model::Result<String>),
-    Scenes(u64, u64, &'static str, crate::model::Result<Value>),
+    Scenes(u64, u64, u64, &'static str, crate::model::Result<Value>),
     Tile(u64, u64, Value, Value),
     LaterButton(u64, u64, Value, usize, Value),
-    TrackSaved(crate::model::Result<Value>),
-    DownloadOptions(u64, u64, crate::model::Result<Value>),
-    Snapshot(u64, u64, Value),
+    DownloadOptions(u64, crate::model::Result<Value>),
+    Snapshot(u64, Value, Value),
     Replies(u64, bool, crate::model::Result<Value>),
     Emotes(u64, crate::model::Result<Value>),
     Portal(u64, crate::model::Result<Value>),
@@ -253,14 +250,20 @@ impl App {
             self.invalidate();
             return;
         }
-        self.fetching = true;
-        self.loading = !retain;
+        if !self.page_event("start", retain) {
+            return;
+        }
         self.error = None;
         self.refresh = None;
         self.retry = None;
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
-        let revision = self.media.track_revision;
+        if let Err(e) = self.start_read() {
+            self.page_event("resolved", false);
+            self.error = Some(e.to_string());
+            return;
+        }
+        let revision = self.session_read.clone();
         let fetch_snapshot = options.snapshot;
         self.need_snapshot = false;
         let program = self.scene.script.program();
@@ -299,7 +302,9 @@ impl App {
         let Some(route) = self.screen.page.next.clone() else {
             return;
         };
-        self.appending = true;
+        if !self.page_event("append", false) {
+            return;
+        }
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
         let program = self.scene.script.program();
@@ -321,15 +326,12 @@ impl App {
     }
     pub(super) fn cancel_requests(&mut self) {
         self.fills = 0;
-        self.generation += 1;
+        self.page_event("cancel", false);
         for task in [&mut self.request, &mut self.extras] {
             if let Some(handle) = task.take() {
                 handle.abort()
             }
         }
-        self.appending = false;
-        self.fetching = false;
-        self.loading = false;
         self.error = None;
         self.refresh = None;
     }
@@ -363,7 +365,7 @@ impl App {
             self.host.clone(),
             self.tx.clone(),
             self.generation,
-            self.screen.route.clone(),
+            self.screen.projection(),
             self.screen.page.extra.clone(),
         );
         let mut route = route;
@@ -466,40 +468,57 @@ impl App {
                 catalog::DetailEvent::Panel(Err(error)) => self.notify(error),
             },
             Event::Loaded(id, result, append) if id == self.generation => {
-                let initial = self.loading;
-                let part_switch = std::mem::take(&mut self.detail_part_switch);
-                self.loading = false;
-                self.appending = false;
-                self.fetching = false;
+                let plan = match self.delivery(id, &result, append) {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => return,
+                    Err(e) => {
+                        self.page_event("resolved", false);
+                        self.notify(e.to_string());
+                        return;
+                    }
+                };
+                if !self.page_event("resolved", false) {
+                    return;
+                }
                 match result {
                     Ok(mut page) => {
-                        let name = self.screen.route.name;
-                        self.refresh = page
-                            .refresh_ms
-                            .map(|ms| crate::motion::now() + Duration::from_millis(ms.max(250)));
+                        self.refresh = plan.refresh.as_ref().and_then(|ms| {
+                            crate::motion::now()
+                                .checked_add(Duration::from_millis(ms.parse().ok()?))
+                        });
                         if append {
                             append_page(self.screen.edit(), page);
                         } else {
-                            if name == "login"
-                                && page.extra["auth"]["status"] == "authenticated"
-                                && (page.extra["qrCompleted"] == true
-                                    || self.screen.page.extra["auth"]["status"] == "waiting")
-                            {
-                                self.scene.clear_text();
-                                crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
-                                for old in self.retained_pages.values_mut() {
-                                    old.stale = true
+                            if page.extra["auth"].is_object() {
+                                let login = plan.login;
+                                let stamp = self.session_read.clone();
+                                let plan = match self.observe_session(
+                                    engine,
+                                    if login { "login" } else { "page" },
+                                    page.extra["auth"].clone(),
+                                    &page.extra["settings"],
+                                    &stamp,
+                                ) {
+                                    Ok(plan) => plan,
+                                    Err(message) => {
+                                        self.notify(message);
+                                        return;
+                                    }
+                                };
+                                if plan.stale {
+                                    self.load(true);
+                                    return;
                                 }
-                                self.tab_cache.clear();
-                                self.reset_account_views();
-                                self.auth = page.extra["auth"].clone();
-                                self.need_snapshot = true;
-                                self.navigate(engine, Route::root("search"), true);
-                                return;
+                                if plan.redirect.as_deref() == Some("search") {
+                                    self.need_snapshot = true;
+                                    self.navigate(engine, Route::root("search"), true);
+                                    return;
+                                }
+                                if page.extra["settings"].is_object() {
+                                    page.extra["settings"] = self.settings.clone();
+                                }
                             }
-                            if name == "search"
-                                && self.screen.route.params["literal"] != true
-                                && crate::search_ui::is_jump(s(&self.screen.route.params["query"]))
+                            if plan.jump
                                 && let Some(Block::Row {
                                     action: Action::Go(r),
                                     ..
@@ -508,70 +527,20 @@ impl App {
                                 self.navigate(engine, r.clone(), false);
                                 return;
                             }
-                            // Sync auth/settings already fetched inside the route without an extra IPC.
-                            if page.extra["auth"].is_object()
-                                && page.extra["settings"].is_object()
-                                && !self.media.track_saving
-                            {
-                                if self.auth != page.extra["auth"] {
-                                    self.auth = page.extra["auth"].clone();
-                                }
-                                if self.settings != page.extra["settings"] {
-                                    self.settings = page.extra["settings"].clone();
-                                    self.tracks.apply_settings(&self.settings);
+                            let old = &self.screen.page.extra;
+                            for key in &plan.copy {
+                                if !old[key].is_null() {
+                                    page.extra[key] = old[key].clone();
                                 }
                             }
-                            let mut carried_supplement = false;
-                            let mut part_changed = part_switch;
-                            if matches!(name, "detail" | "player")
-                                && self.screen.page.extra["supplemented"] == true
-                                && !self.screen.page.extra["videoId"].is_null()
-                                && self.screen.page.extra["videoId"] == page.extra["videoId"]
-                            {
-                                let old = &self.screen.page.extra;
-                                part_changed |= old["partId"] != page.extra["partId"];
-                                for key in [
-                                    "comments",
-                                    "commentsError",
-                                    "commentsMoreError",
-                                    "commentSort",
-                                    "related",
-                                    "relatedError",
-                                    "tags",
-                                    "tagsError",
-                                    "supplemented",
-                                    "relationLoaded",
-                                    "_relationDirty",
-                                ] {
-                                    if !old[key].is_null() {
-                                        page.extra[key] = old[key].clone();
-                                    }
-                                }
-                                if old["detail"]["relation"].is_object()
-                                    && !page.extra["detail"]["relation"].is_object()
-                                {
-                                    page.extra["detail"]["relation"] =
-                                        old["detail"]["relation"].clone();
-                                }
-                                if !part_changed {
-                                    for key in ["chapters", "chaptersError"] {
-                                        if !old[key].is_null() {
-                                            page.extra[key] = old[key].clone();
-                                        }
-                                    }
-                                }
-                                carried_supplement = true;
-                            }
-                            if name == "favorites"
-                                && page.extra["folders"].is_null()
-                                && self.screen.page.extra["folders"].is_array()
-                            {
-                                page.extra["folders"] = self.screen.page.extra["folders"].clone();
+                            if plan.carry_relation {
+                                page.extra["detail"]["relation"] =
+                                    old["detail"]["relation"].clone();
                             }
                             self.screen.page = page.into();
                             self.screen.stale = false;
                             if let Some(key) = self.tab_cache.key(&self.screen.route)
-                                && !matches!(name, "downloads" | "messages")
+                                && plan.cache
                             {
                                 self.tab_cache.insert(
                                     key,
@@ -579,17 +548,17 @@ impl App {
                                     self.scene.offsets(),
                                 );
                             }
-                            if name == "messages" {
+                            if plan.inbox {
                                 self.inbox_loaded();
                             }
-                            if matches!(name, "detail" | "player") {
-                                if (initial || part_changed)
+                            if plan.watch {
+                                if plan.play
                                     && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
                                 {
                                     let a = card.action.clone();
-                                    if !self.media.same(&a) {
+                                    if !self.matches_media(&a) {
                                         self.start_media(engine, a);
-                                    } else if self.screen.route.params["startMs"].as_u64().is_some()
+                                    } else if plan.seek
                                         && let Action::Play { start_ms, .. } = a
                                     {
                                         // Use the same duration check as a fresh start.
@@ -599,23 +568,17 @@ impl App {
                                 if self.in_stage() {
                                     self.queue.context(&self.screen.page.extra);
                                 }
-                                if !carried_supplement {
-                                    self.supplement()
-                                } else if part_changed {
-                                    self.fetch_chapters();
-                                }
-                                self.ensure_focus_comment();
                             }
-                            if name == "dynamic" {
+                            if plan.supplement {
                                 self.supplement();
+                            }
+                            if plan.chapters {
+                                self.fetch_chapters();
+                            }
+                            if plan.focus {
                                 self.ensure_focus_comment();
                             }
-                            if name == "comments" {
-                                self.ensure_focus_comment();
-                            }
-                            if name == "live"
-                                && initial
-                                && self.screen.route.params["roomId"].as_u64().is_some()
+                            if plan.live
                                 && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
                             {
                                 let card_action = card.action.clone();
@@ -623,13 +586,16 @@ impl App {
                                 let card_cover = card.cover.clone();
                                 let room_id = num(&self.screen.page.extra["room"]["roomId"]);
                                 let short_id = num(&self.screen.page.extra["room"]["shortId"]);
-                                let same_live = matches!(
-                                    &self.media.current,
-                                    Some(Action::Live { room_id: cur, .. })
-                                        if *cur == room_id || (short_id > 0 && *cur == short_id)
-                                );
-                                if matches!(card_action, Action::Live { .. }) {
-                                    if same_live {
+                                let event = json!({"op":"room","room":room_id.to_string(),"short":short_id.to_string(),
+                                    "available":matches!(card_action,Action::Live{..})});
+                                match self
+                                    .scene
+                                    .script
+                                    .program()
+                                    .player::<String>(&event)
+                                    .as_deref()
+                                {
+                                    Ok("update") => {
                                         self.media.title = card_title;
                                         self.media.cover = card_cover;
                                         self.media.current = Some(card_action);
@@ -638,22 +604,22 @@ impl App {
                                         {
                                             route.params["roomId"] = json!(room_id);
                                         }
-                                    } else {
-                                        self.start_media(engine, card_action);
                                     }
-                                } else if same_live {
-                                    self.stop_media();
+                                    Ok("start") => self.start_media(engine, card_action),
+                                    Ok("stop") => self.stop_media(),
+                                    Err(e) => self.notify(e.to_string()),
+                                    _ => {}
                                 }
                             }
                         }
                     }
                     Err(error) => {
-                        self.retry = Some(if append {
+                        self.retry = Some(if plan.retry.as_deref() == Some("append") {
                             run("ui.append")
                         } else {
                             Action::Refresh
                         });
-                        if initial {
+                        if plan.initial {
                             self.screen.page = Page {
                                 blocks: vec![Block::Text(error.clone())],
                                 ..Default::default()
@@ -690,7 +656,7 @@ impl App {
                 }
                 self.receive(
                     engine,
-                    Event::Mutated(id, ticket, "comments.post", Ok("评论已发送".into())),
+                    Event::Mutated(id, ticket, "comments.post", Ok(String::new())),
                 );
             }
             Event::Extra(id, serial, result)
@@ -722,10 +688,11 @@ impl App {
                 }
                 self.invalidate()
             }
-            Event::Scenes(id, job, key, result)
-                if id == self.generation && job == self.media.scene_job =>
-            {
-                self.receive_scene(engine, key, result);
+            Event::Scenes(id, job, epoch, key, result) if id == self.generation => {
+                let event = json!({"type":"acceptScene","job":job,"epoch":epoch,"current":self.media.controller_epoch});
+                if self.plugin_decision(&event) == Ok(json!(true)) {
+                    self.receive_scene(engine, job, key, result);
+                }
             }
             Event::LaterButton(id, menu_id, item, index, state)
                 if id == self.generation
@@ -769,9 +736,18 @@ impl App {
                     }
                 }
             }
-            Event::DownloadOptions(id, job, result)
-                if id == self.generation && job == self.media.download_job =>
-            {
+            Event::DownloadOptions(job, result) => {
+                let event =
+                    json!({"op":"received","id":job,"page":self.generation,"ok":result.is_ok()});
+                if !self
+                    .scene
+                    .script
+                    .program()
+                    .downloads::<bool>(&event)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 self.media.downloads = match result {
                     Ok(items) => json!({"downloadCandidates":items}),
                     Err(e) => json!({"downloadError":e}),
@@ -779,25 +755,6 @@ impl App {
                 if matches!(&self.modal,Some(Modal::Drawer(s)) if s=="download") {
                     self.invalidate()
                 }
-            }
-            Event::TrackSaved(result) => {
-                self.media.track_saving = false;
-                self.media.track_revision += 1;
-                match result {
-                    Ok(settings) => {
-                        for k in ["danmaku", "subtitlePreferredLan"] {
-                            if let Some(v) = settings.get(k) {
-                                self.settings[k] = v.clone()
-                            }
-                        }
-                        if self.media.track_pending.is_null() {
-                            self.tracks.apply_settings(&self.settings);
-                        }
-                    }
-                    Err(e) => self.notify(format!("保存播放设置失败，{e}")),
-                }
-                self.flush_track_settings();
-                self.invalidate()
             }
             #[cfg(target_os = "android")]
             Event::ScreenshotSaved(path, result) => match result {
@@ -807,52 +764,26 @@ impl App {
                     self.notify(e);
                 }
             },
-            Event::Snapshot(id, revision, mut v) if id == self.generation => {
-                if revision != self.media.track_revision || self.media.track_saving {
-                    for k in ["danmaku", "subtitlePreferredLan"] {
-                        v["settings"][k] = self.settings[k].clone();
-                    }
-                } else {
-                    self.tracks.apply_settings(&v["settings"])
-                }
-                if self.auth["user"]["id"] != v["auth"]["user"]["id"]
-                    || self.auth["status"] != v["auth"]["status"]
-                {
-                    self.pointer_cancel(engine);
-                    self.tab_cache.clear();
-                    self.reset_account_views();
-                    self.scene.clear_text();
-                    crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
-                    for old in self.retained_pages.values_mut() {
-                        old.stale = true
-                    }
-                }
-                if v["settings"]["enableMiniPlayer"] == false
-                    && self.media.playing()
-                    && !self.in_stage()
-                    && self.screen.route.name != "plugin"
-                {
-                    self.stop_media()
-                }
-                if self.settings != v["settings"] || self.auth != v["auth"] {
-                    let queue_changed = self.settings["enablePlayQueue"]
-                        != v["settings"]["enablePlayQueue"]
-                        || self.settings["restoreQueueOnLaunch"]
-                            != v["settings"]["restoreQueueOnLaunch"];
-                    if v["settings"]["enablePlayQueue"] != true
-                        || v["settings"]["restoreQueueOnLaunch"] == false
-                    {
-                        self.media.dormant_dismissed = false
-                    }
-                    self.settings = v["settings"].clone();
-                    self.auth = v["auth"].clone();
-                    if queue_changed {
-                        let _ = self.queue.handle("queue.refresh", Value::Null, 0);
-                    }
-                    self.invalidate()
+            Event::Snapshot(id, stamp, v) if id == self.generation => {
+                match self.observe_session(
+                    engine,
+                    "snapshot",
+                    v["auth"].clone(),
+                    &v["settings"],
+                    &stamp,
+                ) {
+                    Ok(plan) if plan.reload => self.load(false),
+                    Ok(_) => (),
+                    Err(e) => self.notify(e),
                 }
             }
-            Event::Portal(epoch, data) if epoch == self.following.epoch => {
+            Event::Portal(epoch, data) => {
+                if self.social::<bool>(
+                    json!({"type":"receivePortal","epoch":epoch,"success":data.is_ok()}),
+                ) != Some(true)
+                {
+                    return;
+                }
                 self.following.loading = false;
                 if let Ok(portal) = data {
                     self.following.portal = portal;
@@ -902,6 +833,11 @@ impl App {
                 let payload = prev.as_ref().map(|(_, p)| p);
                 match result {
                     Ok(msg) => {
+                        let msg = if msg.is_empty() {
+                            receipt.message.unwrap_or_default()
+                        } else {
+                            msg
+                        };
                         if receipt.clear_images {
                             self.images.clear_persistent_memory();
                         }
@@ -927,7 +863,7 @@ impl App {
                             self.notify(msg);
                         }
                         if receipt.clear_following {
-                            self.following.clear();
+                            self.clear_portal();
                         }
                         if receipt.dynamic
                             && let Some(p) = payload
@@ -977,16 +913,15 @@ impl App {
                                 }
                             }
                             Some(Failure::Draft) => {
-                                self.discussion.sending = false;
-                                self.discussion.failed = true;
+                                self.send_failed();
                                 self.notify(e);
                             }
                             Some(Failure::Retry) => {
                                 if let Some((m, p)) = prev {
-                                    self.modal = Some(Modal::Confirm(
-                                        format!("{e}。重试？"),
-                                        Action::Run(m, p),
-                                    ));
+                                    self.present_modal(
+                                        Modal::Confirm(format!("{e}。重试？"), Action::Run(m, p)),
+                                        false,
+                                    );
                                 } else {
                                     self.notify(e);
                                 }
@@ -1094,22 +1029,30 @@ impl App {
         if replace && self.try_in_page_replace(engine, &route) {
             return;
         }
-        if !replace
-            && (home_tab
-                || self.screen.route == route
-                || (route.params["freshIdx"].is_null()
-                    && route.params["page"].is_null()
-                    && self.screen.matches_feed(&route, &self.settings)))
-            && matches!(route.name, "home" | "following" | "search")
-        {
+        let candidates = if !replace && route.name == "home" {
+            self.retained_pages
+                .iter()
+                .rev()
+                .filter(|(_, s)| s.route.name == "home")
+                .map(|(id, s)| s.feed(*id))
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        let choice=match program.navigation::<router::Destination>(&json!({"op":"destination",
+            "to":router::identity(&route),"replace":replace,"repeated":self.screen.route==route,"root":home_tab,
+            "categories":self.settings["showHomeCategories"]==true,"active":self.screen.feed(0),"retained":candidates})){
+            Ok(v)=>v,Err(e)=>{self.notify(e.to_string());return;}
+        };
+        if let Some(repeat) = choice.repeat.as_deref() {
             if self.scene.scroll(engine, "page", |s| {
                 s.jump_to([0., 0.])?;
                 Ok(())
             }) {
                 self.moved()
-            } else if route.name == "search" {
+            } else if repeat == "focus" {
                 self.focus_search()
-            } else if route.name == "following" {
+            } else if repeat == "refresh" {
                 self.refresh_page()
             }
             return;
@@ -1147,29 +1090,18 @@ impl App {
             let profile = self.screen.page.extra["profile"].clone();
             Rc::make_mut(&mut new.page).extra["profile"] = profile;
         }
-        // Like Vue's ensureLoaded, switching primary tabs restores the last
-        // successful bucket for home, following, and me.
-        if !replace
-            && new.route.name == "home"
-            && new.route.params["freshIdx"].is_null()
-            && new.route.params["page"].is_null()
-            && let Some(saved) = self
-                .retained_pages
-                .values()
-                .rev()
-                .find(|s| s.matches_feed(&new.route, &self.settings))
-        {
+        if let Some(saved) = choice.id.and_then(|id| self.retained_pages.get(&id)) {
             new.page = saved.page.clone();
             new.offsets = saved.offsets.clone();
             new.route = saved.route.clone();
             new.stale = false;
-        } else if !replace && new.route.name == "following" {
+        } else if choice.reuse.as_deref() == Some("following") {
             if let Some((page, offsets)) = self.restore_following_cache(&new.route) {
                 new.page = page;
                 new.offsets = offsets;
                 new.stale = false;
             }
-        } else if !replace && new.route.name == "me" {
+        } else if choice.reuse.as_deref() == Some("me") {
             if let Some((page, offsets)) = self.tab_cache.get("me") {
                 new.page = page;
                 new.offsets = offsets;
@@ -1228,7 +1160,7 @@ impl App {
             }
         }
         if self.in_stage()
-            && self.settings["enableMiniPlayer"] == false
+            && !self.playback_policy.mini
             && !crate::social_ui::is_drawer(&new.route)
             && !matches!(new.route.name, "detail" | "player" | "plugin")
         {
@@ -1271,6 +1203,8 @@ impl App {
                     return;
                 }
             }
+        } else {
+            self.reset_fields();
         }
         self.reset_input(engine);
         if self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty() {
@@ -1294,7 +1228,7 @@ impl App {
                 title: String::new(),
                 cover: String::new(),
             };
-            if !self.media.same(&early) {
+            if !self.matches_media(&early) {
                 self.start_media(engine, early);
             }
         }
@@ -1380,7 +1314,7 @@ impl App {
             self.return_page = None;
         }
         let on_stage = self.in_stage();
-        let stop = on_stage && self.settings["enableMiniPlayer"] == false;
+        let stop = on_stage && !self.playback_policy.mini;
         let live =
             on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
         // A detail page can have a poster before autoplay, with autoplay
@@ -1464,9 +1398,7 @@ impl App {
             let Ok(index) = value.parse::<u64>() else {
                 return self.notify("刷新序号无效");
             };
-            let p = &mut self.screen.route.params;
-            p["freshIdx"] = json!(index);
-            p["page"] = json!(1);
+            self.patch_route(json!({"freshIdx":index,"page":1}));
         }
         if plan.scroll {
             let mut pos = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
@@ -1526,7 +1458,7 @@ impl App {
                         if let Some(handle) = self.request.take() {
                             handle.abort();
                         }
-                        self.appending = false;
+                        self.page_event("finishAppend", false);
                         self.append();
                     }
                     Retry::Retry => {
@@ -1539,8 +1471,7 @@ impl App {
                 }
                 match recovery.portal {
                     Portal::Refresh => {
-                        self.following.loading = false;
-                        self.ensure_portal(true);
+                        self.request_portal(true, true);
                     }
                     Portal::Ensure => self.ensure_portal(false),
                     Portal::None => (),
@@ -1553,19 +1484,15 @@ impl App {
         true
     }
     pub(super) fn open_prompt(&mut self, modal: Modal) {
-        if let Some(Modal::Drawer(section)) = &self.modal {
-            let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());
-            self.drawer_parent = Some((section.clone(), positions));
-        }
         self.focus = None;
-        self.modal = Some(modal);
+        self.present_modal(modal, true);
         self.invalidate();
     }
     fn return_to_drawer(&mut self) {
         if let Some((section, offsets)) = self.drawer_parent.take()
             && self.media.playing()
         {
-            self.modal = Some(Modal::Drawer(section));
+            self.present_modal(Modal::Drawer(section), false);
             self.offsets = Some(offsets);
             self.media.show();
             self.popup.keep_sheet();
@@ -1575,9 +1502,8 @@ impl App {
     /// re-sliding the underlying drawer, or routes the closing modal through
     /// `popup.hide(old)` when animated.
     pub(super) fn close_modal(&mut self, animate: bool) {
-        let Some(commands::Close { mode, abort }) = self.command(json!({"op":"close",
-            "open":self.modal.is_some(),"update":matches!(self.modal,Some(Modal::Update(_))),
-            "parent":self.drawer_parent.is_some(),"playing":self.media.playing(),
+        let Some(commands::Close { mode, abort }) = self
+            .overlay(json!({"op":"close","playing":self.media.playing(),
             "animate":animate,"reduced":self.reduced}))
         else {
             return;
@@ -1587,7 +1513,7 @@ impl App {
         }
         let old = self.modal.take();
         if old.is_some() && !matches!(mode, commands::Mode::Restore) {
-            self.drawer_parent = None;
+            self.forget_drawer();
         }
         match mode {
             commands::Mode::Keep => return,
@@ -1647,6 +1573,15 @@ impl App {
         self.mutation = Some((key, payload.clone()));
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
+        if key == "settings.update" {
+            if let Err(error) = self.submit_settings(
+                json!({"kind":"page","generation":id,"ticket":ticket}),
+                payload,
+            ) {
+                let _ = self.tx.send(Event::Mutated(id, ticket, key, Err(error)));
+            }
+            return;
+        }
         use writes::Service;
         let live_post = matches!(&service, Service::Chat)
             .then(|| crate::live_chat::prepare(&self.scene.script.program(), &payload));
@@ -1670,7 +1605,7 @@ impl App {
                     )
                     .await
                 }
-                Service::Danmaku => call(&host, key, payload).await.map(|_| "弹幕已发送".into()),
+                Service::Danmaku => call(&host, key, payload).await.map(|_| String::new()),
                 Service::Chat => match live_post {
                     Some(Ok(post)) => crate::live_chat::send(&host, payload, post).await,
                     Some(Err(error)) => Err(error),
@@ -1695,7 +1630,7 @@ impl App {
             };
             match self.command::<commands::Menu>(json!({"op":"menu","kind":kind,"dismiss":matches!(action,Action::Run("ui.dismiss",_))})){
                 Some(commands::Menu::Keep)=>{},
-                Some(commands::Menu::Replace)=>{self.modal.take();self.invalidate();}
+                Some(commands::Menu::Replace)=>{self.take_modal();self.invalidate();}
                 Some(commands::Menu::Close)=>self.close_modal(true),
                 None=>return,
             }
@@ -1708,7 +1643,10 @@ impl App {
             }
             Action::Refresh => self.refresh_page(),
             Action::Menu(mut items) => {
-                self.menu_id = self.menu_id.wrapping_add(1);
+                let Some(id) = self.overlay(json!({"op":"menu"})) else {
+                    return;
+                };
+                self.menu_id = id;
                 for (index, button) in items.iter_mut().enumerate() {
                     if let Action::Run("ui.detailLater", value) = &button.action {
                         let mut item = value.clone();
@@ -1828,9 +1766,8 @@ impl App {
             return true;
         }
         if matches!(plan.mode, router::ReplaceMode::Retain) {
-            self.detail_part_switch = plan.part;
             let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-            self.screen.route = route.clone();
+            self.select_route(route.clone());
             self.offsets = Some(offsets);
             self.focus = None;
             self.hover = None;
@@ -1869,7 +1806,7 @@ impl App {
             for (k, v) in preserved_rails {
                 offsets.insert(k, v);
             }
-            self.screen.route = route.clone();
+            self.select_route(route.clone());
             self.screen.page = page;
             self.screen.stale = false;
             self.offsets = Some(offsets);
@@ -1922,7 +1859,7 @@ impl App {
         for (k, v) in preserved_rails {
             next_offsets.insert(k, v);
         }
-        self.screen.route = route.clone();
+        self.select_route(route.clone());
         self.screen.page = Rc::new(transitional);
         self.screen.stale = true;
         self.offsets = Some(next_offsets);
@@ -1969,7 +1906,7 @@ impl App {
         if reset {
             offsets.insert("page", [0., 0.]);
         }
-        self.screen.route = route.clone();
+        self.select_route(route.clone());
         self.screen.page = Rc::new(page);
         self.offsets = Some(offsets);
         self.focus = None;
@@ -2090,19 +2027,12 @@ impl App {
                 return;
             }
             Logout => {
-                self.scene.clear_text();
-                if let Err(err) = self
-                    .scene
-                    .script
-                    .program()
-                    .navigation::<()>(&json!({"op":"clear"}))
+                if let Err(message) =
+                    self.observe_session(engine, "logout", Value::Null, &Value::Null, &Value::Null)
                 {
-                    self.notify(err.to_string());
+                    self.notify(message);
+                    return;
                 }
-                self.retained_pages.clear();
-                self.auth = Value::Null;
-                self.tab_cache.clear();
-                self.reset_account_views();
                 self.need_snapshot = true;
                 self.navigate(engine, Route::root("login"), true);
                 return;
@@ -2110,12 +2040,12 @@ impl App {
             Back => self.back(engine),
             Settings => {
                 self.need_snapshot = true;
-                self.screen.route.params["qualityMenu"] = Value::Null;
+                self.patch_fields(json!({"qualityMenu":null}));
                 let _ = self.queue.handle("queue.refresh", Value::Null, 0);
                 false
             }
             Keyword => {
-                self.screen.route.params["draftPattern"] = Value::Null;
+                self.patch_fields(json!({"draftPattern":null}));
                 false
             }
             Import => {

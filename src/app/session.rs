@@ -1,0 +1,258 @@
+//! The VM serializes user intents. Only this adapter can persist an application
+//! preference patch. Raw login responses and user IDs never enter a JS number.
+use super::*;
+use crate::bindings::Program;
+use serde::Deserialize;
+use std::rc::Rc;
+use tokio::runtime::Handle;
+
+#[derive(Deserialize)]
+struct Work {
+    id: u64,
+    patch: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Origin {
+    Tracks,
+    Queue,
+    Page { generation: u64, ticket: u64 },
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct Projection {
+    pub settings: Value,
+    pub policy: Option<Policy>,
+    pub changed: bool,
+    pub refresh: bool,
+    pub reload: bool,
+    pub stale: bool,
+    pub preview: bool,
+    pub patch: Option<Value>,
+    pub origin: Option<Origin>,
+    pub redirect: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Policy {
+    pub mini: bool,
+    pub restore: bool,
+}
+
+pub(crate) struct Writer {
+    program: Program,
+    runtime: Handle,
+    host: Host,
+    wake: WakeupHub,
+    tx: Sender<(u64, crate::model::Result<Value>)>,
+    rx: Receiver<(u64, crate::model::Result<Value>)>,
+}
+impl Writer {
+    pub fn new(program: Program, runtime: Handle, host: Host, wake: WakeupHub) -> Rc<Self> {
+        let (tx, rx) = mpsc::channel();
+        Rc::new(Self {
+            program,
+            runtime,
+            host,
+            wake,
+            tx,
+            rx,
+        })
+    }
+    pub fn pump(&self) -> crate::model::Result<()> {
+        let work: Option<Work> = self
+            .program
+            .session(&json!({"op":"next"}))
+            .map_err(|e| e.to_string())?;
+        if let Some(Work { id, patch }) = work {
+            let (host, wake, tx) = (self.host.clone(), self.wake.clone(), self.tx.clone());
+            self.runtime.spawn(async move {
+                let result = call(&host, "settings.update", patch).await;
+                if tx.send((id, result)).is_ok() {
+                    wake.wake();
+                }
+            });
+        }
+        Ok(())
+    }
+    pub fn poll(&self) -> Option<crate::model::Result<(Projection, Option<String>)>> {
+        let (id, result) = self.rx.try_recv().ok()?;
+        let reply = self
+            .program
+            .session(&json!({"op":"finish","id":id,"settings":result.as_ref().ok()}))
+            .map_err(|e| e.to_string());
+        Some(reply.and_then(|plan| {
+            self.pump()?;
+            Ok((plan, result.err()))
+        }))
+    }
+    fn submit(&self, origin: Value, patch: Value) -> crate::model::Result<Projection> {
+        let plan = self
+            .program
+            .session(&json!({"op":"stage","origin":origin,"patch":patch}))
+            .map_err(|e| e.to_string())?;
+        self.pump()?;
+        Ok(plan)
+    }
+}
+
+fn identity(auth: &Value) -> Value {
+    json!({"status":s(&auth["status"]),"uid":writes::decimal(&auth["user"]["id"])})
+}
+pub(super) fn boot(program: &Program, auth: &Value, settings: &Value) -> anyhow::Result<Policy> {
+    let projection: Projection =
+        program.session(&json!({"op":"boot","auth":identity(auth),"settings":settings}))?;
+    projection
+        .policy
+        .ok_or_else(|| anyhow::anyhow!("missing session policy"))
+}
+impl App {
+    pub(super) fn start_read(&mut self) -> anyhow::Result<()> {
+        self.session_read = self
+            .scene
+            .script
+            .program()
+            .session(&json!({"op":"begin"}))?;
+        Ok(())
+    }
+
+    // Both the page response and any follow-up snapshot carry the stamp
+    // captured before the request, never one created at completion time.
+    pub(super) fn observe_session(
+        &mut self,
+        engine: &mut UiEngine,
+        op: &str,
+        auth: Value,
+        settings: &Value,
+        stamp: &Value,
+    ) -> crate::model::Result<Projection> {
+        let plan: Projection = self
+            .scene
+            .script
+            .program()
+            .session(&json!({"op":op,"auth":identity(&auth),
+            "settings":settings,"stamp":stamp}))
+            .map_err(|e| e.to_string())?;
+        if plan.stale || plan.preview {
+            return Ok(plan);
+        }
+        if plan.changed {
+            self.reported_rejection = None;
+            // Discard previously rendered content as well as its cache key. A
+            // delayed login, menu, or text input must not outlive the owner.
+            self.pointer_cancel(engine);
+            self.close_input_session();
+            self.focus = None;
+            self.hover = None;
+            self.editor = Editor::from_route(&self.screen.route);
+            self.retained_pages.clear();
+            self.tab_cache.clear();
+            self.prepared_page = None;
+            self.screen.page = Page::default().into();
+            self.screen.offsets = Default::default();
+            self.clear_overlays();
+            self.reset_account_views();
+            self.scene.clear_text();
+            crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
+            self.screen.fields = Value::Null;
+        }
+        if self.auth != auth {
+            self.auth = auth;
+            self.invalidate();
+        }
+        self.need_snapshot |= plan.refresh;
+        self.project_preferences(&plan);
+        Ok(plan)
+    }
+
+    pub(super) fn report_rejection(&mut self, dismiss: bool) {
+        let revision = self.host.session_rejection();
+        if !dismiss && revision == self.reported_rejection {
+            return;
+        }
+        let event = json!({"op":if dismiss{"dismiss"}else{"rejected"},"revision":revision.map(|v|v.to_string())});
+        match self.scene.script.program().session::<Projection>(&event) {
+            Ok(plan) => {
+                self.reported_rejection = revision;
+                self.project_preferences(&plan);
+            }
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+    fn project_preferences(&mut self, plan: &Projection) {
+        let values = plan.settings.clone();
+        let Some(policy) = &plan.policy else { return };
+        let policy_changed = policy.mini != self.playback_policy.mini
+            || policy.restore != self.playback_policy.restore;
+        if values == self.settings && !plan.changed && !policy_changed {
+            return;
+        }
+        self.playback_policy = Policy {
+            mini: policy.mini,
+            restore: policy.restore,
+        };
+        self.settings = values;
+        self.tracks.apply_settings(&self.settings);
+        if self.screen.page.extra["settings"].is_object() {
+            self.screen.edit().extra["settings"] = self.settings.clone();
+        }
+        if !policy.mini
+            && self.media.playing()
+            && !self.in_stage()
+            && self.screen.route.name != "plugin"
+        {
+            self.stop_media();
+        }
+        if !policy.restore {
+            self.media.dormant_dismissed = false;
+        }
+        self.queue.project_settings(None, false);
+        self.invalidate();
+    }
+
+    pub(super) fn submit_settings(
+        &mut self,
+        origin: Value,
+        patch: Value,
+    ) -> crate::model::Result<()> {
+        let plan = self.settings_io.submit(origin, patch)?;
+        self.project_preferences(&plan);
+        Ok(())
+    }
+    pub(super) fn poll_settings(&mut self, engine: &mut UiEngine) {
+        while let Some(response) = self.settings_io.poll() {
+            let (plan, error) = match response {
+                Ok(r) => r,
+                Err(e) => {
+                    self.need_snapshot = true;
+                    self.reset_writes();
+                    self.notify(e);
+                    continue;
+                }
+            };
+            if plan.stale {
+                self.need_snapshot = true;
+                continue;
+            }
+            self.project_preferences(&plan);
+            match plan.origin {
+                Some(Origin::Queue) => self.queue.project_settings(plan.patch, error.is_some()),
+                Some(Origin::Tracks) => {
+                    if let Some(e) = error {
+                        self.notify(format!("保存播放设置失败，{e}"))
+                    }
+                }
+                Some(Origin::Page { generation, ticket }) => {
+                    let result = error.map_or_else(|| Ok(String::new()), Err);
+                    self.receive(
+                        engine,
+                        Event::Mutated(generation, ticket, "settings.update", result),
+                    );
+                }
+                None => {}
+            }
+            self.invalidate();
+        }
+    }
+}

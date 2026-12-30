@@ -78,12 +78,30 @@ impl App {
         }
     }
     pub(super) fn run_command(&mut self, engine: &mut UiEngine, key: &'static str, v: Value) {
+        if key == "ui.params" && v["dismissSuggestions"] == true {
+            self.cancel_suggestions();
+            self.invalidate();
+            return;
+        }
+        if key == "ui.params"
+            && let Some(edit) = v.get("favoriteEdit")
+        {
+            if self.screen.route.name == "favorites" && self.operation.is_none() {
+                let request = json!({"op":"editFavorite","video":s(&self.screen.route.params["pick"]),"edit":edit});
+                match self.scene.script.program().library::<bool>(&request) {
+                    Ok(true) => self.invalidate(),
+                    Ok(false) => {}
+                    Err(e) => self.notify(e.to_string()),
+                }
+            }
+            return;
+        }
         let mut event = json!({"op":"run","key":key,
             "system":self.screen.route.name=="messages"&&self.screen.route.params["tab"]=="system"});
         if matches!(key, "ui.params" | "ui.watch") {
             let data = &self.screen.page.extra["comments"];
             let mut params = json!({
-                "current":self.screen.route.params["commentSort"],
+                "current":self.screen.param("commentSort"),
                 "cursor":v["commentNext"].is_number()||v["commentOffset"].is_string(),
                 "matches":data["next"]==v["commentNext"]&&data["nextOffset"]==v["commentOffset"],
                 "drawer":v.get("drawerQueueTab").is_some(),
@@ -135,8 +153,8 @@ impl App {
                     pos.remove("watch.read.comments");
                     self.offsets = Some(pos);
                 }
-                if section && let Some(params) = self.screen.route.params.as_object_mut() {
-                    params.remove("watchSection");
+                if section {
+                    self.patch_fields(json!({"watchSection":null}));
                 }
                 if inline {
                     self.scene.watch.inline_episode.reset();
@@ -144,20 +162,15 @@ impl App {
                 if drawer {
                     self.scene.watch.drawer_episode.reset();
                 }
-                merge(&mut self.screen.route.params, v);
+                self.patch_fields(v);
                 self.invalidate();
                 if supplement {
                     self.supplement()
                 }
             }
             Effect::Notice => {
-                if let Some(n) = self.notice.take() {
-                    self.closing_notice = None;
-                    self.scene.sync_notice(false);
-                    self.invalidate();
-                    if crate::motion::now() < n.expires {
-                        self.dispatch(engine, n.action)
-                    }
+                if let Some(action) = self.consume_notice() {
+                    self.dispatch(engine, action)
                 }
             }
             Effect::Dismiss => self.dismiss(),
@@ -181,11 +194,7 @@ impl App {
                 self.error = None;
                 self.append()
             }
-            Effect::DismissSession => {
-                self.dismissed_session = self.host.session_rejection();
-                self.settings["sessionExpired"] = json!(false);
-                self.invalidate()
-            }
+            Effect::DismissSession => self.report_rejection(true),
             Effect::Copy | Effect::Open => {
                 let result = if matches!(effect, Effect::Copy) {
                     self.copy_text(s(&v["text"]))

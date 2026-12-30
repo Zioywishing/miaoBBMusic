@@ -46,6 +46,9 @@ struct Countdown {
 
 pub struct Queue {
     program: Program,
+    settings_io: std::rc::Rc<crate::app::session::Writer>,
+    #[cfg(test)]
+    standalone: bool,
     host: Host,
     runtime: Handle,
     wake: crate::wakeup::WakeupHub,
@@ -71,20 +74,29 @@ pub struct Queue {
 impl Queue {
     #[cfg(test)]
     pub fn new(host: Host, runtime: Handle) -> Self {
-        Self::with_wakeup(
-            host,
-            runtime,
-            crate::wakeup::WakeupHub::new(),
-            crate::script::Script::new().unwrap().program(),
-        )
+        let program = crate::script::Script::new().unwrap().program();
+        let wake = crate::wakeup::WakeupHub::new();
+        let writer = crate::app::session::Writer::new(
+            program.clone(),
+            runtime.clone(),
+            host.clone(),
+            wake.clone(),
+        );
+        let mut queue = Self::with_wakeup(host, runtime, wake, program, writer);
+        queue.standalone = true;
+        queue
     }
     pub(crate) fn with_wakeup(
         host: Host,
         runtime: Handle,
         wake: crate::wakeup::WakeupHub,
         program: Program,
+        settings_io: std::rc::Rc<crate::app::session::Writer>,
     ) -> Self {
         let mut queue = Self {
+            settings_io,
+            #[cfg(test)]
+            standalone: false,
             store: Store::new(host.clone(), &runtime, wake.clone()),
             host,
             runtime,
@@ -283,9 +295,13 @@ impl Queue {
                     for row in &mut state.items {
                         self.covers.expand(row);
                     }
-                    Request::Command(Command::Save { state })
+                    Request::Command(Command::Save { state }, projection.settings_revision)
                 }
-                other => Request::Command(other),
+                Command::Update => {
+                    self.settings_io.pump()?;
+                    continue;
+                }
+                other => Request::Command(other, projection.settings_revision),
             };
             self.store.submit(request)?;
         }
@@ -479,7 +495,17 @@ impl Queue {
         }
         next
     }
+    pub(crate) fn project_settings(&mut self, patch: Option<Value>, failed: bool) {
+        self.send(json!({"type":"projectSettings","patch":patch,"failed":failed}));
+    }
     pub fn poll(&mut self) -> bool {
+        #[cfg(test)]
+        if self.standalone {
+            while let Some(receipt) = self.settings_io.poll() {
+                let (plan, error) = receipt.unwrap();
+                self.project_settings(plan.patch, error.is_some());
+            }
+        }
         // Cancel on the back-seek edge before a ready lookup or due countdown
         // can publish a new Play. No script invocation for a normal time sample.
         self.seek_intent(self.position.get());
@@ -511,9 +537,9 @@ impl Queue {
     }
     fn receive(&mut self, event: Event) {
         match event {
-            Event::Settings(source, result) => {
-                self.send(json!({"type":"settings","source":source,"value":result.ok()}))
-            }
+            Event::Settings(source, revision, result) => self.send(
+                json!({"type":"settings","source":source,"revision":revision,"value":result.ok()}),
+            ),
             Event::Restored(Ok(state)) => {
                 if state
                     .items

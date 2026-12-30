@@ -8,6 +8,8 @@ use std::{collections::HashMap, rc::Rc};
 
 pub(super) fn identity(route: &Route) -> Value {
     const PARAMS: &[&str] = &[
+        "literal",
+        "freshIdx",
         "page",
         "category",
         "board",
@@ -87,8 +89,6 @@ pub(super) enum ReplaceMode {
 pub(super) struct Replace {
     pub local: Option<String>,
     pub mode: ReplaceMode,
-    #[serde(default)]
-    pub part: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
@@ -258,7 +258,8 @@ pub(super) struct Reconnect {
 
 impl App {
     pub(super) fn load_request(&self, reuse: bool) -> Result<(Route, Load)> {
-        let from = &self.screen.route;
+        let projected = self.screen.projection();
+        let from = &projected;
         let media = self.media.route.as_ref();
         let data = &self.screen.page.extra;
         let folders = data["folders"].as_array();
@@ -298,5 +299,160 @@ impl App {
             merge(&mut route.params, plan.patch.clone());
         }
         Ok((route, plan))
+    }
+}
+
+#[derive(Deserialize)]
+struct PageState {
+    generation: u64,
+    loading: bool,
+    fetching: bool,
+    appending: bool,
+    current: bool,
+}
+
+impl App {
+    pub(super) fn page_event(&mut self, step: &'static str, retain: bool) -> bool {
+        let event = json!({"op":"lifecycle","step":step,"generation":self.generation,"retain":retain,
+            "route":if matches!(step,"select"|"start"){identity(&self.screen.route)}else{Value::Null}});
+        match self.scene.script.program().navigation::<PageState>(&event) {
+            Ok(page) => {
+                self.generation = page.generation;
+                self.loading = page.loading;
+                self.fetching = page.fetching;
+                self.appending = page.appending;
+                page.current
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.invalidate();
+                false
+            }
+        }
+    }
+    pub(super) fn select_route(&mut self, route: Route) {
+        self.reset_fields();
+        self.screen.route = route;
+        self.page_event("select", false);
+    }
+    pub(super) fn patch_route(&mut self, patch: Value) {
+        merge(&mut self.screen.route.params, patch);
+        self.page_event("select", false);
+    }
+}
+
+// Some section IDs exceed Number.MAX_SAFE_INTEGER. Screen fields carry only
+// UI values. Tokenize integers losslessly and restore their JSON type on read.
+fn field_numbers(value: &mut Value, encode: bool) {
+    match value {
+        Value::Array(values) => {
+            for v in values {
+                field_numbers(v, encode)
+            }
+        }
+        Value::Object(fields) => {
+            if !encode
+                && fields.len() == 1
+                && let Some(Value::String(n)) = fields.get("$u64")
+                && let Ok(n) = n.parse::<u64>()
+            {
+                *value = json!(n);
+                return;
+            }
+            for v in fields.values_mut() {
+                field_numbers(v, encode)
+            }
+        }
+        Value::Number(n) if encode && n.as_u64().is_some_and(|i| i > 9_007_199_254_740_991) => {
+            *value = json!({"$u64":n.to_string()})
+        }
+        _ => {}
+    }
+}
+impl App {
+    pub(super) fn reset_fields(&mut self) {
+        match self
+            .scene
+            .script
+            .program()
+            .navigation::<Value>(&json!({"op":"resetView"}))
+        {
+            Ok(_) => self.screen.fields = Value::Null,
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+    pub(super) fn patch_fields(&mut self, mut patch: Value) {
+        // The selected photo owns native URLs and labels. Only its ordinal belongs
+        // in the application. Never pass the photo or its source URL into QuickJS.
+        let mut photo = None;
+        if self.screen.route.name == "image" && patch.get("index").is_some() {
+            let Some(index) = patch["index"].as_u64() else {
+                return;
+            };
+            photo = Some(patch);
+            patch = json!({"index":index});
+        }
+        field_numbers(&mut patch, true);
+        let event = json!({"op":"patchView","generation":self.generation,"patch":patch});
+        match self.scene.script.program().navigation::<Value>(&event) {
+            Ok(mut fields) if fields.is_object() => {
+                field_numbers(&mut fields, false);
+                if let Some(photo) = photo
+                    && fields["index"] == photo["index"]
+                {
+                    self.patch_route(photo);
+                }
+                self.screen.fields = fields;
+            }
+            Ok(_) => {}
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Destination {
+    pub repeat: Option<String>,
+    pub reuse: Option<String>,
+    pub id: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Delivery {
+    pub initial: bool,
+    pub refresh: Option<String>,
+    pub copy: Vec<String>,
+    pub retry: Option<String>,
+    pub carry_relation: bool,
+    pub login: bool,
+    pub jump: bool,
+    pub cache: bool,
+    pub inbox: bool,
+    pub watch: bool,
+    pub play: bool,
+    pub seek: bool,
+    pub supplement: bool,
+    pub chapters: bool,
+    pub focus: bool,
+    pub live: bool,
+}
+impl App {
+    pub(super) fn delivery(
+        &self,
+        id: u64,
+        result: &crate::model::Result<Page>,
+        append: bool,
+    ) -> anyhow::Result<Option<Delivery>> {
+        let old = &self.screen.page.extra;
+        let page = result.as_ref().ok();
+        let data = page.map(|p| &p.extra).unwrap_or(&Value::Null);
+        let p = &self.screen.route.params;
+        self.scene.script.program().navigation(&json!({"op":"result","generation":id,"success":result.is_ok(),"append":append,
+    "delay":page.and_then(|v|v.refresh_ms).map(|v|v.to_string()),
+    "sameVideo":!old["videoId"].is_null()&&old["videoId"]==data["videoId"],"samePart":old["partId"]==data["partId"],
+    "supplemented":old["supplemented"]==true,"oldRelation":old["detail"]["relation"].is_object(),"newRelation":data["detail"]["relation"].is_object(),
+    "missingFolders":data["folders"].is_null()&&old["folders"].is_array(),"waiting":old["auth"]["status"]=="waiting",
+    "completed":data["qrCompleted"]==true,"jump":self.screen.route.name=="search"&&crate::search_ui::is_jump(s(&p["query"])),
+    "seek":p["startMs"].as_u64().is_some(),"room":p["roomId"].as_u64().is_some()}))
     }
 }
