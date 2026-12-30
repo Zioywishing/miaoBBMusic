@@ -26,6 +26,7 @@ pub(crate) struct Popup {
     started: Option<Instant>,
     travel: Travel,
     last_anchor: Option<(f32, f32)>,
+    pub(super) slots: Option<(Slot<sk::Matrix>, Slot<f32>)>,
     matrix: Slot<sk::Matrix>,
     opacity: Slot<f32>,
     closing: Option<Modal>,
@@ -39,6 +40,7 @@ impl Popup {
             started: None,
             travel: Travel::Menu(0., 0.),
             last_anchor: None,
+            slots: None,
             matrix: engine.create_slot(sk::Matrix::new_identity()),
             opacity: engine.create_slot(1f32),
             closing: None,
@@ -170,6 +172,10 @@ impl Popup {
                 m
             }
         };
+        if let Some((matrix, opacity)) = self.slots {
+            engine.set_slot(matrix, transform)?;
+            engine.set_slot(opacity, a)?;
+        }
         engine.set_slot(self.matrix, transform)?;
         engine.set_slot(self.opacity, a)?;
         Ok(())
@@ -181,7 +187,9 @@ impl Popup {
         } else {
             Travel::Menu(anchor.0, anchor.1)
         };
-        self.wrap(ui, None, true);
+        if self.slots.is_none() {
+            self.wrap(ui, None, true);
+        }
     }
     pub(crate) fn drawer(&mut self, ui: &mut Ui<'_>, [x, y, w, h]: [f32; 4], bottom: bool) {
         self.travel = if bottom {

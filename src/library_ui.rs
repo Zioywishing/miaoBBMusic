@@ -114,7 +114,15 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
     ) {
         return Value::Null;
     }
-    json!({"login":gate_required(page),"grid":page.blocks.iter().any(|b|matches!(b,Block::Grid(_))),
+    let downloads=(ui.route.name=="downloads").then(||{
+        let data=&page.extra;
+        let items=list(&data["items"]);
+        let done=if data["_library"]["count"].as_u64()==Some(items.len() as u64){data["_library"]["done"].as_u64()}else{None};
+        let used=n(&data["totalBytes"]);
+        let quota=data["quotaBytes"].as_u64().filter(|v|*v>0).unwrap_or(2*GB);
+        json!({"known":data["items"].is_array(),"count":items.len(),"done":done.unwrap_or_else(||items.iter().filter(|i|i["status"]=="completed").count() as u64),"usage":used as f64/quota as f64})
+    });
+    json!({"downloads":downloads,"login":gate_required(page),"grid":page.blocks.iter().any(|b|matches!(b,Block::Grid(_))),
  "missing":page.extra.is_null(),"folderId":n(&ui.route.params["folderId"]).to_string(),
  "organize":n(&ui.route.params["srcFolderId"])>0})
 }
@@ -906,7 +914,8 @@ fn play_count(count: u64, later: bool) -> String {
     format!("{number}{unit}播放")
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 enum Source {
     Local,
     Cloud,
@@ -958,72 +967,148 @@ fn queue_action(start: bool, items: &[Value]) -> Action {
     }
 }
 
-fn video_menu(v: Video<'_>, source: Source, queue_enabled: bool) -> Action {
-    let mut options = vec![];
-    if v.row.route().is_some_and(|r| r.name == "detail") {
-        if queue_enabled {
-            let item = v.queue();
-            options.push(Button::new(
-                "下一个播放",
-                Action::Run("queue.insertNext", item.clone()),
-            ));
-            options.push(Button::new("加入播放队列", queue_action(false, &[item])));
-        }
-        if source != Source::Later {
-            options.push(Button::new(
-                "加入稍后再看",
-                Action::Run(
+#[derive(Clone, Copy, Hash, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Removal {
+    None,
+    Folder,
+    LocalHistory,
+    CloudHistory,
+    Later,
+}
+
+fn removal(action: &Action) -> Removal {
+    match action {
+        Action::Confirm(_, inner) => removal(inner),
+        Action::Run("favorite.removeVideo" | "cloudFavorites.deal", _) => Removal::Folder,
+        Action::Run("history.remove", _) => Removal::LocalHistory,
+        Action::Run("history.cloudRemove", _) => Removal::CloudHistory,
+        Action::Run("watchLater.remove", _) => Removal::Later,
+        _ => Removal::None,
+    }
+}
+fn transfer(action: &Action) -> Option<&Route> {
+    match action {
+        Action::Go(r) if r.name == "favorites" && n(&r.params["srcFolderId"]) > 0 => Some(r),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, serde::Serialize)]
+struct Capabilities {
+    source: Source,
+    playable: bool,
+    author: bool,
+    queue: bool,
+    organize: bool,
+    remove: Removal,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CardIntent {
+    Next,
+    Enqueue,
+    Add,
+    Space,
+    Block,
+    Move,
+    Copy,
+    Delete,
+}
+#[derive(serde::Deserialize)]
+struct Choice {
+    label: String,
+    action: CardIntent,
+}
+#[derive(serde::Deserialize)]
+struct CardMenu {
+    items: Vec<Choice>,
+}
+// Finite presentation templates per VM. Never retain a row, author, address or action payload.
+#[derive(Default)]
+pub(crate) struct CardMenus(HashMap<Capabilities, CardMenu>);
+impl CardMenus {
+    fn bind(
+        &mut self,
+        vm: &crate::bindings::Program,
+        v: Video<'_>,
+        source: Source,
+        queue: bool,
+    ) -> anyhow::Result<Action> {
+        let organize = v.row.buttons.iter().find_map(|b| transfer(&b.action));
+        let delete = v
+            .row
+            .buttons
+            .iter()
+            .find(|b| !matches!(removal(&b.action), Removal::None));
+        let caps = Capabilities {
+            source,
+            playable: v.row.route().is_some_and(|r| r.name == "detail"),
+            author: n(&v.item["authorId"]) > 0,
+            queue,
+            organize: organize.is_some(),
+            remove: delete.map_or(Removal::None, |b| removal(&b.action)),
+        };
+        let menu = match self.0.entry(caps) {
+            std::collections::hash_map::Entry::Occupied(hit) => hit.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let mut event = json!(caps);
+                event["op"] = "library".into();
+                slot.insert(vm.tile_menu(&event)?)
+            }
+        };
+        let mut options = Vec::with_capacity(menu.items.len());
+        for choice in &menu.items {
+            use CardIntent::*;
+            let action = match choice.action {
+                Next if caps.playable && queue => Action::Run("queue.insertNext", v.queue()),
+                Enqueue if caps.playable && queue => queue_action(false, &[v.queue()]),
+                Add if caps.playable => Action::Run(
                     "watchLater.add",
                     json!({"videoId":video_id(v.item),"aid":v.item["aid"]}),
                 ),
-            ));
-        }
-        if n(&v.item["authorId"]) > 0 {
-            let mid = &v.item["authorId"];
-            options.push(Button::new(
-                "前往 UP 主空间",
-                Action::Go(Route::new("space", json!({"mid":mid}))),
-            ));
-            options.push(Button::new(
-                "屏蔽此 UP 主",
-                Action::Confirm(
+                Space if caps.author => {
+                    Action::Go(Route::new("space", json!({"mid":v.item["authorId"]})))
+                }
+                Block if caps.author => Action::Confirm(
                     format!("屏蔽「{}」？", v.author()),
                     Box::new(Action::Run(
                         "blocklist.addUp",
-                        json!({"mid":mid,"name":v.author()}),
+                        json!({"mid":v.item["authorId"],"name":v.author()}),
                     )),
                 ),
-            ));
-        }
-    }
-    for btn in v.row.buttons {
-        if btn.label == "整理"
-            && let Action::Go(route) = &btn.action
-        {
-            for (mode, label) in [("move", "移至其他收藏夹"), ("copy", "复制到收藏夹")]
-            {
-                let mut target = route.clone();
-                target.params["mode"] = json!(mode);
-                target.params["sourceTitle"] = json!(v.row.title);
-                options.push(Button::new(label, Action::Go(target)));
-            }
-        } else if btn.label == "移除" {
-            let label = match source {
-                Source::Local => "从收藏夹移除",
-                Source::Cloud => "移出此收藏夹",
-                Source::Later => "移出稍后再看",
-                Source::History if matches!(btn.action, Action::Confirm(..)) => "删除云端历史",
-                Source::History => "删除历史记录",
+                Move | Copy => {
+                    let Some(mut route) = organize.cloned() else {
+                        anyhow::bail!("missing folder target")
+                    };
+                    route.params["mode"] = if matches!(choice.action, Move) {
+                        "move"
+                    } else {
+                        "copy"
+                    }
+                    .into();
+                    route.params["sourceTitle"] = json!(v.row.title);
+                    Action::Go(route)
+                }
+                Delete if delete.is_some() => delete.unwrap().action.clone(),
+                _ => anyhow::bail!("invalid card binding"),
             };
-            options.push(Button::new(label, btn.action.clone()));
-        } else {
-            options.push(btn.clone());
+            options.push(Button::new(&choice.label, action));
         }
-    }
-    if options.is_empty() {
-        Action::None
-    } else {
-        Action::Menu(options)
+        options.extend(
+            v.row
+                .buttons
+                .iter()
+                .filter(|b| {
+                    matches!(removal(&b.action), Removal::None) && transfer(&b.action).is_none()
+                })
+                .cloned(),
+        );
+        Ok(if options.is_empty() {
+            Action::None
+        } else {
+            Action::Menu(options)
+        })
     }
 }
 
@@ -1211,7 +1296,10 @@ fn video_tile(
     };
     let (mr, mt) = (dp(mr), dp(mt));
     let has_menu = if invalid {
-        button(v.row.buttons, "移除").is_some_and(|btn| btn.action != Action::None)
+        v.row
+            .buttons
+            .iter()
+            .any(|b| !matches!(removal(&b.action), Removal::None))
     } else {
         !v.row.buttons.is_empty() || v.row.route().is_some_and(|r| r.name == "detail")
     };
@@ -1445,9 +1533,24 @@ fn video_tile(
     }
     if has_menu {
         let menu = if invalid {
-            action(v.row.buttons, "移除")
+            v.row
+                .buttons
+                .iter()
+                .find(|b| !matches!(removal(&b.action), Removal::None))
+                .map_or(Action::None, |b| b.action.clone())
         } else {
-            video_menu(v, source, ui.settings["enablePlayQueue"] == true)
+            match ui.scene.card_menus.bind(
+                &ui.scene.script.program(),
+                v,
+                source,
+                ui.settings["enablePlayQueue"] == true,
+            ) {
+                Ok(menu) => menu,
+                Err(e) => {
+                    ui.scene.error = Some(e);
+                    Action::None
+                }
+            }
         };
         let target = caption.at(caption.w - button_side - mr, mt, button_side);
         let extra = if touch || invalid { 0. } else { 5. };
@@ -4865,7 +4968,15 @@ fn download_meta(item: &Value) -> (String, f32) {
     (text, percent as f32 / 100.)
 }
 
-fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page, loading: bool) -> f32 {
+fn download_header(
+    ui: &mut Ui<'_>,
+    b: Strip,
+    page: &Page,
+    loading: bool,
+    clear_text: &str,
+    limit: &str,
+    warning_text: Option<&str>,
+) -> f32 {
     let mobile = ui.w <= 600.;
     let ctl = control(ui);
     let desktop = ui.w > crate::chrome::NARROW;
@@ -4906,28 +5017,33 @@ fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page, loading: bool) -> f32
         .filter(|v| *v > 0)
         .unwrap_or(2 * GB);
     let ratio = (used as f64 / quota as f64).min(1.);
-    let warning = ratio >= 0.9;
+    let warning = warning_text.is_some();
     let quota_text = if quota.is_multiple_of(GB) {
         format!("{} GB", quota / GB)
     } else {
         bytes(quota)
     };
     let summary = format!("已用 {} / {quota_text}", bytes(used));
-    let controls = group(page, "1 GB");
-    let clear = button(controls, "清空下载");
-    let quota_label = format!("上限 {quota_text}");
+    let controls = groups(page)
+        .find(|btns| {
+            btns.iter()
+                .any(|b| matches!(b.action, Action::Run("downloads.setQuota", _)))
+        })
+        .unwrap_or_default();
+    let clear=controls.iter().find(|b|matches!(&b.action,Action::Confirm(_,inner) if matches!(inner.as_ref(),Action::Run("downloads.clearAll",_))));
+    let quota_label = format!("{limit}{quota_text}");
     let mut presets: Vec<_> = controls
         .iter()
-        .filter(|item| item.label != "清空下载")
+        .filter(|b| matches!(b.action, Action::Run("downloads.setQuota", _)))
         .map(|btn| {
-            Button::new(format!("上限 {}", btn.label), btn.action.clone()).active(btn.active)
+            Button::new(format!("{limit}{}", btn.label), btn.action.clone()).active(btn.active)
         })
         .collect();
     if !presets.iter().any(|btn| btn.active) {
         presets.insert(0, Button::new(&quota_label, Action::None).active(true));
     }
     let select_w = (width(ui, &quota_label, 13., Weight::MEDIUM) + SELECT_EXTRA).max(108.);
-    let clear_w = ui.measure("清空全部", 13., false) + 26.;
+    let clear_w = ui.measure(clear_text, 13., false) + 26.;
     let tools_w = select_w + if clear.is_some() { clear_w + 8. } else { 0. };
     let wrap = ui.w <= 420. || ui.measure(&summary, 13., false) + 16. + tools_w > inner.w;
     let heading_h: f32 = if desktop { 53.5 } else { 19.5 };
@@ -4969,7 +5085,7 @@ fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page, loading: bool) -> f32
             ctl * 0.5,
             ui.p.danger.with_a(if ui.p.dark { 33 } else { 23 }),
         );
-        at.label(ui, "清空全部", ctl, 13., false, ui.p.danger);
+        at.label(ui, clear_text, ctl, 13., false, ui.p.danger);
         at.hit(ui, ctl, clear.action.clone());
     }
     let track = inner.down(top + dp(13.6));
@@ -4980,24 +5096,32 @@ fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page, loading: bool) -> f32
             .at(0., 0., fill)
             .fill(ui, 6., 3., if warning { ui.p.danger } else { ui.p.cta });
     }
-    if warning {
+    if let Some(text) = warning_text {
         track
             .down(19.6)
-            .line(ui, "缓存空间接近上限", 18., 12., false, ui.p.danger);
+            .line(ui, text, 18., 12., false, ui.p.danger);
     }
     h
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct DownloadTab {
+    id: String,
+    label: String,
+    active: bool,
 }
 
 fn download_tabs(
     ui: &mut Ui<'_>,
     b: Strip,
     page: &Page,
-    tab: &str,
-    done: usize,
-    active: usize,
-    completed_entries: &[Video<'_>],
+    tabs: &[DownloadTab],
+    play_label: Option<&str>,
     loading: bool,
 ) -> f32 {
+    if tabs.is_empty() {
+        return 0.;
+    }
     let tiny = ui.w <= 380.;
     let mobile = ui.w <= 600.;
     let th = if mobile && !tiny { 44. } else { 40. };
@@ -5007,58 +5131,41 @@ fn download_tabs(
         let sw = b.w.min(288.);
         let track = Rect::from_xywh(b.x, b.y, sw, th);
         crate::components::pill(ui, track, ui.p.soft, Some(ui.p.line));
-        let cell = (sw - 6.) / 3.;
+        let cell = (sw - 6.) / tabs.len() as f32;
         crate::components::pill(
             ui,
             Rect::from_xywh(b.x + 3., b.y + 3., cell, th - 6.),
             ui.p.surface_elevated,
             ui.p.dark.then_some(ui.p.line),
         );
-        for i in 0..3 {
+        for i in 0..tabs.len() {
             let cx = b.x + 3. + i as f32 * cell + (cell - 36.) * 0.5;
             ui.rect(cx, b.y + (th - 12.) * 0.5, 36., 12., 6., ui.p.soft);
         }
         return th;
     }
-    let play = ui.settings["enablePlayQueue"] == true && tab != "active" && done >= 2;
+    let play = play_label.is_some();
+    let play_text = play_label.unwrap_or_default();
     let play_w = if play {
-        ui.measure("全部连播", font, false) + 13.6 + count_gap + if tiny { 22.8 } else { 29.2 }
+        ui.measure(play_text, font, false) + 13.6 + count_gap + if tiny { 22.8 } else { 29.2 }
     } else {
         0.
     };
-    let all_label = format!("全部 {}", done + active);
-    let done_label = format!("已完成 {done}");
-    let active_label = format!("下载中 {active}");
-    let buttons = group(page, "全部");
-    let action_for = |category: &str| {
-        if category == "all" {
-            buttons
-                .iter()
-                .find(|btn| {
-                    matches!(&btn.action, Action::Replace(r) if r.name == "downloads" && (r.params.is_null() || r.params["tab"].is_null() || r.params["tab"] == "all"))
-                })
-                .map_or_else(|| Action::Replace(Route::root("downloads")), |btn| btn.action.clone())
-        } else {
-            buttons
-                .iter()
-                .find(|btn| {
-                    matches!(&btn.action, Action::Replace(r) if r.name == "downloads" && r.params["tab"] == category)
-                })
-                .map_or_else(
-                    || Action::Replace(Route::new("downloads", json!({"tab": category}))),
-                    |btn| btn.action.clone(),
-                )
-        }
-    };
-    let entries = [
-        crate::tabs::Entry::new(
-            &all_label,
-            !matches!(tab, "completed" | "active"),
-            action_for("all"),
-        ),
-        crate::tabs::Entry::new(&done_label, tab == "completed", action_for("completed")),
-        crate::tabs::Entry::new(&active_label, tab == "active", action_for("active")),
-    ];
+    let entries: Vec<_> = tabs
+        .iter()
+        .map(|tab| {
+            let params = if tab.id == "all" {
+                Value::Null
+            } else {
+                json!({"tab":tab.id})
+            };
+            crate::tabs::Entry::new(
+                &tab.label,
+                tab.active,
+                Action::Replace(Route::new("downloads", params)),
+            )
+        })
+        .collect();
     let gap = if tiny { 6. } else { 10. };
     let min_seg = 240_f32.min(b.w);
     let wrap_play = play && b.w < min_seg + gap + play_w;
@@ -5084,17 +5191,25 @@ fn download_tabs(
             Some(ui.p.line),
         );
         icon_label(
-            ui,
-            btn,
-            ph,
-            "play",
-            13.6,
-            "全部连播",
-            font,
-            count_gap,
-            ui.p.ink,
+            ui, btn, ph, "play", 13.6, play_text, font, count_gap, ui.p.ink,
         );
-        let queue: Vec<_> = completed_entries
+        let all = list(&page.extra["items"]);
+        let completed_items: Vec<_> = all
+            .iter()
+            .filter(|item| item["_library"]["operation"] == "play")
+            .collect();
+
+        let completed_rows: Vec<_> = completed_items
+            .iter()
+            .map(|i| crate::library::download_row(i))
+            .collect();
+        let completed_videos: Vec<_> = completed_rows
+            .iter()
+            .filter_map(Row::from_block)
+            .zip(completed_items)
+            .map(|(row, item)| Video { row, item })
+            .collect();
+        let queue: Vec<_> = completed_videos
             .iter()
             .map(|entry| {
                 let mut item = entry.queue();
@@ -5375,58 +5490,21 @@ fn downloads_skeleton(ui: &mut Ui<'_>, list: Strip) -> f32 {
     total_h
 }
 
-fn downloads(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let b = b.limit(768.);
-    let all = list(&page.extra["items"]);
-    let loading = ui.loading && !page.extra["items"].is_array();
-    let tab = page.extra["_library"]["tab"].as_str().unwrap_or("all");
-    let completed_items: Vec<_> = all
-        .iter()
-        .filter(|item| item["_library"]["operation"] == "play")
-        .collect();
-    let done = completed_items.len();
-    let active = all.len() - done;
-    let completed_rows: Vec<_> = completed_items
-        .iter()
-        .map(|i| crate::library::download_row(i))
-        .collect();
-    let completed_videos: Vec<_> = completed_rows
-        .iter()
-        .filter_map(Row::from_block)
-        .zip(completed_items)
-        .map(|(row, item)| Video { row, item })
-        .collect();
+fn download_window(
+    ui: &mut Ui<'_>,
+    list_box: Strip,
+    page: &Page,
+    loading: bool,
+    message: &str,
+    hint: &str,
+) -> f32 {
     let entries = activity_entries(page);
-    let mut y = 8.;
-    y += download_header(ui, b.down(y), page, loading) + dp(18.4);
-    y += download_tabs(
-        ui,
-        b.down(y),
-        page,
-        tab,
-        done,
-        active,
-        &completed_videos,
-        loading,
-    ) + dp(18.4);
-    let list_box = b.down(y);
     let mut list_h = 0.;
     crate::tabs::route_body(ui, "downloads.tab", |ui| {
         if loading {
             list_h = downloads_skeleton(ui, list_box);
         } else if entries.is_empty() {
-            let msg = match tab {
-                "completed" => "暂无已完成的离线缓存",
-                "active" => "当前没有进行中的下载任务",
-                _ => "暂无离线缓存",
-            };
-            list_h = empty(
-                ui,
-                list_box,
-                msg,
-                "可在视频播放页「···」菜单中选择「缓存到本地」",
-                None,
-            );
+            list_h = empty(ui, list_box, message, hint, None);
         } else {
             let mut h = 1.;
             let layouts: Vec<_> = entries
@@ -5444,7 +5522,7 @@ fn downloads(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             list_h = h + 1.;
         }
     });
-    y + list_h + 24.
+    list_h
 }
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -5485,7 +5563,22 @@ enum List {
     },
     WatchLater,
     History,
-    Downloads,
+    StorageSummary {
+        loading: bool,
+        clear: String,
+        limit: String,
+        warning: Option<String>,
+    },
+    TaskTabs {
+        loading: bool,
+        tabs: Vec<DownloadTab>,
+        play: Option<String>,
+    },
+    TaskList {
+        loading: bool,
+        empty: String,
+        hint: String,
+    },
     MessageGate,
 }
 #[derive(Debug, serde::Deserialize)]
@@ -5591,7 +5684,22 @@ impl ShelfData {
                 List::Subscriptions { timeline } => follows(ui, b, page, *timeline),
                 List::History => history(ui, b, page),
                 List::WatchLater => later(ui, b, page),
-                List::Downloads => downloads(ui, b, page),
+                List::StorageSummary {
+                    loading,
+                    clear,
+                    limit,
+                    warning,
+                } => download_header(ui, b, page, *loading, clear, limit, warning.as_deref()),
+                List::TaskTabs {
+                    loading,
+                    tabs,
+                    play,
+                } => download_tabs(ui, b, page, tabs, play.as_deref(), *loading),
+                List::TaskList {
+                    loading,
+                    empty,
+                    hint,
+                } => download_window(ui, b, page, *loading, empty, hint),
                 List::MessageGate => message_gate(ui, b, page),
             }
         };
@@ -5620,7 +5728,7 @@ mod tests {
     ) -> Picker {
         PICKER_VM
             .with(|vm|{
-                vm.navigation::<Value>(&json!({"op":"lifecycle","step":"select","route":{"name":"favorites","params":params}})).unwrap();
+                vm.navigation::<Value>(&json!({"op":"lifecycle","step":"select","route":Route::new("favorites", params.clone()).fixture_address()})).unwrap();
                 Picker::read(vm, params, std::iter::once(button), pending, loading).unwrap()
             })
     }
@@ -5815,7 +5923,10 @@ mod tests {
             buttons: &buttons,
         };
         let video = Video { row, item: &item };
-        let Action::Menu(disabled_menu) = video_menu(video, Source::Cloud, false) else {
+        let mut templates = CardMenus::default();
+        let vm = crate::script::Script::new().unwrap().program();
+        let Action::Menu(disabled_menu) = templates.bind(&vm, video, Source::Cloud, false).unwrap()
+        else {
             panic!()
         };
         assert!(
@@ -5823,7 +5934,7 @@ mod tests {
                 .iter()
                 .any(|b| b.label == "加入播放队列" || b.label == "下一个播放")
         );
-        let Action::Menu(menu) = video_menu(video, Source::Cloud, true) else {
+        let Action::Menu(menu) = templates.bind(&vm, video, Source::Cloud, true).unwrap() else {
             panic!()
         };
         assert_eq!(action(&menu, "移出此收藏夹"), remove);
@@ -5953,7 +6064,7 @@ mod tests {
             .script
             .program()
             .navigation::<Value>(&json!({"op":"lifecycle","step":"select",
-            "route":{"name":route.name,"params":route.params}}))
+            "route":route.fixture_address()}))
             .unwrap();
         let plan: Composition = ui
             .scene

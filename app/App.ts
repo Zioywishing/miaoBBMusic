@@ -1,3 +1,4 @@
+import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
 import { sectionEvent } from './pages/Settings/sections';
 import { createOwners } from './createOwners';
@@ -203,11 +204,18 @@ function Toast(ui: Shell) {
 function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
   const ui = createShell(initial, touch);
   const toast = Toast(ui);
+  let dialog!: ReturnType<typeof Dialog>;
   let content: NodeHandle;
   const layers = nativeLayers();
   let page!: ReturnType<typeof MainLayout>;
 
   function App(scope: Scope) {
+    dialog = Dialog(scope, {
+      frame: ui.dialog,
+      dark: ui.dark,
+      labels: ['取消', '确定'],
+      placeholder: '请输入',
+    });
     page = MainLayout(scope, ui.dark);
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
@@ -306,6 +314,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
       Activity(ui),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
+      dialog.node,
       toast.node,
     ];
   }
@@ -318,6 +327,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   let rect: LayoutRect;
 
   function update(state: ShellState, now: number) {
+    // Only publish a new dialog identity in the engine owner phase. Command
+    // delivery has no native engine lease and must never trigger a mount.
+    if (state.dialog) state.dialog.presentation = selectors.dialogPresentation();
     ui.update(state, now);
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
@@ -343,6 +355,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       motion: ui.animation(),
       chrome: layers.get('chrome'),
       overlay: layers.get('overlay'),
+      dialog: dialog.current(),
       rect,
       dark: ui.dark(),
       view: ui.view(),
@@ -410,7 +423,10 @@ export const bridge = {
           ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
           : undefined,
       searchOpen: selectors.searchOpen(),
-      preferenceValues: address.route === 'settings' ? selectors.preferenceValues() : undefined,
+      preferenceValues:
+        address.route === 'settings' || address.route === 'downloads'
+          ? selectors.preferenceValues()
+          : undefined,
     });
     return { ...page, media };
   },

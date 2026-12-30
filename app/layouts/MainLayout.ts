@@ -26,7 +26,12 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
     const current = address();
     const seen = new Map<string, number>();
     return (plan()?.rows ?? []).map((row) => {
-      const type = row.kind === 'search' || row.kind === 'shelf' ? row.widget.kind : row.kind;
+      const type =
+        row.kind === 'packageSection'
+          ? 'plugin.' + row.part.kind
+          : row.kind === 'search' || row.kind === 'shelf'
+            ? row.widget.kind
+            : row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };

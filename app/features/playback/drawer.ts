@@ -1,3 +1,5 @@
+import { packageSections } from '../plugins/Detail';
+import type { PackageFacts } from '../../contracts/package';
 import { catalogSections } from '../plugins/Catalog';
 import type { CatalogFacts } from '../../contracts/sections';
 import { selection } from '../episodes/selection';
@@ -71,6 +73,7 @@ type Queue = QueueFacts & {
 };
 type DrawerEvent =
   | ({ type: 'catalog' } & CatalogFacts)
+  | ({ type: 'packageDetail' } & PackageFacts)
   | { type: 'route'; section: string; fromHub: boolean; live: boolean; full: boolean }
   | Hub
   | Queue
@@ -425,6 +428,8 @@ function choice(
 
 export function drawerEvent(e: DrawerEvent) {
   switch (e.type) {
+    case 'packageDetail':
+      return packageSections(e, true);
     case 'catalog':
       return catalogSections(e, true);
     case 'route':

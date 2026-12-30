@@ -96,6 +96,86 @@ impl CatalogPart {
         }
     }
 }
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum StatusSource {
+    Status,
+    Window,
+    Model,
+    Video,
+    Text,
+}
+#[derive(serde::Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum PackagePart {
+    Loading,
+    Missing {
+        label: String,
+    },
+    Heading,
+    Error,
+    Signature {
+        label: String,
+        stamp: bool,
+    },
+    Versions {
+        remove: bool,
+        rollback: Option<String>,
+    },
+    Progress {
+        label: String,
+    },
+    LockedModel {
+        label: String,
+    },
+    Models {
+        heading: String,
+        downloaded: String,
+        download: String,
+        active: String,
+        choose: String,
+        remove: String,
+        import: String,
+    },
+    Disabled {
+        label: String,
+    },
+    Status {
+        source: StatusSource,
+        label: String,
+    },
+    FrameInfo,
+    Retry {
+        label: String,
+    },
+    Job {
+        fallback: String,
+        progress: bool,
+        cancel: bool,
+        button: Option<String>,
+    },
+    Commands,
+    Controls {
+        ready: bool,
+    },
+    Panel {
+        ready: bool,
+        reload: String,
+    },
+    Routing {
+        ready: bool,
+    },
+    Order {
+        label: String,
+        up: Option<String>,
+        down: Option<String>,
+    },
+    Cancel {
+        label: String,
+    },
+    Space,
+}
 #[derive(Default)]
 pub(crate) struct Extensions {
     pub(crate) state: Value,
@@ -453,35 +533,62 @@ impl Extensions {
         }
         cy - y
     }
-    pub fn detail(
+
+    pub fn package_facts(&self, id: &str, playing: bool) -> Value {
+        let Some(item) = find(&self.state, id) else {
+            return json!({"present":false,"loading":self.state.is_null()||self.state["loading"]==true||!self.state["items"].is_array()});
+        };
+        let stats = &item["stats"];
+        let view = &self.view["items"][id];
+        let controller=(self.controller.0==id).then(||{
+            let task=&self.controller.4;
+            let job=task.as_object().filter(|t|!t.is_empty()).map(|_|json!({
+                "running":task["running"]==true,"cancelled":task["cancelled"]==true,
+                "message":!s(&task["message"]).is_empty(),"failed":task["failed"]==true,"artifact":task["artifact"].is_object()
+            }));
+            json!({"commands":!self.controller.1.is_empty(),"error":self.controller.3.is_some(),"job":job})
+        });
+        json!({
+            "present":true,"error":!s(&item["error"]).is_empty(),"mbx":self.state["mbx"]==true,
+            "enabled":item["enabled"]==true,"signed":item["signed"]==true,"bundled":item["bundled"]==true,
+            "remove":!s(&view["remove"]).is_empty(),"rollback":!s(&view["rollback"]).is_empty(),
+            "model":list(&item["models"]).iter().any(|m|m["id"]==item["selectedModel"]),
+            "progress":item["modelProgress"].is_u64(),"importing":item["modelImport"]==true,
+            "connected":item["connected"]==true,"ready":stats["ready"]==true,"running":item["running"]==true,
+            "phase":!s(&stats["windowState"]).is_empty(),"modelState":stats["modelState"].is_string(),
+            "video":item["video"]==true,"service":item["kind"]=="service","effect":item["effect"].is_object(),
+            "script":item["native"]==false,"task":item["kind"]=="task","frames":stats["frames"].as_u64().unwrap_or(0)>0,
+            "interpolate":item["frameMode"]=="interpolate","playing":playing,"panel":item["panel"]!=false,
+            "window":item["window"]==true,"pcm":item["pcm"]==true,"order":item["order"].as_u64().unwrap_or(0),
+            "count":self.items().iter().filter(|i|i["pcm"]==true).count(),"controller":controller
+        })
+    }
+    pub fn package_part(
         &mut self,
         ui: &mut Ui<'_>,
         id: &str,
-        x: f32,
-        y: f32,
-        w: f32,
+        part: &PackagePart,
+        [x, y, w]: [f32; 3],
         dpr: f32,
         playing: bool,
     ) -> f32 {
-        let Some(item) = find(&self.state, id) else {
-            let loading = self.state.is_null()
-                || self.state["loading"] == true
-                || !self.state["items"].is_array();
-            if loading {
-                let [_, refresh_r, _, _] = crate::components::row(
-                    skia_safe::Rect::from_xywh(x, y, w, 48.),
-                    [None, Some(44.), Some(6.), Some(76.)],
-                );
-                crate::components::icon_button(
-                    ui,
-                    refresh_r,
-                    "refresh",
-                    18.,
-                    ui.p.muted,
-                    Action::Run("extension.refresh", Value::Null),
-                );
-                return detail_skeleton(ui, x, y, w);
-            }
+        use PackagePart::*;
+        if matches!(part, Loading) {
+            let [_, refresh_r, _, _] = crate::components::row(
+                skia_safe::Rect::from_xywh(x, y, w, 48.),
+                [None, Some(44.), Some(6.), Some(76.)],
+            );
+            crate::components::icon_button(
+                ui,
+                refresh_r,
+                "refresh",
+                18.,
+                ui.p.muted,
+                Action::Run("extension.refresh", Value::Null),
+            );
+            return detail_skeleton(ui, x, y, w);
+        }
+        if let Missing { label } = part {
             let [msg_r, refresh_r] =
                 crate::components::row(skia_safe::Rect::from_xywh(x, y, w, 44.), [None, Some(44.)]);
             crate::components::icon_button(
@@ -493,7 +600,7 @@ impl Extensions {
                 Action::Run("extension.refresh", Value::Null),
             );
             ui.text(
-                "未找到这个插件，请确认安装状态。",
+                label,
                 msg_r.left + 5.,
                 y + 11.,
                 (msg_r.width() - 10.).max(1.),
@@ -503,88 +610,92 @@ impl Extensions {
                 2,
             );
             return 64.;
+        }
+        let Some(item) = find(&self.state, id) else {
+            return 0.;
         };
         let enabled = item["enabled"] == true;
         let p = ui.p;
         let mut cy = y;
-        let name = s(&item["name"]);
-        let models = list(&item["models"]);
-        let active = models.iter().find(|m| m["id"] == item["selectedModel"]);
-        let progress = item["modelProgress"].as_u64();
         let view = &self.view["items"][id];
-        let button = s(&view["button"]);
-        let [head_r, refresh_r, _, toggle_r] = crate::components::row(
-            skia_safe::Rect::from_xywh(x, cy, w, 48.),
-            [None, Some(44.), Some(6.), Some(76.)],
-        );
-        ui.text(
-            name,
-            head_r.left + 3.,
-            cy + 2.,
-            (head_r.width() - 6.).max(1.),
-            17.,
-            true,
-            p.ink,
-            1,
-        );
-        ui.text(
-            &format!("{}  ·  {}", s(&item["author"]), s(&item["version"])),
-            head_r.left + 3.,
-            cy + 29.,
-            (head_r.width() - 6.).max(1.),
-            12.,
-            false,
-            p.muted,
-            1,
-        );
-        crate::components::icon_button(
-            ui,
-            refresh_r,
-            "refresh",
-            18.,
-            p.muted,
-            Action::Run("extension.refresh", Value::Null),
-        );
-        let toggle = match s(&view["toggle"]) {
-            "modelCancel" => Action::Run("extension.modelCancel", target(item)),
-            "disable" => Action::Run("extension.disable", target(item)),
-            "enable" => {
-                let mut arg = target(item);
-                arg["model"] = item["selectedModel"].clone();
-                consent(s(&view["enable"]), "extension.enable", arg)
+
+        match part {
+            Loading | Missing { .. } => return 0.,
+            Heading => {
+                let name = s(&item["name"]);
+                let button = s(&view["button"]);
+                let [head_r, refresh_r, _, toggle_r] = crate::components::row(
+                    skia_safe::Rect::from_xywh(x, cy, w, 48.),
+                    [None, Some(44.), Some(6.), Some(76.)],
+                );
+                ui.text(
+                    name,
+                    head_r.left + 3.,
+                    cy + 2.,
+                    (head_r.width() - 6.).max(1.),
+                    17.,
+                    true,
+                    p.ink,
+                    1,
+                );
+                ui.text(
+                    &format!("{}  ·  {}", s(&item["author"]), s(&item["version"])),
+                    head_r.left + 3.,
+                    cy + 29.,
+                    (head_r.width() - 6.).max(1.),
+                    12.,
+                    false,
+                    p.muted,
+                    1,
+                );
+                crate::components::icon_button(
+                    ui,
+                    refresh_r,
+                    "refresh",
+                    18.,
+                    p.muted,
+                    Action::Run("extension.refresh", Value::Null),
+                );
+                let toggle = match s(&view["toggle"]) {
+                    "modelCancel" => Action::Run("extension.modelCancel", target(item)),
+                    "disable" => Action::Run("extension.disable", target(item)),
+                    "enable" => {
+                        let mut arg = target(item);
+                        arg["model"] = item["selectedModel"].clone();
+                        consent(s(&view["enable"]), "extension.enable", arg)
+                    }
+                    _ => Action::None,
+                };
+                pill(
+                    ui,
+                    toggle_r.left,
+                    cy + 4.,
+                    toggle_r.width(),
+                    button,
+                    toggle,
+                    !enabled,
+                );
+                cy += 54.;
+                cy += ui.text(id, x + 3., cy, w - 6., 11., false, p.tertiary, 2) + 9.;
             }
-            _ => Action::None,
-        };
-        pill(
-            ui,
-            toggle_r.left,
-            cy + 4.,
-            toggle_r.width(),
-            button,
-            toggle,
-            !enabled,
-        );
-        cy += 54.;
-        cy += ui.text(id, x + 3., cy, w - 6., 11., false, p.tertiary, 2) + 9.;
-        let err = s(&item["error"]);
-        if !err.is_empty() {
-            cy += ui.text(err, x + 3., cy, w - 6., 13., false, p.danger, 3) + 9.;
-        }
-        if ui.route.name == "plugin" && self.state["mbx"] == true {
-            let sign = if item["signed"] == true {
-                format!(
-                    "作者签名  {}…",
-                    s(&item["signer"]).chars().take(16).collect::<String>()
-                )
-            } else if item["bundled"] == true {
-                "随应用安装".into()
-            } else {
-                "本地导入 · 未签名".into()
-            };
-            cy += ui.text(&sign, x + 3., cy, w - 6., 12., false, p.muted, 2) + 10.;
-            if !s(&view["remove"]).is_empty() || !s(&view["rollback"]).is_empty() {
+            Error => {
+                let err = s(&item["error"]);
+                cy += ui.text(err, x + 3., cy, w - 6., 13., false, p.danger, 3) + 9.;
+            }
+            Signature { label, stamp } => {
+                let sign = if *stamp {
+                    format!(
+                        "{label}{}…",
+                        s(&item["signer"]).chars().take(16).collect::<String>()
+                    )
+                } else {
+                    label.clone()
+                };
+                cy += ui.text(&sign, x + 3., cy, w - 6., 12., false, p.muted, 2) + 10.;
+            }
+            Versions { remove, rollback } => {
                 let mut bx = x;
-                if !s(&view["remove"]).is_empty() {
+                if *remove {
                     pill(
                         ui,
                         bx,
@@ -596,54 +707,71 @@ impl Extensions {
                     );
                     bx += 120.;
                 }
-                if !s(&view["rollback"]).is_empty() {
+                if let Some(text) = rollback {
                     pill(
                         ui,
                         bx,
                         cy,
                         112.,
-                        "回退版本",
+                        text,
                         consent(s(&view["rollback"]), "extension.rollback", target(item)),
                         false,
                     );
                 }
                 cy += 54.;
             }
-        }
-        if let Some(current) = active {
-            if let Some(percent) = progress {
-                let verb = if item["modelImport"] == true {
-                    "导入"
-                } else {
-                    "下载"
+            Progress { label } | LockedModel { label } => {
+                let Some(current) = list(&item["models"])
+                    .iter()
+                    .find(|m| m["id"] == item["selectedModel"])
+                else {
+                    return 0.;
                 };
-                let note = format!("正在{verb} {}  ·  {percent}%", s(&current["name"]));
-                ui.text(&note, x + 3., cy, w - 6., 14., true, p.ink, 1);
-                ui.rect(x + 3., cy + 30., w - 6., 4., 2., p.line);
-                if percent > 0 {
-                    ui.rect(
-                        x + 3.,
-                        cy + 30.,
-                        (w - 6.) * percent as f32 / 100.,
-                        4.,
-                        2.,
-                        p.cta,
-                    );
+                if matches!(part, Progress { .. }) {
+                    let verb = label;
+                    let Some(percent) = item["modelProgress"].as_u64() else {
+                        return 0.;
+                    };
+                    let note = format!("正在{verb} {}  ·  {percent}%", s(&current["name"]));
+                    ui.text(&note, x + 3., cy, w - 6., 14., true, p.ink, 1);
+                    ui.rect(x + 3., cy + 30., w - 6., 4., 2., p.line);
+                    if percent > 0 {
+                        ui.rect(
+                            x + 3.,
+                            cy + 30.,
+                            (w - 6.) * percent as f32 / 100.,
+                            4.,
+                            2.,
+                            p.cta,
+                        );
+                    }
+                    cy += 52.;
+                } else {
+                    let note = format!("{}  ·  {label}", s(&current["name"]));
+                    cy += ui.text(&note, x + 3., cy, w - 6., 13., false, p.secondary, 2) + 12.;
                 }
-                cy += 52.;
-            } else if enabled {
-                let note = format!("{}  ·  停用后可切换模型", s(&current["name"]));
-                cy += ui.text(&note, x + 3., cy, w - 6., 13., false, p.secondary, 2) + 12.;
-            } else {
-                ui.text("离线模型", x + 3., cy, w - 6., 15., true, p.ink, 1);
+            }
+            Models {
+                heading,
+                downloaded,
+                download,
+                active: active_label,
+                choose,
+                remove,
+                import,
+            } => {
+                let models = list(&item["models"]);
+                let active = models.iter().find(|m| m["id"] == item["selectedModel"]);
+                let Some(current) = active else { return 0. };
+                ui.text(heading, x + 3., cy, w - 6., 15., true, p.ink, 1);
                 cy += 32.;
                 for model in models {
                     let selected = current["id"] == model["id"];
                     let size = model["size_bytes"].as_f64().unwrap_or(0.) / 1e6;
                     let state = if model["local"] == true {
-                        "已下载"
+                        downloaded
                     } else {
-                        "启用时下载"
+                        download
                     };
                     let [info_r, _, pick_r] = crate::components::row(
                         skia_safe::Rect::from_xywh(x, cy, w, 46.),
@@ -683,7 +811,7 @@ impl Extensions {
                         (!selected).then_some(p.line),
                     );
                     ui.center(
-                        if selected { "已选" } else { "选用" },
+                        if selected { active_label } else { choose },
                         pill_rect.left,
                         pill_rect.top,
                         pill_rect.width(),
@@ -699,7 +827,7 @@ impl Extensions {
                 arg["model"] = current["id"].clone();
                 let (label, action) = if !s(&view["modelRemove"]).is_empty() {
                     (
-                        "移除所选模型",
+                        remove,
                         consent(s(&view["modelRemove"]), "extension.modelRemove", arg),
                     )
                 } else {
@@ -713,104 +841,79 @@ impl Extensions {
                         p.muted,
                         2,
                     ) + 8.;
-                    ("导入本地文件", Action::Run("extension.modelImport", arg))
+                    (import, Action::Run("extension.modelImport", arg))
                 };
                 pill(ui, x, cy, 132., label, action, false);
                 cy += 56.;
             }
-        }
-        if !enabled {
-            cy += ui.text(
-                s(&item["description"]),
-                x + 3.,
-                cy,
-                w - 6.,
-                14.,
-                false,
-                p.secondary,
-                5,
-            ) + 18.;
-            cy+=ui.text("只启用你信任的插件。启用后将加载插件自带的 LIM 界面，关闭界面后音效和任务仍可运行。",x+3.,cy,w-6.,13.,false,p.muted,4);
-            return cy - y + 16.;
-        }
-        let ready = item["connected"] == true && item["stats"]["ready"] == true;
-        let state = if !ready {
-            s(&view["status"]).into()
-        } else if item["running"] == true {
-            "后台任务运行中".to_string()
-        } else if let Some(phase) = item["stats"]["windowState"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-        {
-            phase.to_owned()
-        } else if let Some(model) = item["stats"]["modelState"].as_str() {
-            model.to_owned()
-        } else if item["video"] == true {
-            s(&item["videoStatus"]).to_string()
-        } else if item["kind"] == "service" {
-            "插件服务已启用".into()
-        } else if item["effect"].is_object() {
-            if playing {
-                "正在处理播放音频"
-            } else {
-                "音效已启用，等待播放"
-            }
-            .into()
-        } else if item["native"] == false {
-            "控制器已启用".into()
-        } else if item["kind"] == "task" {
-            "可运行后台任务".into()
-        } else if playing && item["stats"]["frames"].as_u64().unwrap_or_default() > 0 {
-            "正在处理播放音频".into()
-        } else {
-            "已连接，等待播放".into()
-        };
-        ui.text(&state, x + 3., cy, w - 6., 13., false, p.muted, 1);
-        cy += 30.;
-        let video = &item["stats"];
-        if item["enabled"] == true
-            && item["frameMode"] == "interpolate"
-            && video["frames"].as_u64().unwrap_or(0) > 0
-        {
-            let detail = format!(
-                "{} · 目标 {:.0} fps · 已插入 {} 帧 · 迟到 {} 帧",
-                s(&video["detail"]),
-                video["effectiveFps"].as_f64().unwrap_or(0.),
-                video["inserted"].as_u64().unwrap_or(0),
-                video["late"].as_u64().unwrap_or(0)
-            );
-            cy += ui.text(&detail, x + 3., cy, w - 6., 13., false, p.muted, 3) + 8.;
-        }
-        if self.controller.0 == id {
-            if let Some(e) = &self.controller.3 {
-                cy += ui.text(e, x + 3., cy, w - 6., 13., false, p.danger, 3) + 8.;
-                pill(
-                    ui,
-                    x,
+            Disabled { label } => {
+                cy += ui.text(
+                    s(&item["description"]),
+                    x + 3.,
                     cy,
-                    112.,
-                    "重试控制器",
-                    Action::Run("extension.reload", target(item)),
+                    w - 6.,
+                    14.,
                     false,
-                );
-                cy += 52.;
+                    p.secondary,
+                    5,
+                ) + 18.;
+
+                cy += ui.text(label, x + 3., cy, w - 6., 13., false, p.muted, 4) + 16.;
             }
-            let task = &self.controller.4;
-            if task.as_object().is_some_and(|v| !v.is_empty()) {
-                let msg = if task["running"] == true {
+            Status { source, label } => {
+                let text = match source {
+                    StatusSource::Status => s(&view["status"]),
+                    StatusSource::Window => s(&item["stats"]["windowState"]),
+                    StatusSource::Model => s(&item["stats"]["modelState"]),
+                    StatusSource::Video => s(&item["videoStatus"]),
+                    StatusSource::Text => label,
+                };
+                ui.text(text, x + 3., cy, w - 6., 13., false, p.muted, 1);
+                cy += 30.;
+            }
+            FrameInfo => {
+                let video = &item["stats"];
+                let detail = format!(
+                    "{} · 目标 {:.0} fps · 已插入 {} 帧 · 迟到 {} 帧",
+                    s(&video["detail"]),
+                    video["effectiveFps"].as_f64().unwrap_or(0.),
+                    video["inserted"].as_u64().unwrap_or(0),
+                    video["late"].as_u64().unwrap_or(0)
+                );
+                cy += ui.text(&detail, x + 3., cy, w - 6., 13., false, p.muted, 3) + 8.;
+            }
+            Retry { label } => {
+                if let Some(e) = &self.controller.3 {
+                    cy += ui.text(e, x + 3., cy, w - 6., 13., false, p.danger, 3) + 8.;
+                    pill(
+                        ui,
+                        x,
+                        cy,
+                        112.,
+                        label,
+                        Action::Run("extension.reload", target(item)),
+                        false,
+                    );
+                    cy += 52.;
+                }
+            }
+            Job {
+                fallback,
+                progress,
+                cancel,
+                button,
+            } => {
+                let task = &self.controller.4;
+                let msg = if *progress {
                     format!(
                         "{} · {:.0}%",
                         s(&task["message"]),
                         task["progress"].as_f64().unwrap_or(0.) * 100.
                     )
-                } else if task["cancelled"] == true {
-                    "任务已取消".to_string()
-                } else if !s(&task["message"]).is_empty() {
-                    s(&task["message"]).to_string()
-                } else if task["failed"] == true {
-                    "任务未完成".into()
+                } else if fallback.is_empty() {
+                    s(&task["message"]).to_owned()
                 } else {
-                    "任务已完成".into()
+                    fallback.clone()
                 };
                 cy += ui.text(
                     &msg,
@@ -826,10 +929,10 @@ impl Extensions {
                     },
                     3,
                 ) + 8.;
-                if task["running"] == true || task["artifact"].is_object() {
+
+                if let Some(button) = button {
                     let mut arg = target(item);
-                    let running = task["running"] == true;
-                    arg[if running {
+                    arg[if *cancel {
                         "cancelTask"
                     } else {
                         "saveArtifact"
@@ -839,106 +942,87 @@ impl Extensions {
                         x,
                         cy,
                         w,
-                        if running {
-                            "取消任务"
-                        } else {
-                            "导出结果"
-                        },
+                        button,
                         Action::Run("extension.controller", arg),
                         false,
                     );
                     cy += 50.;
                 }
             }
-            for (key, label) in &self.controller.1 {
-                let mut arg = target(item);
-                arg["action"] = key.clone().into();
-                pill(
-                    ui,
-                    x,
-                    cy,
-                    w,
-                    label,
-                    Action::Run("extension.controller", arg),
-                    true,
-                );
-                cy += 50.;
-            }
-        }
-        if item["panel"] == false {
-            cy += default_controls(ui, item, x, cy, w, ready);
-        }
-        if item["panel"] != false {
-            if let Some(session) = &mut self.session
-                && same(item, &session.key)
-            {
-                let model = json!({"controller":self.controller.2,"dark":p.dark, "playing":playing, "values":item["values"],
-                    "running":item["running"]==true, "task":item["task"].as_object().cloned().unwrap_or_default(),
-                    "stats":item["stats"].as_object().cloned().unwrap_or_default()});
-                let input = (model, w, dpr);
-                if session.last_input.as_ref() != Some(&input)
-                    && let Ok(panel) = &mut session.panel
-                {
-                    match panel.render(&input.0, w, dpr) {
-                        Ok(frame) => {
-                            session.frame = Some(frame);
-                            session.last_input = Some(input);
-                        }
-                        Err(e) => {
-                            session.panel = Err(format!("面板显示失败 · {e}"));
-                            session.frame = None;
-                        }
-                    }
-                }
-                if let Some(frame) = &session.frame {
-                    draw_panel(ui, item, frame, x, cy, w, ready, &session.mount);
-                    cy += frame.height + 14.;
-                } else if let Err(msg) = &session.panel {
-                    cy += ui.text(msg, x + 3., cy, w - 6., 13., false, p.danger, 4) + 8.;
+            Commands => {
+                for (key, label) in &self.controller.1 {
+                    let mut arg = target(item);
+                    arg["action"] = key.clone().into();
                     pill(
                         ui,
                         x,
                         cy,
-                        96.,
-                        "重载面板",
-                        Action::Run("extension.reload", target(item)),
-                        false,
+                        w,
+                        label,
+                        Action::Run("extension.controller", arg),
+                        true,
                     );
-                    cy += 52.;
+                    cy += 50.;
+                }
+            }
+            Controls { ready } => cy += default_controls(ui, item, x, cy, w, *ready),
+            Panel { ready, reload } => {
+                if let Some(session) = &mut self.session
+                    && same(item, &session.key)
+                {
+                    let model = json!({"controller":self.controller.2,"dark":p.dark, "playing":playing, "values":item["values"],
+                    "running":item["running"]==true, "task":item["task"].as_object().cloned().unwrap_or_default(),
+                    "stats":item["stats"].as_object().cloned().unwrap_or_default()});
+                    let input = (model, w, dpr);
+                    if session.last_input.as_ref() != Some(&input)
+                        && let Ok(panel) = &mut session.panel
+                    {
+                        match panel.render(&input.0, w, dpr) {
+                            Ok(frame) => {
+                                session.frame = Some(frame);
+                                session.last_input = Some(input);
+                            }
+                            Err(e) => {
+                                session.panel = Err(format!("面板显示失败 · {e}"));
+                                session.frame = None;
+                            }
+                        }
+                    }
+                    if let Some(frame) = &session.frame {
+                        draw_panel(ui, item, frame, x, cy, w, *ready, &session.mount);
+                        cy += frame.height + 14.;
+                    } else if let Err(msg) = &session.panel {
+                        cy += ui.text(msg, x + 3., cy, w - 6., 13., false, p.danger, 4) + 8.;
+                        pill(
+                            ui,
+                            x,
+                            cy,
+                            96.,
+                            reload,
+                            Action::Run("extension.reload", target(item)),
+                            false,
+                        );
+                        cy += 52.;
+                    } else {
+                        cy += panel_skeleton(ui, x, cy, w);
+                    }
                 } else {
+                    // Reserve space while the async JS panel bundle is fetched and initialized.
                     cy += panel_skeleton(ui, x, cy, w);
                 }
-            } else {
-                // Reserve space while the async JS panel bundle is fetched and initialized.
-                cy += panel_skeleton(ui, x, cy, w);
             }
-        }
-        if item["window"] == true {
-            if ready {
-                cy += routing(ui, item, x, cy, w);
-            } else {
-                cy += routing_skeleton(ui, x, cy, w);
+            Routing { ready } => {
+                cy += if *ready {
+                    routing(ui, item, x, cy, w)
+                } else {
+                    routing_skeleton(ui, x, cy, w)
+                }
             }
-        }
-        if item["pcm"] == true && ready {
-            let order = item["order"].as_u64().unwrap_or(0) as usize;
-            let count = self.items().iter().filter(|i| i["pcm"] == true).count();
-            if count > 1 {
-                cy += ui.text(
-                    &format!("实时音效顺序  {} / {}", order + 1, count),
-                    x + 3.,
-                    cy,
-                    w - 6.,
-                    13.,
-                    true,
-                    p.ink,
-                    1,
-                ) + 8.;
-                for (dx, delta, name, show) in [
-                    (0., -1, "上移", order > 0),
-                    (100., 1, "下移", order + 1 < count),
-                ] {
-                    if show {
+            Order { label, up, down } => {
+                cy += ui.text(label, x + 3., cy, w - 6., 13., true, p.ink, 1) + 8.;
+
+                for (dx, delta, name) in [(0., -1, up), (100., 1, down)] {
+                    if let Some(name) = name {
                         let mut arg = target(item);
                         arg["delta"] = delta.into();
                         pill(
@@ -954,20 +1038,21 @@ impl Extensions {
                 }
                 cy += 50.;
             }
+            Cancel { label } => {
+                pill(
+                    ui,
+                    x,
+                    cy,
+                    96.,
+                    label,
+                    Action::Run("extension.cancel", target(item)),
+                    false,
+                );
+                cy += 52.;
+            }
+            Space => cy += 8.,
         }
-        if item["running"] == true {
-            pill(
-                ui,
-                x,
-                cy,
-                96.,
-                "取消任务",
-                Action::Run("extension.cancel", target(item)),
-                false,
-            );
-            cy += 52.;
-        }
-        cy - y + 8.
+        cy - y
     }
 }
 
@@ -1634,7 +1719,7 @@ mod tests {
                 .script
                 .program()
                 .composition(&json!({"route":route.name,"params":route.params,
-                "w":600,"snapshot":{"catalog":ext.catalog_facts(false),"pluginId":!s(&route.params["id"]).is_empty()}}))
+                "w":600,"snapshot":{"extension":ext.package_facts(s(&route.params["id"]),false),"catalog":ext.catalog_facts(false),"pluginId":!s(&route.params["id"]).is_empty()}}))
                 .unwrap();
             let mut h = 0.;
             for row in plan.rows {
@@ -1647,12 +1732,11 @@ mod tests {
                         }
                         y - h + 4.
                     }
-                    Row::ExtensionPanel { width } => ext.detail(
+                    Row::PackageSection { width, part } => ext.package_part(
                         &mut ui,
                         s(&route.params["id"]),
-                        16.,
-                        h,
-                        width.min(568.),
+                        &part,
+                        [16., h, width.min(568.)],
                         1.,
                         false,
                     ),

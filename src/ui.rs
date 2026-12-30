@@ -1034,7 +1034,7 @@ impl Ui<'_> {
             }
         }
     }
-    pub fn field(&mut self, x: f32, y: f32, w: f32, h: f32, placeholder: &'static str, size: f32) {
+    pub fn field(&mut self, x: f32, y: f32, w: f32, h: f32, placeholder: &str, size: f32) {
         // Place the native Android editable at the actual transformed LIM node.
         // The native view owns shaping, caret, selection handles, scrolling and composition.
         if self.scene.show_field {
@@ -1048,7 +1048,13 @@ impl Ui<'_> {
                     ..Default::default()
                 },
             );
-            self.scene.field = Some((node, size, self.p.ink, self.p.tertiary, placeholder));
+            self.scene.field = Some((
+                node,
+                size,
+                self.p.ink,
+                self.p.tertiary,
+                placeholder.to_owned(),
+            ));
             return;
         }
         let t = self.draft;

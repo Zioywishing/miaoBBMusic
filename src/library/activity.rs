@@ -199,6 +199,7 @@ pub(super) fn present(vm: &Program, params: &Value, plan: &Value, mut data: Valu
     let count = items.len();
     data["_library"] = summary;
     data["_library"]["count"] = json!(count);
+    data["_library"]["done"] = json!(done);
     p.extra = data;
     Ok(p)
 }

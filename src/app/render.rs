@@ -281,6 +281,7 @@ fn mount_content(
                     Row::Links { .. }
                         | Row::Shortcuts { .. }
                         | Row::SettingsLinks { .. }
+                        | Row::AccountLinks { .. }
                         | Row::Gap { .. }
                 ) {
                     ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
@@ -332,14 +333,13 @@ fn mount_content(
                         }
                         top - y + 4.
                     }
-                    Row::ExtensionPanel { width } => {
+                    Row::PackageSection { width, part } => {
                         let width = w.min(*width);
-                        extensions.detail(
+                        extensions.package_part(
                             ui,
                             s(&ui.route.params["id"]),
-                            x + (w - width) * 0.5,
-                            y,
-                            width,
+                            part,
+                            [x + (w - width) * 0.5, y, width],
                             dpr,
                             audible,
                         )
@@ -381,9 +381,29 @@ fn mount_content(
                         crate::settings_ui::bind_links(ui, plan, group, items, [x, y, w]);
                         *height
                     }
-                    Row::LoginQr { form } => crate::settings_ui::qr_form(ui, page, form, x, y, w),
-                    Row::SignedAccount { links } => {
-                        crate::settings_ui::signed_in_account(ui, page, links, x, y, w)
+                    Row::QrCard(card) => {
+                        crate::settings_ui::qr_card(ui, page, Some(plan), card, [x, y, w])
+                    }
+                    Row::AccountBadge(badge) => {
+                        crate::settings_ui::account_badge(ui, page, badge, [x, y, w])
+                    }
+                    Row::AccountLinks {
+                        links,
+                        width,
+                        row_height,
+                    } => {
+                        crate::settings_ui::bind_account_links(
+                            ui,
+                            plan,
+                            links,
+                            [x, y, w],
+                            *width,
+                            *row_height,
+                        );
+                        links.len() as f32 * row_height
+                    }
+                    Row::AccountLogout(button) => {
+                        crate::settings_ui::account_logout(ui, page, button, [x, y, w])
                     }
                     Row::Activity => {
                         let dy = fixed_following + plan.spacing;
@@ -494,7 +514,12 @@ fn mount_content(
     None
 }
 
-fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
+fn modal(
+    ui: &mut Ui<'_>,
+    dialog: &Modal,
+    popup: &mut popup::Popup,
+    mount: Option<&crate::script::Dialog>,
+) {
     let p = ui.p;
     let (w, h) = (ui.w, ui.h);
     ui.hit(0., 0., w, h, run("ui.dismiss"));
@@ -611,109 +636,37 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
             }
         }
         Modal::Confirm(label, _) | Modal::Input(label, _) => {
-            let edit = matches!(dialog, Modal::Input(..));
-            let safe = crate::components::window(ui, true);
-            let width = 416f32.min((safe.width() - 32.).max(1.));
-            let height = safe.height().min(if edit { 188. } else { 158. });
-            let x = safe.center_x() - width / 2.;
-            let y = safe.center_y() - height / 2.;
-            let inline = edit && height < 136. && width >= 286.;
-            let compact = height < 188.;
-            let pad = if compact { 12. } else { 20. };
-            let content = Rect::from_xywh(x + pad, y, (width - pad * 2.).max(1.), height);
-            let [heading, entry, buttons] = crate::components::column(
-                content,
-                [
-                    None,
-                    Some(if edit && !inline { 44. } else { 0. }),
-                    Some(if height < 158. {
-                        48.
-                    } else if edit {
-                        height.min(188.) - 110.
-                    } else {
-                        68.
-                    }),
-                ],
-            );
-            let bw = if inline {
-                52.
-            } else {
-                ((content.width() - 8.) / 2.).clamp(0., 80.)
+            let Some(card) = mount else {
+                ui.scene.error = Some(anyhow::anyhow!("missing dialog attachment"));
+                return;
             };
-            let by = if compact {
-                buttons.center_y() - 19.
-            } else {
-                buttons.bottom - 58.
-            };
-            let [space, cancel, _, confirm] = crate::components::row(
-                Rect::from_xywh(content.left, by, content.width(), 38.),
-                [None, Some(bw), Some(8.), Some(bw)],
-            );
-            ui.rect(x, y, width, height, 28., p.surface);
-            ui.hit(x, y, width, height, Action::None);
-            let lines = if heading.height() < 43. {
-                1
-            } else if edit || heading.height() < 68. {
-                2
-            } else {
-                3
-            };
-            ui.text(
-                label,
-                heading.left + 2.,
-                heading.top
-                    + if compact {
-                        (heading.height() - lines as f32 * 22.) * 0.5
-                    } else {
-                        20.
-                    },
-                heading.width() - 4.,
-                16.,
-                true,
-                p.ink,
-                lines,
-            );
-            if edit {
-                let r = if inline {
-                    Rect::from_xywh(
-                        space.left,
-                        space.center_y() - 22.,
-                        (space.width() - 8.).max(1.),
-                        44.,
-                    )
-                } else {
-                    entry
-                };
-                ui.rect(r.left, r.top, r.width(), 44., 10., p.soft);
-                ui.border(r.left, r.top, r.width(), 44., 10., p.strong);
-                ui.hit(r.left, r.top, r.width(), 44., run("ui.focus"));
+            let interactive = popup.closing().is_none();
+            let [x, y, width, lines] = card.heading;
+            ui.parent = ui.scene.layer(ui.engine, card.content, w, h);
+            ui.text(label, x, y, width, 16., true, p.ink, lines as usize);
+            if interactive {
+                ui.scene.actions.insert(card.card, Action::None);
+            }
+            if let Some([x, y, width]) = card.input {
+                ui.rect(x, y, width, 44., 10., p.soft);
+                ui.border(x, y, width, 44., 10., p.strong);
+                if interactive {
+                    ui.hit(x, y, width, 44., run("ui.focus"));
+                }
                 ui.field(
-                    r.left + 12.,
-                    r.top,
-                    (r.width() - 24.).max(1.),
+                    x + 12.,
+                    y,
+                    (width - 24.).max(1.),
                     44.,
-                    "请输入",
+                    &card.placeholder,
                     15.,
                 );
             }
-            for (i, (text, action)) in [("取消", "ui.dismiss"), ("确定", "ui.submit")]
-                .into_iter()
-                .enumerate()
-            {
-                let r = [cancel, confirm][i];
-                let bx = r.left;
-                crate::components::pill(ui, r, if i == 0 { p.soft } else { p.cta }, None);
-                ui.center(
-                    text,
-                    bx,
-                    by,
-                    bw,
-                    38.,
-                    14.,
-                    true,
-                    if i == 0 { p.ink } else { p.on_cta },
-                );
-                ui.hit(bx, by - 3., bw, 44., run(action));
+            if interactive {
+                for (id, action) in [(card.cancel, "ui.dismiss"), (card.submit, "ui.submit")] {
+                    ui.scene.actions.insert(id, run(action));
+                    ui.scene.order.push(id);
+                }
             }
         }
         Modal::Update(dialog) => {
@@ -1435,7 +1388,19 @@ impl App {
         let dock = self.navigation.dock(w, h, self.safe, primary);
         let reserve = if primary && dock.phone { 92. } else { 0. };
         let mini_h = if mini { 84. } else { 0. };
+        let prompt = self.modal.as_ref().or(self.popup.closing());
+        let dialog=match prompt{
+            Some(Modal::Confirm(..))=>Some(false),
+            Some(Modal::Input(_,Action::Run("watch.send",_))) if self.discussion.composer.is_some()||self.discussion.closing.is_some()=>None,
+            Some(Modal::Input(_,Action::Run("live.sendDanmaku"|"danmaku.send",_))) if w<=chrome::NARROW||self.coarse=>None,
+            Some(Modal::Input(..))=>Some(true),
+            _=>None,
+        }.map(|edit|{
+            let frame=crate::components::available(Rect::new(sl,st,(w-sr).max(sl+1.),h),sb,self.keyboard.height);
+            json!({"edit":edit,"closing":self.modal.is_none(),"left":frame.left,"top":frame.top,"right":frame.right,"bottom":frame.bottom})
+        });
         let mut state = json!({
+            "dialog":dialog,
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
             "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
@@ -1485,16 +1450,18 @@ impl App {
         let scene = &mut self.scene;
         // Changing immersive insets synchronizes layout in PageFrame. Remove
         // the outgoing native nodes first so that sync only visits the shell.
-        let layout =
-            if self.rebuild && matches!(self.media.transition, Some(Transition::Full { .. })) {
-                None
-            } else {
-                Some(
-                    scene
-                        .script
-                        .update(engine, scene.viewport, scene.root, &state)?,
-                )
-            };
+        let layout = if self.rebuild
+            && (self.popup.slots.is_some()
+                || matches!(self.media.transition, Some(Transition::Full { .. })))
+        {
+            None
+        } else {
+            Some(
+                scene
+                    .script
+                    .update(engine, scene.viewport, scene.root, &state)?,
+            )
+        };
         let offsets = if self.rebuild {
             scene.momentum.clear();
             if self.offsets.is_none() {
@@ -1536,6 +1503,7 @@ impl App {
                 .script
                 .update(engine, scene.viewport, scene.root, &state)?,
         };
+        self.popup.slots = layout.dialog.as_ref().map(|d| (d.transform, d.opacity));
         let p = Palette::new(layout.dark);
         if let Some(mut offsets) = offsets {
             scene.show_field = self.platform.uses_native_editor()
@@ -1596,6 +1564,7 @@ impl App {
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
+                    "extension":(route.name=="plugin").then(||self.extensions.package_facts(s(&route.params["id"]),playing&&!self.player.status.paused&&!self.player.status.ended)),
                     "catalog":(route.name=="plugins"||route.name=="plugin").then(||self.extensions.catalog_facts(playing&&!self.player.status.ended)),
                     "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
                     "community":social_ui::facts(&ui,&page),
@@ -2235,7 +2204,7 @@ impl App {
                     ui.editing = editor.active && matches!(self.modal, Some(Modal::Input(..)));
                     ui.scene.show_field = self.platform.uses_native_editor()
                         && matches!(self.modal, Some(Modal::Input(..)));
-                    modal(&mut ui, dialog, &mut self.popup)
+                    modal(&mut ui, dialog, &mut self.popup, layout.dialog.as_ref())
                 }
             }
             if self.modal.is_some()

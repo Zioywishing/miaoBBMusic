@@ -28,6 +28,7 @@ type Request =
 // objects. Notifications and modal navigation are independent state machines.
 export function createOverlays(drawer?: (section: string | undefined) => void) {
   const modal = signal<Kind | null>(null);
+  let presentation = 0;
   let parent = false;
   let section: string | undefined;
   let next = 0,
@@ -41,6 +42,7 @@ export function createOverlays(drawer?: (section: string | undefined) => void) {
         if (e.kind === 'drawer') section = e.section ?? 'hub';
         const capture = e.capture && modal() === 'drawer';
         parent = capture || (parent && e.kind !== 'drawer');
+        presentation++;
         modal(e.kind);
         return { capture };
       }
@@ -82,7 +84,7 @@ export function createOverlays(drawer?: (section: string | undefined) => void) {
         return null;
     }
   };
-  return (e: Request) => {
+  const dispatch = (e: Request) => {
     const result = accept(e);
     if (
       e.op === 'show' ||
@@ -94,4 +96,7 @@ export function createOverlays(drawer?: (section: string | undefined) => void) {
       drawer?.(modal() === 'drawer' || parent ? section : undefined);
     return result;
   };
+  // The identity survives a closing animation. A replacement gets its own
+  // scope even when both prompts have identical text, size and affordances.
+  return Object.assign(dispatch, { presentation: () => presentation });
 }

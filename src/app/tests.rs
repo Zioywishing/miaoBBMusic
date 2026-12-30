@@ -5082,3 +5082,158 @@ fn settings_links_survive_neighbor_data_changes_and_unregister_on_section_exit()
     assert!(!b.engine.contains_node(hit));
     assert!(!b.engine.contains_node(before[0]));
 }
+
+#[test]
+fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::root("login"));
+    assert!(b.app.page_event("select", false));
+    b.app.screen.stale = false;
+    let show = |b: &mut Bench, auth: Value, qr: bool| {
+        let page = b.app.screen.edit();
+        page.extra = json!({"auth":auth});
+        page.blocks.clear();
+        if qr {
+            page.blocks.push(Block::Qr("http://127.0.0.1/qr".into()));
+        }
+        b.app.invalidate();
+        b.draw();
+    };
+    show(&mut b, json!({"status":"waiting"}), true);
+    let button = b
+        .app
+        .scene
+        .actions
+        .iter()
+        .find_map(|(&id, action)| {
+            matches!(action, Action::Run("auth.pollQrLogin", _)).then_some(id)
+        })
+        .unwrap();
+    let old = b.app.scene.target(&mut b.engine, button).unwrap();
+    let code = b.app.scene.composition.peek().unwrap().outlets["login.code"];
+    assert!(!b.engine.children(code).unwrap().is_empty());
+    show(&mut b, json!({"status":"expired"}), true);
+    assert!(b.app.scene.bound(&old).is_none());
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("auth.startQrLogin", _)))
+    );
+    show(
+        &mut b,
+        json!({"status":"authenticated","user":{"id":42}}),
+        false,
+    );
+    assert!(!b.engine.contains_node(code));
+    let plan = b.app.scene.composition.peek().unwrap();
+    let link = plan.outlets["login.history"];
+    let icon = plan.outlets["login.history.icons"];
+    let binding = b.app.scene.target(&mut b.engine, link).unwrap();
+    assert_eq!(
+        b.app.scene.bound(&binding),
+        Some(&Action::Go(Route::new("history", json!({"tab":"cloud"}))))
+    );
+    let bounds = b.app.scene.bounds(&mut b.engine, link).unwrap();
+    assert_eq!(bounds.height(), 56.);
+    assert_eq!(
+        b.app
+            .scene
+            .hit(&mut b.engine, bounds.center_x(), bounds.center_y())
+            .map(|v| v.binding_id),
+        Some(link)
+    );
+    show(&mut b, json!({"status":"anonymous"}), false);
+    assert!(b.app.scene.bound(&binding).is_none());
+    assert!(!b.engine.contains_node(icon));
+    assert!(!b.engine.contains_node(link));
+}
+
+#[test]
+fn dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.settled();
+    let prompt = || {
+        Action::Confirm(
+            "继续？".into(),
+            Box::new(Action::Run("test.capture", json!({"clicked":true}))),
+        )
+    };
+    let accept = |b: &mut Bench| {
+        let id = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&id, a)| matches!(a, Action::Run("ui.submit", _)).then_some(id))
+            .unwrap();
+        b.app.scene.target(&mut b.engine, id).unwrap()
+    };
+    b.app.dispatch(&mut b.engine, prompt());
+    b.draw();
+    b.settled();
+    let target = accept(&mut b);
+    let pt = target.rect.center();
+    assert!((target.rect.height() - 44.).abs() < 0.05);
+    assert_eq!(
+        b.app
+            .scene
+            .hit(&mut b.engine, pt.x, pt.y)
+            .unwrap()
+            .binding_id,
+        target.binding_id
+    );
+    b.app.close_modal(true);
+    b.draw();
+    assert!(b.app.popup.closing().is_some());
+    assert!(b.engine.contains_node(target.binding_id));
+    assert!(b.app.scene.bound(&target).is_none());
+    b.app.dispatch(&mut b.engine, prompt());
+    b.draw();
+    let next = accept(&mut b);
+    assert_ne!(target.binding_id, next.binding_id);
+    assert!(!b.engine.contains_node(target.binding_id));
+    b.app.close_modal(true);
+    b.draw();
+    b.settled();
+    assert!(!b.engine.contains_node(next.binding_id));
+    b.app.set_reduced_motion(true);
+    b.app.dispatch(&mut b.engine, prompt());
+    b.draw();
+    let last = accept(&mut b);
+    let center = last.rect.center();
+    b.tap(center.x, center.y);
+    b.draw();
+    assert_eq!(b.app.screen.projection().params["clicked"], true);
+    assert!(b.app.popup.closing().is_none());
+    assert!(!b.engine.contains_node(last.binding_id));
+}
+
+#[test]
+fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app
+        .navigate(&mut b.engine, Route::root("downloads"), false);
+    b.settled();
+    for tab in ["active", "completed", "all"] {
+        let id=b.app.scene.actions.iter().find_map(|(&id,a)|matches!(a, Action::Replace(r) if r.name=="downloads" && r.params["tab"].as_str().unwrap_or("all")==tab).then_some(id)).unwrap();
+        let p = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
+        b.tap(p.x, p.y);
+        assert!(!b.app.fetching);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "downloads");
+        assert_eq!(
+            b.app.screen.route.params["tab"].as_str().unwrap_or("all"),
+            tab
+        );
+    }
+}

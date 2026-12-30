@@ -17,7 +17,20 @@ use std::{
 };
 
 #[derive(Debug)]
+pub(crate) struct Dialog {
+    pub card: NodeId,
+    pub content: NodeId,
+    pub cancel: NodeId,
+    pub submit: NodeId,
+    pub heading: [f32; 4],
+    pub input: Option<[f32; 3]>,
+    pub placeholder: String,
+    pub transform: lim_ui_core::Slot<skia_safe::Matrix>,
+    pub opacity: lim_ui_core::Slot<f32>,
+}
+#[derive(Debug)]
 pub struct Layout {
+    pub(crate) dialog: Option<Dialog>,
     pub body: NodeId,
     pub chrome: NodeId,
     pub overlay: NodeId,
@@ -343,7 +356,43 @@ impl Script {
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
             };
             let rect: Object = result.get("rect")?;
+            let dialog = result
+                .get::<_, Option<Object>>("dialog")?
+                .map(|d| -> rquickjs::Result<Dialog> {
+                    let node = |name: &str| {
+                        handle
+                            .extract_node_id(&d.get(name)?)
+                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
+                    };
+                    let heading: Array = d.get("heading")?;
+                    let input = d
+                        .get::<_, Option<Array>>("input")?
+                        .map(|v| -> rquickjs::Result<_> { Ok([v.get(0)?, v.get(1)?, v.get(2)?]) })
+                        .transpose()?;
+                    Ok(Dialog {
+                        card: node("card")?,
+                        content: node("content")?,
+                        cancel: node("cancel")?,
+                        submit: node("submit")?,
+                        heading: [
+                            heading.get(0)?,
+                            heading.get(1)?,
+                            heading.get(2)?,
+                            heading.get(3)?,
+                        ],
+                        input,
+                        placeholder: d.get("placeholder")?,
+                        transform: handle
+                            .extract_slot_matrix(&d.get("matrix")?)
+                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                        opacity: handle
+                            .extract_slot_scalar(&d.get("opacity")?)
+                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    })
+                })
+                .transpose()?;
             let layout = Layout {
+                dialog,
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
                 motion: Motion::read(result.get("motion")?)?,

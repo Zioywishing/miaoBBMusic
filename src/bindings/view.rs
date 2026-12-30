@@ -151,16 +151,20 @@ pub(crate) enum Row {
     },
     Diagnostics,
     Blocklist,
-    SignedAccount {
+    AccountBadge(crate::settings_ui::Badge),
+    AccountLinks {
+        width: f32,
+        #[serde(rename = "rowHeight")]
+        row_height: f32,
         links: Vec<crate::settings_ui::LoginLink>,
     },
-    LoginQr {
-        form: crate::settings_ui::Login,
-    },
+    AccountLogout(crate::settings_ui::Logout),
+    QrCard(crate::settings_ui::QrCard),
     Extensions {
         width: f32,
     },
-    ExtensionPanel {
+    PackageSection {
+        part: crate::extensions::PackagePart,
         width: f32,
     },
     Activity,

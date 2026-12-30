@@ -276,7 +276,10 @@ mod presentation {
                 if prev_active != field || (rescale && field.is_some()) {
                     let f = field.unwrap_or_default();
                     let (initial, hint) = if field.is_some() && created {
-                        (Some(app.editor.text.clone()), Some(f.hint.to_owned()))
+                        (
+                            Some(app.editor.text.clone()),
+                            app.scene.field.as_ref().map(|field| field.4.clone()),
+                        )
                     } else {
                         (None, None)
                     };
@@ -421,11 +424,10 @@ mod presentation {
         comment: bool,
         grid: bool,
         sending: bool,
-        hint: &'static str,
     }
 
     fn editor_frame(engine: &mut UiEngine, app: &mut App) -> Result<Option<EditorSnapshot>> {
-        let Some((node, size, ink, muted, hint)) = app.scene.field else {
+        let Some((node, size, ink, muted, _)) = app.scene.field else {
             app.close_input_session();
             return Ok(None);
         };
@@ -468,7 +470,6 @@ mod presentation {
             comment: app.discussion.composer.is_some(),
             grid: app.discussion.grid,
             sending: app.discussion.sending,
-            hint,
         }))
     }
 }

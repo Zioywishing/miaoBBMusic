@@ -27,6 +27,27 @@ export type LoginForm = {
   dest: string;
   links: { dest: string; label: string; tab?: string }[];
 };
+export type QrPart =
+  | { kind: 'title'; label: string; height: number }
+  | { kind: 'hint'; label: string; before: number; height: number }
+  | {
+      kind: 'code';
+      size: number;
+      before: number;
+      after: number;
+      image: 'loading' | 'resource' | 'placeholder';
+    }
+  | { kind: 'error'; after: number }
+  | {
+      kind: 'refresh';
+      before: number;
+      label: string;
+      action: 'poll' | 'request';
+      busy: boolean;
+      width: number;
+      height: number;
+    }
+  | { kind: 'later'; before: number; label: string; dest: string; width: number; height: number };
 export type LoginInput = {
   type: 'login';
   status: string;
@@ -50,7 +71,21 @@ export type List =
   | { kind: 'folderPicker'; cloud: boolean }
   | { kind: 'cloudFolders'; external: boolean }
   | { kind: 'subscriptions'; timeline: boolean }
-  | { kind: 'localFolders' | 'watchLater' | 'history' | 'downloads' | 'messageGate' };
+  | { kind: 'localFolders' | 'watchLater' | 'history' | 'messageGate' }
+  | {
+      kind: 'storageSummary';
+      loading: boolean;
+      clear: string;
+      limit: string;
+      warning: string | null;
+    }
+  | {
+      kind: 'taskTabs';
+      loading: boolean;
+      tabs: { id: string; label: string; active: boolean }[];
+      play: string | null;
+    }
+  | { kind: 'taskList'; loading: boolean; empty: string; hint: string };
 export type ShelfRow = {
   kind: 'shelf';
   widget: List;
@@ -180,7 +215,8 @@ export interface Snapshot {
   };
 
   pluginId?: boolean;
-  login?: Pick<LoginInput, 'status' | 'sessionExpired' | 'pending' | 'hasQr'>;
+  extension?: import('./package').PackageFacts;
+  login?: Pick<LoginInput, 'status' | 'sessionExpired' | 'pending' | 'hasQr'> & { error?: boolean };
   attached?: boolean;
   bar?: boolean;
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
@@ -199,6 +235,7 @@ export interface Snapshot {
     tag: boolean;
   };
   library?: {
+    downloads?: { count: number; done: number; known: boolean; usage: number };
     folderId: string;
     organize: boolean;
     grid: boolean;
@@ -250,9 +287,24 @@ export type Row =
   | PlayerPart
   | DiscussionPart
   | { kind: 'groupList'; mode: 'members' | 'assign' | 'groups'; width: number }
-  | { kind: 'loginQr'; form: LoginForm & { title: string; hint: string; width: number } }
-  | { kind: 'signedAccount'; links: LoginForm['links'] }
-  | { kind: 'extensions' | 'extensionPanel'; width: number }
+  | {
+      kind: 'accountBadge';
+      width: number;
+      height: number;
+      fallback: string;
+      caption: string;
+      dest: 'space';
+    }
+  | {
+      kind: 'accountLinks';
+      width: number;
+      rowHeight: number;
+      links: (LoginForm['links'][number] & { id: string })[];
+    }
+  | { kind: 'accountLogout'; width: number; height: number; label: string; disabled: boolean }
+  | { kind: 'qrCard'; width: number; inset: number; top: number; bottom: number; parts: QrPart[] }
+  | { kind: 'packageSection'; part: import('./package').PackagePart; width: number }
+  | { kind: 'extensions'; width: number }
   | {
       kind: 'inbox';
       tabs: { id: string; label: string; dot: boolean; active: boolean }[];

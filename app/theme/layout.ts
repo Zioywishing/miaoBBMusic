@@ -11,6 +11,7 @@ export const screen: TaffyStyle = {
 export const colors = {
   light: {
     card: '#fff',
+    soft: '#e9e9e2',
     action: '#181a1f',
     label: '#fff',
     canvas: '#f0f0e7',
@@ -19,6 +20,7 @@ export const colors = {
   },
   dark: {
     card: '#16171c',
+    soft: '#1f2128',
     action: '#edeef0',
     label: '#0e0f12',
     canvas: '#0e0f12',

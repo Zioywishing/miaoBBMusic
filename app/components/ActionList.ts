@@ -11,6 +11,8 @@ type ListProps = {
   horizontal?: boolean;
   rowHeight: number;
   font: number;
+  weight?: number;
+  leading?: number;
   labelY: number;
   left: number;
   right: number;
@@ -82,8 +84,8 @@ export function ActionList(scope: Scope, props: ListProps) {
             LimText(owner, {
               text: () => item().label,
               fontSize: size,
-              fontWeight: fixed(400),
-              lineHeight: () => size() * 1.45,
+              fontWeight: fixed(props.weight ?? 400),
+              lineHeight: () => size() * (props.leading ?? 1.45),
               color,
               maxWidth: labelWidth,
               maxLines: fixed(1),

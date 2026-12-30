@@ -3,6 +3,8 @@ import { batch, computed, signal } from '@lim/signals-runtime';
 
 export interface ShellState extends PageInput {
   toast?: string;
+  dialog?: import('../components/Dialog').DialogBounds;
+
   /** The host can composite the two static pages at device resolution. */
   compositeCover?: boolean;
   transition?: Transition | null;
@@ -711,6 +713,7 @@ export function createShell(initial: ShellState, _touch: boolean) {
   return {
     update,
     viewportChanged,
+    dialog: computed(() => state().dialog),
     frame,
     view,
     dark,

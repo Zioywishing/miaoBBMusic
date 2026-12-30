@@ -107,3 +107,39 @@ test('登录等待、二维码失效与账号续期', () => {
     label: '重新获取二维码',
   });
 });
+
+import { Login } from './index';
+test('login contents replace expired QR, error and account links as a unit', () => {
+  const view = (status: string, pending = false) => {
+    const login = { status, pending, hasQr: true, error: true, sessionExpired: false };
+    return Login(
+      { route: 'login', w: 390, params: {}, loading: false } as Parameters<typeof Login>[0],
+      { login, authenticated: false } as Parameters<typeof Login>[1],
+    ).rows;
+  };
+  const expired = view('expired')[0]!;
+  if (expired.kind !== 'qrCard') throw new Error('missing code');
+  expect(expired.parts.map((p) => p.kind)).toEqual([
+    'title',
+    'hint',
+    'code',
+    'error',
+    'refresh',
+    'later',
+  ]);
+  expect(expired.parts[2]).toMatchObject({ image: 'placeholder' });
+  expect(expired.parts[4]).toMatchObject({ action: 'request' });
+  const waiting = view('waiting')[0]!;
+  expect(waiting).toMatchObject({ kind: 'qrCard' });
+  if (waiting.kind === 'qrCard') expect(waiting.parts[4]).toMatchObject({ action: 'poll' });
+  const requesting = view('expired', true)[0]!;
+  if (requesting.kind !== 'qrCard') throw new Error('missing loading state');
+  expect(requesting.parts.map((p) => p.kind)).toEqual([
+    'title',
+    'hint',
+    'code',
+    'refresh',
+    'later',
+  ]);
+  expect(requesting.parts[2]).toMatchObject({ image: 'loading' });
+});

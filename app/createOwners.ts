@@ -62,6 +62,7 @@ export function createOwners(api: Capabilities) {
   const { suggestVisible, unread, ...events } = createEvents(api, Suggestions);
   return {
     selectors: {
+      dialogPresentation: dialogs.presentation,
       unread,
       notice: () => views.messageNotice(),
       suggestVisible,

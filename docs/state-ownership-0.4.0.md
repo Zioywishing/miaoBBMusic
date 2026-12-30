@@ -35,17 +35,19 @@
 | favorites · Favorites | Shelf、文件夹、本地与云端、追番日历或选择器。选择草稿按视频和端区分 | 虚拟列表、SQLite 及云请求 | picker、library_window、compat |
 | later · WatchLater | Shelf 顶栏和稍后看列表，关联收藏页的返回路径 | 视窗、封面、写入 | later_keeps、tile_menu |
 | history · History | Shelf、云端和本地历史。筛选与分页按地址恢复 | 日期分组、历史存储 | library、compat |
-| downloads · Downloads | 列表分区、批选、取消与结果归 Downloads | 真实任务、互斥及写前复核 | download_batch、downloads_supports |
-| login · Login | 已登录资料和链接或二维码表单。登录代次保护换码与退出 | 凭据、二维码像素和请求 | returning_to_a_waiting_qr、settings_ui |
+| downloads · Downloads | StorageAndTasks 组合容量、限额控件、筛选、空态与任务窗口。批选、取消与结果归 Downloads | 真实任务、互斥及写前复核 | task_filter_hits、download_batch、downloads_supports |
+| login · Login | LoginContents 用 For 切换身份、ActionList、退出或二维码的标题、说明、图像、错误与操作。登录代次保护换码与退出 | 凭据、二维码像素和请求 | login_tree_replaces_qr_actions、returning_to_a_waiting_qr |
 | settings · Settings | 账户卡、ActionList、外观、设置控件、屏蔽、按键、诊断。分区切换销毁局部编辑 | 控件测量、数据库事务和安装能力 | settings_compatibility、settings_ui |
 | plugins · Plugins | Packages、导入或预览、标题、错误、列表与空态和抽屉共用 Catalog | 包、签名、版本、隔离会话 | plugins.test、extensions、prism |
-| plugin · Plugin | 指定安装项时挂载 ExtensionPanel，无安装项时使用目录 | 独立面板、模型、原生任务和处理器 | extension_panel、check-mbx |
+| plugin · Plugin | PackageBody 和抽屉共用 packageSections 选择面板、参数、任务、模型、警告和管理操作。无安装项时使用目录 | 独立面板、模型、原生任务和处理器 | Detail.test、extension_panel、check-mbx |
 
 ## 写入、失效与副作用
 
 - [createOwners](../app/createOwners.ts) 只连接会话、领域所有者与销毁操作。Session 使用账号代次和读取序号筛掉旧页、二维码和快照。Settings 保留已确认值与按序暂存的写入。失败时重新在已确认值上应用其余补丁。不可逆的停播只读取确认后的策略。`src/app/session.rs` 串行执行持久化。测试包括账号 ABA、嵌套偏好、跨入口并发和 SQLite 拒写后继续播放。
 - CurrentRoute 记录地址、加载与追加进度。PageScopes 保存页面实例。取消后拒绝动作，最多保留 32 个栈句柄。控件动作使用显式意图，页面投影和媒体抽屉投影分开。原生仍缓存可读展示值，处理命中代次、条目键和回包路由。页面关闭不结束媒体会话。
 - Commands 与键盘策略产生命令，通知和对话框按票据决定父抽屉恢复和撤销有效期。Writes 记录待提交操作及乐观字段，失败只撤销本次写入。原生执行事务、任务、滚动或平台回执。账户替换清理旧草稿、通知、读取、写入、下载批次和插件确认。
+- [Dialog](../app/components/Dialog.ts) 用 Show 区分每次确认和输入，For 组装按钮，LimText 显示标签。通知所有者在命令阶段只更新票据，等引擎释放旧挂载后再随画面批次发布。矩阵与透明度槽归常驻弹层，宿主在原生时钟上采样。标题可含私有内容，留在原生子树。见 `dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press`。
+- 视频卡片和媒体库菜单共用 [menu](../app/features/videoCard/menu.ts) 的顺序和意图。CardMenus 按有限的来源、能力和移除类别缓存无身份的模板，填入当前行原生载荷与确认。
 - 收藏选择按本地与云端分别保存变更，渲染读取不取得草稿所有权。提交只发送增删差异。讨论按视频、对象、根评论及回复目标管理草稿，发送失败保留编辑，旧目标的回包不能提交新编辑。文本字节、选区和预编辑仍存放于原生文档。
 - Player 决定起播、复用和媒体代次。QueueController 管理列表、模式、历史、练习和自动连播，详情读取轻量摘要。选集在详情和抽屉复用 selection。Tracks 按媒体版本验证歌词编辑与导出。播放后端只提供帧、时间、资源及可用能力。
 - Documents 和 Updater 分别按选择与安装票据消费结果，平台保留路径、文件句柄和校验。插件管理只面向 [MBX 3](mbx-0.4.0.md)。宿主原生 ABI 和签名域分开管理。SDK 选曲还校验队列修订号，账号或安装变化取消旧确认。
@@ -54,4 +56,4 @@
 
 `tests/refactor/ownership.py` 记录代码位置和语法解析缺口，`tests/test_vm_contract.py` 检查导入方向及桥接面。`tests/refactor/filter_probe.py` 在隔离目录向 TS 新增筛选栏、移动评论入口、改变显式队列的自动切换规则。只在测试模块增加观察代码。正式产品不携带实验规则。
 
-原生仍有部分列表行、弹层、登录表单、插件详情和播放控件的业务组合及本地化文案。部分实时部件仍依赖原生重建。页面卸载、真实服务、设备、像素差分和性能须分别核查。这里列出的挂载点与用例不能替代这些验收。
+原生仍有部分列表行、专用弹层、插件操作绑定和播放控件的业务组合及本地化文案。部分实时部件仍依赖原生重建。页面卸载、真实服务、设备、像素差分和性能须分别核查。这里列出的挂载点与用例不能替代这些验收。

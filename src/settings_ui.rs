@@ -423,21 +423,82 @@ fn login_qr(page: &Page) -> Option<&Block> {
 
 #[derive(Deserialize, Debug)]
 pub(crate) struct LoginLink {
+    id: String,
     dest: Destination,
-    label: String,
     tab: Option<String>,
 }
 #[derive(Deserialize, Debug)]
-pub(crate) struct Login {
-    title: String,
-    hint: String,
+pub(crate) struct Badge {
     width: f32,
-    poll: bool,
-    requesting: bool,
-    busy: bool,
-    label: String,
-    later: String,
+    height: f32,
+    fallback: String,
+    caption: String,
     dest: Destination,
+}
+#[derive(Deserialize, Debug)]
+pub(crate) struct Logout {
+    width: f32,
+    height: f32,
+    label: String,
+    disabled: bool,
+}
+#[derive(Deserialize, Debug)]
+pub(crate) struct QrCard {
+    width: f32,
+    inset: f32,
+    top: f32,
+    bottom: f32,
+    parts: Vec<QrPart>,
+}
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+enum QrImage {
+    Loading,
+    Resource,
+    Placeholder,
+}
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+enum QrAction {
+    Poll,
+    Request,
+}
+#[derive(Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum QrPart {
+    Title {
+        label: String,
+        height: f32,
+    },
+    Hint {
+        label: String,
+        before: f32,
+        height: f32,
+    },
+    Code {
+        before: f32,
+        size: f32,
+        after: f32,
+        image: QrImage,
+    },
+    Error {
+        after: f32,
+    },
+    Refresh {
+        before: f32,
+        label: String,
+        action: QrAction,
+        busy: bool,
+        width: f32,
+        height: f32,
+    },
+    Later {
+        before: f32,
+        label: String,
+        dest: Destination,
+        width: f32,
+        height: f32,
+    },
 }
 
 fn controller_error(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
@@ -453,13 +514,11 @@ fn logout_action(page: &Page) -> Action {
     })
 }
 
-pub(crate) fn signed_in_account(
+pub(crate) fn account_badge(
     ui: &mut Ui<'_>,
     page: &Page,
-    shortcuts: &[LoginLink],
-    x: f32,
-    y: f32,
-    w: f32,
+    badge: &Badge,
+    [x, y, w]: [f32; 3],
 ) -> f32 {
     let auth = if page.extra["auth"].is_object() {
         &page.extra["auth"]
@@ -470,7 +529,7 @@ pub(crate) fn signed_in_account(
     let name = {
         let display = field(user, "displayName", s(&user["name"]));
         if display.is_empty() {
-            "我的账号"
+            badge.fallback.as_str()
         } else {
             display
         }
@@ -481,7 +540,7 @@ pub(crate) fn signed_in_account(
         .or_else(|| user["id"].as_u64().map(|n| n.to_string()))
         .unwrap_or_default();
     let uid = if id_text.is_empty() {
-        "已登录 B 站账号".to_owned()
+        badge.caption.clone()
     } else {
         format!("UID {id_text}")
     };
@@ -489,14 +548,10 @@ pub(crate) fn signed_in_account(
         .as_u64()
         .or_else(|| id_text.parse::<u64>().ok())
         .unwrap_or(0);
-    let width = w.min(448.0);
+    let width = w.min(badge.width);
     let left = x + (w - width) * 0.5;
-    let pad = if compact(ui) { 20.0 } else { 24.0 };
-    let cta_h = if compact(ui) { 44.0 } else { 40.0 };
-    let mut top = y + if compact(ui) { 12.0 } else { 24.0 };
-
-    // Profile card with avatar, name, UID, and space navigation.
-    let profile_h = 84.0;
+    let top = y;
+    let profile_h = badge.height;
     let profile_r = area(left, top, width, profile_h);
     shadow(ui, profile_r, 20.0, false);
     fill(ui, profile_r, 20.0, ui.p.surface, Some(ui.p.line));
@@ -548,60 +603,84 @@ pub(crate) fn signed_in_account(
         hit(
             ui,
             profile_r,
-            Action::Go(Route::new("space", json!({"mid": mid}))),
+            Action::Go(Route::new(badge.dest.0, json!({"mid": mid}))),
         );
     }
-    top += profile_h + 16.0;
+    profile_h
+}
 
-    let group_h = shortcuts.len() as f32 * 56.0;
-    let group_r = area(left, top, width, group_h);
-    fill(ui, group_r, 20.0, ui.p.surface, Some(ui.p.line));
-    for (idx, link) in shortcuts.iter().enumerate() {
-        let label = &link.label;
-        let icon_name = link.dest.0;
-        let route = Route::new(
-            link.dest.0,
-            link.tab
-                .as_ref()
-                .map_or(Value::Null, |tab| json!({"tab":tab})),
-        );
-        let ry = top + idx as f32 * 56.0;
-        if idx > 0 {
-            divider(ui, left + 16.0, ry, width - 32.0);
-        }
-        let row_r = area(left, ry, width, 56.0);
-        let [_, ic_r, _, lbl_r, ch_r, _] = crate::components::row(
-            row_r,
-            [
-                Some(16.0),
-                Some(20.0),
-                Some(12.0),
-                None,
-                Some(18.0),
-                Some(16.0),
-            ],
-        );
-        ui.icon(icon_name, ic_r.left, ic_r.center_y() - 10.0, 20.0, ui.p.ink);
-        line(ui, label, lbl_r, 15.0, 450, ui.p.ink, TextAlign::Left);
-        ui.icon(
-            "chevron",
-            ch_r.left,
-            ch_r.center_y() - 9.0,
-            18.0,
-            ui.p.muted,
-        );
-        hit(ui, row_r, Action::Go(route));
+pub(crate) fn bind_account_links(
+    ui: &mut Ui<'_>,
+    plan: &crate::bindings::view::Mounted,
+    links: &[LoginLink],
+    [x, y, w]: [f32; 3],
+    limit: f32,
+    row_height: f32,
+) {
+    let width = w.min(limit);
+    let left = x + (w - width) * 0.5;
+    let Some(&slot) = plan.positions.get("accountLinks") else {
+        ui.scene.error = Some(anyhow::anyhow!("missing account links"));
+        return;
+    };
+    if let Err(e) = ui
+        .engine
+        .set_slot(slot, skia_safe::Matrix::translate((left, y)))
+    {
+        ui.scene.error = Some(e.into());
+        return;
     }
-    top += group_h + pad;
+    for (idx, link) in links.iter().enumerate() {
+        let (Some(&target), Some(&icons)) = (
+            plan.outlets.get(&link.id),
+            plan.outlets.get(&format!("{}.icons", link.id)),
+        ) else {
+            ui.scene.error = Some(anyhow::anyhow!("missing account link"));
+            return;
+        };
+        ui.static_widget(
+            icons,
+            json!([width, row_height, ui.p.dark, idx > 0, link.dest.0]),
+            |ui| {
+                if idx > 0 {
+                    divider(ui, 16., 0., width - 32.);
+                }
+                ui.icon(link.dest.0, 16., row_height * 0.5 - 10., 20., ui.p.ink);
+                ui.icon(
+                    "chevron",
+                    width - 34.,
+                    row_height * 0.5 - 9.,
+                    18.,
+                    ui.p.muted,
+                );
+                0.
+            },
+        );
+        let params = link
+            .tab
+            .as_ref()
+            .map_or(Value::Null, |tab| json!({"tab":tab}));
+        ui.scene
+            .actions
+            .insert(target, Action::Go(Route::new(link.dest.0, params)));
+        ui.scene.order.push(target);
+    }
+}
 
-    // Logout button with confirm.auth.logout contract.
-    let logout_r = area(left, top, width, cta_h);
-    let disabled = ui.pending;
+pub(crate) fn account_logout(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    plan: &Logout,
+    [x, y, w]: [f32; 3],
+) -> f32 {
+    let width = w.min(plan.width);
+    let logout_r = area(x + (w - width) * 0.5, y, width, plan.height);
+    let disabled = plan.disabled;
     let a = if disabled { 0.42 } else { 1.0 };
     crate::components::pill(ui, logout_r, opacity(danger_soft(ui), a), None);
     styled_line(
         ui,
-        "退出登录",
+        &plan.label,
         logout_r,
         META,
         550,
@@ -612,7 +691,7 @@ pub(crate) fn signed_in_account(
     if !disabled {
         hit(ui, logout_r, logout_action(page));
     }
-    (top + cta_h + 24.0) - y
+    plan.height
 }
 
 pub(crate) fn login_facts(ui: &Ui<'_>, page: &Page) -> Value {
@@ -625,125 +704,163 @@ pub(crate) fn login_facts(ui: &Ui<'_>, page: &Page) -> Value {
         ui.auth
     };
     json!({"status":s(&auth["status"]),"sessionExpired":ui.settings["sessionExpired"]==true,
-    "hasQr":login_qr(page).is_some(),"pending":ui.pending})
+    "hasQr":login_qr(page).is_some(),"error":!s(&page.extra["error"]).is_empty(),"pending":ui.pending})
 }
-pub(crate) fn qr_form(ui: &mut Ui<'_>, page: &Page, plan: &Login, x: f32, y: f32, w: f32) -> f32 {
-    let qr = login_qr(page);
-    let requesting = plan.requesting;
-    let width = w.min(plan.width);
-    let inner = width - if compact(ui) { 42.0 } else { 58.0 };
+/// The document and error string are host resources. Only the presence bits
+/// enter the application VM. Measure wrapped text once before centering.
+pub(crate) fn qr_card(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    plan: Option<&crate::bindings::view::Mounted>,
+    card: &QrCard,
+    [x, y, w]: [f32; 3],
+) -> f32 {
+    let width = w.min(card.width);
+    let inner = width - card.inset * 2.;
     let center = x + w * 0.5;
-    let top_pad = if compact(ui) { 29.0 } else { 33.0 };
-    let bottom_pad = if compact(ui) { 25.0 } else { 29.0 };
-    let cta_h = if compact(ui) { 44.0 } else { 40.0 };
-    let message = if requesting {
-        ""
-    } else {
-        s(&page.extra["error"])
-    };
-    let error = Label::new(
-        ui,
-        message,
-        inner - 2.0 * rem(0.85),
-        MICRO,
-        400,
-        ui.p.danger,
-        TextAlign::Center,
-        TextRole::Hint,
-    );
-    let error_h = if message.is_empty() {
-        0.0
-    } else {
-        error.h + 16.0 + 12.0
-    };
-    let frame_top = top_pad + 30.0 + rem(0.45) + 19.5 + 24.0;
-    let frame_bottom = frame_top + 194.0 + rem(1.15);
-    let actions_top = frame_bottom + error_h + 4.0;
-    let height = actions_top + cta_h * 2.0 + 24.0 + bottom_pad;
+    let message = s(&page.extra["error"]);
+    let mut error = None;
+    let mut height = card.top;
+    let mut placed = Vec::with_capacity(card.parts.len());
+    for part in &card.parts {
+        let (slot, before, h) = match part {
+            QrPart::Title { height, .. } => ("login.title", 0., *height),
+            QrPart::Hint { before, height, .. } => ("login.hint", *before, *height),
+            QrPart::Code {
+                before,
+                size,
+                after,
+                ..
+            } => ("login.code", *before, size + after),
+            QrPart::Error { after } => {
+                let label = Label::new(
+                    ui,
+                    message,
+                    inner - 2. * rem(0.85),
+                    MICRO,
+                    400,
+                    ui.p.danger,
+                    TextAlign::Center,
+                    TextRole::Hint,
+                );
+                let h = label.h + 16. + after;
+                error = Some(label);
+                ("login.error", 0., h)
+            }
+            QrPart::Refresh { before, height, .. } => ("login.refresh", *before, *height),
+            QrPart::Later { before, height, .. } => ("login.later", *before, *height),
+        };
+        height += before;
+        placed.push((part, slot, height));
+        height += h;
+    }
+    height += card.bottom;
     let bottom = ui.h * 0.06;
-    let section = (ui.h - 192.0).max(24.0 + height + bottom);
-    let top = y + 24.0 + (section - 24.0 - height - bottom) * 0.5;
+    let section = (ui.h - 192.).max(24. + height + bottom);
+    let top = y + 24. + (section - 24. - height - bottom) * 0.5;
     let r = area(center - width * 0.5, top, width, height);
-    shadow(ui, r, 20.0, true);
-    fill(ui, r, 20.0, ui.p.surface, Some(ui.p.line));
-    styled_line(
-        ui,
-        &plan.title,
-        area(r.left, top + top_pad, width, 30.0),
-        20.0,
-        600,
-        ui.p.ink,
-        TextAlign::Center,
-        TextRole::Title,
-    );
-    line(
-        ui,
-        &plan.hint,
-        area(r.left, top + top_pad + 30.0 + rem(0.45), width, 19.5),
-        META,
-        400,
-        ui.p.muted,
-        TextAlign::Center,
-    );
-    let frame = area(center - 97.0, top + frame_top, 194.0, 194.0);
-    shadow(ui, frame, 12.0, false);
-    fill(ui, frame, 12.0, Color::WHITE, Some(ui.p.line));
-    if requesting {
-        ui.rect(
-            frame.left + 13.0,
-            frame.top + 13.0,
-            168.0,
-            168.0,
-            8.0,
-            opacity(ui.p.soft, 0.95),
-        );
-    } else if let Some(qr) = qr {
-        ui.block(qr, frame.left + 13.0, frame.top + 13.0, 168.0);
-    } else {
-        qr_icon(ui, center - 44.0, frame.center_y() - 44.0);
-    }
-    if !message.is_empty() {
-        let error_w = (intrinsic(ui, message, MICRO, 400) + 2.0 * rem(0.85)).min(inner);
-        fill(
-            ui,
-            area(
-                center - error_w * 0.5,
-                top + frame_bottom,
-                error_w,
-                error.h + 16.0,
+    shadow(ui, r, 20., true);
+    fill(ui, r, 20., ui.p.surface, Some(ui.p.line));
+    for (part, slot, offset) in placed {
+        if let Some(plan) = plan {
+            let Some(&parent) = plan.outlets.get(slot) else {
+                ui.scene.error = Some(anyhow::anyhow!("missing QR control"));
+                break;
+            };
+            ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
+        }
+        let y = top + offset;
+        match part {
+            QrPart::Title { label, height } => styled_line(
+                ui,
+                label,
+                area(r.left, y, width, *height),
+                20.,
+                600,
+                ui.p.ink,
+                TextAlign::Center,
+                TextRole::Title,
             ),
-            10.0,
-            danger_soft(ui),
-            None,
-        );
-        error.draw(ui, center - error.w * 0.5, top + frame_bottom + 8.0);
+            QrPart::Hint { label, height, .. } => line(
+                ui,
+                label,
+                area(r.left, y, width, *height),
+                META,
+                400,
+                ui.p.muted,
+                TextAlign::Center,
+            ),
+            QrPart::Code { image, size, .. } => {
+                let frame = area(center - size * 0.5, y, *size, *size);
+                shadow(ui, frame, 12., false);
+                fill(ui, frame, 12., Color::WHITE, Some(ui.p.line));
+                let side = size - 26.;
+                match image {
+                    QrImage::Loading => ui.rect(
+                        frame.left + 13.,
+                        frame.top + 13.,
+                        side,
+                        side,
+                        8.,
+                        opacity(ui.p.soft, 0.95),
+                    ),
+                    QrImage::Resource => {
+                        if let Some(qr) = login_qr(page) {
+                            ui.block(qr, frame.left + 13., frame.top + 13., side);
+                        }
+                    }
+                    QrImage::Placeholder => qr_icon(ui, center - 44., frame.center_y() - 44.),
+                }
+            }
+            QrPart::Error { .. } => {
+                if let Some(label) = &error {
+                    let w = (intrinsic(ui, message, MICRO, 400) + 2. * rem(0.85)).min(inner);
+                    fill(
+                        ui,
+                        area(center - w * 0.5, y, w, label.h + 16.),
+                        10.,
+                        danger_soft(ui),
+                        None,
+                    );
+                    label.draw(ui, center - label.w * 0.5, y + 8.);
+                }
+            }
+            QrPart::Refresh {
+                action,
+                label,
+                busy,
+                width,
+                height,
+                ..
+            } => {
+                let (name, tone) = match action {
+                    QrAction::Poll => ("auth.pollQrLogin", Tone::Normal),
+                    QrAction::Request => ("auth.startQrLogin", Tone::Primary),
+                };
+                busy_button(
+                    ui,
+                    label,
+                    area(center - width * 0.5, y, *width, *height),
+                    tone,
+                    command(page, name).unwrap_or_else(|| Action::Run(name, json!({}))),
+                    *busy,
+                );
+            }
+            QrPart::Later {
+                label,
+                dest,
+                width,
+                height,
+                ..
+            } => button(
+                ui,
+                label,
+                area(center - width * 0.5, y, *width, *height),
+                Tone::Link,
+                Action::Replace(Route::root(dest.0)),
+            ),
+        }
     }
-
-    let action = if plan.poll {
-        "auth.pollQrLogin"
-    } else {
-        "auth.startQrLogin"
-    };
-    let tone = if plan.poll {
-        Tone::Normal
-    } else {
-        Tone::Primary
-    };
-    busy_button(
-        ui,
-        &plan.label,
-        area(center - 76.0, top + actions_top, 152.0, cta_h),
-        tone,
-        command(page, action).unwrap_or_else(|| Action::Run(action, json!({}))),
-        plan.busy,
-    );
-    button(
-        ui,
-        &plan.later,
-        area(center - 39.6, top + actions_top + cta_h + 24.0, 79.2, cta_h),
-        Tone::Link,
-        Action::Replace(Route::root(plan.dest.0)),
-    );
     section
 }
 
@@ -2834,9 +2951,15 @@ mod tests {
                     account_card(&mut ui, page, &account, 16., height, w - 32.)
                 }
                 Row::SettingsLinks { height, .. } => height, // The Signals list is exercised by the full App fixture.
-                Row::LoginQr { form } => qr_form(&mut ui, page, &form, 16., height, w - 32.),
-                Row::SignedAccount { links } => {
-                    signed_in_account(&mut ui, page, &links, 16., height, w - 32.)
+                Row::QrCard(card) => qr_card(&mut ui, page, None, &card, [16., height, w - 32.]),
+                Row::AccountBadge(badge) => {
+                    account_badge(&mut ui, page, &badge, [16., height, w - 32.])
+                }
+                Row::AccountLinks {
+                    links, row_height, ..
+                } => links.len() as f32 * row_height,
+                Row::AccountLogout(plan) => {
+                    account_logout(&mut ui, page, &plan, [16., height, w - 32.])
                 }
                 _ => panic!("unexpected preference component"),
             };

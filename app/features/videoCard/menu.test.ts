@@ -107,3 +107,48 @@ test('a failed lookup surfaces the affected fields and keeps available actions',
   expect(plan.notice).toBe('稍后再看和屏蔽状态暂不可用');
   expect(plan.buttons.map((b) => b.action)).toEqual(['next', 'enqueue', 'add', 'space', 'block']);
 });
+
+test('library cards share the video menu order and distinguish deletion targets', () => {
+  const facts = {
+    op: 'library',
+    source: 'cloud',
+    playable: true,
+    author: true,
+    queue: true,
+    organize: true,
+    remove: 'folder',
+  } as const;
+  function items(e: Extract<Input, { op: 'library' }>) {
+    const plan = tileMenuEvent(e);
+    if (!('items' in plan)) throw new Error('Missing library items');
+    return plan.items;
+  }
+  expect(items(facts).map((m) => m.action)).toEqual([
+    'next',
+    'enqueue',
+    'add',
+    'space',
+    'block',
+    'move',
+    'copy',
+    'delete',
+  ]);
+  expect(
+    items({
+      ...facts,
+      source: 'later',
+      organize: false,
+      remove: 'later',
+      author: false,
+      queue: false,
+    }),
+  ).toEqual([{ label: '移出稍后再看', action: 'delete', active: false }]);
+  for (const [remove, label] of [
+    ['cloudHistory', '删除云端历史'],
+    ['localHistory', '删除历史记录'],
+  ] as const) {
+    expect(
+      items({ ...facts, source: 'history', playable: false, organize: false, remove })[0]!.label,
+    ).toBe(label);
+  }
+});

@@ -528,15 +528,37 @@ pub fn render(
             };
             if section == "extension" {
                 let id = extensions.drawer_id.clone();
-                flow.y += extensions.detail(
-                    flow.ui,
-                    &id,
-                    inset,
-                    start,
-                    inner,
-                    dpr,
-                    !status.paused && !status.ended,
-                );
+                let playing = !status.paused && !status.ended;
+                match decide::<Vec<crate::extensions::PackagePart>>(
+                    &d.vm,
+                    "packageDetail",
+                    extensions.package_facts(&id, playing),
+                ) {
+                    Ok(parts) => {
+                        for part in parts.iter() {
+                            flow.y += extensions.package_part(
+                                flow.ui,
+                                &id,
+                                part,
+                                [inset, flow.y, inner],
+                                dpr,
+                                playing,
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        flow.y += flow.ui.text(
+                            &message,
+                            inset,
+                            flow.y,
+                            inner,
+                            13.,
+                            false,
+                            flow.ui.p.danger,
+                            2,
+                        )
+                    }
+                }
                 end = flow.y;
                 return;
             } else if section == "plugins" {

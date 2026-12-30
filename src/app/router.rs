@@ -75,6 +75,14 @@ pub(super) fn identity(route: &Route) -> Value {
     json!({"name":route.name,"params":params})
 }
 
+#[cfg(test)]
+impl Route {
+    /// Fixture mounts use the same redaction, root and integer rules as App::page_event.
+    pub(crate) fn fixture_address(&self) -> Value {
+        identity(self)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Change {
     pub changed: bool,
