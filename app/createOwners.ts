@@ -60,8 +60,13 @@ export function createOwners(api: Capabilities) {
     writes({ op: 'reset' });
   };
   const { suggestVisible, unread, ...events } = createEvents(api, Suggestions);
+  const session = createSession(settings, () => {
+    reset();
+    events.dispatch_batch({ type: 'reset' });
+  });
   return {
     selectors: {
+      expiration: session.expiration,
       dialogPresentation: dialogs.presentation,
       unread,
       notice: () => views.messageNotice(),
@@ -81,10 +86,7 @@ export function createOwners(api: Capabilities) {
       }
       return events.dispatch_batch(e);
     },
-    session: createSession(settings, () => {
-      reset();
-      events.dispatch_batch({ type: 'reset' });
-    }),
+    session,
     plugins,
     downloads,
     social,

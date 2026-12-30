@@ -138,3 +138,31 @@ test('category commits share the page and track write barrier, with failure and 
   ).toEqual({ stale: true });
   expect(settings.values).toEqual(original);
 });
+
+test('a banner revision is stable on duplicate rejection and cannot return with account ABA', () => {
+  const controller = createSession(new Settings());
+  const boot = (auth: typeof alice) => controller({ op: 'snapshot', auth, settings: original });
+  boot(alice);
+  controller({ op: 'rejected', revision: '1' });
+  const notice = controller.expiration();
+  expect(notice.expired).toBe(true);
+  controller({ op: 'rejected', revision: '1' });
+  expect(controller.expiration()).toEqual(notice);
+  controller({ op: 'dismiss', revision: '1' });
+  expect(controller.expiration().expired).toBe(false);
+  boot(bob);
+  boot(alice);
+  expect(controller.expiration().expired).toBe(false);
+  controller({ op: 'rejected', revision: '1' });
+  expect(controller.expiration().revision).toBeGreaterThan(notice.revision);
+  expect(controller.expiration().epoch).toBeGreaterThan(notice.epoch);
+});
+
+test('a close press racing a fresh host revision cannot acknowledge the unseen rejection', () => {
+  const { send } = setup();
+  expect(send({ op: 'rejected', revision: '18' }).rebindBanner).toBe(true);
+  const late = send({ op: 'dismiss', revision: '19' });
+  expect(late.rebindBanner).toBe(true);
+  expect(late.settings.sessionExpired).toBe(true);
+  expect(send({ op: 'dismiss', revision: '19' }).settings.sessionExpired).toBeUndefined();
+});

@@ -21,16 +21,25 @@ type Event =
 
 export function createSession(settings: Settings, onReset?: () => void) {
   const account = signal<Identity | undefined>(undefined);
-  let rejected: string | null = null,
-    dismissed: string | null = null;
+  const rejection = signal<{
+    revision: string | null;
+    dismissed: string | null;
+    id: number;
+    epoch: number;
+  }>({ revision: null, dismissed: null, id: 0, epoch: 0 });
+  const expiration = computed(() => {
+    const r = rejection();
+    const expired =
+      account()?.status === 'authenticated' && r.revision !== null && r.revision !== r.dismissed;
+    return Object.freeze({ epoch: r.epoch, revision: r.id, expired });
+  });
   let epoch = 0,
     read = 0,
     accepted = 0;
   const stamp = (): Stamp => ({ epoch, revision: settings.revision, read });
   const state = () => {
     const values = settings.values;
-    if (account()?.status === 'authenticated' && rejected && rejected !== dismissed)
-      values.sessionExpired = true;
+    if (expiration().expired) values.sessionExpired = true;
     return { stamp: stamp(), settings: values, policy: settings.policy };
   };
   const handle = (e: Event) => {
@@ -44,10 +53,19 @@ export function createSession(settings: Settings, onReset?: () => void) {
       case 'next':
         return settings.next();
       case 'rejected':
-      case 'dismiss':
-        rejected = e.revision;
-        if (e.op === 'dismiss') dismissed = e.revision;
-        return state();
+      case 'dismiss': {
+        const prev = rejection();
+        rejection({
+          revision: e.revision,
+          dismissed:
+            e.op === 'dismiss' && prev.revision === e.revision ? e.revision : prev.dismissed,
+          epoch,
+          id: prev.id + Number(prev.revision !== e.revision),
+        });
+        // A press on the old notification must never acknowledge a rejection
+        // the host received between pointer-down and delivery of the action.
+        return { ...state(), rebindBanner: prev.revision !== e.revision && expiration().expired };
+      }
       case 'category':
         return settings.stage({ kind: 'feed' }, { lastFeedCategory: e.category });
       case 'stage':
@@ -74,8 +92,7 @@ export function createSession(settings: Settings, onReset?: () => void) {
       onReset?.();
       epoch++;
       settings.invalidate(e.settings);
-      dismissed = null;
-      rejected = null;
+      rejection({ revision: null, dismissed: null, id: rejection().id, epoch });
     }
     return {
       ...state(),
@@ -86,6 +103,7 @@ export function createSession(settings: Settings, onReset?: () => void) {
     };
   };
   return Object.assign((event: Event) => batch(() => handle(event)), {
+    expiration,
     account: computed(() => account() && Object.freeze({ ...account()! })),
   });
 }

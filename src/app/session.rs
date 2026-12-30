@@ -30,6 +30,8 @@ pub(crate) struct Projection {
     pub reload: bool,
     pub stale: bool,
     pub preview: bool,
+    #[serde(rename = "rebindBanner")]
+    pub rebind_banner: bool,
     pub patch: Option<Value>,
     pub origin: Option<Origin>,
     pub redirect: Option<String>,
@@ -201,7 +203,10 @@ impl App {
     }
 
     pub(super) fn report_rejection(&mut self, dismiss: bool) {
-        let revision = self.host.session_rejection();
+        self.receive_rejection(dismiss, self.host.session_rejection());
+    }
+
+    pub(super) fn receive_rejection(&mut self, dismiss: bool, revision: Option<u64>) {
         if !dismiss && revision == self.reported_rejection {
             return;
         }
@@ -210,6 +215,11 @@ impl App {
             Ok(plan) => {
                 self.reported_rejection = revision;
                 self.project_preferences(&plan);
+                // Two different rejections can project the same expired flag.
+                // A pressed target from the first revision must still retire.
+                if plan.rebind_banner {
+                    self.invalidate();
+                }
             }
             Err(e) => self.notify(e.to_string()),
         }

@@ -124,7 +124,7 @@ export class QueueController {
     this.saveId = ++this.serial;
   }
   private persist() {
-    const { enabled, restore, mode } = this.prefs;
+    const { enabled, restore, mode } = this.projected;
     if (this.saveId !== null && enabled && restore) {
       const items = this.list.items.slice(0, limit);
       this.out.store.push(
@@ -425,7 +425,7 @@ export class QueueController {
     this.projected = next;
     if (!this.prefs.auto || previous.mode !== this.prefs.mode) this.cancelAuto();
     if (source === 'load') {
-      if (this.prefs.restore && !this.edited) this.out.store.push({ op: 'restore' });
+      if (this.projected.restore && !this.edited) this.out.store.push({ op: 'restore' });
       if (this.prefs.resume) this.out.store.push({ op: 'progress' });
     }
   }
@@ -573,7 +573,7 @@ export class QueueController {
       case 'projectSettings':
         return this.project(e.patch ? 'update' : 'refresh', e.patch, e.failed);
       case 'restored':
-        if (!this.edited && this.prefs.restore && e.items.length) {
+        if (!this.edited && this.projected.restore && e.items.length) {
           this.projected = { ...this.projected, mode: mode(e.playMode) ?? 'order' };
           this.list.replace(e.items.slice(0, limit), e.currentIndex);
         }
@@ -647,7 +647,10 @@ export class QueueController {
     const can = (forward: boolean) =>
       !this.live &&
       (this.list.canStep(mode, forward) || !!this.context?.adjacent(this.playing, forward));
-    const dormant = !this.live && !this.playing && restore && items.length ? (current ?? 0) : null;
+    // Only the switch previews an in-flight change. The launch card and disk writes
+    // follow the last acknowledged policy, even on a flush before the reply.
+    const dormant =
+      !this.live && !this.playing && this.projected.restore && items.length ? (current ?? 0) : null;
     const canNext = can(true),
       canPrev = can(false);
     const { lookup, context, practice } = this;

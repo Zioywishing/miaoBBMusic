@@ -490,7 +490,7 @@ pub(crate) fn comment_editor(ui: &mut Ui<'_>) {
 /// Lightweight bottom keyboard-anchored inline text composer used for live chat
 /// and video danmaku sending on narrow/touch viewports so sending a message
 /// never covers the video with a centered modal dialog.
-pub(crate) fn inline_send_editor(ui: &mut Ui<'_>, placeholder: &'static str) {
+pub(crate) fn inline_send_editor(ui: &mut Ui<'_>, placeholder: &str, label: &str, send: bool) {
     let p = ui.p;
     let safe_area = crate::components::window(ui, false);
     let safe = ui.h - safe_area.bottom;
@@ -521,7 +521,6 @@ pub(crate) fn inline_send_editor(ui: &mut Ui<'_>, placeholder: &'static str) {
         placeholder,
         15.,
     );
-    let send = !ui.draft.trim().is_empty();
     let sx = left + field_w + gap;
     crate::components::pill(
         ui,
@@ -530,7 +529,7 @@ pub(crate) fn inline_send_editor(ui: &mut Ui<'_>, placeholder: &'static str) {
         None,
     );
     ui.center(
-        "发送",
+        label,
         sx,
         fy + 4.,
         send_w,

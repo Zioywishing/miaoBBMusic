@@ -29,7 +29,20 @@ pub(crate) struct Dialog {
     pub opacity: lim_ui_core::Slot<f32>,
 }
 #[derive(Debug)]
+pub(crate) enum EditorPlacement {
+    Comment {
+        sheet: bool,
+    },
+    Inline {
+        placeholder: String,
+        label: String,
+        enabled: bool,
+    },
+}
+#[derive(Debug)]
 pub struct Layout {
+    pub(crate) editor: Option<EditorPlacement>,
+    pub(crate) banner: Option<[NodeId; 2]>,
     pub(crate) dialog: Option<Dialog>,
     pub body: NodeId,
     pub chrome: NodeId,
@@ -129,6 +142,8 @@ pub struct Script {
     clock: Instant,
     animating: bool,
     content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
+    banner_motion: Option<(Slot<Matrix>, Slot<f32>)>,
+    mounted: bool,
 }
 
 impl Script {
@@ -175,6 +190,8 @@ impl Script {
             clock,
             animating: false,
             content_motion: None,
+            banner_motion: None,
+            mounted: false,
         })
     }
 
@@ -227,6 +244,10 @@ impl Script {
     /// as typed engine handles only while mounting the translated content.
     pub(crate) fn bind_content_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
         self.content_motion = Some((matrix, alpha));
+    }
+
+    pub(crate) fn bind_banner_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
+        self.banner_motion = Some((matrix, alpha));
     }
 
     /// Update the committed tree without serializing any engine handles.
@@ -362,12 +383,25 @@ impl Script {
         let now = crate::motion::elapsed(&self.clock).as_secs_f64() * 1000.0;
         let (layout, animating) = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
+            // The banner and its native clock live for the entire shell. Only
+            // bind the slots at mount, never serialize a token to a command.
+            let banner_motion =
+                if let Some((matrix, alpha)) = self.banner_motion.filter(|_| !self.mounted) {
+                    use lim_rquickjs::TypedSlot;
+                    let slots = Object::new(ctx.clone())?;
+                    slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
+                    slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
+                    Some(slots)
+                } else {
+                    None
+                };
             let result: Object = update.call((
                 viewport.0,
                 handle.wrap_node_id(ctx, root)?,
                 ctx.json_parse(json)?,
                 now,
                 cfg!(target_os = "android"),
+                banner_motion,
             ))?;
             let mount = |name: &str| {
                 handle
@@ -410,7 +444,39 @@ impl Script {
                     })
                 })
                 .transpose()?;
+            let editor = result
+                .get::<_, Option<Object>>("editor")?
+                .map(|v| -> rquickjs::Result<_> {
+                    match v.get::<_, String>("kind")?.as_str() {
+                        "comment" => Ok(EditorPlacement::Comment {
+                            sheet: v.get("sheet")?,
+                        }),
+                        "inline" => Ok(EditorPlacement::Inline {
+                            placeholder: v.get("placeholder")?,
+                            label: v.get("label")?,
+                            enabled: v.get("enabled")?,
+                        }),
+                        _ => Err(Exception::throw_message(
+                            ctx,
+                            "unsupported editor placement",
+                        )),
+                    }
+                })
+                .transpose()?;
+            let banner = result
+                .get::<_, Option<Object>>("banner")?
+                .map(|v| -> rquickjs::Result<_> {
+                    let get = |name: &str| {
+                        handle
+                            .extract_node_id(&v.get(name)?)
+                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
+                    };
+                    Ok([get("login")?, get("dismiss")?])
+                })
+                .transpose()?;
             let layout = Layout {
+                banner,
+                editor,
                 dialog,
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
@@ -427,6 +493,7 @@ impl Script {
             };
             Ok((layout, result.get::<_, bool>("animating")?))
         })?;
+        self.mounted = true;
         self.animating = animating;
         Ok(layout)
     }
@@ -441,6 +508,7 @@ impl Script {
             app.get::<_, Function>("unmount")?.call::<_, ()>(())
         })?;
         self.animating = false;
+        self.mounted = false;
         Ok(())
     }
 }

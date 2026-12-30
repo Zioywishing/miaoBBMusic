@@ -74,6 +74,7 @@ impl<T: Send + 'static> Load<T> {
         }
     }
 
+    #[cfg(test)]
     pub fn idle(&self) -> bool {
         matches!(self, Self::Idle)
     }

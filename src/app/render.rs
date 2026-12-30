@@ -556,12 +556,8 @@ fn mount_content(
     None
 }
 
-fn modal(
-    ui: &mut Ui<'_>,
-    dialog: &Modal,
-    popup: &mut popup::Popup,
-    mount: Option<&crate::script::Dialog>,
-) {
+fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup, layout: &Layout) {
+    use crate::script::EditorPlacement;
     let p = ui.p;
     let (w, h) = (ui.w, ui.h);
     ui.hit(0., 0., w, h, run("ui.dismiss"));
@@ -569,12 +565,13 @@ fn modal(
         // Prevent accidental backdrop taps from cancelling an active APK download.
         ui.hit(0., 0., w, h, Action::None);
     }
-    if matches!(dialog, Modal::Input(_, Action::Run("watch.send", _)))
-        && let Some(d) = ui.discussion
-        && (d.composer.is_some() || d.closing.is_some())
-    {
+    if let Some(EditorPlacement::Comment { sheet }) = layout.editor.as_ref() {
+        let Some(d) = ui.discussion else {
+            ui.scene.error = Some(anyhow::anyhow!("missing editor resource"));
+            return;
+        };
         popup.scrim(ui, p.scrim);
-        if w > crate::chrome::NARROW {
+        if !sheet {
             popup.group(ui, true, (0., 0.));
         } else {
             let grid_h = if d.grid {
@@ -593,28 +590,21 @@ fn modal(
         crate::watch::comment_editor(ui);
         return;
     }
-    if let Modal::Input(_, Action::Run(method @ ("live.sendDanmaku" | "danmaku.send"), _)) = dialog
+    if let Some(EditorPlacement::Inline {
+        placeholder,
+        label,
+        enabled,
+    }) = layout.editor.as_ref()
     {
-        let touch_inline = w <= crate::chrome::NARROW
-            || ui.settings["coarsePointer"]
-                .as_bool()
-                .unwrap_or(cfg!(target_os = "android"));
-        if touch_inline {
-            popup.scrim(ui, p.scrim);
-            let ime = ui.settings["imeHeight"].as_f64().unwrap_or_default() as f32;
-            let safe = ui.settings["safeAreaInsetBottom"]
-                .as_f64()
-                .unwrap_or_default() as f32;
-            let sheet_h = 62. + ime.max(safe);
-            popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
-            let placeholder = if *method == "live.sendDanmaku" {
-                "发条直播弹幕…"
-            } else {
-                "发个弹幕见证当下…"
-            };
-            crate::watch::inline_send_editor(ui, placeholder);
-            return;
-        }
+        popup.scrim(ui, p.scrim);
+        let ime = ui.settings["imeHeight"].as_f64().unwrap_or_default() as f32;
+        let safe = ui.settings["safeAreaInsetBottom"]
+            .as_f64()
+            .unwrap_or_default() as f32;
+        let sheet_h = 62. + ime.max(safe);
+        popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
+        crate::watch::inline_send_editor(ui, placeholder, label, *enabled);
+        return;
     }
     let dialog_window = matches!(
         dialog,
@@ -678,7 +668,7 @@ fn modal(
             }
         }
         Modal::Confirm(label, _) | Modal::Input(label, _) => {
-            let Some(card) = mount else {
+            let Some(card) = layout.dialog.as_ref() else {
                 ui.scene.error = Some(anyhow::anyhow!("missing dialog attachment"));
                 return;
             };
@@ -1276,11 +1266,10 @@ impl App {
         let leaving_route = self.leaving_dialog.as_ref().map(Screen::projection);
         let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
+        let frame = chrome::frame(&route);
         let dormant = if !playing
             && !self.media.dormant_dismissed
-            && !matches!(route.name, "detail" | "player" | "login")
-            && settings["enablePlayQueue"] == true
-            && settings["restoreQueueOnLaunch"] == true
+            && frame.resume
             && self.playback_policy.mini
         {
             self.queue.dormant_item()
@@ -1375,16 +1364,12 @@ impl App {
             route.params["playerUi"] = data;
         }
         let (mut top, bottom) = chrome::metrics(w, h, &route, &settings);
-        if !(full
-            || matches!(route.name, "detail" | "player")
-            || (route.name == "live" && !route.params["roomId"].is_null()))
-        {
+        if !full && frame.inset {
             top += st
         }
         let mini = (playing || dormant.is_some())
             && !in_stage
-            && !matches!(route.name, "login" | "detail" | "player")
-            && route.params["roomId"].is_null()
+            && frame.mini
             && self.playback_policy.mini
             && !full;
         let primary = chrome::primary(&route);
@@ -1396,18 +1381,23 @@ impl App {
         let reserve = if primary && dock.phone { 92. } else { 0. };
         let mini_h = if mini { 84. } else { 0. };
         let prompt = self.modal.as_ref().or(self.popup.closing());
-        let dialog=match prompt{
-            Some(Modal::Confirm(..))=>Some(false),
-            Some(Modal::Input(_,Action::Run("watch.send",_))) if self.discussion.composer.is_some()||self.discussion.closing.is_some()=>None,
-            Some(Modal::Input(_,Action::Run("live.sendDanmaku"|"danmaku.send",_))) if w<=chrome::NARROW||self.coarse=>None,
-            Some(Modal::Input(..))=>Some(true),
-            _=>None,
-        }.map(|edit|{
-            let frame=crate::components::available(Rect::new(sl,st,(w-sr).max(sl+1.),h),sb,self.keyboard.height);
-            json!({"edit":edit,"closing":self.modal.is_none(),"left":frame.left,"top":frame.top,"right":frame.right,"bottom":frame.bottom})
+        let prompt = match prompt {
+            Some(Modal::Confirm(..)) => Some((false,"")),
+            Some(Modal::Input(_,action)) => Some((true, match action {
+                Action::Run(method, _) => *method,
+                _ => "",
+            })),
+            _ => None,
+        }.map(|(edit,method)|{
+            let bounds=crate::components::available(Rect::new(sl,st,(w-sr).max(sl+1.),h),sb,self.keyboard.height);
+            json!({"edit":edit, "method":method,
+              "hasInput":!self.editor.text.trim().is_empty(),
+              "composer":self.discussion.composer.is_some()||self.discussion.closing.is_some(),
+              "closing":self.modal.is_none(),"left":bounds.left,"top":bounds.top,"right":bounds.right,"bottom":bounds.bottom})
         });
         let mut state = json!({
-            "dialog":dialog,
+            "prompt":prompt,
+            "retainingBanner":self.scene.session_banner_visible(),
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
             "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
@@ -1997,7 +1987,7 @@ impl App {
                 None
             };
             if !full && !flat {
-                chrome::render_session(&mut ui);
+                chrome::bind_session(&mut ui, layout.banner);
             }
             ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
             let split = self
@@ -2213,7 +2203,7 @@ impl App {
                     ui.editing = editor.active && matches!(self.modal, Some(Modal::Input(..)));
                     ui.scene.show_field = self.platform.uses_native_editor()
                         && matches!(self.modal, Some(Modal::Input(..)));
-                    modal(&mut ui, dialog, &mut self.popup, layout.dialog.as_ref())
+                    modal(&mut ui, dialog, &mut self.popup, &layout)
                 }
             }
             if self.modal.is_some()

@@ -540,3 +540,27 @@ test('clear before the first storage completion suppresses restore', () => {
   ).toEqual([]);
   expect(q.event({ type: 'save', id: loaded.save!.id }).effects?.store).toEqual([{ op: 'clear' }]);
 });
+
+test('pending restoration changes cannot publish a launch card or persist a queue on shutdown', () => {
+  const q = fixture();
+  q.enqueue([row(1)]);
+  expect(q.action('restore', { enabled: true }).view).toMatchObject({
+    restore: true,
+    dormant: null,
+  });
+  expect(q.run({ type: 'flush', position: 0 }).effects.store).toEqual([]);
+  expect(q.settingsReply(null, 'update').view).toMatchObject({ restore: false, dormant: null });
+  q.action('restore', { enabled: true });
+  expect(
+    q.settingsReply({ enablePlayQueue: true, restoreQueueOnLaunch: true }, 'update').view.dormant,
+  ).toBe(0);
+  expect(q.action('restore', { enabled: false }).view).toMatchObject({
+    restore: false,
+    dormant: 0,
+  });
+  expect(q.settingsReply(null, 'update').view).toMatchObject({ restore: true, dormant: 0 });
+  q.action('restore', { enabled: false });
+  expect(
+    q.settingsReply({ enablePlayQueue: true, restoreQueueOnLaunch: false }, 'update').view.dormant,
+  ).toBeNull();
+});

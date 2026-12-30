@@ -448,6 +448,9 @@ impl Scene {
         let search_body_alpha = engine.create_slot(1.);
         let mut script = Script::new_at(clock_origin)?;
         script.bind_content_motion(search_body_shift, search_body_alpha);
+        let session_alpha = engine.create_slot(0.);
+        let session_shift = engine.create_slot(sk::Matrix::translate((0., -8.)));
+        script.bind_banner_motion(session_shift, session_alpha);
         Ok(Self {
             viewport,
             tab_line: crate::tabs::RouteLine::new(engine),
@@ -484,8 +487,8 @@ impl Scene {
             notice_alpha: engine.create_slot(0.),
             notice_shift: engine.create_slot(sk::Matrix::translate((0., 8.))),
             notice_motion: ScalarMotion::at(0.),
-            session_alpha: engine.create_slot(0.),
-            session_shift: engine.create_slot(sk::Matrix::translate((0., -8.))),
+            session_alpha,
+            session_shift,
             session_motion: ScalarMotion::at(0.),
             focus_rect: engine.create_slot([0.; 4]),
             focus_color: engine.create_slot([0.; 4]),

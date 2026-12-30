@@ -96,3 +96,9 @@
 - [收藏实例](../app/pages/Favorites/model.ts)按页面维护搜索和排序，computed 与当前实例的投影直接驱动控件。订阅栏、日历和列表由 [subscriptions](../app/pages/Favorites/subscriptions.ts) 选择。实际载入的收藏夹标识同时用于后续查询、展示和写入回执，原生把行命中与原始位置绑定，非法行不改变同级索引。见 missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries、favorite_receipt_preserves_invalid_siblings_and_rejects_different_folders。
 - [Relations](../app/stores/writes/relations.ts) 记录每次写操作实际改动的单元格。写入、账号、媒体和行身份限制适用范围，每次至多处理 64 个目标。失败只恢复值仍等于本次预写结果的字段，区分无字段、空值和字符串表示的大整数。原生保留与页面资源相连的行，按标识投影和应用差异。
 - 播放布局接收独立的封面资源。详情和抽屉共用 [selection](../app/features/episodes/selection.ts)，保留仅有分 P 与队列时的折叠差异。[queuePanel](../app/features/playback/queuePanel.ts) 生成排序、清空、倒计时、加载反馈、循环与书签操作的可见条件。QueueController 持有播放会话和队列，Rust 绑定当前行和书签标识、采样位置及命中几何。见 drawer.test.ts 及真实引擎用例 drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session。
+
+### 常驻导航与临时提示
+
+[Chrome](../app/layouts/Chrome.ts) 持有四项导航及页面相关的顶栏、安全区、小窗和队列预览规则。构建时按地址生成不可变的布局数据供宿主的触摸、惯性滚动和转场采样共用。评论编辑器、直播和点播弹幕输入、普通输入及确认框共用一次布局选择。输入法文本、原生编辑连接和光标几何留在宿主。队列恢复的开关可预览，休眠卡片、载入和退出时的写入只读已确认策略。
+
+[Session](../app/stores/session/index.ts) 用账号代次及拒绝修订号派生过期状态。[SessionBanner](../app/layouts/SessionBanner.ts) 只在壳层更新阶段接收投影，使用 Show、LimNode 和 LimText 组织提示及两个按钮。新修订替换旧的两个命中。关闭和切账号立即撤销绑定，退场只保留显示。宿主继续采样原有位移与透明度槽。回归见 `session_banner_keeps_its_nodes_and_expires_both_hits_on_dismiss_or_account_change`、`dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press`、`Chrome.test.ts` 和 `session.test.ts`。

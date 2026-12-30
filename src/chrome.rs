@@ -16,7 +16,22 @@ mod navigation;
 pub(crate) use navigation::NavigationBar;
 
 pub(crate) const NARROW: f32 = 750.;
-pub(crate) const TABS: [&str; 4] = ["home", "following", "messages", "me"];
+pub(crate) use crate::bindings::routes::TABS;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Frame {
+    pub bar: bool,
+    pub inset: bool,
+    pub mini: bool,
+    pub resume: bool,
+}
+
+pub(crate) fn frame(route: &Route) -> Frame {
+    crate::bindings::routes::FRAMES
+        .iter()
+        .find(|(id, _)| *id == route.name)
+        .map(|(_, pair)| pair[usize::from(!route.params["roomId"].is_null())])
+        .unwrap_or_default()
+}
 pub(crate) fn primary(route: &Route) -> bool {
     TABS.contains(&route.name)
 }
@@ -33,12 +48,10 @@ fn inset(settings: &Value, key: &str) -> f32 {
     settings[key].as_f64().unwrap_or(0.).max(0.) as f32
 }
 pub fn metrics(_: f32, _: f32, route: &Route, settings: &Value) -> (f32, f32) {
-    let stage = matches!(route.name, "player" | "detail" | "dynamic" | "comments")
-        || route.name == "live" && !route.params["roomId"].is_null();
-    if settings["immersive"] == true || stage || primary(route) || route.name == "search" {
-        (0., 0.)
-    } else {
+    if settings["immersive"] != true && frame(route).bar {
         (52., 0.)
+    } else {
+        (0., 0.)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -336,42 +349,19 @@ pub(crate) fn fixed_header(ui: &mut Ui<'_>, content_x: f32, plan: &crate::bindin
     }
 }
 
-pub fn render_session(ui: &mut Ui<'_>) {
-    let top = inset(ui.settings, "safeAreaInsetTop");
-    let expired = primary(ui.route) && ui.settings["sessionExpired"] == true;
-    ui.scene.sync_session_banner(expired);
-    if primary(ui.route) && (expired || ui.scene.session_banner_visible()) {
-        crate::controls::layer(
-            ui,
-            Some(ui.scene.session_shift),
-            Some(ui.scene.session_alpha),
-            expired,
-            |ui| {
-                let w = (ui.w - 32.).clamp(1., 400.);
-                let x = (ui.w - w) * 0.5;
-                ui.rect(x, top + 8., w, 48., 24., ui.p.surface);
-                ui.text(
-                    "登录已过期，点此重新登录",
-                    x + 16.,
-                    top + 21.,
-                    w - 64.,
-                    14.,
-                    false,
-                    ui.p.ink,
-                    1,
-                );
-                ui.hit(x, top + 8., w - 48., 48., Action::Go(Route::root("login")));
-                ui.icon("close", x + w - 32., top + 24., 16., ui.p.muted);
-                ui.hit(
-                    x + w - 48.,
-                    top + 8.,
-                    48.,
-                    48.,
-                    Action::Run("ui.dismissSessionExpired", Value::Null),
-                );
-            },
-        );
-    }
+pub(crate) fn bind_session(ui: &mut Ui<'_>, banner: Option<[lim_ui_core::NodeId; 2]>) {
+    ui.scene.sync_session_banner(banner.is_some());
+    let Some([login, dismiss]) = banner else {
+        return;
+    };
+    ui.scene.order.extend([login, dismiss]);
+    ui.scene
+        .actions
+        .insert(login, Action::Go(Route::root("login")));
+    ui.scene.actions.insert(
+        dismiss,
+        Action::Run("ui.dismissSessionExpired", Value::Null),
+    );
 }
 
 fn returning_search(ui: &mut Ui<'_>, b: Rect, light: bool) {

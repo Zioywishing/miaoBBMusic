@@ -1,8 +1,11 @@
+import { destinationIndex, isPrimary, type Prompt } from './Chrome';
 import type { PageInput } from '../contracts/sections';
 import { batch, computed, signal } from '@lim/signals-runtime';
 
 export interface ShellState extends PageInput {
   toast?: string;
+  retainingBanner?: boolean;
+  prompt?: Prompt | null;
   dialog?: import('../components/Dialog').DialogBounds;
 
   /** The host can composite the two static pages at device resolution. */
@@ -28,7 +31,7 @@ function resolvePage({ route, params }: ShellState): Page {
   const tab = params?.tab;
   switch (route) {
     case 'home':
-      return { view: route, key: route, order: 0, wide: true };
+      return { view: route, key: route, order: destinationIndex('home'), wide: true };
     case 'search':
       return {
         view: route,
@@ -69,7 +72,7 @@ function resolvePage({ route, params }: ShellState): Page {
       return { view: 'library', key: route, depth: 1, wide: true };
     case 'me':
     case 'messages':
-      return { view: 'library', key: route, order: route === 'me' ? 3 : 2, wide: false };
+      return { view: 'library', key: route, order: destinationIndex(route), wide: false };
     case 'downloads':
       return { view: 'library', key: route, depth: 1, wide: false };
     case 'settings':
@@ -156,7 +159,7 @@ function pageOrigin(before: ShellState, from: Page, to: Page): Origin {
 // belongs to the content, so covers can pass underneath the glass.
 function pageFrame(s: ShellState, page: Page) {
   const { w, h, fullscreen, route } = s;
-  const primary = ['home', 'following', 'messages', 'me'].includes(route);
+  const primary = isPrimary(route);
   const flush = fullscreen || page.view === 'watch' || page.sticky;
   const edge = flush ? 0 : w <= 750 ? 16 : w < 1280 ? 24 : 32;
   const rail = primary && w > 750 && !fullscreen ? 60 + edge : 0;

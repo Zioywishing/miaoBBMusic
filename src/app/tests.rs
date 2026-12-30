@@ -5524,3 +5524,65 @@ fn empty_player_address_exposes_retry_after_feed_completion_and_after_retry() {
         }
     }
 }
+
+#[test]
+fn session_banner_keeps_its_nodes_and_expires_both_hits_on_dismiss_or_account_change() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    let account = |id: u64| json!({"status":"authenticated","user":{"id":id}});
+    let prefs = b.app.settings.clone();
+    b.app
+        .observe_session(&mut b.engine, "page", account(501), &prefs, &Value::Null)
+        .unwrap();
+    let reject = |b: &mut Bench, revision: u64| {
+        b.app.receive_rejection(false, Some(revision));
+        assert_eq!(b.app.settings["sessionExpired"], true);
+        b.draw();
+    };
+    let dismiss = |b: &Bench| {
+        b.app.scene.actions.iter().find_map(|(&id, a)| {
+            matches!(a, Action::Run("ui.dismissSessionExpired", _)).then_some(id)
+        })
+    };
+    reject(&mut b, 1);
+    let x = dismiss(&b).unwrap();
+    let login = b
+        .app
+        .scene
+        .actions
+        .iter()
+        .find_map(|(&id, a)| matches!(a,Action::Go(r) if r.name=="login").then_some(id))
+        .unwrap();
+    let target = b.app.scene.target(&mut b.engine, login).unwrap();
+    b.app.notify("操作完成");
+    b.app.invalidate();
+    b.draw();
+    assert_eq!(dismiss(&b), Some(x));
+    assert!(b.app.scene.bound(&target).is_some());
+    let bounds = b.app.scene.bounds(&mut b.engine, x).unwrap();
+    assert!((bounds.width() - 48.).abs() < 0.01);
+    let pos = bounds.center();
+    b.tap(pos.x, pos.y);
+    b.draw();
+    assert_eq!(dismiss(&b), None);
+    assert!(b.app.scene.bound(&target).is_none());
+    assert!(!b.engine.contains_node(x));
+    assert!(!b.engine.contains_node(login));
+    reject(&mut b, 2);
+    let fresh = dismiss(&b).unwrap();
+    assert_ne!(x, fresh);
+    let replaced = b.app.scene.target(&mut b.engine, fresh).unwrap();
+    reject(&mut b, 3);
+    let current = dismiss(&b).unwrap();
+    assert_ne!(current, fresh);
+    assert!(b.app.scene.bound(&replaced).is_none());
+    assert!(!b.engine.contains_node(fresh));
+    b.app
+        .observe_session(&mut b.engine, "page", account(502), &prefs, &Value::Null)
+        .unwrap();
+    b.draw();
+    assert_eq!(dismiss(&b), None);
+    assert!(!b.engine.contains_node(current));
+}

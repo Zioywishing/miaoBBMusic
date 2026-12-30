@@ -1,3 +1,5 @@
+import { SessionBanner, type BannerMotion } from './layouts/SessionBanner';
+import { placePrompt } from './layouts/Chrome';
 import { pagination } from './composables/pagination';
 import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
@@ -202,9 +204,16 @@ function Toast(ui: Shell) {
   return { node, readLayout, applyLayout };
 }
 
-function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
+function mount(
+  viewport: number,
+  root: NodeHandle,
+  initial: ShellState,
+  touch: boolean,
+  slots?: BannerMotion | null,
+) {
   const ui = createShell(initial, touch);
   const toast = Toast(ui);
+  const banner = SessionBanner(ui, slots);
   let dialog!: ReturnType<typeof Dialog>;
   let content: NodeHandle;
   const layers = nativeLayers();
@@ -313,6 +322,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       pageLayer(true),
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
+      banner.node,
       Activity(ui),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
       dialog.node,
@@ -330,7 +340,15 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   function update(state: ShellState, now: number) {
     // Only publish a new dialog identity in the engine owner phase. Command
     // delivery has no native engine lease and must never trigger a mount.
-    if (state.dialog) state.dialog.presentation = selectors.dialogPresentation();
+    const placement = placePrompt(
+      state.prompt,
+      state.w,
+      state.coarse === true,
+      selectors.dialogPresentation(),
+    );
+    if (placement.dialog) state.dialog = placement.dialog;
+    else delete state.dialog;
+    banner.present(state, selectors.expiration());
     ui.update(state, now);
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
@@ -357,6 +375,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       chrome: layers.get('chrome'),
       overlay: layers.get('overlay'),
       dialog: dialog.current(),
+      editor: placement.editor,
+      banner: banner.bindings(),
       rect,
       dark: ui.dark(),
       view: ui.view(),
@@ -450,12 +470,19 @@ export const bridge = {
   discovery: discoveryEvent,
   feed: feedPlan,
   startup: startupEvent,
-  update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
+  update(
+    viewport: number,
+    root: NodeHandle,
+    state: ShellState,
+    now: number,
+    touch: boolean,
+    slots?: BannerMotion | null,
+  ) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');
     if (!app || app.viewportChanged(state))
       engine().setViewportSize(viewport, { width: state.w, height: state.h }, state.dpr);
-    app ??= mount(viewport, root, state, touch);
+    app ??= mount(viewport, root, state, touch, slots);
     return app.update(state, now);
   },
   unmount() {
