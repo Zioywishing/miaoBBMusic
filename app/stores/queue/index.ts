@@ -1,3 +1,4 @@
+import { computed, signal } from '@lim/signals-runtime';
 import {
   Context,
   Invalid,
@@ -83,6 +84,14 @@ function label(s: string) {
 // One instance per application VM. Only semantic inputs enter here. The native
 // side samples the decoder clock and applies row deltas to its rendering cache.
 export class QueueController {
+  // Keep long lists and the progress ledger private. Detail and the drawer can
+  // observe policy and cursor changes without copying or walking either list.
+  private readonly summary = signal<
+    | Readonly<{ enabled: boolean; mode: Mode; auto: boolean; items: number; index: string }>
+    | undefined
+  >(undefined);
+  readonly presentation = computed(() => this.summary());
+
   private list = new List();
   private context: Context | null = null;
   private chapters: Chapter[] = [];
@@ -671,6 +680,9 @@ export class QueueController {
     if (changes.length || state !== this.previousQueue || this.out.play) {
       this.revision++;
       this.previousQueue = state;
+      this.summary(
+        Object.freeze({ enabled, mode, auto, items: items.length, index: String(current ?? -1) }),
+      );
     }
     const controller = {
       queue: { ...queue, revision: this.revision.toString() },
@@ -708,5 +720,5 @@ export class QueueController {
 }
 export function createQueueEvent(settings: Settings) {
   const queue = new QueueController(settings);
-  return (input: Input) => queue.event(input);
+  return Object.assign((input: Input) => queue.event(input), { presentation: queue.presentation });
 }

@@ -54,7 +54,7 @@ impl Picker {
             let batch: Vec<_> = rows.by_ref().take(BATCH).collect();
             let plan: Value = decide(
                 vm,
-                json!({"op":"draft","p":input,"rows":batch,"pending":pending,"loading":loading}),
+                json!({"op":"draft","p":input,"rows":batch,"pending":pending,"loading":loading,"final":rows.peek().is_none()}),
             )?;
             for choice in list(&plan["choices"]) {
                 let action = if choice["patch"].is_object() {

@@ -1,4 +1,21 @@
+import { signal, computed, batch } from '@lim/signals-runtime';
 import { counts, type Capabilities, type Counts, type ReadTask } from '../services/reads';
+
+export const channels = [
+  { id: 'reply', label: '回复我的', empty: '暂无回复消息' },
+  { id: 'at', label: '@我的', empty: '暂无 @ 我的消息' },
+  { id: 'like', label: '收到的赞', empty: '暂无收到的赞' },
+  { id: 'system', label: '系统通知', empty: '暂无系统通知' },
+] as const;
+export function channel(value: unknown) {
+  return channels.find((c) => c.id === value) ?? channels[0];
+}
+export function mailbox(value: unknown) {
+  return {
+    active: channel(value).id,
+    tabs: channels.map(({ id, label }) => ({ id, label: id === 'at' ? '@ 我的' : label })),
+  };
+}
 
 export type InboxEvent =
   | { type: 'reset' }
@@ -36,8 +53,9 @@ function validCursor(value: unknown): value is string {
 // started while the page was loading cannot overwrite a newer first page.
 export class Inbox {
   private epoch = 0;
-  private pending = false;
-  private values: Counts | null = null;
+  private readonly receiving = signal(false);
+  private readonly unread = signal<Counts | null>(null);
+  readonly counts = computed<Readonly<Counts> | null>(() => this.unread());
   private watch: number | null = null;
   private poll: ReadTask<Counts> | undefined;
   constructor(
@@ -46,7 +64,7 @@ export class Inbox {
   ) {}
   private emit(error?: string) {
     this.publish(
-      { epoch: this.epoch, counts: this.values, pending: this.pending, watch: this.watch },
+      { epoch: this.epoch, counts: this.unread(), pending: this.receiving(), watch: this.watch },
       error,
     );
   }
@@ -59,10 +77,10 @@ export class Inbox {
       if (this.poll !== request || this.epoch !== epoch) return;
       this.poll = undefined;
       if (receipt) {
-        this.pending = false;
+        this.receiving(false);
         this.epoch++;
       }
-      if (values) this.values = values;
+      if (values) this.unread(values);
       this.emit(!values && receipt ? '未能同步未读数量' : undefined);
     };
     void request.result.then(
@@ -71,40 +89,43 @@ export class Inbox {
     );
   }
   input(event: InboxEvent) {
+    batch(() => this.apply(event));
+  }
+  private apply(event: InboxEvent) {
     switch (event.type) {
       case 'reset':
         this.poll?.cancel();
         this.poll = undefined;
         this.epoch++;
-        this.pending = false;
-        this.values = null;
+        this.receiving(false);
+        this.unread(null);
         this.watch = null;
         this.emit();
         return;
       case 'poll':
-        if (!this.pending) this.read(false);
+        if (!this.receiving()) this.read(false);
         return;
       case 'loaded':
         if (!event.owner) return;
-        if (!this.pending && event.epoch === this.epoch && counts(event.unread)) {
+        if (!this.receiving() && event.epoch === this.epoch && counts(event.unread)) {
           this.poll?.cancel();
           this.poll = undefined;
           this.epoch++;
-          this.values = event.unread;
+          this.unread(event.unread);
         }
         this.watch =
-          event.firstSystem && !this.pending && this.values?.system !== 0 ? event.page : null;
+          event.firstSystem && !this.receiving() && this.unread()?.system !== 0 ? event.page : null;
         this.emit();
         return;
       case 'visible': {
         if (event.page !== this.watch) return;
         this.watch = null;
-        if (!event.owner || this.values?.system === 0) {
+        if (!event.owner || this.unread()?.system === 0) {
           this.emit();
           return;
         }
         if (!validCursor(event.cursor)) {
-          this.emit(this.values?.system ? '系统通知未完整加载' : undefined);
+          this.emit(this.unread()?.system ? '系统通知未完整加载' : undefined);
           return;
         }
         if (!event.hasItems) {
@@ -114,7 +135,7 @@ export class Inbox {
         const epoch = ++this.epoch;
         this.poll?.cancel();
         this.poll = undefined;
-        this.pending = true;
+        this.receiving(true);
         this.emit();
         void this.api.readSystem(event.cursor, event.user).then(
           () => {
@@ -122,7 +143,7 @@ export class Inbox {
           },
           () => {
             if (this.epoch !== epoch) return;
-            this.pending = false;
+            this.receiving(false);
             this.epoch++;
             this.emit('系统通知已读同步失败');
           },

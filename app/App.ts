@@ -374,7 +374,12 @@ export const bridge = {
   present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchInput }) {
     if (!app) throw new Error('Missing application mount');
     const { video, ...address } = input;
-    const model = selectors.presentation();
+    const model = video && selectors.presentation();
+    const summary = video && selectors.queue();
+    const search = address.snapshot?.search;
+    if (search && address.route === 'search') {
+      search.suggest = search.suggest && selectors.suggestVisible(Number(address.generation));
+    }
     const media =
       video &&
       watchEvent({
@@ -385,6 +390,7 @@ export const bridge = {
         summaryClosed: model?.summaryClosed ?? video.summaryClosed,
         queue: {
           ...video.queue,
+          ...summary,
           selected: model?.queue ?? video.queue.selected,
           editing: model?.editing ?? video.queue.editing,
         },
@@ -399,6 +405,10 @@ export const bridge = {
     const page = app.present({
       ...address,
       reading,
+      inbox:
+        address.route === 'messages'
+          ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
+          : undefined,
       searchOpen: selectors.searchOpen(),
       preferenceValues: address.route === 'settings' ? selectors.preferenceValues() : undefined,
     });

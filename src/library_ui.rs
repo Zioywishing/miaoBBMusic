@@ -4209,30 +4209,19 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     y + body_h
 }
 
-const MESSAGE_TABS: [(&str, &str, &str); 4] = [
-    ("reply", "回复我的", "暂无回复消息"),
-    ("at", "@我的", "暂无 @ 我的消息"),
-    ("like", "收到的赞", "暂无收到的赞"),
-    ("system", "系统通知", "暂无系统通知"),
-];
-
-fn message_tabs(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
-    let controls = groups(page).next().unwrap_or_default();
-    let font = if b.w < 325. { 13. } else { 15. };
-    let entries: Vec<_> = MESSAGE_TABS
-        .iter()
-        .enumerate()
-        .map(|(i, &(key, label, _))| {
-            let selected = i == active;
-            let action = controls.get(i).map_or_else(
-                || Action::Replace(Route::new("messages", json!({"tab": key}))),
-                |btn| btn.action.clone(),
-            );
-            crate::tabs::Entry::new(label, selected, action)
-                .with_dot(!selected && n(&page.extra["unread"][key]) > 0)
-        })
-        .collect();
-    crate::tabs::text_tabs(ui, "messages", b.x, b.y, b.w, &entries, font)
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Mailbox {
+    tabs: Vec<MessageTab>,
+    empty: String,
+    system: bool,
+    notice: Option<String>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct MessageTab {
+    id: String,
+    label: String,
+    dot: bool,
+    active: bool,
 }
 
 fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
@@ -4247,8 +4236,6 @@ fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
         _ => time.format("%Y-%m-%d").to_string(),
     }
 }
-
-const MESSAGE_NOTICE: &str = "暂不支持站内查看该类型内容的原评论，可点击头像查看对方空间";
 
 fn dynamic_message_id(target: &Value) -> &str {
     let explicit = s(&target["dynamicId"]);
@@ -4600,22 +4587,28 @@ impl<'a> Message<'a> {
     }
 }
 
-pub fn messages_header(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+pub(crate) fn messages_header(ui: &mut Ui<'_>, view: &Mailbox, x: f32, y: f32, w: f32) -> f32 {
     let b = Strip { x, y, w }.limit(976.);
-    let active = MESSAGE_TABS
+    let font = if b.w < 325. { 13. } else { 15. };
+    let entries: Vec<_> = view
+        .tabs
         .iter()
-        .position(|(key, _, _)| ui.route.params["tab"] == *key)
-        .unwrap_or(0);
-    message_tabs(ui, b, page, active)
+        .map(|tab| {
+            let target = Action::Replace(Route::new("messages", json!({"tab":tab.id})));
+            crate::tabs::Entry::new(&tab.label, tab.active, target).with_dot(tab.dot)
+        })
+        .collect();
+    crate::tabs::text_tabs(ui, "messages", b.x, b.y, b.w, &entries, font)
 }
-
-pub fn messages_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let b = Strip { x, y, w }.limit(976.);
-    let active = MESSAGE_TABS
-        .iter()
-        .position(|(key, _, _)| ui.route.params["tab"] == *key)
-        .unwrap_or(0);
-    messages_body(ui, b, page, active) + 16.
+pub(crate) fn messages_content(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    view: &Mailbox,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    messages_body(ui, Strip { x, y, w }.limit(976.), page, view) + 16.
 }
 
 fn message_gate(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
@@ -4652,11 +4645,11 @@ fn message_gate(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     h
 }
 
-fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
+fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &Mailbox) -> f32 {
     let mut top = 0.;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "messages", |ui| {
-        if ui.route.params["messageNotice"] == "unsupported" {
+        if let Some(message) = view.notice.as_deref() {
             let box_ = b.down(top);
             let copy = box_.at(
                 dp(13.8) + 15. + dp(7.2),
@@ -4665,7 +4658,7 @@ fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
             );
             let text = paragraph(
                 ui,
-                MESSAGE_NOTICE,
+                message,
                 copy.w,
                 13.,
                 1.45,
@@ -4704,7 +4697,7 @@ fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
                 });
                 let avatar = if mobile { 40. } else { 44. };
                 let gap = dp(if mobile { 11.2 } else { 12.8 });
-                let system = active == 3;
+                let system = view.system;
                 let left = if system { 0. } else { avatar + gap };
                 let row_h = pad * 2. + 64.;
                 let mut at = list_box.inset(1., 1.);
@@ -4732,7 +4725,7 @@ fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
                 body_h = 2. + 5. * row_h + 4.;
                 return;
             }
-            list_box.label(ui, MESSAGE_TABS[active].2, 224., 13.76, false, ui.p.muted);
+            list_box.label(ui, &view.empty, 224., 13.76, false, ui.p.muted);
             body_h = 224.;
             return;
         }
@@ -5626,7 +5619,10 @@ mod tests {
         loading: bool,
     ) -> Picker {
         PICKER_VM
-            .with(|vm| Picker::read(vm, params, std::iter::once(button), pending, loading).unwrap())
+            .with(|vm|{
+                vm.navigation::<Value>(&json!({"op":"lifecycle","step":"select","route":{"name":"favorites","params":params}})).unwrap();
+                Picker::read(vm, params, std::iter::once(button), pending, loading).unwrap()
+            })
     }
 
     fn picker_tab(params: &Value, tab: &str) -> Action {
@@ -5953,6 +5949,12 @@ mod tests {
             cursor: 0,
         };
         use crate::bindings::view::{Composition, Row};
+        ui.scene
+            .script
+            .program()
+            .navigation::<Value>(&json!({"op":"lifecycle","step":"select",
+            "route":{"name":route.name,"params":route.params}}))
+            .unwrap();
         let plan: Composition = ui
             .scene
             .script
@@ -5968,9 +5970,9 @@ mod tests {
         for row in plan.rows {
             height += match row {
                 Row::Shelf(style) => shelf.draw(&mut ui, page, &style, 16., height, width),
-                Row::Inbox => {
-                    let dy = messages_header(&mut ui, page, 16., height, width) + plan.spacing;
-                    dy + messages_content(&mut ui, page, 16., height + dy, width)
+                Row::Inbox(view) => {
+                    let dy = messages_header(&mut ui, &view, 16., height, width) + plan.spacing;
+                    dy + messages_content(&mut ui, page, &view, 16., height + dy, width)
                 }
                 Row::Gap { height } => height,
                 Row::Blocks => page.blocks.iter().fold(0., |top, block| {

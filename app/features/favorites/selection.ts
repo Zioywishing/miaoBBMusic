@@ -1,3 +1,4 @@
+import { signal, computed } from '@lim/signals-runtime';
 import { type Fields, text, uint } from '../../utils/scalars';
 
 type Target = { id: string; checked: boolean };
@@ -60,38 +61,6 @@ export function confirmed(writes: readonly Target[], added: string[], removed: s
     del = new Set(removed);
   return writes.filter((t) => (t.checked ? add : del).has(t.id)).length;
 }
-export function draft(p: Fields, rows: readonly Fields[], pending: boolean, loading: boolean) {
-  const addNodeIds: string[] = [],
-    removeNodeIds: string[] = [],
-    addFolderIds: string[] = [],
-    delFolderIds: string[] = [];
-  const tabs: Record<string, unknown> = { pick: p.pick };
-  for (const [key, value] of Object.entries(p)) {
-    if (key === 'folderId' || key.startsWith('pick.local.') || key.startsWith('pick.cloud.'))
-      tabs[key] = value;
-    if (typeof value !== 'boolean') continue;
-    if (key.startsWith('pick.local.')) (value ? addNodeIds : removeNodeIds).push(key.slice(11));
-    if (key.startsWith('pick.cloud.')) (value ? addFolderIds : delFolderIds).push(key.slice(11));
-  }
-  const choices = rows.map((r) => {
-    if (!r) return { checked: false, patch: null };
-    const key = 'pick.' + r.scope + '.' + r.id;
-    const checked = typeof p[key] === 'boolean' ? p[key] : r.active;
-    return {
-      checked,
-      patch: !r.id || pending ? null : { [key]: checked === r.active ? !checked : null },
-    };
-  });
-  return {
-    tabs,
-    choices,
-    cancel: !pending,
-    submit:
-      pending || loading
-        ? null
-        : { videoId: p.pick, addNodeIds, removeNodeIds, addFolderIds, delFolderIds },
-  };
-}
 export function importPlan(
   page: number,
   more: boolean,
@@ -135,50 +104,90 @@ export function summary(receipts: readonly Receipt[]) {
   };
 }
 
-// The video, not the selected folder tab, bounds the lifetime of the draft.
-// No membership keys are emitted into route or navigation history.
+type Membership = ReadonlyMap<string, boolean>;
+type Changes = { local: Membership; cloud: Membership };
+const empty = (): Changes => ({ local: new Map(), cloud: new Map() });
+function ids(changes: Membership, checked: boolean) {
+  return Array.from(changes)
+    .filter(([, value]) => value === checked)
+    .map(([id]) => id);
+}
+function valid(scope: unknown, id: unknown): scope is keyof Changes {
+  return (
+    typeof id === 'string' &&
+    !!id &&
+    (scope === 'local' || (scope === 'cloud' && uint(id) > 0n && String(uint(id)) === id))
+  );
+}
+
+// Tabs share a video-scoped membership draft. Rendering a retiring surface
+// cannot reactivate its editor. Independent taps may share a generation.
 export class FavoriteDrafts {
   private owner = '';
   private epoch = 0;
-  private changes: Record<string, boolean> = {};
+  private readonly changes = signal<Changes>(empty());
+  private readonly delta = computed(() => {
+    const { local, cloud } = this.changes();
+    return {
+      addNodeIds: ids(local, true),
+      removeNodeIds: ids(local, false),
+      addFolderIds: ids(cloud, true),
+      delFolderIds: ids(cloud, false),
+    };
+  });
   enter(video: string) {
     if (this.owner !== video) {
       this.owner = video;
       this.epoch++;
-      this.changes = {};
+      this.changes(empty());
     }
   }
   reset() {
     this.enter('');
   }
-  view(video: string, rows: readonly Fields[], pending: boolean, loading: boolean) {
-    this.enter(video);
-    const plan = draft({ pick: video, ...this.changes }, rows, pending, loading);
-    return {
-      ...plan,
-      tabs: { pick: video },
-      choices: plan.choices.map(({ checked, patch }) => ({
+  view(
+    video: string,
+    rows: readonly (Fields | null)[],
+    pending: boolean,
+    loading: boolean,
+    final = true,
+  ) {
+    const attached = video !== '' && video === this.owner;
+    const changes = attached ? this.changes() : empty();
+    const choices = rows.map((row) => {
+      const id = text(row?.id),
+        scope = row?.scope;
+      if (!valid(scope, id)) return { checked: row?.active === true, patch: null };
+      const before = changes[scope].get(id) ?? null;
+      const checked = before ?? row?.active === true;
+      const next = checked === (row?.active === true) ? !checked : null;
+      return {
         checked,
-        patch: patch ? { favoriteEdit: { epoch: this.epoch, fields: patch } } : null,
-      })),
+        patch:
+          !attached || pending
+            ? null
+            : { favoriteEdit: { epoch: this.epoch, scope, id, before, next } },
+      };
+    });
+    return {
+      tabs: { pick: video },
+      choices,
+      cancel: !pending,
+      submit:
+        attached && final && !pending && !loading ? { videoId: video, ...this.delta() } : null,
     };
   }
   edit(video: string, edit: Fields) {
-    if (
-      !video ||
-      video !== this.owner ||
-      edit.epoch !== this.epoch ||
-      !edit.fields ||
-      typeof edit.fields !== 'object'
-    )
+    if (!video || video !== this.owner || edit.epoch !== this.epoch) return false;
+    const { scope, id, before, next } = edit;
+    if (typeof id !== 'string' || !valid(scope, id) || (next !== null && typeof next !== 'boolean'))
       return false;
-    const entries = Object.entries(edit.fields);
-    if (entries.length !== 1) return false;
-    const [key, value] = entries[0]!;
-    if (!/^pick\.(?:local|cloud)\..+/.test(key)) return false;
-    if (value === null) delete this.changes[key];
-    else if (typeof value === 'boolean') this.changes[key] = value;
-    else return false;
+    const old = this.changes();
+    if ((old[scope].get(id) ?? null) !== before || next === before) return false;
+    const updated = new Map(old[scope]);
+    if (next === null) updated.delete(id);
+    else updated.set(id, next);
+    this.changes({ ...old, [scope]: updated });
     return true;
   }
 }

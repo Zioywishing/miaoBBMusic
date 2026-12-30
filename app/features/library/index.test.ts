@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { createLibrary } from './library';
+import { createLibrary } from './index';
 import { FavoriteDrafts } from '../favorites/selection';
 const event = createLibrary(new FavoriteDrafts());
 import { activity, download, listSummary } from './activity';
-import { confirmed, draft, importPlan, selection, summary, validate } from '../favorites/selection';
+import { confirmed, importPlan, selection, summary, validate } from '../favorites/selection';
 import { daySelection, folderPolicy, local, request, resources } from './policy';
 
 const huge = '18446744073709551615';
@@ -92,13 +92,28 @@ describe('请求及权限', () => {
 });
 describe('收藏选择和导入', () => {
   test('草稿切换、撤销和提交', () => {
-    const p = { pick: 'BV', 'pick.local.root': true, ['pick.cloud.' + huge]: false };
-    const row = { scope: 'local', id: 'root', active: false };
-    const result = draft(p, [row], false, false);
-    expect(result.choices).toEqual([{ checked: true, patch: { 'pick.local.root': null } }]);
+    const draft = new FavoriteDrafts();
+    draft.enter('BV');
+    const rows = [
+      { scope: 'local', id: 'root', active: false },
+      { scope: 'cloud', id: huge, active: true },
+    ];
+    const edit = draft.view('BV', rows, false, false).choices.map((c) => c.patch!.favoriteEdit);
+    for (const e of edit) expect(draft.edit('BV', e)).toBe(true);
+    expect(draft.edit('BV', edit[0]!)).toBe(false);
+    const result = draft.view('BV', rows, false, false);
+    expect(result.choices[0]).toMatchObject({
+      checked: true,
+      patch: { favoriteEdit: { scope: 'local', id: 'root', next: null } },
+    });
     expect(result.submit).toMatchObject({ addNodeIds: ['root'], delFolderIds: [huge] });
-    expect(draft(result.tabs, [row], true, false)).toMatchObject({ cancel: false, submit: null });
-    expect(draft(p, [], false, true)).toMatchObject({ cancel: true, submit: null });
+    expect(draft.view('BV', rows, true, false)).toMatchObject({ cancel: false, submit: null });
+    expect(draft.view('BV', [], false, true)).toMatchObject({ cancel: true, submit: null });
+    expect(draft.view('BV', [], false, false, false).submit).toBeNull();
+    expect(draft.view('old', rows, false, false).choices[0]!.patch).toBeNull();
+    expect(draft.view('BV', [], false, false).submit).toEqual(result.submit);
+    expect(draft.edit('BV', result.choices[0]!.patch!.favoriteEdit)).toBe(true);
+    expect(draft.view('BV', rows, false, false).choices[0]!.checked).toBe(false);
   });
   test('提交前合并同义 ID 和校验两端冲突', () => {
     const base = { videoId: 'BV', addNodeIds: ['x', 'x'], removeNodeIds: ['a'] };

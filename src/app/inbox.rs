@@ -124,6 +124,7 @@ impl App {
             return;
         }
         self.inbox.counts = counts;
+        self.scene.composition.invalidate();
         for screen in std::iter::once(&mut self.screen).chain(self.retained_pages.values_mut()) {
             if screen.route.name == "messages" && !screen.stale {
                 screen.edit().extra["unread"] = self.inbox.counts.clone();

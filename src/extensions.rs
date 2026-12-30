@@ -59,6 +59,43 @@ struct Session {
     last_input: Option<(Value, f32, f32)>,
     frame: Option<Frame>,
 }
+#[derive(serde::Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum CatalogPart {
+    Preview {
+        label: String,
+        cancel: String,
+        deferred: Option<String>,
+        defer: Option<String>,
+    },
+    Import {
+        label: String,
+        hint: String,
+        disabled: bool,
+    },
+    Heading {
+        label: String,
+    },
+    Failure,
+    Skeleton,
+    Empty {
+        label: String,
+    },
+    Installed,
+}
+impl CatalogPart {
+    pub fn slot(&self) -> &'static str {
+        match self {
+            Self::Preview { .. } => "packages.preview",
+            Self::Import { .. } => "packages.import",
+            Self::Heading { .. } => "packages.heading",
+            Self::Failure => "packages.failure",
+            Self::Skeleton => "packages.skeleton",
+            Self::Empty { .. } => "packages.empty",
+            Self::Installed => "packages.installed",
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Extensions {
     pub(crate) state: Value,
@@ -215,24 +252,32 @@ impl Extensions {
         });
         true
     }
-    /// Returns the same extent during the bottom sheet's measurement and paint passes.
-    pub fn catalog(
+    pub fn catalog_facts(&self, attached: bool) -> Value {
+        json!({"mbx":self.state["mbx"]==true,"busy":self.state["loading"]==true,
+               "scanning":self.state.is_null()||self.state["loading"]==true||!self.state["items"].is_array(),
+               "empty":self.items().is_empty(),"failed":!s(&self.state["error"]).is_empty(),
+               "preview":self.state["preview"].is_object(),"replacing":self.view["preview"]["replace"]==true,
+               "deferred":self.deferred,"attached":attached})
+    }
+    pub fn package_widget(
         &self,
         ui: &mut Ui<'_>,
+        view: &CatalogPart,
         x: f32,
         y: f32,
         w: f32,
         drawer: bool,
-        attached: bool,
     ) -> f32 {
         let mut cy = y;
-        let mbx = self.state["mbx"] == true;
-        if mbx && !drawer {
-            let busy = self.state["loading"] == true;
-            let preview = &self.state["preview"];
-            if preview.is_object() {
+        match view {
+            CatalogPart::Preview {
+                label,
+                cancel,
+                deferred,
+                defer,
+            } => {
+                let preview = &self.state["preview"];
                 let plan = &self.view["preview"];
-                let replace = plan["replace"] == true;
                 let bytes = preview["sizeBytes"].as_u64().unwrap_or(0);
                 let size = if bytes < 1024 {
                     format!("{bytes} B")
@@ -287,64 +332,36 @@ impl Extensions {
                     }
                 };
                 let next = confirm("extension.install");
-                pill(
-                    ui,
-                    x,
-                    cy,
-                    110.,
-                    if replace {
-                        "确认更新"
-                    } else {
-                        "确认安装"
-                    },
-                    next,
-                    true,
-                );
+                pill(ui, x, cy, 110., label, next, true);
                 pill(
                     ui,
                     x + 120.,
                     cy,
                     88.,
-                    "取消",
+                    cancel,
                     Action::Run("extension.discard", target(preview)),
                     false,
                 );
                 cy += 55.;
-                if self.deferred {
-                    cy += ui.text(
-                        "本次播放结束或切换曲目时更新。退出应用将取消预约。",
-                        x + 3.,
-                        cy,
-                        w - 6.,
-                        13.,
-                        false,
-                        ui.p.muted,
-                        3,
-                    ) + 12.;
-                } else if replace && attached {
-                    pill(
-                        ui,
-                        x,
-                        cy,
-                        w,
-                        "本次播放结束后更新",
-                        confirm("extension.defer"),
-                        false,
-                    );
+                if let Some(text) = deferred {
+                    cy += ui.text(text, x + 3., cy, w - 6., 13., false, ui.p.muted, 3) + 12.;
+                } else if let Some(link) = defer {
+                    pill(ui, x, cy, w, link, confirm("extension.defer"), false);
                     cy += 52.;
                 }
-            } else {
+            }
+            CatalogPart::Import {
+                label,
+                hint,
+                disabled,
+            } => {
                 pill(
                     ui,
                     x,
                     cy,
                     112.,
-                    if busy {
-                        "正在读取…"
-                    } else {
-                        "导入 .mbx"
-                    },
-                    if busy {
+                    label,
+                    if *disabled {
                         Action::None
                     } else {
                         Action::Run("extension.import", Value::Null)
@@ -352,98 +369,89 @@ impl Extensions {
                     true,
                 );
                 cy += 51.;
-                cy += ui.text(
-                    "点开插件可启用功能、调整选项或管理版本。",
-                    x + 3.,
-                    cy,
-                    w - 6.,
-                    12.,
-                    false,
+                cy += ui.text(hint, x + 3., cy, w - 6., 12., false, ui.p.muted, 3) + 12.;
+            }
+            CatalogPart::Heading { label } => {
+                let [header_label, header_refresh] = crate::components::row(
+                    skia_safe::Rect::from_xywh(x, cy, w, 44.),
+                    [None, Some(44.)],
+                );
+                ui.text(
+                    label,
+                    header_label.left + 3.,
+                    cy + 12.,
+                    (header_label.width() - 6.).max(1.),
+                    13.,
+                    true,
                     ui.p.muted,
+                    1,
+                );
+                crate::components::icon_button(
+                    ui,
+                    header_refresh,
+                    "refresh",
+                    18.,
+                    ui.p.muted,
+                    Action::Run("extension.refresh", Value::Null),
+                );
+                cy += 44.;
+            }
+            CatalogPart::Failure => {
+                cy += ui.text(
+                    s(&self.state["error"]),
+                    x + 4.,
+                    cy,
+                    w - 8.,
+                    13.,
+                    false,
+                    ui.p.danger,
                     3,
                 ) + 12.;
             }
-        }
-        if self.items().is_empty() && self.state["preview"].is_object() && !drawer {
-            return cy - y + 4.;
-        }
-        let [header_label, header_refresh] =
-            crate::components::row(skia_safe::Rect::from_xywh(x, cy, w, 44.), [None, Some(44.)]);
-        ui.text(
-            "应用内插件",
-            header_label.left + 3.,
-            cy + 12.,
-            (header_label.width() - 6.).max(1.),
-            13.,
-            true,
-            ui.p.muted,
-            1,
-        );
-        crate::components::icon_button(
-            ui,
-            header_refresh,
-            "refresh",
-            18.,
-            ui.p.muted,
-            Action::Run("extension.refresh", Value::Null),
-        );
-        cy += 44.;
-        let error = s(&self.state["error"]);
-        if !error.is_empty() {
-            cy += ui.text(error, x + 4., cy, w - 8., 13., false, ui.p.danger, 3) + 12.;
-        }
-        let loading = self.state.is_null()
-            || self.state["loading"] == true
-            || !self.state["items"].is_array();
-        if self.items().is_empty() && error.is_empty() {
-            if loading {
+            CatalogPart::Skeleton => {
                 for _ in 0..2 {
                     tile_skeleton(ui, x, cy, w);
                     cy += 76.;
                 }
-            } else {
-                let label = if mbx && !drawer {
-                    "还没有安装插件。可从本机导入音效、视频处理或控制器。"
-                } else if mbx {
-                    "请在设置的「音效与插件」里导入 .mbx 文件。"
-                } else {
-                    "当前设备尚未提供插件运行环境。"
-                };
+            }
+            CatalogPart::Empty { label } => {
                 ui.rect(x, cy, w, 68., 20., ui.p.surface);
                 ui.border(x, cy, w, 68., 20., ui.p.line);
                 ui.text(label, x + 16., cy + 16., w - 32., 13., false, ui.p.muted, 2);
                 cy += 76.;
             }
+            CatalogPart::Installed => {
+                for item in self.items() {
+                    let view = &self.view["items"][s(&item["id"])];
+                    let note = format!(
+                        "{}  ·  {}  ·  {}",
+                        s(&view["kind"]),
+                        s(&view["origin"]),
+                        s(&item["version"])
+                    );
+                    let open = match (drawer, s(&view["drawer"]), s(&view["page"])) {
+                        (true, "extension", _) => Action::Run("extension.open", target(item)),
+                        (false, _, "plugin") => Action::Go(Route::new(
+                            "plugin",
+                            json!({"id":item["id"],"extension":true}),
+                        )),
+                        _ => Action::None,
+                    };
+                    tile(
+                        ui,
+                        x,
+                        cy,
+                        w,
+                        s(&item["name"]),
+                        &note,
+                        s(&view["status"]),
+                        open,
+                    );
+                    cy += 76.;
+                }
+            }
         }
-        for item in self.items() {
-            let view = &self.view["items"][s(&item["id"])];
-            let note = format!(
-                "{}  ·  {}  ·  {}",
-                s(&view["kind"]),
-                s(&view["origin"]),
-                s(&item["version"])
-            );
-            let open = match (drawer, s(&view["drawer"]), s(&view["page"])) {
-                (true, "extension", _) => Action::Run("extension.open", target(item)),
-                (false, _, "plugin") => Action::Go(Route::new(
-                    "plugin",
-                    json!({"id":item["id"],"extension":true}),
-                )),
-                _ => Action::None,
-            };
-            tile(
-                ui,
-                x,
-                cy,
-                w,
-                s(&item["name"]),
-                &note,
-                s(&view["status"]),
-                open,
-            );
-            cy += 76.;
-        }
-        cy - y + 4.
+        cy - y
     }
     pub fn detail(
         &mut self,
@@ -1626,14 +1634,18 @@ mod tests {
                 .script
                 .program()
                 .composition(&json!({"route":route.name,"params":route.params,
-                "w":600,"snapshot":{"pluginId":!s(&route.params["id"]).is_empty()}}))
+                "w":600,"snapshot":{"catalog":ext.catalog_facts(false),"pluginId":!s(&route.params["id"]).is_empty()}}))
                 .unwrap();
             let mut h = 0.;
             for row in plan.rows {
                 h += match row {
                     Row::Gap { height } => height,
                     Row::Extensions { width } => {
-                        ext.catalog(&mut ui, 16., h, width.min(568.), false, false)
+                        let mut y = h;
+                        for part in &plan.catalog {
+                            y += ext.package_widget(&mut ui, part, 16., y, width.min(568.), false);
+                        }
+                        y - h + 4.
                     }
                     Row::ExtensionPanel { width } => ext.detail(
                         &mut ui,

@@ -1,6 +1,6 @@
 import { For } from '@lim/signals-runtime';
 import { template, type WidgetTree } from '../../contracts/sections';
-import { NavigationCard } from './components/NavigationCard';
+import { ActionList } from '../../components/ActionList';
 function AccountContents(tree: WidgetTree) {
   return For({
     each: tree.items,
@@ -9,7 +9,21 @@ function AccountContents(tree: WidgetTree) {
       const entry = get();
       const row = entry.row;
       if (row.kind === 'shortcuts' || row.kind === 'links')
-        return NavigationCard(scope, tree, entry.key, row);
+        return ActionList(scope, {
+          entries: () =>
+            row.items.map((item) => ({ id: row.kind + '.' + item.dest, label: item.label })),
+          width: () => tree.state().snapshot?.frame?.width ?? 1,
+          dark: tree.dark,
+          horizontal: row.kind === 'shortcuts',
+          rowHeight: row.rowHeight,
+          font: row.kind === 'shortcuts' ? 14 : 16,
+          labelY: row.kind === 'shortcuts' ? 50 : 18,
+          left: row.kind === 'shortcuts' ? 0 : 54,
+          right: row.kind === 'shortcuts' ? 0 : 48,
+          register: (handle) => tree.position(scope, row.kind, handle),
+          bind: (key) => tree.handle(key ? '@' + key : entry.key),
+          decoration: (key) => tree.outlet(key + '.icons'),
+        });
       return tree.widget(entry.key);
     },
   });

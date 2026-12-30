@@ -1,0 +1,57 @@
+# 0.4.0 页面、状态与宿主边界
+
+基准为 beta 的 `d79254e09c6fc372483a9ad7da3a8c3c9cc629d5`。下表说明生产调用路径和检查位置。验收状态以同一候选采集的记录为准。
+
+## 一棵树的更新
+
+[main.ts](../app/main.ts) 注册入口，[App.ts](../app/App.ts) 组装作用域，持有一个主业务 VM。App 创建 PageFrame、当前页、离场画面、常驻导航、加载条、弹层和提示。离场层使用不可交互的冻结画面。全屏、系统画中画、解码、输入法组合文本和采样时钟归宿主。插件的隔离 VM 不能访问主应用的节点或状态。
+
+[MainLayout](../app/layouts/MainLayout.ts) 在 Signals 批次中提交画面事实。页面工厂由[注册表](../app/router/pages.ts)选择，局部模型按挂载范围创建。Show 按需挂载，For 用组件标识复用同页节点。滚动偏移使用 LIM 的槽，手势和每帧时钟不进入页面决策。原生只在指定的空控件下建子树。退出时注销挂载、动作和槽。图片、视频、文本测量、可视窗口以及有原生手势或专用动画的部件仍由 Rust 绘制。
+
+例子是设置首页的屏蔽规则数量。账户快照变化后，Settings 重算链接值，ActionList 按目标保持单元格。变化的右侧标签重新测量，外观图标和点击节点保留。真实引擎测试 `settings_links_survive_neighbor_data_changes_and_unregister_on_section_exit` 检查原生后代、绑定、点击导航及旧节点失效。另见 `blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires`。有独立槽和手势的瞬时原生图层仍会在重建时重新挂接，不能由上述两项推出所有控件均做了增量更新。
+
+## 路由与组件
+
+下列页面名对应 `app/pages/<页面名>/index.ts`。同页刷新保留匹配的页面实例，压栈保留控件与滚动锚点，返回恢复对应句柄，替换和淘汰释放旧实例。登录身份更换会撤销旧回包资格。表中列出额外的作用域和原生工作。检查列是用例入口，未表示所有分支都已验收。
+
+| 路由与入口 | TS 结构和写入者 | 原生控件与资源 | 检查入口 |
+|---|---|---|---|
+| home · Home | Feed、分类、TileGrid、结尾。查询地址归 Router | 横向栏、网格窗口、封面 | catalog、tiles、home-refresh |
+| ranking · Ranking | Feed、榜单、周次摘要和播放入口。榜单与期号随地址 | 胶囊、期号测量、网格 | tiles、catalog |
+| search · Search | SearchBar、SearchFilters、SearchHistory、SearchSuggestions、SearchResults。页面持有开合，建议按编辑版本取消 | 热词测量、水平窗口、IME 和焦点 | receipts.test、filter_probe、search-ime |
+| following · Following | 访客门、吸顶关注栏、动态流。关注账号与帖子展开分开管理 | 吸顶位移、图文流 | following、community |
+| messages · Messages | Inbox 维护账号未读、系统回执。栏目、红点、空态和消息提示按页面派生 | 吸顶栏和长列表排版 | receipts.test、messages_reply_jump、failed_receipt |
+| me · Me | 身份卡、快捷 ActionList、最近观看、设置 ActionList | 头像、矢量图标、最近观看网格 | me_opens_a_settings_section |
+| detail · VideoDetail | PlayerLayout、信息、选集、评论、字幕和推荐。视频身份改变销毁详情面板 | 舞台、折叠和长列表测量 | watch_tabs_share_collapse、filter_probe |
+| player · Player | 复用 PlayerLayout。播放意图、轨道、队列独立于页面 | 播放帧、全屏、画中画、系统音频焦点 | native_stage_play、watch、lifecycle |
+| live · Live | 分区、关注、访客门或房间舞台与聊天。房间控制按房间失效 | 房间连接、弹幕增量、视频 | live_chat、android_fixture_live |
+| space · Space | 资料与作品或关系抽屉。简介与展开按用户归属 | 资料测量、关系窗口 | catalog、community |
+| groups · Groups | 错误区、分组、成员或指派。选择按目标用户与组归属 | 列表和原生编辑文档 | catalog、community |
+| collection · Collection | 资料、合集视频、简介展开 | 封面和网格 | catalog、collection |
+| dynamic · Dynamic | DiscussionLayout、图文、侧栏或移动讨论、回复栏 | 图文排版、评论窗口 | community、discussion |
+| article · Article | 注册到 dynamic 的文章别名，复用 DiscussionLayout 并选择文章标题 | 长文、配图与评论 | catalog、community |
+| comments · Comments | 独立讨论栏和标题栏，按对象与评论类型隔离 | 回复窗口、表情和光标 | watch_drafts、community |
+| image · Image | Lightbox 与当前图片索引。离开恢复原讨论位置 | 平移、缩放、旋转、转场位图 | comment_gallery、gallery |
+| favorites · Favorites | Shelf、文件夹、本地与云端、追番日历或选择器。选择草稿按视频和端区分 | 虚拟列表、SQLite 及云请求 | picker、library_window、compat |
+| later · WatchLater | Shelf 顶栏和稍后看列表，关联收藏页的返回路径 | 视窗、封面、写入 | later_keeps、tile_menu |
+| history · History | Shelf、云端和本地历史。筛选与分页按地址恢复 | 日期分组、历史存储 | library、compat |
+| downloads · Downloads | 列表分区、批选、取消与结果归 Downloads | 真实任务、互斥及写前复核 | download_batch、downloads_supports |
+| login · Login | 已登录资料和链接或二维码表单。登录代次保护换码与退出 | 凭据、二维码像素和请求 | returning_to_a_waiting_qr、settings_ui |
+| settings · Settings | 账户卡、ActionList、外观、设置控件、屏蔽、按键、诊断。分区切换销毁局部编辑 | 控件测量、数据库事务和安装能力 | settings_compatibility、settings_ui |
+| plugins · Plugins | Packages、导入或预览、标题、错误、列表与空态和抽屉共用 Catalog | 包、签名、版本、隔离会话 | plugins.test、extensions、prism |
+| plugin · Plugin | 指定安装项时挂载 ExtensionPanel，无安装项时使用目录 | 独立面板、模型、原生任务和处理器 | extension_panel、check-mbx |
+
+## 写入、失效与副作用
+
+- [createOwners](../app/createOwners.ts) 只连接会话、领域所有者与销毁操作。Session 使用账号代次和读取序号筛掉旧页、二维码和快照。Settings 保留已确认值与按序暂存的写入。失败时重新在已确认值上应用其余补丁。不可逆的停播只读取确认后的策略。`src/app/session.rs` 串行执行持久化。测试包括账号 ABA、嵌套偏好、跨入口并发和 SQLite 拒写后继续播放。
+- CurrentRoute 记录地址、加载与追加进度。PageScopes 保存页面实例。取消后拒绝动作，最多保留 32 个栈句柄。控件动作使用显式意图，页面投影和媒体抽屉投影分开。原生仍缓存可读展示值，处理命中代次、条目键和回包路由。页面关闭不结束媒体会话。
+- Commands 与键盘策略产生命令，通知和对话框按票据决定父抽屉恢复和撤销有效期。Writes 记录待提交操作及乐观字段，失败只撤销本次写入。原生执行事务、任务、滚动或平台回执。账户替换清理旧草稿、通知、读取、写入、下载批次和插件确认。
+- 收藏选择按本地与云端分别保存变更，渲染读取不取得草稿所有权。提交只发送增删差异。讨论按视频、对象、根评论及回复目标管理草稿，发送失败保留编辑，旧目标的回包不能提交新编辑。文本字节、选区和预编辑仍存放于原生文档。
+- Player 决定起播、复用和媒体代次。QueueController 管理列表、模式、历史、练习和自动连播，详情读取轻量摘要。选集在详情和抽屉复用 selection。Tracks 按媒体版本验证歌词编辑与导出。播放后端只提供帧、时间、资源及可用能力。
+- Documents 和 Updater 分别按选择与安装票据消费结果，平台保留路径、文件句柄和校验。插件管理只面向 [MBX 3](mbx-0.4.0.md)。宿主原生 ABI 和签名域分开管理。SDK 选曲还校验队列修订号，账号或安装变化取消旧确认。
+
+## 复核方法与局限
+
+`tests/refactor/ownership.py` 记录代码位置和语法解析缺口，`tests/test_vm_contract.py` 检查导入方向及桥接面。`tests/refactor/filter_probe.py` 在隔离目录向 TS 新增筛选栏、移动评论入口、改变显式队列的自动切换规则。只在测试模块增加观察代码。正式产品不携带实验规则。
+
+原生仍有部分列表行、弹层、登录表单、插件详情和播放控件的业务组合及本地化文案。部分实时部件仍依赖原生重建。页面卸载、真实服务、设备、像素差分和性能须分别核查。这里列出的挂载点与用例不能替代这些验收。

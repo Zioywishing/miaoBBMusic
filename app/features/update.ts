@@ -1,3 +1,4 @@
+import { signal } from '@lim/signals-runtime';
 // No package URL, file path, installation authority or unverified file enters
 // this reducer. The native controller matches request ids before delivery.
 type Stage = 'available' | 'downloading' | 'installing' | 'ready' | 'failed';
@@ -72,18 +73,20 @@ export function createUpdater() {
   let checking: number | undefined;
   let download: number | undefined;
   let installer: number | undefined;
-  let stage: Stage | undefined;
+  const stage = signal<Stage | undefined>(undefined);
   return (e: Receipt) => {
     switch (e.type) {
       case 'dispose':
-        checking = download = installer = stage = undefined;
+        checking = download = installer = undefined;
+        stage(undefined);
         return null;
       case 'close':
-        download = installer = stage = undefined;
+        download = installer = undefined;
+        stage(undefined);
         return null;
       case 'show':
         download = installer = undefined;
-        stage = 'available';
+        stage('available');
         return null;
       case 'check': {
         const plan = updateEvent({ ...e, busy: checking !== undefined });
@@ -94,36 +97,37 @@ export function createUpdater() {
       case 'checked':
         if (checking !== e.id) return false;
         checking = undefined;
-        if (e.available) stage = 'available';
+        if (e.available) stage('available');
         return true;
       case 'begin': {
-        if (!stage) return { action: 'ignore' };
-        const plan = updateEvent({ type: 'start', stage, canInstall: e.canInstall });
+        const current = stage();
+        if (!current) return { action: 'ignore' };
+        const plan = updateEvent({ type: 'start', stage: current, canInstall: e.canInstall });
         if (plan.action === 'download') {
-          stage = 'downloading';
+          stage('downloading');
           download = ++next;
           return { action: 'download', id: download };
         }
         if (plan.action === 'install') {
           installer = undefined;
-          stage = 'installing';
+          stage('installing');
         }
         return plan;
       }
       case 'downloaded':
-        if (e.id !== download || stage !== 'downloading') return false;
+        if (e.id !== download || stage() !== 'downloading') return false;
         download = undefined;
-        stage = e.verified ? 'installing' : 'failed';
+        stage(e.verified ? 'installing' : 'failed');
         return true;
       case 'installation':
-        if (stage !== 'installing' || installer !== undefined) return false;
+        if (stage() !== 'installing' || installer !== undefined) return false;
         installer = e.id;
         return true;
       case 'result': {
         if (e.id !== installer) return { action: 'ignore' };
         const plan = updateEvent(e);
         if (!('keep' in plan && plan.keep)) installer = undefined;
-        if (plan.action === 'ready' || plan.action === 'failed') stage = plan.action;
+        if (plan.action === 'ready' || plan.action === 'failed') stage(plan.action);
         return plan;
       }
     }

@@ -1,5 +1,4 @@
 import type { ShellState } from '../layouts/Shell';
-import { sections } from '../pages/Settings/definitions';
 const labels: Record<string, string> = {
   favorites: '我的收藏',
   later: '稍后再看',
@@ -18,12 +17,6 @@ const labels: Record<string, string> = {
   ranking: '排行榜',
 };
 export function title({ route, params }: ShellState) {
-  if (route === 'settings') {
-    const section = params?.section;
-    return typeof section === 'string' && Object.prototype.hasOwnProperty.call(sections, section)
-      ? sections[section as keyof typeof sections]
-      : '设置';
-  }
   if (
     route === 'favorites' &&
     (params?.pick === true || (typeof params?.pick === 'string' && params.pick))

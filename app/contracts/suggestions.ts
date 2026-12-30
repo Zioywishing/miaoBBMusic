@@ -4,6 +4,7 @@ export type SuggestionEvent =
   | { type: 'blur' };
 
 export interface SuggestionSession {
+  visible(page: number): boolean;
   input(event: SuggestionEvent): number | null;
   move(
     page: number,

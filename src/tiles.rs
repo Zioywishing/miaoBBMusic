@@ -1,7 +1,9 @@
 //! VideoTile, HomePageView and RankingPageView. All lengths are logical pixels
 //! (the web app's root em is 16). Media queries use the window width, while
 //! the auto-fill calculation uses the width left by the navigation shell.
-use crate::catalog::{FeedPlan, feed_input};
+use crate::catalog::FeedPlan;
+#[cfg(test)]
+use crate::catalog::feed_input;
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
@@ -836,6 +838,7 @@ pub fn placeholders_for(
     draw_placeholders(ui, x, y, layout, count, ranking_style) + layout.row_gap
 }
 
+#[cfg(test)]
 pub(crate) type FeedCache = crate::catalog::DiscoveryCache<FeedPlan>;
 
 // The controls are also present during the initial placeholder pass.
@@ -898,12 +901,13 @@ fn home_header(
 fn ranking_bar(
     ui: &mut Ui<'_>,
     boards: &[Button],
-    reserve_play: bool,
+    play: Option<&str>,
     play_enabled: bool,
     x: f32,
     y: f32,
     w: f32,
 ) -> f32 {
+    let reserve_play = play.is_some();
     let stacked = ui.w <= 640.0;
     let h = if stacked { 44.0 } else { 36.0 };
     let total = h + if stacked && reserve_play {
@@ -912,8 +916,8 @@ fn ranking_bar(
         0.0
     };
     let mut strip = w;
-    if reserve_play {
-        let mut label = Label::new(ui, "播放榜单", &text_style(13.12, 1.25, 550, ui.p.on_cta));
+    if let Some(play) = play {
+        let mut label = Label::new(ui, play, &text_style(13.12, 1.25, 550, ui.p.on_cta));
         let icon = layout_px(17.6);
         let text_start = icon + layout_px(7.2);
         let content = text_start + label.width;
@@ -1056,7 +1060,7 @@ fn weekly_picker(ui: &mut Ui<'_>, choices: &[Button], meta: &str, x: f32, y: f32
     total_h
 }
 
-fn ranking_header(
+fn ranking_summary(
     ui: &mut Ui<'_>,
     page: &Page,
     plan: &FeedPlan,
@@ -1067,8 +1071,6 @@ fn ranking_header(
     gap: f32,
 ) -> f32 {
     let boards = tabs(page, ui.route, plan);
-    let reserve_play = plan.queue && (count > 0 || ui.loading || page.blocks.is_empty());
-    let top = ranking_bar(ui, &boards, reserve_play, count > 0, x, y, w) + gap;
     let x = x + layout_px(3.2);
     let w = (w - 2.0 * layout_px(3.2)).max(0.0);
     let h = if let Some(picker) = &plan.picker {
@@ -1077,23 +1079,23 @@ fn ranking_header(
             && choices.iter().any(|b| b.active)
         {
             let span = weekly_span(string(&page.extra["weeklyName"]));
-            weekly_picker(ui, choices, &summary(&span, count), x, y + top, w)
+            weekly_picker(ui, choices, &summary(&span, count), x, y, w)
         } else if let Some(list) = page.extra["weeklyIssues"]
             .as_array()
             .filter(|items| !items.is_empty())
         {
             let (choices, name) = picker.choices(list);
             let span = weekly_span(&name);
-            weekly_picker(ui, &choices, &summary(&span, count), x, y + top, w)
+            weekly_picker(ui, &choices, &summary(&span, count), x, y, w)
         } else if ui.loading || page.blocks.is_empty() {
-            weekly_picker_skeleton(ui, x, y + top, w)
+            weekly_picker_skeleton(ui, x, y, w)
         } else {
             let mut label = Label::new(
                 ui,
                 &summary(&picker.title, count),
                 &numeric_style(12.8, 1.5, 400, muted(ui)),
             );
-            label.draw(ui, x, y + top, w, label.height);
+            label.draw(ui, x, y, w, label.height);
             label.height
         }
     } else {
@@ -1108,14 +1110,14 @@ fn ranking_header(
         let mut label = Label::new(ui, &text, &numeric_style(12.8, 1.5, 400, muted(ui)));
         // Always stay single-line with ellipsis so loading -> loaded count
         // suffix never wraps onto a second line and shifts the video grid.
-        label.draw(ui, x, y + top, w, label.height);
+        label.draw(ui, x, y, w, label.height);
         label.height
     };
-    top + h + gap
+    h + gap
 }
 
 #[derive(Default)]
-pub(crate) struct GridState<'a>(Option<(&'a crate::bindings::view::Tiles, Rc<FeedPlan>)>);
+pub(crate) struct GridState<'a>(Option<(&'a crate::bindings::view::Tiles, usize)>);
 impl<'a> GridState<'a> {
     pub(crate) fn header(
         &mut self,
@@ -1140,29 +1142,23 @@ impl<'a> GridState<'a> {
                 }
             })
             .sum();
-        let plan = match ui.scene.feed_controls.get(
-            &ui.scene.script.program(),
-            feed_input(ui.route, ui.settings),
-            ui.loading,
-        ) {
-            Ok(plan) => plan,
-            Err(message) => {
-                ui.text(&message, x, y, w, 14., false, ui.p.danger, 2);
-                ui.hit(x, y, w, 52., Action::Refresh);
-                return 52.;
-            }
-        };
-
-        self.0 = Some((style, plan.clone()));
+        self.0 = Some((style, count));
         if style.ranked {
-            ranking_header(ui, page, &plan, count, x, y, w, style.gap)
+            let boards = tabs(page, ui.route, &style.plan);
+            ranking_bar(ui, &boards, style.play.as_deref(), count > 0, x, y, w) + style.gap
         } else {
-            home_header(ui, page, &plan, x, y, w, style.gap)
+            home_header(ui, page, &style.plan, x, y, w, style.gap)
         }
+    }
+    pub(crate) fn issues(&self, ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+        let Some((style, count)) = self.0 else {
+            return 0.;
+        };
+        ranking_summary(ui, page, &style.plan, count, x, y, w, style.gap)
     }
     pub(crate) fn cells(&self, ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         use crate::bindings::view::Contents;
-        let Some((style, plan)) = &self.0 else {
+        let Some((style, _)) = &self.0 else {
             return 0.;
         };
         let ranked = style.ranked;
@@ -1202,7 +1198,7 @@ impl<'a> GridState<'a> {
                 }
                 let h = style.empty_height;
                 ui.center(
-                    &plan.empty,
+                    &style.plan.empty,
                     x + 16.0,
                     y + used,
                     (w - 32.0).max(0.0),

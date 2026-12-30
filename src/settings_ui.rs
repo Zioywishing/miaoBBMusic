@@ -824,9 +824,9 @@ pub(crate) struct Appearance {
 }
 #[derive(Deserialize, Debug)]
 pub(crate) struct Link {
+    id: String,
     dest: Destination,
     section: Option<String>,
-    label: String,
     value: String,
     pending: bool,
 }
@@ -1325,47 +1325,76 @@ pub(crate) fn account_card(ui: &mut Ui<'_>, page: &Page, hub: &Hub, x: f32, y: f
     84.
 }
 
-pub(crate) fn link_card(ui: &mut Ui<'_>, items: &[Link], x: f32, y: f32, w: f32) -> f32 {
-    let p = ui.p;
-    let mut top = y;
-    card(ui, area(x, top, w, items.len() as f32 * 56.));
+pub(crate) fn bind_links(
+    ui: &mut Ui<'_>,
+    plan: &crate::bindings::view::Mounted,
+    group: &str,
+    items: &[Link],
+    [x, y, w]: [f32; 3],
+) {
+    let Some(&slot) = plan.positions.get(group) else {
+        ui.scene.error = Some(anyhow::anyhow!("missing preference card"));
+        return;
+    };
+    if let Err(e) = ui
+        .engine
+        .set_slot(slot, skia_safe::Matrix::translate((x, y)))
+    {
+        ui.scene.error = Some(e.into());
+        return;
+    }
     for (idx, item) in items.iter().enumerate() {
-        let label = &item.label;
-        if idx > 0 {
-            divider(ui, x + 16., top, w - 32.);
-        }
-        let row_r = area(x, top, w, 56.);
-        let [_, label_r, val_r, chev_r, _] =
-            crate::components::row(row_r, [Some(16.), None, Some(92.), Some(18.), Some(16.)]);
-        ui.text(
-            label,
-            label_r.left,
-            top + 16.,
-            label_r.width(),
-            15.,
-            false,
-            p.ink,
-            1,
+        let (Some(&node), Some(&icon)) = (
+            plan.outlets.get(&item.id),
+            plan.outlets.get(&format!("{}.icons", item.id)),
+        ) else {
+            ui.scene.error = Some(anyhow::anyhow!("missing preference control"));
+            return;
+        };
+        ui.static_widget(
+            icon,
+            json!([w, ui.p.dark, item.value, item.pending, idx > 0]),
+            |ui| {
+                if idx > 0 {
+                    divider(ui, 16., 0., w - 32.);
+                }
+                let [_, _, val_r, chev_r, _] = crate::components::row(
+                    area(0., 0., w, 56.),
+                    [Some(16.), None, Some(92.), Some(18.), Some(16.)],
+                );
+                ui.icon(
+                    "chevron",
+                    chev_r.left,
+                    chev_r.center_y() - 9.,
+                    18.,
+                    ui.p.muted,
+                );
+                if !item.value.is_empty() {
+                    line(
+                        ui,
+                        &item.value,
+                        val_r,
+                        13.,
+                        400,
+                        ui.p.muted,
+                        TextAlign::Right,
+                    );
+                } else if item.pending {
+                    ui.rect(val_r.right - 56., 21., 56., 13., 6., ui.p.soft);
+                }
+                0.
+            },
         );
-        ui.icon("chevron", chev_r.left, chev_r.center_y() - 9., 18., p.muted);
-
-        if !item.value.is_empty() {
-            line(ui, &item.value, val_r, 13., 400, p.muted, TextAlign::Right);
-        } else if item.pending {
-            ui.rect(val_r.right - 56., top + 21., 56., 13., 6., p.soft);
-        }
         let target = Route::new(
             item.dest.0,
             item.section
                 .as_ref()
                 .map_or(Value::Null, |section| json!({"section":section})),
         );
-        ui.hit(x, top, w, 56., Action::Go(target));
-        top += 56.;
+        ui.scene.actions.insert(node, Action::Go(target));
+        ui.scene.order.push(node);
     }
-    top - y
 }
-
 pub(crate) type ShortcutGroup = (String, Vec<(String, String)>);
 pub(crate) fn shortcuts(
     ui: &mut Ui<'_>,
@@ -2804,7 +2833,7 @@ mod tests {
                 Row::SettingsAccount { account } => {
                     account_card(&mut ui, page, &account, 16., height, w - 32.)
                 }
-                Row::SettingsLinks { items } => link_card(&mut ui, &items, 16., height, w - 32.),
+                Row::SettingsLinks { height, .. } => height, // The Signals list is exercised by the full App fixture.
                 Row::LoginQr { form } => qr_form(&mut ui, page, &form, 16., height, w - 32.),
                 Row::SignedAccount { links } => {
                     signed_in_account(&mut ui, page, &links, 16., height, w - 32.)

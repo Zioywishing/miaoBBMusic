@@ -141,7 +141,6 @@ fn mount_content(
     extensions: &mut crate::extensions::Extensions,
     dpr: f32,
     audible: bool,
-    attached: bool,
 ) -> Option<[f32; 4]> {
     let _scope = lim_ui_core::profile::scope("Body");
     let Layout { x, y, w, h, .. } = *layout;
@@ -153,6 +152,10 @@ fn mount_content(
             .media
             .as_ref()
             .map(|value| crate::watch::Watch::from_page(page, false, value.clone()));
+        if plan.surface == Surface::Stage && video.is_none() {
+            ui.scene.error = Some(anyhow::anyhow!("missing playback layout"));
+            return None;
+        }
         let mut stage = None;
         for (row, &node) in plan.rows.iter().zip(&plan.children) {
             ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
@@ -273,7 +276,13 @@ fn mount_content(
         let mut feed = crate::tiles::GridState::default();
         if error.is_none() || page.blocks.iter().any(|b| !matches!(b, Block::Text(_))) {
             for (row, &node) in plan.rows.iter().zip(&plan.children) {
-                if !matches!(row, Row::Links { .. } | Row::Shortcuts { .. }) {
+                if !matches!(
+                    row,
+                    Row::Links { .. }
+                        | Row::Shortcuts { .. }
+                        | Row::SettingsLinks { .. }
+                        | Row::Gap { .. }
+                ) {
                     ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
                 }
                 let y = range;
@@ -293,17 +302,35 @@ fn mount_content(
                         crate::me::recent(ui, page, x, y, w, *pending, *columns)
                     }
                     Row::Tiles(style) => feed.header(ui, page, x, y, w, style),
+                    Row::RankingSummary => feed.issues(ui, page, x, y, w),
                     Row::TileGrid => feed.cells(ui, page, x, y, w),
                     Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
                     Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
-                    Row::Inbox => {
+                    Row::Inbox(view) => {
                         let dy = fixed_messages + plan.spacing;
-                        dy + crate::library_ui::messages_content(ui, page, x, y + dy, w)
+                        dy + crate::library_ui::messages_content(ui, page, view, x, y + dy, w)
                     }
                     Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
                     Row::Extensions { width } => {
                         let width = w.min(*width);
-                        extensions.catalog(ui, x + (w - width) * 0.5, y, width, false, attached)
+                        let mut top = y;
+                        for part in &plan.catalog {
+                            let Some(&parent) = plan.outlets.get(part.slot()) else {
+                                ui.scene.error =
+                                    Some(anyhow::anyhow!("catalog component detached"));
+                                break;
+                            };
+                            ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
+                            top += extensions.package_widget(
+                                ui,
+                                part,
+                                x + (w - width) * 0.5,
+                                top,
+                                width,
+                                false,
+                            );
+                        }
+                        top - y + 4.
                     }
                     Row::ExtensionPanel { width } => {
                         let width = w.min(*width);
@@ -346,8 +373,13 @@ fn mount_content(
                     Row::SettingsAccount { account } => {
                         crate::settings_ui::account_card(ui, page, account, x, y, w)
                     }
-                    Row::SettingsLinks { items } => {
-                        crate::settings_ui::link_card(ui, items, x, y, w)
+                    Row::SettingsLinks {
+                        group,
+                        height,
+                        items,
+                    } => {
+                        crate::settings_ui::bind_links(ui, plan, group, items, [x, y, w]);
+                        *height
                     }
                     Row::LoginQr { form } => crate::settings_ui::qr_form(ui, page, form, x, y, w),
                     Row::SignedAccount { links } => {
@@ -427,6 +459,7 @@ fn mount_content(
             x,
             ui.p.dark,
             plan.title,
+            plan.back.map(|n| format!("{n:?}")),
             plan.fade,
             ui.settings["safeLeft"],
             ui.settings["safeRight"],
@@ -436,9 +469,13 @@ fn mount_content(
             chrome::fixed_header(ui, x, plan);
             0.
         });
-        if fixed_following > 0. || fixed_messages > 0. {
-            ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
-        }
+    }
+    if let Some(&parent) = plan
+        .outlets
+        .get("creators")
+        .or_else(|| plan.outlets.get("messages"))
+    {
+        ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
     }
     if fixed_following > 0. {
         let solid = y + fixed_following;
@@ -449,7 +486,9 @@ fn mount_content(
         let solid = y + fixed_messages;
         chrome::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
-        crate::library_ui::messages_header(ui, page, x, y, w);
+        if let Some(Row::Inbox(view)) = plan.rows.iter().find(|r| matches!(r, Row::Inbox(_))) {
+            crate::library_ui::messages_header(ui, view, x, y, w);
+        }
     }
     ui.h = window_height;
     None
@@ -960,10 +999,10 @@ fn stage_picture(
     {
         c.draw_rect(Rect::from_wh(w, h), &fill(sk::Color::BLACK));
         let mut dst = crop(w, h, frame, true);
-        match s(app.screen.param("aspectRatio")) {
+        match s(&app.tray_view["aspectRatio"]) {
             "fill" => dst = crop(w, h, frame, false),
             "16:9" | "4:3" => {
-                let ratio = if *app.screen.param("aspectRatio") == "16:9" {
+                let ratio = if app.tray_view["aspectRatio"] == "16:9" {
                     16. / 9.
                 } else {
                     4. / 3.
@@ -975,7 +1014,7 @@ fn stage_picture(
             _ => {}
         }
         c.save();
-        if *app.screen.param("mirrorHorizontal") == true {
+        if app.tray_view["mirrorHorizontal"] == true {
             c.translate((w, 0.));
             c.scale((-1., 1.));
         }
@@ -1261,6 +1300,9 @@ impl App {
             settings["buildInfo"] = self.build_info.to_json();
         }
         let mut route = self.search_projection(current.projection());
+        if self.tray_view.is_object() {
+            merge(&mut route.params, self.tray_view.clone());
+        }
         let active_drawer = drawer.then(|| self.screen.projection());
         let parent_routes: Vec<_> = if drawer {
             self.retained_pages
@@ -1554,6 +1596,8 @@ impl App {
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
+                    "catalog":(route.name=="plugins"||route.name=="plugin").then(||self.extensions.catalog_facts(playing&&!self.player.status.ended)),
+                    "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
                     "community":social_ui::facts(&ui,&page),
                     "stage":crate::watch::stage_facts(&ui,&page),"attached":in_stage,
                     "search":crate::search_ui::facts(&ui,&page),
@@ -1566,10 +1610,6 @@ impl App {
                     "userId":writes::decimal(&ui.auth["user"]["id"])
                 }
             });
-            // Retire native roots before a structural change can detach their parents.
-            if !ui.scene.composition.matches(&view) {
-                ui.scene.release_widgets(ui.engine)?;
-            }
             if ui
                 .scene
                 .composition
@@ -1708,9 +1748,9 @@ impl App {
                     &mut self.extensions,
                     self.dpr,
                     playing && !self.player.status.paused && !self.player.status.ended,
-                    playing && !self.player.status.ended,
                 )
             };
+            ui.scene.finish_widgets(ui.engine)?;
             ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
             // When exiting idle search back to a primary tab, fade out the
             // blurred backdrop smoothly over the returning primary page and
@@ -1832,6 +1872,7 @@ impl App {
                                     ..Default::default()
                                 },
                             )?;
+                            ui.scene.finish_widgets(ui.engine)?;
                             ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
                             ui.paint(0., 0., w, h, |canvas| {
                                 canvas.clip_rect(
@@ -2299,8 +2340,8 @@ impl App {
                 video_ready: status.video_ready,
                 frame_id: self.media.frame.as_ref().map(sk::Image::unique_id),
                 poster_id: self.media.poster.as_ref().map(sk::Image::unique_id),
-                aspect: s(self.screen.param("aspectRatio")).to_owned(),
-                mirror: *self.screen.param("mirrorHorizontal") == true,
+                aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
+                mirror: self.tray_view["mirrorHorizontal"] == true,
                 color_matrix: self.media.color_matrix.map(|m| m.map(f32::to_bits)),
                 bars_alpha_q,
                 subtitle,

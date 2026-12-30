@@ -5043,3 +5043,42 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
     assert!(b.app.scene.bound(&binding).is_none());
     assert!(b.engine.children(root).is_err());
 }
+
+#[test]
+fn settings_links_survive_neighbor_data_changes_and_unregister_on_section_exit() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app
+        .navigate(&mut b.engine, Route::root("settings"), false);
+    b.settled();
+    let plan = b.app.scene.composition.peek().unwrap();
+    let hit = plan.outlets["settings.appearance"];
+    let icons = plan.outlets["settings.appearance.icons"];
+    let before = b.engine.children(icons).unwrap().to_vec();
+    assert!(!before.is_empty());
+    let glyphs = b.engine.children(before[0]).unwrap().to_vec();
+    assert!(!glyphs.is_empty());
+    let binding = b.app.scene.target(&mut b.engine, hit).unwrap();
+    let expected = Action::Go(Route::new("settings", json!({"section":"appearance"})));
+    assert_eq!(b.app.scene.bound(&binding), Some(&expected));
+    for count in [73, 0, 88] {
+        b.app.screen.edit().extra["blocklist"] = json!({"keywords":vec!["example";count]});
+        b.app.invalidate();
+        b.draw();
+        let view = b.app.scene.composition.peek().unwrap();
+        assert_eq!(view.outlets["settings.appearance"], hit);
+        assert_eq!(view.outlets["settings.appearance.icons"], icons);
+        assert_eq!(b.engine.children(icons).unwrap(), before);
+        assert_eq!(b.engine.children(before[0]).unwrap(), glyphs);
+        assert_eq!(b.app.scene.bound(&binding), Some(&expected));
+    }
+    let point = b.app.scene.bounds(&mut b.engine, hit).unwrap().center();
+    b.tap(point.x, point.y);
+    b.settled();
+    assert_eq!(b.app.screen.param("section"), "appearance");
+    assert!(b.app.scene.bound(&binding).is_none());
+    assert!(!b.engine.contains_node(hit));
+    assert!(!b.engine.contains_node(before[0]));
+}

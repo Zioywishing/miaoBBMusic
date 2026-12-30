@@ -10,13 +10,13 @@ import { createSession } from './stores/session';
 import { createPlayer } from './stores/player';
 import { createComposer } from './features/discussion/composer';
 import { FavoriteDrafts } from './features/favorites/selection';
-import { createLibrary } from './features/library/library';
+import { createLibrary } from './features/library';
 import { PageScopes } from './router/scopes';
 import { createMediaTray } from './features/playback/trayOwner';
 
 import { createRouter } from './router';
 import { createWrites } from './stores/writes';
-import { createEvents } from './services/events';
+import { createEvents } from './receipts';
 import type { Capabilities } from './services/reads';
 
 // One lifetime per mounted application VM. No stateful controller is created
@@ -59,9 +59,13 @@ export function createOwners(api: Capabilities) {
     composer({ type: 'leave' });
     writes({ op: 'reset' });
   };
-  const events = createEvents(api, Suggestions);
+  const { suggestVisible, unread, ...events } = createEvents(api, Suggestions);
   return {
     selectors: {
+      unread,
+      notice: () => views.messageNotice(),
+      suggestVisible,
+      queue: player.queue.presentation,
       presentation: () => views.presentation(),
       preferenceValues: () => settings.values,
       searchOpen: () => views.searchOpen(),

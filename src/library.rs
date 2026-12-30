@@ -54,7 +54,7 @@ pub(crate) async fn load(host: &Host, route: &Route, ctl: &Controller) -> Result
             ]));
             Ok(p)
         }
-        "messages" => activity::messages(host, params, core).await,
+        "messages" => activity::messages(host, params, core, &plan["inbox"]).await,
         "local" | "folders" | "timeline" | "followed" => {
             favorites::load(host, params, ctl, plan, core).await
         }

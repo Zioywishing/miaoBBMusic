@@ -754,9 +754,10 @@ impl Ui<'_> {
         inputs: Value,
         draw: impl FnOnce(&mut Self) -> f32,
     ) -> f32 {
-        if let Some(old) = self.scene.static_widgets.get(&parent)
+        if let Some(old) = self.scene.static_widgets.get_mut(&parent)
             && old.inputs == inputs
         {
+            old.painted = true;
             self.scene.order.extend_from_slice(&old.order);
             return old.height;
         }
@@ -775,6 +776,7 @@ impl Ui<'_> {
         self.scene.static_widgets.insert(
             parent,
             crate::scene::StaticWidget {
+                painted: true,
                 roots,
                 actions,
                 order: self.scene.order[order..].to_vec(),

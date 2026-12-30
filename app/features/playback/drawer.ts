@@ -1,3 +1,5 @@
+import { catalogSections } from '../plugins/Catalog';
+import type { CatalogFacts } from '../../contracts/sections';
 import { selection } from '../episodes/selection';
 // Only discrete state belongs here. Native resolves opaque labels, scene nodes,
 // track actions and queue rows, and samples playback/drag progress itself.
@@ -68,6 +70,7 @@ type Queue = QueueFacts & {
   chosenSection: number | null;
 };
 type DrawerEvent =
+  | ({ type: 'catalog' } & CatalogFacts)
   | { type: 'route'; section: string; fromHub: boolean; live: boolean; full: boolean }
   | Hub
   | Queue
@@ -422,6 +425,8 @@ function choice(
 
 export function drawerEvent(e: DrawerEvent) {
   switch (e.type) {
+    case 'catalog':
+      return catalogSections(e, true);
     case 'route':
       return route(e);
     case 'hub':

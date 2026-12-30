@@ -7,6 +7,7 @@ export interface WidgetTree {
 
   scope: Scope;
   state: Accessor<PageInput>;
+  plan: Accessor<Plan>;
   items: Accessor<readonly { key: string; kind: string; row: Row }[]>;
   widget: (key: string) => LimChild;
   named: (kind: string) => LimChild;
@@ -130,6 +131,9 @@ export interface PageInput {
   reading?:
     | { active: string; loaded: boolean; tabs: boolean; thread: boolean; compose: boolean }
     | undefined;
+  inbox?:
+    | { counts: Readonly<import('../services/reads').Counts> | null; unsupported: boolean }
+    | undefined;
   searchOpen?: boolean | undefined;
   route: string;
   snapshot?: Snapshot;
@@ -141,7 +145,32 @@ export interface PageInput {
   loading: boolean;
   coarse?: boolean;
 }
+export type CatalogFacts = {
+  mbx: boolean;
+  preview: boolean;
+  replacing: boolean;
+  deferred: boolean;
+  attached: boolean;
+  busy: boolean;
+  scanning: boolean;
+  empty: boolean;
+  failed: boolean;
+};
+export type CatalogPart =
+  | { kind: 'import'; label: string; hint: string; disabled: boolean }
+  | {
+      kind: 'preview';
+      label: string;
+      cancel: string;
+      deferred: string | null;
+      defer: string | null;
+    }
+  | { kind: 'heading'; label: string }
+  | { kind: 'failure' | 'skeleton' | 'installed' }
+  | { kind: 'empty'; label: string };
 export interface Snapshot {
+  feed?: import('./feed').FeedInput;
+  catalog?: CatalogFacts;
   account?: {
     status: string;
     name: string;
@@ -201,13 +230,20 @@ export type Row =
     }
   | { kind: 'search'; widget: SearchWidget }
   | {
-      kind:
-        | 'settingsAccount'
-        | 'settingsLinks'
-        | 'appearanceChooser'
-        | 'keyboardHelp'
-        | 'diagnostics'
-        | 'blocklist';
+      kind: 'settingsAccount' | 'appearanceChooser' | 'keyboardHelp' | 'diagnostics' | 'blocklist';
+    }
+  | {
+      kind: 'settingsLinks';
+      group: string;
+      height: number;
+      items: {
+        id: string;
+        label: string;
+        dest: string;
+        value: string;
+        pending: boolean;
+        section?: string;
+      }[];
     }
   | { kind: 'settingControls'; keys: string[] }
   | ShelfRow
@@ -217,11 +253,18 @@ export type Row =
   | { kind: 'loginQr'; form: LoginForm & { title: string; hint: string; width: number } }
   | { kind: 'signedAccount'; links: LoginForm['links'] }
   | { kind: 'extensions' | 'extensionPanel'; width: number }
+  | {
+      kind: 'inbox';
+      tabs: { id: string; label: string; dot: boolean; active: boolean }[];
+      empty: string;
+      system: boolean;
+      notice: string | null;
+    }
+  | { kind: 'rankingSummary' }
   | { kind: 'tileGrid' }
   | { kind: 'feedEnd'; label: string }
   | {
       kind:
-        | 'inbox'
         | 'activity'
         | 'blocks'
         | 'profileHeader'
@@ -263,6 +306,8 @@ export type SearchWidget =
   | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkRows' };
 export type Plan = {
   [template]?: PageTemplate;
+  title?: string;
+  catalog?: CatalogPart[];
   surface: 'scroll' | 'stage' | 'stream' | 'discussion';
   keyboard?: boolean;
   pinned?: 'creators' | 'messages';

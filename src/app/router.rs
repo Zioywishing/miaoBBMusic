@@ -310,6 +310,7 @@ impl App {
 
 #[derive(Deserialize)]
 struct PageState {
+    projection: Option<Value>,
     generation: u64,
     loading: bool,
     fetching: bool,
@@ -328,6 +329,15 @@ impl App {
         }
         match self.scene.script.program().navigation::<PageState>(&event) {
             Ok(page) => {
+                if let Some(mut projection) = page.projection {
+                    field_numbers(&mut projection, false);
+                    self.screen.fields = if projection.as_object().is_some_and(|m| m.is_empty()) {
+                        Value::Null
+                    } else {
+                        projection
+                    };
+                    self.scene.composition.invalidate();
+                }
                 self.generation = page.generation;
                 self.loading = page.loading;
                 self.fetching = page.fetching;
@@ -390,6 +400,12 @@ pub(super) enum PageIntent<'a> {
     KeywordSaved,
     OpenQueue,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ControlProjection {
+    Page(Value),
+    Tray(Value),
+}
 impl App {
     pub(super) fn reset_fields(&mut self) {
         match self
@@ -423,8 +439,18 @@ impl App {
         self.receive_projection(json!({"op":"intent","generation":self.generation,"stamp":self.tray_stamp,"intent":intent}),photo)
     }
     fn receive_projection(&mut self, event: Value, photo: Option<Value>) -> bool {
-        match self.scene.script.program().navigation::<Value>(&event) {
-            Ok(mut view) if view.is_object() => {
+        match self
+            .scene
+            .script
+            .program()
+            .navigation::<Option<ControlProjection>>(&event)
+        {
+            Ok(Some(ControlProjection::Tray(mut values))) if values.is_object() => {
+                field_numbers(&mut values, false);
+                self.tray_view = values;
+                true
+            }
+            Ok(Some(ControlProjection::Page(mut view))) if view.is_object() => {
                 field_numbers(&mut view, false);
                 if let Some(photo) = photo
                     && view["index"] == photo["index"]

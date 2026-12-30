@@ -1,6 +1,6 @@
-import type { Capabilities, Completion } from './reads';
-import { Inbox, type InboxEvent, type InboxView } from '../stores/inbox';
-import type { SuggestionEvent, SuggestionSession } from '../contracts/suggestions';
+import type { Capabilities, Completion } from './services/reads';
+import { Inbox, type InboxEvent, type InboxView } from './stores/inbox';
+import type { SuggestionEvent, SuggestionSession } from './contracts/suggestions';
 
 type Input =
   | { type: 'moveSuggestion'; page: number; down: boolean }
@@ -32,6 +32,8 @@ export function createEvents(
     effects.suggestions = { page, term, items };
   });
   return {
+    unread: inbox.counts,
+    suggestVisible: (page: number) => suggestions.visible(page),
     dispatch_batch(event: Input) {
       switch (event.type) {
         case 'complete':

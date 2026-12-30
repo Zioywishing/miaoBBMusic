@@ -262,6 +262,7 @@ fn cover_matrix(scale: f32, w: f32, h: f32) -> sk::Matrix {
 // A static widget owns text, shapes and hit bindings. Slot-backed images,
 // scroll controllers and transient menus have their own resource lifetimes.
 pub(crate) struct StaticWidget {
+    pub painted: bool,
     pub inputs: serde_json::Value,
     pub roots: Vec<NodeId>,
     pub actions: HashMap<NodeId, Action>,
@@ -291,7 +292,6 @@ pub struct Scene {
     pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
 
-    pub(crate) feed_controls: crate::tiles::FeedCache,
     pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
 
     pub mini_shift: Slot<sk::Matrix>,
@@ -470,7 +470,6 @@ impl Scene {
             search_body_alpha: engine.create_slot(1.),
             search_rect: None,
 
-            feed_controls: Default::default(),
             composition: Default::default(),
 
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
@@ -935,11 +934,26 @@ impl Scene {
         if let Some(widget) = self.static_widgets.remove(&parent) {
             self.router.on_nodes_removed(&widget.roots);
             for root in widget.roots {
-                engine.remove_node(root)?;
+                // LIM may already have removed this whole subtree together
+                // with its owning Show or For. Node ids include a generation.
+                if engine.contains_node(root) {
+                    engine.remove_node(root)?;
+                }
             }
             for id in widget.actions.keys() {
                 self.actions.remove(id);
             }
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_widgets(&mut self, engine: &mut UiEngine) -> Result<()> {
+        let retired: Vec<_> = self
+            .static_widgets
+            .iter()
+            .filter_map(|(&key, item)| (!item.painted).then_some(key))
+            .collect();
+        for key in retired {
+            self.release_widget(engine, key)?;
         }
         Ok(())
     }
@@ -999,6 +1013,9 @@ impl Scene {
             }
         }
         self.windows.get_mut().clear();
+        for widget in self.static_widgets.values_mut() {
+            widget.painted = false;
+        }
         if self.static_widgets.is_empty() {
             self.actions.clear();
         } else {

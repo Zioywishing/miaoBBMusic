@@ -18,9 +18,6 @@ impl<T> Projection<T> {
     pub(crate) fn invalidate(&mut self) {
         self.1 = true;
     }
-    pub(crate) fn matches(&self, input: &Value) -> bool {
-        self.0.as_ref().is_some_and(|(old, _)| old == input)
-    }
     pub(crate) fn peek(&self) -> Option<&T> {
         self.0.as_ref().map(|(_, value)| value.as_ref())
     }
@@ -95,6 +92,8 @@ pub(crate) struct Composition {
     pub keyboard: bool,
     pub pinned: Option<Header>,
     #[serde(default)]
+    pub catalog: Vec<crate::extensions::CatalogPart>,
+    #[serde(default)]
     pub spacing: f32,
     #[serde(default, rename = "headerHeight")]
     pub header_height: f32,
@@ -122,6 +121,7 @@ pub(crate) enum Row {
         height: f32,
     },
     Tiles(Tiles),
+    RankingSummary,
     TileGrid,
     FeedEnd {
         label: String,
@@ -129,12 +129,14 @@ pub(crate) enum Row {
     Search {
         widget: crate::search_ui::Widget,
     },
-    Inbox,
+    Inbox(crate::library_ui::Mailbox),
     Shelf(crate::library_ui::Shelf),
     SettingsAccount {
         account: crate::settings_ui::Hub,
     },
     SettingsLinks {
+        group: String,
+        height: f32,
         items: Vec<crate::settings_ui::Link>,
     },
     SettingControls {
@@ -277,6 +279,8 @@ pub(crate) struct Profile {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tiles {
+    pub play: Option<String>,
+    pub plan: crate::catalog::FeedPlan,
     pub ranked: bool,
     pub gap: f32,
     pub content: Contents,

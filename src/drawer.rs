@@ -540,7 +540,31 @@ pub fn render(
                 end = flow.y;
                 return;
             } else if section == "plugins" {
-                flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
+                match decide::<Vec<crate::extensions::CatalogPart>>(
+                    &d.vm,
+                    "catalog",
+                    extensions.catalog_facts(false),
+                ) {
+                    Ok(parts) => {
+                        for part in parts.iter() {
+                            flow.y += extensions
+                                .package_widget(flow.ui, part, inset, flow.y, inner, true);
+                        }
+                        flow.y += 4.;
+                    }
+                    Err(message) => {
+                        flow.y += flow.ui.text(
+                            &message,
+                            inset,
+                            flow.y,
+                            inner,
+                            13.,
+                            false,
+                            flow.ui.p.danger,
+                            2,
+                        )
+                    }
+                }
                 flow.y += 4.;
             }
             match downloads.as_ref() {

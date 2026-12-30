@@ -257,7 +257,7 @@ test('routes restore screen fields on back, and reset handles, inputs and notice
   call('session', { op: 'boot', auth: alice, settings: {} });
   const { generation } = nav({ op: 'lifecycle', step: 'start', route: a });
   const action = { op: 'intent', generation, intent: { kind: 'localQuery', value: 'mine' } };
-  expect(nav(action)).toEqual({ localQuery: 'mine' });
+  expect(nav(action)).toEqual({ page: { localQuery: 'mine' } });
   expect(nav({ op: 'control', generation, control: { unknown: 'leak' } })).toBeNull();
   const section = { $u64: alice.uid };
   expect(nav({ op: 'intent', generation, intent: { kind: 'section', id: section } })).toBeNull();
@@ -325,24 +325,27 @@ test('page actions belong to a mounted instance and expire with their account', 
   const ticket = open();
   expect(dispatch(first, query, settings)).toBeNull();
   expect(dispatch(first, { kind: 'findSubtitle', text: 'boom' }, ticket)).toBeNull();
-  expect(dispatch(first, query, ticket)).toEqual({ drawerQuery: 'xyz' });
+  expect(dispatch(first, query, ticket)).toEqual({ tray: { drawerQuery: 'xyz' } });
+  expect(nav({ op: 'readView' })).toEqual({});
   call('overlays', { op: 'close', animate: true, reduced: false, playing: true });
   expect(dispatch(first, query, ticket)).toBeNull();
   const next = open();
   expect(dispatch(first, query, ticket)).toBeNull();
-  expect(dispatch(first, query, next)).toEqual({ drawerQuery: 'xyz' });
+  expect(dispatch(first, query, next)).toEqual({ tray: { drawerQuery: 'xyz' } });
   play('43');
   expect(dispatch(first, query, next)).toBeNull();
   expect(nav({ op: 'readView' })).toEqual({});
   nav({ op: 'lifecycle', step: 'cancel', generation: first });
   const detail = start('detail', { videoId: 'BV1' });
-  expect(dispatch(detail, section)).toEqual({ watchSection: section.id, seasonFilter: '' });
+  expect(dispatch(detail, section)).toEqual({
+    page: { watchSection: section.id, seasonFilter: '' },
+  });
   nav({ op: 'change', from: { name: 'detail', params: {} }, to: { name: 'search', params: {} } });
   expect(dispatch(detail, section)).toBeNull();
   nav({ op: 'push', from: { name: 'detail', params: {} } });
   nav({ op: 'lifecycle', step: 'cancel', generation: detail });
   const generation = start('search');
-  expect(dispatch(generation, search)).toEqual({ filterOpen: true });
+  expect(dispatch(generation, search)).toEqual({ page: { filterOpen: true } });
   expect(dispatch(detail, section)).toBeNull();
   for (const auth of [bob, alice]) {
     call('session', {
@@ -354,6 +357,36 @@ test('page actions belong to a mounted instance and expire with their account', 
     const current = start('search');
     expect(nav({ op: 'readView' })).toEqual({});
     expect(dispatch(generation, search)).toBeNull();
-    expect(dispatch(current, search)).toEqual({ filterOpen: true });
+    expect(dispatch(current, search)).toEqual({ page: { filterOpen: true } });
   }
+});
+
+test('same route name cannot transfer blocklist edits, local queries or video controls to a new identity', () => {
+  const call = mount();
+  const mountPage = (name: string, params: object) =>
+    call('navigation', { op: 'lifecycle', step: 'select', route: { name, params } }).generation;
+  const action = (generation: number, intent: object) =>
+    call('navigation', { op: 'intent', generation, intent });
+  const view = () => call('navigation', { op: 'readView' });
+  const block = mountPage('settings', { section: 'blocklist' });
+  const edit = { kind: 'pattern', text: 'abc' };
+  expect(action(block, edit).page.draftPattern).toBe('abc');
+  mountPage('settings', { section: 'backup' });
+  expect(action(block, edit)).toBeNull();
+  expect(view()).toEqual({});
+  mountPage('settings', { section: 'blocklist' });
+  expect(view()).toEqual({});
+  const folders = mountPage('favorites', { folderId: 1 });
+  const search = { kind: 'localQuery', value: 'test' };
+  expect(action(folders, search).page.localQuery).toBe('test');
+  mountPage('favorites', { folderId: 2 });
+  expect(view()).toEqual({});
+  mountPage('favorites', { tab: 'cloud' });
+  expect(action(folders, search)).toBeNull();
+  const video = mountPage('detail', { videoId: 'BV1' });
+  expect(action(video, { kind: 'descriptionOpen', value: true }).page.descriptionOpen).toBe(true);
+  mountPage('detail', { videoId: 'BV1', partId: '22' });
+  expect(view().descriptionOpen).toBe(true);
+  mountPage('detail', { videoId: 'BV2' });
+  expect(view()).toEqual({});
 });

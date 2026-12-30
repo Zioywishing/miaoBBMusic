@@ -1,3 +1,4 @@
+import { computed, signal } from '@lim/signals-runtime';
 import { discussionEvent, type DiscussionEvent } from './requests';
 
 type Social<T extends DiscussionEvent['type']> = Extract<DiscussionEvent, { type: T }>;
@@ -75,11 +76,11 @@ export function createComposer() {
   type Draft = ReturnType<typeof address>;
   const drafts = new Map<string, Draft>();
   let editing: Draft | undefined;
-  let transmission: 'idle' | 'sending' | 'failed' = 'idle';
-  const delivery = () => ({
-    sending: transmission === 'sending',
-    failed: transmission === 'failed',
-  });
+  const transmission = signal<'idle' | 'sending' | 'failed'>('idle');
+  const delivery = computed(() => ({
+    sending: transmission() === 'sending',
+    failed: transmission() === 'failed',
+  }));
   let last: Draft | undefined;
   let thread: Thread | undefined;
   let interrupted = false;
@@ -112,14 +113,14 @@ export function createComposer() {
     switch (e.type) {
       case 'leave':
         drafts.clear();
-        transmission = 'idle';
+        transmission('idle');
         editing = last = thread = undefined;
         interrupted = false;
         reads.clear();
         return null;
       case 'begin': {
         if (editing) return null;
-        transmission = 'idle';
+        transmission('idle');
         editing = address(e.address);
         const restore = drafts.delete(editing.key);
         if (last?.key === editing.key) last = undefined;
@@ -135,7 +136,7 @@ export function createComposer() {
           last = editing;
           drafts.set(key, last);
         }
-        transmission = 'idle';
+        transmission('idle');
         editing = undefined;
         return { key, keep: drafts.has(key), visible: visible() };
       }
@@ -143,15 +144,15 @@ export function createComposer() {
         if (!editing) return null;
         const plan = decide({
           ...e,
-          pending: transmission === 'sending',
+          pending: transmission() === 'sending',
           root: editing.root,
           parent: editing.parent,
         });
-        if (plan?.submit) transmission = 'sending';
+        if (plan?.submit) transmission('sending');
         return { ...plan, ...delivery() };
       }
       case 'sendFailed':
-        if (editing && transmission === 'sending') transmission = 'failed';
+        if (editing && transmission() === 'sending') transmission('failed');
         return delivery();
       case 'focus': {
         const plan = decide(e);
@@ -230,8 +231,8 @@ export function createComposer() {
         const plan = decide(e);
         if (!plan || plan.previewLimit === undefined) throw new Error('无效的发送结果');
         if (plan.thread) thread?.ids.add(e.id);
-        const close = transmission === 'sending' && !!editing;
-        transmission = 'idle';
+        const close = transmission() === 'sending' && !!editing;
+        transmission('idle');
         return { ...plan, close };
       }
       case 'changed': {

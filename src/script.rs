@@ -475,6 +475,23 @@ mod tests {
         let stable = engine.slot_count();
         p["snapshot"]["search"] = json!({"suggest":true,"editing":true,"draft":true});
         p["failed"] = true.into();
+        let owner = script.program();
+        let event = |e: Value| -> Result<Value> {
+            owner.dispatch_batch::<()>(&e)?;
+            owner.take_effects(&())
+        };
+        assert_eq!(
+            event(json!({"type":"edit","page":1,"text":"词","direct":false,"composing":false}))?["delayMs"],
+            200
+        );
+        event(json!({"type":"due","focused":true,"page":1,"text":"词"}))?;
+        let stale = script.present(&mut engine, &p)?;
+        assert_eq!(stale.children.len(), 2);
+        assert_eq!(stale.children[0], bar);
+        let suggestions = event(
+            json!({"type":"complete","results":[{"id":1,"Ok":{"term":"词","items":["词条"]}}]}),
+        )?;
+        assert_eq!(suggestions["suggestions"]["items"], json!(["词条"]));
         let suggest = script.present(&mut engine, &p)?;
         assert_eq!(suggest.children.len(), 3);
         assert_eq!(bar, suggest.children[0]);

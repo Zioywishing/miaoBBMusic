@@ -268,6 +268,7 @@ impl App {
         self.media.dormant_dismissed = false;
         let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
         if plan.epoch != self.media.controller_epoch {
+            self.tray_view = Value::Null;
             self.finish_extension_update();
             self.media.controller_epoch = plan.epoch;
         }
@@ -320,6 +321,7 @@ impl App {
             Err(e) => self.notify(e.to_string()),
         }
         let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
+        self.tray_view = Value::Null;
         self.player.stop();
         self.finish_extension_update();
         self.tracks.clear();
@@ -440,6 +442,13 @@ impl App {
                         .player::<Option<MediaEpoch>>(&event)
                     {
                         Ok(Some(plan)) => {
+                            if self.media.controller_epoch != plan.epoch {
+                                self.tray_view = Value::Null;
+                                self.forget_drawer();
+                                if matches!(self.modal, Some(Modal::Drawer(_))) {
+                                    self.close_modal(false);
+                                }
+                            }
                             self.invalidate_downloads();
                             self.finish_extension_update();
                             self.media.controller_epoch = plan.epoch;

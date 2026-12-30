@@ -65,6 +65,51 @@ class VMContract(unittest.TestCase):
         self.assertCountEqual(installed, expected + ["present", "update", "unmount"])
         self.assertIn("Rc<LimJsRuntime>", source("src/bindings/mod.rs"))
 
+    def test_imports_respect_page_ownership_and_have_no_cycles(self):
+        # Include type imports and re-exports. The build generates finite search
+        # keys from the same table as the Search page.
+        graph = r"""
+            import ts from "typescript";
+            import path from "path";
+            const root=path.resolve("app");
+            const config=ts.parseJsonConfigFileContent(ts.readConfigFile("tsconfig.json", ts.sys.readFile).config,ts.sys,process.cwd());
+            const program=ts.createProgram(config.fileNames,config.options);
+            const graph={};
+            for(const f of program.getSourceFiles()) {
+              const file=path.relative(root,f.fileName)
+              if(file.startsWith("..")||file.endsWith(".test.ts")) continue;
+              const deps=graph[file]=new Set();
+              function visit(n) {
+                let literal;
+                if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n))literal=n.moduleSpecifier;
+                if(ts.isImportTypeNode(n))literal=n.argument.literal;
+                if(ts.isCallExpression(n)&&n.expression.kind===ts.SyntaxKind.ImportKeyword)literal=n.arguments[0]
+                if(literal&&ts.isStringLiteral(literal)) {
+                  const module=ts.resolveModuleName(literal.text,f.fileName,config.options,ts.sys).resolvedModule;
+                  if(!module)throw new Error(file+' '+literal.text)
+                  const next=path.relative(root,module.resolvedFileName);
+                  if(!next.startsWith('..')) deps.add(next);
+                }
+                ts.forEachChild(n,visit)
+              }
+              visit(f);
+            }
+            let seen=new Set();
+            function scan(node,stack=[]) {
+             if(stack.includes(node)){console.log('cycle',stack.slice(stack.indexOf(node)),node); return;}
+             if(seen.has(node))return;
+             seen.add(node)
+             for(const dep of graph[node]) {
+               if(dep.startsWith('pages/') && !(node.startsWith('pages/'+dep.split('/')[1]+'/')||['App.ts','createOwners.ts','router/pages.ts','router/cli.ts'].includes(node)))console.log('private',node,dep);
+               if(/^(contracts|native|components|services|theme|composables|types)\//.test(node)&&/^(layouts|features|stores|router\/(?!routes\.ts))\//.test(dep))console.log('edge',node,dep);
+               scan(dep,[...stack,node])
+             }
+            }
+            Object.keys(graph).forEach(n=>scan(n));if(!seen.has("App.ts"))throw new Error("missing root");
+        """
+        issues = subprocess.check_output(["bun", "-e", graph], cwd=ROOT, text=True)
+        self.assertEqual(issues, "")
+
     def test_media_and_headless_drivers_are_independent_of_ui_dispatch(self):
         for name in ("src/playback.rs", "src/android_playback.rs", "src/media/resolve.rs"):
             self.assertNotRegex(source(name).split("#[cfg(test)]")[0], r"crate::(?:catalog|library|app)::")

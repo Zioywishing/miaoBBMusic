@@ -16,6 +16,7 @@ struct Open {
 impl App {
     // Called after the owner drops the corresponding modal and message tickets.
     pub(super) fn clear_overlays(&mut self) {
+        self.tray_view = Value::Null;
         self.updater.abort_all();
         self.modal = None;
         self.drawer_parent = None;

@@ -68,6 +68,8 @@ export function createRouter(onRoute?: (route: Route) => void, views = new PageS
         if (result.current && e.step === 'cancel') views.suspend();
         else if (result.current && e.route && (e.step === 'start' || e.step === 'select'))
           views.enter(e.route);
+        if (result.current && e.route && (e.step === 'start' || e.step === 'select'))
+          return { ...result, projection: views.event({ op: 'readView' }, current.version) };
         return result;
       }
       case 'load':

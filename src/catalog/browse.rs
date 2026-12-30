@@ -53,7 +53,7 @@ enum Plan {
     Live(LivePlan),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FeedPlan {
     title: String,
@@ -61,27 +61,26 @@ pub(crate) struct FeedPlan {
     payload: Value,
     save: Option<String>,
     pub(crate) show: bool,
-    pub(crate) queue: bool,
     pub(crate) empty: String,
     tabs: Vec<Tab>,
     pub(crate) picker: Option<Picker>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 enum FeedMethod {
     Recommended,
     Ranking,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct Tab {
     label: String,
     active: bool,
     params: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(crate) struct Picker {
     source: IssueSource,
     selected: Option<u32>,
@@ -90,7 +89,7 @@ pub(crate) struct Picker {
     failure: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 enum IssueSource {
     Cached,

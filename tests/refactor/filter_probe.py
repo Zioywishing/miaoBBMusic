@@ -1,4 +1,4 @@
-"""Exercise a TS-only search extension in a scratch checkout and a real LIM screen."""
+"""Build TS-only search, panel order and autoplay changes against unchanged native code."""
 import difflib
 import os
 from pathlib import Path
@@ -70,6 +70,74 @@ fn search_rail_contract_probe() {
 """
 
 
+PANEL_PROBE=r"""
+#[test]
+fn panel_contract_probe() {
+    let mut b=Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138.,711.,1.);
+    b.settled();
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::new("detail",json!({"videoId":"BV1test"})));
+    assert!(b.app.page_event("select",false));
+    b.app.screen.stale=false;
+    b.app.screen.edit().blocks.push(Block::Hero(crate::model::Card {
+        title:"测试".into(),meta:String::new(),cover:String::new(),badge:String::new(),action:Action::None
+    }));
+    b.app.screen.edit().extra=json!({"detail":{"bvid":"BV1test","aid":42,"parts":[{"id":"1"},{"id":"2"}]},
+        "comments":{"items":[],"isEnd":true,"total":0,"oidStr":"42"},"supplemented":true});
+    b.app.invalidate();
+    b.draw();
+    let button=|b:&mut Bench,key:&str|{
+        let id=b.app.scene.actions.iter().find_map(|(&node,a)|{
+          matches!(a,Action::Run("watch.tab",p) if p["tab"]==key).then_some(node)
+        }).unwrap();
+        b.app.scene.bounds(&mut b.engine,id).unwrap().center()
+    };
+    let comments=button(&mut b,"comments");
+    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
+    b.tap(comments.x,comments.y);
+    b.draw();
+    assert_eq!(b.app.screen.param("watchSide"),"comments");
+    assert!(b.app.scene.lanes.contains_key("watch-side-comments"));
+    let queue=button(&mut b,"queue");
+    println!("New queue panel {:?}, comments {:?}",queue,comments);
+    assert!(queue.x<comments.x);
+    b.tap(queue.x,queue.y);
+    b.draw();
+    assert_eq!(b.app.screen.param("watchSide"),"queue");
+    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
+}
+"""
+
+QUEUE_PROBE=r"""
+#[tokio::test]
+async fn autoplay_contract_probe() {
+    let (_dir,host)=fixture(json!({"enablePlayQueue":true,"autoPlayNext":true})).await;
+    let mut q=Queue::new(host,Handle::current());
+    until(&mut q, |q| q.view.ready).await;
+    q.enqueue(vec![row(1),row(2)],false);
+    q.begin(&action(1));
+    q.ended();
+    assert!(q.countdown.is_none());
+    assert_eq!(q.take_action(),Some(action(2)));
+    q.ended();
+    assert!(q.take_action().is_none());
+    println!("queued video advanced immediately once");
+}
+"""
+
+
+def change(dest,path,anchor,replace):
+    component=dest/path
+    previous=component.read_text()
+    assert previous.count(anchor)==1
+    updated=previous.replace(anchor,replace)
+    component.write_text(updated)
+    print("".join(difflib.unified_diff(previous.splitlines(True),updated.splitlines(True),
+                                     fromfile=path,tofile=path)),flush=True)
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="search-rail-") as directory:
         dest = Path(directory)
@@ -79,17 +147,23 @@ def run():
             (dest/path).symlink_to(ROOT/path)
         shutil.copyfile(ROOT/"Cargo.lock",dest/"Cargo.lock")
         with (dest/"src/app/tests.rs").open("a") as test:
-            test.write(PROBE)
-        component = dest/"app/pages/Search/components/SearchFilters.ts"
-        previous = component.read_text()
+            test.write(PROBE+PANEL_PROBE)
+        with (dest/"src/queue/tests.rs").open("a") as test:
+            test.write(QUEUE_PROBE)
         anchor = "export const videos: Filter[] = ["
-        assert previous.count(anchor) == 1
-        updated = previous.replace(anchor,anchor+EXTRA)
-        component.write_text(updated)
-        print("".join(difflib.unified_diff(previous.splitlines(True), updated.splitlines(True),fromfile="SearchFilters.ts",tofile="SearchFilters.ts")),flush=True)
+        change(dest,"app/pages/Search/components/SearchFilters.ts",anchor,anchor+EXTRA)
+        anchor = "const active = tabs.find("
+        change(dest,"app/features/playback/watch.ts",anchor,
+               "tabs.sort((a,b)=>Number(b.id==='queue')-Number(a.id==='queue'));\n  "+anchor)
+        anchor="if (automatic && this.playing && this.playing.videoId !== target.videoId)"
+        change(dest,"app/stores/queue/index.ts",anchor,anchor.replace("automatic &&","automatic && !p.enabled &&"))
         subprocess.run(["bun","run","typecheck"],cwd=dest,check=True)
         env={**os.environ,"CARGO_TARGET_DIR":str(ROOT/"target")}
-        subprocess.run(["cargo","+1.95.0","test","--locked","--features","fixtures","--lib","--","--exact","app::tests::search_rail_contract_probe","--nocapture"],cwd=dest,env=env,check=True)
+        result=subprocess.run(["cargo","+1.95.0","test","--locked","--features","fixtures","--lib","--","contract_probe","--nocapture","--test-threads=1"],
+                              cwd=dest,env=env,text=True,stdout=subprocess.PIPE)
+        print(result.stdout)
+        result.check_returncode()
+        assert "3 passed; 0 failed;" in result.stdout
 
 
 if __name__=="__main__":

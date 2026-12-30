@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { createEvents } from './events';
-import { Capabilities } from './reads';
-import type { Port } from '../native/tasks';
-import { Suggestions } from '../pages/Search/composables/useSuggestions';
+import { createEvents } from './receipts';
+import { Capabilities } from './services/reads';
+import type { Port } from './native/tasks';
+import { Suggestions } from './pages/Search/composables/useSuggestions';
 
 function setup() {
   const sent: unknown[][] = [];

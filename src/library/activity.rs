@@ -586,14 +586,20 @@ fn message_row(item: &Value) -> Block {
     )
 }
 
-pub(super) async fn messages(host: &Host, params: &Value, account: Value) -> Result<Page> {
+pub(super) async fn messages(
+    host: &Host,
+    params: &Value,
+    account: Value,
+    plan: &Value,
+) -> Result<Page> {
     let mut p = page("消息");
-    let kind = params["tab"].as_str().unwrap_or("reply");
+    let kind = s(&plan["active"]);
     let method = match kind {
         "at" => "messages.at",
         "like" => "messages.like",
         "system" => "messages.system",
-        _ => "messages.reply",
+        "reply" => "messages.reply",
+        _ => return Err("无效的消息类型".into()),
     };
     let (data, counts) = tokio::join!(
         call(
@@ -614,23 +620,20 @@ pub(super) async fn messages(host: &Host, params: &Value, account: Value) -> Res
     let data = data?;
     let counts = counts.unwrap_or_default();
     p.blocks.push(Block::Buttons(
-        [
-            ("reply", "回复我的"),
-            ("at", "@ 我的"),
-            ("like", "收到的赞"),
-            ("system", "系统通知"),
-        ]
-        .into_iter()
-        .map(|(value, label)| {
-            let count = number(&counts[value]);
-            let text = if count == 0 {
-                label.into()
-            } else {
-                format!("{label} {count}")
-            };
-            tab(&text, "messages", json!({"tab":value}), value == kind)
-        })
-        .collect(),
+        list(&plan["tabs"])
+            .iter()
+            .map(|entry| {
+                let value = s(&entry["id"]);
+                let label = s(&entry["label"]);
+                let count = number(&counts[value]);
+                let text = if count == 0 {
+                    label.into()
+                } else {
+                    format!("{label} {count}")
+                };
+                tab(&text, "messages", json!({"tab":value}), value == kind)
+            })
+            .collect(),
     ));
     let items = list(&data["items"]);
     if items.is_empty() {

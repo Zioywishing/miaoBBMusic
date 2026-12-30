@@ -1,3 +1,4 @@
+import { mailbox } from '../../stores/inbox';
 import { uint, text, maxU64, type Fields } from '../../utils/scalars';
 // IDs, timestamps and counts arrive as decimal strings. Cursors and media
 // metadata stay in the native result and are referenced by field or index.
@@ -53,6 +54,7 @@ export function request(name: string, p: Fields, status: unknown) {
     timelineType: String(uint(p.timelineType) || 1n),
     order: typeof p.order === 'string' ? p.order : 'mtime',
     recentLimit: 12,
+    inbox: kind === 'messages' ? mailbox(p.tab) : undefined,
   };
 }
 

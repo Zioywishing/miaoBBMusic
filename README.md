@@ -60,11 +60,14 @@
 
 ## 代码分工
 
+各路由的组件、写入者、原生控件与回归入口见[页面和状态边界](docs/state-ownership-0.4.0.md)。
+
 | 位置 | 职责 |
 | --- | --- |
 | [app/App.ts](app/App.ts)、[app/layouts/Shell.ts](app/layouts/Shell.ts) | 在 QuickJS 上挂载 Signals 根节点。根据主题、视口和路由计算页面及导航层，控制新旧页面叠放、封面形变和全屏伸缩。 |
+| [app/pages](app/pages)、[app/features](app/features)、[app/stores](app/stores) | 页面结构、跨页能力、会话与偏好、队列及业务动作。 |
 | [src/script.rs](src/script.rs)、[src/scene.rs](src/scene.rs)、[src/ui.rs](src/ui.rs) | 把 TS 层与 LIM 视口连接，在页面节点下挂载 Rust 控件。维护可复用的图片槽、滚动区域、命中测试、文本和绘制。 |
-| [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 路由、编辑和手势、播放与队列状态、异步结果校验、数据查询与写入。首页、搜索、详情、设置等具体页面主要由 Rust 绘制。 |
+| [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 执行原生请求、回包校验、命中、编辑、资源和持久化。保留排版、长列表窗口和高频播放控件。 |
 | [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、标准不透明 `GLSurfaceView`、JNI、原生文本编辑、系统文件选择器、屏幕旋转、硬件视频纹理导入和 Media3。 |
 | [lim](lim) | 随库固定的 [LIM 框架](https://github.com/Zioywishing/lim)源码（Rust 核心、绑定与插件）。说明见 [lim/README.md](lim/README.md)。 |
 | [src/core](src/core)、[src/host](src/host)、[src/contracts](src/contracts) | 数据源、离线存储、宿主请求与 Rust 协议类型 |

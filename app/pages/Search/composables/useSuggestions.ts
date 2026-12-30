@@ -1,17 +1,28 @@
+import { signal, computed, batch } from '@lim/signals-runtime';
 import type { SuggestionEvent } from '../../../contracts/suggestions';
 import type { Capabilities, ReadTask } from '../../../services/reads';
 
 export class Suggestions {
   private edit = 0;
-  private current: { page: number; term: string; items: string[] } | undefined;
-  private index = -1;
+  private readonly matches = signal<{ page: number; term: string; items: string[] } | undefined>(
+    undefined,
+  );
+  private readonly selected = signal(-1);
+  private readonly cursor = computed(() => {
+    const current = this.matches();
+    return current ? { ...current, index: this.selected() } : undefined;
+  });
+  visible(page: number) {
+    const current = this.matches();
+    return current?.page === page && current.items.length > 0;
+  }
   move(page: number, down: boolean) {
-    const current = this.current;
+    const current = this.matches();
     if (!current || current.page !== page || !current.items.length) return;
     const count = current.items.length;
-    this.index =
-      this.index < 0 ? (down ? 0 : count - 1) : (this.index + (down ? 1 : -1) + count) % count;
-    return { ...current, index: this.index };
+    const index = this.selected();
+    this.selected(index < 0 ? (down ? 0 : count - 1) : (index + (down ? 1 : -1) + count) % count);
+    return this.cursor();
   }
   private request: ReadTask<string[]> | undefined;
   private draft: { page: number; text: string } | undefined;
@@ -32,8 +43,10 @@ export class Suggestions {
         (items) => {
           if (revision === this.edit) {
             this.request = undefined;
-            this.current = { page: draft.page, term: draft.text, items };
-            this.index = -1;
+            batch(() => {
+              this.matches({ page: draft.page, term: draft.text, items });
+              this.selected(-1);
+            });
             this.publish(draft.page, draft.text, items);
           }
         },
@@ -45,8 +58,10 @@ export class Suggestions {
       return null;
     }
     this.edit++;
-    this.current = undefined;
-    this.index = -1;
+    batch(() => {
+      this.matches(undefined);
+      this.selected(-1);
+    });
     this.request?.cancel();
     this.request = undefined;
     this.draft = undefined;

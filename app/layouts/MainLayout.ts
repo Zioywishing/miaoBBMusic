@@ -94,6 +94,7 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
         },
         scope,
         state: () => address()!,
+        plan: () => plan()!,
         items: rows,
         widget: part,
         named: (kind) => part(address()!.route + '/' + kind + '/0'),
@@ -165,6 +166,7 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
     body.node,
     Show({ when: scrolling, children: () => part('header') }),
     back,
+    Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
     part('foreground'),
   ];
   function present(input: Address) {

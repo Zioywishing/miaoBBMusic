@@ -16,7 +16,7 @@ import { WatchLater } from '../pages/WatchLater';
 import { Favorites, model as FavoritesModel } from '../pages/Favorites';
 import { title } from './titles';
 import type { ShellState } from '../layouts/Shell';
-import { canonical, type Dest } from './routes';
+import { canonical, discussion, type Dest } from './routes';
 import { Login } from '../pages/Login';
 import { Plugins } from '../pages/Plugins';
 import { Plugin } from '../pages/Plugin';
@@ -29,6 +29,7 @@ import { Settings, model as SettingsModel } from '../pages/Settings';
 import type { Route } from './routes';
 import type { Controls } from '../composables/useControls';
 export type PageControls = Controls & {
+  notice?: () => string | undefined;
   open?: () => boolean | undefined;
   presentation?: ReturnType<
     typeof import('../features/episodes/model').detailPanels
@@ -36,32 +37,45 @@ export type PageControls = Controls & {
 };
 type Page = {
   view: (shell: ShellState, s: Snapshot) => Plan;
+  identity?: (address: Route) => unknown;
   model?: (address: Route) => PageControls | undefined;
 };
 export const plans: Record<Dest, Page> = {
   home: { view: Home },
   ranking: { view: Ranking },
   me: { view: Me },
-  detail: VideoDetail,
-  player: Player,
+  detail: { ...VideoDetail, identity: discussion },
+  player: { ...Player, identity: discussion },
   later: { view: WatchLater },
   downloads: { view: Downloads },
   history: { view: History },
   login: { view: Login },
   plugins: { view: Plugins },
   plugin: { view: Plugin },
-  live: { view: Live, model: LiveModel },
+  live: { view: Live, model: LiveModel, identity: ({ params: p }) => p.roomId },
   image: { view: Image, model: ImageModel },
   following: { view: Following, model: FollowingModel },
-  space: { view: Space, model: SpaceModel },
-  collection: { view: Collection, model: CollectionModel },
-  groups: { view: Groups, model: GroupsModel },
-  comments: { view: Comments, model: CommentsModel },
-  dynamic: { view: Dynamic, model: DynamicModel },
-  article: { view: Article, model: ArticleModel },
-  favorites: { view: Favorites, model: FavoritesModel },
-  messages: { view: Messages, model: MessagesModel },
-  settings: { view: Settings, model: SettingsModel },
+  space: { view: Space, model: SpaceModel, identity: ({ params: p }) => p.mid },
+  collection: {
+    view: Collection,
+    model: CollectionModel,
+    identity: ({ params: p }) => [p.mid, p.id],
+  },
+  groups: { view: Groups, model: GroupsModel, identity: ({ params: p }) => [p.mid, p.tagId] },
+  comments: { view: Comments, model: CommentsModel, identity: discussion },
+  dynamic: { view: Dynamic, model: DynamicModel, identity: discussion },
+  article: { view: Article, model: ArticleModel, identity: ({ params: p }) => p.dynamicId },
+  favorites: {
+    view: Favorites,
+    model: FavoritesModel,
+    identity: ({ params: p }) => [p.tab ?? 'local', p.pick, p.folderId],
+  },
+  messages: { view: Messages, model: MessagesModel, identity: ({ params: p }) => p.tab },
+  settings: {
+    view: Settings,
+    model: SettingsModel,
+    identity: ({ params: p }) => p.section ?? p.tab,
+  },
   search: { view: Search, model: SearchModel },
 };
 export { addressKeys };
@@ -87,7 +101,7 @@ export function compose(state: ShellState) {
   );
   return {
     ...plan,
-    title: title(state),
+    title: plan.title ?? title(state),
     fade: plan.surface === 'scroll' && (!plan.keyboard || state.params?.searchResults === true),
   };
 }

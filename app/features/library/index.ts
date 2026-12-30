@@ -49,7 +49,14 @@ type Event =
   | { op: 'selection'; scope: string; targets: Parameters<typeof selection>[1]; actual: Fields[] }
   | { op: 'confirmed'; writes: Parameters<typeof confirmed>[0]; added: string[]; removed: string[] }
   | { op: 'editFavorite'; video: string; edit: Fields }
-  | { op: 'draft'; p: Fields; rows: Fields[]; pending: boolean; loading: boolean }
+  | {
+      op: 'draft';
+      p: Fields;
+      rows: (Fields | null)[];
+      final?: boolean;
+      pending: boolean;
+      loading: boolean;
+    }
   | { op: 'import'; page: number; more: boolean; items: Fields[]; target: string; name: string };
 
 export function createLibrary(favorites: FavoriteDrafts) {
@@ -100,7 +107,7 @@ export function createLibrary(favorites: FavoriteDrafts) {
       case 'editFavorite':
         return favorites.edit(e.video, e.edit);
       case 'draft':
-        return favorites.view(String(e.p.pick ?? ''), e.rows, e.pending, e.loading);
+        return favorites.view(String(e.p.pick ?? ''), e.rows, e.pending, e.loading, e.final);
       case 'import':
         return importPlan(e.page, e.more, e.items, e.target, e.name);
     }
