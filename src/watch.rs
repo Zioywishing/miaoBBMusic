@@ -5,7 +5,8 @@ mod download;
 mod editor;
 mod rail;
 use crate::catalog::{social_id, token};
-use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::model::{Action, Button, Card, Page, Route};
+use crate::tracks::TrackWidget;
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
 pub(crate) use comments::{
@@ -393,6 +394,7 @@ fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
 
 pub(crate) struct Watch<'a> {
     failure: Option<&'a str>,
+    has_content: bool,
     tracks: TrackPanel<'a>,
     queue: crate::queue::ReadingQueue<'a>,
     detail: &'a Value,
@@ -432,6 +434,9 @@ impl<'a> Watch<'a> {
         let hero = page.poster.as_ref();
         Self {
             failure: page.failure.as_deref(),
+            // A player address without a media session resolves to a feed.
+            // A completed feed (including an empty grid) is not a pending video.
+            has_content: page.failure.is_some() || page.has_projection(),
             tracks,
             queue,
             detail,
@@ -516,7 +521,7 @@ impl<'a> Watch<'a> {
         let mut event = json!({
             "discussion":discussion,"query":query,"signed":auth["status"]=="authenticated","offline":d["offline"]==true,
             "hero":match self.hero.map(|c|&c.action){None=>"none",Some(Action::Play{..})=>"play",Some(Action::Live{..})=>"live",_=>"card"},
-            "loading":ui.loading,"hasContent":self.failure.is_some(),"playing":playing,"positioned":ui.position_ms>=1000,
+            "loading":ui.loading,"hasContent":self.has_content,"playing":playing,"positioned":ui.position_ms>=1000,
             "started":n(&extra["startMs"])>0,"pending":ui.pending,
             "selected":token(&p[if ui.w>DESKTOP{"watchSide"}else{"watchMobile"}]),"tab":token(&p["tab"]),
             "expanded":p["expandedInfo"]==true,"description":p["descriptionOpen"]==true,
@@ -642,12 +647,12 @@ pub(crate) fn present(
     script.present(engine, &props)
 }
 
-pub(crate) fn stage_facts(ui: &Ui<'_>, page: &Page) -> Value {
+pub(crate) fn stage_facts(ui: &Ui<'_>) -> Value {
     if !matches!(ui.route.name, "player" | "detail") {
         return Value::Null;
     }
 
-    json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default(),"hasContent":page.failure.is_some(),"hero":page.poster.is_some(),"detail":page.extra["detail"].is_object()})
+    json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default()})
 }
 
 impl Watch<'_> {
@@ -3273,7 +3278,7 @@ impl<'a> TrackPanel<'a> {
         let caption = &view.captions;
         let mut panel = Self {
             toggle: view.general.iter().find_map(|b| match b {
-                Block::Buttons(items) => items
+                TrackWidget::Buttons(items) => items
                     .iter()
                     .find(|b| matches!(b.action, Action::Run("tracks.subtitles", _))),
                 _ => None,
@@ -3292,7 +3297,7 @@ impl<'a> TrackPanel<'a> {
         };
         for b in &caption.rows {
             match b {
-                Block::Buttons(buttons) => {
+                TrackWidget::Buttons(buttons) => {
                     for button in buttons {
                         match lyric_op(&button.action) {
                             "file" | "paste" => panel.imports.push(button),
@@ -3301,7 +3306,7 @@ impl<'a> TrackPanel<'a> {
                         }
                     }
                 }
-                Block::Row {
+                TrackWidget::Row {
                     title,
                     action,
                     buttons,
@@ -5128,10 +5133,9 @@ mod tests {
             Action::Run("tracks.subtitles", json!({"enabled":false})),
         )
         .active(true);
-        let seek = |ms, end| Block::Row {
+        let seek = |ms, end| TrackWidget::Row {
             title: "第一句".into(),
             meta: "00:01".into(),
-            image: String::new(),
             action: Action::Run(
                 "player.seek",
                 json!({"ms":ms,"endMs":end,"secondaryText":"第一行译文"}),
@@ -5139,10 +5143,10 @@ mod tests {
             buttons: vec![],
         };
         let mut view = crate::tracks::TrackView::default();
-        view.general.push(Block::Buttons(vec![switch]));
+        view.general.push(TrackWidget::Buttons(vec![switch]));
         view.captions.rows.extend([
-            Block::Text("登录不是状态标志".into()),
-            Block::Section("章节".into()),
+            TrackWidget::Text("登录不是状态标志".into()),
+            TrackWidget::Text("章节".into()),
             seek(1100, 2000),
         ]);
         view.chapters.push(seek(12000, 22000));
@@ -5338,7 +5342,7 @@ mod tests {
             .update(ui.engine, ui.scene.viewport, ui.scene.root, &shell)
             .unwrap();
         let layout=present(&ui.scene.script,ui.engine,&json!({"route":"detail","w":390,"h":844,"loading":true,
-           "viewportHeight":844,"video":watch.snapshot(&ui,true,false),"snapshot":{"stage":stage_facts(&ui,&empty)}})).unwrap();
+           "viewportHeight":844,"video":watch.snapshot(&ui,true,false),"snapshot":{"stage":stage_facts(&ui)}})).unwrap();
         let crate::bindings::view::Row::Reading(spec) = &layout.rows[1] else {
             panic!("no loading column")
         };

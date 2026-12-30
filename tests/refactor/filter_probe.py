@@ -81,9 +81,9 @@ fn panel_contract_probe() {
     b.app.screen = Screen::new(Route::new("detail",json!({"videoId":"BV1test"})));
     assert!(b.app.page_event("select",false));
     b.app.screen.stale=false;
-    b.app.screen.edit().blocks.push(Block::Hero(crate::model::Card {
+    b.app.screen.edit().poster=Some(crate::model::Card {
         title:"测试".into(),meta:String::new(),cover:String::new(),badge:String::new(),action:Action::None
-    }));
+    });
     b.app.screen.edit().extra=json!({"detail":{"bvid":"BV1test","aid":42,"parts":[{"id":"1"},{"id":"2"}]},
         "comments":{"items":[],"isEnd":true,"total":0,"oidStr":"42"},"supplemented":true});
     b.app.invalidate();

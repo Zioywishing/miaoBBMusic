@@ -1,7 +1,8 @@
 //! Tracks for the current on-demand video part. NativeHost owns fetching and
 //! storage. The app submits player preference changes via settings.update.
 mod controls;
-pub(crate) use controls::TrackView;
+pub(crate) use controls::{TrackView, TrackWidget};
+mod panel;
 pub(crate) use danmaku::Style as DanmakuStyle;
 mod danmaku;
 mod data;
@@ -79,8 +80,8 @@ pub struct Tracks {
     secondary: Option<Choice>,
     offset_ms: i64,
     line_page: Option<usize>,
-    show_style: bool,
     dirty: bool,
+    panel: std::cell::OnceCell<Result<panel::Panel>>,
 }
 
 impl Tracks {
@@ -104,8 +105,8 @@ impl Tracks {
             secondary: None,
             offset_ms: 0,
             line_page: None,
-            show_style: false,
             dirty: false,
+            panel: Default::default(),
         }
     }
 
@@ -169,6 +170,7 @@ impl Tracks {
         if previous == Some(&next) {
             return;
         }
+        self.panel.take();
         if let Err(message) = self.update_preferences(next) {
             self.settings = Load::Error(message);
         }
@@ -195,6 +197,9 @@ impl Tracks {
             for track in &mut catalog.tracks {
                 changed |= track.cues.poll();
             }
+        }
+        if changed {
+            self.panel.take();
         }
         if changed && let Err(message) = self.sync(catalog_changed) {
             self.settings = Load::Error(message);

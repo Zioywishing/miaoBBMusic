@@ -25,7 +25,9 @@ export type InboxEvent =
       page: number;
       epoch: number;
       owner: boolean;
-      firstSystem: boolean;
+      channel: string | null;
+      continued: boolean;
+      cached: boolean;
       unread: unknown;
     }
   | {
@@ -107,14 +109,25 @@ export class Inbox {
         return;
       case 'loaded':
         if (!event.owner) return;
-        if (!this.receiving() && event.epoch === this.epoch && counts(event.unread)) {
+        if (
+          !event.cached &&
+          !this.receiving() &&
+          event.epoch === this.epoch &&
+          counts(event.unread)
+        ) {
           this.poll?.cancel();
           this.poll = undefined;
           this.epoch++;
           this.unread(event.unread);
         }
         this.watch =
-          event.firstSystem && !this.receiving() && this.unread()?.system !== 0 ? event.page : null;
+          channel(event.channel).id === 'system' &&
+          !event.continued &&
+          (!event.cached || this.unread() !== null) &&
+          !this.receiving() &&
+          this.unread()?.system !== 0
+            ? event.page
+            : null;
         this.emit();
         return;
       case 'visible': {

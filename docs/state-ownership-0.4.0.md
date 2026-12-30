@@ -69,7 +69,11 @@
 | 字幕和章节 | 主播放器和抽屉共享同一次更新的 TrackView，详情借用队列只读切片。弹幕样式由轨道控制器修改，抽屉从数值生成菜单 | 轨道不再追加到目录页。字幕、章节和弹幕分别投影，未挂载字幕的详情页不建立逐行歌词。原生处理时间、翻译对齐、滑动采样和词句窗口 | subtitle_rows_preserve、list_modes_and_insert_next、danmaku_picker_uses_current、drawer.test |
 | 更新和安装 | createUpdater 按检查、下载、安装票据推进状态，派生命令、按钮和提示。关闭时撤销后续回执资格 | UpdateDialog 持有原生资源与界面投影，退出帧沿用最后投影。下载进度、包校验、权限和系统操作保留在平台侧 | update.test、install_apk、update_dialog |
 
-通用页面已经移除 blocks 字段和通用块绘制入口。轨道控件内部仍有带操作载荷的 Block，原生命中区仍通过 Action 关联宿主资源。
+通用页面与轨道均已移除 Block。[createTracks](../app/stores/player/tracks.ts) 用信号维护选择与样式开合，切换媒体时重新初始化。[trackPanel](../app/features/playback/trackPanel.ts) 决定面板控件、文字和操作。原生 [panel.rs](../src/tracks/panel.rs) 负责针对当前轨道数据的控件投影与失效，[lyrics.rs](../src/tracks/lyrics.rs) 核对修订和当前媒体，文件内容与本地路径留在宿主。命中区仍通过 Action 关联宿主资源。
+
+消息页的 [Guest](../app/pages/Messages/components/Guest.ts) 由 LIM 节点、文字、图标与登录按钮组成。账号回执由 Inbox 在页面可见和恢复缓存时判断。真实引擎测试 `message_guest_button_and_native_icon_survive_relayout_and_expire_together` 验证无关提示出现时图标后代与按钮仍可用，跳转后两者均失效。收藏页由 TS 按当前分区和账号选择访客入口。
+
+[路由缓存](../app/router/cache.ts) 管理匹配身份及返回时恢复的栏位。榜单实际入口测试 `ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack` 从榜单地址检查各栏、周刊菜单与返回。空地址播放页在收到非视频内容后应显示重试，`empty_player_address_exposes_retry_after_feed_completion_and_after_retry` 覆盖初次加载与再次点击。
 
 ### 从页面信号到挂载控件
 

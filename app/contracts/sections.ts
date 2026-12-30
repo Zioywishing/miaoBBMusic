@@ -93,7 +93,7 @@ export type List =
     }
   | import('./subscriptions').SubscriptionSection
   | { kind: 'localFolders'; filter: FolderFilter }
-  | { kind: 'libraryGate'; hint: string; label: string }
+  | { kind: 'libraryGate'; icon?: string; title?: string; gap: number; hint: string; label: string }
   | { kind: 'laterFilters'; all: string; unfinished: string; pending: boolean }
   | {
       kind: 'watchLater';
@@ -235,7 +235,14 @@ export interface PageInput {
   safeRight?: number;
   preferenceValues?: Readonly<Record<string, unknown>> | undefined;
   reading?:
-    | { active: string; loaded: boolean; tabs: boolean; thread: boolean; compose: boolean }
+    | {
+        active: string;
+        loaded: boolean;
+        failed: boolean;
+        tabs: boolean;
+        thread: boolean;
+        compose: boolean;
+      }
     | undefined;
   inbox?:
     | { counts: Readonly<import('../services/reads').Counts> | null; unsupported: boolean }
@@ -291,7 +298,7 @@ export interface Snapshot {
   attached?: boolean;
   bar?: boolean;
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
-  stage?: { bottom?: number; hero: boolean; detail: boolean; hasContent: boolean };
+  stage?: { bottom?: number };
   community?: {
     membership?: GroupFacts | null;
     areas?: AreaInput | null;
@@ -415,7 +422,15 @@ export type Row =
   | { kind: 'qrCard'; width: number; inset: number; top: number; bottom: number; parts: QrPart[] }
   | { kind: 'packageSection'; part: import('./package').PackagePart; width: number }
   | { kind: 'extensions'; width: number }
-  | { kind: 'messageGate'; title: string | null; hint: string; label: string; dest: 'login' }
+  | {
+      kind: 'messageGate';
+      control: number;
+      body: number;
+      title: string | null;
+      hint: string;
+      label: string;
+      dest: 'login';
+    }
   | { kind: 'messageNotice'; text: string }
   | {
       kind: 'inbox';

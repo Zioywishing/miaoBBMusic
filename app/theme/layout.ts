@@ -17,6 +17,7 @@ export const colors = {
     canvas: '#f0f0e7',
     surface: '#fff',
     ink: '#14161a',
+    muted: '#5b606b',
   },
   dark: {
     card: '#16171c',
@@ -26,5 +27,6 @@ export const colors = {
     canvas: '#0e0f12',
     surface: '#181a1f',
     ink: '#eeeeee',
+    muted: '#9a9a9a',
   },
 };

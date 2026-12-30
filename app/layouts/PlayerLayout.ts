@@ -52,7 +52,7 @@ function Stage(tree: WidgetTree) {
 export function PlayerLayout(input: PageInput): Plan {
   const { box, wide, side, pad } = splitPlayer(input);
   const source = input.snapshot?.stage;
-  const failed = source && !source.hero && (source.detail || (!input.loading && source.hasContent));
+  const failed = input.reading?.failed;
   if (failed) return { surface: 'stage', rows: [{ kind: 'videoError' }], [template]: Stage };
   const presentation = input.reading;
   const [left, top, width, height] = side;

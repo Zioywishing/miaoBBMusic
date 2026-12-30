@@ -104,6 +104,8 @@ pub(super) enum ReplaceMode {
 pub(super) struct Replace {
     pub local: Option<String>,
     pub mode: ReplaceMode,
+    pub save: bool,
+    pub inbox: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]

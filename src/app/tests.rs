@@ -5373,3 +5373,154 @@ fn drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session()
         .unwrap_err();
     assert!(error.contains("已切换"), "{error}");
 }
+
+#[test]
+fn message_guest_button_and_native_icon_survive_relayout_and_expire_together() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::root("messages"));
+    assert!(b.app.page_event("select", false));
+    b.app.screen.stale = false;
+    b.app.screen.edit().extra = json!({"authRequired":true});
+    b.app.invalidate();
+    b.draw();
+    let parts = b.app.scene.composition.peek().unwrap();
+    let login = parts.outlets["messageLogin"];
+    let icon = parts.outlets["messageIcon"];
+    let descendants = b.engine.children(icon).unwrap().to_vec();
+    assert!(!descendants.is_empty());
+    assert!(matches!(b.app.scene.actions.get(&login),Some(Action::Go(r)) if r.name=="login"));
+    let old = b.app.scene.target(&mut b.engine, login).unwrap();
+    let before = b.app.scene.bounds(&mut b.engine, login).unwrap();
+    assert!((before.height() - 44.).abs() < 0.01);
+    b.app.notify("刷新");
+    b.app.invalidate();
+    b.draw();
+    let parts = b.app.scene.composition.peek().unwrap();
+    assert_eq!(parts.outlets["messageLogin"], login);
+    assert_eq!(parts.outlets["messageIcon"], icon);
+    assert_eq!(b.engine.children(icon).unwrap(), descendants);
+    assert!(b.app.scene.bound(&old).is_some());
+    let center = before.center();
+    b.tap(center.x, center.y);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "login");
+    assert!(b.app.scene.bound(&old).is_none());
+    assert!(!b.engine.contains_node(icon));
+    assert!(!b.engine.contains_node(login));
+    assert!(descendants.iter().all(|id| !b.engine.contains_node(*id)));
+}
+
+#[test]
+fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1950., 888., 1.);
+    b.settled();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("settings.update", json!({"enablePlayQueue":true})),
+    );
+    b.settled();
+    // Ranking has a CLI route, but is not a separate item on the beta dock.
+    b.app.navigate(&mut b.engine, Route::root("ranking"), false);
+    b.settled();
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("ui.playChart", _)))
+    );
+    let click = |b: &mut Bench, action: &dyn Fn(&Action) -> bool| {
+        let hit = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&id, a)| action(a).then_some(id))
+            .expect("mounted control");
+        let point = b.app.scene.bounds(&mut b.engine, hit).unwrap().center();
+        b.tap(point.x, point.y);
+        b.settled();
+    };
+    for name in [
+        "weekly",
+        "precious",
+        "rank_all",
+        "rank_anime",
+        "rank_game",
+        "rank_knowledge",
+        "rank_tech",
+    ] {
+        click(
+            &mut b,
+            &|a| matches!(a,Action::Replace(r) if r.name=="ranking" && r.params["board"]==name && r.params["weeklyNumber"].is_null()),
+        );
+        assert_eq!(b.app.screen.route.name, "ranking");
+        assert_eq!(b.app.screen.route.params["board"], name);
+        if name == "weekly" {
+            click(
+                &mut b,
+                &|a| matches!(a,Action::Menu(items) if items.iter().any(|item|matches!(&item.action,Action::Replace(r) if r.name=="ranking"&&r.params["weeklyNumber"]==370))),
+            );
+            assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+            click(
+                &mut b,
+                &|a| matches!(a,Action::Replace(r) if r.name=="ranking"&&r.params["weeklyNumber"]==370),
+            );
+            assert_eq!(b.app.screen.route.params["weeklyNumber"], 370);
+            assert_eq!(b.app.screen.page.extra["chartLabel"], "第 370 期 往期精选");
+        }
+    }
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+}
+
+#[test]
+fn empty_player_address_exposes_retry_after_feed_completion_and_after_retry() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    b.app.navigate(&mut b.engine, Route::root("player"), true);
+    b.settled();
+    for attempt in 0..2 {
+        assert!(
+            b.app.scene.lanes.contains_key("watch-error"),
+            "missing error for {} attempt={attempt} stale={} loading={} fetching={} page={:?} global={:?} poster={} content={:?} retry={:?} extra={:?}",
+            b.app.screen.route.name,
+            b.app.screen.stale,
+            b.app.loading,
+            b.app.fetching,
+            b.app.screen.page.failure,
+            b.app.error,
+            b.app.screen.page.poster.is_some(),
+            b.app.screen.page.issues,
+            b.app.retry,
+            b.app
+                .screen
+                .page
+                .extra
+                .as_object()
+                .map(|v| v.keys().collect::<Vec<_>>())
+        );
+        assert!(!b.app.scene.lanes.contains_key("watch-body"));
+        let target = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&id, a)| matches!(a, Action::Refresh).then_some(id))
+            .expect("retry");
+        if attempt == 0 {
+            let p = b.app.scene.bounds(&mut b.engine, target).unwrap().center();
+            b.tap(p.x, p.y);
+            b.settled();
+        }
+    }
+}

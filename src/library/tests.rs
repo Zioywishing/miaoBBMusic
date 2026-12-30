@@ -790,14 +790,13 @@ async fn timeline_opens_the_season_when_an_episode_is_delayed() {
         &timeline,
         Route::new("favorites", json!({"tab":"timeline"})),
     );
-    for video in ["ss45002", "ep374625"] {
-        assert!(
-            actions
-                .iter()
-                .any(|open| matches!(open,Action::Go(r) if r.params["videoId"]==video)),
-            "missing {video}"
-        );
-    }
+    let opens = |id: &str| {
+        actions.iter().any(|action|
+        matches!(action, Action::Go(r) if r.name == "detail" && r.params["videoId"] == id)
+    )
+    };
+    assert!(opens("ss45002"), "delayed episode must open the season");
+    assert!(opens("ep374625"), "published episode must open the episode");
     assert_eq!(list(&timeline.extra["days"]).len(), 13);
 }
 

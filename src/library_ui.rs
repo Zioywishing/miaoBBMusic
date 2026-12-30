@@ -674,7 +674,7 @@ fn empty(ui: &mut Ui<'_>, b: Strip, message: &str, hint: &str, reset: Option<But
 fn gate(
     ui: &mut Ui<'_>,
     b: Strip,
-    _page: &Page,
+    gap: f32,
     icon: &str,
     title: &str,
     hint: &str,
@@ -683,11 +683,7 @@ fn gate(
 ) -> f32 {
     let b = b.limit(448.).down(32.);
     let simple = icon.is_empty();
-    let gap = if ui.route.name == "later" {
-        12.
-    } else {
-        dp(13.6)
-    };
+    let gap = dp(gap);
     let lines = b.inset(29., 0.).limit(if simple { 448. } else { 352. });
     let p = paragraph(
         ui,
@@ -3005,18 +3001,6 @@ fn cloud_detail(
 
 fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &CloudFolders) -> f32 {
     let public = view.external;
-    if gate_required(page) {
-        return gate(
-            ui,
-            b,
-            page,
-            "cloud",
-            "未登录 B 站账号",
-            "登录后可同步浏览 B 站云端收藏夹、一键播放或导入本地",
-            "去登录",
-            None,
-        );
-    }
     let folders = list(&page.extra["folders"]);
     let folder_rows: Vec<_> = page
         .folders
@@ -3454,7 +3438,7 @@ struct SubscriptionNotice {
     target: NoticeTarget,
 }
 impl SubscriptionNotice {
-    fn draw(&self, ui: &mut Ui<'_>, page: &Page, b: Strip) -> f32 {
+    fn draw(&self, ui: &mut Ui<'_>, b: Strip) -> f32 {
         let action = match &self.target {
             NoticeTarget::Login => Action::Go(Route::root("login")),
             NoticeTarget::Search => Action::Go(Route::root("search")),
@@ -3463,7 +3447,7 @@ impl SubscriptionNotice {
         gate(
             ui,
             b,
-            page,
+            13.6,
             "film",
             &self.title,
             &self.hint,
@@ -3893,9 +3877,7 @@ enum MessageMode {
 }
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct MessageGate {
-    title: Option<String>,
-    hint: String,
-    label: String,
+    body: f32,
     dest: crate::bindings::view::Destination,
 }
 
@@ -4208,31 +4190,49 @@ pub(crate) fn messages_content(
     messages_body(ui, Strip { x, y, w }.limit(976.), page, view) + 16.
 }
 
-pub(crate) fn message_gate(ui: &mut Ui<'_>, view: &MessageGate, x: f32, y: f32, w: f32) -> f32 {
-    let b = Strip { x, y, w }.limit(976.);
-    let ctl = control(ui);
-    let desktop = view.title.is_some();
-    let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
-    let h = (ui.h * 0.5).max(body + 64.);
-    let mut at = b.down((h - body) * 0.5);
-    at.icon(ui, "messages", 32., 32., ui.p.muted);
-    at.y += 45.6;
-    if let Some(title) = &view.title {
-        at.label(ui, title, 31.2, 20.8, true, ui.p.ink);
-        at.y += 44.8;
+impl MessageGate {
+    fn bind(&self, ui: &mut Ui<'_>, hit: lim_ui_core::NodeId) {
+        ui.scene
+            .actions
+            .insert(hit, Action::Go(Route::root(self.dest.0)));
+        ui.scene.order.push(hit);
     }
-    at.label(ui, &view.hint, 20.64, 13.76, false, ui.p.muted);
-    pill(
-        ui,
-        at.down(34.24).limit(76.),
-        ctl,
-        &view.label,
-        true,
-        Action::Go(Route::root(view.dest.0)),
-    );
-    h
+    fn height(&self, ui: &Ui<'_>) -> f32 {
+        (ui.h * 0.5).max(self.body + 64.)
+    }
+    pub(crate) fn place(
+        &self,
+        ui: &mut Ui<'_>,
+        plan: &crate::bindings::view::Mounted,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let (Some(&slot), Some(&icon), Some(&login)) = (
+            plan.positions.get("messageGate"),
+            plan.outlets.get("messageIcon"),
+            plan.outlets.get("messageLogin"),
+        ) else {
+            ui.scene.error = Some(anyhow::anyhow!("missing message gate binding"));
+            return 0.;
+        };
+        let h = self.height(ui);
+        let anchor = Strip { x, y, w }.limit(976.);
+        if let Err(e) = ui.engine.set_slot(
+            slot,
+            skia_safe::Matrix::translate((anchor.x, y + (h - self.body) * 0.5)),
+        ) {
+            ui.scene.error = Some(e.into());
+            return 0.;
+        }
+        ui.static_widget(icon, json!([ui.p.dark]), |ui| {
+            ui.icon("messages", 0., 0., 32., ui.p.muted);
+            0.
+        });
+        self.bind(ui, login);
+        h
+    }
 }
-
 pub(crate) fn message_notice(ui: &mut Ui<'_>, message: &str, x: f32, y: f32, w: f32) -> f32 {
     let mut height = 0.;
     crate::tabs::route_body(ui, "messages", |ui| {
@@ -5221,6 +5221,11 @@ enum List {
         pending: bool,
     },
     LibraryGate {
+        #[serde(default)]
+        icon: String,
+        #[serde(default)]
+        title: String,
+        gap: f32,
         hint: String,
         label: String,
     },
@@ -5268,6 +5273,9 @@ impl ShelfData {
         page: &Page,
         style: &Shelf,
     ) -> crate::model::Result<(Option<Page>, Picker)> {
+        if style.gate {
+            return Ok((None, Picker::default()));
+        }
         let vm = ui.scene.script.program();
         let changed = ui.route.params["tab"] != "cloud"
             && page.extra["_library"]["count"]
@@ -5294,14 +5302,6 @@ impl ShelfData {
             None
         };
 
-        let restored = if style.gate && !gate_required(restored.as_ref().unwrap_or(page)) {
-            Some(Page {
-                extra: json!({"authRequired":true}),
-                ..Page::default()
-            })
-        } else {
-            restored
-        };
         let draft = if style.draft {
             Picker::read(
                 &vm,
@@ -5370,7 +5370,7 @@ impl ShelfData {
                 List::SubscriptionNotice(view) => {
                     let mut h = 0.;
                     let mut paint = |ui: &mut Ui<'_>| {
-                        h = view.draw(ui, page, b);
+                        h = view.draw(ui, b);
                     };
                     if matches!(view.target, NoticeTarget::Login) {
                         paint(ui);
@@ -5401,7 +5401,13 @@ impl ShelfData {
                     unfinished,
                     pending,
                 } => later_filters(ui, b, all, unfinished, *pending),
-                List::LibraryGate { hint, label } => gate(ui, b, page, "", "", hint, label, None),
+                List::LibraryGate {
+                    icon,
+                    title,
+                    gap,
+                    hint,
+                    label,
+                } => gate(ui, b, *gap, icon, title, hint, label, None),
                 List::WatchLater(view) => later(ui, b, page, view),
                 List::StorageSummary {
                     prompt,
@@ -5844,7 +5850,11 @@ pub(crate) mod tests {
                     messages_header(&mut ui, &view, 16., 0., width);
                     messages_content(&mut ui, page, &view, 16., height, width)
                 }
-                Row::MessageGate(view) => message_gate(&mut ui, &view, 16., height, width),
+                Row::MessageGate(view) => {
+                    let node = ui.parent;
+                    view.bind(&mut ui, node);
+                    view.height(&ui)
+                }
                 Row::MessageNotice { text } => message_notice(&mut ui, &text, 16., height, width),
                 Row::Gap { height } => height,
                 _ => panic!("unexpected library widget"),

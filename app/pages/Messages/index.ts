@@ -1,3 +1,4 @@
+import { Guest } from './components/Guest';
 import { Show } from '@lim/signals-runtime';
 import { template, type WidgetTree, type Row } from '../../contracts/sections';
 import { compact } from '../../theme/metrics';
@@ -9,9 +10,9 @@ function MessageCenter(tree: WidgetTree) {
   return Show({
     when: () => tree.items()[0]?.kind,
     keyed: true,
-    children: (_, first) =>
+    children: (scope, first) =>
       first() === 'messageGate'
-        ? tree.group(tree.named('messageGate'), tree.named('gap'))
+        ? tree.group(Guest(scope, tree), tree.named('gap'))
         : tree.group(
             tree.named('gap'),
             Show({
@@ -25,11 +26,14 @@ function MessageCenter(tree: WidgetTree) {
 export function Messages(p: PageInput, s: Snapshot): Plan {
   const { gate, fallback } = access(p, s);
   if (fallback) return { ...scroll(), [template]: MessageCenter };
+  const control = compact(p.w) || p.coarse ? 44 : 36;
   if (gate)
     return {
       ...scroll(
         {
           kind: 'messageGate',
+          control,
+          body: 32 + 13.6 + (compact(p.w) ? 0 : 31.2 + 13.6) + 20.64 + 13.6 + control,
           title: compact(p.w) ? null : '消息中心',
           hint: '登录后查看 B 站回复、@ 与点赞通知',
           label: '去登录',

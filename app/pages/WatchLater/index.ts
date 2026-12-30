@@ -40,7 +40,7 @@ export function WatchLater(p: PageInput, s: Snapshot) {
     p,
     s,
     access(p, s).gate
-      ? { kind: 'libraryGate', hint: '登录后管理 B 站稍后再看', label: '去登录' }
+      ? { kind: 'libraryGate', gap: 12, hint: '登录后管理 B 站稍后再看', label: '去登录' }
       : laterSections(total, data?.watched ?? 0, !!data?.pending, p.loading && total === 0),
     1248,
   );

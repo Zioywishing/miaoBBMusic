@@ -1,8 +1,9 @@
 //! PlayerView's dark settings panel. All coordinates inside the scroll lane
 //! are local to the panel. The stage owner handles motion and outside clicks.
+use crate::tracks::TrackWidget;
 use crate::{
     controls::live_line,
-    model::{Action, Block, Button, Route},
+    model::{Action, Button, Route},
     playback::Status,
     ui::{Palette, Ui},
 };
@@ -281,14 +282,14 @@ fn params(value: Value) -> Action {
 fn run(command: &'static str) -> Action {
     Action::Run(command, Value::Null)
 }
-fn button<'a>(blocks: &'a [Block], method: &'a str) -> Option<&'a Button> {
+fn button<'a>(blocks: &'a [TrackWidget], method: &'a str) -> Option<&'a Button> {
     buttons(blocks, method).next()
 }
-fn buttons<'a>(blocks: &'a [Block], method: &'a str) -> impl Iterator<Item = &'a Button> {
+fn buttons<'a>(blocks: &'a [TrackWidget], method: &'a str) -> impl Iterator<Item = &'a Button> {
     blocks
         .iter()
         .flat_map(|b| match b {
-            Block::Buttons(items) => items.as_slice(),
+            TrackWidget::Buttons(items) => items.as_slice(),
             _ => &[],
         })
         .filter(move |b| matches!(&b.action,Action::Run(name,_) if *name==method))
@@ -973,7 +974,7 @@ impl Drawer<'_> {
                 .filter(|b| {
                     matches!(
                         b,
-                        Block::Row {
+                        TrackWidget::Row {
                             action: Action::Run("player.seek", _),
                             ..
                         }
@@ -2472,12 +2473,26 @@ fn chips(f: &mut Flow<'_, '_>, items: &[Button], h: f32, download: bool) {
     }
 }
 
-fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
+fn control_notice(f: &mut Flow<'_, '_>, v: &str) {
+    let theme = f.ui.p;
+    let p = paragraph(
+        f.ui,
+        v,
+        f.w - 8.,
+        (13., 400, theme.muted),
+        TextAlign::Left,
+        true,
+    );
+    f.row(p.height() + 14., |ui, [x, y, w, h]| {
+        ui.paint(x + 4., y + 7., w - 8., h - 14., |c| p.paint(c, (0., 0.)))
+    });
+}
+fn track_control(f: &mut Flow<'_, '_>, b: &TrackWidget, touch: bool) {
     let theme = f.ui.p;
     let h = if touch { 44. } else { 32. };
     match b {
-        Block::Buttons(items) => chips(f, items, h, false),
-        Block::Row {
+        TrackWidget::Buttons(items) => chips(f, items, h, false),
+        TrackWidget::Row {
             title,
             meta,
             action,
@@ -2501,20 +2516,9 @@ fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
             });
             chips(f, buttons, h, false);
         }
-        Block::Text(v) | Block::Empty(v) => {
-            let p = paragraph(
-                f.ui,
-                v,
-                f.w - 8.,
-                (13., 400, theme.muted),
-                TextAlign::Left,
-                true,
-            );
-            f.row(p.height() + 14., |ui, [x, y, w, h]| {
-                ui.paint(x + 4., y + 7., w - 8., h - 14., |c| p.paint(c, (0., 0.)))
-            });
+        TrackWidget::Text(v) => {
+            control_notice(f, v);
         }
-        Block::Section(v) => f.label(v),
     }
 }
 
@@ -2534,7 +2538,7 @@ impl Drawer<'_> {
         let cues: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Row {
+                TrackWidget::Row {
                     action: Action::Run("player.seek", v),
                     ..
                 } => Some(v),
@@ -2734,7 +2738,7 @@ impl Drawer<'_> {
             for block in blocks {
                 if matches!(
                     block,
-                    Block::Row {
+                    TrackWidget::Row {
                         action: Action::Run("player.seek", _),
                         ..
                     }
@@ -2746,7 +2750,7 @@ impl Drawer<'_> {
                     f.y += 5.6;
                 }
                 match block {
-                    Block::Row {
+                    TrackWidget::Row {
                         title,
                         meta,
                         action: Action::Run("player.seek", v),
@@ -2841,7 +2845,7 @@ impl Drawer<'_> {
                         f.y += 3.2;
                         continue;
                     }
-                    _ => controls_block(f, block, self.touch),
+                    _ => track_control(f, block, self.touch),
                 }
                 f.y += 5.6;
             }
@@ -2938,7 +2942,7 @@ impl Drawer<'_> {
         let mut tracks = Vec::new();
         if chapters.is_empty() && self.settings["showVideoChapters"] != false {
             for b in self.tracks.chapters.as_slice() {
-                if let Block::Row {
+                if let TrackWidget::Row {
                     title,
                     action: Action::Run("player.seek", v),
                     ..
@@ -3378,11 +3382,11 @@ impl Drawer<'_> {
             f.ui.scene.reduced,
         );
         let notice = |f: &mut Flow<'_, '_>, text: &str| {
-            controls_block(f, &Block::Text(text.into()), self.touch);
+            control_notice(f, text);
             f.y += 6.;
         };
-        let buttons = |f: &mut Flow<'_, '_>, items| {
-            controls_block(f, &Block::Buttons(items), self.touch);
+        let buttons = |f: &mut Flow<'_, '_>, items: Vec<Button>| {
+            chips(f, &items, if self.touch { 44. } else { 32. }, false);
             f.y += 6.;
         };
         if let Some(next) = &view.countdown {
@@ -3750,8 +3754,8 @@ impl Drawer<'_> {
             },
         );
         for block in &self.tracks.general {
-            if matches!(block, Block::Row { .. } | Block::Empty(_) | Block::Text(_)) {
-                controls_block(f, block, self.touch);
+            if matches!(block, TrackWidget::Row { .. } | TrackWidget::Text(_)) {
+                track_control(f, block, self.touch);
             }
         }
     }

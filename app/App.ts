@@ -419,6 +419,7 @@ export const bridge = {
     const reading = media && {
       active: media.active,
       loaded: !media.loading,
+      failed: media.error !== null,
       tabs: media.tabs.length > 0,
       thread: media.discussion.thread,
       compose: media.discussion.compose,

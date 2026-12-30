@@ -1,11 +1,11 @@
+import type { Status, Choice, Selection, TrackPanel } from '../../contracts/tracks';
+import { trackPanel, retryLyric } from '../../features/playback/trackPanel';
+import { signal, batch } from '@lim/signals-runtime';
 import { presets } from './danmaku';
 import type { DanmakuStyle as Style } from '../../contracts/danmaku';
 import { canCommit } from '../settings';
 // Owner-thread decisions only. Native keeps the media clock, cue buffers,
 // storage revisions, file paths and signed subtitle URLs.
-type Status = 'idle' | 'loading' | 'ready' | 'error';
-type Choice = { online: number } | 'lyrics' | 'translation' | null;
-type Selection = { primary: Choice; secondary: Choice; page: number | null; offset: number };
 type Remote = { language: string; ai: boolean; state: Status };
 type Preferences = {
   subtitles: boolean;
@@ -468,21 +468,31 @@ export function tracksEvent(input: unknown) {
 // Resource owners cancel their loads and send reset on part replacement.
 export function createTracks() {
   const empty = (): Selection => ({ primary: null, secondary: null, page: null, offset: 0 });
-  let selection = empty();
-  let showStyle = false;
-  return (event: TrackEvent | { type: 'reset' }) => {
+  const selected = signal(empty());
+  const styling = signal(false);
+  return (event: TrackEvent | TrackPanel | { type: 'reset' }) => {
     if (event.type === 'reset') {
-      selection = empty();
-      showStyle = false;
+      batch(() => {
+        selected(empty());
+        styling(false);
+      });
       return null;
     }
-    const result = tracksEvent({ ...event, selection, showStyle });
+    if (event.type === 'panel') return trackPanel(event, selected(), styling());
+    const result = tracksEvent({ ...event, selection: selected(), showStyle: styling() });
     if (typeof result === 'object') {
       if ('selection' in result && result.selection && typeof result.selection === 'object')
-        selection = result.selection;
-      if ('showStyle' in result && typeof result.showStyle === 'boolean')
-        showStyle = result.showStyle;
+        selected(result.selection);
+      if ('showStyle' in result && typeof result.showStyle === 'boolean') styling(result.showStyle);
     }
+    if (
+      event.type === 'lyric' &&
+      event.op &&
+      typeof result === 'object' &&
+      'op' in result &&
+      result.op
+    )
+      return { ...result, retry: retryLyric(event.op, event.local) };
     return result;
   };
 }

@@ -39,12 +39,21 @@ export function Favorites(p: PageInput, s: Snapshot) {
           empty: s.library?.organize ? '暂无其他自建收藏夹' : '暂无可用的收藏夹',
         }
       : tab === 'cloud'
-        ? {
-            kind: 'cloudFolders',
-            external,
-            orders,
-            showSearch: (folder?.count ?? 0) >= 12 || !!folder?.query,
-          }
+        ? gate
+          ? {
+              kind: 'libraryGate',
+              icon: 'cloud',
+              title: '未登录 B 站账号',
+              hint: '登录后可同步浏览 B 站云端收藏夹、一键播放或导入本地',
+              label: '去登录',
+              gap: 13.6,
+            }
+          : {
+              kind: 'cloudFolders',
+              external,
+              orders,
+              showSearch: (folder?.count ?? 0) >= 12 || !!folder?.query,
+            }
         : tab === 'pgc' || tab === 'timeline'
           ? subscriptions(
               tab === 'timeline',

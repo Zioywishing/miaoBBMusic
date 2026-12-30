@@ -31,7 +31,9 @@ const loaded = {
   page: 4,
   epoch: 0,
   owner: true,
-  firstSystem: true,
+  channel: 'system',
+  continued: false,
+  cached: false,
   unread,
 } as const;
 const visible = {
@@ -143,4 +145,31 @@ test('bounded admission, invalid DTO, shutdown and duplicate result', async () =
   expect(sent.filter((v) => v[0] === 'cancel')).toHaveLength(31);
   expect(await tasks[1]).toMatchObject({ code: 'cancelled' });
   expect(api.active).toBe(0);
+});
+
+test('缓存通知页复用当前账号的未读数，只有可见的系统通知首页触发回执', () => {
+  const { send, take, sent } = setup();
+  send(loaded);
+  expect(take().inbox?.watch).toBe(4);
+  const back = { ...loaded, cached: true, epoch: 1, page: 5, unread: { ...unread, system: 0 } };
+  for (const event of [
+    { ...back, channel: 'reply' },
+    { ...back, continued: true },
+  ]) {
+    send(event);
+    expect(take().inbox).toEqual({ counts: unread, epoch: 1, pending: false, watch: null });
+    send({ ...visible, page: 5 });
+  }
+  expect(sent).toEqual([]);
+  send(back);
+  expect(take().inbox?.watch).toBe(5);
+  send(visible);
+  expect(sent).toEqual([]);
+  send({ ...visible, page: 5 });
+  expect(sent).toEqual([['readSystem', 1, visible.cursor, '12']]);
+  send({ type: 'reset' });
+  send({ ...back, owner: false });
+  expect(take().inbox?.counts).toBeNull();
+  send(back);
+  expect(take().inbox?.watch).toBeNull();
 });

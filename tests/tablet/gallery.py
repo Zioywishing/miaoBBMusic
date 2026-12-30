@@ -34,27 +34,36 @@ def browse():
     return x, y
 
 
-def pinch(x, y):
-    # adb input supports one finger. Compile the two-finger input driver off-device.
+def build_pinch(temp):
+    # Keep compilation outside the interactive portion. Slow Android SDK
+    # startup can otherwise outlast the device's screen-off timeout.
     sdk = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
     api = sdk / "platforms/android-35/android.jar"
+    jar = Path(temp) / "pinch.jar"
+    subprocess.run(["javac", "--release", "8", "-cp", api, "-d", temp,
+                    Path(__file__).with_name("GalleryPinch.java")], check=True)
+    subprocess.run([sdk / "build-tools/35.0.0/d8", "--min-api", "26", "--lib", api,
+                    "--output", jar, Path(temp) / "GalleryPinch.class"], check=True)
+    return jar
+
+
+def pinch(jar, x, y):
     remote = f"/data/local/tmp/lim-pinch-{secrets.token_hex(8)}.jar"
-    with tempfile.TemporaryDirectory() as temp:
-        jar = Path(temp) / "pinch.jar"
-        subprocess.run(["javac", "--release", "8", "-cp", api, "-d", temp,
-                        Path(__file__).with_name("GalleryPinch.java")], check=True)
-        subprocess.run([sdk / "build-tools/35.0.0/d8", "--min-api", "26", "--lib", api,
-                        "--output", jar, Path(temp) / "GalleryPinch.class"], check=True)
-        try:
-            adb("push", str(jar), remote)
-            gallery_input(f"CLASSPATH={remote} app_process /system/bin GalleryPinch {x} {y}")
-        finally:
-            adb("shell", "rm", "-f", remote)
+    try:
+        adb("push", str(jar), remote)
+        gallery_input(f"CLASSPATH={remote} app_process /system/bin GalleryPinch {x} {y}")
+    finally:
+        adb("shell", "rm", "-f", remote)
     check("pinch-pan", "image", shot=True,
           pred=lambda s: abs(s["galleryZoom"] - 2) < .02 and s["params"]["index"] == 0)
 
 
 def main():
+    with tempfile.TemporaryDirectory() as temp:
+        exercise(build_pinch(temp))
+
+
+def exercise(jar):
     start()
     tap("go.detail", delay=.9)
     state = check("detail", "detail", frame=True)
@@ -65,7 +74,7 @@ def main():
     swipe(2110, 1250, 2110, 350, 550, .7)
     state = check("pictures", "detail", paused=True, has="go.image", shot=True)
     offset = state["scroll"]["watch-side-comments"][0][1]
-    pinch(*browse())
+    pinch(jar, *browse())
     tap("back", delay=.55)
     state = check("gallery-closed", "detail", has="watch.tab", paused=True)
     assert abs(state["scroll"]["watch-side-comments"][0][1] - offset) < 1

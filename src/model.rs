@@ -140,20 +140,6 @@ impl Page {
     }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub enum Block {
-    Section(String),
-    Text(String),
-    Buttons(Vec<Button>), // horizontal chips, wraps
-    Row {
-        title: String,
-        meta: String,
-        image: String,
-        action: Action,
-        buttons: Vec<Button>,
-    },
-    Empty(String),
-}
-#[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub title: String,
     pub meta: String,

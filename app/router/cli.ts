@@ -32,3 +32,16 @@ for (const row of keys) {
   );
 }
 console.log('];');
+import { sharedResources } from './cache';
+for (const [name, items] of [
+  ['TAB_RAILS', sharedResources.rails],
+  ['TAB_RESOURCES', sharedResources.headers],
+] as const) {
+  if (
+    items.length > 64 ||
+    new Set(items).size !== items.length ||
+    items.some((k) => !/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(k))
+  )
+    throw new Error('Invalid tab resource keys');
+  console.log('pub(crate) const ' + name + ':&[&str]=&' + JSON.stringify(items) + ';');
+}

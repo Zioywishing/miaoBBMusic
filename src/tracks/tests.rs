@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Action, Block};
+use crate::model::Action;
 use miaobb_native_host::{HostConfig, NativeHost};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -56,7 +56,9 @@ fn action(tracks: &Tracks, label: &str) -> Action {
         .iter()
         .chain(&blocks.captions.rows)
         .flat_map(|block| match block {
-            Block::Buttons(items) | Block::Row { buttons: items, .. } => items.as_slice(),
+            TrackWidget::Buttons(items) | TrackWidget::Row { buttons: items, .. } => {
+                items.as_slice()
+            }
             _ => &[],
         })
         .chain(&blocks.captions.primary)
@@ -80,7 +82,7 @@ fn has_seek(tracks: &Tracks, expected: u64) -> bool {
         let view = tracks.view();
         view.captions.rows.iter().chain(&view.chapters).any(|b| {
             matches!(b,
-        Block::Row { action: Action::Run("player.seek", args), .. } if args["ms"] == expected)
+        TrackWidget::Row { action: Action::Run("player.seek", args), .. } if args["ms"] == expected)
         })
     }
 }
@@ -92,7 +94,7 @@ fn line_payload(tracks: &Tracks, text: &str) -> Value {
         .rows
         .into_iter()
         .find_map(|block| match block {
-            Block::Row {
+            TrackWidget::Row {
                 title,
                 action: Action::Run("player.seek", payload),
                 ..
@@ -134,7 +136,7 @@ async fn drawer_lines_pair_source_times_and_shift_both_boundaries() {
     assert_eq!(t.subtitle(2500), "甲\nA");
     assert_eq!(t.subtitle(3500), "");
     assert!(t.view().chapters.iter().any(|b| matches!(b,
-        Block::Row { action: Action::Run("player.seek", args), .. } if args == &json!({"ms":45000}))));
+        TrackWidget::Row { action: Action::Run("player.seek", args), .. } if args == &json!({"ms":45000}))));
     t.handle("tracks.offset", json!({"ms":-1500})).unwrap();
     assert_eq!(
         line_payload(&t, "甲"),
@@ -170,7 +172,7 @@ async fn opening_drawer_early_preserves_disabled_settings_and_resets_on_reopen()
     assert!(has_seek(&t, 0));
     t.open("BV1FIXTURE001", "1001");
     settle(&mut t).await;
-    assert!(t.line_page.is_none() && !t.show_style);
+    assert!(t.line_page.is_none() && t.view().style.is_none());
     assert!(!t.subtitles_enabled() && !t.danmaku_enabled());
 }
 
@@ -875,7 +877,7 @@ async fn stale_dialog_cannot_write_another_part_or_overwrite_newer_native_data()
             .captions
             .rows
             .iter()
-            .any(|b| matches!(b, Block::Text(message) if message.contains("更改")))
+            .any(|b| matches!(b, TrackWidget::Text(message) if message.contains("更改")))
     );
     assert_eq!(t.local().unwrap().primary.at(0), "乙");
 }
@@ -923,7 +925,7 @@ async fn subtitle_lines_emit_all_cues_for_full_search() {
     let rows: Vec<_> = blocks
         .iter()
         .filter_map(|b| match b {
-            Block::Row {
+            TrackWidget::Row {
                 title,
                 action: Action::Run("player.seek", _),
                 ..
@@ -1015,7 +1017,7 @@ async fn stale_export_reloads_native_revision_before_creating_the_file() {
             .captions
             .rows
             .iter()
-            .any(|b| matches!(b,Block::Text(message) if message.contains("更改")))
+            .any(|b| matches!(b,TrackWidget::Text(message) if message.contains("更改")))
     );
     assert!(t.take_settings_patch().is_none());
 }

@@ -135,3 +135,36 @@ export function affected(method: string, video: string, following: boolean) {
   if (method.startsWith('search.history.')) return domains([], ['search']);
   return domains([]);
 }
+
+// These resources outlive a tab change. Their contents never cross the VM.
+// cli.ts emits a fixed table for the host, together with the filter rails.
+export const sharedResources = {
+  rails: [
+    'home.categories',
+    'ranking.boards',
+    'space.tabs',
+    'space.order',
+    'live.tabs',
+    'live.areas',
+    'live.subAreas',
+    'favorites.folders',
+    'local-folders',
+    'favorites.timeline',
+    'following.ups',
+  ],
+  headers: [
+    'profile',
+    'areas',
+    'folders',
+    'weeklyIssues',
+    'unread',
+    'inboxUser',
+    'favorites',
+    'favoriteVideos',
+    'showHomeCategories',
+    'category',
+    'showSearchDiscovery',
+    'query',
+    'tab',
+  ],
+} as const;

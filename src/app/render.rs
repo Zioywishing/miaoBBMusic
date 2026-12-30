@@ -284,6 +284,7 @@ fn mount_content(
                         | Row::Shortcuts { .. }
                         | Row::SettingsLinks { .. }
                         | Row::AccountLinks { .. }
+                        | Row::MessageGate(_)
                         | Row::Gap { .. }
                 ) {
                     ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
@@ -309,7 +310,7 @@ fn mount_content(
                     Row::TileGrid => feed.cells(ui, page, x, y, w),
                     Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
                     Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
-                    Row::MessageGate(view) => crate::library_ui::message_gate(ui, view, x, y, w),
+                    Row::MessageGate(view) => view.place(ui, plan, x, y, w),
                     Row::MessageNotice { text } => {
                         crate::library_ui::message_notice(ui, text, x, y, w)
                     }
@@ -1570,7 +1571,7 @@ impl App {
                     "catalog":(route.name=="plugins"||route.name=="plugin").then(||self.extensions.catalog_facts(playing&&!self.player.status.ended)),
                     "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
                     "community":social_ui::facts(&ui,&page),
-                    "stage":crate::watch::stage_facts(&ui,&page),"attached":in_stage,
+                    "stage":crate::watch::stage_facts(&ui),"attached":in_stage,
                     "search":crate::search_ui::facts(&ui,&page),
                     "library":crate::library_ui::facts(&ui,&page),
                     "login":crate::settings_ui::login_facts(&ui,&page),"account":crate::settings_ui::account_facts(&ui,&page),"pluginId":!s(&route.params["id"]).is_empty(),

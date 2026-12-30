@@ -30,7 +30,15 @@ type Request =
   | { op: 'get' | 'put'; key: string }
   | { op: 'expire'; prefix: string }
   | { op: 'change'; from: Route; to: Route }
-  | { op: 'replace'; from: Route; to: Route; ready: boolean; detail: boolean }
+  | {
+      op: 'replace';
+      from: Route;
+      to: Route;
+      ready: boolean;
+      loading: boolean;
+      failed: boolean;
+      detail: boolean;
+    }
   | { op: 'push'; from: Route }
   | { op: 'clear' }
   | {
@@ -106,7 +114,11 @@ export function createRouter(onRoute?: (route: Route) => void, views = new PageS
       case 'replace': {
         const plan = replace(e.from, e.to, e.ready, e.detail);
         current.replacePart(plan.mode === 'retain' && !!plan.part);
-        return plan;
+        return {
+          ...plan,
+          save: plan.mode === 'cache' && e.ready && !e.loading && !e.failed,
+          inbox: plan.mode === 'cache' && e.to.name === 'messages',
+        };
       }
       case 'change': {
         current.replacePart(false);

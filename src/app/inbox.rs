@@ -132,12 +132,16 @@ impl App {
         }
         self.invalidate();
     }
-    pub(super) fn inbox_loaded(&mut self) {
+    pub(super) fn inbox_loaded(&mut self, cached: bool) {
         let page = &self.screen.page.extra;
         let owner = !page["inboxUser"].is_null() && page["inboxUser"] == self.auth["user"]["id"];
         let p = &self.screen.route.params;
-        self.program_event(json!({"type":"loaded","page":self.generation,"epoch":self.inbox.load_epoch,
-            "owner":owner,"firstSystem":p["tab"]=="system"&&p["cursorId"].is_null(),"unread":page["unread"]}));
+        self.program_event(
+            json!({"type":"loaded","page":self.generation,"epoch":self.inbox.load_epoch,
+            "owner":owner,"cached":cached,
+            "channel":p["tab"].as_str().filter(|v|v.len()<=32),"continued":!p["cursorId"].is_null(),
+            "unread":if cached{&Value::Null}else{&page["unread"]}}),
+        );
         if owner && self.screen.page.extra["unread"] != self.inbox.counts {
             self.screen.edit().extra["unread"] = self.inbox.counts.clone();
         }

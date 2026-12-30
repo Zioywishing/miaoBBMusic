@@ -2,36 +2,6 @@ use super::*;
 use crate::chrome;
 use std::rc::Rc;
 
-const HORIZONTAL_RAILS: &[&str] = &[
-    "home.categories",
-    "ranking.boards",
-    "space.tabs",
-    "space.order",
-    "live.tabs",
-    "live.areas",
-    "live.subAreas",
-    "favorites.folders",
-    "local-folders",
-    "favorites.timeline",
-    "following.ups",
-];
-
-const SHARED_HEADER_KEYS: &[&str] = &[
-    "profile",
-    "areas",
-    "folders",
-    "weeklyIssues",
-    "unread",
-    "inboxUser",
-    "favorites",
-    "favoriteVideos",
-    "showHomeCategories",
-    "category",
-    "showSearchDiscovery",
-    "query",
-    "tab",
-];
-
 fn num(v: &Value) -> u64 {
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
@@ -525,7 +495,7 @@ impl App {
                                 );
                             }
                             if plan.inbox {
-                                self.inbox_loaded();
+                                self.inbox_loaded(false);
                             }
                             if plan.watch {
                                 if plan.play
@@ -1746,7 +1716,7 @@ impl App {
 
     fn try_in_page_replace(&mut self, _engine: &mut UiEngine, route: &Route) -> bool {
         let event = json!({"op":"replace","from":router::identity(&self.screen.route),"to":router::identity(route),
-            "ready":!self.screen.stale&&!self.fetching,"detail":!self.screen.page.extra["detail"].is_null()});
+            "ready":!self.screen.stale&&!self.fetching,"loading":self.loading,"failed":self.error.is_some(),"detail":!self.screen.page.extra["detail"].is_null()});
         let plan: router::Replace = match self.scene.script.program().navigation(&event) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1773,16 +1743,13 @@ impl App {
             return false;
         }
         let current_offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
-        if !self.screen.stale
-            && !self.loading
-            && !self.fetching
-            && self.error.is_none()
+        if plan.save
             && let Some(old_key) = self.tab_cache.key(&self.screen.route)
         {
             self.tab_cache
                 .insert(old_key, self.screen.page.clone(), current_offsets.clone());
         }
-        let preserved_rails: Vec<(&'static str, [f32; 2])> = HORIZONTAL_RAILS
+        let preserved_rails: Vec<(&'static str, [f32; 2])> = crate::bindings::routes::TAB_RAILS
             .iter()
             .chain(crate::bindings::routes::SEARCH_RAILS)
             .filter_map(|&k| current_offsets.get(k).copied().map(|v| (k, v)))
@@ -1804,11 +1771,8 @@ impl App {
             self.screen.stale = false;
             self.offsets = Some(offsets);
             self.cancel_requests();
-            if route.name == "messages" && self.inbox.counts.is_object() {
-                self.screen.edit().extra["unread"] = self.inbox.counts.clone();
-                if route.params["tab"] == "system" && self.inbox.counts["system"] != 0 {
-                    self.inbox_loaded();
-                }
+            if plan.inbox {
+                self.inbox_loaded(true);
             }
             self.invalidate();
             return true;
@@ -1822,7 +1786,7 @@ impl App {
         };
         if let Some(old_obj) = self.screen.page.extra.as_object() {
             let mut next_extra = serde_json::Map::new();
-            for &key in SHARED_HEADER_KEYS {
+            for &key in crate::bindings::routes::TAB_RESOURCES {
                 if let Some(val) = old_obj.get(key)
                     && !val.is_null()
                 {
@@ -1844,7 +1808,7 @@ impl App {
                 .create
                 .clone_from(&self.screen.page.folders.create);
         }
-        // The retained weekly issue resource is already in SHARED_HEADER_KEYS.
+        // The retained weekly issue resource is part of the shared header.
         // Rebind against the new address. No old result grid or active flag.
         let mut next_offsets = Offsets::new();
         for (k, v) in preserved_rails {

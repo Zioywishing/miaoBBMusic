@@ -75,6 +75,7 @@ export function History(p: PageInput, s: Snapshot) {
     access(p, s).gate
       ? {
           kind: 'libraryGate',
+          gap: 13.6,
           hint: '登录后同步查看 B 站云端观看历史，支持跨设备断点续播。',
           label: '去登录',
         }
