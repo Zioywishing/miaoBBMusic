@@ -1,3 +1,5 @@
+import type { TrayIntent } from '../../contracts/controls';
+
 const limit = 30;
 const unknown = '无法确认缓存状态，请重试';
 const missing = '无法确认视频或分 P，请刷新详情后重试';
@@ -155,11 +157,46 @@ function candidates(e: Rows) {
   return { items };
 }
 
+function selection<T>(explicit: readonly T[] | null, current: T | null) {
+  return (explicit ?? (current === null ? [] : [current])).slice(0, limit);
+}
+function allSelected(n: number, available: number) {
+  return n > 0 && n === Math.min(available, limit);
+}
+export type DownloadDraft = { source: string; items: readonly string[]; limit: boolean };
+// The hit brings only eligible IDs in display order. The draft is scoped to
+// the media tray, independently of the longer-lived host write and receipts.
+export function pickDownload(
+  draft: DownloadDraft | undefined,
+  event: Extract<TrayIntent, { kind: 'pickDownload' }>,
+): DownloadDraft {
+  const { source, key, selected, first, currentEligible, available } = event;
+  const items = selection(
+    draft?.source === source ? selected.filter((k) => draft.items.includes(k)) : null,
+    currentEligible ? source : null,
+  );
+  if (key === null)
+    return {
+      source,
+      items: allSelected(items.length, available) ? [] : first.slice(0, limit),
+      limit: false,
+    };
+  const at = items.indexOf(key);
+  if (at >= 0) items.splice(at, 1);
+  else if (items.length < limit) items.push(key);
+  else return { source, items, limit: true };
+  return { source, items, limit: false };
+}
+
+const modes = [
+  { mode: 'video', label: '视频', title: '缓存完整视频', primary: true },
+  { mode: 'audio', label: '仅音频', title: '仅缓存音频', primary: false },
+] as const;
 function drawer(e: Drawer) {
   const explicit = e.same && e.selected !== null;
-  const chosen = (explicit ? e.selected! : e.current === null ? [] : [e.current]).slice(0, limit);
+  const chosen = selection(explicit ? e.selected : null, e.current);
   const n = chosen.length;
-  const full = n > 0 && n === Math.min(e.available, limit);
+  const full = allSelected(n, e.available);
   const limitHit = explicit && n === limit && e.limitHit;
   return {
     chosen,
@@ -170,6 +207,12 @@ function drawer(e: Drawer) {
     notice: limitHit ? '单批最多选择 30 集' : e.available > limit ? '单批最多同时缓存 30 集' : '',
     submit: e.pending ? '正在加入队列…' : `开始缓存 (${n})`,
     singleLabel: e.pending ? '正在加入队列…' : e.singleStatus || '选择清晰度',
+    modes: modes.map((m) => ({
+      ...m,
+      active: (m.mode === 'audio') === e.audio,
+      intent: e.pending ? null : { kind: 'downloadAudio', enabled: m.mode === 'audio' },
+    })),
+    showQualities: !e.audio,
     canEdit: !e.pending,
     canAdd: n < limit,
     canSelect: !e.pending && e.available > 0,

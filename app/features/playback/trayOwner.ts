@@ -16,7 +16,7 @@ const scopes = {
   pluginOrder: 'plugins',
   downloadAudio: 'download',
   downloadQuality: 'download',
-  chooseDownloads: 'download',
+  pickDownload: 'download',
   danmakuMode: 'danmaku',
   danmakuColor: 'danmaku',
 } as const satisfies Record<TrayIntent['kind'], ReturnType<typeof drawerSection>>;

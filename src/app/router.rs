@@ -443,6 +443,32 @@ impl App {
 
     pub(super) fn activate_control(&mut self, mut intent: Value) -> bool {
         let mut photo = None;
+        if intent["kind"] == "pickDownload" {
+            let Some(Action::Play {
+                video_id, part_id, ..
+            }) = &self.media.current
+            else {
+                return false;
+            };
+            if !matches!(&self.modal, Some(Modal::Drawer(section)) if section == "download")
+                || matches!(
+                    self.mutation,
+                    Some(("player.downloadBatch" | "downloads.start", _))
+                )
+            {
+                return false;
+            }
+            let Some(pick) = crate::drawer::download_pick(
+                &self.media.downloads["downloadCandidates"],
+                &self.tray_view,
+                &intent,
+                video_id,
+                part_id,
+            ) else {
+                return false;
+            };
+            intent = pick;
+        }
         if intent["kind"] == "photo" {
             let Some(index) = intent["index"].as_u64() else {
                 return false;

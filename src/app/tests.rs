@@ -5299,6 +5299,46 @@ fn later_hidden_rows_remain_aligned_after_removal_and_return_to_all() {
 }
 
 #[test]
+fn download_hit_uses_the_live_drawer_and_never_replaces_an_intervening_pick() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1".into(),
+        part_id: "2".into(),
+        title: "Fixture".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    let candidates: Vec<_> = (1..=5)
+        .map(|n| {
+            json!({
+                "videoId":"BV1","partId":n.to_string(),"isCurrent":n==2,
+                "key":format!("BV1::{n}"),"options":{"video":{"enabled":true}}
+            })
+        })
+        .collect();
+    b.app.media.downloads = json!({"downloadCandidates":candidates});
+    b.app.present_modal(Modal::Drawer("download".into()), false);
+    let pick =
+        |key: &str| json!({"kind":"pickDownload","source":"BV1::2","mode":"video","key":key});
+    let first = pick("BV1::1");
+    let second = pick("BV1::4");
+    assert!(b.app.activate_control(first.clone()));
+    assert!(b.app.activate_control(second.clone()));
+    assert_eq!(
+        b.app.tray_view["drawerDownloads"],
+        json!(["BV1::1", "BV1::2", "BV1::4"])
+    );
+    b.app.media.downloads["downloadCandidates"][3]["options"]["video"]["enabled"] = false.into();
+    assert!(!b.app.activate_control(second));
+    assert!(b.app.activate_control(first.clone()));
+    assert_eq!(b.app.tray_view["drawerDownloads"], json!(["BV1::2"]));
+    b.app.present_modal(Modal::Drawer("queue".into()), false);
+    assert!(!b.app.activate_control(first));
+}
+
+#[test]
 fn drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);

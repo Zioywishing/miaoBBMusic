@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { downloadsEvent as run } from './index';
+import { downloadsEvent as run, pickDownload } from './index';
 
 type Input = Parameters<typeof run>[0];
 const huge = '18446744073709551615';
@@ -133,6 +133,34 @@ test('loading, failures, stale episodes and repeated opens', () => {
           load: !same || (!ready && !inFlight),
         });
   expect(run({ op: 'busy' })).toHaveProperty('error');
+});
+test('batch clicks use eligible IDs and a tray-scoped draft, including explicit empty', () => {
+  const first = Array.from({ length: 32 }, (_, i) => 'BV1::' + (i + 1));
+  const click = {
+    kind: 'pickDownload' as const,
+    source: 'BV1::2',
+    mode: 'video' as const,
+    key: null,
+    currentEligible: true,
+    available: 97,
+    selected: [],
+    first,
+  };
+  const all = pickDownload(undefined, click);
+  expect(all.items).toEqual(first.slice(0, 30));
+  const full = { ...click, selected: all.items };
+  expect(pickDownload(all, { ...full, key: 'BV1::97' })).toEqual({ ...all, limit: true });
+  const empty = pickDownload(all, full);
+  expect(empty.items).toEqual([]);
+  expect(pickDownload(empty, { ...click, key: 'BV1::97' }).items).toEqual(['BV1::97']);
+  expect(pickDownload(all, { ...click, selected: ['BV1::3'], key: 'BV1::97' }).items).toEqual([
+    'BV1::3',
+    'BV1::97',
+  ]);
+  expect(pickDownload(all, { ...full, source: 'BV1::68', key: 'BV1::68' }).items).toEqual([]);
+  expect(
+    pickDownload(undefined, { ...click, currentEligible: false, key: 'BV1::97' }).items,
+  ).toEqual(['BV1::97']);
 });
 test('drawer resets on part change, preserves explicit empty selection and enforces the cap', () => {
   expect(run(drawer)).toMatchObject({

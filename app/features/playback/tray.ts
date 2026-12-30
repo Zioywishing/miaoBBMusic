@@ -1,5 +1,6 @@
 import { batch, computed, signal } from '@lim/signals-runtime';
 import type { TrayIntent } from '../../contracts/controls';
+import { pickDownload, type DownloadDraft } from '../../stores/downloads';
 export function createTray() {
   const list = signal<string | undefined>(undefined);
   const season = signal<number | null | undefined>(undefined);
@@ -14,7 +15,7 @@ export function createTray() {
   const audio = signal<boolean | undefined>(undefined);
   const mode = signal<number | undefined>(undefined);
   const color = signal<string | undefined>(undefined);
-  const selection = signal<Extract<TrayIntent, { kind: 'chooseDownloads' }> | undefined>(undefined);
+  const selection = signal<DownloadDraft | undefined>(undefined);
   function apply(e: TrayIntent) {
     batch(() => {
       switch (e.kind) {
@@ -64,8 +65,8 @@ export function createTray() {
         case 'danmakuColor':
           color(e.value);
           break;
-        case 'chooseDownloads':
-          selection(e);
+        case 'pickDownload':
+          if (e.mode === (audio() ? 'audio' : 'video')) selection(pickDownload(selection(), e));
           break;
       }
     });

@@ -3891,6 +3891,68 @@ fn download_status<'a>(item: &'a Value, mode: &str) -> &'a str {
     s(&item["options"][if mode.is_empty() { "any" } else { mode }]["label"])
 }
 
+// Recheck the hit against the latest host snapshot. A row carries its own
+// identity, never a speculative copy of the selection after that click.
+pub(crate) fn download_pick(
+    rows: &Value,
+    tray: &Value,
+    hit: &Value,
+    video: &str,
+    part: &str,
+) -> Option<Value> {
+    let items = rows.as_array()?;
+    let current = items.iter().find(|item| item["isCurrent"] == true)?;
+    let source = current["key"].as_str()?;
+    let mode = if tray["drawerAudio"] == true {
+        "audio"
+    } else {
+        "video"
+    };
+    if source.is_empty()
+        || hit["source"] != source
+        || hit["mode"] != mode
+        || current["videoId"] != video
+        || (!part.is_empty() && current["partId"] != part)
+    {
+        return None;
+    }
+    let key = match hit.get("key")? {
+        Value::Null => None,
+        Value::String(k) if !k.is_empty() => Some(k.as_str()),
+        _ => return None,
+    };
+    let selected_ids: std::collections::HashSet<_> = list(&tray["drawerDownloads"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut available = 0;
+    let mut found = false;
+    let mut selected = Vec::new();
+    let mut first = Vec::new();
+    for item in items.iter().filter(|item| selectable(item, mode)) {
+        let id = item["key"].as_str()?;
+        available += 1;
+        found |= key == Some(id);
+        if selected_ids.contains(id) {
+            if selected.len() >= WINDOW / 2 {
+                return None;
+            }
+            selected.push(id);
+        }
+        if key.is_none() && first.len() < WINDOW / 2 {
+            first.push(id);
+        }
+    }
+    if available == 0 || (key.is_some() && !found) {
+        return None;
+    }
+    Some(
+        json!({"kind":"pickDownload","source":source,"key":key,"mode":mode,
+        "available":available,"currentEligible":selectable(current,mode),
+        "selected":selected,"first":first}),
+    )
+}
+
 struct DownloadSelection<'a> {
     current: &'a str,
     available: Vec<&'a str>,
@@ -4043,8 +4105,9 @@ impl Drawer<'_> {
             self.download_qualities(f, false, &plan);
         }
         f.y += 16.;
-        for (mode, title) in [("video", "缓存完整视频"), ("audio", "仅缓存音频")] {
-            if mode == "audio" {
+        for (i, option) in list(&plan["modes"]).iter().enumerate() {
+            let mode = s(&option["mode"]);
+            if i > 0 {
                 f.y += 8.;
             }
             let action =
@@ -4056,7 +4119,13 @@ impl Drawer<'_> {
                     }
                 };
             f.row(if self.touch { 44. } else { 40. }, |ui, b| {
-                download_button(ui, b, title, mode == "video", action);
+                download_button(
+                    ui,
+                    b,
+                    s(&option["title"]),
+                    option["primary"] == true,
+                    action,
+                );
             });
         }
     }
@@ -4089,30 +4158,30 @@ impl Drawer<'_> {
             }
         };
         let mode = s(&plan["mode"]);
-        let switch = |audio| {
-            if plan["canEdit"] != true {
-                Action::None
-            } else {
-                params(json!({"kind":"downloadAudio","enabled":audio}))
-            }
-        };
-        let modes = [
-            Button::new("视频", switch(false)).active(!audio),
-            Button::new("仅音频", switch(true)).active(audio),
-        ];
+        let available: std::collections::HashSet<_> = available.into_iter().collect();
+        let chosen_keys: std::collections::HashSet<_> =
+            chosen.iter().map(|v| s(&v["key"])).collect();
+        let modes: Vec<_> = list(&plan["modes"])
+            .iter()
+            .map(|option| {
+                let action = if option["intent"].is_object() {
+                    params(option["intent"].clone())
+                } else {
+                    Action::None
+                };
+                Button::new(s(&option["label"]), action).active(option["active"] == true)
+            })
+            .collect();
         f.row(if self.touch { 44.4 } else { 40.4 }, |ui, b| {
             segments(ui, "drawer.download.mode", b, &modes, 12.)
         });
-        if !audio {
+        if plan["showQualities"] == true {
             f.y += 7.2;
             self.download_qualities(f, true, &plan);
         }
         f.y += 7.2;
-        let all = available
-            .get(..ms(&plan["all"]) as usize)
-            .unwrap_or_default();
-        let update = |keys: &[&str], limit: bool| {
-            params(json!({"kind":"chooseDownloads","items":keys,"source":current,"limit":limit}))
+        let update = |key: Option<&str>| {
+            params(json!({"kind":"pickDownload","key":key,"source":current,"mode":mode}))
         };
         f.row(
             if self.touch { 36. } else { 32. },
@@ -4125,7 +4194,7 @@ impl Drawer<'_> {
                 );
                 right(ui, b, s(&plan["count"]), (12., 400, theme.muted));
                 if plan["canSelect"] == true {
-                    ui.hit(x, y, 86., h, update(all, false));
+                    ui.hit(x, y, 86., h, update(None));
                 }
             },
         );
@@ -4140,8 +4209,9 @@ impl Drawer<'_> {
                 let w = w - 10.;
                 let h = if self.touch { 44. } else { 42. };
                 for item in items {
-                    let enabled = selectable(item, mode) && plan["canEdit"] == true;
-                    let on = chosen.iter().any(|v| v["key"] == item["key"]);
+                    let key = s(&item["key"]);
+                    let enabled = available.contains(key) && plan["canEdit"] == true;
+                    let on = chosen_keys.contains(key);
                     if on {
                         panel(ui, [0., y, w, h], 7., theme.surface, theme.strong);
                     }
@@ -4178,15 +4248,7 @@ impl Drawer<'_> {
                         (11.52, 400, ui.p.tertiary),
                     );
                     if enabled {
-                        let mut keys: Vec<_> = chosen.iter().map(|v| s(&v["key"])).collect();
-                        let key = s(&item["key"]);
-                        let limit = !on && plan["canAdd"] != true;
-                        if on {
-                            keys.retain(|v| *v != key);
-                        } else if !limit {
-                            keys.push(key);
-                        }
-                        ui.hit(0., y, w, h, update(&keys, limit));
+                        ui.hit(0., y, w, h, update(Some(key)));
                     }
                     y += h + 3.2;
                 }
@@ -4312,6 +4374,30 @@ mod download_tests {
             download_selection(&program(), &items, &route, "audio", false, 80, &[]).unwrap();
         assert_eq!(audio.chosen, vec![&items[0], &items[1]]);
         assert_eq!(audio.available, vec!["BV1::1", "BV1::2"]);
+    }
+
+    #[test]
+    fn picking_downloads_checks_the_current_host_projection_and_bounds_the_click() {
+        let mut rows: Vec<_> = (1..=160).map(item).collect();
+        rows[2] = candidate(3, "completed", "video");
+        let rows = Value::Array(rows);
+        let mut tray = json!({"drawerDownloads":["BV1::4","BV1::3","BV1::2"]});
+        let mut hit = json!({"source":"BV1::2","key":"BV1::160","mode":"video"});
+        let pick = download_pick(&rows, &tray, &hit, "BV1", "2").unwrap();
+        assert_eq!(pick["available"], 159);
+        assert_eq!(pick["key"], "BV1::160");
+        assert_eq!(pick["selected"], json!(["BV1::2", "BV1::4"]));
+        assert_eq!(pick["first"], json!([]));
+        assert!(download_pick(&rows, &tray, &hit, "BV1", "4").is_none());
+        assert!(download_pick(&rows, &tray, &hit, "BV2", "2").is_none());
+        hit["key"] = "BV1::3".into();
+        assert!(download_pick(&rows, &tray, &hit, "BV1", "2").is_none());
+        hit["key"] = Value::Null;
+        let all = download_pick(&rows, &tray, &hit, "BV1", "2").unwrap();
+        assert!(list(&all["first"]).len() + list(&all["selected"]).len() <= WINDOW);
+        assert!(!list(&all["first"]).contains(&json!("BV1::3")));
+        tray["drawerAudio"] = true.into();
+        assert!(download_pick(&rows, &tray, &hit, "BV1", "2").is_none());
     }
 
     #[test]

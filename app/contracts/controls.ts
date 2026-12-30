@@ -23,7 +23,16 @@ export type TrayIntent =
     }
   | { kind: 'downloadQuality' | 'danmakuMode'; value: number }
   | { kind: 'danmakuColor'; value: string }
-  | { kind: 'chooseDownloads'; items: readonly string[]; source: string; limit: boolean };
+  | {
+      kind: 'pickDownload';
+      source: string;
+      key: string | null;
+      mode: 'video' | 'audio';
+      currentEligible: boolean;
+      available: number;
+      selected: readonly string[];
+      first: readonly string[];
+    };
 
 export type Key = string | number | { readonly $u64: string };
 export type Tab = 'comments' | 'queue' | 'related' | 'subtitles';
