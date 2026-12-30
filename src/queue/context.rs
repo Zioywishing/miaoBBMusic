@@ -175,7 +175,14 @@ impl Covers {
         }
         if v["videoId"].is_string() {
             out["videoId"] = json!(tile_id(&v["videoId"]).unwrap_or_default());
-            out["partId"] = json!(id(&v["partId"]));
+            // A newly enqueued video has an explicit empty part until its
+            // first resolution. Keep this identity distinct from absent or
+            // malformed input, which must still fail the row guard.
+            out["partId"] = if v["partId"] == "" {
+                json!("")
+            } else {
+                json!(id(&v["partId"]))
+            };
         }
         out
     }

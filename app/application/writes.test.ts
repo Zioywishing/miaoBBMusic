@@ -118,3 +118,78 @@ test('write effects distinguish page replacement, login reset, player and live s
     failure: 'notify',
   });
 });
+
+test('reaction receipts restore only the projected fields from this account and operation', () => {
+  const write = createWrites();
+  const row = {
+    key: '31/preview/0',
+    liked: false,
+    hasLiked: true,
+    count: '18446744073709551615',
+    hasCount: true,
+    counter: true,
+    button: false,
+  };
+  const event = {
+    op: 'reaction',
+    phase: 'begin',
+    id: 1,
+    field: 'comment',
+    entity: base.rpid,
+    value: true,
+    rows: [
+      row,
+      { ...row, key: '31/root/0', liked: true },
+      { ...row, key: '32/root/0', count: '3' },
+    ],
+  } as const;
+  const apply = { ...event, rows: [...event.rows] };
+  write({ ...base, method: 'comments.like' });
+  expect(write({ ...apply, entity: '99' })).toEqual([null, null, null]);
+  expect(write(apply)).toEqual([
+    { ...row, liked: true },
+    null,
+    { ...row, key: '32/root/0', liked: true, count: '4' },
+  ]);
+  write({ op: 'finish', id: 1, success: false, view });
+  const rollback = {
+    ...apply,
+    phase: 'rollback' as const,
+    rows: [
+      { ...row, liked: true },
+      { ...row, key: '31/root/0', liked: true },
+      { ...row, key: '32/root/0', liked: true, count: '8' },
+    ],
+  };
+  expect(write(rollback)).toEqual([row, null, { ...row, key: '32/root/0', count: '8' }]);
+  expect(write({ ...rollback, rows: [{ ...row, liked: false, count: '74' }] })).toEqual([null]);
+  write({ op: 'reset' });
+  expect(write(rollback)).toEqual([null, null, null]);
+});
+
+test('reaction batches are bounded, a failed unlike at zero restores zero', () => {
+  const write = createWrites();
+  write({ ...base, method: 'dynamic.like', like: false });
+  const row = {
+    key: '105/article/0',
+    liked: true,
+    count: '0',
+    hasLiked: true,
+    hasCount: true,
+    counter: true,
+    button: false,
+  };
+  const apply = {
+    op: 'reaction' as const,
+    phase: 'begin' as const,
+    id: 1,
+    field: 'dynamic' as const,
+    entity: base.dynamicId,
+    value: false,
+    rows: [row],
+  };
+  expect(() => write({ ...apply, rows: Array(65).fill(row) })).toThrow();
+  expect(write(apply)).toEqual([{ ...row, liked: false }]);
+  write({ op: 'finish', id: 1, success: false, view });
+  expect(write({ ...apply, phase: 'rollback', rows: [{ ...row, liked: false }] })).toEqual([row]);
+});

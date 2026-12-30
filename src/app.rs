@@ -28,6 +28,7 @@ mod navigation;
 mod overlay_motion;
 mod platform_view;
 pub(crate) mod popup;
+mod reactions;
 mod render;
 mod router;
 pub(crate) mod shortcuts;

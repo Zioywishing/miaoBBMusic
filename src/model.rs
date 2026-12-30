@@ -64,8 +64,20 @@ impl Button {
         self
     }
 }
+// Stable over a cache move or COW clone. A replacement receives a new
+// identity even when every visible field has the same value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProjectionId(pub u64);
+impl Default for ProjectionId {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct Page {
+    pub(crate) projection: ProjectionId,
     pub title: String,
     pub blocks: Vec<Block>,
     pub next: Option<Route>, // Next page for infinite scrolling, including the server cursor.

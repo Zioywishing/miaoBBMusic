@@ -934,7 +934,12 @@ impl App {
                         {
                             let key = s(&p["dynamicId"]);
                             if !key.is_empty() {
-                                self.apply_dynamic_like(key, p["like"] == true);
+                                self.project_reactions(
+                                    reactions::Phase::Confirmed,
+                                    true,
+                                    key,
+                                    p["like"] == true,
+                                );
                             }
                         }
                         self.invalidate_mutation_domain(method, payload, receipt.clear_following);
@@ -966,8 +971,8 @@ impl App {
                             Some(Failure::Rollback)
                                 if receipt.rollback.is_some() && payload.is_some() =>
                             {
-                                if let (Some(rb), Some(p)) = (receipt.rollback, payload) {
-                                    self.patch_write(rb, p);
+                                if let Some(rb) = receipt.rollback {
+                                    self.patch_write(rb, reactions::Phase::Rollback(ticket));
                                     self.notify(format!("操作失败，已恢复：{e}"));
                                 }
                             }
@@ -1625,7 +1630,7 @@ impl App {
             writes::Begin::Submit { id, service, patch } => (id, service, patch),
         };
         if let Some(patch) = patch {
-            if self.patch_write(patch, &payload) {
+            if self.patch_write(patch, reactions::Phase::Begin(ticket)) {
                 self.optimistic = Some(ticket)
             } else if let Err(error) = self
                 .scene
@@ -2021,7 +2026,12 @@ impl App {
             Reload => false,
             CommentLike => {
                 if let Some(p) = payload {
-                    self.apply_comment_like(p, p["liked"] == true);
+                    self.project_reactions(
+                        reactions::Phase::Confirmed,
+                        false,
+                        &writes::decimal(&p["rpid"]),
+                        p["liked"] == true,
+                    );
                 }
                 return;
             }
@@ -2149,13 +2159,13 @@ impl App {
         }))
     }
 
-    fn patch_write(&mut self, patch: writes::Patch, original: &Value) -> bool {
+    fn patch_write(&mut self, patch: writes::Patch, phase: reactions::Phase) -> bool {
         use writes::Field;
         let on = patch.value == true;
         let id = &patch.id;
         match patch.field {
-            Field::Comment => self.apply_comment_like(original, on),
-            Field::Dynamic => self.apply_dynamic_like(id, on),
+            Field::Comment => self.project_reactions(phase, false, id, on),
+            Field::Dynamic => self.project_reactions(phase, true, id, on),
             Field::Following => self.apply_follow(id, on),
             Field::Video | Field::Season | Field::Status => {
                 let apply = |page: &mut Page| {
@@ -2210,37 +2220,6 @@ impl App {
         }
     }
 
-    fn apply_comment_like(&mut self, payload: &Value, liked: bool) -> bool {
-        let mut p = payload.clone();
-        p["liked"] = json!(liked);
-        let rpid = num(&p["rpid"]);
-        let mut changed = false;
-        changed |= self.patch_discussion_like(&p);
-        changed |= patch_page_comment_like(self.screen.edit(), &p, rpid, liked);
-        for old in self.retained_pages.values_mut() {
-            changed |= patch_page_comment_like(old.edit(), &p, rpid, liked);
-        }
-        self.tab_cache.for_each_page_mut(|page| {
-            changed |= patch_page_comment_like(page, &p, rpid, liked);
-        });
-        changed
-    }
-
-    fn apply_dynamic_like(&mut self, dyn_id: &str, like: bool) -> bool {
-        let mut changed = false;
-        changed |= patch_dynamic_like(self.screen.edit(), dyn_id, like);
-        for (page, _) in self.following.tabs.values_mut() {
-            changed |= patch_dynamic_like(Rc::make_mut(page), dyn_id, like);
-        }
-        for old in self.retained_pages.values_mut() {
-            changed |= patch_dynamic_like(old.edit(), dyn_id, like);
-        }
-        self.tab_cache.for_each_page_mut(|page| {
-            changed |= patch_dynamic_like(page, dyn_id, like);
-        });
-        changed
-    }
-
     fn apply_follow(&mut self, mid: &str, following: bool) -> bool {
         let mut changed = false;
         changed |= patch_page_follow(self.screen.edit(), mid, following);
@@ -2261,90 +2240,6 @@ fn bump_u64(v: &mut Value, up: bool) {
     } else {
         n.saturating_sub(1)
     });
-}
-
-fn patch_page_comment_like(page: &mut Page, payload: &Value, rpid: u64, liked: bool) -> bool {
-    let mut changed = false;
-    if page.extra["comments"].is_object() {
-        changed |= discussion::patch_comments_like(&mut page.extra["comments"], payload);
-    }
-    if let Some(items) = page.extra["items"].as_array_mut() {
-        for item in items.iter_mut() {
-            if num(&item["target"]["rpid"]) == rpid && item["target"]["liked"] != json!(liked) {
-                item["target"]["liked"] = json!(liked);
-                changed = true;
-            }
-        }
-    }
-    for block in &mut page.blocks {
-        if let Block::Row { buttons, .. } = block {
-            for btn in buttons.iter_mut() {
-                if let Action::Run("comments.like", p) = &mut btn.action
-                    && num(&p["rpid"]) == rpid
-                {
-                    p["liked"] = json!(!liked);
-                    btn.active = liked;
-                    btn.label = if liked { "已赞" } else { "点赞" }.into();
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed
-}
-
-fn patch_dynamic_item(item: &mut Value, dyn_id: &str, like: bool) -> bool {
-    if !item.is_object() || s(&item["id"]) != dyn_id {
-        return false;
-    }
-    if item["liked"] != json!(like) {
-        item["liked"] = json!(like);
-        bump_u64(&mut item["likeCount"], like);
-    }
-    true
-}
-
-fn patch_dynamic_like(page: &mut Page, dyn_id: &str, like: bool) -> bool {
-    let mut changed = false;
-    let mut updated_count: Option<u64> = None;
-    for key in ["dynamics", "items"] {
-        if let Some(arr) = page.extra[key].as_array_mut() {
-            for item in arr.iter_mut() {
-                if patch_dynamic_item(item, dyn_id, like) {
-                    updated_count = Some(num(&item["likeCount"]));
-                    changed = true;
-                }
-            }
-        }
-    }
-    if page.extra["article"].is_object()
-        && patch_dynamic_item(&mut page.extra["article"], dyn_id, like)
-    {
-        updated_count = Some(num(&page.extra["article"]["likeCount"]));
-        changed = true;
-    }
-    for block in &mut page.blocks {
-        if let Block::Buttons(btns) = block {
-            for btn in btns.iter_mut() {
-                if let Action::Run("dynamic.like", p) = &mut btn.action
-                    && s(&p["dynamicId"]) == dyn_id
-                {
-                    p["like"] = json!(!like);
-                    btn.active = like;
-                    let prefix = if like { "已赞" } else { "点赞" };
-                    if let Some(count) = updated_count {
-                        btn.label = format!("{prefix} {count}");
-                    } else if let Some((_, count)) = btn.label.split_once(' ') {
-                        btn.label = format!("{prefix} {count}");
-                    } else {
-                        btn.label = prefix.to_owned();
-                    }
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed
 }
 
 fn patch_follow_buttons(buttons: &mut [Button], mid: &str, following: bool) -> bool {

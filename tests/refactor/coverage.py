@@ -31,7 +31,7 @@ BASE = "d79254e09c6fc372483a9ad7da3a8c3c9cc629d5"
 TREE = "c733564109bc3b058429268959667eb0a108e4b9"
 INVENTORY = "0a15890ca5ad378e3036b7a5623ab310ca10a2aea74ad71b7d770201eba8a4f9"
 TABLET = ("navigation home-refresh search-ime following watch gallery accept community "
-          "links gestures modes lifecycle fallback prism vocals ime").split()
+          "links gestures modes lifecycle fallback prism vocals vocals-drag ime").split()
 SCENARIOS = {
     "P01": "relation-cloud-part", "P02": "resume-explicit-zero-timeout",
     "P03": "cdn-live-reconnect", "S01": "optimistic-offline-rollback",
@@ -500,9 +500,10 @@ class Report:
             self.register(log)
             listed.append(re.findall(r"(?m)^(\w+(?:::\w+)*): test$", read(log)))
         require(len(listed[0]) == 33 and set(listed[0]) == ignored, "wrong beta ignored list")
-        valid = len(listed[1]) == 33 and set(listed[1]) == ignored
+        expected = ignored | {"extension_panel::tests::independent_drawer_panel"}
+        valid = len(listed[1]) == len(expected) and set(listed[1]) == expected
         self.flow("tests/ignored-list", "declarations only, execution checked separately",
-                  status(valid, self.bound(self.new / "ignored.log")), missing=sorted(ignored - set(listed[1])),
+                  status(valid, self.bound(self.new / "ignored.log")), missing=sorted(expected - set(listed[1])),
                   added=sorted(set(listed[1]) - ignored))
 
     def map_test(self, row, item):
@@ -612,6 +613,12 @@ class Report:
             row.update(flow="action/" + key, reason="trace does not prove final consumer or side effects")
         elif kind == "setting":
             row.update(flow="B15/" + key, reason="requires key-specific normalization and restart matrix")
+            if key in self.settings:
+                case, details = self.settings[key]
+                row["targets"].append(details["source"])
+                self.proof(row, "settings", [case, *details["linked"]],
+                           "paired NativeHost dispatch, persisted SQLite and fresh host; UI tracked separately",
+                           details, [self.new / "settings-beta.log", self.new / "check.log"])
         elif kind == "package":
             row.update(reason="needs package, SDK rebuild, import and runtime checks")
         elif kind == "variant":
@@ -624,7 +631,33 @@ class Report:
                                          if loc.rsplit(":", 1)[0] in self.tracked})
                 row["decision"] = "split"
 
+    def settings_matrix(self):
+        # The exact same test file must be run in an isolated beta archive.
+        # A DTO presence check or an aggregate count cannot establish persistence.
+        path = "src/host/tests/settings_compatibility.rs"
+        source = self.sources.get(path, "")
+        pairs = re.findall(r'^setting!\(\s*(\w+),\s*"(\w+)"', source, re.M)
+        columns = {key: case for case, key in pairs}
+        required = {row["id"][8:] for row in self.rows if row["id"].startswith("setting:")}
+        require(len(pairs) == len(columns) == 38 and set(columns) == required, "settings keys changed")
+        coupled = set(re.findall(r"^async fn (\w+)\(\) \{", source, re.M))
+        require(len(coupled) == 4 and path in self.tracked, "missing interaction cases")
+        beta = read(self.new / "settings-beta.log")
+        if not beta:
+            return {}
+        require(beta.splitlines()[:2] == [BASE, digest(ROOT / path) + "  " + path],
+                "settings beta source mismatch")
+        old = rust_cases(beta)
+        new = self.suites["check"][1]
+        matrix = coupled | set(columns.values())
+        require(len(matrix) == 42 and set(old) == matrix, "incomplete beta settings run")
+        require(all(old[k][0] == "ok" and new[k][0] == "ok" for k in matrix),
+                "settings test failed")
+        return {key: (case, dict(betaLine=old[case][1], candidateLine=new[case][1],
+                               source=path, linked=sorted(coupled))) for key, case in columns.items()}
+
     def inventory(self):
+        self.settings = self.collect("settings", self.settings_matrix)
         for item in self.rows:
             uid, path = item["id"], item["source"]
             kind, key = uid.split(":", 1)
@@ -744,7 +777,8 @@ class Report:
         self.flow("M02/MBX2-rejection", "separate host rejection test required")
         for uid in self.mapping:
             if uid.startswith("setting:"):
-                self.flow("B15/" + uid[8:], "per-key proof required",
+                record = self.mapping[uid]
+                self.flow("B15/" + uid[8:], record["reason"], record["status"], tests=record["tests"],
                           branches=["missing", "valid", "invalid", "null", "persist", "restart"])
         for name in "me plugin groups collection dynamic article comments image player".split():
             self.flow("entry/" + name, "requires operation sequence and back navigation",

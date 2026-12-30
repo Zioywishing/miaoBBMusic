@@ -27,8 +27,16 @@ class VMContract(unittest.TestCase):
         self.assertNotIn("pub fn call", source("src/bindings/mod.rs"))
 
     def test_shared_vm_entries_are_registered(self):
-        rust = source("src/bindings/mod.rs").split("entry!(", 1)[1].split(")", 1)[0]
-        expected = re.findall(r"\w+", rust)
+        rust = source("src/bindings/mod.rs")
+        # Include the test-only entry group as well as every production group.
+        # Reject non-literal declarations rather than silently skipping them.
+        groups = re.findall(r"\bentry!\s*\(([^)]*)\)\s*;", rust)
+        self.assertTrue(groups)
+        self.assertEqual(len(groups), len(re.findall(r"\bentry!", rust)))
+        for group in groups:
+            self.assertRegex(group, r"^\s*\w+(?:\s*,\s*\w+)*\s*,?\s*$")
+        expected = [name for group in groups for name in re.findall(r"\w+", group)]
+        self.assertEqual(len(expected), len(set(expected)))
         bridge = source("app/main.ts").split("export const bridge = {", 1)[1].split("  update(", 1)[0]
         installed = re.findall(r"^  (\w+)(?:,|:)", bridge, re.M)
         self.assertIn("...createEvents(takePort())", bridge)

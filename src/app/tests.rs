@@ -4809,3 +4809,49 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
     b.app.pointer_up(&mut b.engine, 36., 80.);
     assert_eq!(b.app.screen.route.name, "settings");
 }
+
+#[test]
+fn reaction_failure_restores_previews_and_retains_newer_counts() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    let id = u64::MAX;
+    let original = json!({"rpid":id,"liked":false,"likeCount":u64::MAX});
+    let already = json!({"rpid":id,"liked":true,"likeCount":91});
+    let parent = json!({"rpid":2,"repliesPreview":[original.clone()]});
+    b.app.screen.edit().extra["comments"] = json!({"items":[parent],"pinned":already});
+    b.app.discussion.focused = Some(discussion::FocusedComment {
+        root: Some(json!({"rpid":id})),
+        replies: vec![json!({"rpid":id, "liked":false,"likeCount":2})],
+        ..Default::default()
+    });
+    b.app.discussion.thread = Some(discussion::Replies {
+        original: original.clone(),
+        page: json!({"items":[{"rpid":id,"liked":false,"likeCount":11}]}),
+        ..Default::default()
+    });
+    let generation = b.app.generation;
+    b.app.mutate("comments.like", json!({"rpid":id,"liked":true}));
+    let ticket = b.app.optimistic.expect("optimistic like");
+    let main = &b.app.screen.page.extra["comments"];
+    assert_eq!(main["items"][0]["repliesPreview"][0]["liked"], true);
+    assert_eq!(main["pinned"], already);
+    let focus = b.app.discussion.focused.as_mut().unwrap();
+    assert_eq!(focus.replies[0]["likeCount"],3);
+    focus.replies[0]["likeCount"] = json!(8);
+    let thread = b.app.discussion.thread.as_mut().unwrap();
+    assert_eq!(thread.page["items"][0]["likeCount"],12);
+    thread.page["items"][0]["liked"] = json!(false);
+    thread.page["items"][0]["likeCount"] = json!(19);
+    b.app.receive(&mut b.engine, Event::Mutated(generation, ticket, "comments.like", Err("offline".into())));
+    let main = &b.app.screen.page.extra["comments"];
+    assert_eq!(main["items"][0]["repliesPreview"][0],original);
+    assert_eq!(main["pinned"],already);
+    let focus=b.app.discussion.focused.as_ref().unwrap();
+    assert_eq!(focus.root.as_ref().unwrap(),&json!({"rpid":id}));
+    assert_eq!(focus.replies[0],json!({"rpid":id,"liked":false,"likeCount":8}));
+    let thread=b.app.discussion.thread.as_ref().unwrap();
+    assert_eq!(thread.original,original);
+    assert_eq!(thread.page["items"][0]["likeCount"],19);
+}

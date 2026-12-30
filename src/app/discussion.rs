@@ -117,6 +117,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct FocusedComment {
+    pub projection: crate::model::ProjectionId,
     pub key: String,
     pub target: Value,
     pub root_rpid: u64,
@@ -131,6 +132,7 @@ pub(crate) struct FocusedComment {
 
 #[derive(Default)]
 pub(crate) struct Replies {
+    pub projection: crate::model::ProjectionId,
     pub target: Value,
     pub original: Value,
     pub page: Value,
@@ -331,10 +333,6 @@ fn update_row(item: &mut Value, payload: &Value, delete: bool) -> bool {
     }
     true
 }
-pub(super) fn patch_comments_like(page: &mut Value, payload: &Value) -> bool {
-    update_list(page, payload, false)
-}
-
 fn update_list(page: &mut Value, payload: &Value, delete: bool) -> bool {
     if !page.is_object() {
         return false;
@@ -386,23 +384,6 @@ fn prepend(page: &mut Value, comment: Value) {
     }
 }
 impl App {
-    pub(super) fn patch_discussion_like(&mut self, payload: &Value) -> bool {
-        let mut changed = false;
-        if let Some(t) = self.discussion.thread.as_mut() {
-            changed |= update_row(&mut t.original, payload, false);
-            changed |= update_list(&mut t.page, payload, false);
-        }
-        if let Some(f) = self.discussion.focused.as_mut() {
-            if let Some(root) = f.root.as_mut() {
-                changed |= update_row(root, payload, false);
-            }
-            for reply in &mut f.replies {
-                changed |= update_row(reply, payload, false);
-            }
-        }
-        changed
-    }
-
     fn composer_plan<T: serde::de::DeserializeOwned>(&mut self, input: Value) -> Option<T> {
         let owner = self.scene.script.program();
         self.discussion.owner = Some(owner.clone());

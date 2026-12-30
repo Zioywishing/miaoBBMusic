@@ -750,3 +750,28 @@ async fn sleep_timer_consumes_an_end_before_single_repeat_and_skips_nonplaying_s
     assert!(!q.expired(false, false, false, false, false).unwrap());
     assert!(q.expired(true, false, false, false, false).unwrap());
 }
+
+#[tokio::test]
+async fn drawer_can_remove_an_unresolved_insert_without_accepting_missing_identity() {
+    let (_dir, host) = fixture(json!({"enablePlayQueue":true})).await;
+    let mut q = Queue::new(host, Handle::current());
+    until(&mut q, |q| q.view.ready).await;
+    q.begin(&action(1));
+    q.handle("queue.insertNext", json!({"videoId":"BV1FIXTURE002"}), 0)
+        .unwrap();
+    let Action::Run(method, payload) = q.row_action("queue.remove", 1) else {
+        panic!()
+    };
+    assert_eq!(payload["partId"], "");
+    for bad in [Value::Null, json!("bad/url"), json!(true)] {
+        let mut invalid = payload.clone();
+        invalid["partId"] = bad;
+        assert!(q.handle(method, invalid, 0).is_err());
+    }
+    let mut missing = payload.clone();
+    missing.as_object_mut().unwrap().remove("partId");
+    assert!(q.handle(method, missing, 0).is_err());
+    q.handle(method, payload, 0).unwrap();
+    assert_eq!(q.list.items.len(), 1);
+    assert_eq!(q.list.current, Some(0));
+}

@@ -1,3 +1,4 @@
+import { ReactionJournal, type Reaction } from './reactions';
 import { delivery, type View } from './receipts';
 import { routes, type Dest } from '../router/routes';
 
@@ -31,6 +32,7 @@ export type WriteInput = {
   wasStatus: number | null;
 };
 type WriteEvent =
+  | Reaction
   | WriteInput
   | { op: 'finish'; id: number; success: boolean; view: View }
   | { op: 'reset' }
@@ -105,10 +107,27 @@ function service(e: WriteInput) {
 // The monotonically increasing id outlives both account and page lifetimes.
 export function createWrites() {
   let serial = 0;
+  let journal = new ReactionJournal();
+  let failed: { id: number; undo: Patch } | undefined;
   let active: { id: number; method: string; action: string; undo: Patch | null } | undefined;
   return (e: WriteEvent) => {
     switch (e.op) {
+      case 'reaction': {
+        const receipt = e.phase === 'begin' ? active : failed;
+        if (
+          e.phase !== 'confirmed' &&
+          (!receipt ||
+            receipt.id !== e.id ||
+            receipt.undo?.field !== e.field ||
+            receipt.undo.id !== e.entity)
+        ) {
+          return e.rows.map(() => null);
+        }
+        return journal.project(e);
+      }
       case 'reset':
+        journal = new ReactionJournal();
+        failed = undefined;
         active = undefined;
         return null;
       case 'unchanged':
@@ -117,6 +136,8 @@ export function createWrites() {
       case 'finish': {
         if (!active || active.id !== e.id) return { accepted: false };
         const { method, action, undo } = active;
+        failed = !e.success && undo ? { id: e.id, undo } : undefined;
+        if (!failed) journal = new ReactionJournal();
         active = undefined;
         return {
           accepted: true,
@@ -128,6 +149,8 @@ export function createWrites() {
       case 'begin': {
         if (active)
           return { kind: active.undo && active.method === e.method ? 'duplicate' : 'busy' };
+        failed = undefined;
+        journal = new ReactionJournal();
         const update = change(e);
         active = { method: e.method, action: e.action, id: ++serial, undo: update?.undo ?? null };
         return { kind: 'submit', id: active.id, patch: update?.patch ?? null, service: service(e) };
