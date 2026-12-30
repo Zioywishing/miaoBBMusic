@@ -4768,6 +4768,7 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
                     },
                     width,
                     &widget,
+                    None,
                 );
             }
         }

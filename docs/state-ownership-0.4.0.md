@@ -110,3 +110,10 @@
 [Settings](../app/stores/settings/index.ts) 在一次投影中提供轨道、搜索历史、队列和迷你栏的显示值。轨道切换直接查询同一作用域。提交前的预览和保存后的停播策略分开。测试 `opening_a_part_observes_the_owner_while_a_subtitle_write_is_outstanding` 比较两次切分 P 后的轨道、SQLite 已确认设置和失败回滚。字幕查询阈值、偏移量显示、场景菜单、保存和覆盖、临时直通、插件排序动作由 [抽屉](../app/features/playback/drawer.ts) 和 [轨道](../app/features/playback/trackPanel.ts) 生成。场景内容及文件路径留在宿主，菜单根据当前原生资源绑定。
 
 [Groups](../app/pages/Groups/index.ts) 按所属用户、成员和分组事实选择标题、开关、创建与提交、列表、空态、追加和骨架。每个部分在页面内独立挂载。上次请求的成员关系不属于当前目标时只显示标题。宿主在绑定和提交时校验有符号编号，保存操作只接受本次选择。
+
+### 回执身份、分集选择与原生挂载点
+
+- [评论请求](../app/features/discussion/requests.ts) 依次判断正文和入口的评论对象。原生投影区分未提供编号和已经提供但不能用作评论对象的编号。后者终止回退，避免借用另一个对象的数字编号。相册通知明确指定的类型 11 和编号一起使用。回归见 `dynamic_invalid_article_subject_cannot_borrow_the_list_comment_id` 与 `social_album_comments_keep_identity_and_never_replace_article_mutations`。
+- [抽屉](../app/features/playback/tray.ts) 中的分集草稿属于当前媒体，通过 [下载域](../app/stores/downloads/index.ts) 的 pickDownload 操作变更。行只绑定本项、来源和模式。激活时原生检查当前视频、分 P、抽屉、互斥任务和可用项，向主 VM 传入合计最多 64 个候选或已选编号。切媒体时销毁草稿。已确认的批次由下载域和原生执行器持有，关闭抽屉不会撤销已发出的请求。回归见 `download_hit_uses_the_live_drawer_and_never_replaces_an_intervening_pick`。
+- [播放菜单和连播提示](../app/features/playback/controls.ts) 决定控件与动作顺序。直播控件和选项共用 [画质定义](../app/features/playback/quality.ts)。设置中的零表示自动，播放中的零表示原画，流自带的标签仍由原生资源提供。
+- [分组页面](../app/pages/Groups/index.ts) 用 For 为每个分组提供文字与操作挂载点。开关根据 [成员模型](../app/pages/Groups/membership.ts) 的 computed 结果更新。真实引擎回归 `group_switches_update_the_mounted_page_without_reloading_or_editing_its_address` 除了检查地址、保存内容和挂载点，也检查原生根节点、命中 ID 跨勾选保留和离页销毁。原生只恢复本次访问过的静态挂载点的绑定。

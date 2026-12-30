@@ -5224,6 +5224,23 @@ fn group_switches_update_the_mounted_page_without_reloading_or_editing_its_addre
     let before = b.app.screen.route.clone();
     let generation = b.app.generation;
     let view = b.app.scene.composition.peek().unwrap().children.clone();
+    let group_hit = |app: &App| {
+        app.scene.actions.iter().find_map(|(&node, action)| {
+            matches!(action, Action::Run("ui.control", p) if p["kind"] == "tagSelection" && p["id"] == "-10")
+                .then_some(node)
+        }).expect("retained group hit")
+    };
+    let binding = group_hit(&b.app);
+    let native = b
+        .app
+        .scene
+        .static_widgets
+        .values()
+        .find(|widget| widget.actions.contains_key(&binding))
+        .unwrap()
+        .roots
+        .clone();
+    assert!(!native.is_empty());
     for (id, expected) in [
         (json!("101"), Some(json!([-10]))),
         (json!("0"), Some(json!([0]))),
@@ -5247,12 +5264,20 @@ fn group_switches_update_the_mounted_page_without_reloading_or_editing_its_addre
         assert_eq!(b.app.screen.route, before);
         assert_eq!(b.app.screen.projection().params, before.params);
         assert_eq!(b.app.scene.composition.peek().unwrap().children, view);
+        assert_eq!(group_hit(&b.app), binding);
+        assert!(b.engine.contains_node(binding));
+        assert!(native.iter().all(|&node| b.engine.contains_node(node)));
         let save = b.app.scene.actions.values().find_map(|a| match a {
             Action::Run("relation.setUserTags", p) => Some(p["tagIds"].clone()),
             _ => None,
         });
         assert_eq!(save, expected);
     }
+    b.app.navigate(&mut b.engine, Route::root("home"), false);
+    b.settled();
+    assert!(!b.app.scene.actions.contains_key(&binding));
+    assert!(!b.engine.contains_node(binding));
+    assert!(native.iter().all(|&node| !b.engine.contains_node(node)));
 }
 
 #[test]

@@ -5126,6 +5126,7 @@ pub(crate) fn group_widget(
     a: Area,
     width: f32,
     widget: &crate::bindings::view::GroupWidget,
+    mounted: Option<&crate::bindings::view::Mounted>,
 ) -> f32 {
     use crate::bindings::view::GroupWidget::*;
     let p = ui.p;
@@ -5194,10 +5195,33 @@ pub(crate) fn group_widget(
                 let row = card.inset(18., top);
                 let title = s(&tag["name"]);
                 let meta = format!("{}{unit}", count(&tag["count"], true));
-                row.at(0., 8., (row.w - 60.).max(0.))
-                    .line(ui, title, 20., 14., true, p.ink);
-                row.at(0., 30., (row.w - 60.).max(0.))
-                    .line(ui, &meta, 16., 12., false, p.muted);
+                let label = |ui: &mut Ui<'_>| {
+                    row.at(0., 8., (row.w - 60.).max(0.))
+                        .line(ui, title, 20., 14., true, p.ink);
+                    row.at(0., 30., (row.w - 60.).max(0.))
+                        .line(ui, &meta, 16., 12., false, p.muted);
+                    card.down(top).hit(
+                        ui,
+                        row_h,
+                        local(json!({"kind":"tagSelection","id":entry.id})),
+                    );
+                    row_h
+                };
+                if let Some(plan) = mounted {
+                    let Some(&node) = plan.outlets.get(&format!("group.{i}.{id}")) else {
+                        ui.scene.error = Some(anyhow::anyhow!("missing group attachment"));
+                        return h;
+                    };
+                    ui.static_widget(
+                        node,
+                        json!([
+                            mid, id, title, meta, p.dark, row.x, row.y, row.w, row_h, ui.w, ui.h
+                        ]),
+                        label,
+                    );
+                } else {
+                    label(ui);
+                }
                 crate::components::switch_keyed(
                     ui,
                     &format!("groups.tag.{id}"),
@@ -5206,11 +5230,6 @@ pub(crate) fn group_widget(
                     active,
                     1.,
                     true,
-                );
-                card.down(top).hit(
-                    ui,
-                    row_h,
-                    local(json!({"kind":"tagSelection","id":entry.id})),
                 );
             }
             card_h + 16.

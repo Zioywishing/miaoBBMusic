@@ -16,7 +16,26 @@ function Members(tree: WidgetTree) {
     For({
       each: tree.items,
       key: (item) => item.key,
-      children: (_, item) => tree.widget(item().key),
+      children: (_, item) => {
+        const card = tree.widget(item().key);
+        const current = item().row;
+        if (current.kind !== 'groupList' || current.widget.part !== 'switches') return card;
+        // Animated thumbs are painted into the card. Each text/hit pair has
+        // its own attachment, independent of the current checked set.
+        return tree.group(
+          card,
+          For({
+            each: () => {
+              const row = item().row;
+              return row.kind === 'groupList' && row.widget.part === 'switches'
+                ? row.widget.rows.map(({ id }, index) => `group.${index}.${id}`)
+                : [];
+            },
+            key: (key) => key,
+            children: (_, key) => tree.outlet(key()),
+          }),
+        );
+      },
     }),
   );
 }

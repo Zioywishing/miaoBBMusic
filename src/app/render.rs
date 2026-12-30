@@ -459,7 +459,7 @@ fn mount_content(
                     Row::Relations => social_ui::relations(ui, page, area),
                     Row::Errors => social_ui::error_blocks(ui, page, area),
                     Row::GroupList { widget, width } => {
-                        social_ui::group_widget(ui, page, area, *width, widget)
+                        social_ui::group_widget(ui, page, area, *width, widget, Some(plan))
                     }
                     Row::FeedGate => social_ui::login_prompt(ui, area, false),
                     Row::LiveTabs => social_ui::live_tabs(ui, area),

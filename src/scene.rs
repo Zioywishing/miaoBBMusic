@@ -1030,15 +1030,9 @@ impl Scene {
         for widget in self.static_widgets.values_mut() {
             widget.painted = false;
         }
-        if self.static_widgets.is_empty() {
-            self.actions.clear();
-        } else {
-            self.actions.retain(|id, _| {
-                self.static_widgets
-                    .values()
-                    .any(|part| part.actions.contains_key(id))
-            });
-        }
+        // Rebind only the attachments actually revisited in this pass.
+        // No scan of all widgets for every hit in a virtual window.
+        self.actions.clear();
         self.context_actions.clear();
         self.order.clear();
         self.live_anchors.fill(None);

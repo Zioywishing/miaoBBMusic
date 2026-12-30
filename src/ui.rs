@@ -757,6 +757,7 @@ impl Ui<'_> {
             && old.inputs == inputs
         {
             old.painted = true;
+            self.scene.actions.extend(old.actions.clone());
             self.scene.order.extend_from_slice(&old.order);
             return old.height;
         }
