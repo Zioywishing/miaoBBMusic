@@ -68,6 +68,7 @@ export function createOwners(api: Capabilities) {
       suggestVisible,
       queue: player.queue.presentation,
       presentation: () => views.presentation(),
+      pageBinding: () => views.binding(),
       preferenceValues: () => settings.values,
       searchOpen: () => views.searchOpen(),
     },

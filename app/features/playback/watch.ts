@@ -42,6 +42,7 @@ export type WatchInput = {
   pending: boolean;
   selected: string;
   tab: string;
+  downloadQuality?: string;
   expanded: boolean;
   description: boolean;
   summaryClosed: boolean;
@@ -368,8 +369,7 @@ export function watchEvent(e: WatchInput) {
     toggleDescription: { kind: 'descriptionOpen', value: !e.description },
     tagsFailed: e.description && e.tagsFailed,
     tagLimit: 12,
-    download: e.tab === 'download',
-    collapse: { tab: 'info' },
+    download: e.tab === 'download' && !e.offline ? downloadChoices(e.downloadQuality) : null,
     summary: {
       show: e.expanded && e.signed && !e.pgc && !!q.video && e.hasPart && !e.offline,
       open: summaryOpen,
@@ -412,5 +412,26 @@ export function watchEvent(e: WatchInput) {
               : 'list',
       more: comments.next ? (e.moreFailed ? 'retry' : 'loading') : 'end',
     },
+  };
+}
+
+// A paused detail without an attached media session offers direct downloads.
+// The native binding supplies the current part's address when a button fires.
+export function downloadChoices(requested?: string) {
+  const quality = requested || '80';
+  return {
+    quality,
+    options: [
+      ['80', '1080P'],
+      ['64', '720P'],
+      ['32', '480P'],
+      ['16', '360P'],
+    ].map(([value, label]) => ({ value, label, active: quality === value })),
+    commands: [
+      { label: '下载视频', mode: 'video' },
+      { label: '仅下载音频', mode: 'audio' },
+    ],
+    list: '查看下载列表',
+    close: button('收起', { kind: 'detail', patch: { tab: 'info' } }),
   };
 }

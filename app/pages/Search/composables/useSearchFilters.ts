@@ -1,3 +1,4 @@
+import { resultTemplate } from '../components/SearchResults';
 import { searchTab, type Tab } from '../../../contracts/search';
 export { searchTab };
 import type { Filter } from '../../../contracts/filters';
@@ -102,6 +103,7 @@ export function controls(p: Params) {
   });
   return {
     active: id,
+    card: resultTemplate(id),
     unit,
     busy,
     empty: id === 'user' && filtered ? '当前筛选条件下没有找到相关 UP 主' : empty,

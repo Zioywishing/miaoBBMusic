@@ -5354,3 +5354,50 @@ fn category_failure_prevents_the_home_request_and_retry_can_commit() {
     assert_eq!(b.app.settings["lastFeedCategory"], "music");
     assert_eq!(b.app.screen.page.extra["category"], "music");
 }
+
+#[test]
+fn group_switches_update_the_mounted_page_without_reloading_or_editing_its_address() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("groups", json!({"mid":10001,"name":"音乐现场"})),
+        false,
+    );
+    b.settled();
+    assert_eq!(b.app.screen.page.extra["tagIds"], json!([-10, 101]));
+    let before = b.app.screen.route.clone();
+    let generation = b.app.generation;
+    let view = b.app.scene.composition.peek().unwrap().children.clone();
+    for (id, expected) in [
+        (json!("101"), Some(json!([-10]))),
+        (json!("0"), Some(json!([0]))),
+        (Value::Null, None),
+    ] {
+        let handle = b
+            .app
+            .scene
+            .actions
+            .iter()
+            .find_map(|(&key, a)| {
+                matches!(a,Action::Run("ui.control",p) if p["kind"]=="tagSelection"&&p["id"]==id)
+                    .then_some(key)
+            })
+            .expect("mounted group action");
+        let center = b.app.scene.bounds(&mut b.engine, handle).unwrap().center();
+        b.tap(center.x, center.y);
+        assert!(!b.app.fetching);
+        b.settled();
+        assert_eq!(b.app.generation, generation);
+        assert_eq!(b.app.screen.route, before);
+        assert_eq!(b.app.screen.projection().params, before.params);
+        assert_eq!(b.app.scene.composition.peek().unwrap().children, view);
+        let save = b.app.scene.actions.values().find_map(|a| match a {
+            Action::Run("relation.setUserTags", p) => Some(p["tagIds"].clone()),
+            _ => None,
+        });
+        assert_eq!(save, expected);
+    }
+}

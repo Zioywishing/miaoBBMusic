@@ -32,6 +32,7 @@ import {
 } from '../../contracts/sections';
 import { splitPlayer } from '../../layouts/PlayerLayout';
 import { numberKey } from '../../router/routes';
+import { areaStrip } from '../../features/community/live';
 export function Live(p: PageInput, s: Snapshot): Plan {
   const data = s.community;
   if (numberKey(p.params?.roomId) !== '0' || data?.hasRoom) {
@@ -59,7 +60,7 @@ export function Live(p: PageInput, s: Snapshot): Plan {
   const followed = p.params?.tab === 'followed';
   if (followed && !s.authenticated) rows.push({ kind: 'liveGate' });
   else {
-    if (!followed) rows.push({ kind: 'liveAreas' });
+    if (!followed) rows.push({ kind: 'liveAreas', strip: areaStrip(data?.areas) });
     rows.push({ kind: 'liveRooms' });
   }
   return { ...scroll(...rows), [template]: Channel };

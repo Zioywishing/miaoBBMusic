@@ -25,7 +25,7 @@ async fn cached_load(host: &Host, route: &Route, resources: ReadResources) -> Re
         let data = fetch_detail(host, route).await?;
         let mut page = data.present(&crate::script::Script::new().unwrap().program())?;
         if let Some(request) = DetailEvent::panel_request(&page) {
-            let panel = detail_panel(host, request).await?;
+            let panel = detail_panel(host, request).await;
             DetailEvent::merge_panel(&mut page, panel);
         }
         return Ok(page);
@@ -77,20 +77,6 @@ fn hero(p: &Page) -> &Card {
         panic!("missing media cover")
     };
     hero
-}
-
-fn controls(p: &Page) -> impl Iterator<Item = &Button> {
-    p.blocks.iter().flat_map(|block| match block {
-        Block::Buttons(items) | Block::Row { buttons: items, .. } => items.as_slice(),
-        _ => &[],
-    })
-}
-
-fn action<'a>(p: &'a Page, label: &str) -> &'a Action {
-    &controls(p)
-        .find(|b| b.label.starts_with(label))
-        .unwrap_or_else(|| panic!("missing {label} on {}", p.title))
-        .action
 }
 
 fn route(a: &Action) -> &Route {
@@ -257,16 +243,36 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
         ("影视", "detail"),
         ("直播", "live"),
     ] {
-        let section = load(&host, route(&crate::search_ui::click(&query, label)))
-            .await
-            .unwrap();
-        let dest = if target == "live" {
-            route(&cards(&section)[0].action)
-        } else {
-            row_routes(&section).next().unwrap()
+        let selected = crate::search_ui::click(&query, label);
+        let section = load(&host, route(&selected)).await.unwrap();
+        let actions = crate::watch::widget_targets(&section, route(&selected));
+        let first = &section.extra["items"][0];
+        assert!(first.is_object());
+        let expected = match target {
+            "live" => json!({"roomId":first["roomId"]}),
+            "detail" => json!({"videoId":format!("ss{}",num(&first["seasonId"]))}),
+            "space" => json!({"mid":num(&first["mid"])}),
+            _ => unreachable!(),
         };
-        assert_eq!(dest.name, target);
-        assert!(dest.params["_search"].is_object());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Action::Go(r) if r.name==target && r.params==expected)),
+            "{label}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a,Action::Go(r) if r.params.get("_search").is_some()))
+        );
+        if target == "space" {
+            let intent = if first["following"] == true || first["isFollowing"] == true {
+                "unfollow"
+            } else {
+                "follow"
+            };
+            assert!(actions.iter().any(|a|matches!(a,Action::Run("video.interact",v) if v["targetMid"]==first["mid"] && v["action"]==intent)));
+        }
     }
     call(
         &host,
@@ -391,10 +397,57 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
     let first = load(&host, &r).await.unwrap();
     assert_eq!(first.extra["supplemented"], false);
     assert_eq!(items(&first.extra["detail"]["staff"]).len(), 3);
-    assert!(matches!(action(&first, "投币"), Action::Confirm(..)));
-    execute(&host, action(&first, "点赞")).await;
-    execute(&host, action(&first, "稍后再看")).await;
-    let selected = route(action(&first, "P3"));
+    let hits = crate::watch::widget_targets(&first, &r);
+    let menu = hits
+        .iter()
+        .filter_map(|a| match a {
+            Action::Menu(buttons) => Some(buttons),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(menu.iter().any(|b|matches!(&b.action,Action::Confirm(_,inner) if matches!(inner.as_ref(),Action::Run("video.interact",p) if p["action"]=="coin"))),"{hits:?}");
+    let like = hits
+        .iter()
+        .find(|a| matches!(a,Action::Run("video.interact",p) if p["action"]=="like"))
+        .unwrap();
+    execute(&host, like).await;
+    let item = menu
+        .iter()
+        .find_map(|b| match &b.action {
+            Action::Run("ui.detailLater", item) => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    // This particular fixture already belongs to Watch Later. The visible
+    // action must remove it first. A second menu should now offer Add.
+    for expected in ["watchLater.remove", "watchLater.add"] {
+        let state = crate::tile_menu::state(&host, item).await;
+        let button = crate::tile_menu::later_button(
+            &crate::script::Script::new().unwrap().program(),
+            item,
+            Some(&state),
+        )
+        .unwrap();
+        let Action::Run(method, payload) = &button.action else {
+            panic!("unexpected {button:?} {state:?}")
+        };
+        assert_eq!(*method, expected);
+        execute(&host, &button.action).await;
+        crate::tile_menu::changed(&host, method, payload);
+    }
+    // The video has a season. Enter the part tab before resolving its third row.
+    assert!(hits.iter().any(|a|matches!(a,Action::Run("ui.control",p) if p["kind"]=="episodeTab"&&p["tab"]=="parts")),"{hits:?}");
+    let mut parts = r.clone();
+    parts.params["watchQueue"] = json!("parts");
+    let hits = crate::watch::widget_targets(&first, &parts);
+    let selected = hits
+        .iter()
+        .find_map(|a| match a {
+            Action::Replace(r) if r.params["partId"] == "1002" => Some(r),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("P3 {hits:?}"));
     let part = load(&host, selected).await.unwrap();
     assert_eq!(part.extra["partId"], "1002");
     let updated = detail_supplement(&host, &r, &first.extra).await.unwrap();
@@ -419,7 +472,12 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
         .await
         .unwrap();
     assert!(matches!(&hero(&pgc).action,Action::Play{video_id,..} if video_id=="ep216794"));
-    assert!(row_routes(&pgc).any(|r| r.params["videoId"] == "ep216795"));
+    let route = Route::new("detail", json!({"videoId":"ss24439","watchQueue":"season"}));
+    assert!(
+        crate::watch::widget_targets(&pgc, &route)
+            .iter()
+            .any(|a| matches!(a,Action::Go(r) if r.params["videoId"]=="ep216795"))
+    );
 }
 
 #[tokio::test]
@@ -480,14 +538,28 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     .await
     .unwrap();
     assert_eq!(first.extra["comments"]["oidStr"], "100001");
-    let list = route(action(&first, "查看 1 条回复"));
-    let thread = load(&host, list).await.unwrap();
-    let Action::Input { submit, .. } = action(&thread, "回复楼主") else {
-        panic!()
-    };
-    let Action::Run(method, payload) = submit.as_ref() else {
-        panic!()
-    };
+    let view = Route::new("comments", json!({"videoId":"BV1FIXTURE001"}));
+    let hits = crate::watch::widget_targets(&first, &view);
+    assert!(first.blocks.is_empty());
+    let list = hits
+        .iter()
+        .find_map(|a| match a {
+            Action::Run("watch.thread", v) if v["payload"]["root"] == 900001 => {
+                Some(Route::new("comments", v["payload"].clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing root thread {hits:?}"));
+    let thread = load(&host, &list).await.unwrap();
+    let hits = crate::watch::widget_targets(&thread, &list);
+    let payload = hits
+        .iter()
+        .find_map(|a| match a {
+            Action::Run("watch.compose", v) => Some(&v["payload"]),
+            _ => None,
+        })
+        .expect("reply to root from rendered footer");
+    let method = "comments.post";
     assert_eq!(payload["root"], list.params["root"]);
     assert_eq!(payload["parent"], list.params["root"]);
     assert!(
@@ -501,11 +573,23 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     let feed = load(&host, &Route::new("following", json!({"feedType":"all"})))
         .await
         .unwrap();
-    let entry = route(action(&feed, "评论 45"));
+    let actions =
+        crate::watch::widget_targets(&feed, &Route::new("following", json!({"feedType":"all"})));
+    let entry = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "comments" && r.params["commentCount"] == 45 => Some(r),
+            _ => None,
+        })
+        .expect("评论 45");
     assert_eq!(entry.params["oidStr"], "1029384756192837466");
     let comments = load(&host, entry).await.unwrap();
     assert_eq!(comments.extra["comments"]["replyType"], 17);
-    let like = action(&comments, "赞 ");
+    let actions = crate::watch::widget_targets(&comments, entry);
+    let like = actions
+        .iter()
+        .find(|a| matches!(a, Action::Run("comments.like", _)))
+        .unwrap();
     assert!(matches!(like,Action::Run("comments.like",v) if v["oidStr"]=="1029384756192837466"));
     execute(&host, like).await;
     let disabled = Route::new("comments", json!({"oidStr":"120002","replyType":17}));
@@ -526,21 +610,51 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     )
     .await
     .unwrap();
-    let article = load(&host, route(action(&feed, "阅读全文"))).await.unwrap();
-    assert!(
-        article
-            .blocks
-            .iter()
-            .any(|b| matches!(b,Block::Hero(c) if !c.cover.is_empty()))
+    let actions = crate::watch::widget_targets(
+        &feed,
+        &Route::new("following", json!({"feedType":"all","hostMid":"19001"})),
     );
-    assert!(feed.blocks.iter().any(|block|matches!(block,Block::Grid(grid) if grid.iter().any(|c|route(&c.action).params["videoId"]=="ep216794"))));
+    let full = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "dynamic" => Some(r),
+            _ => None,
+        })
+        .expect("阅读全文");
+    let article = load(&host, full).await.unwrap();
+    let pictures = crate::watch::widget_targets(&article, full);
+    assert!(
+        pictures.iter().any(
+            |a| matches!(a,Action::Go(r) if r.name=="image" && !s(&r.params["url"]).is_empty())
+        )
+    );
+    assert!(
+        actions.iter().any(
+            |a| matches!(a,Action::Go(r) if r.name=="detail" && r.params["videoId"]=="ep216794")
+        )
+    );
     let live = load(
         &host,
         &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
     )
     .await
     .unwrap();
-    let room = load(&host, route(&cards(&live)[0].action)).await.unwrap();
+    let targets = crate::watch::widget_targets(
+        &live,
+        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
+    );
+    let room = targets
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r)
+                if r.name == "live" && r.params["roomId"] == live.extra["items"][0]["roomId"] =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let room = load(&host, room).await.unwrap();
     assert!(matches!(
         hero(&room).action,
         Action::Live {
@@ -554,9 +668,26 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     )
     .await
     .unwrap();
-    let collection = row_routes(&space).find(|r| r.name == "collection").unwrap();
+    let space_route = Route::new("space", json!({"mid":10001,"tab":"collections"}));
+    let targets = crate::watch::widget_targets(&space, &space_route);
+    let collection = targets
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "collection" => Some(r),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(cards(&load(&host, collection).await.unwrap()).len(), 3);
-    let blocked = route(action(&space, "投稿")).clone();
+    let blocked = targets
+        .iter()
+        .find_map(|a| match a {
+            Action::Replace(r) if r.name == "space" && r.params["tab"] == "videos" => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("投稿");
+    assert_eq!(blocked.params["mid"], 10001);
     run(
         &host,
         "blocklist.addUp",
@@ -565,7 +696,19 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     .await
     .unwrap();
     let creator = load(&host, &blocked).await.unwrap();
-    assert!(controls(&creator).any(|b| b.label == "取消屏蔽"));
+    let controls = crate::watch::widget_targets(&creator, &blocked);
+    assert!(
+        controls
+            .iter()
+            .any(|a| matches!(a,Action::Run("blocklist.removeUp",v) if v["mid"]==10001)),
+        "取消屏蔽"
+    );
+    let stale = Route::new("space", json!({"mid":10002,"tab":"videos"}));
+    assert!(
+        !crate::watch::widget_targets(&creator, &stale)
+            .iter()
+            .any(|a| matches!(a, Action::Run("blocklist.removeUp", _)))
+    );
     call(
         &host,
         "blocklist.addKeyword",
@@ -609,8 +752,19 @@ async fn hidden_results_keep_source_totals_and_next_page() {
     .unwrap();
     assert_eq!(users.extra["total"], 3);
     assert_eq!(items(&users.extra["items"]).len(), 2);
-    assert_eq!(row_routes(&users).count(), 2);
-    assert!(row_routes(&users).all(|r| num(&r.params["mid"]) != 10001));
+    let actions = crate::watch::widget_targets(
+        &users,
+        &Route::new("search", json!({"query":"现场","tab":"user"})),
+    );
+    let visible: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Go(r) if r.name == "space" => Some(num(&r.params["mid"])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible.len(), 2);
+    assert!(!visible.contains(&10001));
     let live = load(
         &host,
         &Route::new("search", json!({"query":"直播","tab":"live"})),
@@ -639,68 +793,83 @@ async fn hidden_results_keep_source_totals_and_next_page() {
 async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     let (_dir, host) = fixture().await;
     let initial = load(&host, &Route::root("groups")).await.unwrap();
-    let all: Vec<_> = row_routes(&initial).collect();
+    use crate::watch::{widget_targets, widget_targets_after};
+    let actions = widget_targets(&initial, &Route::root("groups"));
+    let all: Vec<_> = items(&initial.extra["groups"])
+        .iter()
+        .map(|tag| {
+            actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::Go(r) if r.name == "groups" && r.params["tagId"] == tag["tagId"] => {
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .expect("分组入口")
+        })
+        .collect();
     assert_eq!(all.len(), 3);
-    assert_eq!(controls(&initial).filter(|b| b.label == "删除").count(), 1);
-    let special = load(&host, all[0]).await.unwrap();
+    let deletes: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Confirm(_, inner) => match inner.as_ref() {
+                Action::Run("relation.deleteTag", v) => Some(&v["tagId"]),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes, [&json!(101)]);
+    let mut special = load(&host, all[0]).await.unwrap();
     assert_eq!(special.extra["items"][0]["mid"], "10001");
-    let assign = route(action(&special, "设置分组"));
+    special.extra["auth"] =
+        call(&host, "app.getCoreSnapshot", json!({})).await.unwrap()["auth"].clone();
+    let actions = widget_targets(&special, all[0]);
+    let assign = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "groups" && num(&r.params["mid"]) == 10001 => Some(r),
+            _ => None,
+        })
+        .expect("设置分组");
     let selected = load(&host, assign).await.unwrap();
     assert_eq!(selected.extra["tagIds"], json!([-10, 101]));
-    // Group checkbox toggles must emit local ui.control (never Action::Replace)
-    // so checking a box updates immediately without a blank screen or RPC.
-    let Action::Run("ui.control", toggled_params) = action(&selected, "音乐现场") else {
-        panic!(
-            "expected ui.control toggle, got {:?}",
-            action(&selected, "音乐现场")
-        );
-    };
-    assert_eq!(toggled_params["kind"], "tagSelection");
-    assert_eq!(toggled_params["ids"], json!([-10]));
-    let toggled = load(
-        &host,
-        &Route::new(
-            assign.name,
-            merge(
-                &assign.params,
-                json!({"selectedTagIds":toggled_params["ids"]}),
-            ),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        action(&toggled, "取消"),
-        &Action::Run("ui.control", json!({"kind":"tagSelection","ids":null}))
-    );
-    let save = action(&toggled, "保存");
+    fn toggle(actions: &[Action], id: i64) -> &Action {
+        actions.iter().find(|a|matches!(a,Action::Run("ui.control",v) if v["kind"]=="tagSelection"&&v["id"]==id.to_string())).expect("local group checkbox")
+    }
+    let actions = widget_targets(&selected, assign);
+    // Use the actual control in a single projection; no route replacement or RPC.
+    let target = items(&selected.extra["groups"])
+        .iter()
+        .find(|v| v["name"] == "音乐现场")
+        .unwrap();
+    let choice = toggle(&actions, target["tagId"].as_i64().unwrap());
+    let toggled = widget_targets_after(&selected, assign, &[choice]);
+    let cancel = Action::Run("ui.control", json!({"kind":"tagSelection","id":null}));
+    assert!(toggled.contains(&cancel));
+    let original = widget_targets_after(&selected, assign, &[choice, &cancel]);
     assert!(
-        matches!(save,Action::Run("relation.setUserTags",payload) if payload["tagIds"] == json!([-10]))
+        !original
+            .iter()
+            .any(|a| matches!(a, Action::Run("relation.setUserTags", _)))
     );
+    let save=toggled.iter().find(|a|matches!(a,Action::Run("relation.setUserTags",p) if p["tagIds"]==json!([-10])&&p["fid"]==10001)).expect("保存");
     execute(&host, save).await;
     let updated = load(&host, assign).await.unwrap();
     assert_eq!(updated.extra["tagIds"], json!([-10]));
-    let Action::Run("ui.control", reset_params) = action(&updated, "默认分组") else {
-        panic!(
-            "expected ui.control reset, got {:?}",
-            action(&updated, "默认分组")
-        );
-    };
-    assert_eq!(reset_params["kind"], "tagSelection");
-    assert_eq!(reset_params["ids"], json!([]));
-    let reset = load(
-        &host,
-        &Route::new(
-            assign.name,
-            merge(
-                &assign.params,
-                json!({"selectedTagIds":reset_params["ids"]}),
-            ),
-        ),
-    )
-    .await
-    .unwrap();
-    execute(&host, action(&reset, "保存")).await;
+    let actions = widget_targets(&updated, assign);
+    let default = items(&updated.extra["groups"])
+        .iter()
+        .find(|v| v["name"] == "默认分组")
+        .unwrap();
+    let choice = toggle(&actions, default["tagId"].as_i64().unwrap());
+    let reset = widget_targets_after(&updated, assign, &[choice]);
+    let save = reset
+        .iter()
+        .find(|a| matches!(a,Action::Run("relation.setUserTags",p) if p["tagIds"]==json!([0])))
+        .unwrap();
+    execute(&host, save).await;
     assert_eq!(
         load(&host, assign).await.unwrap().extra["tagIds"],
         json!([0])
@@ -1004,7 +1173,17 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
     )
     .await
     .unwrap();
-    let followed = route(action(&live, "我的关注"));
+    let targets = crate::watch::widget_targets(
+        &live,
+        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
+    );
+    let followed = targets
+        .iter()
+        .find_map(|a| match a {
+            Action::Replace(r) if r.name == "live" && r.params["tab"] == "followed" => Some(r),
+            _ => None,
+        })
+        .expect("我的关注");
     assert_eq!(followed.params["tab"], "followed");
     assert!(followed.params["parentAreaId"].is_null());
     assert!(followed.params["areaId"].is_null());
@@ -1035,8 +1214,18 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
         .map(|v| s(&v["kind"]))
         .collect();
     assert_eq!(kinds, ["draw", "word"]);
-    let album = route(action(&feed, "评论 19"));
-    assert_eq!(album.params, json!({"replyType":11,"oidStr":"300011"}));
+    let actions = crate::watch::widget_targets(&feed, &draw);
+    let album = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "comments" && r.params["commentCount"] == 19 => Some(r),
+            _ => None,
+        })
+        .expect("评论 19");
+    assert_eq!(
+        album.params,
+        json!({"replyType":11,"oidStr":"300011","authorMid":feed.extra["dynamics"][0]["authorMid"],"commentCount":19})
+    );
     let mut relation = Route::new(
         "space",
         json!({
@@ -1115,4 +1304,37 @@ async fn social_album_comments_keep_identity_and_never_replace_article_mutations
     assert_eq!(page.extra["article"]["liked"], true);
     assert_eq!(page.extra["comments"]["oidStr"], "9876543210123456789");
     assert_eq!(page.extra["comments"]["replyType"], 11);
+}
+
+#[tokio::test]
+async fn detail_widgets_bind_download_part_and_release_stale_summary() {
+    let (_dir, host) = fixture().await;
+    let route = Route::new(
+        "detail",
+        json!({"videoId":"BV1FIXTURE002","partId":"1002","tab":"download","quality":64,"page":2}),
+    );
+    let page = load(&host, &route).await.unwrap();
+    assert!(matches!(&page.blocks[..], [Block::Hero(_)]));
+    let hits = crate::watch::widget_targets(&page, &route);
+    for mode in ["video", "audio"] {
+        assert!(hits.iter().any(|a|matches!(a,Action::Run("downloads.start",p) if p["mode"]==mode&&p["partId"]=="1002"&&p["quality"]==64)),"{hits:?}");
+    }
+    assert!(hits.iter().any(|a|matches!(a,Action::Replace(r) if r.params["quality"]=="80"&&r.params.get("page").is_none())));
+    assert!(
+        hits.iter()
+            .any(|a| matches!(a,Action::Go(r) if r.name=="downloads"))
+    );
+    let route = Route::new("detail", json!({"videoId":"BV1FIXTURE002","tab":"summary"}));
+    let data = fetch_detail(&host, &route).await.unwrap();
+    let mut page = data
+        .present(&crate::script::Script::new().unwrap().program())
+        .unwrap();
+    let request = DetailEvent::panel_request(&page).unwrap();
+    let panel = detail_panel(&host, request).await;
+    page.extra["partId"] = json!("1002");
+    assert!(!DetailEvent::merge_panel(&mut page, panel));
+    assert!(page.extra["summary"].is_null());
+    let applied = load(&host, &route).await.unwrap();
+    assert!(applied.extra["summary"].is_object());
+    assert!(DetailEvent::panel_request(&applied).is_none());
 }

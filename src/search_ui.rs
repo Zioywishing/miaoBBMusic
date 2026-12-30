@@ -1,7 +1,7 @@
 //! Search field geometry, glass, measured rails and windowed result cards. Dimensions follow SearchPageView, EditorialTabs and the
 //! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
-use crate::bindings::Program;
-use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::bindings::{Program, view::Destination};
+use crate::model::{Action, Block, Card, Page, Route};
 use crate::ui::Ui;
 use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, VisualSpec};
 use miaobb_native_core::infrastructure::bilibili::{
@@ -21,6 +21,7 @@ const GAP: f32 = 13.6;
 #[derive(Deserialize, Debug)]
 pub(crate) struct Controls {
     pub(crate) active: String,
+    card: ResultCard,
     tabs: [Choice; 5],
     rows: Vec<Filter>,
     reset: Option<Value>,
@@ -1586,13 +1587,19 @@ fn results(
     let mut top = y;
     top += failures(ui, page, x, top, w);
     let p = ui.p;
-    let entries = (active != "video").then(|| result_items(page, active));
-    let has_loaded = if active == "video" {
+    // A retained response must match its template during a tab transition.
+    let entries = if page.extra["tab"] == active {
+        items(&page.extra["items"])
+    } else {
+        &[]
+    };
+    let clips = matches!(&view.card, ResultCard::Clips);
+    let has_loaded = if clips {
         page.blocks
             .iter()
             .any(|block| matches!(block, Block::Grid(cards) if !cards.is_empty()))
     } else {
-        entries.as_ref().is_some_and(|list| !list.is_empty())
+        !entries.is_empty()
     };
     // Render the status row consistently during loading and when results are
     // present so the result grid never jumps upward by 37.6 dp on load.
@@ -1610,7 +1617,7 @@ fn results(
         }
         top += 24. + gap;
     }
-    let has_results = if active == "video" {
+    let has_results = if clips {
         let row_gap = if ui.w <= crate::chrome::NARROW {
             20.
         } else {
@@ -1648,8 +1655,7 @@ fn results(
         }
         first.is_some()
     } else {
-        let entries = entries.as_deref().unwrap_or_default();
-        top += card_grid(ui, entries, active, x, top, w);
+        top += card_grid(ui, entries, view, x, top, w);
         !entries.is_empty()
     };
     // A fully blocked response can still have another page. Leave the sentinel
@@ -1677,46 +1683,69 @@ fn results(
     top - y
 }
 
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+enum FollowIntent {
+    Follow,
+    Unfollow,
+}
+#[derive(Deserialize, Debug)]
+struct Toggle {
+    label: String,
+    intent: FollowIntent,
+}
+#[derive(Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ResultCard {
+    Clips,
+    Creator {
+        dest: Destination,
+        follow: Toggle,
+        unfollow: Toggle,
+    },
+    Room {
+        dest: Destination,
+    },
+    Season {
+        dest: Destination,
+    },
+}
 struct Item<'a> {
     dto: &'a Value,
-    action: &'a Action,
-    follow: Option<&'a Button>,
+    action: Action,
+    follow: Option<&'a Toggle>,
 }
-
-// Take the filtered, paginated list from catalog blocks, never the raw response
-// array. The DTO retained on each destination supplies the card's other fields.
-fn result_items<'a>(page: &'a Page, active: &str) -> Vec<Item<'a>> {
-    let mut entries = Vec::new();
-    for block in &page.blocks {
-        match block {
-            Block::Grid(cards) if active == "live" => {
-                for card in cards {
-                    if let Action::Go(route) = &card.action {
-                        entries.push(Item {
-                            dto: &route.params["_search"],
-                            action: &card.action,
-                            follow: None,
-                        });
-                    }
-                }
+impl ResultCard {
+    fn bind<'a>(&'a self, dto: &'a Value) -> Item<'a> {
+        let mut follow = None;
+        let action = match self {
+            Self::Creator {
+                dest,
+                follow: off,
+                unfollow: on,
+            } if number(&dto["mid"]) != 0 => {
+                follow = Some(if dto["isFollowing"] == true || dto["following"] == true {
+                    on
+                } else {
+                    off
+                });
+                Action::Go(Route::new(dest.0, json!({"mid":number(&dto["mid"])})))
             }
-            Block::Row {
-                action, buttons, ..
-            } if active != "live" => {
-                if let Action::Go(route) = action
-                    && route.params["_search"].is_object()
-                {
-                    entries.push(Item {
-                        dto: &route.params["_search"],
-                        action,
-                        follow: buttons.first(),
-                    });
-                }
+            Self::Room { dest } if number(&dto["roomId"]) != 0 => {
+                Action::Go(Route::new(dest.0, json!({"roomId":dto["roomId"]})))
             }
-            _ => {}
+            Self::Season { dest } if number(&dto["seasonId"]) != 0 => Action::Go(Route::new(
+                dest.0,
+                json!({"videoId":format!("ss{}",number(&dto["seasonId"]))}),
+            )),
+            _ => Action::None,
+        };
+        Item {
+            dto,
+            action,
+            follow,
         }
     }
-    entries
 }
 
 #[derive(Clone, Copy)]
@@ -1749,7 +1778,8 @@ impl Grid {
     }
 }
 
-fn card_grid(ui: &mut Ui<'_>, entries: &[Item<'_>], kind: &str, x: f32, y: f32, w: f32) -> f32 {
+fn card_grid(ui: &mut Ui<'_>, entries: &[Value], view: &Controls, x: f32, y: f32, w: f32) -> f32 {
+    let kind = view.active.as_str();
     let grid = Grid::new(kind, ui.w, w);
     let placeholders = if !ui.loading {
         0
@@ -1768,13 +1798,13 @@ fn card_grid(ui: &mut Ui<'_>, entries: &[Item<'_>], kind: &str, x: f32, y: f32, 
         let mut pgc_row = Vec::new();
         if matches!(kind, "bangumi" | "ft") {
             for i in first..end.min(entries.len()) {
-                pgc_row.push(Pgc::new(ui, entries[i].dto, grid.width));
+                pgc_row.push(Pgc::new(ui, &entries[i], grid.width));
             }
         }
         let pgc_h = pgc_row.iter().map(|card| card.height).fold(0.0, f32::max);
         for i in first..end {
             let left = x + (i - first) as f32 * (grid.width + grid.col_gap);
-            let h = match entries.get(i) {
+            let h = match entries.get(i).map(|dto| view.card.bind(dto)).as_ref() {
                 None => placeholder(ui, kind, left, top, grid.width),
                 Some(item) if kind == "user" => user_card(ui, item, left, top, grid.width),
                 Some(item) if kind == "live" => live_card(ui, item, left, top, grid.width),
@@ -1951,11 +1981,12 @@ fn user_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
     };
     let mid = number(&dto["mid"]);
     let pending = ui.pending && number(&ui.route.params["_followPendingMid"]) == mid;
-    let following = dto["isFollowing"] == true || item.follow.is_some_and(|button| button.active);
+    let Some(toggle) = item.follow else { return h };
+    let following = matches!(toggle.intent, FollowIntent::Unfollow);
     let color = if following { p.ink } else { p.on_cta };
     let label = Caption::inline(
         ui,
-        if following { "已关注" } else { "关注" },
+        &toggle.label,
         (font, 1.25, if following { 500 } else { 550 }),
         color,
     );
@@ -2085,11 +2116,17 @@ fn user_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
         false,
     );
     // SearchUserCard toggles immediately and stops propagation to the space link.
-    let action = match item.follow.map(|button| &button.action) {
-        _ if ui.pending => Action::None,
-        Some(Action::Confirm(_, inner)) => inner.as_ref().clone(),
-        Some(action) => action.clone(),
-        None => Action::None,
+    let action = if ui.pending {
+        Action::None
+    } else {
+        let intent = match toggle.intent {
+            FollowIntent::Follow => "follow",
+            FollowIntent::Unfollow => "unfollow",
+        };
+        Action::Run(
+            "video.interact",
+            json!({"targetMid":dto["mid"],"action":intent}),
+        )
     };
     ui.hit(button_x, button_y, button_w, button_h, action);
     h
@@ -2540,6 +2577,26 @@ fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
         );
     }
     h
+}
+
+#[cfg(test)]
+pub(crate) fn measure_results(ui: &mut Ui<'_>, page: &Page) {
+    let controls = ControlCache::default()
+        .get(
+            &ui.scene.script.program(),
+            control_input(&ui.route.params),
+            false,
+        )
+        .unwrap();
+    results(
+        ui,
+        page,
+        s(&ui.route.params["query"]),
+        &controls,
+        0.,
+        0.,
+        362.,
+    );
 }
 
 #[cfg(test)]

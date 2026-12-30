@@ -507,51 +507,19 @@ async fn search(
     if history.is_err() {
         unavailable(&mut out, "搜索历史", "无法保存本次搜索记录".into());
     }
-    out.extra["items"] = data["items"].clone();
-    out.extra["total"] = data["total"].clone();
-    let list = items(&data["items"]);
-    if !list.is_empty() {
-        match method {
-            SearchMethod::Users => {
-                for item in list {
-                    out.blocks.push(user_row(item));
-                }
-            }
-            SearchMethod::Live => rooms(&mut out, &data),
-            SearchMethod::Pgc => {
-                for item in list {
-                    let score = s(&item["score"]);
-                    let score = if score.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{score} 分")
-                    };
-                    out.blocks.push(Block::Row {
-                        title: s(&item["title"]).into(),
-                        meta: join(&[
-                            s(&item["seasonTypeName"]),
-                            s(&item["areas"]),
-                            s(&item["indexShow"]),
-                            &score,
-                            s(&item["badge"]),
-                        ]),
-                        image: s(&item["coverResourceId"]).into(),
-                        action: go(
-                            "detail",
-                            json!({"videoId":format!("ss{}",num(&item["seasonId"])),"_search":item}),
-                        ),
-                        buttons: vec![],
-                    });
-                }
-            }
-            SearchMethod::Videos => grid(
+    discovery_pager(&mut out, route, &data, owner).await?;
+    out.extra["total"] = data["total"].take();
+    if matches!(method, SearchMethod::Videos) {
+        let list = items(&data["items"]);
+        if !list.is_empty() {
+            grid(
                 &mut out,
                 list.iter().map(clip_card).collect(),
                 "暂无可显示的视频",
-            ),
+            );
         }
     }
-    discovery_pager(&mut out, route, &data, owner).await?;
+    out.extra["items"] = data["items"].take();
     Ok(out)
 }
 
@@ -622,36 +590,6 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOpti
             out.extra["items"] = data["items"].clone();
         }
         Err(error) => unavailable(out, "热门搜索", error),
-    }
-}
-
-pub(super) fn user_row(item: &Value) -> Block {
-    let mut meta = Vec::new();
-    if yes(&item["isLive"]) {
-        meta.push("直播中".to_owned());
-    }
-    if yes(&item["mutual"]) {
-        meta.push("互相关注".to_owned());
-    }
-    if item["fans"].is_number() {
-        meta.push(format!("{} 粉丝", count(&item["fans"])));
-    }
-    if item["videos"].is_number() {
-        meta.push(format!("{} 投稿", count(&item["videos"])));
-    }
-    let sign = s(&item["officialDesc"]).if_empty(s(&item["sign"]));
-    if !sign.is_empty() {
-        meta.push(sign.into());
-    }
-    Block::Row {
-        title: s(&item["name"]).into(),
-        meta: meta.join("  ·  "),
-        image: s(&item["avatarResourceId"]).into(),
-        action: go("space", json!({"mid":num(&item["mid"]),"_search":item})),
-        buttons: vec![follow_button(
-            &item["mid"],
-            yes(&item["isFollowing"]) || yes(&item["following"]),
-        )],
     }
 }
 
@@ -765,7 +703,6 @@ fn bare_id(query: &str) -> bool {
 struct LivePlan {
     source: LiveSource,
     areas: AreaSource,
-    tabs: Vec<Tab>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -784,17 +721,11 @@ enum AreaSource {
 #[derive(Deserialize)]
 struct RoomActions {
     play: bool,
-    follow: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveRows {
     visible: Vec<usize>,
-    parent: isize,
-    all_parents: bool,
-    children: bool,
-    all_children: bool,
-    child: isize,
 }
 
 async fn live(
@@ -813,7 +744,6 @@ async fn live(
             let actions:RoomActions=owner.decide(json!({
             "type":"liveRoom","live":num(&data["liveStatus"])==1,"follow":data["following"].is_boolean()
         })).await?;
-            out.extra["room"] = data.clone();
             let mut card = room_card(&data);
             if actions.play {
                 card.action = Action::Live {
@@ -825,32 +755,13 @@ async fn live(
                 card.action = Action::None;
             }
             out.blocks.push(Block::Hero(card));
-            let mut buttons = Vec::new();
-            if actions.follow {
-                buttons.push(follow_button(&data["uid"], yes(&data["following"])));
-            }
-            out.blocks.push(Block::Row {
-                title: s(&data["uname"]).to_owned(),
-                meta: format!("直播间 {}", num(&data["roomId"])),
-                image: s(&data["avatarResourceId"]).into(),
-                action: space_action(&data["uid"]),
-                buttons,
-            });
-            if !s(&data["description"]).is_empty() {
-                out.blocks.push(Block::Text(s(&data["description"]).into()));
-            }
+            out.extra["room"] = data;
             return Ok(out);
         }
         LiveSource::Followed => "live.followed",
         LiveSource::Popular => "live.popular",
     };
     let mut out = page("直播");
-    out.blocks.push(Block::Buttons(
-        plan.tabs
-            .into_iter()
-            .map(|tab| Button::new(tab.label, filter(route, tab.params)).active(tab.active))
-            .collect(),
-    ));
     let (data, blocked, areas) = tokio::join!(
         call(host, method, p.clone()),
         Blocklist::read(host),
@@ -875,72 +786,18 @@ async fn live(
         .iter()
         .map(|room| blocked.hides(&room["uid"], s(&room["title"])))
         .collect();
-    let selectors:Vec<_>=items(&areas).iter().map(|area|json!({
-        "id":social_id(&area["id"]),
-        "sub":items(&area["subAreas"]).iter().map(|v|social_id(&v["id"])).collect::<Vec<_>>(),
-    })).collect();
     let view: LiveRows = owner
-        .decide(json!({
-            "type":"liveRows","parent":social_id(&p["parentAreaId"]),"area":social_id(&p["areaId"]),
-            "areas":selectors,"blocked":flags,
-        }))
+        .decide(json!({"type":"liveRows","blocked":flags}))
         .await?;
-    if let Some(list) = areas.as_array() {
-        area_tabs(&mut out, route, list, &view);
+    if areas.is_array() {
         out.extra["areas"] = areas;
     }
     if let Some(rooms) = data["items"].as_array_mut() {
         *rooms = social::select(rooms, view.visible)?;
     }
-    rooms(&mut out, &data);
     out.extra["items"] = data["items"].take();
     pager(&mut out, route, &data, owner).await?;
     Ok(out)
-}
-
-fn area_tabs(out: &mut Page, route: &Route, areas: &[Value], view: &LiveRows) {
-    let mut parents = vec![
-        Button::new(
-            "全部分区",
-            filter(route, json!({"parentAreaId":null,"areaId":null})),
-        )
-        .active(view.all_parents),
-    ];
-    for (i, item) in areas.iter().enumerate() {
-        parents.push(
-            Button::new(
-                s(&item["name"]),
-                filter(
-                    route,
-                    json!({"parentAreaId":num(&item["id"]),"areaId":null}),
-                ),
-            )
-            .active(view.parent == i as isize),
-        );
-    }
-    out.blocks.push(Block::Buttons(parents));
-    if view.children
-        && let Some(selected) = areas.get(view.parent as usize)
-    {
-        let mut sub = vec![
-            Button::new("全部", filter(route, json!({"areaId":null}))).active(view.all_children),
-        ];
-        for (i, item) in items(&selected["subAreas"]).iter().enumerate() {
-            sub.push(
-                Button::new(
-                    s(&item["name"]),
-                    filter(route, json!({"areaId":num(&item["id"])})),
-                )
-                .active(view.child == i as isize),
-            );
-        }
-        out.blocks.push(Block::Buttons(sub));
-    }
-}
-
-fn rooms(out: &mut Page, data: &Value) {
-    let cards = items(&data["items"]).iter().map(room_card).collect();
-    grid(out, cards, "当前没有正在直播的房间");
 }
 
 pub(super) fn room_card(room: &Value) -> Card {
@@ -959,6 +816,6 @@ pub(super) fn room_card(room: &Value) -> Card {
         } else {
             "未开播".into()
         },
-        action: go("live", json!({"roomId":room["roomId"],"_search":room})),
+        action: Action::None,
     }
 }

@@ -34,6 +34,9 @@ type Post = {
   aid: boolean;
   article: boolean;
   liked: boolean;
+  dynamic: boolean;
+  videoId: boolean;
+  videoComments: boolean;
 };
 type Group = { id: string; active: boolean; toggle: string[]; editable: boolean };
 export type CatalogEvent =
@@ -93,6 +96,22 @@ function reusable(mid: string, profile: string) {
 function comments(row: Pick<Post, 'typed' | 'aid'>) {
   return row.typed ? 'typed' : row.aid ? 'video' : 'none';
 }
+// Choose an action while the response is still scoped to its read. Only
+// capabilities cross the boundary. The native row retains identities and images.
+function bindings(row: Post) {
+  const card = row.kind === 'av' && row.video ? 'video' : row.dynamic ? 'dynamic' : 'none';
+  const discussion =
+    row.kind === 'av' && row.videoId && row.videoComments
+      ? 'videoComments'
+      : row.dynamic
+        ? 'dynamic'
+        : row.typed
+          ? 'typedComments'
+          : row.aid
+            ? 'aidComments'
+            : 'none';
+  return { card, discussion };
+}
 function groupIds(ids: string[]) {
   return [...new Set(ids.filter((id) => id && id !== '0'))].sort((a, b) => {
     const sign = a.startsWith('-') ? -1 : 1;
@@ -140,6 +159,7 @@ export function catalogEvent(e: CatalogEvent) {
         return [
           {
             index,
+            binding: bindings(row),
             visible: !row.blocked,
             origin: row.deleted ? 'deleted' : row.origin ? 'show' : 'hide',
             comments: comments(row),
@@ -199,22 +219,8 @@ export function catalogEvent(e: CatalogEvent) {
     }
     case 'groups':
       return e.mid ? 'assignment' : e.tag ? 'members' : 'list';
-    case 'groupRows': {
-      const stored = groupIds(e.stored),
-        current = groupIds(e.selected ?? stored);
-      const rows: Group[] = e.tags.map((id) => {
-        const active = id === '0' ? !current.length : current.includes(id);
-        const toggle =
-          id === '0' ? [] : active ? current.filter((t) => t !== id) : groupIds([...current, id]);
-        return { id, active, toggle, editable: !!id && id !== '0' && !id.startsWith('-') };
-      });
-      const changed = stored.join(',') !== current.join(',');
-      return {
-        rows,
-        memberGroup: e.tags.indexOf(e.tag),
-        save: changed ? (current.length ? current : ['0']) : null,
-      };
-    }
+    case 'groupRows':
+      return groupRows(e);
     case 'article':
       return {
         comments: comments(e),
@@ -223,4 +229,21 @@ export function catalogEvent(e: CatalogEvent) {
         ),
       };
   }
+}
+
+export function groupRows(e: Extract<CatalogEvent, { type: 'groupRows' }>) {
+  const stored = groupIds(e.stored),
+    current = groupIds(e.selected ?? stored);
+  const rows: Group[] = e.tags.map((id) => {
+    const active = id === '0' ? !current.length : current.includes(id);
+    const toggle =
+      id === '0' ? [] : active ? current.filter((t) => t !== id) : groupIds([...current, id]);
+    return { id, active, toggle, editable: !!id && id !== '0' && !id.startsWith('-') };
+  });
+  const changed = stored.join(',') !== current.join(',');
+  return {
+    rows,
+    memberGroup: e.tags.indexOf(e.tag),
+    save: changed ? (current.length ? current : ['0']) : null,
+  };
 }

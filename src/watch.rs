@@ -1,6 +1,7 @@
 //! Measured video anchor, collapsing rail and virtual comment widgets. The media anchor stays outside the information lane.
 //! Only its tab strip counter-scrolls when the information has folded away.
 mod comments;
+mod download;
 mod editor;
 mod rail;
 use crate::catalog::{social_id, token};
@@ -207,8 +208,7 @@ pub(crate) struct Plan {
     toggle_description: Value,
     tags_failed: bool,
     tag_limit: usize,
-    download: bool,
-    collapse: Value,
+    download: Option<download::InlineDownload>,
     summary: Summary,
 }
 #[derive(Deserialize)]
@@ -504,18 +504,16 @@ impl<'a> Watch<'a> {
             "legacyAuto":ui.settings["autoPlayNext"]==true
         });
         let summary = &extra["summary"];
-        let summary_failed = !s(&extra["summaryError"]).is_empty()
-            || (!summary.is_object()
-                && p["tab"] == "summary"
-                && self.tab_content().iter().any(|b| {
-                    matches!(
-                        b,
-                        Block::Row {
-                            action: Action::Refresh,
-                            ..
-                        }
-                    )
-                }));
+        let summary_failed = extra["summaryError"].is_string();
+        let download_quality = if p["tab"] == "download" {
+            p["quality"]
+                .as_u64()
+                .or_else(|| s(&p["quality"]).parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string())
+        } else {
+            None
+        };
         let desc = if self.hero.is_none() {
             error_description(self.blocks)
         } else {
@@ -528,7 +526,7 @@ impl<'a> Watch<'a> {
             "started":n(&extra["startMs"])>0,"pending":ui.pending,
             "selected":token(&p[if ui.w>DESKTOP{"watchSide"}else{"watchMobile"}]),"tab":token(&p["tab"]),
             "expanded":p["expandedInfo"]==true,"description":p["descriptionOpen"]==true,
-            "summaryClosed":p["summaryClosed"]==true,"summary":summary.is_object(),"summaryFailed":summary_failed,
+            "downloadQuality":download_quality,"summaryClosed":p["summaryClosed"]==true,"summary":summary.is_object(),"summaryFailed":summary_failed,
             "unsupported":summary["status"]=="unsupported","tagsFailed":!s(&extra["tagsError"]).is_empty(),
             "staff":rows(&d["staff"]).len(),"preview":pgc["isPreview"]==true,
             "author":n(&d["authorId"])>0,"creator":!s(&d["creator"]).is_empty(),
@@ -1499,13 +1497,8 @@ impl Watch<'_> {
             crate::components::disclosure(ui, "watch.summary.card", show_summary, |ui| {
                 y = self.summary(ui, y + 10.4, w);
             });
-            if self.plan.download {
-                y += 12.;
-                for block in self.tab_content() {
-                    y += ui.block(block, 0., y, w);
-                }
-                let back = detail_change(ui.route, self.plan.collapse.clone());
-                y += ui.buttons(&[Button::new("收起", back)], 0., y, w);
+            if let Some(plan) = &self.plan.download {
+                y = plan.paint(self, ui, y + 12., w);
             }
         } else {
             // Standalone host pages, e.g. a live stream without a video DTO.
@@ -1517,17 +1510,6 @@ impl Watch<'_> {
             return y;
         }
         y
-    }
-
-    // The catalog retains action-bearing blocks for on-demand tabs. Identify
-    // the selector by its route, never by translated action labels.
-    fn tab_content(&self) -> &[Block] {
-        let offset = self.blocks.iter().position(|b| {
-            matches!(b,Block::Buttons(buttons)
-            if buttons.iter().any(|b| matches!(&b.action,Action::Replace(r) if r.params["tab"]=="info"))
-            && buttons.iter().any(|b| matches!(&b.action,Action::Replace(r) if r.params["tab"]=="download")))
-        });
-        offset.map_or(&[], |index| &self.blocks[index + 1..])
     }
 
     fn part_duration(&self) -> u64 {
@@ -4726,6 +4708,164 @@ impl Watch<'_> {
         }
         y + 4.
     }
+}
+
+/// Drive the production widgets and inspect their actual hit bindings. No
+/// second button list is synthesized in the fixture loader.
+#[cfg(test)]
+pub(crate) fn widget_targets(page: &Page, route: &Route) -> Vec<Action> {
+    widget_targets_after(page, route, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Action]) -> Vec<Action> {
+    let images = crate::images::Images::new(tokio::runtime::Handle::current()).unwrap();
+    let mut engine = lim_ui_core::UiEngine::new();
+    let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
+
+    let parent = scene.layer(&mut engine, scene.root, 390., 844.);
+    let mut ui = Ui {
+        window: None,
+        parent,
+        fonts: scene.fonts.clone(),
+        engine: &mut engine,
+        scene: &mut scene,
+        images: &images,
+        mouse: None,
+        offsets: &mut Default::default(),
+        p: crate::ui::Palette::new(false),
+        w: 390.,
+        h: 844.,
+        route,
+        settings: &page.extra["settings"],
+        following: None,
+        discussion: None,
+        auth: &page.extra["auth"],
+        loading: false,
+        pending: false,
+        appending: false,
+        position_ms: 0,
+        draft: "",
+        editing: false,
+        preedit: "",
+        select_all: false,
+        cursor: 0,
+    };
+
+    if route.name == "groups" {
+        use crate::bindings::view::{Composition, Row};
+        use crate::social_ui as social;
+        let program = ui.scene.script.program();
+        let input = json!({"route":"groups","w":390,"h":844,"params":{},"snapshot":{"community":social::facts(&ui,page),"pending":false}});
+        let state:Value=program.navigation(&json!({"op":"lifecycle","step":"select","route":{"name":"groups","params":{"mid":route.params["mid"],"tagId":route.params["tagId"]}}})).unwrap();
+        let mut plan: Composition = program.composition(&input).unwrap();
+        for action in intents {
+            let Action::Run("ui.control", intent) = action else {
+                panic!("Expected local control")
+            };
+            let receipt: Value = program
+                .navigation(
+                    &json!({"op":"intent","generation":state["generation"],"intent":intent}),
+                )
+                .unwrap();
+            assert_eq!(receipt, json!({"page":{}}));
+            plan = program.composition(&input).unwrap();
+        }
+        for row in plan.rows {
+            if let Row::GroupList {
+                mode,
+                width,
+                editor,
+            } = row
+            {
+                social::group_list(
+                    &mut ui,
+                    page,
+                    social::Area {
+                        x: 14.,
+                        y: 0.,
+                        w: 362.,
+                    },
+                    mode,
+                    width,
+                    &editor,
+                );
+            }
+        }
+    } else if route.name == "search" {
+        crate::search_ui::measure_results(&mut ui, page);
+    } else if route.name == "live" {
+        let area = crate::social_ui::Area {
+            x: 14.,
+            y: 0.,
+            w: 362.,
+        };
+        crate::social_ui::live_tabs(&mut ui, area);
+        crate::social_ui::live_rooms(&mut ui, page, area);
+    } else if route.name == "space" {
+        use crate::bindings::view::{Composition, Row};
+        use crate::social_ui as social;
+        let plan: Composition = ui
+            .scene
+            .script
+            .program()
+            .composition(&json!({
+                "route":"space","w":390,"h":844,"params":{"tab":route.params["tab"]},
+                "snapshot":{"community":social::facts(&ui,page),"pending":false}
+            }))
+            .unwrap();
+        for row in plan.rows {
+            let area = social::Area {
+                x: 14.,
+                y: 0.,
+                w: 362.,
+            };
+            match row {
+                Row::ProfileHeader { moderation } => {
+                    social::profile_header(&mut ui, page, area, moderation.as_ref());
+                }
+                Row::ProfileTabs => {
+                    social::profile_tabs(&mut ui, area);
+                }
+                Row::ProfileFolders {
+                    favorites,
+                    empty,
+                    pending,
+                    footer,
+                } => {
+                    social::profile_folders(
+                        &mut ui, page, area, favorites, &empty, pending, &footer,
+                    );
+                }
+                _ => {}
+            }
+        }
+    } else if route.name == "dynamic" {
+        crate::social_ui::article_body(&mut ui, page, [0., 0., 390., 844.], 0., 14., 362., 0.);
+    } else if route.name == "following" {
+        crate::social_ui::following_content(&mut ui, page, 0., 0., 362.);
+    } else if route.name == "comments" {
+        let watch = Watch::new_discussion(&mut ui, page);
+        let root = &page.extra["comments"]["root"];
+        if root.is_object() {
+            windowed_rows(&mut ui, |ui, band| {
+                watch.comment(ui, 0., 0., 362., root, 0, band)
+            });
+        } else {
+            watch.comment_list(&mut ui, 0., 0., 362.);
+        }
+    } else {
+        let watch = Watch::new(&mut ui, page, false);
+        watch.interactions(&mut ui, 0., 362.);
+        watch.queue_panel(&mut ui, 0., 0., 362.);
+        if let Some(panel) = &watch.plan.download {
+            panel.paint(&watch, &mut ui, 0., 362.);
+        }
+    }
+    assert!(ui.scene.error.is_none(), "{:?}", ui.scene.error);
+    let actions: Vec<_> = ui.scene.actions.values().cloned().collect();
+    scene.teardown(&mut engine).unwrap();
+    actions
 }
 
 #[cfg(test)]

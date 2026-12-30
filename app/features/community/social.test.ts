@@ -1,3 +1,4 @@
+import { areaStrip } from './live';
 import { expect, test } from 'bun:test';
 import { socialEvent as decide } from './index';
 
@@ -13,6 +14,9 @@ const post = {
   aid: true,
   article: false,
   liked: false,
+  dynamic: false,
+  videoId: false,
+  videoComments: false,
 };
 const page = {
   type: 'posts',
@@ -77,6 +81,10 @@ test('feed categories preserve rich cards, origin visibility and comment targets
   ];
   const selected = rows.map((r, i) => ({
     index: i,
+    binding: {
+      card: i === 0 ? 'video' : 'none',
+      discussion: r.typed ? 'typedComments' : r.aid ? 'aidComments' : 'none',
+    },
     visible: true,
     comments: r.typed ? 'typed' : r.aid ? 'video' : 'none',
     origin: r.deleted ? 'deleted' : r.origin ? 'show' : 'hide',
@@ -441,18 +449,31 @@ test('live sources reuse categories and clear stale subarea filters', () => {
   expect(
     decide({
       type: 'liveRows',
-      areas: [{ id: big, sub: ['85', '86'] }],
-      parent: big,
-      area: '86',
       blocked: [true, false, true, false],
     }),
-  ).toEqual({
-    visible: [1, 3],
+  ).toEqual({ visible: [1, 3] });
+  const input = { parent: big, area: '86', parents: [big], children: ['85', '86'] };
+  expect(areaStrip(input)).toEqual({
+    label: '全部',
     parent: 0,
     allParents: false,
     children: true,
     allChildren: false,
     child: 1,
+  });
+  expect(areaStrip({ ...input, parent: '', area: '' })).toEqual({
+    label: '全部',
+    parent: -1,
+    allParents: true,
+    children: false,
+    allChildren: true,
+    child: -1,
+  });
+  expect(areaStrip({ ...input, parent: '9007199254740992' })).toMatchObject({
+    parent: -1,
+    children: false,
+    child: -1,
+    allParents: false,
   });
   expect(decide({ type: 'liveRoom', live: false, follow: true })).toEqual({
     play: false,
@@ -514,4 +535,23 @@ test('live echo and posting are scoped, line selection is limited to offered cho
   expect(decide({ ...line, value: 2 })).toBe(false);
   expect(decide({ ...line, quality: true, value: 250 })).toBe(true);
   expect(decide({ ...line, quality: true, value: 999 })).toBe(false);
+});
+
+test('a card and its comments share a subject but can open different surfaces', () => {
+  const rows = [
+    { ...post, dynamic: true, videoId: true, videoComments: true },
+    { ...post, dynamic: true, videoId: true, videoComments: false },
+    { ...post, kind: 'word', dynamic: true, typed: true },
+    { ...post, kind: 'draw', typed: true, aid: false },
+    { ...post, kind: 'draw', aid: false },
+  ];
+  expect(decide({ ...page, mode: 'all', rows })).toMatchObject({
+    selected: [
+      { binding: { card: 'video', discussion: 'videoComments' } },
+      { binding: { card: 'video', discussion: 'dynamic' } },
+      { binding: { card: 'dynamic', discussion: 'dynamic' } },
+      { binding: { card: 'none', discussion: 'typedComments' } },
+      { binding: { card: 'none', discussion: 'none' } },
+    ],
+  });
 });

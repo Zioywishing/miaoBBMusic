@@ -11,6 +11,7 @@ type Account = {
 
 export type DetailInput = Account & {
   kind: 'detail';
+  tab?: string;
   bvid: string;
   partId: string;
   partNumber: string;
@@ -141,6 +142,7 @@ function detail(input: DetailInput) {
     autoResume,
     progressChecked,
     cloud,
+    ...(input.tab === 'summary' && !input.offline ? { summary: true } : {}),
     panelCloud: readCloud && !autoResume,
   };
 }

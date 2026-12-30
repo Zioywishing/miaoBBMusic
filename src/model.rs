@@ -93,6 +93,8 @@ impl std::fmt::Debug for AccountResources {
 #[derive(Clone, Debug, Default)]
 pub struct Page {
     pub(crate) account: AccountResources,
+    // Ordered with the owner's visible post projection. No mutable post state.
+    pub(crate) posts: Vec<crate::bindings::view::PostBinding>,
     pub(crate) projection: ProjectionId,
     pub title: String,
     pub blocks: Vec<Block>,

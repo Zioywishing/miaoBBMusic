@@ -1,12 +1,31 @@
+import type { AreaInput, AreaStrip } from '../../contracts/sections';
+
+// Compute from the mounted address, including during a retained-header load.
+// Names, room DTOs and inactive subtrees stay in the native list buffer.
+export function areaStrip(input?: AreaInput | null): AreaStrip {
+  const { parent, area, parents, children } = input ?? {
+    parent: '',
+    area: '',
+    parents: [],
+    children: [],
+  };
+  const selected = parent ? parents.indexOf(parent) : -1;
+  return {
+    label: '全部',
+    parent: selected,
+    allParents: !parent,
+    children: selected >= 0 && children.length > 0,
+    allChildren: !area,
+    child: selected >= 0 && area ? children.indexOf(area) : -1,
+  };
+}
+
 export type LiveEvent =
   | { type: 'liveList'; room: boolean; tab: string; cached: boolean; skip: boolean }
   | { type: 'liveRoom'; live: boolean; follow: boolean }
   | {
       type: 'liveRows';
       blocked: boolean[];
-      parent: string;
-      area: string;
-      areas: { id: string; sub: string[] }[];
     }
   | {
       type: 'liveChat';
@@ -46,18 +65,8 @@ export function liveEvent(e: LiveEvent) {
     }
     case 'liveRoom':
       return { play: e.live, follow: e.follow };
-    case 'liveRows': {
-      const parent = e.areas.findIndex((item) => item.id === e.parent);
-      const sub = e.areas[parent]?.sub ?? [];
-      return {
-        visible: e.blocked.flatMap((blocked, i) => (blocked ? [] : [i])),
-        parent,
-        allParents: !e.parent,
-        children: sub.length > 0,
-        allChildren: !e.area,
-        child: sub.indexOf(e.area),
-      };
-    }
+    case 'liveRows':
+      return { visible: e.blocked.flatMap((blocked, i) => (blocked ? [] : [i])) };
     case 'liveChat': {
       if (!e.requested || !e.live || !e.room) return { action: 'stop' };
       const same = e.room === e.active;

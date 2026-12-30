@@ -1,5 +1,4 @@
 export type CommunityIntent =
-  | { kind: 'tagSelection'; ids: readonly Key[] | null }
   | { kind: 'expandPost'; id: string; open: boolean }
   | { kind: 'bio' | 'description' | 'chatBottom'; open: boolean }
   | { kind: 'photo'; index: number };
@@ -37,6 +36,7 @@ export type EpisodeIntent =
   | { kind: 'detailFilter'; target: Filter; value: string }
   | { kind: 'reorder'; value: boolean };
 export type Intent =
+  | { kind: 'tagSelection'; id: string | null }
   | EpisodeIntent
   | TrayIntent
   | CommunityIntent

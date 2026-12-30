@@ -217,7 +217,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       labels: ['取消', '确定'],
       placeholder: '请输入',
     });
-    page = MainLayout(scope, ui.dark);
+    page = MainLayout(scope, ui.dark, selectors.pageBinding);
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -384,7 +384,11 @@ export const bridge = {
   social_controls: socialControls,
   resume: resumePrompt,
   command: commandEvent,
-  composition: compose,
+  composition(state: ShellState) {
+    const binding = selectors.pageBinding();
+    binding?.receive(state.snapshot);
+    return compose({ ...state, ...binding?.project() });
+  },
   present(
     input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchInput },
     motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],

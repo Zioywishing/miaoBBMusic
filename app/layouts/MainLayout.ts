@@ -16,12 +16,19 @@ type Address = ShellState & { viewportHeight: number; failed: boolean; generatio
 
 // A committed section owns exactly one empty attachment. Never cache a VM
 // handle beyond its scope or reuse another screen's native binding.
-export function MainLayout(scope: Scope, dark: () => boolean) {
+export function MainLayout(
+  scope: Scope,
+  dark: () => boolean,
+  binding: () => import('../contracts/sections').BoundPage | undefined,
+) {
   let entrance: Motion | null | undefined;
   const address = signal<Address | null>(null);
+  // Navigation can switch owners before the outgoing tree has been captured.
+  // Observe only the binding committed with this address under the engine lease.
+  const committed = signal<ReturnType<typeof binding>>(undefined);
   const plan = computed(() => {
     const value = address();
-    return value ? compose(value) : null;
+    return value ? compose({ ...value, ...committed()?.project() }) : null;
   });
   const scrolling = computed(() => plan()?.surface === 'scroll');
   const rows = computed(() => {
@@ -192,7 +199,12 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
   ];
   function present(input: Address, motion?: Motion | null) {
     entrance = motion;
-    batch(() => address(input));
+    batch(() => {
+      const incoming = binding();
+      incoming?.receive(input.snapshot);
+      committed(incoming);
+      address(input);
+    });
     flushAll();
     const view = plan();
     if (!view) throw new Error('Missing current page');

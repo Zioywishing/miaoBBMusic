@@ -14,13 +14,21 @@ function Members(tree: WidgetTree) {
     }),
   ];
 }
-import { disclosures } from '../../features/community/disclosure';
+import { membership, model } from './membership';
+export { model };
 import { scroll, type PageInput, type Snapshot } from '../../contracts/sections';
-export function Groups(_: PageInput, s: Snapshot) {
+export function Groups(p: PageInput, s: Snapshot) {
   const mode = s.community?.mid ? 'assign' : s.community?.tag ? 'members' : 'groups';
   return {
-    ...scroll({ kind: 'errors' }, { kind: 'groupList', mode, width: 760 }),
+    ...scroll(
+      { kind: 'errors' },
+      {
+        kind: 'groupList',
+        mode,
+        width: 760,
+        editor: p.editor ?? membership(s.community?.membership ?? null, null).visible,
+      },
+    ),
     [template]: Members,
   };
 }
-export const model = () => disclosures('tagSelection');

@@ -172,7 +172,9 @@ pub(crate) enum Row {
         width: f32,
     },
     Activity,
-    ProfileHeader,
+    ProfileHeader {
+        moderation: Option<Moderation>,
+    },
     ProfileTabs,
     ProfileNotice {
         field: crate::social_ui::NoticeField,
@@ -210,10 +212,13 @@ pub(crate) enum Row {
     Errors,
     GroupList {
         mode: crate::social_ui::GroupMode,
+        editor: GroupEditor,
         width: f32,
     },
     LiveTabs,
-    LiveAreas,
+    LiveAreas {
+        strip: AreaStrip,
+    },
     LiveRooms,
     LiveGate,
     Lightbox,
@@ -355,4 +360,50 @@ mod tests {
         view = Projection::default();
         assert_eq!(*view.read(b, |_| Ok(4)).unwrap(), 4);
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PostLink {
+    None,
+    Video,
+    Dynamic,
+    VideoComments,
+    TypedComments,
+    AidComments,
+}
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(crate) struct PostBinding {
+    pub card: PostLink,
+    pub discussion: PostLink,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Moderation {
+    Block { label: String, confirm: String },
+    Unblock { label: String, message: String },
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AreaStrip {
+    pub label: String,
+    pub parent: isize,
+    pub all_parents: bool,
+    pub children: bool,
+    pub all_children: bool,
+    pub child: isize,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct GroupEntry {
+    pub id: String,
+    pub active: bool,
+    pub editable: bool,
+}
+#[derive(Deserialize, Debug)]
+pub(crate) struct GroupEditor {
+    pub rows: Vec<GroupEntry>,
+    pub save: Option<Vec<String>>,
 }

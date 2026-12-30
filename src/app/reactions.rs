@@ -88,10 +88,8 @@ impl Row<'_> {
                     b.label = label;
                 }
                 b.active = state.liked.unwrap_or_default();
-                match &mut b.action {
-                    Action::Run("comments.like", p) => p["liked"] = json!(!b.active),
-                    Action::Run("dynamic.like", p) => p["like"] = json!(!b.active),
-                    _ => {}
+                if let Action::Run("comments.like", p) = &mut b.action {
+                    p["liked"] = json!(!b.active);
                 }
             }
         }
@@ -150,16 +148,16 @@ impl<F: FnMut(String, Row<'_>)> Visit<'_, F> {
             if let Some(article) = page.extra.get_mut("article") {
                 self.item(article, &format!("{id}/article"), true);
             }
-        } else {
-            if let Some(comments) = page.extra.get_mut("comments") {
-                self.comments(comments, page.projection);
-            }
-            if let Some(items) = page.extra.get_mut("items").and_then(Value::as_array_mut) {
-                let key = format!("{id}/message");
-                for item in items {
-                    if let Some(target) = item.get_mut("target") {
-                        self.item(target, &key, false);
-                    }
+            return;
+        }
+        if let Some(comments) = page.extra.get_mut("comments") {
+            self.comments(comments, page.projection);
+        }
+        if let Some(items) = page.extra.get_mut("items").and_then(Value::as_array_mut) {
+            let key = format!("{id}/message");
+            for item in items {
+                if let Some(target) = item.get_mut("target") {
+                    self.item(target, &key, false);
                 }
             }
         }
@@ -168,14 +166,8 @@ impl<F: FnMut(String, Row<'_>)> Visit<'_, F> {
                 continue;
             };
             for b in buttons {
-                let hit = match &b.action {
-                    Action::Run("comments.like", p) if !self.dynamic => self.matching(&p["rpid"]),
-                    Action::Run("dynamic.like", p) if self.dynamic => {
-                        self.matching(&p["dynamicId"])
-                    }
-                    _ => false,
-                };
-                if hit {
+                if matches!(&b.action, Action::Run("comments.like",p) if self.matching(&p["rpid"]))
+                {
                     (self.f)(format!("{id}/button"), Row::Button(b));
                 }
             }

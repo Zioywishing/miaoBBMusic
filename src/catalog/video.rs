@@ -4,7 +4,7 @@ use crate::bindings::Program;
 
 pub(crate) enum DetailEvent {
     Fetched(Result<Detail>),
-    Panel(Result<Page>),
+    Panel(SummaryResult),
 }
 
 pub(crate) struct Detail {
@@ -24,6 +24,8 @@ struct Selection {
     progress_checked: bool,
     cloud: Value,
     panel_cloud: bool,
+    #[serde(default)]
+    summary: bool,
 }
 
 pub(crate) async fn fetch_detail(host: &Host, route: &Route) -> Result<Detail> {
@@ -100,7 +102,7 @@ impl Detail {
         let pgc = &data["pgc"];
         let local = &self.previous;
         Ok(json!({
-            "kind":"detail","bvid":bvid,"parts":parts,
+            "kind":"detail","tab":token(&p["tab"]),"bvid":bvid,"parts":parts,
             "durationMs":decimal(&data["durationMs"]),"offline":yes(&data["offline"]),
             "pgc":pgc.is_object().then(||json!({
                 "epId":decimal(&pgc["epId"]),"lastEpId":decimal(&pgc["lastEpId"]),
@@ -128,6 +130,7 @@ impl Detail {
             progress_checked,
             mut cloud,
             panel_cloud,
+            summary,
         } = program
             .startup::<Selection>(&self.input()?)
             .map_err(|_| "无法计算起播位置，请重试")?;
@@ -147,7 +150,6 @@ impl Detail {
         let p = &route.params;
         let settings = &core["settings"];
         let pgc = &data["pgc"];
-        let bvid = s(&data["bvid"]).if_empty(s(&p["videoId"]));
         let parts = items(&data["parts"]);
         let part = parts.get(selected).ok_or("这个视频暂无可播放的分 P")?;
         let part_id = s(&part["id"]);
@@ -168,7 +170,7 @@ impl Detail {
             "settings":settings, "resume":previous, "autoResume":auto_resume, "favorite":favorite,
             "cloudProgress":Value::Null,"progressChecked":progress_checked,
             "cloudResumePending":cloud.is_object(),"_cloudPlan":cloud,"_panelCloud":panel_cloud,
-            "relationLoaded":relation_loaded
+            "relationLoaded":relation_loaded,"_summaryRequested":summary
         });
         if !keep_supplement {
             out.extra["supplemented"] = json!(false);
@@ -214,268 +216,59 @@ impl Detail {
         hero.action = play(start_ms);
         out.blocks.push(Block::Hero(hero));
 
-        let can_interact = !yes(&data["offline"]) && pgc["canInteract"].as_bool().unwrap_or(true);
-        let mut author_buttons = Vec::new();
-        if num(&data["authorId"]) > 0
-            && !pgc.is_object()
-            && !yes(&data["offline"])
-            && num(&core["auth"]["user"]["id"]) != num(&data["authorId"])
-        {
-            author_buttons.push(follow_button(
-                &data["authorId"],
-                yes(&data["relation"]["following"]),
-            ));
-        }
-        if !s(&data["creator"]).is_empty() {
-            out.blocks.push(Block::Row {
-                title: s(&data["creator"]).to_owned(),
-                meta: if pgc.is_object() {
-                    join(&[s(&pgc["publishStatus"]), s(&pgc["badge"])])
-                } else {
-                    bvid.to_owned()
-                },
-                image: s(&data["authorAvatar"]).into(),
-                action: space_action(&data["authorId"]),
-                buttons: author_buttons,
-            });
-        }
-        if pgc.is_object() && !yes(&data["offline"]) {
-            pgc_buttons(&mut out, pgc);
-        }
-
-        let mut actions = Vec::new();
-        if start_ms > 0 {
-            actions.push(Button::new("从头播放", play(0)));
-        }
-        if can_interact {
-            interactions(&mut actions, &data, bvid);
-        }
-        actions.push(
-            Button::new("收藏", go("favorites", json!({"pick":bvid})))
-                .active(favorite || yes(&data["relation"]["favorited"])),
-        );
-        if can_interact {
-            actions.push(Button::new(
-                "稍后再看",
-                Action::Run("watchLater.add", json!({"videoId":bvid,"aid":data["aid"]})),
-            ));
-            if settings["showComments"] != false {
-                actions.push(Button::new(
-                    format!("评论 {}", count(&data["stats"]["reply"])),
-                    go("comments", json!({"videoId":bvid,"aid":data["aid"]})),
-                ));
-            }
-        }
-        out.blocks.push(Block::Buttons(actions));
-
-        if parts.len() > 1 {
-            out.blocks
-                .push(Block::Section(format!("选集  ·  {} 个分 P", parts.len())));
-            let options = parts
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    Button::new(
-                        format!("P{}  {}", i + 1, s(&item["title"])),
-                        replace(
-                            route,
-                            json!({"partId":item["id"],"partNumber":null,"startMs":0}),
-                        ),
-                    )
-                    .active(i == selected)
-                })
-                .collect();
-            out.blocks.push(Block::Buttons(options));
-        }
-
-        if yes(&data["offline"]) {
-            out.blocks
-                .push(Block::Text("当前使用本机已缓存的视频。".into()));
-            return Ok(out);
-        }
-        let mut options = vec![("info", "简介")];
-        if data["season"].is_object() {
-            options.push(("season", if pgc.is_object() { "剧集" } else { "合集" }));
-        }
-        if settings["showRelated"] != false && !pgc.is_object() {
-            options.push(("related", "相关推荐"));
-        }
-        if yes(&settings["showVideoChapters"]) {
-            options.push(("chapters", "章节"));
-        }
-        if !pgc.is_object() {
-            options.push(("summary", "AI 总结"));
-        }
-        options.push(("download", "下载"));
-        out.blocks.push(tabs(route, "tab", &options));
-        match s(&p["tab"]) {
-            "related" | "chapters" | "summary" => out.extra["_detailPanel"] = p["tab"].clone(),
-            "season" => season(&mut out, &data, &playback_id),
-            "download" => downloads(&mut out, route, &data, part, &playback_id),
-            _ => {
-                if !s(&data["description"]).is_empty() {
-                    out.blocks.push(Block::Text(s(&data["description"]).into()));
-                }
-                if pgc.is_object() {
-                    season(&mut out, &data, &playback_id);
-                }
-                if !items(&data["staff"]).is_empty() {
-                    out.blocks.push(Block::Section("联合创作".into()));
-                    for staff in items(&data["staff"]) {
-                        out.blocks.push(Block::Row {
-                            title: s(&staff["name"]).into(),
-                            meta: s(&staff["title"]).into(),
-                            image: s(&staff["avatarUrl"]).into(),
-                            action: space_action(&staff["mid"]),
-                            buttons: vec![],
-                        });
-                    }
-                }
-                if !pgc.is_object() {
-                    if yes(&p["tags"]) {
-                        out.extra["_detailPanel"] = json!("tags");
-                    } else {
-                        out.blocks.push(Block::Buttons(vec![Button::new(
-                            "查看标签",
-                            replace(route, json!({"tags":true})),
-                        )]));
-                    }
-                }
-            }
-        }
         Ok(out)
     }
 }
 
-// Only an explicitly requested on-demand tab needs another host read. The
-// ordinary detail route commits and starts playback in the Detail event.
+// Related clips, chapters and tags share the ordinary supplementary request.
+// Summary alone can be opened on demand before that request completes.
 pub(crate) struct PanelRequest {
     target: Value,
-    identity: Value,
-    action: Action,
+    video: Value,
+    part: Value,
 }
-
+pub(crate) struct SummaryResult {
+    video: Value,
+    part: Value,
+    result: Result<Value>,
+}
 impl DetailEvent {
     pub(crate) fn panel_request(page: &Page) -> Option<PanelRequest> {
         let extra = &page.extra;
-        let panel = extra["_detailPanel"].as_str()?;
+        if extra["_summaryRequested"] != true {
+            return None;
+        }
         let data = &extra["detail"];
         let bvid = s(&data["bvid"]).if_empty(s(&extra["videoId"]));
-        let Block::Hero(card) = page.blocks.first()? else {
-            return None;
-        };
         Some(PanelRequest {
             target: json!({"videoId":bvid,"aid":data["aid"],"partId":extra["partId"],"upMid":data["authorId"]}),
-            identity: json!({"videoId":extra["videoId"],"partId":extra["partId"],"_detailPanel":panel}),
-            action: card.action.clone(),
+            video: extra["videoId"].clone(),
+            part: extra["partId"].clone(),
         })
     }
-}
-
-pub(crate) async fn detail_panel(host: &Host, request: PanelRequest) -> Result<Page> {
-    let PanelRequest {
-        target,
-        identity,
-        mut action,
-    } = request;
-    let mut out = Page {
-        extra: identity,
-        ..Page::default()
-    };
-    let mut play = |ms| {
-        if let Action::Play { start_ms, .. } = &mut action {
-            *start_ms = ms;
-        }
-        action.clone()
-    };
-    match s(&out.extra["_detailPanel"].clone()) {
-        "related" => {
-            let (related, blocked) =
-                tokio::join!(call(host, "video.related", target), Blocklist::read(host));
-            match related {
-                Ok(data) => blocked?.clips(&mut out, &data),
-                Err(error) => unavailable(&mut out, "相关推荐", error),
-            }
-        }
-        "chapters" => match call(host, "video.chapters", target).await {
-            Ok(data) => {
-                let chapters = items(&data["chapters"]);
-                if chapters.is_empty() {
-                    out.blocks.push(Block::Empty("此视频没有章节信息".into()));
-                }
-                for chapter in chapters {
-                    let ms = num(&chapter["fromMs"]);
-                    out.blocks.push(Block::Row {
-                        title: s(&chapter["title"]).to_owned(),
-                        meta: clock(ms),
-                        image: s(&chapter["imgUrl"]).to_owned(),
-                        action: play(ms),
-                        buttons: vec![],
-                    });
-                }
-            }
-            Err(error) => unavailable(&mut out, "章节", error),
-        },
-        "summary" => match call(host, "video.aiSummary", target).await {
-            Ok(data) if !s(&data["summary"]).is_empty() => {
-                out.extra["summary"] = data.clone();
-                out.blocks.push(Block::Text(s(&data["summary"]).into()));
-                for point in items(&data["outline"]) {
-                    let ms = num(&point["timestamp"]).saturating_mul(1000);
-                    out.blocks.push(Block::Row {
-                        title: s(&point["title"]).to_owned(),
-                        meta: clock(ms),
-                        image: String::new(),
-                        action: play(ms),
-                        buttons: vec![],
-                    });
-                }
-            }
-            Ok(data) => {
-                out.extra["summary"] = data;
-                out.blocks.push(Block::Empty("此视频暂无 AI 总结".into()));
-            }
-            Err(error) => {
-                out.extra["summaryError"] = json!(error);
-                unavailable(&mut out, "AI 总结", error);
-            }
-        },
-        "tags" => match call(host, "video.tags", target).await {
-            Ok(tags) => {
-                let labels: Vec<_> = items(&tags["tags"])
-                    .iter()
-                    .filter_map(|item| {
-                        let name = s(&item["tagName"]);
-                        (!name.is_empty())
-                            .then(|| Button::new(name, go("search", json!({"query":name}))))
-                    })
-                    .collect();
-                if labels.is_empty() {
-                    out.blocks.push(Block::Empty("暂无标签".into()));
-                } else {
-                    out.blocks.push(Block::Buttons(labels));
-                }
-            }
-            Err(error) => unavailable(&mut out, "标签", error),
-        },
-        _ => {}
-    }
-    Ok(out)
-}
-
-impl DetailEvent {
-    pub(crate) fn merge_panel(page: &mut Page, panel: Page) {
-        if page.extra["videoId"] != panel.extra["videoId"]
-            || page.extra["partId"] != panel.extra["partId"]
-            || page.extra["_detailPanel"] != panel.extra["_detailPanel"]
+    pub(crate) fn merge_panel(page: &mut Page, panel: SummaryResult) -> bool {
+        if page.extra["videoId"] != panel.video
+            || page.extra["partId"] != panel.part
+            || page.extra["_summaryRequested"] != true
         {
-            return;
+            return false;
         }
-        if panel.extra["_detailPanel"] == "summary" {
-            page.extra["summary"] = panel.extra["summary"].clone();
-            page.extra["summaryError"] = panel.extra["summaryError"].clone();
-        }
-        page.blocks.extend(panel.blocks);
+        page.extra["_summaryRequested"] = json!(false);
+        let (summary, error) = match panel.result {
+            Ok(summary) => (summary, Value::Null),
+            Err(e) => (Value::Null, Value::String(e)),
+        };
+        page.extra["summary"] = summary;
+        page.extra["summaryError"] = error;
+        true
+    }
+}
+pub(crate) async fn detail_panel(host: &Host, request: PanelRequest) -> SummaryResult {
+    let result = call(host, "video.aiSummary", request.target).await;
+    SummaryResult {
+        video: request.video,
+        part: request.part,
+        result,
     }
 }
 
@@ -484,151 +277,6 @@ fn contains_video(folder: &Value, bvid: &str) -> bool {
         || items(&folder["children"])
             .iter()
             .any(|child| contains_video(child, bvid))
-}
-
-fn interactions(actions: &mut Vec<Button>, data: &Value, bvid: &str) {
-    let liked = yes(&data["relation"]["liked"]);
-    let coined = num(&data["relation"]["coined"]);
-    let interact = |action: &str| {
-        Action::Run(
-            "video.interact",
-            json!({"videoId":bvid,"action":action,"multiply":1,"selectLike":false}),
-        )
-    };
-    let label = if liked { "已赞" } else { "点赞" };
-    actions.push(
-        Button::new(
-            format!("{label} {}", count(&data["stats"]["like"])),
-            interact(if liked { "unlike" } else { "like" }),
-        )
-        .active(liked),
-    );
-    if coined < 2 {
-        actions.push(Button::new(
-            format!("投币 {}", count(&data["stats"]["coin"])),
-            confirm("为这个视频投 1 枚硬币？", interact("coin")),
-        ));
-        actions.push(Button::new(
-            "一键三连",
-            confirm(
-                "点赞、收藏并投币，最多将使用 2 枚硬币。确认三连？",
-                interact("triple"),
-            ),
-        ));
-    } else {
-        actions.push(Button::new("已投 2 枚硬币", Action::None).active(true));
-    }
-}
-
-fn pgc_buttons(out: &mut Page, pgc: &Value) {
-    let id = num(&pgc["seasonId"]);
-    if id == 0 {
-        return;
-    }
-    let followed = yes(&pgc["following"]);
-    let run = Action::Run("pgc.follow", json!({"seasonId":id,"follow":!followed}));
-    let mut choices = vec![if followed {
-        Button::new("已追看", confirm("取消追看本季？", run)).active(true)
-    } else {
-        Button::new("追看本季", run)
-    }];
-    if followed {
-        for (status, label) in [(1, "想看"), (2, "在看"), (3, "看过")] {
-            choices.push(
-                Button::new(
-                    label,
-                    Action::Run(
-                        "pgc.updateFollowStatus",
-                        json!({"seasonId":id,"status":status}),
-                    ),
-                )
-                .active(num(&pgc["followStatus"]) == status),
-            );
-        }
-    }
-    out.blocks.push(Block::Buttons(choices));
-}
-
-fn season(out: &mut Page, data: &Value, current: &str) {
-    let season = &data["season"];
-    let seasons = items(&data["pgc"]["seasons"]);
-    if seasons.len() > 1 {
-        out.blocks.push(Block::Buttons(
-            seasons
-                .iter()
-                .map(|entry| {
-                    let id = num(&entry["seasonId"]);
-                    Button::new(
-                        s(&entry["seasonTitle"]),
-                        go("detail", json!({"videoId":format!("ss{id}")})),
-                    )
-                    .active(id == num(&season["seasonId"]))
-                })
-                .collect(),
-        ));
-    }
-    for section in items(&season["sections"]) {
-        let title = s(&section["title"]).if_empty(s(&season["title"]));
-        if !title.is_empty() {
-            out.blocks.push(Block::Section(title.to_owned()));
-        }
-        for ep in items(&section["episodes"]) {
-            let id = if yes(&ep["isPgc"]) && num(&ep["epId"]) > 0 {
-                format!("ep{}", num(&ep["epId"]))
-            } else {
-                s(&ep["videoId"]).to_owned()
-            };
-            if id.is_empty() {
-                continue;
-            }
-            let label = if id == current { "当前" } else { "" };
-            out.blocks.push(Block::Row {
-                title: s(&ep["title"]).into(),
-                meta: join(&[label, &clock(num(&ep["durationMs"])), s(&ep["badge"])]),
-                image: s(&ep["coverResourceId"]).into(),
-                action: go("detail", json!({"videoId":id,"partId":ep["partId"]})),
-                buttons: vec![],
-            });
-        }
-    }
-}
-
-fn downloads(out: &mut Page, route: &Route, data: &Value, part: &Value, id: &str) {
-    out.blocks.push(tabs(
-        route,
-        "quality",
-        &[
-            ("80", "1080P"),
-            ("64", "720P"),
-            ("32", "480P"),
-            ("16", "360P"),
-        ],
-    ));
-    let quality = num(&route.params["quality"]);
-    let action = |mode| {
-        Action::Run(
-            "downloads.start",
-            json!({
-                "videoId":id,"partId":part["id"],"mode":mode,"quality":if quality == 0 {80} else {quality},
-                "title":data["title"],"durationMs":part["durationMs"],"creator":data["creator"],
-                "partTitle":part["title"],"authorId":data["authorId"],"aid":data["aid"],"coverUrl":data["coverResourceId"]
-            }),
-        )
-    };
-    out.blocks.push(Block::Row {
-        title: s(&part["title"]).if_empty(s(&data["title"])).into(),
-        meta: clock(num(&part["durationMs"])),
-        image: String::new(),
-        action: Action::None,
-        buttons: vec![
-            Button::new("下载视频", action("video")),
-            Button::new("仅下载音频", action("audio")),
-        ],
-    });
-    out.blocks.push(Block::Buttons(vec![Button::new(
-        "查看下载列表",
-        Action::Go(Route::root("downloads")),
-    )]));
 }
 
 // Only the embedded watch list accumulates pages. Standalone comment and
@@ -981,61 +629,9 @@ pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
         if page.extra["detail"]["stats"].is_object() {
             extra["detail"]["stats"] = page.extra["detail"]["stats"].clone();
         }
-    } else if extra["detail"]["relation"].is_object() {
-        let rel = &extra["detail"]["relation"];
-        let favorite = yes(&extra["favorite"]) || yes(&rel["favorited"]);
-        let liked = yes(&rel["liked"]);
-        let following = yes(&rel["following"]);
-        let coined = num(&rel["coined"]);
-        let bvid = s(&extra["detail"]["bvid"]).if_empty(s(&extra["videoId"]));
-        for block in &mut page.blocks {
-            match block {
-                Block::Row { buttons, .. } => {
-                    for button in buttons {
-                        if let Action::Run("video.interact", p) = &mut button.action
-                            && matches!(s(&p["action"]), "follow" | "unfollow")
-                        {
-                            button.label = if following { "已关注" } else { "关注" }.into();
-                            button.active = following;
-                            p["action"] = json!(if following { "unfollow" } else { "follow" });
-                        }
-                    }
-                }
-                Block::Buttons(buttons) => {
-                    for button in buttons.iter_mut() {
-                        if let Action::Run("video.interact", p) = &mut button.action
-                            && matches!(s(&p["action"]), "like" | "unlike")
-                        {
-                            let label = if liked { "已赞" } else { "点赞" };
-                            button.label =
-                                format!("{label} {}", count(&extra["detail"]["stats"]["like"]));
-                            button.active = liked;
-                            p["action"] = json!(if liked { "unlike" } else { "like" });
-                        } else if let Action::Go(r) = &button.action
-                            && r.name == "favorites"
-                            && s(&r.params["pick"]) == bvid
-                        {
-                            button.active = favorite;
-                        }
-                    }
-                    if coined >= 2 {
-                        for button in buttons.iter_mut() {
-                            if matches!(&button.action, Action::Confirm(_, a) if matches!(a.as_ref(), Action::Run("video.interact", p) if s(&p["action"]) == "coin"))
-                            {
-                                button.label = "已投 2 枚硬币".into();
-                                button.action = Action::None;
-                                button.active = true;
-                            }
-                        }
-                        buttons.retain(|button| {
-                            !matches!(&button.action, Action::Confirm(_, a) if matches!(a.as_ref(), Action::Run("video.interact", p) if s(&p["action"]) == "triple"))
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
     }
+    // A summary may have completed since the supplemental read started.
+    extra["_summaryRequested"] = page.extra["_summaryRequested"].clone();
     // A supplement started before a cross-part decision may still carry
     // useful comments and relations, never its old chapters or start point.
     if yes(&page.extra["progressChecked"]) {

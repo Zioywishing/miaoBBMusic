@@ -20,6 +20,7 @@ pub(super) fn identity(route: &Route) -> Value {
         "areaId",
         "offset",
         "mid",
+        "tagId",
         "standalone",
         "order",
         "keyword",
@@ -57,6 +58,9 @@ pub(super) fn identity(route: &Route) -> Value {
         if let Some(v) = route.params.get(key) {
             let scalar = match v {
                 Value::Number(n) if n.as_u64().is_some_and(|n| n > 9_007_199_254_740_991) => {
+                    Value::String(n.to_string())
+                }
+                Value::Number(n) if n.as_i64().is_some_and(|n| n < -9_007_199_254_740_991) => {
                     Value::String(n.to_string())
                 }
                 Value::Object(_) | Value::Array(_) => Value::Bool(true),

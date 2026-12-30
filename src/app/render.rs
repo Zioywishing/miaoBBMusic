@@ -413,7 +413,9 @@ fn mount_content(
                         let dy = fixed_following + plan.spacing;
                         dy + social_ui::following_content(ui, page, x, y + dy, w)
                     }
-                    Row::ProfileHeader => social_ui::profile_header(ui, page, area),
+                    Row::ProfileHeader { moderation } => {
+                        social_ui::profile_header(ui, page, area, moderation.as_ref())
+                    }
                     Row::ProfileTabs => social_ui::profile_tabs(ui, area),
                     Row::ProfileNotice {
                         field,
@@ -455,20 +457,25 @@ fn mount_content(
                     Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
                     Row::Relations => social_ui::relations(ui, page, area),
                     Row::Errors => social_ui::error_blocks(ui, page, area),
-                    Row::GroupList { mode, width } => {
-                        social_ui::group_list(ui, page, area, *mode, *width)
-                    }
+                    Row::GroupList {
+                        mode,
+                        width,
+                        editor,
+                    } => social_ui::group_list(ui, page, area, *mode, *width, editor),
                     Row::FeedGate => social_ui::login_prompt(ui, area, false),
                     Row::LiveTabs => social_ui::live_tabs(ui, area),
                     Row::LiveRooms => social_ui::live_rooms(ui, page, area),
-                    Row::LiveAreas | Row::LiveGate => {
+                    Row::LiveAreas { strip } => {
                         let mut height = 0.;
                         crate::tabs::route_body(ui, "live.tabs", |ui| {
-                            height = if matches!(row, Row::LiveGate) {
-                                social_ui::login_prompt(ui, area, true)
-                            } else {
-                                social_ui::areas(ui, page, area)
-                            }
+                            height = social_ui::areas(ui, page, area, strip)
+                        });
+                        height
+                    }
+                    Row::LiveGate => {
+                        let mut height = 0.;
+                        crate::tabs::route_body(ui, "live.tabs", |ui| {
+                            height = social_ui::login_prompt(ui, area, true)
                         });
                         height
                     }

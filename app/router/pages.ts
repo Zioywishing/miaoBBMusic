@@ -29,6 +29,7 @@ import { Settings, model as SettingsModel } from '../pages/Settings';
 import type { Route } from './routes';
 import type { Controls } from '../composables/useControls';
 export type PageControls = Controls & {
+  binding?: import('../contracts/sections').BoundPage;
   notice?: () => string | undefined;
   open?: () => boolean | undefined;
   presentation?: ReturnType<

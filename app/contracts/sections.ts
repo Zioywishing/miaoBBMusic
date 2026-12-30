@@ -164,6 +164,7 @@ export type Group =
   | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
 import type { Dest } from '../router/routes';
 export interface PageInput {
+  editor?: GroupEditor | undefined;
   forceDark?: boolean;
   w: number;
   h: number;
@@ -233,7 +234,10 @@ export interface Snapshot {
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
   stage?: { bottom?: number; hero: boolean; detail: boolean; blocks: number };
   community?: {
+    membership?: GroupFacts | null;
+    areas?: AreaInput | null;
     profile?: {
+      blocked?: boolean | null;
       owner: boolean;
       keyword: boolean;
       denied: boolean;
@@ -315,7 +319,7 @@ export type Row =
   | ShelfRow
   | PlayerPart
   | DiscussionPart
-  | { kind: 'groupList'; mode: 'members' | 'assign' | 'groups'; width: number }
+  | { kind: 'groupList'; mode: 'members' | 'assign' | 'groups'; width: number; editor: GroupEditor }
   | {
       kind: 'accountBadge';
       width: number;
@@ -354,6 +358,12 @@ export type Row =
   | { kind: 'profileNotice'; field: 'profile' | 'feed'; title: string; retry: string }
   | { kind: 'profileLogin' }
   | { kind: 'profileOrder'; placeholder: string; label: string }
+  | {
+      kind: 'profileHeader';
+      moderation?:
+        | { kind: 'block'; label: string; confirm: string }
+        | { kind: 'unblock'; label: string; message: string };
+    }
   | { kind: 'profilePrivacy'; title: string; hint: string }
   | { kind: 'profilePosts'; empty: string }
   | { kind: 'profileFolders'; favorites: boolean; empty: string; pending: boolean; footer: string }
@@ -365,20 +375,19 @@ export type Row =
       footer: string;
       gap: number;
     }
+  | { kind: 'liveAreas'; strip: AreaStrip }
   | { kind: 'rankingSummary' }
   | { kind: 'tileGrid' }
   | { kind: 'feedEnd'; label: string }
   | {
       kind:
         | 'activity'
-        | 'profileHeader'
         | 'profileTabs'
         | 'collectionVideos'
         | 'relations'
         | 'feedGate'
         | 'liveTabs'
         | 'liveRooms'
-        | 'liveAreas'
         | 'liveGate'
         | 'errors'
         | 'lightbox';
@@ -423,3 +432,28 @@ export const scroll = (...rows: Row[]): Pick<Plan, 'rows' | 'surface'> => ({
   surface: 'scroll',
   rows,
 });
+
+export type AreaInput = {
+  parent: string;
+  area: string;
+  parents: readonly string[];
+  children: readonly string[];
+};
+export type AreaStrip = {
+  label: string;
+  parent: number;
+  child: number;
+  allParents: boolean;
+  children: boolean;
+  allChildren: boolean;
+};
+
+export type GroupFacts = { tags: string[]; stored: string[]; mid: string; tag: string };
+export type GroupEditor = {
+  rows: { id: string; active: boolean; editable: boolean }[];
+  save: string[] | null;
+};
+export type BoundPage = {
+  receive: (snapshot: Snapshot | undefined) => void;
+  project: () => Pick<PageInput, 'editor'>;
+};

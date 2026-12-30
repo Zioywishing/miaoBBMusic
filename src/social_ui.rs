@@ -1,7 +1,7 @@
 //! FollowingPageView, DynamicFeedCard, LivePageView, SpacePageView and
 //! their drawers. Dimensions below are CSS border boxes at the 16px root.
 //! Routes select content. The scene owns transient motion and gestures.
-use crate::bindings::view::{Destination, Link};
+use crate::bindings::view::{Destination, Link, Moderation, PostLink};
 use crate::image_view::{ImageRole, ImageSpec};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
@@ -18,11 +18,7 @@ use skia_safe::{
     },
 };
 use std::{cell::RefCell, rc::Rc};
-use std::{
-    collections::{BTreeSet, HashMap},
-    ops::Range,
-    sync::LazyLock,
-};
+use std::{ops::Range, sync::LazyLock};
 
 const RATIO: f32 = 9. / 16.;
 const MOBILE: f32 = 600.;
@@ -136,15 +132,6 @@ struct Bound<'a> {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum PostLink {
-    Video,
-    Dynamic,
-    VideoComments,
-    TypedComments,
-    AidComments,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 enum PostCommand {
     Copy,
     Author,
@@ -165,10 +152,6 @@ struct PostControls {
     read: String,
     expand: String,
     collapse: String,
-    card: Vec<PostLink>,
-    comments: Vec<PostLink>,
-    article_comments: Vec<PostLink>,
-    default_type: u64,
     like: Like,
     unlike: Like,
     label: String,
@@ -403,15 +386,6 @@ fn filter(route: &Route, changes: Value) -> Action {
         json!({"offset":null, "next":null, "cursor":null, "page":null}),
     );
     Action::Replace(Route::new(route.name, patch(&base, changes)))
-}
-fn groups(page: &Page) -> impl Iterator<Item = &[Button]> {
-    page.blocks.iter().filter_map(|b| match b {
-        Block::Buttons(v) => Some(v.as_slice()),
-        _ => None,
-    })
-}
-fn buttons(page: &Page) -> impl Iterator<Item = &Button> {
-    groups(page).flatten()
 }
 fn cards(page: &Page) -> impl Iterator<Item = &Card> {
     page.blocks
@@ -1506,59 +1480,32 @@ fn dynamic_route(post: &PostControls, v: &Value) -> Action {
     go(post.dest.0, params)
 }
 
-fn post_link(post: &PostControls, v: &Value, links: &[PostLink], article: bool) -> Action {
+fn post_link(post: &PostControls, v: &Value, link: PostLink) -> Action {
     let video = &v["video"];
     let id = first(video, &["bvid", "id", "videoId"]);
-    let kind = s(&v["kind"]);
-    let ty = n(&v["commentType"]);
-    for link in links {
-        match link {
-            PostLink::Video if kind == "av" && video.is_object() => return clip(video).action,
-            PostLink::Dynamic if n(&v["id"]) > 0 => return dynamic_route(post, v),
-            PostLink::VideoComments if kind == "av" && matches!(ty, 0 | 1) && !id.is_empty() => {
-                return go(
-                    "detail",
-                    json!({
-                        "videoId": id, "tab": "comments", "watchSide": "comments",
-                        "watchMobile": "comments", "tile": video, "authorId": video["authorId"],
-                    }),
-                );
-            }
-            PostLink::TypedComments => {
-                let auto = (article || matches!(kind, "word" | "forward")) && n(&v["id"]) > 0;
-                let oid = fallback(s(&v["commentIdStr"]), if auto { s(&v["id"]) } else { "" });
-                let ty = if ty == 0 && auto {
-                    post.default_type
-                } else {
-                    ty
-                };
-                if !oid.is_empty() && ty > 0 {
-                    return go(
-                        "comments",
-                        json!({"oidStr":oid,"replyType":ty,"authorMid":v["authorMid"],"commentCount":v["commentCount"]}),
-                    );
-                }
-            }
-            PostLink::AidComments if n(&video["aid"]) > 0 => {
-                return go("comments", json!({"aid":video["aid"],"videoId":id}));
-            }
-            _ => {}
+    match link {
+        PostLink::Video if video.is_object() => clip(video).action,
+        PostLink::Dynamic if n(&v["id"]) > 0 => dynamic_route(post, v),
+        PostLink::VideoComments if !id.is_empty() => go(
+            "detail",
+            json!({
+                "videoId":id,"tab":"comments","watchSide":"comments",
+                "watchMobile":"comments","tile":video,"authorId":video["authorId"]
+            }),
+        ),
+        PostLink::TypedComments
+            if !s(&v["commentIdStr"]).is_empty() && n(&v["commentType"]) > 0 =>
+        {
+            go(
+                "comments",
+                json!({"oidStr":v["commentIdStr"],"replyType":n(&v["commentType"]),"authorMid":v["authorMid"],"commentCount":v["commentCount"]}),
+            )
         }
+        PostLink::AidComments if n(&video["aid"]) > 0 => {
+            go("comments", json!({"aid":video["aid"],"videoId":id}))
+        }
+        _ => Action::None,
     }
-    Action::None
-}
-
-fn comment_link(post: &PostControls, v: &Value, article: bool) -> Action {
-    post_link(
-        post,
-        v,
-        if article {
-            &post.article_comments
-        } else {
-            &post.comments
-        },
-        article,
-    )
 }
 
 struct Attachment {
@@ -1787,36 +1734,11 @@ impl Attachment {
     }
 }
 
-// The catalog may supply raw DTOs in extra alongside filtered blocks. The
-// action list is the authority for which posts and quoted authors may appear.
-fn posts<'a>(page: &'a Page, key: &str) -> Vec<(&'a Value, bool)> {
-    let mut visible = HashMap::new();
-    let mut quoted = false;
-    for block in &page.blocks {
-        match block {
-            Block::Row { title, .. } if title.starts_with("转发自 ") => quoted = true,
-            Block::Buttons(items) => {
-                for button in items {
-                    if let Action::Run("dynamic.like", data) = &button.action {
-                        visible.insert(s(&data["dynamicId"]), quoted);
-                        quoted = false;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+// Hidden entries have already been excluded by the owner.
+pub(crate) fn posts<'a>(page: &'a Page, key: &str) -> Vec<(&'a Value, bool)> {
     list(&page.extra[key])
         .iter()
-        .filter_map(|v| {
-            let orig = &v["orig"];
-            if page.blocks.is_empty() {
-                return Some((v, orig.is_object()));
-            }
-            visible
-                .get(s(&v["id"]))
-                .map(|&allow| (v, allow || orig["deleted"] == true))
-        })
+        .map(|v| (v, v["orig"].is_object()))
         .collect()
 }
 
@@ -2143,9 +2065,9 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
         );
     }
 }
-fn footer(ui: &mut Ui<'_>, plan: &Controls, v: &Value, a: Area, h: f32) {
+fn footer(ui: &mut Ui<'_>, plan: &Controls, v: &Value, link: PostLink, a: Area, h: f32) {
     let liked = v["liked"] == true;
-    let comments = comment_link(&plan.post, v, false);
+    let comments = post_link(&plan.post, v, link);
     let inactive = matches!(comments, Action::None);
     let mut left = 0.;
     let actions = [
@@ -2265,7 +2187,7 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
     let button = if touch(ui) { 44. } else { 34. };
     let Some(plan) = controls(ui) else { return 0. };
     let mut any_expanded = false;
-    for &(post, orig) in entries {
+    for (&(post, orig), binding) in entries.iter().zip(&page.posts) {
         let b = a.down(h);
         let inside = b.inset(pad_x, pad_y);
         let indent = if mobile { 0. } else { 49.1875 };
@@ -2277,11 +2199,18 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
         if ui.visible_band(b.y, card_h) {
             // Standard 20 dp solid card on B1 warm-grey background per UI guidelines.
             b.fill(ui, card_h, 20., ui.p.surface);
-            let card_open = post_link(&plan.post, post, &plan.post.card, false);
+            let card_open = post_link(&plan.post, post, binding.card);
             b.hit(ui, card_h, card_open);
             byline(ui, inside, post, false);
             Body::draw(ui, content, &body.parts);
-            footer(ui, &plan, post, content.down(fy), button);
+            footer(
+                ui,
+                &plan,
+                post,
+                binding.discussion,
+                content.down(fy),
+                button,
+            );
         }
         h += card_h + CARD_GAP;
     }
@@ -2486,17 +2415,9 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
     };
     let mut h = 0.;
     h += error_blocks(ui, page, a.down(h));
-    if !page.extra["dynamics"].is_array()
-        && page
-            .blocks
-            .iter()
-            .any(|b| matches!(b,Block::Row{title,..} if title=="关注动态加载失败"))
-    {
-        if let Some(b) =
-            buttons(page).find(|b| matches!(&b.action,Action::Go(r) if r.name==plan.login.dest.0))
-        {
-            h += ui.buttons(std::slice::from_ref(b), a.x, a.y + h, a.w);
-        }
+    if page.extra["loginPrompt"] == true {
+        let button = Button::new(&plan.login.label, plan.login());
+        h += ui.buttons(std::slice::from_ref(&button), a.x, a.y + h, a.w);
         return h;
     }
     let entries = posts(page, "dynamics");
@@ -2545,17 +2466,6 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
 fn is_self(ui: &Ui<'_>) -> bool {
     let mid = n(&ui.route.params["mid"]);
     mid != 0 && n(&ui.auth["user"]["id"]) == mid
-}
-fn row_actions(page: &Page) -> &[Button] {
-    page.blocks
-        .iter()
-        .find_map(|b| match b {
-            Block::Row {
-                buttons, action, ..
-            } if !matches!(action, Action::Refresh) => Some(buttons.as_slice()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 fn icon_button(
     ui: &mut Ui<'_>,
@@ -2627,7 +2537,13 @@ fn toggle(ui: &mut Ui<'_>, a: Area, key: &str, expanded: bool) {
         local(json!({"kind":key,"open":!expanded})),
     );
 }
-fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) -> f32 {
+fn profile(
+    ui: &mut Ui<'_>,
+    plan: &Controls,
+    moderation: Option<&Moderation>,
+    a: Area,
+    v: &Value,
+) -> f32 {
     let narrow = ui.w <= 680.;
     let small = ui.w <= MOBILE;
     let coarse = touch(ui);
@@ -2667,7 +2583,8 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
         }
         return h;
     }
-    let actions = row_actions(page);
+    let mid = n(&v["mid"]);
+    let moderation = moderation.filter(|_| mid != 0 && mid == n(&ui.route.params["mid"]));
     let mut button = plan.bind(ui, &plan.profile, v);
     // A reused profile must still belong to this route.
     if n(&v["mid"]) != n(&ui.route.params["mid"]) {
@@ -2676,7 +2593,7 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
     let active = button.as_ref().is_some_and(|b| b.style.active);
     let group = button.as_mut().and_then(|b| b.group.take());
     let own = button.is_none();
-    let unblock = actions.iter().find(|b| b.label == "取消屏蔽");
+
     let side = if small { 52. } else { 64. };
     let follow_w = if active { 102.375 } else { 88.375 };
     let group_w = if group.is_some() { 76.4 + 8. } else { 0. };
@@ -2757,7 +2674,7 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
     let info_h = (top + stat_h).max(side);
     let actions_h = if narrow { 44. } else { 38. };
     let main_h = info_h + if narrow && !own { gap + actions_h } else { 0. };
-    let blocked_h = if unblock.is_some() {
+    let blocked_h = if matches!(moderation, Some(Moderation::Unblock { .. })) {
         15.2 + 14.6 + if small { 76. } else { 36. }
     } else {
         0.
@@ -2766,8 +2683,16 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
     a.panel(ui, h, 16.);
     let av = b.at(0., 0., side);
     av.avatar(ui, first(v, &["avatarResourceId", "avatarUrl"]), "", 14.);
-    if let Some(block) = actions.iter().find(|b| b.label == "屏蔽") {
-        av.hit(ui, side, Action::Menu(vec![block.clone()]));
+    if let Some(Moderation::Block { label, confirm }) = moderation {
+        let action = Action::Run("blocklist.addUp", json!({"mid":mid,"name":v["name"]}));
+        av.hit(
+            ui,
+            side,
+            Action::Menu(vec![Button::new(
+                label,
+                Action::Confirm(confirm.clone(), Box::new(action)),
+            )]),
+        );
     }
     name.draw(ui, text);
     let sign_area = text.down(name.height + 4.796875);
@@ -2826,12 +2751,12 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
             );
         }
     }
-    if let Some(unblock) = unblock {
+    if let Some(Moderation::Unblock { label, message }) = moderation {
         let banner = b.down(main_h + 15.2);
         banner.fill(ui, 1., 0., p.line);
         banner.down(14.6).line(
             ui,
-            "已屏蔽此 UP 主（推荐与搜索中将隐藏其内容）",
+            message,
             if small { 20. } else { 36. },
             13.12,
             false,
@@ -2845,19 +2770,24 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
             )
             .action(
                 ui,
-                "取消屏蔽",
+                label,
                 if small { 44. } else { 36. },
                 false,
-                unblock.action.clone(),
+                Action::Run("blocklist.removeUp", json!({"mid":mid})),
             );
     }
     h
 }
-pub(crate) fn profile_header(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn profile_header(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    moderation: Option<&Moderation>,
+) -> f32 {
     let Some(plan) = controls(ui) else { return 0. };
     let mut h = 0.;
     let data = &page.extra["profile"];
-    let ph = profile(ui, &plan, page, a.down(h), data);
+    let ph = profile(ui, &plan, moderation, a.down(h), data);
     if ph > 0. {
         h += ph + 20.;
     }
@@ -3640,7 +3570,12 @@ pub(crate) fn collection_videos(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h + 16.
 }
 
-pub(crate) fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+pub(crate) fn areas(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    strip: &crate::bindings::view::AreaStrip,
+) -> f32 {
     let choices = list(&page.extra["areas"]);
     let h_parent = if touch(ui) { 44. } else { 34. };
     if choices.is_empty() {
@@ -3658,40 +3593,40 @@ pub(crate) fn areas(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         }
         return h_parent.max(40.) + 16.;
     }
-    let parent = n(&ui.route.params["parentAreaId"]);
-    let sub = n(&ui.route.params["areaId"]);
     let mut parents = vec![
         Button::new(
-            "全部",
+            &strip.label,
             filter(ui.route, json!({"parentAreaId":null,"areaId":null})),
         )
-        .active(parent == 0),
+        .active(strip.all_parents),
     ];
-    for v in choices {
+    for (index, v) in choices.iter().enumerate() {
         if n(&v["id"]) > 0 && !s(&v["name"]).is_empty() {
             parents.push(
                 Button::new(
                     s(&v["name"]),
                     filter(ui.route, json!({"parentAreaId":v["id"],"areaId":null})),
                 )
-                .active(n(&v["id"]) == parent),
+                .active(index as isize == strip.parent),
             );
         }
     }
     let mut h = pill_strip_buttons(ui, a, "live.areas", h_parent, 13., &parents);
-    if parent > 0
-        && let Some(v) = choices.iter().find(|v| n(&v["id"]) == parent)
+    if strip.children
+        && let Some(v) = choices.get(strip.parent as usize)
     {
-        let mut children =
-            vec![Button::new("全部", filter(ui.route, json!({"areaId":null}))).active(sub == 0)];
-        for child in list(&v["subAreas"]) {
+        let mut children = vec![
+            Button::new(&strip.label, filter(ui.route, json!({"areaId":null})))
+                .active(strip.all_children),
+        ];
+        for (index, child) in list(&v["subAreas"]).iter().enumerate() {
             if n(&child["id"]) > 0 && !s(&child["name"]).is_empty() {
                 children.push(
                     Button::new(
                         s(&child["name"]),
                         filter(ui.route, json!({"areaId":child["id"]})),
                     )
-                    .active(n(&child["id"]) == sub),
+                    .active(index as isize == strip.child),
                 );
             }
         }
@@ -4783,14 +4718,28 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
         let videos=page.blocks.iter().map(|block|match block{Block::Grid(v)=>v.len(),_=>0}).sum::<usize>();
         json!({
             "owner":is_self(ui),"keyword":!s(&ui.route.params["keyword"]).is_empty(),
-            "denied":page.extra["privacyHidden"]==true,
+            "denied":page.extra["privacyHidden"]==true,"blocked":page.extra["profileBlocked"],
             "profileError":page.extra["profileError"].is_string(),"feedError":page.extra["feedError"].is_string(),
             "videos":videos,"folders":list(&page.extra["items"]).len(),
             "total":n(&page.extra["total"]).max(videos as u64).to_string()
         })
     });
-    json!({"profile":profile,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
-   "prompt":ui.route.name=="following"&&buttons(page).any(|b|matches!(&b.action,Action::Go(r) if r.name=="login")),
+    let areas = page.extra["areas"].as_array().map(|choices| {
+        use crate::catalog::social_id;
+        let parent=social_id(&ui.route.params["parentAreaId"]);
+        let parents=choices.iter().map(|v|social_id(&v["id"])).collect::<Vec<_>>();
+        let selected=parents.iter().position(|id|id==&parent && !id.is_empty());
+        let children=selected.map(|i|list(&choices[i]["subAreas"]).iter().map(|v|social_id(&v["id"])).collect::<Vec<_>>()).unwrap_or_default();
+        json!({"parent":parent,"area":social_id(&ui.route.params["areaId"]),"parents":parents,"children":children})
+    });
+    let membership = page.extra["groups"].as_array().map(|groups|{
+        let signed=|v:&Value|v.as_i64().map(|id|id.to_string()).unwrap_or_default();
+        json!({"mid":crate::catalog::social_id(&page.extra["mid"]),"tag":signed(&ui.route.params["tagId"]),
+            "tags":groups.iter().map(|tag|signed(&tag["tagId"])).collect::<Vec<_>>(),
+            "stored":list(&page.extra["tagIds"]).iter().map(signed).collect::<Vec<_>>()})
+    });
+    json!({"profile":profile,"membership":membership,"areas":areas,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
+   "prompt":page.extra["loginPrompt"]==true,
    "hasRoom":room.is_object(),"online":n(&room["liveStatus"])==1,
    "controls":ui.route.params["playerUi"]["danmakuEnabled"].is_boolean(),
    "title":matches!(ui.route.name,"dynamic"|"article")&&!s(&article_info(page,ui.route)["title"]).is_empty(),
@@ -5172,14 +5121,6 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     viewport
 }
 
-fn read_tag_ids(value: &Value) -> BTreeSet<i64> {
-    list(value)
-        .iter()
-        .filter_map(Value::as_i64)
-        .filter(|&id| id != 0)
-        .collect()
-}
-
 fn groups_create_action() -> Action {
     input(
         "分组名称（1 至 16 个字）",
@@ -5201,6 +5142,7 @@ pub(crate) fn group_list(
     a: Area,
     mode: GroupMode,
     width: f32,
+    editor: &crate::bindings::view::GroupEditor,
 ) -> f32 {
     let Some(plan) = controls(ui) else { return 0. };
     let p = ui.p;
@@ -5253,12 +5195,9 @@ pub(crate) fn group_list(
             }
             return h + empty(ui, a.down(h), "暂无可用分组");
         }
-        let stored = read_tag_ids(&page.extra["tagIds"]);
-        let selected = if params["selectedTagIds"].is_array() {
-            read_tag_ids(&params["selectedTagIds"])
-        } else {
-            stored.clone()
-        };
+        if mid == 0 || mid != n(&page.extra["mid"]) {
+            return h;
+        }
         let row_h = if coarse { 56. } else { 52. };
         let card_h = 1. + tags.len() as f32 * (row_h + 1.);
         let card = a.down(h);
@@ -5271,16 +5210,10 @@ pub(crate) fn group_list(
             if i > 0 {
                 card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
             }
-            let mut toggled = selected.clone();
-            let active = if id == 0 {
-                toggled.clear();
-                selected.is_empty()
-            } else if toggled.remove(&id) {
-                true
-            } else {
-                toggled.insert(id);
-                false
+            let Some(entry) = editor.rows.get(i).filter(|r| r.id == id.to_string()) else {
+                continue;
             };
+            let active = entry.active;
             let row = card.inset(18., top);
             let title = s(&tag["name"]);
             let meta = format!("{} 人", count(&tag["count"], true));
@@ -5300,7 +5233,7 @@ pub(crate) fn group_list(
             card.down(top).hit(
                 ui,
                 row_h,
-                local(json!({"kind":"tagSelection","ids":toggled})),
+                local(json!({"kind":"tagSelection","id":entry.id})),
             );
         }
         h += card_h + 16.;
@@ -5308,11 +5241,14 @@ pub(crate) fn group_list(
         a.at(0., h, create_w)
             .action(ui, "新建分组", bh, false, groups_create_action());
         let mut cursor = create_w + 10.;
-        if selected != stored {
-            let ids = if selected.is_empty() {
-                json!([0])
-            } else {
-                json!(selected)
+        if let Some(values) = &editor.save {
+            let Ok(ids) = values
+                .iter()
+                .map(|v| v.parse::<i64>())
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                ui.scene.error = Some(anyhow::anyhow!("关注分组编号无效"));
+                return h;
             };
             let save_w = 88.;
             a.at(cursor, h, save_w).action(
@@ -5328,7 +5264,7 @@ pub(crate) fn group_list(
                 "取消",
                 bh,
                 false,
-                local(json!({"kind":"tagSelection","ids":null})),
+                local(json!({"kind":"tagSelection","id":null})),
             );
         } else {
             a.at(cursor, h, 84.)
@@ -5528,7 +5464,10 @@ pub(crate) fn group_list(
         } else {
             format!("{} 人 · {tip}", count(&tag["count"], true))
         };
-        let custom = id > 0;
+        let custom = editor
+            .rows
+            .get(i)
+            .is_some_and(|row| row.id == id.to_string() && row.editable);
         let rename_w =
             (inline_width(ui, "重命名", 12., false) + 22.).max(if coarse { 58. } else { 54. });
         let delete_w =
@@ -5854,7 +5793,11 @@ mod tests {
         };
         let plan = crate::script::Script::new().unwrap().program()
             .social_controls::<Controls>(&json!({"tab":"","mode":"","order":"","signedIn":true,"pending":false,"authKnown":true,"owner":false,"collection":false})).unwrap();
-        let action = comment_link(&plan.post, &article_info(&page, &route), true);
+        let action = post_link(
+            &plan.post,
+            &article_info(&page, &route),
+            PostLink::TypedComments,
+        );
         assert_eq!(
             action,
             go(
@@ -5863,7 +5806,7 @@ mod tests {
             )
         );
         let video = json!({"kind":"av","commentType":1,"video":{"bvid":"BV1a","authorId":"398"}});
-        let action = comment_link(&plan.post, &video, false);
+        let action = post_link(&plan.post, &video, PostLink::VideoComments);
         assert_eq!(
             action,
             go(
@@ -5880,35 +5823,5 @@ mod tests {
         );
         assert!(!is_drawer(&route));
         assert!(!is_drawer(&Route::new("comments", json!({"oidStr":"1"}))));
-    }
-
-    #[test]
-    fn visible_posts_and_reposts_follow_the_catalog_blocklist() {
-        let like = |id: &str| {
-            Block::Buttons(vec![Button::new(
-                "点赞",
-                Action::Run("dynamic.like", json!({"dynamicId":id})),
-            )])
-        };
-        let page = Page {
-            blocks: vec![
-                like("1"),
-                Block::Row {
-                    title: "转发自 UP".into(),
-                    meta: String::new(),
-                    image: String::new(),
-                    action: Action::None,
-                    buttons: vec![],
-                },
-                like("3"),
-            ],
-            extra: json!({"dynamics":[{"id":"1","orig":{"id":"4"}},{"id":"2"},{"id":"3","orig":{"id":"5"}}]}),
-            ..Default::default()
-        };
-        let visible: Vec<_> = posts(&page, "dynamics")
-            .into_iter()
-            .map(|(v, show_quote)| (s(&v["id"]), show_quote))
-            .collect();
-        assert_eq!(visible, vec![("1", false), ("3", true)]);
     }
 }

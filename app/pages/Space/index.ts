@@ -45,6 +45,18 @@ function Profile(tree: WidgetTree) {
       ),
   });
 }
+function profileHeader(facts: Facts): Row {
+  const kind = 'profileHeader';
+  if (facts.owner || typeof facts.blocked !== 'boolean') return { kind };
+  const moderation = facts.blocked
+    ? {
+        kind: 'unblock' as const,
+        label: '取消屏蔽',
+        message: '已屏蔽此 UP 主（推荐与搜索中将隐藏其内容）',
+      }
+    : { kind: 'block' as const, label: '屏蔽', confirm: '屏蔽此 UP 主的视频、动态与评论？' };
+  return { kind, moderation };
+}
 function privacy(tab: Tab): Row {
   const hint = '受对方空间隐私设置保护';
   if (tab === 'favorites')
@@ -130,7 +142,7 @@ export function Space({ params }: PageInput, page: Snapshot) {
     folders: 0,
     total: '',
   };
-  const rows: Row[] = [{ kind: 'profileHeader' }];
+  const rows: Row[] = [profileHeader(facts)];
   if (facts.profileError)
     rows.push({
       kind: 'profileNotice',

@@ -28,6 +28,9 @@ export class PageScopes {
   private next: Route | undefined;
   private retained = new Map<number, Screen>();
   constructor(private readonly tray?: ReturnType<typeof createMediaTray>) {}
+  binding() {
+    return this.present?.controls?.binding;
+  }
   presentation() {
     return this.present?.controls?.presentation?.();
   }

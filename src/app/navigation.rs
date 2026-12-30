@@ -149,11 +149,14 @@ fn append_page(page: &mut Page, mut more: Page) {
     if previous != more.next {
         page.next = more.next.take()
     }
+    page.posts.append(&mut more.posts);
     for key in ["items", "dynamics"] {
-        if let Some(items) = more.extra[key].as_array()
-            && let Some(old) = page.extra[key].as_array_mut()
-        {
-            old.extend(items.iter().cloned())
+        if let Some(items) = more.extra.get_mut(key).and_then(Value::as_array_mut) {
+            if let Some(old) = page.extra[key].as_array_mut() {
+                old.append(items);
+            } else if page.extra[key].is_null() {
+                page.extra[key] = Value::Array(std::mem::take(items));
+            }
         }
     }
     if let Some(mut comments) = more.extra.get_mut("comments").map(Value::take) {
@@ -192,7 +195,6 @@ fn append_page(page: &mut Page, mut more: Page) {
     }
     for b in more.blocks {
         if matches!(&b, Block::Row { .. })
-            || matches!(&b,Block::Buttons(v) if v.iter().any(|b|matches!(b.action,Action::Run("dynamic.like",_))))
             || !merged && matches!(b, Block::Grid(_) | Block::Text(_) | Block::Hero(_))
         {
             page.blocks.push(b)
@@ -436,11 +438,11 @@ impl App {
                     }
                     self.receive(engine, Event::Loaded(id, page, false));
                 }
-                catalog::DetailEvent::Panel(Ok(panel)) => {
-                    catalog::DetailEvent::merge_panel(self.screen.edit(), panel);
-                    self.invalidate();
+                catalog::DetailEvent::Panel(panel) => {
+                    if catalog::DetailEvent::merge_panel(self.screen.edit(), panel) {
+                        self.invalidate();
+                    }
                 }
-                catalog::DetailEvent::Panel(Err(error)) => self.notify(error),
             },
             Event::Loaded(id, result, append) if id == self.generation => {
                 let plan = match self.delivery(id, &result, append) {
@@ -1350,7 +1352,15 @@ impl App {
         self.reset_input(engine);
         self.invalidate();
         if self.screen.stale {
-            self.load(!self.screen.page.blocks.is_empty())
+            self.load(
+                !self.screen.page.blocks.is_empty()
+                    || self.screen.page.extra["comments"].is_object()
+                    || self.screen.page.extra["groups"].is_array()
+                    || self.screen.page.extra["items"].is_array()
+                    || self.screen.page.extra["profile"].is_object()
+                    || self.screen.page.extra["feedLoaded"] == true
+                    || self.screen.page.extra["article"].is_object(),
+            )
         } else {
             self.refresh = self.screen.page.refresh_ms.map(|_| crate::motion::now());
             if self.screen.route.name == "detail" && self.screen.page.extra["supplemented"] != true
@@ -2159,59 +2169,6 @@ fn bump_u64(v: &mut Value, up: bool) {
     });
 }
 
-fn patch_follow_buttons(buttons: &mut [Button], mid: &str, following: bool) -> bool {
-    let mut changed = false;
-    for btn in buttons.iter_mut() {
-        let is_match = match &btn.action {
-            Action::Run("video.interact", v)
-                if matches!(s(&v["action"]), "follow" | "unfollow") =>
-            {
-                let target = v["targetMid"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| s(&v["targetMid"]).to_owned());
-                target.is_empty() || target == mid
-            }
-            Action::Confirm(_, inner) => match inner.as_ref() {
-                Action::Run("video.interact", v)
-                    if matches!(s(&v["action"]), "follow" | "unfollow") =>
-                {
-                    let target = v["targetMid"]
-                        .as_u64()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| s(&v["targetMid"]).to_owned());
-                    target.is_empty() || target == mid
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        if !is_match {
-            continue;
-        }
-        let target_val = mid
-            .parse::<u64>()
-            .map(|n| json!(n))
-            .unwrap_or_else(|_| json!(mid));
-        let next_run = Action::Run(
-            "video.interact",
-            json!({
-                "targetMid": target_val,
-                "action": if following { "unfollow" } else { "follow" }
-            }),
-        );
-        btn.active = following;
-        btn.label = if following { "已关注" } else { "关注" }.into();
-        btn.action = if following {
-            Action::Confirm("确定取消关注这位 UP 主？".into(), Box::new(next_run))
-        } else {
-            next_run
-        };
-        changed = true;
-    }
-    changed
-}
-
 fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
     let mut changed = false;
     let matches_mid = |v: &Value| v.as_u64().is_some_and(|n| n.to_string() == mid) || s(v) == mid;
@@ -2243,17 +2200,14 @@ fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
     }
     if let Some(items) = page.extra["items"].as_array_mut() {
         for item in items.iter_mut() {
-            if matches_mid(&item["mid"]) && item["following"].is_boolean() {
-                if item["following"] != json!(following) {
-                    item["following"] = json!(following);
-                    changed = true;
+            if matches_mid(&item["mid"]) {
+                for field in ["isFollowing", "following"] {
+                    if item[field].is_boolean() && item[field] != following {
+                        item[field] = following.into();
+                        changed = true;
+                    }
                 }
             }
-        }
-    }
-    for block in &mut page.blocks {
-        if let Block::Row { buttons, .. } = block {
-            changed |= patch_follow_buttons(buttons, mid, following);
         }
     }
     changed
@@ -2542,26 +2496,14 @@ fn patch_blocklist_remove(
 ) -> bool {
     if route_name == "space" && method == "blocklist.removeUp" {
         let mid = num(&payload["mid"]);
-        let mut changed = false;
-        for block in &mut page.blocks {
-            if let Block::Row { buttons, .. } = block {
-                for btn in buttons.iter_mut() {
-                    if btn.label == "取消屏蔽" {
-                        let name = s(&page.extra["profile"]["name"]).to_owned();
-                        btn.label = "屏蔽".into();
-                        btn.action = Action::Confirm(
-                            "屏蔽此 UP 主的视频、动态与评论？".into(),
-                            Box::new(Action::Run(
-                                "blocklist.addUp",
-                                json!({"mid": mid, "name": name}),
-                            )),
-                        );
-                        changed = true;
-                    }
-                }
-            }
+        if mid == 0
+            || mid != num(&page.extra["profile"]["mid"])
+            || page.extra["profileBlocked"] != true
+        {
+            return false;
         }
-        return changed;
+        page.extra["profileBlocked"] = false.into();
+        return true;
     }
     if route_name == "settings" && page.extra["blocklist"].is_object() {
         if method == "blocklist.removeKeyword" {
@@ -2659,4 +2601,21 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
     if touched_relation {
         page.extra["_relationDirty"] = json!(true);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn moderation_receipt_cannot_clear_another_profiles_banner() {
+    let mut page = Page {
+        extra: json!({"profile":{"mid":"9007199254740993"},"profileBlocked":true}),
+        ..Default::default()
+    };
+    let update = |page: &mut Page, mid: &str| {
+        patch_blocklist_remove(page, "space", "blocklist.removeUp", &json!({"mid":mid}))
+    };
+    assert!(!update(&mut page, "9007199254740992"));
+    assert_eq!(page.extra["profileBlocked"], true);
+    assert!(update(&mut page, "9007199254740993"));
+    assert_eq!(page.extra["profileBlocked"], false);
+    assert!(!update(&mut page, "9007199254740993"));
 }

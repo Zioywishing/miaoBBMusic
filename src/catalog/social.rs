@@ -51,7 +51,6 @@ pub(super) fn select(data: &mut [Value], indices: Vec<usize>) -> Result<Vec<Valu
 pub(super) struct Feed {
     mode: String,
     source: String,
-    tabs: Vec<(String, String)>,
 }
 
 pub(super) fn feed_plan(program: &Program, route: &Route) -> Result<Feed> {
@@ -71,9 +70,7 @@ struct Post {
     index: usize,
     visible: bool,
     origin: Origin,
-    comments: CommentLink,
-    like: bool,
-    article: bool,
+    binding: crate::bindings::view::PostBinding,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,14 +79,6 @@ enum Origin {
     Show,
     Hide,
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum CommentLink {
-    Typed,
-    Video,
-    None,
-}
-
 fn typed(item: &Value) -> bool {
     !s(&item["commentIdStr"]).is_empty() && num(&item["commentType"]) != 0
 }
@@ -104,17 +93,12 @@ fn post_rows(list: &Value, blocked: &Blocklist) -> Vec<Value> {
             "deleted":yes(&origin["deleted"]),
             "origin":origin.is_object()&&!blocked.hides(&origin["authorMid"],s(&origin["text"])),
             "typed":typed(item),"aid":num(&item["video"]["aid"])>0,
+            "dynamic":num(&item["id"])>0,
+            "videoId":(["bvid","id","videoId"].iter().any(|k|!s(&item["video"][k]).is_empty())),
+            "videoComments":matches!(num(&item["commentType"]),0|1),
             "article":yes(&item["hasFullArticle"]),"liked":yes(&item["liked"]),
         })
     }).collect()
-}
-
-fn planned_tabs(route: &Route, key: &str, entries: &[(String, String)]) -> Block {
-    let options = entries
-        .iter()
-        .map(|(id, label)| (id.as_str(), label.as_str()))
-        .collect::<Vec<_>>();
-    tabs(route, key, &options)
 }
 
 pub(super) async fn following(
@@ -131,17 +115,13 @@ pub(super) async fn following(
         Blocklist::read(host)
     );
     let blocked = blocked?;
-    out.blocks.push(planned_tabs(route, "feedType", &plan.tabs));
     let mut offsets = HashSet::from([s(&p["offset"]).to_owned()]);
     let mut attempt = 1;
     loop {
         let mut data = match feed {
             Err(error) => {
                 unavailable(&mut out, "关注动态", error);
-                out.blocks.push(Block::Buttons(vec![Button::new(
-                    "登录 B 站",
-                    Action::Go(Route::root("login")),
-                )]));
+                out.extra["loginPrompt"] = true.into();
                 break;
             }
             Ok(data) => data,
@@ -177,148 +157,69 @@ fn next_offset(out: &mut Page, route: &Route, data: &Value) {
         route.name,
         merge(&route.params, json!({"offset":s(&data["offset"])})),
     );
-    out.next = Some(target.clone());
-    out.blocks.push(Block::Buttons(vec![Button::new(
-        "更早的动态",
-        Action::Go(target),
-    )]));
+    out.next = Some(target);
 }
 
 fn dynamics(out: &mut Page, list: &mut Value, key: &str, posts: Vec<Post>) -> Result<()> {
     let rows = list.as_array_mut().ok_or("无效的动态列表")?;
     let mut selected = Vec::with_capacity(posts.len());
-    let mut shown = 0;
     for post in posts {
-        let item = rows.get_mut(post.index).ok_or("动态索引无效")?;
-        if post.visible {
-            shown += 1;
-            out.blocks.push(author(item));
-            dynamic_body(out, item, post.article);
-            let origin = &item["orig"];
-            match post.origin {
-                Origin::Deleted => out.blocks.push(Block::Text(
-                    s(&origin["deletedReason"]).if_empty("原动态已删除").into(),
-                )),
-                Origin::Show => {
-                    out.blocks.push(Block::Row {
-                        title: format!("转发自 {}", s(&origin["authorName"])),
-                        meta: String::new(),
-                        image: String::new(),
-                        action: space_action(&origin["authorMid"]),
-                        buttons: vec![],
-                    });
-                    dynamic_body(out, origin, yes(&origin["hasFullArticle"]));
-                }
-                Origin::Hide => {}
-            }
-            let mut buttons = vec![
-                Button::new(
-                    format!(
-                        "{} {}",
-                        if post.like { "点赞" } else { "已赞" },
-                        count(&item["likeCount"])
-                    ),
-                    Action::Run(
-                        "dynamic.like",
-                        json!({"dynamicId":item["id"],"like":post.like}),
-                    ),
-                )
-                .active(!post.like),
-            ];
-            if let Some(button) = comments_button(item, post.comments) {
-                buttons.push(button);
-            }
-            out.blocks.push(Block::Buttons(buttons));
+        let mut item = rows
+            .get_mut(post.index)
+            .filter(|v| v.is_object())
+            .ok_or("动态索引无效")?
+            .take();
+        if !post.visible {
+            continue;
         }
-        selected.push(item.take());
+        match post.origin {
+            Origin::Hide => {
+                item.as_object_mut().unwrap().remove("orig");
+            }
+            Origin::Deleted => {
+                let reason = item["orig"]["deletedReason"].take();
+                item["orig"] = json!({"deleted":true,"deletedReason":reason});
+            }
+            Origin::Show => {}
+        }
+        out.posts.push(post.binding);
+        selected.push(item);
     }
     out.extra[key] = Value::Array(selected);
-    if shown == 0 {
-        out.blocks.push(Block::Empty("暂无可显示的动态".into()));
-    }
     Ok(())
 }
 
-fn author(item: &Value) -> Block {
-    Block::Row {
-        title: s(&item["authorName"]).if_empty("动态").to_owned(),
-        meta: s(&item["pubTimeLabel"]).to_owned(),
-        image: s(&item["authorAvatarUrl"]).to_owned(),
-        action: space_action(&item["authorMid"]),
-        buttons: vec![],
-    }
-}
-
-fn comments_button(item: &Value, link: CommentLink) -> Option<Button> {
-    let params = match link {
-        CommentLink::Typed => {
-            json!({"oidStr":s(&item["commentIdStr"]),"replyType":num(&item["commentType"])})
-        }
-        CommentLink::Video => json!({"aid":item["video"]["aid"]}),
-        CommentLink::None => return None,
+#[cfg(test)]
+#[test]
+fn visible_posts_and_reposts_follow_the_catalog_blocklist() {
+    let program = crate::script::Script::new().unwrap().program();
+    let blocked = Blocklist {
+        creators: HashSet::from([4, 2]),
+        keywords: vec![],
     };
-    Some(Button::new(
-        format!("评论 {}", count(&item["commentCount"])),
-        go("comments", params),
-    ))
-}
-
-fn dynamic_body(out: &mut Page, item: &Value, article: bool) {
-    if !s(&item["title"]).is_empty() {
-        out.blocks.push(Block::Section(s(&item["title"]).into()));
-    }
-    if !s(&item["text"]).is_empty() {
-        out.blocks.push(Block::Text(s(&item["text"]).into()));
-    }
-    let mut media = Vec::new();
-    if item["video"].is_object() {
-        media.push(clip_card(&item["video"]));
-    }
-    if item["live"].is_object() {
-        media.push(browse::room_card(&item["live"]));
-    }
-    let pgc = &item["pgc"];
-    if pgc.is_object() {
-        let id = if num(&pgc["epId"]) > 0 {
-            format!("ep{}", num(&pgc["epId"]))
-        } else {
-            format!("ss{}", num(&pgc["seasonId"]))
-        };
-        media.push(Card {
-            title: s(&pgc["title"]).to_owned(),
-            meta: join(&[s(&pgc["badge"]), s(&pgc["playText"])]),
-            cover: s(&pgc["coverUrl"]).into(),
-            badge: s(&pgc["durationText"]).into(),
-            action: go("detail", json!({"videoId":id})),
-        });
-    }
-    for image in items(&item["images"]) {
-        media.push(picture(s(&image["url"]), s(&image["caption"])));
-    }
-    if !media.is_empty() {
-        out.blocks.push(Block::Grid(media));
-    }
-    if article {
-        out.blocks.push(Block::Buttons(vec![Button::new(
-            "阅读全文",
-            go("dynamic", json!({"dynamicId":item["id"]})),
-        )]));
-    }
-}
-
-pub(super) fn picture(url: &str, caption: &str) -> Card {
-    Card {
-        title: caption.to_owned(),
-        meta: String::new(),
-        cover: url.to_owned(),
-        badge: String::new(),
-        action: go("image", json!({"url":url,"caption":caption})),
-    }
+    let mut list = json!([{"id":"1","orig":{"id":"4","authorMid":"4"}},{"id":"2","authorMid":"2"},{"id":"3","orig":{"id":"5","authorMid":"5"}}]);
+    let plan: Posts = program
+        .social(
+            &json!({"type":"posts","mode":"all","rows":post_rows(&list,&blocked),
+        "attempt":1,"rich":true,"more":false,"fresh":false}),
+        )
+        .unwrap();
+    let mut page = page("关注动态");
+    dynamics(&mut page, &mut list, "dynamics", plan.selected).unwrap();
+    assert_eq!(
+        page.extra["dynamics"],
+        json!([{"id":"1"},{"id":"3","orig":{"id":"5","authorMid":"5"}}])
+    );
+    page.blocks.push(Block::Text("转发自 无关内容".into()));
+    let visible: Vec<_> = crate::social_ui::posts(&page, "dynamics")
+        .into_iter()
+        .map(|(v, show_quote)| (s(&v["id"]), show_quote))
+        .collect();
+    assert_eq!(visible, vec![("1", false), ("3", true)]);
 }
 
 #[derive(Deserialize)]
 struct Article {
-    comments: CommentLink,
     blocks: Vec<String>,
 }
 
@@ -327,56 +228,29 @@ pub(super) async fn article(host: &Host, route: &Route, owner: &impl CatalogOwne
         call(host, "dynamic.detail", route.params.clone()),
         call(host, "app.getCoreSnapshot", json!({})),
     );
-    let data = data?;
-    let core = core.unwrap_or_default();
+    let mut data = data?;
+    let mut core = core.unwrap_or_default();
     let mut out = page(s(&data["title"]).if_empty("动态详情"));
-    out.extra = json!({
-        "article": data,
-        "auth": core["auth"],
-        "settings": core["settings"],
-        "supplemented": false,
-    });
-    let data = &out.extra["article"];
-    out.blocks.push(author(data));
     let blocks = items(&data["blocks"]);
     let plan: Article = owner
         .decide(
-            json!({"type":"article","typed":typed(data),"aid":num(&data["video"]["aid"])>0,
+            json!({"type":"article","typed":typed(&data),"aid":num(&data["video"]["aid"])>0,
         "blocks":blocks.iter().map(|v|token(&v["kind"])).collect::<Vec<_>>()}),
         )
         .await?;
     if plan.blocks.len() != blocks.len() {
         return Err("动态正文不完整".into());
     }
-    for (block, kind) in blocks.iter().zip(plan.blocks) {
-        let text = s(&block["text"]);
-        match kind.as_str() {
-            "heading" => out.blocks.push(Block::Section(text.into())),
-            "quote" => out.blocks.push(Block::Text(format!("「{text}」"))),
-            "code" => out.blocks.push(Block::Text(s(&block["content"]).into())),
-            "list" => {
-                let ordered = yes(&block["ordered"]);
-                for (i, entry) in items(&block["items"]).iter().enumerate() {
-                    let marker = if ordered {
-                        format!("{}.", i + 1)
-                    } else {
-                        "•".into()
-                    };
-                    out.blocks
-                        .push(Block::Text(format!("{marker}  {}", s(entry))));
-                }
-            }
-            "image" => out
-                .blocks
-                .push(Block::Hero(picture(s(&block["url"]), s(&block["caption"])))),
-            "divider" => {}
-            _ if !text.is_empty() => out.blocks.push(Block::Text(text.into())),
-            _ => {}
+    if let Some(blocks) = data["blocks"].as_array_mut() {
+        for (block, kind) in blocks.iter_mut().zip(plan.blocks) {
+            let fields = block.as_object_mut().ok_or("动态正文格式无效")?;
+            fields.insert("kind".into(), Value::String(kind));
         }
     }
-    if let Some(comments) = comments_button(data, plan.comments) {
-        out.blocks.push(Block::Buttons(vec![comments]));
-    }
+    out.extra["article"] = data;
+    out.extra["auth"] = core["auth"].take();
+    out.extra["settings"] = core["settings"].take();
+    out.extra["supplemented"] = false.into();
     Ok(out)
 }
 
@@ -438,10 +312,7 @@ pub fn apply_dynamic_supplement(page: &mut Page, extra: Value) {
 #[derive(Deserialize)]
 pub(super) struct Space {
     tab: String,
-    tabs: Vec<(String, String)>,
-    orders: Vec<(String, String)>,
     profile: Profile,
-    search: Option<String>,
 }
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -453,11 +324,8 @@ enum Profile {
 #[derive(Deserialize)]
 struct SpaceResult {
     actions: bool,
-    assign: bool,
     unblock: bool,
-    manage: bool,
     content: String,
-    limited: bool,
     pager: bool,
     next: bool,
 }
@@ -539,79 +407,13 @@ pub(super) async fn space(
     let mut out = page("个人空间");
     match profile {
         Ok(user) if user.is_object() => {
-            out.extra["profile"] = user.clone();
-            let mut actions = Vec::new();
-            if view.actions {
-                actions.push(follow_button(&user["mid"], yes(&user["following"])));
-                if view.assign {
-                    actions.push(groups::assign_button(&user));
-                }
-                if view.unblock {
-                    actions.push(Button::new(
-                        "取消屏蔽",
-                        Action::Run("blocklist.removeUp", json!({"mid":mid})),
-                    ));
-                } else {
-                    actions.push(Button::new(
-                        "屏蔽",
-                        confirm(
-                            "屏蔽此 UP 主的视频、动态与评论？",
-                            Action::Run("blocklist.addUp", json!({"mid":mid,"name":user["name"]})),
-                        ),
-                    ));
-                }
+            if view.actions && num(&user["mid"]) == mid {
+                out.extra["profileBlocked"] = view.unblock.into();
             }
-            out.blocks.push(Block::Row {
-                title: s(&user["name"]).to_owned(),
-                meta: format!(
-                    "{} 粉丝  ·  {} 关注  ·  {} 获赞  ·  {} 投稿",
-                    count(&user["fans"]),
-                    count(&user["followingCount"]),
-                    count(&user["likeNum"]),
-                    count(&user["archiveCount"])
-                ),
-                image: s(&user["avatarResourceId"]).into(),
-                action: Action::None,
-                buttons: actions,
-            });
-            if !s(&user["sign"]).is_empty() {
-                out.blocks.push(Block::Text(s(&user["sign"]).into()));
-            }
+            out.extra["profile"] = user;
         }
         Ok(_) => {}
         Err(error) => out.extra["profileError"] = Value::String(error),
-    }
-    out.blocks.push(Block::Buttons(
-        plan.tabs
-            .iter()
-            .map(|(kind, label)| {
-                Button::new(
-                    label,
-                    Action::Replace(Route::new("space", json!({"mid":mid,"tab":kind}))),
-                )
-                .active(kind == tab)
-            })
-            .collect(),
-    ));
-    if !plan.orders.is_empty() {
-        out.blocks.push(planned_tabs(route, "order", &plan.orders));
-    }
-    if let Some(label) = plan.search.as_deref() {
-        let keyword = s(&p["keyword"]);
-        let mut search = vec![Button::new(
-            label,
-            input(label, keyword, filter(route, json!({"keyword":"$input"}))),
-        )];
-        if view.manage {
-            search.push(Button::new("管理分组", Action::Go(Route::root("groups"))));
-        }
-        if !keyword.is_empty() {
-            search.push(Button::new(
-                format!("清除「{keyword}」"),
-                filter(route, json!({"keyword":null})),
-            ));
-        }
-        out.blocks.push(Block::Buttons(search));
     }
     let mut data = match data {
         Err(error) => {
@@ -623,56 +425,15 @@ pub(super) async fn space(
     for key in ["privacyHidden", "limitedByPrivacy", "total"] {
         out.extra[key] = data[key].clone();
     }
-    if view.content == "hidden" {
-        out.blocks
-            .push(Block::Empty("这位用户没有公开此列表".into()));
-        return Ok(out);
-    }
-    let list = items(&data["items"]);
     match view.content.as_str() {
-        "empty" => out.blocks.push(Block::Empty("此列表暂无内容".into())),
+        "hidden" => return Ok(out),
+        "empty" | "users" | "collections" | "favorites" => {}
         "posts" => {
             let posts: Posts = owner
                 .decide(json!({"type":"posts","mode":"all","attempt":1,"rich":true,
                 "rows":post_rows(&data["items"],&blocked),"fresh":false,"more":false}))
                 .await?;
             dynamics(&mut out, &mut data["items"], "items", posts.selected)?;
-        }
-        "users" => {
-            for user in list {
-                out.blocks.push(browse::user_row(user));
-            }
-        }
-        "collections" | "favorites" => {
-            for folder in list {
-                let (count_key, target) = if view.content == "collections" {
-                    (
-                        "total",
-                        go(
-                            "collection",
-                            json!({"id":folder["id"],"kind":folder["kind"],"mid":mid}),
-                        ),
-                    )
-                } else {
-                    (
-                        "mediaCount",
-                        go(
-                            "favorites",
-                            json!({"tab":"cloud","folderId":folder["id"],"readOnly":true}),
-                        ),
-                    )
-                };
-                out.blocks.push(Block::Row {
-                    title: s(&folder["title"]).into(),
-                    meta: join(&[
-                        &format!("{} 个视频", count(&folder[count_key])),
-                        s(&folder["description"]).if_empty(s(&folder["intro"])),
-                    ]),
-                    image: s(&folder["coverResourceId"]).into(),
-                    action: target,
-                    buttons: vec![],
-                });
-            }
         }
         "videos" => blocked.clips(&mut out, &data),
         _ => return Err("空间内容类型无效".into()),
@@ -682,10 +443,6 @@ pub(super) async fn space(
     }
     if view.next {
         next_offset(&mut out, route, &data);
-    }
-    if view.limited {
-        out.blocks
-            .push(Block::Text("受隐私设置限制，只能查看部分内容。".into()));
     }
     if view.pager {
         pager(&mut out, route, &data, owner).await?;

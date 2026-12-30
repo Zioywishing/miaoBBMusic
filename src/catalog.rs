@@ -238,10 +238,6 @@ fn go(name: &'static str, params: Value) -> Action {
     Action::Go(Route::new(name, params))
 }
 
-fn confirm(message: impl Into<String>, action: Action) -> Action {
-    Action::Confirm(message.into(), Box::new(action))
-}
-
 fn input(label: &str, initial: &str, action: Action) -> Action {
     Action::Input {
         label: label.into(),
@@ -264,13 +260,9 @@ fn merge(base: &Value, changes: Value) -> Value {
     Value::Object(map)
 }
 
-fn replace(route: &Route, changes: Value) -> Action {
-    Action::Replace(Route::new(route.name, merge(&route.params, changes)))
-}
-
 /// Reset all page cursors when the user changes a filter. A comment offset
 /// is opaque and can contain data which is only meaningful for one sort.
-fn filter(route: &Route, changes: Value) -> Action {
+pub(crate) fn filter(route: &Route, changes: Value) -> Action {
     let mut reset = json!({"page":null,"offset":null,"next":null,"cursor":null,"freshIdx":null});
     if changes["board"].is_string() && changes["board"] != route.params["board"] {
         reset["weeklyNumber"] = Value::Null;
@@ -278,21 +270,6 @@ fn filter(route: &Route, changes: Value) -> Action {
     }
     let params = merge(&route.params, reset);
     Action::Replace(Route::new(route.name, merge(&params, changes)))
-}
-
-fn tabs(route: &Route, key: &str, options: &[(&str, &str)]) -> Block {
-    let numeric = route.params[key].as_i64().map(|n| n.to_string());
-    let selected = numeric
-        .as_deref()
-        .unwrap_or_else(|| s(&route.params[key]).if_empty(options[0].0));
-    Block::Buttons(
-        options
-            .iter()
-            .map(|&(id, label)| {
-                Button::new(label, filter(route, json!({(key):id}))).active(id == selected)
-            })
-            .collect(),
-    )
 }
 
 // Keep the cursor opaque. The application chooses whether to advance and
@@ -337,16 +314,6 @@ fn space_action(mid: &Value) -> Action {
         go("space", json!({"mid":num(mid)}))
     } else {
         Action::None
-    }
-}
-
-fn follow_button(mid: &Value, following: bool) -> Button {
-    let action = if following { "unfollow" } else { "follow" };
-    let run = Action::Run("video.interact", json!({"targetMid":mid,"action":action}));
-    if following {
-        Button::new("已关注", confirm("确定取消关注这位 UP 主？", run)).active(true)
-    } else {
-        Button::new("关注", run)
     }
 }
 
