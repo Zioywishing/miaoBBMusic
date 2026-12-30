@@ -360,6 +360,92 @@ pub(super) async fn later(host: &Host, params: &Value) -> Result<Page> {
     Ok(p)
 }
 
+fn dynamic_target_id(target: &Value) -> &str {
+    let explicit = s(&target["dynamicId"]);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if number(&target["replyType"]) == 17 || s(&target["oidStr"]).len() >= 17 {
+        return s(&target["oidStr"]);
+    }
+    ""
+}
+
+fn message_jump_action(item: &Value, auto_reply: bool) -> Option<Action> {
+    let target = &item["target"];
+    let actor = s(&item["actorName"]);
+    let excerpt = s(&item["content"]);
+    let parent = number(&target["rpid"]);
+    let kind = number(&target["replyType"]);
+    let root = if number(&target["rootRpid"]) > 0 {
+        number(&target["rootRpid"])
+    } else {
+        parent
+    };
+    let attach_focus = |params: &mut Value| {
+        if parent > 0 {
+            params["focusRpid"] = json!(parent);
+        }
+        if root > 0 {
+            params["focusRootRpid"] = json!(root);
+        }
+        if auto_reply {
+            params["autoReply"] = json!(true);
+            if !actor.is_empty() {
+                params["focusActor"] = json!(actor);
+            }
+            if !excerpt.is_empty() {
+                params["focusExcerpt"] = json!(excerpt);
+            }
+        }
+    };
+    if !s(&target["bvid"]).is_empty() && s(&target["kind"]) != "other" {
+        let mut params = json!({
+            "videoId": target["bvid"],
+            "tab": "comments",
+            "watchSide": "comments",
+            "watchMobile": "comments",
+        });
+        attach_focus(&mut params);
+        return Some(go("detail", params));
+    }
+    if s(&target["kind"]) == "dynamic" || matches!(kind, 11 | 17) {
+        let dyn_id = dynamic_target_id(target);
+        if !dyn_id.is_empty() {
+            let mut params = json!({"dynamicId": dyn_id});
+            if !s(&target["oidStr"]).is_empty() {
+                params["oidStr"] = target["oidStr"].clone();
+            }
+            if kind > 0 {
+                params["replyType"] = json!(kind);
+            }
+            attach_focus(&mut params);
+            return Some(go("dynamic", params));
+        }
+        if number(&target["oidStr"]) > 0 && matches!(kind, 11 | 17) {
+            let mut params = json!({
+                "oidStr": target["oidStr"],
+                "replyType": kind,
+            });
+            attach_focus(&mut params);
+            return Some(go("comments", params));
+        }
+    }
+    if parent > 0
+        && matches!(kind, 1 | 11 | 17)
+        && (number(&target["oidStr"]) > 0 || number(&target["aid"]) > 0)
+    {
+        let mut params = json!({
+            "replyType": kind,
+            "oidStr": target["oidStr"],
+            "aid": target["aid"],
+        });
+        attach_focus(&mut params);
+        return Some(go("comments", params));
+    }
+    None
+}
+
 fn message_row(item: &Value) -> Block {
     let target = &item["target"];
     let actor = s(&item["actorName"]);
@@ -381,8 +467,28 @@ fn message_row(item: &Value) -> Block {
     };
     let meta = strings(&[s(&target["title"]), context, &ago(&item["time"])]);
     let open = match s(&target["kind"]) {
-        "dynamic" if !s(&target["oidStr"]).is_empty() => {
-            go("dynamic", json!({"dynamicId":target["oidStr"]}))
+        "dynamic" => {
+            let dyn_id = dynamic_target_id(target);
+            if !dyn_id.is_empty() {
+                let mut params = json!({"dynamicId": dyn_id});
+                if !s(&target["oidStr"]).is_empty() {
+                    params["oidStr"] = target["oidStr"].clone();
+                }
+                if number(&target["replyType"]) > 0 {
+                    params["replyType"] = target["replyType"].clone();
+                }
+                go("dynamic", params)
+            } else if !s(&target["oidStr"]).is_empty() {
+                go(
+                    "comments",
+                    json!({
+                        "oidStr": target["oidStr"],
+                        "replyType": number(&target["replyType"]).max(11),
+                    }),
+                )
+            } else {
+                Action::None
+            }
         }
         "video" => detail(s(&target["bvid"])),
         _ => Action::None,
@@ -401,16 +507,20 @@ fn message_row(item: &Value) -> Block {
         } else {
             parent
         };
-        let mut request = json!({
-            "replyType": kind, "oidStr":target["oidStr"], "aid":target["aid"],
-            "videoId":target["bvid"], "root":root
-        });
-        buttons.push(Button::new("查看对话", go("comments", request.clone())));
+        if let Some(jump) = message_jump_action(item, false) {
+            buttons.push(Button::new("查看对话", jump));
+        }
         if matches!(s(&item["kind"]), "reply" | "at") {
             let liked = target["liked"] == true;
-            let mut like = request.clone();
-            like["rpid"] = json!(parent);
-            like["liked"] = json!(!liked);
+            let like = json!({
+                "replyType": kind,
+                "oidStr": target["oidStr"],
+                "aid": target["aid"],
+                "videoId": target["bvid"],
+                "root": root,
+                "rpid": parent,
+                "liked": !liked,
+            });
             buttons.push(
                 Button::new(
                     if liked { "已赞" } else { "点赞" },
@@ -418,21 +528,9 @@ fn message_row(item: &Value) -> Block {
                 )
                 .active(liked),
             );
-            request["message"] = json!("$input");
-            request["parent"] = json!(parent);
-            let initial = if root != parent && !actor.is_empty() {
-                format!("回复 @{actor}：")
-            } else {
-                String::new()
-            };
-            buttons.push(Button::new(
-                "回复",
-                prompt(
-                    format!("回复 {actor}"),
-                    &initial,
-                    Action::Run("comments.post", request),
-                ),
-            ));
+            if let Some(reply_jump) = message_jump_action(item, true) {
+                buttons.push(Button::new("回复", reply_jump));
+            }
         }
     }
     if number(&item["actorMid"]) > 0 {

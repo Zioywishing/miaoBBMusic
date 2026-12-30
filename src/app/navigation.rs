@@ -313,9 +313,38 @@ impl Modal {
             && matches!(self, Self::Drawer(tab) if !crate::drawer::live_selector(live, tab))
     }
 }
+pub(super) enum OptimisticRollback {
+    CommentLike {
+        payload: Value,
+        prev_liked: bool,
+    },
+    DynamicLike {
+        dyn_id: String,
+        prev_liked: bool,
+    },
+    VideoLike {
+        video_id: String,
+        prev_liked: bool,
+    },
+    Follow {
+        mid: String,
+        prev_following: bool,
+    },
+    PgcFollow {
+        season_id: u64,
+        prev_following: bool,
+    },
+    PgcFollowStatus {
+        season_id: u64,
+        prev_status: Value,
+    },
+}
+
 pub(super) enum Event {
     Loaded(u64, crate::model::Result<Page>, bool),
     Extra(u64, u64, crate::model::Result<Value>),
+    DynamicExtra(u64, u64, crate::model::Result<Value>),
+    FocusComment(u64, crate::model::Result<Value>),
     Chapters(u64, crate::model::Result<Value>),
     Posted(u64, Value),
     Mutated(u64, &'static str, crate::model::Result<String>),
@@ -571,7 +600,12 @@ impl App {
         self.invalidate();
     }
     fn request_extra(&mut self, comments_only: bool, cursor: Option<(Value, Value)>) {
-        if self.screen.page.extra["detail"].is_null() {
+        let is_dynamic = self.screen.route.name == "dynamic";
+        if is_dynamic {
+            if !self.screen.page.extra["article"].is_object() {
+                return;
+            }
+        } else if self.screen.page.extra["detail"].is_null() {
             return;
         }
         if let Some(task) = self.extras.take() {
@@ -597,11 +631,19 @@ impl App {
         self.extras = Some(
             self.runtime
                 .spawn(async move {
-                    let _ = tx.send(Event::Extra(
-                        id,
-                        serial,
-                        catalog::detail_supplement(&host, &route, &extra).await,
-                    ));
+                    if is_dynamic {
+                        let _ = tx.send(Event::DynamicExtra(
+                            id,
+                            serial,
+                            catalog::dynamic_supplement(&host, &route, &extra).await,
+                        ));
+                    } else {
+                        let _ = tx.send(Event::Extra(
+                            id,
+                            serial,
+                            catalog::detail_supplement(&host, &route, &extra).await,
+                        ));
+                    }
                 })
                 .abort_handle(),
         );
@@ -761,6 +803,14 @@ impl App {
                                 } else if part_changed {
                                     self.fetch_chapters();
                                 }
+                                self.ensure_focus_comment();
+                            }
+                            if name == "dynamic" {
+                                self.supplement();
+                                self.ensure_focus_comment();
+                            }
+                            if name == "comments" {
+                                self.ensure_focus_comment();
                             }
                             if name == "live"
                                 && initial
@@ -799,10 +849,15 @@ impl App {
                 }
             }
             Event::Replies(id, append, result) => self.replies_received(id, append, result),
+            Event::FocusComment(id, result) => self.focus_comment_received(id, result),
             Event::Emotes(id, result) => self.emotes_received(id, result),
             Event::Posted(id, comment) => {
                 if id == self.generation
-                    && (self.discussion.sending || self.screen.route.name == "comments")
+                    && (self.discussion.sending
+                        || matches!(
+                            self.screen.route.name,
+                            "detail" | "player" | "dynamic" | "comments"
+                        ))
                 {
                     self.discussion.receipt = Some(comment);
                 }
@@ -821,6 +876,20 @@ impl App {
                         if self.in_stage() {
                             self.queue.context(&self.screen.page.extra)
                         }
+                        self.ensure_focus_comment();
+                    }
+                    Err(e) => self.notify(e),
+                }
+                self.invalidate()
+            }
+            Event::DynamicExtra(id, serial, result)
+                if id == self.generation && serial == self.discussion.supplement =>
+            {
+                self.extras = None;
+                match result {
+                    Ok(extra) => {
+                        catalog::apply_dynamic_supplement(self.screen.edit(), extra);
+                        self.ensure_focus_comment();
                     }
                     Err(e) => self.notify(e),
                 }
@@ -968,6 +1037,7 @@ impl App {
             Event::UpdateDownloaded(id, result) => self.handle_update_downloaded(id, result),
             Event::Mutated(id, method, result) => {
                 let prev = self.mutation.take();
+                let rollback = self.optimistic.take();
                 self.invalidate();
                 if self.platform.uses_native_document_picker()
                     && self.processed_document(
@@ -979,6 +1049,7 @@ impl App {
                 }
                 match result {
                     Ok(msg) => {
+                        let was_optimistic = rollback.is_some();
                         if method == "cache.clear" {
                             self.images.clear_persistent_memory();
                         }
@@ -1012,21 +1083,13 @@ impl App {
                             self.following.clear();
                         }
                         if method == "dynamic.like"
+                            && !was_optimistic
                             && let Some((_, payload)) = prev.as_ref()
                         {
                             let dyn_id = s(&payload["dynamicId"]);
                             let like = payload["like"] == true;
                             if !dyn_id.is_empty() {
-                                patch_dynamic_like(self.screen.edit(), dyn_id, like);
-                                for (page, _) in self.following.tabs.values_mut() {
-                                    patch_dynamic_like(Rc::make_mut(page), dyn_id, like);
-                                }
-                                for old in &mut self.stack {
-                                    patch_dynamic_like(old.edit(), dyn_id, like);
-                                }
-                                self.tab_cache.for_each_page_mut(|_, page| {
-                                    patch_dynamic_like(page, dyn_id, like);
-                                });
+                                self.apply_dynamic_like(dyn_id, like);
                             }
                         }
                         // Domain-scoped invalidation for stack & TabCache.
@@ -1039,10 +1102,17 @@ impl App {
                             return;
                         }
                         match method {
-                            "comments.like" | "comments.delete" | "comments.post"
+                            "comments.like" => {
+                                if !was_optimistic
+                                    && let Some((_, payload)) = prev
+                                {
+                                    self.apply_comment_like(&payload, payload["liked"] == true);
+                                }
+                            }
+                            "comments.delete" | "comments.post"
                                 if matches!(
                                     self.screen.route.name,
-                                    "detail" | "player" | "comments"
+                                    "detail" | "player" | "dynamic" | "comments"
                                 ) =>
                             {
                                 if let Some((_, payload)) = prev {
@@ -1054,15 +1124,76 @@ impl App {
                                     self.screen.route.name,
                                     "following" | "space" | "dynamic"
                                 ) => {}
-                            "video.interact"
-                            | "pgc.follow"
-                            | "pgc.updateFollowStatus"
-                            | "pgc.followStatusUpdate"
-                                if matches!(self.screen.route.name, "detail" | "player")
-                                    && self.screen.page.extra["detail"].is_object() =>
-                            {
+                            "video.interact" => {
                                 if let Some((_, payload)) = prev.as_ref() {
-                                    patch_detail_mutation(self.screen.edit(), method, payload);
+                                    let act = s(&payload["action"]);
+                                    if matches!(act, "follow" | "unfollow") {
+                                        if !was_optimistic {
+                                            let mid = resolve_follow_mid(
+                                                payload,
+                                                &self.screen.page.extra,
+                                            );
+                                            if !mid.is_empty() {
+                                                self.apply_follow(&mid, act == "follow");
+                                            }
+                                        }
+                                        if !matches!(
+                                            self.screen.route.name,
+                                            "detail" | "player" | "space" | "live" | "dynamic"
+                                                | "search"
+                                        ) {
+                                            self.load(true);
+                                        }
+                                    } else if matches!(self.screen.route.name, "detail" | "player")
+                                        && self.screen.page.extra["detail"].is_object()
+                                    {
+                                        if !(was_optimistic && matches!(act, "like" | "unlike")) {
+                                            patch_detail_mutation(
+                                                self.screen.edit(),
+                                                method,
+                                                payload,
+                                            );
+                                        }
+                                    } else {
+                                        self.load(true);
+                                    }
+                                }
+                            }
+                            "pgc.follow"
+                            | "pgc.updateFollowStatus"
+                            | "pgc.followStatusUpdate" => {
+                                if let Some((_, payload)) = prev.as_ref() {
+                                    let handled = if matches!(
+                                        self.screen.route.name,
+                                        "detail" | "player"
+                                    ) && self.screen.page.extra["detail"].is_object()
+                                    {
+                                        if !was_optimistic {
+                                            patch_detail_mutation(
+                                                self.screen.edit(),
+                                                method,
+                                                payload,
+                                            );
+                                        }
+                                        true
+                                    } else if self.screen.route.name == "favorites"
+                                        && self.screen.route.params["tab"] == "pgc"
+                                    {
+                                        if was_optimistic && method != "pgc.follow" {
+                                            true
+                                        } else {
+                                            patch_favorites_pgc_mutation(
+                                                self.screen.edit(),
+                                                method,
+                                                payload,
+                                            )
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !handled {
+                                        self.load(true);
+                                    }
                                 }
                             }
                             "watchLater.add" | "watchLater.remove" => {
@@ -1074,7 +1205,79 @@ impl App {
                                     page.extra["detail"]["relation"]["watchLater"] =
                                         json!(in_later);
                                     page.extra["watchLater"] = json!(in_later);
+                                } else if method == "watchLater.remove"
+                                    && self.screen.route.name == "later"
+                                    && let Some((_, payload)) = prev.as_ref()
+                                    && patch_later_remove(self.screen.edit(), payload)
+                                {
+                                    self.tab_cache.invalidate_prefix("later");
                                 } else if matches!(self.screen.route.name, "later" | "favorites") {
+                                    self.load(true);
+                                }
+                            }
+                            "history.remove" | "history.cloudRemove"
+                                if self.screen.route.name == "history" =>
+                            {
+                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
+                                    patch_history_remove(self.screen.edit(), payload)
+                                });
+                                if !patched {
+                                    self.load(true);
+                                }
+                            }
+                            "favorite.removeVideo"
+                                if self.screen.route.name == "favorites"
+                                    && matches!(
+                                        s(&self.screen.route.params["tab"]),
+                                        "" | "local"
+                                    )
+                                    && s(&self.screen.route.params["pick"]).is_empty() =>
+                            {
+                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
+                                    patch_local_favorite_remove(self.screen.edit(), payload)
+                                });
+                                if !patched {
+                                    self.load(true);
+                                }
+                            }
+                            "cloudFavorites.deal"
+                                if self.screen.route.name == "favorites"
+                                    && self.screen.route.params["tab"] == "cloud"
+                                    && s(&self.screen.route.params["pick"]).is_empty() =>
+                            {
+                                let route_params = self.screen.route.params.clone();
+                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
+                                    patch_cloud_favorite_remove(
+                                        self.screen.edit(),
+                                        &route_params,
+                                        payload,
+                                    )
+                                });
+                                if !patched {
+                                    self.load(true);
+                                }
+                            }
+                            "search.history.remove" if self.screen.route.name == "search" => {
+                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
+                                    patch_search_history_remove(self.screen.edit(), payload)
+                                });
+                                if !patched {
+                                    self.load(true);
+                                }
+                            }
+                            "blocklist.removeKeyword" | "blocklist.removeUp"
+                                if matches!(self.screen.route.name, "settings" | "space") =>
+                            {
+                                let route_name = self.screen.route.name;
+                                let patched = prev.as_ref().is_some_and(|(_, payload)| {
+                                    patch_blocklist_remove(
+                                        self.screen.edit(),
+                                        route_name,
+                                        method,
+                                        payload,
+                                    )
+                                });
+                                if !patched {
                                     self.load(true);
                                 }
                             }
@@ -1117,6 +1320,11 @@ impl App {
                         }
                     }
                     Err(e) => {
+                        if let Some(rb) = rollback {
+                            self.rollback_optimistic(rb);
+                            self.notify(format!("操作失败，已恢复：{e}"));
+                            return;
+                        }
                         if method == "comments.post"
                             && self.discussion.sending
                             && id == self.generation
@@ -1151,10 +1359,7 @@ impl App {
         let now = crate::motion::now();
         let changed = changes_page(&self.screen.route, next);
         let gallery = self.screen.route.name == "image" || next.name == "image";
-        if !gallery
-            && (self.screen.route.params["videoId"] != next.params["videoId"]
-                || !matches!(next.name, "detail" | "player"))
-        {
+        if !gallery && discussion_scope(&self.screen.route) != discussion_scope(next) {
             self.discussion.leave()
         }
         if !changed {
@@ -1700,10 +1905,14 @@ impl App {
         self.invalidate()
     }
     pub(super) fn mutate(&mut self, key: &'static str, payload: Value) {
-        if self.mutation.is_some() {
+        if let Some((active_key, _)) = &self.mutation {
+            if self.optimistic.is_some() && *active_key == key {
+                return;
+            }
             self.notify("上一项操作正在保存，请稍候再试");
             return;
         }
+        self.optimistic = self.apply_optimistic(key, &payload);
         self.mutation = Some((key, payload.clone()));
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
@@ -1712,7 +1921,11 @@ impl App {
             || key.starts_with("favorite.")
             || key.starts_with("auth.");
         let post = key == "comments.post"
-            && (self.discussion.sending || self.screen.route.name == "comments");
+            && (self.discussion.sending
+                || matches!(
+                    self.screen.route.name,
+                    "detail" | "player" | "dynamic" | "comments"
+                ));
         self.runtime.spawn(async move {
             let res = if post {
                 match call(&host, key, payload).await {
@@ -2095,6 +2308,10 @@ impl App {
                     old.stale = true;
                 }
             }
+            return;
+        }
+        if method == "comments.like" {
+            // Already patched in place across screen, stack, discussion & tab_cache.
             return;
         }
         if method.starts_with("comments.") {
@@ -2806,6 +3023,273 @@ impl App {
     }
 }
 
+fn discussion_scope(route: &Route) -> Option<String> {
+    match route.name {
+        "detail" | "player" => Some(format!("video:{}", s(&route.params["videoId"]))),
+        "dynamic" => Some(format!("dynamic:{}", s(&route.params["dynamicId"]))),
+        "comments" => Some(format!(
+            "comments:{}:{}:{}",
+            s(&route.params["oidStr"]),
+            s(&route.params["videoId"]),
+            num(&route.params["replyType"]),
+        )),
+        _ => None,
+    }
+}
+
+fn resolve_follow_mid(payload: &Value, extra: &Value) -> String {
+    let raw = |v: &Value| {
+        v.as_u64()
+            .filter(|&n| n > 0)
+            .map(|n| n.to_string())
+            .or_else(|| {
+                let text = s(v);
+                (!text.is_empty() && text != "0").then(|| text.to_owned())
+            })
+    };
+    raw(&payload["targetMid"])
+        .or_else(|| raw(&extra["detail"]["authorId"]))
+        .or_else(|| raw(&extra["profile"]["mid"]))
+        .or_else(|| raw(&extra["room"]["uid"]))
+        .or_else(|| raw(&extra["article"]["authorMid"]))
+        .unwrap_or_default()
+}
+
+impl App {
+    fn apply_optimistic(&mut self, key: &'static str, payload: &Value) -> Option<OptimisticRollback> {
+        match key {
+            "comments.like" => {
+                let rpid = num(&payload["rpid"]);
+                if rpid == 0 {
+                    return None;
+                }
+                let liked = payload["liked"] == true;
+                if self.apply_comment_like(payload, liked) {
+                    Some(OptimisticRollback::CommentLike {
+                        payload: payload.clone(),
+                        prev_liked: !liked,
+                    })
+                } else {
+                    None
+                }
+            }
+            "dynamic.like" => {
+                let dyn_id = s(&payload["dynamicId"]).to_owned();
+                if dyn_id.is_empty() {
+                    return None;
+                }
+                let like = payload["like"] == true;
+                if self.apply_dynamic_like(&dyn_id, like) {
+                    Some(OptimisticRollback::DynamicLike {
+                        dyn_id,
+                        prev_liked: !like,
+                    })
+                } else {
+                    None
+                }
+            }
+            "video.interact" => match s(&payload["action"]) {
+                "like" | "unlike" => {
+                    if !matches!(self.screen.route.name, "detail" | "player")
+                        || !self.screen.page.extra["detail"].is_object()
+                    {
+                        return None;
+                    }
+                    let liked = s(&payload["action"]) == "like";
+                    let video_id = s(&payload["videoId"]).to_owned();
+                    patch_detail_mutation(self.screen.edit(), "video.interact", payload);
+                    Some(OptimisticRollback::VideoLike {
+                        video_id,
+                        prev_liked: !liked,
+                    })
+                }
+                "follow" | "unfollow" => {
+                    let mid = resolve_follow_mid(payload, &self.screen.page.extra);
+                    if mid.is_empty() {
+                        return None;
+                    }
+                    let following = s(&payload["action"]) == "follow";
+                    if self.apply_follow(&mid, following) {
+                        Some(OptimisticRollback::Follow {
+                            mid,
+                            prev_following: !following,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            "pgc.follow" => {
+                let season_id = num(&payload["seasonId"]);
+                if season_id == 0
+                    || !matches!(self.screen.route.name, "detail" | "player")
+                    || !self.screen.page.extra["detail"].is_object()
+                {
+                    return None;
+                }
+                let follow = payload["follow"] == true;
+                patch_detail_mutation(self.screen.edit(), "pgc.follow", payload);
+                Some(OptimisticRollback::PgcFollow {
+                    season_id,
+                    prev_following: !follow,
+                })
+            }
+            "pgc.updateFollowStatus" | "pgc.followStatusUpdate" => {
+                let season_id = num(&payload["seasonId"]);
+                if season_id == 0 {
+                    return None;
+                }
+                if matches!(self.screen.route.name, "detail" | "player")
+                    && self.screen.page.extra["detail"].is_object()
+                {
+                    let prev_status =
+                        self.screen.page.extra["detail"]["pgc"]["followStatus"].clone();
+                    patch_detail_mutation(self.screen.edit(), key, payload);
+                    Some(OptimisticRollback::PgcFollowStatus {
+                        season_id,
+                        prev_status,
+                    })
+                } else if self.screen.route.name == "favorites"
+                    && self.screen.route.params["tab"] == "pgc"
+                {
+                    let prev_status = self.screen.page.extra["items"]
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|item| num(&item["seasonId"]) == season_id)
+                                .map(|item| item["followStatus"].clone())
+                        })
+                        .unwrap_or(json!(0));
+                    if patch_favorites_pgc_mutation(self.screen.edit(), key, payload) {
+                        Some(OptimisticRollback::PgcFollowStatus {
+                            season_id,
+                            prev_status,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn rollback_optimistic(&mut self, rollback: OptimisticRollback) {
+        match rollback {
+            OptimisticRollback::CommentLike {
+                mut payload,
+                prev_liked,
+            } => {
+                payload["liked"] = json!(prev_liked);
+                self.apply_comment_like(&payload, prev_liked);
+            }
+            OptimisticRollback::DynamicLike { dyn_id, prev_liked } => {
+                self.apply_dynamic_like(&dyn_id, prev_liked);
+            }
+            OptimisticRollback::VideoLike {
+                video_id,
+                prev_liked,
+            } => {
+                let payload = json!({
+                    "videoId": video_id,
+                    "action": if prev_liked { "like" } else { "unlike" },
+                });
+                if matches!(self.screen.route.name, "detail" | "player")
+                    && self.screen.page.extra["detail"].is_object()
+                {
+                    patch_detail_mutation(self.screen.edit(), "video.interact", &payload);
+                }
+            }
+            OptimisticRollback::Follow {
+                mid,
+                prev_following,
+            } => {
+                self.apply_follow(&mid, prev_following);
+            }
+            OptimisticRollback::PgcFollow {
+                season_id,
+                prev_following,
+            } => {
+                let payload = json!({"seasonId": season_id, "follow": prev_following});
+                if matches!(self.screen.route.name, "detail" | "player")
+                    && self.screen.page.extra["detail"].is_object()
+                {
+                    patch_detail_mutation(self.screen.edit(), "pgc.follow", &payload);
+                }
+            }
+            OptimisticRollback::PgcFollowStatus {
+                season_id,
+                prev_status,
+            } => {
+                let payload = json!({"seasonId": season_id, "status": prev_status});
+                if matches!(self.screen.route.name, "detail" | "player")
+                    && self.screen.page.extra["detail"].is_object()
+                {
+                    patch_detail_mutation(
+                        self.screen.edit(),
+                        "pgc.updateFollowStatus",
+                        &payload,
+                    );
+                } else if self.screen.route.name == "favorites"
+                    && self.screen.route.params["tab"] == "pgc"
+                {
+                    patch_favorites_pgc_mutation(
+                        self.screen.edit(),
+                        "pgc.followStatusUpdate",
+                        &payload,
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_comment_like(&mut self, payload: &Value, liked: bool) -> bool {
+        let mut p = payload.clone();
+        p["liked"] = json!(liked);
+        let rpid = num(&p["rpid"]);
+        let mut changed = false;
+        changed |= self.patch_discussion_like(&p);
+        changed |= patch_page_comment_like(self.screen.edit(), &p, rpid, liked);
+        for old in &mut self.stack {
+            changed |= patch_page_comment_like(old.edit(), &p, rpid, liked);
+        }
+        self.tab_cache.for_each_page_mut(|_, page| {
+            changed |= patch_page_comment_like(page, &p, rpid, liked);
+        });
+        changed
+    }
+
+    fn apply_dynamic_like(&mut self, dyn_id: &str, like: bool) -> bool {
+        let mut changed = false;
+        changed |= patch_dynamic_like(self.screen.edit(), dyn_id, like);
+        for (page, _) in self.following.tabs.values_mut() {
+            changed |= patch_dynamic_like(Rc::make_mut(page), dyn_id, like);
+        }
+        for old in &mut self.stack {
+            changed |= patch_dynamic_like(old.edit(), dyn_id, like);
+        }
+        self.tab_cache.for_each_page_mut(|_, page| {
+            changed |= patch_dynamic_like(page, dyn_id, like);
+        });
+        changed
+    }
+
+    fn apply_follow(&mut self, mid: &str, following: bool) -> bool {
+        let mut changed = false;
+        changed |= patch_page_follow(self.screen.edit(), mid, following);
+        for old in &mut self.stack {
+            changed |= patch_page_follow(old.edit(), mid, following);
+        }
+        self.tab_cache.for_each_page_mut(|_, page| {
+            changed |= patch_page_follow(page, mid, following);
+        });
+        changed
+    }
+}
+
 fn bump_u64(v: &mut Value, up: bool) {
     let n = num(v);
     *v = json!(if up {
@@ -2813,6 +3297,38 @@ fn bump_u64(v: &mut Value, up: bool) {
     } else {
         n.saturating_sub(1)
     });
+}
+
+fn patch_page_comment_like(page: &mut Page, payload: &Value, rpid: u64, liked: bool) -> bool {
+    let mut changed = false;
+    if page.extra["comments"].is_object() {
+        changed |= discussion::patch_comments_like(&mut page.extra["comments"], payload);
+    }
+    if let Some(items) = page.extra["items"].as_array_mut() {
+        for item in items.iter_mut() {
+            if num(&item["target"]["rpid"]) == rpid
+                && item["target"]["liked"] != json!(liked)
+            {
+                item["target"]["liked"] = json!(liked);
+                changed = true;
+            }
+        }
+    }
+    for block in &mut page.blocks {
+        if let Block::Row { buttons, .. } = block {
+            for btn in buttons.iter_mut() {
+                if let Action::Run("comments.like", p) = &mut btn.action
+                    && num(&p["rpid"]) == rpid
+                {
+                    p["liked"] = json!(!liked);
+                    btn.active = liked;
+                    btn.label = if liked { "已赞" } else { "点赞" }.into();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 fn patch_dynamic_item(item: &mut Value, dyn_id: &str, like: bool) -> bool {
@@ -2828,15 +3344,20 @@ fn patch_dynamic_item(item: &mut Value, dyn_id: &str, like: bool) -> bool {
 
 fn patch_dynamic_like(page: &mut Page, dyn_id: &str, like: bool) -> bool {
     let mut changed = false;
+    let mut updated_count: Option<u64> = None;
     for key in ["dynamics", "items"] {
         if let Some(arr) = page.extra[key].as_array_mut() {
             for item in arr.iter_mut() {
-                changed |= patch_dynamic_item(item, dyn_id, like);
+                if patch_dynamic_item(item, dyn_id, like) {
+                    updated_count = Some(num(&item["likeCount"]));
+                    changed = true;
+                }
             }
         }
     }
-    if page.extra["article"].is_object() {
-        changed |= patch_dynamic_item(&mut page.extra["article"], dyn_id, like);
+    if page.extra["article"].is_object() && patch_dynamic_item(&mut page.extra["article"], dyn_id, like) {
+        updated_count = Some(num(&page.extra["article"]["likeCount"]));
+        changed = true;
     }
     for block in &mut page.blocks {
         if let Block::Buttons(btns) = block {
@@ -2847,7 +3368,9 @@ fn patch_dynamic_like(page: &mut Page, dyn_id: &str, like: bool) -> bool {
                     p["like"] = json!(!like);
                     btn.active = like;
                     let prefix = if like { "已赞" } else { "点赞" };
-                    if let Some((_, count)) = btn.label.split_once(' ') {
+                    if let Some(count) = updated_count {
+                        btn.label = format!("{prefix} {count}");
+                    } else if let Some((_, count)) = btn.label.split_once(' ') {
                         btn.label = format!("{prefix} {count}");
                     } else {
                         btn.label = prefix.to_owned();
@@ -2858,6 +3381,441 @@ fn patch_dynamic_like(page: &mut Page, dyn_id: &str, like: bool) -> bool {
         }
     }
     changed
+}
+
+fn patch_follow_buttons(buttons: &mut [Button], mid: &str, following: bool) -> bool {
+    let mut changed = false;
+    for btn in buttons.iter_mut() {
+        let is_match = match &btn.action {
+            Action::Run("video.interact", v)
+                if matches!(s(&v["action"]), "follow" | "unfollow") =>
+            {
+                let target = v["targetMid"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| s(&v["targetMid"]).to_owned());
+                target.is_empty() || target == mid
+            }
+            Action::Confirm(_, inner) => match inner.as_ref() {
+                Action::Run("video.interact", v)
+                    if matches!(s(&v["action"]), "follow" | "unfollow") =>
+                {
+                    let target = v["targetMid"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| s(&v["targetMid"]).to_owned());
+                    target.is_empty() || target == mid
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_match {
+            continue;
+        }
+        let target_val = mid.parse::<u64>().map(|n| json!(n)).unwrap_or_else(|_| json!(mid));
+        let next_run = Action::Run(
+            "video.interact",
+            json!({
+                "targetMid": target_val,
+                "action": if following { "unfollow" } else { "follow" }
+            }),
+        );
+        btn.active = following;
+        btn.label = if following { "已关注" } else { "关注" }.into();
+        btn.action = if following {
+            Action::Confirm("确定取消关注这位 UP 主？".into(), Box::new(next_run))
+        } else {
+            next_run
+        };
+        changed = true;
+    }
+    changed
+}
+
+fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
+    let mut changed = false;
+    let matches_mid = |v: &Value| {
+        v.as_u64()
+            .is_some_and(|n| n.to_string() == mid)
+            || s(v) == mid
+    };
+    if page.extra["detail"].is_object() && matches_mid(&page.extra["detail"]["authorId"]) {
+        if page.extra["detail"]["relation"]["following"] != json!(following) {
+            page.extra["detail"]["relation"]["following"] = json!(following);
+            changed = true;
+        }
+    }
+    if page.extra["profile"].is_object() && matches_mid(&page.extra["profile"]["mid"]) {
+        if page.extra["profile"]["following"] != json!(following) {
+            page.extra["profile"]["following"] = json!(following);
+            bump_u64(&mut page.extra["profile"]["fans"], following);
+            changed = true;
+        }
+    }
+    if page.extra["room"].is_object() && matches_mid(&page.extra["room"]["uid"]) {
+        if page.extra["room"]["following"] != json!(following) {
+            page.extra["room"]["following"] = json!(following);
+            changed = true;
+        }
+    }
+    if page.extra["article"].is_object() && matches_mid(&page.extra["article"]["authorMid"]) {
+        if page.extra["article"]["following"] != json!(following) {
+            page.extra["article"]["following"] = json!(following);
+            changed = true;
+        }
+    }
+    if let Some(items) = page.extra["items"].as_array_mut() {
+        for item in items.iter_mut() {
+            if matches_mid(&item["mid"]) && item["following"].is_boolean() {
+                if item["following"] != json!(following) {
+                    item["following"] = json!(following);
+                    changed = true;
+                }
+            }
+        }
+    }
+    for block in &mut page.blocks {
+        if let Block::Row { buttons, .. } = block {
+            changed |= patch_follow_buttons(buttons, mid, following);
+        }
+    }
+    changed
+}
+
+fn patch_favorites_pgc_mutation(page: &mut Page, method: &str, payload: &Value) -> bool {
+    let season_id = num(&payload["seasonId"]);
+    if season_id == 0 {
+        return false;
+    }
+    let Some(items) = page.extra["items"].as_array_mut() else {
+        return false;
+    };
+    let Some(pos) = items.iter().position(|v| num(&v["seasonId"]) == season_id) else {
+        return false;
+    };
+    if method == "pgc.follow" && payload["follow"] == false {
+        items.remove(pos);
+        bump_u64(&mut page.extra["total"], false);
+        let mut row_idx = 0usize;
+        page.blocks.retain(|block| {
+            if matches!(block, Block::Row { .. }) {
+                let keep = row_idx != pos;
+                row_idx += 1;
+                keep
+            } else {
+                true
+            }
+        });
+        return true;
+    }
+    let new_status = num(&payload["status"]);
+    if new_status > 0 {
+        items[pos]["followStatus"] = json!(new_status);
+        let mut row_idx = 0usize;
+        for block in &mut page.blocks {
+            if let Block::Row { buttons, .. } = block {
+                if row_idx == pos {
+                    for btn in buttons.iter_mut() {
+                        if let Action::Run(
+                            "pgc.followStatusUpdate" | "pgc.updateFollowStatus",
+                            p,
+                        ) = &btn.action
+                        {
+                            btn.active = num(&p["status"]) == new_status;
+                        }
+                    }
+                    return true;
+                }
+                row_idx += 1;
+            }
+        }
+    }
+    false
+}
+
+fn patch_later_remove(page: &mut Page, payload: &Value) -> bool {
+    let target_vid = s(&payload["videoId"]);
+    let target_aid = num(&payload["aid"]);
+    let Some(items) = page.extra["items"].as_array_mut() else {
+        return false;
+    };
+    let Some(pos) = items.iter().position(|item| {
+        (!target_vid.is_empty()
+            && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])]
+                .contains(&target_vid))
+            || (target_aid > 0 && num(&item["aid"]) == target_aid)
+    }) else {
+        return false;
+    };
+    items.remove(pos);
+    let total = items.len();
+    let watched = items.iter().filter(|i| i["watched"] == true).count();
+    let mut row_idx = 0usize;
+    page.blocks.retain(|b| {
+        if matches!(b, Block::Row { .. }) {
+            let keep = row_idx != pos;
+            row_idx += 1;
+            keep
+        } else {
+            true
+        }
+    });
+    for block in &mut page.blocks {
+        if let Block::Buttons(btns) = block {
+            for btn in btns.iter_mut() {
+                if btn.label.starts_with("全部 ") {
+                    btn.label = format!("全部 {total}");
+                } else if btn.label.starts_with("未看完 ") {
+                    btn.label = format!("未看完 {}", total.saturating_sub(watched));
+                }
+            }
+            break;
+        }
+    }
+    if total == 0 {
+        page.blocks
+            .push(Block::Empty("稍后再看中还没有视频".into()));
+    }
+    true
+}
+
+fn patch_history_remove(page: &mut Page, payload: &Value) -> bool {
+    let target_vid = s(&payload["videoId"]);
+    let target_kid = s(&payload["kid"]);
+    let target_aid = num(&payload["aid"]);
+    let Some(items) = page.extra["items"].as_array_mut() else {
+        return false;
+    };
+    let Some(pos) = items.iter().position(|item| {
+        (!target_kid.is_empty() && s(&item["kid"]) == target_kid)
+            || (!target_vid.is_empty()
+                && [s(&item["videoId"]), s(&item["bvid"]), s(&item["id"])]
+                    .contains(&target_vid))
+            || (target_aid > 0 && num(&item["aid"]) == target_aid)
+    }) else {
+        return false;
+    };
+    items.remove(pos);
+    let remaining = items.len();
+    let mut row_idx = 0usize;
+    page.blocks.retain(|b| {
+        if matches!(b, Block::Row { .. }) {
+            let keep = row_idx != pos;
+            row_idx += 1;
+            keep
+        } else {
+            true
+        }
+    });
+    // Drop orphaned time-bucket section headers that no longer have rows under them.
+    let mut cleaned = Vec::with_capacity(page.blocks.len());
+    let blocks = std::mem::take(&mut page.blocks);
+    for (i, block) in blocks.iter().enumerate() {
+        if matches!(block, Block::Section(_))
+            && !matches!(blocks.get(i + 1), Some(Block::Row { .. }))
+        {
+            continue;
+        }
+        cleaned.push(block.clone());
+    }
+    if remaining == 0 && !cleaned.iter().any(|b| matches!(b, Block::Empty(_))) {
+        cleaned.push(Block::Empty("还没有观看记录".into()));
+    }
+    page.blocks = cleaned;
+    true
+}
+
+fn patch_local_favorite_remove(page: &mut Page, payload: &Value) -> bool {
+    let folder_id = s(&payload["folderId"]);
+    let video_id = s(&payload["videoId"]);
+    if folder_id.is_empty() || video_id.is_empty() {
+        return false;
+    }
+    fn remove_from_tree(node: &mut Value, folder_id: &str, video_id: &str) -> bool {
+        if s(&node["id"]) == folder_id {
+            if let Some(arr) = node["videoIds"].as_array_mut() {
+                let before = arr.len();
+                arr.retain(|v| s(v) != video_id);
+                return arr.len() != before;
+            }
+            return false;
+        }
+        if let Some(children) = node["children"].as_array_mut() {
+            for child in children {
+                if remove_from_tree(child, folder_id, video_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if !remove_from_tree(&mut page.extra["favorites"], folder_id, video_id) {
+        return false;
+    }
+    let mut removed_row = false;
+    page.blocks.retain(|block| {
+        if let Block::Row {
+            action: Action::Go(r),
+            ..
+        } = block
+            && r.name == "detail"
+            && s(&r.params["videoId"]) == video_id
+            && !removed_row
+        {
+            removed_row = true;
+            return false;
+        }
+        true
+    });
+    let remaining_rows = page
+        .blocks
+        .iter()
+        .filter(|b| {
+            matches!(b, Block::Row { action: Action::Go(r), .. } if r.name == "detail")
+        })
+        .count();
+    for block in &mut page.blocks {
+        if let Block::Section(title) = block
+            && title.starts_with("视频 · ")
+        {
+            *title = format!("视频 · {remaining_rows}");
+        }
+    }
+    if remaining_rows == 0 {
+        page.blocks
+            .retain(|b| !matches!(b, Block::Section(t) if t.starts_with("视频 · ")));
+        page.blocks.push(Block::Empty(
+            "还没有本地收藏。可在视频详情页选择收藏夹。".into(),
+        ));
+    }
+    removed_row
+}
+
+fn patch_cloud_favorite_remove(page: &mut Page, params: &Value, payload: &Value) -> bool {
+    let del_ids: Vec<u64> = payload["delFolderIds"]
+        .as_array()
+        .map(|a| a.iter().map(num).filter(|&v| v > 0).collect())
+        .unwrap_or_default();
+    let add_ids: Vec<u64> = payload["addFolderIds"]
+        .as_array()
+        .map(|a| a.iter().map(num).filter(|&v| v > 0).collect())
+        .unwrap_or_default();
+    let current_folder = num(&params["folderId"]).max(num(&page.extra["folderId"]));
+    if !add_ids.is_empty() || current_folder == 0 || !del_ids.contains(&current_folder) {
+        return false;
+    }
+    let target_aid = num(&payload["aid"]);
+    let target_vid = s(&payload["videoId"]);
+    let Some(items) = page.extra["items"].as_array_mut() else {
+        return false;
+    };
+    let Some(pos) = items.iter().position(|item| {
+        (target_aid > 0 && num(&item["aid"]) == target_aid)
+            || (!target_vid.is_empty()
+                && [s(&item["bvid"]), s(&item["videoId"]), s(&item["id"])]
+                    .contains(&target_vid))
+    }) else {
+        return false;
+    };
+    items.remove(pos);
+    if let Some(folders) = page.extra["folders"].as_array_mut() {
+        for folder in folders {
+            if num(&folder["id"]) == current_folder {
+                bump_u64(&mut folder["mediaCount"], false);
+            }
+        }
+    }
+    let mut video_row_idx = 0usize;
+    page.blocks.retain(|block| {
+        if let Block::Row {
+            action: Action::Go(r),
+            ..
+        } = block
+            && r.name == "detail"
+        {
+            let keep = video_row_idx != pos;
+            video_row_idx += 1;
+            keep
+        } else {
+            true
+        }
+    });
+    true
+}
+
+fn patch_search_history_remove(page: &mut Page, payload: &Value) -> bool {
+    let keyword = s(&payload["keyword"]);
+    if keyword.is_empty() {
+        return false;
+    }
+    let Some(arr) = page.extra["history"].as_array_mut() else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|v| s(v) != keyword);
+    if arr.len() == before {
+        return false;
+    }
+    for block in &mut page.blocks {
+        if let Block::Buttons(btns) = block {
+            btns.retain(|b| b.label != keyword);
+        }
+    }
+    true
+}
+
+fn patch_blocklist_remove(
+    page: &mut Page,
+    route_name: &str,
+    method: &str,
+    payload: &Value,
+) -> bool {
+    if route_name == "space" && method == "blocklist.removeUp" {
+        let mid = num(&payload["mid"]);
+        let mut changed = false;
+        for block in &mut page.blocks {
+            if let Block::Row { buttons, .. } = block {
+                for btn in buttons.iter_mut() {
+                    if btn.label == "取消屏蔽" {
+                        let name = s(&page.extra["profile"]["name"]).to_owned();
+                        btn.label = "屏蔽".into();
+                        btn.action = Action::Confirm(
+                            "屏蔽此 UP 主的视频、动态与评论？".into(),
+                            Box::new(Action::Run(
+                                "blocklist.addUp",
+                                json!({"mid": mid, "name": name}),
+                            )),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+    if route_name == "settings" && page.extra["blocklist"].is_object() {
+        if method == "blocklist.removeKeyword" {
+            let id = &payload["id"];
+            if let Some(arr) = page.extra["blocklist"]["keywords"].as_array_mut() {
+                let before = arr.len();
+                arr.retain(|item| &item["id"] != id);
+                if arr.len() != before {
+                    return true;
+                }
+            }
+        } else if method == "blocklist.removeUp" {
+            let target_mid = num(&payload["mid"]);
+            if let Some(arr) = page.extra["blocklist"]["ups"].as_array_mut() {
+                let before = arr.len();
+                arr.retain(|item| num(&item["mid"]) != target_mid);
+                if arr.len() != before {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {

@@ -196,10 +196,21 @@ pub(super) fn picture(url: &str, caption: &str) -> Card {
 }
 
 pub(super) async fn article(host: &Host, route: &Route) -> Result<Page> {
-    let data = call(host, "dynamic.detail", route.params.clone()).await?;
+    let (data, core) = tokio::join!(
+        call(host, "dynamic.detail", route.params.clone()),
+        call(host, "app.getCoreSnapshot", json!({})),
+    );
+    let data = data?;
+    let core = core.unwrap_or_default();
     let mut out = page(s(&data["title"]).if_empty("动态详情"));
-    out.extra["article"] = data.clone();
-    out.blocks.push(author(&data));
+    out.extra = json!({
+        "article": data,
+        "auth": core["auth"],
+        "settings": core["settings"],
+        "supplemented": false,
+    });
+    let data = &out.extra["article"];
+    out.blocks.push(author(data));
     for block in items(&data["blocks"]) {
         let text = s(&block["text"]);
         match s(&block["kind"]) {
@@ -226,10 +237,96 @@ pub(super) async fn article(host: &Host, route: &Route) -> Result<Page> {
             _ => {}
         }
     }
-    if let Some(comments) = comments_button(&data) {
+    if let Some(comments) = comments_button(data) {
         out.blocks.push(Block::Buttons(vec![comments]));
     }
     Ok(out)
+}
+
+pub async fn dynamic_supplement(host: &Host, route: &Route, extra: &Value) -> Result<Value> {
+    let article = &extra["article"];
+    if !article.is_object() || route.name != "dynamic" {
+        return Err("缺少动态详情".into());
+    }
+    let mut result = extra.clone();
+    result["supplemented"] = json!(true);
+    let p = &route.params;
+    let oid = {
+        let from_article = s(&article["commentIdStr"]);
+        if !from_article.is_empty() {
+            from_article
+        } else {
+            s(&p["oidStr"])
+                .if_empty(s(&p["commentIdStr"]))
+                .if_empty(s(&article["id"]))
+                .if_empty(s(&p["dynamicId"]))
+        }
+    };
+    let reply_type = {
+        let from_article = num(&article["commentType"]);
+        if from_article > 0 {
+            from_article
+        } else {
+            let from_route = num(&p["replyType"]).max(num(&p["commentType"]));
+            if from_route > 0 { from_route } else { 17 }
+        }
+    };
+    if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(result);
+    }
+    let sort = if p["commentSort"] == "time" {
+        "time"
+    } else {
+        "hot"
+    };
+    let sort_changed = (extra["comments"].is_object() || extra["commentSort"].is_string())
+        && s(&extra["commentSort"]).if_empty("hot") != sort;
+    let has_cursor = num(&p["commentNext"]) > 0 || !s(&p["commentOffset"]).is_empty();
+    let append = !sort_changed && has_cursor && extra["comments"].is_object();
+    let mut payload = json!({
+        "oidStr": oid,
+        "replyType": reply_type,
+        "sort": sort,
+    });
+    if !sort_changed && has_cursor {
+        payload["next"] = p["commentNext"].clone();
+        payload["offset"] = p["commentOffset"].clone();
+    }
+    let focus_rpid = {
+        let root = num(&p["focusRootRpid"]);
+        if root > 0 {
+            root
+        } else {
+            num(&p["focusRpid"])
+        }
+    };
+    if !append && !sort_changed && focus_rpid > 0 {
+        payload["seekRpid"] = json!(focus_rpid);
+    }
+    result["commentSort"] = json!(sort);
+    if !p["_retryNonce"].is_null() {
+        result["_retryHandled"] = p["_retryNonce"].clone();
+    }
+    let (comments, blocked) = tokio::join!(
+        video::panel(host, "comments.list", &payload, true),
+        Blocklist::read(host),
+    );
+    match blocked {
+        Ok(blocked) => video::set_watch_comments(&mut result, comments, append, &blocked),
+        Err(error) if append => result["commentsMoreError"] = json!(error),
+        Err(error) => {
+            result["comments"] = Value::Null;
+            result["commentsError"] = json!(error);
+        }
+    }
+    Ok(result)
+}
+
+pub fn apply_dynamic_supplement(page: &mut Page, extra: Value) {
+    if !extra["article"].is_object() || page.extra["article"]["id"] != extra["article"]["id"] {
+        return;
+    }
+    page.extra = extra;
 }
 
 const SPACE_TABS: &[(&str, &str)] = &[

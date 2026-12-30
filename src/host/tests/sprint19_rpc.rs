@@ -355,6 +355,7 @@ impl SourceAdapter for Sprint19MockSource {
             comment_type: Some(17),
             comment_count: 15,
             like_count: 88,
+            ..Default::default()
         })
     }
     async fn live_room_detail(&self, room_id: u64) -> Result<LiveRoomDetail, SourceError> {

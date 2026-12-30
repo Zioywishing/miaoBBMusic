@@ -567,6 +567,7 @@ mod tests {
             auth: &Value::Null,
             loading: false,
             pending: false,
+            appending: false,
             draft: "",
             position_ms: 0,
             editing: false,

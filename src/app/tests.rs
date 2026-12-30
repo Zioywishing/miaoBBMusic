@@ -1261,7 +1261,7 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     let original = b.app.scene.hit(&mut b.engine, 154., 110.).unwrap().action;
     b.app.navigate(
         &mut b.engine,
-        Route::new("comments", json!({"oid":42})),
+        Route::new("space", json!({"mid":"10001","tab":"followers"})),
         false,
     );
     b.draw();
@@ -2839,17 +2839,17 @@ fn dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges() {
         0.
     );
 
-    // Nested drawer return: dynamic -> comments -> Back.
+    // Nested drawer return: space(followers) -> space(followers, other user) -> Back.
     b.app.navigate(
         &mut b.engine,
-        Route::new("dynamic", json!({"dynamicId": "1001"})),
+        Route::new("space", json!({"mid":"10001","tab":"followers"})),
         false,
     );
     b.settled();
     b.app.last_leave = None;
     b.app.navigate(
         &mut b.engine,
-        Route::new("comments", json!({"oid": 42})),
+        Route::new("space", json!({"mid":"10002","tab":"followers"})),
         false,
     );
     b.settled();
@@ -2861,7 +2861,8 @@ fn dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges() {
         assert!(b.app.back(&mut b.engine));
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    assert_eq!(b.app.screen.route.name, "dynamic");
+    assert_eq!(b.app.screen.route.name, "space");
+    assert_eq!(b.app.screen.route.params["tab"], "followers");
     assert!(b.app.leaving_dialog.is_some());
     assert!(b.app.previous.is_some());
     // Step mid-exit (~80 ms): returning parent stays completely opaque & static,
@@ -4507,4 +4508,244 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
     );
     b.settled();
     assert!(b.app.popup.closing().is_none());
+}
+
+#[test]
+fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_error() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.app.set_reduced_motion(true);
+    b.app.navigate(&mut b.engine, Route::root("messages"), false);
+    b.settled();
+
+    let gen_before = b.app.generation;
+    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], false);
+
+    let like_action = b
+        .app
+        .screen
+        .page
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Row { buttons, .. } => buttons.iter().find_map(|btn| {
+                matches!(&btn.action, Action::Run("comments.like", _)).then(|| btn.action.clone())
+            }),
+            _ => None,
+        })
+        .expect("messages page must expose comments.like button");
+
+    // Dispatch optimistic like: UI flips to liked immediately before the host completes.
+    b.app.dispatch(&mut b.engine, like_action.clone());
+    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], true);
+    assert!(b.app.optimistic.is_some());
+
+    // Simulate a server error: state rolls back cleanly to false and notifies user.
+    b.app.receive(
+        &mut b.engine,
+        Event::Mutated(gen_before, "comments.like", Err("网络异常".into())),
+    );
+    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], false);
+    assert!(b.app.optimistic.is_none());
+    assert!(
+        b.app
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("网络异常"))
+    );
+
+    // Dispatch again and let the real fixture host succeed: stays liked with ZERO page reload.
+    b.app.dispatch(&mut b.engine, like_action);
+    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], true);
+    b.settled();
+    assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], true);
+    assert_eq!(
+        b.app.generation, gen_before,
+        "optimistic comments.like must not trigger self.load(true)"
+    );
+}
+
+#[test]
+fn optimistic_dynamic_like_syncs_count_and_rolls_back_on_error() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+
+    let orig_liked = b.app.screen.page.extra["article"]["liked"] == true;
+    let orig_count = b.app.screen.page.extra["article"]["likeCount"]
+        .as_u64()
+        .unwrap_or(0);
+    let gen_before = b.app.generation;
+
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run(
+            "dynamic.like",
+            json!({"dynamicId": "9876543210123456789", "like": !orig_liked}),
+        ),
+    );
+    assert_eq!(
+        b.app.screen.page.extra["article"]["liked"],
+        json!(!orig_liked)
+    );
+    let expected_after = if orig_liked {
+        orig_count.saturating_sub(1)
+    } else {
+        orig_count + 1
+    };
+    assert_eq!(
+        b.app.screen.page.extra["article"]["likeCount"],
+        json!(expected_after)
+    );
+
+    // Rollback on failure restores exact original liked flag and count.
+    b.app.receive(
+        &mut b.engine,
+        Event::Mutated(gen_before, "dynamic.like", Err("点赞失败".into())),
+    );
+    assert_eq!(
+        b.app.screen.page.extra["article"]["liked"],
+        json!(orig_liked)
+    );
+    assert_eq!(
+        b.app.screen.page.extra["article"]["likeCount"],
+        json!(orig_count)
+    );
+    assert_eq!(b.app.generation, gen_before);
+}
+
+#[test]
+fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.app.navigate(&mut b.engine, Route::root("messages"), false);
+    b.settled();
+
+    let reply_action = b
+        .app
+        .screen
+        .page
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Row { buttons, .. } => buttons
+                .iter()
+                .find(|btn| btn.label == "回复")
+                .map(|btn| btn.action.clone()),
+            _ => None,
+        })
+        .expect("messages reply row must expose 回复 button");
+    assert!(
+        matches!(&reply_action, Action::Go(r) if r.name == "detail" && r.params["autoReply"] == true)
+    );
+
+    b.app.dispatch(&mut b.engine, reply_action);
+    b.settled();
+
+    assert_eq!(b.app.screen.route.name, "detail");
+    let focused = b
+        .app
+        .discussion
+        .focused
+        .as_ref()
+        .expect("focused comment state must be loaded");
+    assert_eq!(focused.root_rpid, 900002);
+    assert_eq!(focused.target_rpid, 900003);
+    assert!(focused.root.is_some());
+    assert!(
+        b.app.discussion.thread.is_some(),
+        "child reply target must automatically open inline thread"
+    );
+    let composer = b
+        .app
+        .discussion
+        .composer
+        .as_ref()
+        .expect("autoReply must automatically open unified comment editor");
+    assert_eq!(composer["payload"]["root"], 900002);
+    assert_eq!(composer["payload"]["parent"], 900003);
+    assert!(b.app.editor.active);
+}
+
+#[test]
+fn dynamic_page_renders_wide_and_narrow_with_unified_comments_and_composer() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    let route = Route::new("dynamic", json!({"dynamicId": "9876543210123456789"}));
+    assert!(!crate::social_ui::is_drawer(&route));
+    b.app.navigate(&mut b.engine, route, false);
+    b.settled();
+
+    assert!(b.app.scene.lanes.contains_key("dynamic-body"));
+    assert!(b.app.scene.lanes.contains_key("dynamic-side-comments"));
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("watch.compose", _))),
+        "wide dynamic page must mount unified comment composer"
+    );
+
+    // Narrow mobile layout uses continuous scroll lane + pinned bottom composer.
+    b.resize(390., 844., 1.);
+    b.draw();
+    assert!(b.app.scene.lanes.contains_key("dynamic-mobile-comments"));
+    assert!(
+        b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Run("watch.compose", _))),
+        "narrow dynamic page must mount unified bottom comment composer"
+    );
+}
+
+#[test]
+fn local_patch_removes_watch_later_without_full_reload() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.app.set_reduced_motion(true);
+    b.app.navigate(&mut b.engine, Route::root("later"), false);
+    b.settled();
+
+    let before_len = b.app.screen.page.extra["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(before_len > 0);
+    let gen_before = b.app.generation;
+    let remove = b
+        .app
+        .screen
+        .page
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Row { buttons, .. } => buttons.iter().find_map(|btn| {
+                matches!(&btn.action, Action::Run("watchLater.remove", _))
+                    .then(|| btn.action.clone())
+            }),
+            _ => None,
+        })
+        .expect("later page must expose watchLater.remove");
+
+    b.app.dispatch(&mut b.engine, remove);
+    b.settled();
+
+    let after_len = b.app.screen.page.extra["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(after_len + 1, before_len);
+    assert_eq!(
+        b.app.generation, gen_before,
+        "watchLater.remove must patch in place without triggering self.load(true)"
+    );
 }

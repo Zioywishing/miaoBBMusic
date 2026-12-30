@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSummary {
     pub bvid: String,
     pub title: String,
@@ -770,6 +770,22 @@ pub struct DynamicArticleDetail {
     pub comment_count: u64,
     #[serde(default)]
     pub like_count: u64,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default)]
+    pub forward_count: u64,
+    #[serde(default)]
+    pub following: Option<bool>,
+    #[serde(default)]
+    pub emotes: Vec<CommentEmote>,
+    #[serde(default)]
+    pub video: Option<VideoSummary>,
+    #[serde(default)]
+    pub live: Option<DynamicLiveCard>,
+    #[serde(default)]
+    pub pgc: Option<DynamicPgcCard>,
+    #[serde(default)]
+    pub orig: Option<Box<DynamicOriginItem>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -799,7 +815,7 @@ pub struct DynamicFeedItem {
     pub comment_type: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicOriginItem {
     pub deleted: bool,
     pub deleted_reason: Option<String>,
@@ -844,6 +860,8 @@ pub struct MessageTarget {
     pub bvid: Option<String>,
     pub aid: Option<u64>,
     pub oid_str: Option<String>,
+    #[serde(default)]
+    pub dynamic_id: Option<String>,
     pub reply_type: Option<u32>,
     pub rpid: Option<u64>,
     pub root_rpid: Option<u64>,

@@ -117,6 +117,7 @@ pub struct Ui<'a> {
     pub discussion: Option<&'a crate::app::Discussion>,
     pub loading: bool,
     pub pending: bool,
+    pub appending: bool,
     pub draft: &'a str,
     pub position_ms: u64,
     pub editing: bool,

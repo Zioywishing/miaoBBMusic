@@ -421,6 +421,18 @@ pub trait SourceAdapter: Send + Sync {
         page.reply_type = reply_type;
         Ok(page)
     }
+    async fn comments_main_typed_with_seek(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+        _seek_rpid: Option<u64>,
+    ) -> Result<CommentsPage, SourceError> {
+        self.comments_main_typed(oid, reply_type, sort, next, offset)
+            .await
+    }
     async fn comments_replies_typed(
         &self,
         oid: u64,
@@ -1561,6 +1573,21 @@ impl SourceAdapter for BilibiliSource {
         Ok(self
             .client
             .comments_main_typed(oid, reply_type, sort, next, offset)
+            .await?)
+    }
+
+    async fn comments_main_typed_with_seek(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+        seek_rpid: Option<u64>,
+    ) -> Result<CommentsPage, SourceError> {
+        Ok(self
+            .client
+            .comments_main_typed_with_seek(oid, reply_type, sort, next, offset, seek_rpid)
             .await?)
     }
 

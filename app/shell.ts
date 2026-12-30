@@ -109,8 +109,9 @@ function resolvePage({ route, params }: ShellState): Page {
       return {
         view: 'social',
         key: 'article/' + (params?.dynamicId ?? params?.id ?? ''),
-        depth: 1,
+        depth: 2,
         wide: true,
+        sticky: true,
       };
     case 'live':
       return Number(params?.roomId) > 0
@@ -123,9 +124,16 @@ function resolvePage({ route, params }: ShellState): Page {
         depth: 3,
         wide: true,
       };
+    case 'comments':
+      return {
+        view: 'social',
+        key: 'comments/' + (params?.oidStr ?? params?.videoId ?? ''),
+        depth: 3,
+        wide: true,
+        sticky: true,
+      };
     case 'space':
     case 'groups':
-    case 'comments':
       return {
         view: 'social',
         key: route + '/' + (params?.mid ?? ''),

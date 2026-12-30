@@ -588,7 +588,7 @@ fn append_watch_comments(previous: &mut Value, page: &mut Value) {
     page["items"] = Value::Array(combined);
 }
 
-fn set_watch_comments(
+pub(super) fn set_watch_comments(
     extra: &mut Value,
     response: Result<Option<Value>>,
     append: bool,
@@ -699,7 +699,18 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
         && num(&p["partNumber"]) == 0
         && p["startMs"].is_null();
     let can_interact = data["pgc"]["canInteract"] != false;
-    let focus_comment = num(&p["focusRpid"]) != 0 || num(&p["focusRootRpid"]) != 0;
+    let focus_rpid = {
+        let root = num(&p["focusRootRpid"]);
+        if root > 0 {
+            root
+        } else {
+            num(&p["focusRpid"])
+        }
+    };
+    let focus_comment = focus_rpid != 0;
+    if !append && !sort_changed && focus_comment {
+        comments["seekRpid"] = json!(focus_rpid);
+    }
     let comment_request = panel(
         host,
         "comments.list",
@@ -954,7 +965,7 @@ pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
     page.extra = extra;
 }
 
-async fn panel(host: &Host, method: &str, payload: &Value, enabled: bool) -> Result<Option<Value>> {
+pub(super) async fn panel(host: &Host, method: &str, payload: &Value, enabled: bool) -> Result<Option<Value>> {
     if !enabled {
         return Ok(None);
     }

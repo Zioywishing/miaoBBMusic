@@ -709,9 +709,12 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        action(&comments, "表情"),
-        &Action::Run("ui.params", json!({"emotes":true}))
+    assert!(comments.extra["comments"]["items"].is_array());
+    assert!(
+        !comments
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Buttons(bs) if bs.iter().any(|x| x.label == "表情")))
     );
     let live = load(
         &host,

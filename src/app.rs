@@ -588,6 +588,7 @@ pub struct App {
     fetching: bool,
     appending: bool,
     mutation: Option<(&'static str, Value)>,
+    optimistic: Option<navigation::OptimisticRollback>,
     request: Option<AbortHandle>,
     extras: Option<AbortHandle>,
     refresh: Option<Instant>,
@@ -776,6 +777,7 @@ impl App {
             fetching: false,
             appending: false,
             mutation: None,
+            optimistic: None,
             request: None,
             extras: None,
             refresh: None,
@@ -1384,6 +1386,7 @@ impl App {
             && !self.discussion.panel.active()
             && !(self.screen.route.name == "following" && self.following.loading)
             && self.discussion.thread.as_ref().is_none_or(|v| !v.loading)
+            && self.discussion.focused.as_ref().is_none_or(|v| !v.loading)
             && !(self.discussion.grid && self.discussion.emotes.pending)
             && !self.discussion.sending
             && !self.inbox.pending
@@ -1732,6 +1735,13 @@ impl App {
     }
 
     pub(crate) fn maybe_autofill(&mut self) {
+        let lane_id = if self.screen.route.name == "space"
+            && crate::social_ui::is_drawer(&self.screen.route)
+        {
+            "space.relations"
+        } else {
+            "page"
+        };
         if !self.rebuild
             && self.fills < 2
             && self.screen.page.next.is_some()
@@ -1742,7 +1752,7 @@ impl App {
             && self
                 .scene
                 .lanes
-                .get("page")
+                .get(lane_id)
                 .is_some_and(|l| l.state.max_offset()[1] - l.state.offset()[1] < 420.)
         {
             self.fills += 1;

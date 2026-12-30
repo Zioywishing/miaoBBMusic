@@ -508,6 +508,7 @@ impl SourceAdapter for Sprint12MockSource {
                 time: 1_700_000_000,
                 target: Some(MessageTarget {
                     oid_str: Some("100001".into()),
+                    dynamic_id: None,
                     reply_type: Some(1),
                     kind: "video".into(),
                     bvid: Some("BV1GJ411x7h7".into()),

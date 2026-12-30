@@ -10,19 +10,25 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
         "comments.list"
     };
     let first_page = p["next"].is_null() && p["offset"].is_null() && num(&p["page"]) <= 1;
-    let (data, core, blocked, emotes) = tokio::join!(
-        call(host, method, p.clone()),
+    let mut req = p.clone();
+    let focus_rpid = {
+        let root_f = num(&p["focusRootRpid"]);
+        if root_f > 0 {
+            root_f
+        } else {
+            num(&p["focusRpid"])
+        }
+    };
+    if !thread && first_page && focus_rpid > 0 {
+        req["seekRpid"] = json!(focus_rpid);
+    }
+    if !thread && req["sort"].is_null() && !s(&p["commentSort"]).is_empty() {
+        req["sort"] = p["commentSort"].clone();
+    }
+    let (data, core, blocked) = tokio::join!(
+        call(host, method, req),
         call(host, "app.getCoreSnapshot", json!({})),
         Blocklist::read(host),
-        async {
-            if first_page {
-                call(host, "comments.emotePanel", json!({"business":"reply"}))
-                    .await
-                    .ok()
-            } else {
-                None
-            }
-        }
     );
     let mut data = data?;
     let core = core?;
@@ -51,34 +57,11 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
             Action::Go(Route::root("login")),
         )]));
     } else {
-        let mut controls = vec![Button::new(
+        let controls = vec![Button::new(
             if thread { "回复楼主" } else { "写评论" },
             ctx.compose(root, "", ""),
         )];
-        let show = yes(&p["emotes"]);
-        controls.push(
-            Button::new(
-                if show { "收起表情" } else { "表情" },
-                Action::Run("ui.params", json!({"emotes":!show})),
-            )
-            .active(show),
-        );
         out.blocks.push(Block::Buttons(controls));
-        if show && let Some(panel) = &emotes {
-            for package in items(&panel["packages"]) {
-                let choices: Vec<_> = items(&package["emotes"])
-                    .iter()
-                    .filter_map(|item| {
-                        let text = s(&item["text"]);
-                        (!text.is_empty()).then(|| Button::new(text, ctx.compose(root, "", text)))
-                    })
-                    .collect();
-                if !choices.is_empty() {
-                    out.blocks.push(Block::Section(s(&package["name"]).into()));
-                    out.blocks.push(Block::Buttons(choices));
-                }
-            }
-        }
     }
 
     let top = if thread {
@@ -114,15 +97,16 @@ pub(super) async fn list(host: &Host, route: &Route) -> Result<Page> {
             )]));
         }
     }
-    let emote_packages = emotes
-        .as_ref()
-        .map(|panel| panel["packages"].clone())
-        .unwrap_or(Value::Null);
+    let sort = if p["commentSort"] == "time" || p["sort"] == "time" {
+        "time"
+    } else {
+        "hot"
+    };
     out.extra = json!({
         "comments": data,
+        "commentSort": sort,
         "settings": core["settings"],
         "auth": core["auth"],
-        "emotePackages": emote_packages,
     });
     Ok(out)
 }

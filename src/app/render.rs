@@ -170,6 +170,10 @@ fn screen(
         social_ui::render(ui, page, x, y, w);
         return Some(stage);
     }
+    if matches!(ui.route.name, "dynamic" | "comments") {
+        social_ui::render_full_page(ui, page, x, y, w, height, bottom);
+        return None;
+    }
     let fixed_following = if ui.route.name == "following" {
         social_ui::following_header_height(ui, page)
     } else {
@@ -301,6 +305,30 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup) {
         }
         crate::watch::comment_editor(ui);
         return;
+    }
+    if let Modal::Input(_, Action::Run(method @ ("live.sendDanmaku" | "danmaku.send"), _)) =
+        dialog
+    {
+        let touch_inline = w <= crate::chrome::NARROW
+            || ui.settings["coarsePointer"]
+                .as_bool()
+                .unwrap_or(cfg!(target_os = "android"));
+        if touch_inline {
+            popup.scrim(ui, p.scrim);
+            let ime = ui.settings["imeHeight"].as_f64().unwrap_or_default() as f32;
+            let safe = ui.settings["safeAreaInsetBottom"]
+                .as_f64()
+                .unwrap_or_default() as f32;
+            let sheet_h = 62. + ime.max(safe);
+            popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
+            let placeholder = if *method == "live.sendDanmaku" {
+                "发条直播弹幕…"
+            } else {
+                "发个弹幕见证当下…"
+            };
+            crate::watch::inline_send_editor(ui, placeholder);
+            return;
+        }
     }
     let dialog_window = matches!(
         dialog,
@@ -1168,7 +1196,7 @@ impl App {
             },
             "settings": {"themeMode": settings["themeMode"], "followSystem": settings["followSystem"]},
             "systemDark": self.system_dark, "fullscreen": full, "reduced": self.reduced,
-            "loading": self.loading || self.appending || self.mutation.is_some(),
+            "loading": self.loading || self.appending || (self.mutation.is_some() && self.optimistic.is_none()),
             "coarse": self.coarse, "toast": self.toast.as_ref().map(|t| &t.0)
         });
         // Fullscreen entry already knows both endpoints. Shrinking needs
@@ -1277,7 +1305,8 @@ impl App {
                 following: Some(&self.following),
                 discussion: Some(&self.discussion),
                 loading: self.loading && backing.is_none(),
-                pending: self.mutation.is_some() || self.appending,
+                pending: self.mutation.is_some() && self.optimistic.is_none(),
+                appending: self.appending,
                 draft: &editor.text,
                 position_ms: self.player.status.position_ms,
                 editing: editor.active && self.modal.is_none(),

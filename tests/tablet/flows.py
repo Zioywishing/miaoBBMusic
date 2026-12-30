@@ -58,10 +58,17 @@ def browse():
     nav("following")
     check("following", "following", has="go.detail", shot=True)
     nav("messages")
-    check("messages", "messages", has="go.comments", shot=True)
-    tap("go.comments")
-    check("comments", "comments", has="input.comments.post", shot=True)
-    key()
+    check("messages", "messages", has="go.detail", shot=True)
+    tap("go.detail", {"autoReply": True})
+    check("messages-reply-jump", "detail", editing=True, modal="input", shot=True)
+    for _ in range(2):
+        if read()["modal"] == "input":
+            key(delay=.45)
+    check("messages-reply-cancel", "detail", modal="", editing=False, has="watch.compose")
+    if hits(read(), "watch.threadBack"):
+        key(delay=.45)
+    key(delay=.45)
+    check("messages-return", "messages", has="go.detail")
     for tab in ("at", "like", "system"):
         change("messages", "tab", tab)
     nav("downloads")

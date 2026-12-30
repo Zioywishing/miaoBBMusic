@@ -9384,3 +9384,256 @@ async fn bilibili_client_reset_network_connections_preserves_session_cookies_and
     assert_eq!(client.csrf_token().as_deref(), Some("csrf123"));
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn extract_message_target_separates_draw_dynamic_id_from_album_oid() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "id": 0, "time": 0, "is_end": true },
+                "items": [
+                    {
+                        "id": 901,
+                        "user": { "mid": 77, "nickname": "听众A", "avatar": "//i0.hdslb.com/a.jpg" },
+                        "item": {
+                            "subject_id": 123456,
+                            "root_id": 5001,
+                            "source_id": 5002,
+                            "business_id": 11,
+                            "title": "画册图文动态",
+                            "uri": "https://t.bilibili.com/9876543210123456789",
+                            "source_content": "很好看！",
+                            "target_reply_content": "原评论"
+                        },
+                        "reply_time": 1700000200,
+                        "like_state": 0
+                    },
+                    {
+                        "id": 902,
+                        "user": { "mid": 78, "nickname": "听众B", "avatar": "//i0.hdslb.com/b.jpg" },
+                        "item": {
+                            "subject_id": 654321,
+                            "root_id": 6001,
+                            "source_id": 6001,
+                            "business_id": 11,
+                            "title": "Opus图文动态",
+                            "uri": "https://www.bilibili.com/opus/8876543210123456789?from=msg",
+                            "source_content": "拍得不错"
+                        },
+                        "reply_time": 1700000100,
+                        "like_state": 1
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct12"))
+            .unwrap();
+    let page = authed.messages_reply(None, None).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    let t0 = page.items[0].target.as_ref().unwrap();
+    assert_eq!(t0.kind, "dynamic");
+    assert_eq!(t0.reply_type, Some(11));
+    assert_eq!(t0.oid_str.as_deref(), Some("123456"));
+    assert_eq!(t0.dynamic_id.as_deref(), Some("9876543210123456789"));
+    assert!(!t0.liked);
+
+    let t1 = page.items[1].target.as_ref().unwrap();
+    assert_eq!(t1.kind, "dynamic");
+    assert_eq!(t1.reply_type, Some(11));
+    assert_eq!(t1.oid_str.as_deref(), Some("654321"));
+    assert_eq!(t1.dynamic_id.as_deref(), Some("8876543210123456789"));
+    assert!(t1.liked);
+}
+
+#[tokio::test]
+async fn opus_detail_populates_liked_forward_following_emotes_and_top_pics() {
+    use miaobb_native_core::domain::catalog::DynamicArticleBlock;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/opus/detail"))
+        .and(query_param("id", "9876543210123456789"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "item": {
+                    "id_str": "9876543210123456789",
+                    "basic": {
+                        "comment_id_str": "456789",
+                        "comment_type": 11
+                    },
+                    "modules": [
+                        {
+                            "module_type": "MODULE_TYPE_TITLE",
+                            "module_title": { "text": "图文标题" }
+                        },
+                        {
+                            "module_type": "MODULE_TYPE_AUTHOR",
+                            "module_author": {
+                                "mid": 10001,
+                                "name": "音乐现场",
+                                "face": "//i0.hdslb.com/face.jpg",
+                                "pub_time": "2026年12月30日",
+                                "following": true
+                            }
+                        },
+                        {
+                            "module_type": "MODULE_TYPE_TOP",
+                            "module_top": {
+                                "display": {
+                                    "album": {
+                                        "pics": [
+                                            { "url": "//i0.hdslb.com/top1.jpg", "width": 1200, "height": 800 }
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "module_type": "MODULE_TYPE_CONTENT",
+                            "module_content": {
+                                "paragraphs": [
+                                    {
+                                        "para_type": 1,
+                                        "text": {
+                                            "nodes": [
+                                                { "type": "TEXT_NODE_TYPE_WORD", "word": { "words": "现场超棒" } },
+                                                {
+                                                    "type": "TEXT_NODE_TYPE_EMOJI",
+                                                    "emoji": {
+                                                        "text": "[doge]",
+                                                        "url": "//i0.hdslb.com/doge.png",
+                                                        "size": 1
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "module_type": "MODULE_TYPE_STAT",
+                            "module_stat": {
+                                "like": { "count": 128, "status": true },
+                                "comment": { "count": 33 },
+                                "forward": { "count": 42 }
+                            }
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct12"))
+            .unwrap();
+    let detail = client.dynamic_detail("9876543210123456789").await.unwrap();
+    assert_eq!(detail.title, "图文标题");
+    assert_eq!(detail.comment_id_str.as_deref(), Some("456789"));
+    assert_eq!(detail.comment_type, Some(11));
+    assert!(detail.liked);
+    assert_eq!(detail.like_count, 128);
+    assert_eq!(detail.comment_count, 33);
+    assert_eq!(detail.forward_count, 42);
+    assert_eq!(detail.following, Some(true));
+    assert!(detail.blocks.iter().any(|b| matches!(
+        b,
+        DynamicArticleBlock::Image { url, .. } if url == "https://i0.hdslb.com/top1.jpg"
+    )));
+    assert_eq!(detail.emotes.len(), 1);
+    assert_eq!(detail.emotes[0].text, "[doge]");
+}
+
+#[tokio::test]
+async fn following_dynamic_feed_draw_backfills_up_to_5_pages() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+
+    let server = MockServer::start().await;
+    let video_item = |id: &str| {
+        serde_json::json!({
+            "id_str": id,
+            "type": "DYNAMIC_TYPE_AV",
+            "modules": {
+                "module_author": { "mid": 100, "name": "UP", "face": "https://i0.hdslb.com/u.jpg", "pub_ts": 1700000000 },
+                "module_dynamic": {
+                    "major": {
+                        "type": "MAJOR_TYPE_ARCHIVE",
+                        "archive": { "bvid": "BV1TEST00001", "title": "视频", "cover": "//i0.hdslb.com/v.jpg" }
+                    }
+                }
+            }
+        })
+    };
+    // Pages 1..3 have only videos; page 4 has a draw post.
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param_is_missing("offset"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "data": { "has_more": true, "offset": "c2", "items": [video_item("v1")] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("offset", "c2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "data": { "has_more": true, "offset": "c3", "items": [video_item("v2")] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("offset", "c3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "data": { "has_more": true, "offset": "c4", "items": [video_item("v3")] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("offset", "c4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "c5",
+                "items": [{
+                    "id_str": "draw-page-4",
+                    "type": "DYNAMIC_TYPE_DRAW",
+                    "modules": {
+                        "module_author": { "mid": 100, "name": "UP", "face": "https://i0.hdslb.com/u.jpg", "pub_ts": 1700000000 },
+                        "module_dynamic": {
+                            "major": {
+                                "type": "MAJOR_TYPE_OPUS",
+                                "opus": { "summary": { "text": "第4页图文" }, "pics": [{ "url": "//i0.hdslb.com/p4.jpg", "width": 800, "height": 600 }] }
+                            }
+                        }
+                    }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct12"))
+            .unwrap();
+    let page = authed
+        .following_dynamic_feed("draw", None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "draw-page-4");
+    assert_eq!(page.offset, "c5");
+}
