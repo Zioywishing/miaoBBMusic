@@ -93,7 +93,7 @@ fn post_rows(list: &Value, blocked: &Blocklist) -> Vec<Value> {
             "deleted":yes(&origin["deleted"]),
             "origin":origin.is_object()&&!blocked.hides(&origin["authorMid"],s(&origin["text"])),
             "typed":typed(item),"aid":num(&item["video"]["aid"])>0,
-            "dynamic":num(&item["id"])>0,
+            "hasId":!s(&item["id"]).is_empty(), "dynamic":num(&item["id"])>0,
             "videoId":(["bvid","id","videoId"].iter().any(|k|!s(&item["video"][k]).is_empty())),
             "videoComments":matches!(num(&item["commentType"]),0|1),
             "article":yes(&item["hasFullArticle"]),"liked":yes(&item["liked"]),
@@ -187,6 +187,37 @@ fn dynamics(out: &mut Page, list: &mut Value, key: &str, posts: Vec<Post>) -> Re
     }
     out.extra[key] = Value::Array(selected);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn opaque_dynamic_ids_keep_a_card_target_without_becoming_numeric_comment_ids() {
+    use crate::bindings::view::PostLink;
+    let program = crate::script::Script::new().unwrap().program();
+    let blocked = Blocklist {
+        creators: HashSet::new(),
+        keywords: vec![],
+    };
+    let data = json!([
+        {"kind":"draw","id":"dyn-draw-2","commentType":11,"commentIdStr":"700001"},
+        {"kind":"forward","id":"opaque"},
+        {"kind":"draw","id":""},
+        {"kind":"draw","id":"18446744073709551615"},
+    ]);
+    let plan: Posts = program
+        .social(
+            &json!({"type":"posts","mode":"all","rows":post_rows(&data,&blocked),
+       "attempt":1,"rich":true,"more":false,"fresh":false}),
+        )
+        .unwrap();
+    assert_eq!(plan.selected.len(), 4);
+    let links = |i: usize| plan.selected[i].binding;
+    assert!(matches!(links(0).card, PostLink::Dynamic));
+    assert!(matches!(links(0).discussion, PostLink::TypedComments));
+    assert!(matches!(links(1).card, PostLink::Dynamic));
+    assert!(matches!(links(1).discussion, PostLink::None));
+    assert!(matches!(links(2).card, PostLink::None));
+    assert!(matches!(links(3).discussion, PostLink::Dynamic));
 }
 
 #[cfg(test)]

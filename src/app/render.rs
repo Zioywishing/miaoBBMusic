@@ -458,11 +458,9 @@ fn mount_content(
                     Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
                     Row::Relations => social_ui::relations(ui, page, area),
                     Row::Errors => social_ui::error_blocks(ui, page, area),
-                    Row::GroupList {
-                        mode,
-                        width,
-                        editor,
-                    } => social_ui::group_list(ui, page, area, *mode, *width, editor),
+                    Row::GroupList { widget, width } => {
+                        social_ui::group_widget(ui, page, area, *width, widget)
+                    }
                     Row::FeedGate => social_ui::login_prompt(ui, area, false),
                     Row::LiveTabs => social_ui::live_tabs(ui, area),
                     Row::LiveRooms => social_ui::live_rooms(ui, page, area),
@@ -1395,7 +1393,38 @@ impl App {
               "composer":self.discussion.composer.is_some()||self.discussion.closing.is_some(),
               "closing":self.modal.is_none(),"left":bounds.left,"top":bounds.top,"right":bounds.right,"bottom":bounds.bottom})
         });
+        let mut sheets = Vec::new();
+        let mut retain = |screen: &Screen, phase: &str| {
+            let mid = screen.route.params["mid"]
+                .as_u64()
+                .or_else(|| s(&screen.route.params["mid"]).parse().ok())
+                .unwrap_or_default();
+            let user = &self.auth["user"]["id"];
+            let own = mid != 0 && Some(mid) == user.as_u64().or_else(|| s(user).parse().ok());
+            sheets.push(json!({"id":screen.page.projection.0.to_string(),"widget":social_ui::sheet_widget(&screen.route),"own":own,"phase":phase}));
+        };
+        if drawer {
+            for parent in self
+                .retained_pages
+                .values()
+                .skip(backing_index.map_or(0, |i| i + 1))
+            {
+                retain(parent, "parent");
+            }
+            retain(
+                &self.screen,
+                if self.previous.is_some() && self.leaving_dialog.is_none() {
+                    "enter"
+                } else {
+                    "current"
+                },
+            );
+        }
+        if let Some(screen) = &self.leaving_dialog {
+            retain(screen, "leave");
+        }
         let mut state = json!({
+            "sheets":sheets,
             "prompt":prompt,
             "retainingBanner":self.scene.session_banner_visible(),
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
@@ -1445,20 +1474,9 @@ impl App {
             state["transition"] = json!({"kind": "none", "elapsedMs": 0})
         }
         let scene = &mut self.scene;
-        // Changing immersive insets synchronizes layout in PageFrame. Remove
-        // the outgoing native nodes first so that sync only visits the shell.
-        let layout = if self.rebuild
-            && (self.popup.slots.is_some()
-                || matches!(self.media.transition, Some(Transition::Full { .. })))
-        {
-            None
-        } else {
-            Some(
-                scene
-                    .script
-                    .update(engine, scene.viewport, scene.root, &state)?,
-            )
-        };
+        // Save the outgoing geometry and release native children before a
+        // reactive scope can unmount its attachment. Sampling-only frames
+        // reuse the committed tree and keep their native children.
         let offsets = if self.rebuild {
             scene.momentum.clear();
             if self.offsets.is_none() {
@@ -1494,12 +1512,9 @@ impl App {
         } else {
             None
         };
-        let layout = match layout {
-            Some(layout) => layout,
-            None => scene
-                .script
-                .update(engine, scene.viewport, scene.root, &state)?,
-        };
+        let layout = scene
+            .script
+            .update(engine, scene.viewport, scene.root, &state)?;
         self.popup.slots = layout.dialog.as_ref().map(|d| (d.transform, d.opacity));
         let p = Palette::new(layout.dark);
         if let Some(mut offsets) = offsets {
@@ -1989,7 +2004,7 @@ impl App {
             if !full && !flat {
                 chrome::bind_session(&mut ui, layout.banner);
             }
-            ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
+            ui.parent = ui.scene.layer(ui.engine, layout.underlay, w, h);
             let split = self
                 .modal
                 .as_ref()
@@ -2067,14 +2082,13 @@ impl App {
             if !mini {
                 self.overlays.mini_exit(&mut ui);
             }
+            // Every sheet has a dedicated LIM parent. Ancestors and the
+            // outgoing layer remain painted without registering input.
             if drawer {
-                // Render any stacked parent drawers behind the active child
-                // drawer so forward drawer-to-drawer navigation (e.g.
-                // dynamic -> comments / image) keeps the parent visible.
                 let parent_start = backing_index.map_or(0, |i| i + 1);
-                let parent_drawers = self.retained_pages.values().skip(parent_start);
-                let has_parent_drawer = parent_drawers.len() > 0;
-                for (idx, ancestor) in parent_drawers.enumerate() {
+                for (idx, ancestor) in self.retained_pages.values().skip(parent_start).enumerate() {
+                    let sheet = &layout.sheets[idx];
+                    ui.parent = ui.scene.layer(ui.engine, sheet.node, w, h);
                     let saved_route = ui.route;
                     let saved_loading = ui.loading;
                     ui.route = &parent_routes[idx];
@@ -2084,51 +2098,29 @@ impl App {
                     }
                     let saved_order = std::mem::take(&mut ui.scene.order);
                     crate::controls::layer(&mut ui, None, None, false, |ui| {
-                        if ancestor.route.name == "image" {
-                            social_ui::gallery(ui);
-                        } else if idx == 0 {
-                            social_ui::relation_sheet(ui, &ancestor.page);
-                        } else {
-                            social_ui::drawer_content(ui, &ancestor.page);
-                        }
+                        social_ui::sheet_widget_content(ui, &ancestor.page, sheet, false);
                     });
                     ui.scene.order = saved_order;
                     ui.route = saved_route;
                     ui.loading = saved_loading;
                 }
+                let active = &layout.sheets[parent_routes.len()];
+                ui.parent = ui.scene.layer(ui.engine, active.node, w, h);
                 ui.route = active_drawer.as_ref().unwrap_or(&self.screen.route);
                 ui.loading = self.loading;
-                if self.leaving_dialog.is_some() {
-                    // Returning via Back from a nested child drawer: keep the
-                    // parent drawer completely opaque at rest with no duplicate scrim.
-                    if has_parent_drawer && self.screen.route.name != "image" {
-                        ui.hit(0., 0., w, h, Action::Back);
-                        social_ui::drawer_content(&mut ui, &self.screen.page);
-                    } else {
-                        if self.screen.route.name == "image" {
-                            social_ui::gallery(&mut ui);
-                        } else {
-                            social_ui::relation_sheet(&mut ui, &self.screen.page);
-                        }
-                    }
-                } else if self.previous.is_some() {
-                    self.dialog_motion.draw_entering(
-                        &mut ui,
-                        &self.screen.page,
-                        !has_parent_drawer,
-                    );
-                } else if has_parent_drawer && self.screen.route.name != "image" {
-                    ui.hit(0., 0., w, h, Action::Back);
-                    social_ui::drawer_content(&mut ui, &self.screen.page);
+                if self.previous.is_some() && self.leaving_dialog.is_none() {
+                    self.dialog_motion
+                        .draw_entering(&mut ui, &self.screen.page, active);
                 } else {
-                    if self.screen.route.name == "image" {
-                        social_ui::gallery(&mut ui);
-                    } else {
-                        social_ui::relation_sheet(&mut ui, &self.screen.page);
-                    }
+                    social_ui::sheet_widget_content(&mut ui, &self.screen.page, active, false);
                 }
             }
             if let Some(leaving) = &self.leaving_dialog {
+                let sheet = layout
+                    .sheets
+                    .last()
+                    .ok_or_else(|| anyhow::anyhow!("missing outgoing sheet"))?;
+                ui.parent = ui.scene.layer(ui.engine, sheet.node, w, h);
                 let route = ui.route;
                 let loading = ui.loading;
                 ui.route = leaving_route.as_ref().unwrap_or(&leaving.route);
@@ -2137,10 +2129,11 @@ impl App {
                     ui.offsets.entry(id).or_insert(pos);
                 }
                 self.dialog_motion
-                    .draw_leaving(&mut ui, &leaving.page, !drawer);
+                    .draw_leaving(&mut ui, &leaving.page, sheet);
                 ui.route = route;
                 ui.loading = loading;
             }
+            ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
             let notice_active = self.notice.is_some();
             if let Some(notice) = self.notice.as_ref().or(self.closing_notice.as_ref())
                 && self.modal.is_none()
@@ -2279,7 +2272,7 @@ impl App {
         let status = &self.player.status;
         let live_moving = status.live
             && !status.paused
-            && self.settings["showDanmaku"] == true
+            && self.scene.preferences.comments
             && self.live_chat.is_enabled();
         let sig = (!live_moving).then(|| {
             let pos = status.position_ms;
@@ -2317,7 +2310,7 @@ impl App {
                 danmaku,
                 overlays: self.controllers.overlays(self.media.controller_epoch, pos),
                 live_paused_overlay: status.live
-                    && self.settings["showDanmaku"] == true
+                    && self.scene.preferences.comments
                     && self.live_chat.is_enabled(),
                 reduced: self.reduced,
             }
@@ -2345,7 +2338,7 @@ impl App {
             // A clock tick only changes the two small ink layers. The page,
             // including any scrollers and the editor, stays mounted.
             let t = chrome::ease(crate::motion::elapsed(start).as_secs_f32() * 1000.);
-            let enter_gallery = self.screen.route.name == "image";
+            let enter_gallery = social_ui::is_gallery(&self.screen.route);
             if social_ui::is_drawer(&self.screen.route) && self.leaving_dialog.is_none() {
                 self.dialog_motion.sample_entering(
                     engine,
@@ -2363,7 +2356,7 @@ impl App {
                     .sample_entering(engine, w, h, 1., enter_gallery)?;
             }
             if let Some(leaving) = &self.leaving_dialog {
-                let leave_gallery = leaving.route.name == "image";
+                let leave_gallery = social_ui::is_gallery(&leaving.route);
                 self.dialog_motion.sample_leaving(
                     engine,
                     w,

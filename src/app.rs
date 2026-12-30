@@ -728,7 +728,7 @@ impl App {
             wake: wake.clone(),
         };
         let now = Instant::now();
-        let scene = Scene::new_at(engine, view.viewport, now)?;
+        let mut scene = Scene::new_at(engine, view.viewport, now)?;
         let program = scene.script.program();
         let home = Route::new(
             "home",
@@ -737,7 +737,7 @@ impl App {
             "last":settings["lastFeedCategory"]}),
             )?,
         );
-        let playback_policy = session::boot(&program, &snapshot["auth"], &settings)?;
+        let playback_policy = session::boot(&program, &snapshot["auth"], &settings, &mut scene)?;
         let settings_io =
             session::Writer::new(program.clone(), handle.clone(), host.clone(), wake.clone());
         let tab_cache = router::Resources::new(program);
@@ -1749,11 +1749,11 @@ impl App {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
-            let gallery = self.screen.route.name == "image"
+            let gallery = crate::social_ui::is_gallery(&self.screen.route)
                 || self
                     .leaving_dialog
                     .as_ref()
-                    .is_some_and(|v| v.route.name == "image");
+                    .is_some_and(|v| crate::social_ui::is_gallery(&v.route));
             let done = if gallery && self.scene.viewer.anchored() {
                 !self.scene.viewer.transitioning()
             } else if let Some(flight) = &self.search_flight {

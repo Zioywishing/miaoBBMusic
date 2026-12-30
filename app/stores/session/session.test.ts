@@ -166,3 +166,67 @@ test('a close press racing a fresh host revision cannot acknowledge the unseen r
   expect(late.settings.sessionExpired).toBe(true);
   expect(send({ op: 'dismiss', revision: '19' }).settings.sessionExpired).toBeUndefined();
 });
+test('新分 P、队列和抽屉读取同一份预览，失败后回到旧键并保留下一笔编辑', () => {
+  const { send } = setup();
+  send({
+    op: 'snapshot',
+    auth: alice,
+    settings: {
+      subtitleEnabled: true,
+      autoNext: true,
+      showDanmaku: true,
+      danmaku: { enabled: true, fontSize: 17 },
+      subtitlePreferredLan: ' ai-zh ',
+      privateFlag: 'hidden',
+    },
+  });
+  const read = () => send({ op: 'display' });
+  expect(read()).toMatchObject({
+    language: 'ai-zh',
+    auto: true,
+    subtitles: true,
+    comments: true,
+    danmaku: true,
+    history: true,
+    style: { fontSize: 17 },
+    keepChapters: true,
+    chapters: false,
+  });
+  expect(read()).not.toHaveProperty('privateFlag');
+  const staged = send({
+    op: 'stage',
+    origin: { kind: 'tracks' },
+    patch: { enableMiniPlayer: false, showSubtitles: false, danmaku: { enabled: false } },
+  });
+  expect(staged.policy.mini).toBe(true);
+  expect(staged.display).toEqual(read());
+  expect(read()).toMatchObject({
+    mini: false,
+    subtitles: false,
+    danmaku: false,
+    style: { fontSize: 17 },
+  });
+  const first = send({ op: 'next' });
+  send({
+    op: 'stage',
+    origin: { kind: 'page', ticket: 2, generation: 1 },
+    patch: { showSearchHistory: false, danmaku: { opacity: 0.35 } },
+  });
+  const result = send({ op: 'finish', id: first.id, settings: null });
+  expect(result.display).toEqual(read());
+  expect(read()).toMatchObject({
+    history: false,
+    mini: true,
+    subtitles: true,
+    danmaku: true,
+    style: { fontSize: 17, opacity: 0.35 },
+  });
+  send({ op: 'login', auth: bob, settings: { showVideoChapters: true } });
+  expect(read()).toMatchObject({
+    history: true,
+    language: 'zh-CN',
+    subtitles: false,
+    chapters: true,
+    style: {},
+  });
+});

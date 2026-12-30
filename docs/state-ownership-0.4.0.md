@@ -102,3 +102,11 @@
 [Chrome](../app/layouts/Chrome.ts) 持有四项导航及页面相关的顶栏、安全区、小窗和队列预览规则。构建时按地址生成不可变的布局数据供宿主的触摸、惯性滚动和转场采样共用。评论编辑器、直播和点播弹幕输入、普通输入及确认框共用一次布局选择。输入法文本、原生编辑连接和光标几何留在宿主。队列恢复的开关可预览，休眠卡片、载入和退出时的写入只读已确认策略。
 
 [Session](../app/stores/session/index.ts) 用账号代次及拒绝修订号派生过期状态。[SessionBanner](../app/layouts/SessionBanner.ts) 只在壳层更新阶段接收投影，使用 Show、LimNode 和 LimText 组织提示及两个按钮。新修订替换旧的两个命中。关闭和切账号立即撤销绑定，退场只保留显示。宿主继续采样原有位移与透明度槽。回归见 `session_banner_keeps_its_nodes_and_expires_both_hits_on_dismiss_or_account_change`、`dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press`、`Chrome.test.ts` 和 `session.test.ts`。
+
+### 页面叠放、轨道设置与抽屉
+
+[RouteSheets](../app/layouts/RouteSheets.ts) 在常驻层和弹窗之间按实例挂载图片查看器与关系抽屉。页面栈提供位置，原生按保留的页面资源提供身份、所属账号是否相符以及转场阶段。路由分类从 [sheetRoutes](../app/router/routes.ts) 生成，输入和转场采样复用。只有最底层关系面板绘制遮罩，只有活动层和进场层接收命中。退场层在末帧移除。真实引擎回归 `sheet_stack_keeps_the_parent_lease_and_retires_the_outgoing_hit_first` 检查父层原生子节点、子层退场与卸载，嵌套返回另见 `dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges` 和 `thread_gallery_reverses_midflight_and_keeps_the_reply_open`。
+
+[Settings](../app/stores/settings/index.ts) 在一次投影中提供轨道、搜索历史、队列和迷你栏的显示值。轨道切换直接查询同一作用域。提交前的预览和保存后的停播策略分开。测试 `opening_a_part_observes_the_owner_while_a_subtitle_write_is_outstanding` 比较两次切分 P 后的轨道、SQLite 已确认设置和失败回滚。字幕查询阈值、偏移量显示、场景菜单、保存和覆盖、临时直通、插件排序动作由 [抽屉](../app/features/playback/drawer.ts) 和 [轨道](../app/features/playback/trackPanel.ts) 生成。场景内容及文件路径留在宿主，菜单根据当前原生资源绑定。
+
+[Groups](../app/pages/Groups/index.ts) 按所属用户、成员和分组事实选择标题、开关、创建与提交、列表、空态、追加和骨架。每个部分在页面内独立挂载。上次请求的成员关系不属于当前目标时只显示标题。宿主在绑定和提交时校验有符号编号，保存操作只接受本次选择。

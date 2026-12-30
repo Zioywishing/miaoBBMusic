@@ -292,6 +292,7 @@ pub struct Scene {
     pub search_body_alpha: Slot<f32>,
     pub search_rect: Option<Rect>,
 
+    pub(crate) preferences: crate::bindings::view::Presentation,
     pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
 
     pub mini_shift: Slot<sk::Matrix>,
@@ -451,6 +452,9 @@ impl Scene {
         let session_alpha = engine.create_slot(0.);
         let session_shift = engine.create_slot(sk::Matrix::translate((0., -8.)));
         script.bind_banner_motion(session_shift, session_alpha);
+        let preferences = script
+            .program()
+            .session(&serde_json::json!({"op":"display"}))?;
         Ok(Self {
             viewport,
             tab_line: crate::tabs::RouteLine::new(engine),
@@ -478,6 +482,7 @@ impl Scene {
             search_body_alpha,
             search_rect: None,
 
+            preferences,
             composition: Default::default(),
 
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),

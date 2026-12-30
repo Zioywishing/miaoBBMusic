@@ -287,7 +287,9 @@ impl Controls {
         } else {
             &self.post.like
         };
-        if n(&v["id"]) == 0 {
+        // The feed's opaque ID is accepted by dynamic.like. Only the
+        // comment service requires a numeric subject.
+        if s(&v["id"]).is_empty() && !v["id"].is_u64() {
             return Action::None;
         }
         match intent {
@@ -1465,7 +1467,7 @@ fn post_link(post: &PostControls, v: &Value, link: PostLink) -> Action {
     let id = first(video, &["bvid", "id", "videoId"]);
     match link {
         PostLink::Video if video.is_object() => clip(video).action,
-        PostLink::Dynamic if n(&v["id"]) > 0 => dynamic_route(post, v),
+        PostLink::Dynamic => dynamic_route(post, v),
         PostLink::VideoComments if !id.is_empty() => go(
             "detail",
             json!({
@@ -3386,7 +3388,7 @@ pub(crate) fn collection_videos(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let caption = format!("共 {total} 集");
     let title = fallback(s(&folder["title"]), &page.title);
     let desc = s(&folder["description"]);
-    let queue_enabled = ui.settings["enablePlayQueue"] == true;
+    let queue_enabled = ui.scene.preferences.queue;
     let action_h = if small { 44. } else { 38. };
     let button_w = 114.8;
     let actions_w = if queue_enabled {
@@ -4716,7 +4718,7 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
             "tags":groups.iter().map(|tag|signed(&tag["tagId"])).collect::<Vec<_>>(),
             "stored":list(&page.extra["tagIds"]).iter().map(signed).collect::<Vec<_>>()})
     });
-    json!({"profile":profile,"membership":membership,"areas":areas,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
+    json!({"profile":profile,"membership":membership,"matchingGroup":n(&ui.route.params["mid"])>0 && n(&ui.route.params["mid"])==n(&page.extra["mid"]),"members":!list(&page.extra["items"]).is_empty(),"areas":areas,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
    "prompt":page.extra["loginPrompt"]==true,
    "hasRoom":room.is_object(),"online":n(&room["liveStatus"])==1,
    "controls":ui.route.params["playerUi"]["danmakuEnabled"].is_boolean(),
@@ -4985,23 +4987,32 @@ pub(crate) fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
     h
 }
 
+pub(crate) fn sheet_widget(route: &Route) -> Option<&'static str> {
+    crate::bindings::routes::ROUTE_SHEETS
+        .iter()
+        .find_map(|&(name, widget, tabs)| {
+            (route.name == name
+                && (tabs.is_empty()
+                    || route.params["standalone"] != true
+                        && tabs.contains(&s(&route.params["tab"]))))
+            .then_some(widget)
+        })
+}
 pub fn is_drawer(route: &Route) -> bool {
-    route.name == "image"
-        || route.name == "space"
-            && route.params["standalone"] != true
-            && matches!(s(&route.params["tab"]), "followers" | "followings")
+    sheet_widget(route).is_some()
 }
-fn drawer_title(ui: &Ui<'_>, page: &Page) -> String {
-    match ui.route.name {
-        "space" if is_self(ui) => "我的关注与粉丝".into(),
-        "space" => format!(
-            "{}的社交关系",
-            fallback(s(&page.extra["profile"]["name"]), "UP 主")
-        ),
-        _ => "列表".into(),
-    }
+pub(crate) fn is_gallery(route: &Route) -> bool {
+    sheet_widget(route) == Some("lightbox")
 }
-fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) -> f32 {
+
+fn drawer(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    viewport: f32,
+    backdrop: bool,
+    resource: &crate::script::Sheet,
+) -> f32 {
     let p = ui.p;
     let mobile = ui.w <= MOBILE;
     let width = if mobile {
@@ -5047,7 +5058,10 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     let header_y = if mobile { 18. } else { 20. };
     let header_h = size - 11.2;
     let close = inner.at(inner.w - px + 7.2 - size, header_y - 5.6, size);
-    let title = drawer_title(ui, page);
+    let title = resource.title.replace(
+        "$name",
+        fallback(s(&page.extra["profile"]["name"]), &resource.placeholder),
+    );
     let header = inner.at(px, header_y, close.x - inner.x - px - 16.);
     header.line(ui, &title, header_h, 15., true, p.ink);
     ui.icon(
@@ -5099,309 +5113,306 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
     viewport
 }
 
-fn groups_create_action() -> Action {
+fn groups_create_action(prompt: &str) -> Action {
     input(
-        "分组名称（1 至 16 个字）",
+        prompt,
         "",
         Action::Run("relation.createTag", json!({"name":"$input"})),
     )
 }
-
-#[derive(serde::Deserialize, Debug, Copy, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum GroupMode {
-    Members,
-    Groups,
-    Assign,
-}
-pub(crate) fn group_list(
+pub(crate) fn group_widget(
     ui: &mut Ui<'_>,
     page: &Page,
     a: Area,
-    mode: GroupMode,
     width: f32,
-    editor: &crate::bindings::view::GroupEditor,
+    widget: &crate::bindings::view::GroupWidget,
 ) -> f32 {
-    let Some(plan) = controls(ui) else { return 0. };
+    use crate::bindings::view::GroupWidget::*;
     let p = ui.p;
     let coarse = touch(ui);
     let a = a.limit(width);
     let params = &ui.route.params;
     let mid = n(&params["mid"]);
     let bh = if coarse { 44. } else { 38. };
-    let mut h = 0.;
+    let h = 0.;
     let tags = list(&page.extra["groups"]);
-    if mode == GroupMode::Assign {
-        let name = fallback(s(&params["name"]), s(&page.extra["name"]));
-        let heading = if name.is_empty() {
-            "设置分组".to_owned()
-        } else {
-            format!("设置分组 · {name}")
-        };
-        a.down(h).line(ui, &heading, 28., 17., true, p.ink);
-        h += 30.;
-        a.down(h).line(
-            ui,
-            "选择要加入的分组，默认分组与其他分组互斥",
-            20.,
-            12.5,
-            false,
-            p.muted,
-        );
-        h += 28.;
-        if tags.is_empty() {
-            if ui.loading {
-                let row_h = 56.;
-                let card_h = 1. + 4. * (row_h + 1.);
-                let card = a.down(h);
-                card.panel(ui, card_h, 16.);
-                for i in 0..4 {
-                    let top = 1. + i as f32 * (row_h + 1.);
-                    if i > 0 {
-                        card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
-                    }
-                    let row = card.inset(18., top);
-                    row.at(0., (row_h - 14.) * 0.5, 112.)
-                        .fill(ui, 14., 6., p.soft);
-                    row.at(row.w - 40., (row_h - 22.) * 0.5, 40.)
-                        .fill(ui, 22., 11., p.soft);
+    match widget {
+        AssignmentHeading { label, named, hint } => {
+            let name = fallback(s(&params["name"]), s(&page.extra["name"]));
+            let heading = if name.is_empty() {
+                label.clone()
+            } else {
+                named.replace("$name", name)
+            };
+            a.line(ui, &heading, 28., 17., true, p.ink);
+            a.down(30.).line(ui, hint, 20., 12.5, false, p.muted);
+            58.
+        }
+        Empty { message } => empty(ui, a, message),
+        AssignmentPlaceholder => {
+            let mut h = 0.;
+            let row_h = 56.;
+            let card_h = 1. + 4. * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            for i in 0..4 {
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
                 }
-                h += card_h + 18.;
-                a.at(0., h, 96.).fill(ui, bh, bh * 0.5, p.soft);
-                a.at(106., h, 84.).fill(ui, bh, bh * 0.5, p.soft);
-                return h + bh + 16.;
+                let row = card.inset(18., top);
+                row.at(0., (row_h - 14.) * 0.5, 112.)
+                    .fill(ui, 14., 6., p.soft);
+                row.at(row.w - 40., (row_h - 22.) * 0.5, 40.)
+                    .fill(ui, 22., 11., p.soft);
             }
-            return h + empty(ui, a.down(h), "暂无可用分组");
+            h += card_h + 18.;
+            a.at(0., h, 96.).fill(ui, bh, bh * 0.5, p.soft);
+            a.at(106., h, 84.).fill(ui, bh, bh * 0.5, p.soft);
+            return h + bh + 16.;
         }
-        if mid == 0 || mid != n(&page.extra["mid"]) {
-            return h;
-        }
-        let row_h = if coarse { 56. } else { 52. };
-        let card_h = 1. + tags.len() as f32 * (row_h + 1.);
-        let card = a.down(h);
-        card.panel(ui, card_h, 16.);
-        for (i, tag) in tags.iter().enumerate() {
-            let Some(id) = tag["tagId"].as_i64() else {
-                continue;
-            };
-            let top = 1. + i as f32 * (row_h + 1.);
-            if i > 0 {
-                card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
-            }
-            let Some(entry) = editor.rows.get(i).filter(|r| r.id == id.to_string()) else {
-                continue;
-            };
-            let active = entry.active;
-            let row = card.inset(18., top);
-            let title = s(&tag["name"]);
-            let meta = format!("{} 人", count(&tag["count"], true));
-            row.at(0., 8., (row.w - 60.).max(0.))
-                .line(ui, title, 20., 14., true, p.ink);
-            row.at(0., 30., (row.w - 60.).max(0.))
-                .line(ui, &meta, 16., 12., false, p.muted);
-            crate::components::switch_keyed(
-                ui,
-                &format!("groups.tag.{id}"),
-                row.x + row.w - 40.,
-                row.y + row_h * 0.5,
-                active,
-                1.,
-                true,
-            );
-            card.down(top).hit(
-                ui,
-                row_h,
-                local(json!({"kind":"tagSelection","id":entry.id})),
-            );
-        }
-        h += card_h + 16.;
-        let create_w = (inline_width(ui, "新建分组", 13., false) + 32.).max(92.);
-        a.at(0., h, create_w)
-            .action(ui, "新建分组", bh, false, groups_create_action());
-        let mut cursor = create_w + 10.;
-        if let Some(values) = &editor.save {
-            let Ok(ids) = values
-                .iter()
-                .map(|v| v.parse::<i64>())
-                .collect::<Result<Vec<_>, _>>()
-            else {
-                ui.scene.error = Some(anyhow::anyhow!("关注分组编号无效"));
+        Switches { rows, unit } => {
+            if mid == 0 || mid != n(&page.extra["mid"]) {
                 return h;
-            };
-            let save_w = 88.;
-            a.at(cursor, h, save_w).action(
-                ui,
-                "保存",
-                bh,
-                true,
-                Action::Run("relation.setUserTags", json!({"fid":mid,"tagIds":ids})),
-            );
-            cursor += save_w + 10.;
-            a.at(cursor, h, 80.).action(
-                ui,
-                "取消",
-                bh,
-                false,
-                local(json!({"kind":"tagSelection","id":null})),
-            );
-        } else {
-            a.at(cursor, h, 84.)
-                .action(ui, "完成", bh, false, Action::Back);
-        }
-        return h + bh + 20.;
-    }
-
-    if mode == GroupMode::Members {
-        let group = &page.extra["group"];
-        let members = list(&page.extra["items"]);
-        let title = if group.is_object() {
-            format!(
-                "{} · {} 人",
-                s(&group["name"]),
-                count(&page.extra["total"], true)
-            )
-        } else if !page.title.is_empty() {
-            page.title.clone()
-        } else {
-            "分组成员".to_owned()
-        };
-        a.down(h).line(ui, &title, 28., 17., true, p.ink);
-        h += 38.;
-        let tiny = ui.w <= 420.;
-        let side: f32 = if tiny { 36. } else { 40. };
-        let gap: f32 = if tiny { 8. } else { 12. };
-        let row_bh: f32 = if coarse { 44. } else { 34. };
-        let row_h = (side.max(row_bh) + 20.).max(64.);
-        if members.is_empty() {
-            if ui.loading {
-                let card_h = 1. + 5. * (row_h + 1.);
-                let card = a.down(h);
-                card.panel(ui, card_h, 16.);
-                for i in 0..5 {
-                    let top = 1. + i as f32 * (row_h + 1.);
-                    if i > 0 {
-                        card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
-                    }
-                    let row = card.inset(16., top);
-                    row.at(0., (row_h - side) * 0.5, side)
-                        .fill(ui, side, side * 0.5, p.soft);
-                    let tw = (row.w - side - gap - 156.).max(0.);
-                    row.at(side + gap, (row_h - 34.) * 0.5, tw * 0.52)
-                        .fill(ui, 13.5, 6., p.soft);
-                    row.at(side + gap, (row_h - 34.) * 0.5 + 20., tw * 0.8)
-                        .fill(ui, 11.5, 5.5, p.soft);
-                    row.at(row.w - 148., (row_h - row_bh) * 0.5, 68.).fill(
-                        ui,
-                        row_bh,
-                        row_bh * 0.5,
-                        p.soft,
-                    );
-                    row.at(row.w - 72., (row_h - row_bh) * 0.5, 72.).fill(
-                        ui,
-                        row_bh,
-                        row_bh * 0.5,
-                        p.soft,
-                    );
+            }
+            let row_h = if coarse { 56. } else { 52. };
+            let card_h = 1. + tags.len() as f32 * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            for (i, tag) in tags.iter().enumerate() {
+                let Some(id) = tag["tagId"].as_i64() else {
+                    continue;
+                };
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
                 }
-                return h + card_h + 16.;
+                let Some(entry) = rows.get(i).filter(|r| r.id == id.to_string()) else {
+                    continue;
+                };
+                let active = entry.active;
+                let row = card.inset(18., top);
+                let title = s(&tag["name"]);
+                let meta = format!("{}{unit}", count(&tag["count"], true));
+                row.at(0., 8., (row.w - 60.).max(0.))
+                    .line(ui, title, 20., 14., true, p.ink);
+                row.at(0., 30., (row.w - 60.).max(0.))
+                    .line(ui, &meta, 16., 12., false, p.muted);
+                crate::components::switch_keyed(
+                    ui,
+                    &format!("groups.tag.{id}"),
+                    row.x + row.w - 40.,
+                    row.y + row_h * 0.5,
+                    active,
+                    1.,
+                    true,
+                );
+                card.down(top).hit(
+                    ui,
+                    row_h,
+                    local(json!({"kind":"tagSelection","id":entry.id})),
+                );
             }
-            return h + empty(ui, a.down(h), "这个分组还没有成员");
+            card_h + 16.
         }
-        let card_h = 1. + members.len() as f32 * (row_h + 1.);
-        let card = a.down(h);
-        card.panel(ui, card_h, 16.);
-        for (i, u) in members.iter().enumerate() {
-            let top = 1. + i as f32 * (row_h + 1.);
-            if i > 0 {
-                card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+        Submit {
+            create,
+            save,
+            commit,
+            reset,
+            done,
+        } => {
+            if mid == 0 || mid != n(&page.extra["mid"]) {
+                return h;
             }
-            let row = card.inset(16., top);
-            let active = u["following"] == true || u["isFollowing"] == true;
-            let control = plan.bind(ui, &plan.members, u);
-            let follow_label = control.as_ref().map_or("", |b| b.style.label.as_str());
-            let follow_w = (inline_width(ui, follow_label, 12., true) + 22.).max(if coarse {
-                56.
-            } else {
-                52.
-            });
-            let assign_w = (inline_width(ui, "设置分组", 12., false) + 22.).max(if coarse {
-                72.
-            } else {
-                68.
-            });
-            let actions_w = follow_w + 8. + assign_w;
-            let id_w = (row.w - actions_w - 10.).max(0.);
-            let identity = row.at(0., 0., id_w);
-            identity.at(0., (row_h - side) * 0.5, side).avatar(
+            let create_w = (inline_width(ui, &create.label, 13., false) + 32.).max(92.);
+            a.at(0., h, create_w).action(
                 ui,
-                first(u, &["avatarResourceId", "avatarUrl"]),
-                s(&u["name"]),
-                14.,
-            );
-            let sign = s(&u["sign"]);
-            let copy = identity.at(
-                side + gap,
-                (row_h - if sign.is_empty() { 19. } else { 38. }) * 0.5,
-                (id_w - side - gap).max(0.),
-            );
-            copy.line(ui, s(&u["name"]), 19., 14., true, p.ink);
-            if !sign.is_empty() {
-                copy.down(21.).line(ui, sign, 17., 12., false, p.muted);
-            }
-            identity.hit(ui, row_h, plan.user(&u["mid"]));
-            let follow_box = row.at(row.w - actions_w, (row_h - row_bh) * 0.5, follow_w);
-            crate::components::pill(
-                ui,
-                Rect::from_xywh(follow_box.x, follow_box.y, follow_w, row_bh),
-                if active { p.soft } else { p.cta },
-                active.then_some(p.line),
-            );
-            follow_box.center(
-                ui,
-                follow_label,
-                row_bh,
-                12.,
-                true,
-                if active { p.secondary } else { p.on_cta },
-            );
-            if let Some(button) = &control {
-                follow_box.hit(ui, row_bh, button.action.clone());
-            }
-            let assign_box = row.at(row.w - assign_w, (row_h - row_bh) * 0.5, assign_w);
-            crate::components::pill(
-                ui,
-                Rect::from_xywh(assign_box.x, assign_box.y, assign_w, row_bh),
-                p.soft,
-                Some(p.line),
-            );
-            if let Some((title, action)) = control.and_then(|button| button.group) {
-                assign_box.center(ui, title, row_bh, 12., false, p.ink);
-                assign_box.hit(ui, row_bh, action);
-            }
-        }
-        h += card_h + 16.;
-        if page.next.is_some() {
-            let more = a.limit(128.).down(h);
-            more.action(
-                ui,
-                "加载更多",
+                &create.label,
                 bh,
                 false,
-                Action::Run("ui.append", Value::Null),
+                groups_create_action(&create.prompt),
             );
-            h += bh + 16.;
+            let mut cursor = create_w + 10.;
+            if let Some(values) = save {
+                let Ok(ids) = values
+                    .iter()
+                    .map(|v| v.parse::<i64>())
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    ui.scene.error = Some(anyhow::anyhow!("关注分组编号无效"));
+                    return h;
+                };
+                let save_w = 88.;
+                a.at(cursor, h, save_w).action(
+                    ui,
+                    commit,
+                    bh,
+                    true,
+                    Action::Run("relation.setUserTags", json!({"fid":mid,"tagIds":ids})),
+                );
+                cursor += save_w + 10.;
+                a.at(cursor, h, 80.).action(
+                    ui,
+                    reset,
+                    bh,
+                    false,
+                    local(json!({"kind":"tagSelection","id":null})),
+                );
+            } else {
+                a.at(cursor, h, 84.)
+                    .action(ui, done, bh, false, Action::Back);
+            }
+            return h + bh + 20.;
         }
-        return h;
-    }
-
-    // Group list view
-    let create_w = (inline_width(ui, "新建分组", 14., true) + 36.).max(108.);
-    a.at(0., h, create_w)
-        .action(ui, "新建分组", bh, true, groups_create_action());
-    h += bh + 16.;
-    let row_h = if coarse { 68. } else { 62. };
-    if tags.is_empty() {
-        if ui.loading {
+        MembersHeading { fallback, unit } => {
+            let group = &page.extra["group"];
+            let title = if group.is_object() {
+                format!(
+                    "{} · {}{unit}",
+                    s(&group["name"]),
+                    count(&page.extra["total"], true)
+                )
+            } else if !page.title.is_empty() {
+                page.title.clone()
+            } else {
+                fallback.clone()
+            };
+            a.down(h).line(ui, &title, 28., 17., true, p.ink);
+            38.
+        }
+        PeoplePlaceholder => {
+            let tiny = ui.w <= 420.;
+            let side: f32 = if tiny { 36. } else { 40. };
+            let gap: f32 = if tiny { 8. } else { 12. };
+            let row_bh: f32 = if coarse { 44. } else { 34. };
+            let row_h = (side.max(row_bh) + 20.).max(64.);
+            let card_h = 1. + 5. * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            for i in 0..5 {
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                }
+                let row = card.inset(16., top);
+                row.at(0., (row_h - side) * 0.5, side)
+                    .fill(ui, side, side * 0.5, p.soft);
+                let tw = (row.w - side - gap - 156.).max(0.);
+                row.at(side + gap, (row_h - 34.) * 0.5, tw * 0.52)
+                    .fill(ui, 13.5, 6., p.soft);
+                row.at(side + gap, (row_h - 34.) * 0.5 + 20., tw * 0.8)
+                    .fill(ui, 11.5, 5.5, p.soft);
+                row.at(row.w - 148., (row_h - row_bh) * 0.5, 68.).fill(
+                    ui,
+                    row_bh,
+                    row_bh * 0.5,
+                    p.soft,
+                );
+                row.at(row.w - 72., (row_h - row_bh) * 0.5, 72.).fill(
+                    ui,
+                    row_bh,
+                    row_bh * 0.5,
+                    p.soft,
+                );
+            }
+            return h + card_h + 16.;
+        }
+        People { assign } => {
+            let Some(plan) = controls(ui) else { return 0. };
+            let members = list(&page.extra["items"]);
+            let tiny = ui.w <= 420.;
+            let side: f32 = if tiny { 36. } else { 40. };
+            let gap: f32 = if tiny { 8. } else { 12. };
+            let row_bh: f32 = if coarse { 44. } else { 34. };
+            let row_h = (side.max(row_bh) + 20.).max(64.);
+            let card_h = 1. + members.len() as f32 * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            for (i, u) in members.iter().enumerate() {
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                }
+                let row = card.inset(16., top);
+                let active = u["following"] == true || u["isFollowing"] == true;
+                let control = plan.bind(ui, &plan.members, u);
+                let follow_label = control.as_ref().map_or("", |b| b.style.label.as_str());
+                let follow_w = (inline_width(ui, follow_label, 12., true) + 22.).max(if coarse {
+                    56.
+                } else {
+                    52.
+                });
+                let assign_w = (inline_width(ui, assign, 12., false) + 22.).max(if coarse {
+                    72.
+                } else {
+                    68.
+                });
+                let actions_w = follow_w + 8. + assign_w;
+                let id_w = (row.w - actions_w - 10.).max(0.);
+                let identity = row.at(0., 0., id_w);
+                identity.at(0., (row_h - side) * 0.5, side).avatar(
+                    ui,
+                    first(u, &["avatarResourceId", "avatarUrl"]),
+                    s(&u["name"]),
+                    14.,
+                );
+                let sign = s(&u["sign"]);
+                let copy = identity.at(
+                    side + gap,
+                    (row_h - if sign.is_empty() { 19. } else { 38. }) * 0.5,
+                    (id_w - side - gap).max(0.),
+                );
+                copy.line(ui, s(&u["name"]), 19., 14., true, p.ink);
+                if !sign.is_empty() {
+                    copy.down(21.).line(ui, sign, 17., 12., false, p.muted);
+                }
+                identity.hit(ui, row_h, plan.user(&u["mid"]));
+                let follow_box = row.at(row.w - actions_w, (row_h - row_bh) * 0.5, follow_w);
+                crate::components::pill(
+                    ui,
+                    Rect::from_xywh(follow_box.x, follow_box.y, follow_w, row_bh),
+                    if active { p.soft } else { p.cta },
+                    active.then_some(p.line),
+                );
+                follow_box.center(
+                    ui,
+                    follow_label,
+                    row_bh,
+                    12.,
+                    true,
+                    if active { p.secondary } else { p.on_cta },
+                );
+                if let Some(button) = &control {
+                    follow_box.hit(ui, row_bh, button.action.clone());
+                }
+                let assign_box = row.at(row.w - assign_w, (row_h - row_bh) * 0.5, assign_w);
+                crate::components::pill(
+                    ui,
+                    Rect::from_xywh(assign_box.x, assign_box.y, assign_w, row_bh),
+                    p.soft,
+                    Some(p.line),
+                );
+                if let Some((title, action)) = control.and_then(|button| button.group) {
+                    assign_box.center(ui, title, row_bh, 12., false, p.ink);
+                    assign_box.hit(ui, row_bh, action);
+                }
+            }
+            card_h + 16.
+        }
+        Append { label } => {
+            let more = a.limit(128.).down(h);
+            more.action(ui, label, bh, false, Action::Run("ui.append", Value::Null));
+            bh + 16.
+        }
+        Create { label, prompt } => {
+            let create_w = (inline_width(ui, label, 14., true) + 36.).max(108.);
+            a.at(0., h, create_w)
+                .action(ui, label, bh, true, groups_create_action(prompt));
+            bh + 16.
+        }
+        TagsPlaceholder => {
+            let row_h = if coarse { 68. } else { 62. };
             let card_h = 1. + 4. * (row_h + 1.);
             let card = a.down(h);
             card.panel(ui, card_h, 16.);
@@ -5420,128 +5431,132 @@ pub(crate) fn group_list(
             }
             return h + card_h + 16.;
         }
-        return h + empty(ui, a.down(h), "暂无关注分组");
-    }
-    let card_h = 1. + tags.len() as f32 * (row_h + 1.);
-    let card = a.down(h);
-    card.panel(ui, card_h, 16.);
-    let btn_h = if coarse { 44. } else { 32. };
-    for (i, tag) in tags.iter().enumerate() {
-        let Some(id) = tag["tagId"].as_i64() else {
-            continue;
-        };
-        let top = 1. + i as f32 * (row_h + 1.);
-        if i > 0 {
-            card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+        Tags {
+            rows,
+            unit,
+            rename,
+            prompt,
+            remove,
+            confirm,
+        } => {
+            let row_h = if coarse { 68. } else { 62. };
+            let card_h = 1. + tags.len() as f32 * (row_h + 1.);
+            let card = a.down(h);
+            card.panel(ui, card_h, 16.);
+            let btn_h = if coarse { 44. } else { 32. };
+            for (i, tag) in tags.iter().enumerate() {
+                let Some(id) = tag["tagId"].as_i64() else {
+                    continue;
+                };
+                let top = 1. + i as f32 * (row_h + 1.);
+                if i > 0 {
+                    card.inset(1., top - 1.).fill(ui, 1., 0., p.line);
+                }
+                let row = card.inset(16., top);
+                let name = s(&tag["name"]);
+                let tip = s(&tag["tip"]);
+                let meta = if tip.is_empty() {
+                    format!("{}{unit}", count(&tag["count"], true))
+                } else {
+                    format!("{}{unit} · {tip}", count(&tag["count"], true))
+                };
+                let custom = rows
+                    .get(i)
+                    .is_some_and(|row| row.id == id.to_string() && row.editable);
+                let rename_w = (inline_width(ui, rename, 12., false) + 22.).max(if coarse {
+                    58.
+                } else {
+                    54.
+                });
+                let delete_w = (inline_width(ui, remove, 12., false) + 22.).max(if coarse {
+                    50.
+                } else {
+                    46.
+                });
+                let trailing_w = if custom {
+                    rename_w + 8. + delete_w
+                } else {
+                    24.
+                };
+                let body_w = (row.w - trailing_w - 8.).max(0.);
+                let badge = row.at(0., (row_h - 36.) * 0.5, 36.);
+                badge.fill(ui, 36., 18., p.soft);
+                glyph(ui, "groups", badge.x + 10., badge.y + 10., 16., p.secondary);
+                let copy = row.at(48., (row_h - 38.) * 0.5, (body_w - 48.).max(0.));
+                copy.line(ui, name, 20., 14.5, true, p.ink);
+                copy.down(21.).line(ui, &meta, 17., 12., false, p.muted);
+                row.at(0., 0., body_w)
+                    .hit(ui, row_h, go("groups", json!({"tagId":id})));
+                if custom {
+                    let ren = row.at(row.w - trailing_w, (row_h - btn_h) * 0.5, rename_w);
+                    crate::components::pill(
+                        ui,
+                        Rect::from_xywh(ren.x, ren.y, rename_w, btn_h),
+                        p.soft,
+                        Some(p.line),
+                    );
+                    ren.center(ui, rename, btn_h, 12., false, p.ink);
+                    ren.hit(
+                        ui,
+                        btn_h,
+                        input(
+                            prompt,
+                            name,
+                            Action::Run("relation.renameTag", json!({"tagId":id,"name":"$input"})),
+                        ),
+                    );
+                    let del = row.at(row.w - delete_w, (row_h - btn_h) * 0.5, delete_w);
+                    crate::components::pill(
+                        ui,
+                        Rect::from_xywh(del.x, del.y, delete_w, btn_h),
+                        p.soft,
+                        Some(p.line),
+                    );
+                    del.center(ui, remove, btn_h, 12., false, p.danger);
+                    del.hit(
+                        ui,
+                        btn_h,
+                        Action::Confirm(
+                            confirm.replace("$name", name),
+                            Box::new(Action::Run("relation.deleteTag", json!({"tagId":id}))),
+                        ),
+                    );
+                } else {
+                    ui.icon(
+                        "chevron",
+                        row.x + row.w - 16.,
+                        row.y + (row_h - 16.) * 0.5,
+                        16.,
+                        p.muted,
+                    );
+                }
+            }
+            h + card_h + 20.
         }
-        let row = card.inset(16., top);
-        let name = s(&tag["name"]);
-        let tip = s(&tag["tip"]);
-        let meta = if tip.is_empty() {
-            format!("{} 人", count(&tag["count"], true))
-        } else {
-            format!("{} 人 · {tip}", count(&tag["count"], true))
-        };
-        let custom = editor
-            .rows
-            .get(i)
-            .is_some_and(|row| row.id == id.to_string() && row.editable);
-        let rename_w =
-            (inline_width(ui, "重命名", 12., false) + 22.).max(if coarse { 58. } else { 54. });
-        let delete_w =
-            (inline_width(ui, "删除", 12., false) + 22.).max(if coarse { 50. } else { 46. });
-        let trailing_w = if custom {
-            rename_w + 8. + delete_w
-        } else {
-            24.
-        };
-        let body_w = (row.w - trailing_w - 8.).max(0.);
-        let badge = row.at(0., (row_h - 36.) * 0.5, 36.);
-        badge.fill(ui, 36., 18., p.soft);
-        glyph(ui, "groups", badge.x + 10., badge.y + 10., 16., p.secondary);
-        let copy = row.at(48., (row_h - 38.) * 0.5, (body_w - 48.).max(0.));
-        copy.line(ui, name, 20., 14.5, true, p.ink);
-        copy.down(21.).line(ui, &meta, 17., 12., false, p.muted);
-        row.at(0., 0., body_w)
-            .hit(ui, row_h, go("groups", json!({"tagId":id})));
-        if custom {
-            let ren = row.at(row.w - trailing_w, (row_h - btn_h) * 0.5, rename_w);
-            crate::components::pill(
-                ui,
-                Rect::from_xywh(ren.x, ren.y, rename_w, btn_h),
-                p.soft,
-                Some(p.line),
-            );
-            ren.center(ui, "重命名", btn_h, 12., false, p.ink);
-            ren.hit(
-                ui,
-                btn_h,
-                input(
-                    "重命名分组",
-                    name,
-                    Action::Run("relation.renameTag", json!({"tagId":id,"name":"$input"})),
-                ),
-            );
-            let del = row.at(row.w - delete_w, (row_h - btn_h) * 0.5, delete_w);
-            crate::components::pill(
-                ui,
-                Rect::from_xywh(del.x, del.y, delete_w, btn_h),
-                p.soft,
-                Some(p.line),
-            );
-            del.center(ui, "删除", btn_h, 12., false, p.danger);
-            del.hit(
-                ui,
-                btn_h,
-                Action::Confirm(
-                    format!("删除分组「{name}」？组内的 UP 主仍会保留关注。"),
-                    Box::new(Action::Run("relation.deleteTag", json!({"tagId":id}))),
-                ),
-            );
-        } else {
-            ui.icon(
-                "chevron",
-                row.x + row.w - 16.,
-                row.y + (row_h - 16.) * 0.5,
-                16.,
-                p.muted,
-            );
-        }
     }
-    h + card_h + 20.
 }
 
-/// The host supplies the independently fading backdrop during route motion.
-pub(crate) fn drawer_content(ui: &mut Ui<'_>, page: &Page) {
+/// Draw one attached widget. The motion sampler supplies its own backdrop
+/// during a transition, so only an idle root sheet draws a static one.
+pub(crate) fn sheet_widget_content(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    sheet: &crate::script::Sheet,
+    moving: bool,
+) {
     let a = Area {
         x: 0.,
         y: 0.,
         w: ui.w,
     };
-    drawer(ui, page, a, ui.h, false);
-}
-pub(crate) fn relation_sheet(ui: &mut Ui<'_>, page: &Page) {
-    drawer(
-        ui,
-        page,
-        Area {
-            x: 0.,
-            y: 0.,
-            w: ui.w,
-        },
-        ui.h,
-        true,
-    );
-}
-pub(crate) fn gallery(ui: &mut Ui<'_>) {
-    lightbox(
-        ui,
-        Area {
-            x: 0.,
-            y: 0.,
-            w: ui.w,
-        },
-    );
+    if sheet.gallery {
+        lightbox(ui, a);
+    } else {
+        if !moving && !sheet.scrim && sheet.interactive {
+            ui.hit(0., 0., ui.w, ui.h, Action::Back);
+        }
+        drawer(ui, page, a, ui.h, sheet.scrim && !moving, sheet);
+    }
 }
 
 #[cfg(test)]
@@ -5771,6 +5786,25 @@ mod tests {
         };
         let plan = crate::script::Script::new().unwrap().program()
             .social_controls::<Controls>(&json!({"tab":"","mode":"","order":"","signedIn":true,"pending":false,"authKnown":true,"owner":false,"collection":false})).unwrap();
+        for id in [json!("dyn-draw-2"), json!(u64::MAX)] {
+            for liked in [true, false] {
+                assert_eq!(
+                    plan.like(&json!({"id": id, "liked": liked})),
+                    Action::Run("dynamic.like", json!({"dynamicId":id, "like":!liked})),
+                );
+            }
+        }
+        for invalid in [Value::Null, json!(" "), json!(false), json!([])] {
+            assert_eq!(plan.like(&json!({"id":invalid})), Action::None);
+        }
+        let card = post_link(
+            &plan.post,
+            &json!({"id":"dyn-draw-2","kind":"draw"}),
+            PostLink::Dynamic,
+        );
+        assert!(
+            matches!(card,Action::Go(ref dest) if dest.name=="dynamic" && dest.params["dynamicId"]=="dyn-draw-2")
+        );
         let action = post_link(
             &plan.post,
             &article_info(&page, &route),

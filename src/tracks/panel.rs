@@ -100,6 +100,7 @@ struct CaptionPlan {
     edit: Vec<LyricBinding>,
     choices: Vec<Slot>,
     offsets: Vec<Offset>,
+    shift: Shift,
     fetching: bool,
     login: bool,
     dual: bool,
@@ -116,6 +117,11 @@ enum Slot {
     Local,
     Translation,
     Remote,
+}
+#[derive(Deserialize)]
+struct Shift {
+    text: String,
+    synced: bool,
 }
 #[derive(Deserialize)]
 struct Offset {
@@ -371,6 +377,8 @@ impl Tracks {
         if secondary.len() > 1 {
             view.secondary = secondary;
         }
+        view.shift.clone_from(&plan.shift.text);
+        view.synced = plan.shift.synced;
         view.offsets = plan
             .offsets
             .iter()

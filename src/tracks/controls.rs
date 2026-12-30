@@ -58,6 +58,8 @@ pub(crate) struct Captions {
     pub primary: Vec<Button>,
     pub secondary: Vec<Button>,
     pub offsets: Vec<Button>,
+    pub shift: String,
+    pub synced: bool,
     pub rows: Vec<TrackWidget>,
     pub login: bool,
     pub fetching_catalog: bool,
@@ -104,7 +106,7 @@ impl Tracks {
             self.chapter_override = Some(active)
         }
         if plan.manual {
-            self.settings = Load::Ready(Settings::read(&Value::Null))
+            self.settings = Load::Ready(self.current_preferences(true)?)
         }
         if let Some(target) = plan.retry {
             match target {

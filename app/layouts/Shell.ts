@@ -1,10 +1,11 @@
 import { destinationIndex, isPrimary, type Prompt } from './Chrome';
-import type { PageInput } from '../contracts/sections';
+import type { PageInput, SheetResource } from '../contracts/sections';
 import { batch, computed, signal } from '@lim/signals-runtime';
 
 export interface ShellState extends PageInput {
   toast?: string;
   retainingBanner?: boolean;
+  sheets?: SheetResource[];
   prompt?: Prompt | null;
   dialog?: import('../components/Dialog').DialogBounds;
 

@@ -879,7 +879,7 @@ impl App {
         }
         if let Some(patch) = self.tracks.take_settings_patch() {
             if let Err(message) = self.submit_settings(json!({"kind":"tracks"}), patch) {
-                self.tracks.apply_settings(&self.settings);
+                self.tracks.apply_display(&self.scene.preferences);
                 self.notify(message)
             }
         }

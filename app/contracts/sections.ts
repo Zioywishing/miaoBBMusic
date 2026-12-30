@@ -1,5 +1,16 @@
 import type { NodeHandle } from '@lim/ui-core';
 import type { Scope, Accessor, LimChild } from '@lim/signals-runtime';
+import type { sheetKind } from '../router/routes';
+
+// A retained page grants one native resource lease. The owner selects the
+// stacking order, one backdrop and the only interactive layer.
+export interface SheetResource {
+  id: string;
+  widget: NonNullable<ReturnType<typeof sheetKind>>;
+  own: boolean;
+  phase: 'parent' | 'current' | 'enter' | 'leave';
+}
+
 export interface WidgetTree {
   dark: Accessor<boolean>;
   handle: (key: string) => { onMountNode: (n: NodeHandle) => void; onUnmountNode: () => void };
@@ -301,6 +312,8 @@ export interface Snapshot {
   stage?: { bottom?: number };
   community?: {
     membership?: GroupFacts | null;
+    matchingGroup?: boolean;
+    members?: boolean;
     areas?: AreaInput | null;
     profile?: {
       blocked?: boolean | null;
@@ -396,7 +409,7 @@ export type Row =
   | ShelfRow
   | PlayerPart
   | DiscussionPart
-  | { kind: 'groupList'; mode: 'members' | 'assign' | 'groups'; width: number; editor: GroupEditor }
+  | { kind: 'groupList'; widget: GroupWidget; width: number }
   | {
       kind: 'accountBadge';
       width: number;
@@ -543,3 +556,31 @@ export type BoundPage = {
   receive?: (snapshot: Snapshot | undefined) => void;
   project: () => Pick<PageInput, 'editor' | 'folderFilter'>;
 };
+
+type CreateGroup = { label: string; prompt: string };
+export type GroupWidget =
+  | { part: 'assignmentHeading'; label: string; named: string; hint: string }
+  | { part: 'membersHeading'; fallback: string; unit: string }
+  | { part: 'assignmentPlaceholder' | 'tagsPlaceholder' | 'peoplePlaceholder' }
+  | { part: 'empty'; message: string }
+  | { part: 'switches'; rows: GroupEditor['rows']; unit: string }
+  | {
+      part: 'submit';
+      create: CreateGroup;
+      save: GroupEditor['save'];
+      commit: string;
+      reset: string;
+      done: string;
+    }
+  | { part: 'people'; assign: string }
+  | { part: 'append'; label: string }
+  | ({ part: 'create' } & CreateGroup)
+  | {
+      part: 'tags';
+      rows: GroupEditor['rows'];
+      unit: string;
+      rename: string;
+      prompt: string;
+      remove: string;
+      confirm: string;
+    };

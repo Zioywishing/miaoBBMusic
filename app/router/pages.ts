@@ -106,3 +106,5 @@ export function compose(state: ShellState) {
     fade: plan.surface === 'scroll' && (!plan.keyboard || state.params?.searchResults === true),
   };
 }
+
+export { relationsHeading } from '../pages/Space';

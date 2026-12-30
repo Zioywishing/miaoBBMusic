@@ -566,7 +566,7 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
        "editing":ui.editing,"draft":!draft.is_empty(),"matches":draft==query,
        "history":!items(&page.extra["history"]).is_empty(),"hot":!items(&page.extra["hot"]).is_empty(),
        "suggest":!items(&params["_suggestions"]).is_empty(),"pending":ui.loading,
-       "historyEnabled":ui.settings["showSearchHistory"]!=false})
+       "historyEnabled":ui.scene.preferences.history})
 }
 #[derive(Deserialize, Clone, Debug)]
 #[serde(

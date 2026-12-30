@@ -38,11 +38,13 @@ export function MainLayout(
       const type =
         row.kind === 'profileNotice'
           ? 'notice.' + row.field
-          : row.kind === 'packageSection'
-            ? 'plugin.' + row.part.kind
-            : row.kind === 'search' || row.kind === 'shelf'
-              ? row.widget.kind
-              : row.kind;
+          : row.kind === 'groupList'
+            ? 'groups.' + row.widget.part
+            : row.kind === 'packageSection'
+              ? 'plugin.' + row.part.kind
+              : row.kind === 'search' || row.kind === 'shelf'
+                ? row.widget.kind
+                : row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };

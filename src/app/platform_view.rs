@@ -623,6 +623,11 @@ mod fixtures {
             Action::Run("ui.control", v) => {
                 let fields = match v["kind"].as_str().unwrap_or_default() {
                     "episodeTab" => json!({"watchQueue":v["tab"]}),
+                    "chooseList" => json!({"drawerQueueTab":v["tab"]}),
+                    "chooseSeason" => json!({"drawerSeason":v["index"]}),
+                    "drawerReorder" => json!({"drawerReorder":v["enabled"]}),
+                    // Mirror the old object shape. Never echo the input.
+                    "findEpisode" => json!({}),
                     "sortComments" => json!({"commentSort":v["order"]}),
                     "aspect" => json!({"aspectRatio":v["ratio"]}),
                     "mirror" => json!({"mirrorHorizontal":v["enabled"]}),

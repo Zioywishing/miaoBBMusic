@@ -356,25 +356,11 @@ impl DialogMotion {
             gallery,
         )
     }
-    pub fn draw_entering(&self, ui: &mut Ui<'_>, page: &Page, with_scrim: bool) {
-        self.draw_layer(
-            ui,
-            page,
-            self.enter_matrix,
-            self.enter_opacity,
-            false,
-            with_scrim,
-        );
+    pub fn draw_entering(&self, ui: &mut Ui<'_>, page: &Page, sheet: &crate::script::Sheet) {
+        self.draw_layer(ui, page, self.enter_matrix, self.enter_opacity, sheet);
     }
-    pub fn draw_leaving(&self, ui: &mut Ui<'_>, page: &Page, with_scrim: bool) {
-        self.draw_layer(
-            ui,
-            page,
-            self.leave_matrix,
-            self.leave_opacity,
-            true,
-            with_scrim,
-        );
+    pub fn draw_leaving(&self, ui: &mut Ui<'_>, page: &Page, sheet: &crate::script::Sheet) {
+        self.draw_layer(ui, page, self.leave_matrix, self.leave_opacity, sheet);
     }
     fn draw_layer(
         &self,
@@ -382,30 +368,26 @@ impl DialogMotion {
         page: &Page,
         matrix: Slot<sk::Matrix>,
         opacity: Slot<f32>,
-        leaving: bool,
-        with_scrim: bool,
+
+        sheet: &crate::script::Sheet,
     ) {
-        let gallery = ui.route.name == "image";
+        let gallery = sheet.gallery;
         if !gallery {
-            if with_scrim {
+            if sheet.scrim {
                 animated_scrim(ui, ui.p.scrim, opacity);
             }
-            if !leaving {
+            if sheet.interactive {
                 ui.hit(0., 0., ui.w, ui.h, Action::Back);
             }
         }
-        let order = leaving.then(|| std::mem::take(&mut ui.scene.order));
+        let order = (!sheet.interactive).then(|| std::mem::take(&mut ui.scene.order));
         crate::controls::layer(
             ui,
             Some(matrix),
             gallery.then_some(opacity),
-            !leaving,
+            sheet.interactive,
             |ui| {
-                if gallery {
-                    crate::social_ui::gallery(ui);
-                } else {
-                    crate::social_ui::drawer_content(ui, page);
-                }
+                crate::social_ui::sheet_widget_content(ui, page, sheet, true);
             },
         );
         if let Some(order) = order {

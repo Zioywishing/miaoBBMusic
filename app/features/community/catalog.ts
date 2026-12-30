@@ -34,6 +34,7 @@ type Post = {
   aid: boolean;
   article: boolean;
   liked: boolean;
+  hasId: boolean;
   dynamic: boolean;
   videoId: boolean;
   videoComments: boolean;
@@ -99,7 +100,8 @@ function comments(row: Pick<Post, 'typed' | 'aid'>) {
 // Choose an action while the response is still scoped to its read. Only
 // capabilities cross the boundary. The native row retains identities and images.
 function bindings(row: Post) {
-  const card = row.kind === 'av' && row.video ? 'video' : row.dynamic ? 'dynamic' : 'none';
+  // Opening a post accepts an opaque id. Direct comment lookup has its own numeric contract.
+  const card = row.kind === 'av' && row.video ? 'video' : row.hasId ? 'dynamic' : 'none';
   const discussion =
     row.kind === 'av' && row.videoId && row.videoComments
       ? 'videoComments'

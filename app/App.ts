@@ -1,3 +1,4 @@
+import { RouteSheets } from './layouts/RouteSheets';
 import { SessionBanner, type BannerMotion } from './layouts/SessionBanner';
 import { placePrompt } from './layouts/Chrome';
 import { pagination } from './composables/pagination';
@@ -217,6 +218,7 @@ function mount(
   let dialog!: ReturnType<typeof Dialog>;
   let content: NodeHandle;
   const layers = nativeLayers();
+  const sheets = RouteSheets();
   let page!: ReturnType<typeof MainLayout>;
 
   function App(scope: Scope) {
@@ -324,6 +326,12 @@ function mount(
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
       banner.node,
       Activity(ui),
+      LimNode({
+        style: slotStyle,
+        visual: fixed({ hit: pass }),
+        attach: layers.attach('underlay'),
+      }),
+      sheets.node,
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
       dialog.node,
       toast.node,
@@ -348,6 +356,7 @@ function mount(
     );
     if (placement.dialog) state.dialog = placement.dialog;
     else delete state.dialog;
+    sheets.present(state.sheets);
     banner.present(state, selectors.expiration());
     ui.update(state, now);
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
@@ -373,6 +382,8 @@ function mount(
 
       motion: ui.animation(),
       chrome: layers.get('chrome'),
+      underlay: layers.get('underlay'),
+      sheets: sheets.bindings(),
       overlay: layers.get('overlay'),
       dialog: dialog.current(),
       editor: placement.editor,

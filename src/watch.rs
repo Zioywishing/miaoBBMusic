@@ -4757,13 +4757,8 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
             plan = program.composition(&input).unwrap();
         }
         for row in plan.rows {
-            if let Row::GroupList {
-                mode,
-                width,
-                editor,
-            } = row
-            {
-                social::group_list(
+            if let Row::GroupList { widget, width } = row {
+                social::group_widget(
                     &mut ui,
                     page,
                     social::Area {
@@ -4771,9 +4766,8 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
                         y: 0.,
                         w: 362.,
                     },
-                    mode,
                     width,
-                    &editor,
+                    &widget,
                 );
             }
         }

@@ -470,7 +470,7 @@ struct Drawer<'a> {
     queue: &'a crate::queue::QueuePanel,
     route: &'a Value,
     props: &'a Value,
-    settings: &'a Value,
+    preferences: &'a crate::bindings::view::Presentation,
     touch: bool,
 }
 
@@ -515,6 +515,7 @@ pub fn render(
         }
     };
     let section = header.section.as_str();
+    let preferences = ui.scene.preferences.clone();
     let d = Drawer {
         header: &header,
         vm,
@@ -523,7 +524,7 @@ pub fn render(
         queue,
         route,
         props,
-        settings: ui.settings,
+        preferences: &preferences,
         touch: ui.w <= 600.
             || props["coarsePointer"]
                 .as_bool()
@@ -947,26 +948,24 @@ impl Drawer<'_> {
         )
     }
     fn chapters(&self) -> &[Value] {
-        if self.settings["showVideoChapters"] == true {
+        if self.preferences.chapters {
             list(&self.props["chapters"])
         } else {
             &[]
         }
     }
     fn queue_enabled(&self) -> bool {
-        self.settings["enablePlayQueue"] == true
-            || self.queue.extra["enabled"] == true
-            || self.queue_count() > 0
+        self.preferences.queue || self.queue.extra["enabled"] == true || self.queue_count() > 0
     }
     fn queue_count(&self) -> usize {
-        if self.settings["enablePlayQueue"] == false {
+        if !self.preferences.keep_queue {
             return 0;
         }
         list(&self.queue.extra["items"]).len()
     }
     fn queue_facts(&self) -> Value {
         let chapters = self.chapters().len();
-        let track_chapters = if chapters == 0 && self.settings["showVideoChapters"] != false {
+        let track_chapters = if chapters == 0 && self.preferences.keep_chapters {
             self.tracks
                 .chapters
                 .as_slice()
@@ -988,7 +987,7 @@ impl Drawer<'_> {
         json!({"enabled":self.queue_enabled(),"count":self.queue_count(),
         "episodes":self.episodes().min(u32::MAX as usize),"parts":self.parts().len(),
         "chapters":chapters,"trackChapters":track_chapters,"playMode":s(&extra["playMode"]),
-        "autoNext":extra["autoNext"].as_bool().unwrap_or(self.settings["autoPlayNext"]==true)})
+        "autoNext":extra["autoNext"].as_bool().unwrap_or(self.preferences.auto)})
     }
     fn audio_focus(&self) -> bool {
         self.props["audioFocusMode"]
@@ -1026,11 +1025,11 @@ impl Drawer<'_> {
             .unwrap_or(self.status.audio_quality)
     }
     fn aspect(&self) -> &str {
-        s(self
-            .route
+        self.route
             .get("aspectRatio")
             .or_else(|| self.props.get("aspectRatio"))
-            .unwrap_or(&self.settings["aspectRatio"]))
+            .map(s)
+            .unwrap_or(&self.preferences.aspect)
     }
     fn label(&self, label: &Label) -> String {
         let info = self.stream();
@@ -1083,8 +1082,8 @@ impl Drawer<'_> {
         self.route
             .get("mirrorHorizontal")
             .or_else(|| self.props.get("mirrorHorizontal"))
-            .unwrap_or(&self.settings["mirrorHorizontal"])
-            == true
+            .map(|v| v == true)
+            .unwrap_or(self.preferences.mirror)
     }
     fn points(&self) -> [Option<u64>; 2] {
         ["loopA", "loopB"].map(|k| self.props.get(k).unwrap_or(&self.queue.extra[k]).as_u64())
@@ -1149,10 +1148,10 @@ impl Drawer<'_> {
             "hires":info.hires_flac(self.audio_quality_id()),"offline":st.offline||info.flag("offline"),"audioOnly":info.flag("audioOnly"),
             "videoChoices":!st.qualities.is_empty(),"audioChoices":!st.audio_qualities.is_empty(),"lines":!st.lines.is_empty(),
             "speed":st.speed.clamp(0.,u32::MAX as f64),
-            "showDanmaku":self.settings["showDanmaku"]==true,
+            "showDanmaku":self.preferences.comments,
             "danmaku":self.props["danmakuEnabled"].as_bool().unwrap_or_else(||button(&self.tracks.general,"tracks.danmaku").is_some_and(|b|b.active)),
             "comments":self.danmaku_count().to_string(),"queue":self.queue_facts(),"aspect":self.aspect(),"mirror":self.mirror(),
-            "downloading":self.props["downloadPending"]==true,"focus":self.audio_focus(),"subtitles":self.settings["showSubtitles"]==true,
+            "downloading":self.props["downloadPending"]==true,"focus":self.audio_focus(),"subtitles":self.preferences.subtitles,
             "loading":self.props["subtitleStatus"]=="loading"||self.tracks.captions.fetching_catalog,
             "login":self.props["subtitleNeedLogin"]==true||self.tracks.captions.login,
             "primary":!self.tracks.captions.primary.is_empty(),
@@ -1337,14 +1336,56 @@ fn scene_matches(scene: &Value, active: &[Value]) -> bool {
             .all(|(node, current)| scene_node(node).as_ref() == Some(current))
 }
 
-fn scene_save(nodes: &[Value], copy: bool) -> Action {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScenePanel {
+    scenes: bool,
+    loading: bool,
+    manage: bool,
+    heading: String,
+    edit: Option<String>,
+    count_label: String,
+    rename_title: String,
+    copy_title: String,
+    save_title: String,
+    add: String,
+    dry: String,
+    rearrange: String,
+    chain: Option<String>,
+    menu: Vec<SceneEntry>,
+    remove: String,
+    overwrite: String,
+    save: bool,
+    bypass: bool,
+    temporary: Option<Temporary>,
+    sortable: bool,
+    expanded: bool,
+    moves: Vec<[Option<usize>; 2]>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Temporary {
+    enable_bypass: bool,
+    label: String,
+    description: String,
+}
+#[derive(Deserialize)]
+struct SceneEntry {
+    label: String,
+    action: SceneAction,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SceneAction {
+    Restore,
+    Rename,
+    Copy,
+    Overwrite,
+}
+
+fn scene_save(nodes: &[Value], label: &str) -> Action {
     Action::Input {
-        label: if copy {
-            "另存为新场景（同名会覆盖）"
-        } else {
-            "保存场景（同名会覆盖）"
-        }
-        .into(),
+        label: label.into(),
         initial: String::new(),
         submit: Box::new(Action::Run(
             "audioScenes.save",
@@ -1354,54 +1395,47 @@ fn scene_save(nodes: &[Value], copy: bool) -> Action {
 }
 
 fn scene_restore(scene: &Value) -> Action {
-    // The host rechecks installed plugins and confirms partial restores.
     Action::Run("audioScenes.restore", json!({"id":scene["id"]}))
 }
 
-fn scene_remove(scene: &Value) -> Action {
-    Action::Confirm(
-        format!("删除场景「{}」？", s(&scene["name"])),
-        Box::new(Action::Run("audioScenes.remove", json!({"id":scene["id"]}))),
-    )
-}
-
-fn scene_menu(scene: &Value, active: &[Value], has_room: bool) -> Action {
-    let id = &scene["id"];
-    let name = s(&scene["name"]);
-    let mut actions = vec![
-        Button::new("恢复场景", scene_restore(scene)),
-        Button::new(
-            "重命名",
-            Action::Input {
-                label: "重命名场景".into(),
-                initial: name.into(),
-                submit: Box::new(Action::Run(
-                    "audioScenes.rename",
-                    json!({"id":id,"name":"$input"}),
-                )),
-            },
-        ),
-    ];
-    if has_room {
-        // Save a copy of the original scene, including unavailable plugins.
-        actions.push(Button::new(
-            "另存为",
-            scene_save(list(&scene["nodes"]), true),
-        ));
+impl ScenePanel {
+    fn remove_action(&self, scene: &Value) -> Action {
+        Action::Confirm(
+            self.remove.replace("$name", s(&scene["name"])),
+            Box::new(Action::Run("audioScenes.remove", json!({"id":scene["id"]}))),
+        )
     }
-    if !active.is_empty() {
-        actions.push(Button::new(
-            "用当前设置覆盖",
-            Action::Confirm(
-                format!("用当前音效设置覆盖场景「{name}」？"),
-                Box::new(Action::Run(
-                    "audioScenes.save",
-                    json!({"id":id,"name":name,"nodes":active}),
-                )),
-            ),
-        ));
+    fn menu_action(&self, scene: &Value, active: &[Value]) -> Action {
+        let id = &scene["id"];
+        let name = s(&scene["name"]);
+        Action::Menu(
+            self.menu
+                .iter()
+                .map(|entry| {
+                    let action = match entry.action {
+                        SceneAction::Restore => scene_restore(scene),
+                        SceneAction::Rename => Action::Input {
+                            label: self.rename_title.clone(),
+                            initial: name.into(),
+                            submit: Box::new(Action::Run(
+                                "audioScenes.rename",
+                                json!({"id":id,"name":"$input"}),
+                            )),
+                        },
+                        SceneAction::Copy => scene_save(list(&scene["nodes"]), &self.copy_title),
+                        SceneAction::Overwrite => Action::Confirm(
+                            self.overwrite.replace("$name", name),
+                            Box::new(Action::Run(
+                                "audioScenes.save",
+                                json!({"id":id,"name":name,"nodes":active}),
+                            )),
+                        ),
+                    };
+                    Button::new(&entry.label, action)
+                })
+                .collect(),
+        )
     }
-    Action::Menu(actions)
 }
 
 pub(crate) fn live_selector(live: bool, section: &str) -> bool {
@@ -1622,37 +1656,32 @@ impl Drawer<'_> {
         f.y -= 4.;
     }
 
-    fn audio_scenes(&self, f: &mut Flow<'_, '_>, nodes: &[Value], items: &[Value]) {
+    fn audio_scenes(
+        &self,
+        f: &mut Flow<'_, '_>,
+        nodes: &[Value],
+        items: &[Value],
+        active: &[Value],
+        plan: &ScenePanel,
+    ) {
         let theme = f.ui.p;
-        use miaobb_native_core::infrastructure::storage::sqlite::MAX_AUDIO_SCENES;
 
         // PlayerPluginList.vue uses the viewport breakpoint, not the width
         // of the panel or the type of pointing device.
         let size = if f.ui.w <= 600. { 44. } else { 40. };
-        let manage = !items.is_empty() && self.route["drawerManageScenes"] == true;
-        let room = items.len() < MAX_AUDIO_SCENES;
-        let active: Vec<_> = if f.draw {
-            nodes.iter().filter_map(scene_node).collect()
-        } else {
-            Vec::new()
-        };
+        let manage = plan.manage;
         f.row(
-            if items.is_empty() { 32. } else { size },
+            if plan.edit.is_none() { 32. } else { size },
             |ui, [x, y, w, h]| {
-                left(ui, [x, y, w, h], "声效场景", (11.84, 400, theme.muted));
-                if !items.is_empty() {
+                left(ui, [x, y, w, h], &plan.heading, (11.84, 400, theme.muted));
+                if let Some(edit) = &plan.edit {
                     let end = x + w - size;
                     let color = if ui.hovered(end, y, size, h) {
                         theme.ink
                     } else {
                         theme.muted
                     };
-                    right(
-                        ui,
-                        [end, y, size - 4., h],
-                        if manage { "完成" } else { "管理" },
-                        (12.16, 400, color),
-                    );
+                    right(ui, [end, y, size - 4., h], edit, (12.16, 400, color));
                     hit(
                         ui,
                         [end, y, size, h],
@@ -1685,7 +1714,7 @@ impl Drawer<'_> {
                     }
                     let name = s(&item["name"]);
                     let saved = list(&item["nodes"]);
-                    let count = format!("{} 个插件", saved.len());
+                    let count = plan.count_label.replace("$count", &saved.len().to_string());
                     let space = w - 2. * size;
                     let count_w = ui.measure(&count, 11.84, false);
                     let available = (space - count_w - 20.).max(0.);
@@ -1720,7 +1749,7 @@ impl Drawer<'_> {
                         16.,
                         theme.muted,
                     );
-                    hit(ui, [x, y, w - size, h], scene_menu(item, &active, room));
+                    hit(ui, [x, y, w - size, h], plan.menu_action(item, active));
                     let delete = [x + w - size, center - size / 2., size, size];
                     let color = if ui.hovered(delete[0], delete[1], size, size) {
                         ui.rect(delete[0], delete[1], size, size, 4., theme.soft);
@@ -1729,7 +1758,7 @@ impl Drawer<'_> {
                         theme.muted
                     };
                     ui.icon("trash", x + w - size / 2. - 7.6, center - 7.6, 15.2, color);
-                    hit(ui, delete, scene_remove(item));
+                    hit(ui, delete, plan.remove_action(item));
                     ui.rect(x, y + h - 1., w, 1., 0., theme.line);
                 });
             }
@@ -1738,18 +1767,14 @@ impl Drawer<'_> {
             f.row(45., |ui, [x, y, w, _]| {
                 let selected = items
                     .iter()
-                    .position(|scene| nodes.len() == active.len() && scene_matches(scene, &active));
-                let bypass = if nodes.is_empty() {
+                    .position(|scene| nodes.len() == active.len() && scene_matches(scene, active));
+                let bypass = if !plan.bypass {
                     Action::None
                 } else {
                     Action::Run("player.pluginBypass", json!(true))
                 };
                 let mut entries = Vec::with_capacity(items.len() + 2);
-                entries.push(crate::tabs::Entry::new(
-                    "全部直通",
-                    nodes.is_empty(),
-                    bypass,
-                ));
+                entries.push(crate::tabs::Entry::new(&plan.dry, !plan.bypass, bypass));
                 for (i, item) in items.iter().enumerate() {
                     entries.push(crate::tabs::Entry::new(
                         s(&item["name"]),
@@ -1757,11 +1782,11 @@ impl Drawer<'_> {
                         scene_restore(item),
                     ));
                 }
-                if room && !active.is_empty() {
+                if plan.save {
                     entries.push(crate::tabs::Entry::new(
-                        "+ 保存场景",
+                        &plan.add,
                         false,
-                        scene_save(&active, false),
+                        scene_save(active, &plan.save_title),
                     ));
                 }
                 let gap = if w < 360. { 14. } else { 22. };
@@ -1812,11 +1837,25 @@ impl Drawer<'_> {
         let theme = f.ui.p;
         let nodes = list(&self.props["activeNodes"]);
         let items = list(&self.props["audioScenes"]["items"]);
-        let scenes_loading = !self.props["audioScenes"].is_object() && nodes.is_empty();
-        let scenes = !nodes.is_empty() || !items.is_empty();
-        if scenes_loading {
+        let names = self.plugin_names();
+        let active: Vec<_> = nodes.iter().filter_map(scene_node).collect();
+        let plan = match decide::<ScenePanel>(
+            &self.vm,
+            "plugins",
+            json!({
+               "nodes":nodes.len(),"saved":items.len(),"count":self.active_plugins(),
+               "active":!active.is_empty(),"loaded":self.props["audioScenes"].is_object(),
+               "manage":self.route["drawerManageScenes"]==true,"order":self.route["drawerPluginOrder"]==true,
+               "bypassed":self.props["pluginsBypassed"]==true,"names":names.len(),
+               "capacity":miaobb_native_core::infrastructure::storage::sqlite::MAX_AUDIO_SCENES,
+            }),
+        ) {
+            Ok(plan) => plan,
+            Err(e) => return f.notice(&e),
+        };
+        if plan.loading {
             f.row(32., |ui, b| {
-                left(ui, b, "声效场景", (11.84, 400, theme.muted))
+                left(ui, b, &plan.heading, (11.84, 400, theme.muted))
             });
             f.y += 4.;
             f.row(36., |ui, [x, y, w, _]| {
@@ -1833,50 +1872,36 @@ impl Drawer<'_> {
             });
             f.y += 8.;
         }
-        f.disclose("drawer.audioScenes", scenes, |f| {
-            self.audio_scenes(f, nodes, items);
+        f.disclose("drawer.audioScenes", plan.scenes, |f| {
+            self.audio_scenes(f, nodes, items, &active, &plan);
         });
-        let names = self.plugin_names();
-        let n = self.active_plugins();
-        // The scene strip owns bypass. Retain the newer one-click restore
-        // button for the temporary snapshot kept by the native player.
-        if (n > 0 && !scenes) || (n == 0 && self.props["pluginsBypassed"] == true) {
+        if let Some(restore) = &plan.temporary {
             f.row(55.6, |ui, b @ [x, y, w, h]| {
                 card(ui, b);
-                let description = if n == 0 {
-                    "已全部直通".into()
-                } else {
-                    format!("已启用 {n} 个插件节点")
-                };
                 left(
                     ui,
                     [x + 13., y, w - 118., h],
-                    &description,
+                    &restore.description,
                     (12., 500, theme.muted),
                 );
                 let btn = [x + w - 93., y + 9.8, 80., 36.];
                 panel(ui, btn, 18., theme.surface, theme.line);
-                center(
+                center(ui, btn, &restore.label, (12., 500, theme.ink));
+                hit(
                     ui,
                     btn,
-                    if n == 0 {
-                        "恢复插件"
-                    } else {
-                        "全部直通"
-                    },
-                    (12., 500, theme.ink),
+                    Action::Run("player.pluginBypass", json!(restore.enable_bypass)),
                 );
-                hit(ui, btn, Action::Run("player.pluginBypass", json!(n > 0)));
             });
             f.y += 10.4;
         }
-        let expanded = n > 1 && self.route["drawerPluginOrder"] == true;
-        if n > 1 {
+        let expanded = plan.expanded;
+        if plan.sortable {
             f.row(44., |ui, b @ [x, y, w, h]| {
                 left(
                     ui,
                     [x + 14., y, w - 56., h],
-                    "调整顺序",
+                    &plan.rearrange,
                     (13., 500, theme.ink),
                 );
                 ui.icon(
@@ -1894,16 +1919,14 @@ impl Drawer<'_> {
             });
         }
         f.disclose("drawer.plugins.order", expanded, |f| {
-            for (i, name) in names.iter().enumerate() {
+            for (i, (name, [prev, next])) in
+                names.iter().zip(plan.moves.iter().copied()).enumerate()
+            {
                 f.row(44., |ui, [x, y, w, h]| {
                     left(ui, [x + 14., y, w - 108., h], name, (13., 400, theme.ink));
                     for (dx, to, path) in [
-                        (88., i.checked_sub(1), "M12 19V5 M5 12l7-7 7 7"),
-                        (
-                            44.,
-                            (i + 1 < names.len()).then_some(i + 1),
-                            "M12 5v14 M5 12l7 7 7-7",
-                        ),
+                        (88., prev, "M12 19V5 M5 12l7-7 7 7"),
+                        (44., next, "M12 5v14 M5 12l7 7 7-7"),
                     ] {
                         glyph(
                             ui,
@@ -1930,12 +1953,12 @@ impl Drawer<'_> {
                 });
             }
         });
-        if !names.is_empty() {
+        if let Some(chain) = &plan.chain {
             f.row(34., |ui, b| {
                 left(
                     ui,
                     b,
-                    &format!("当前处理链：{}", names.join(" → ")),
+                    &format!("{chain}{}", names.join(" → ")),
                     (12., 400, theme.muted),
                 )
             });
@@ -2545,6 +2568,37 @@ impl Drawer<'_> {
                 _ => None,
             })
             .collect();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SubtitlePanel {
+            primary: bool,
+            secondary: bool,
+            toggle: bool,
+            search: bool,
+            offsets: bool,
+            total: String,
+            off: String,
+            dual: String,
+            title: String,
+            offset: String,
+            query: String,
+            no_matches: String,
+            empty: Option<String>,
+        }
+        let plan = match decide::<SubtitlePanel>(
+            &self.vm,
+            "subtitles",
+            json!({
+                "primary": !primary.is_empty(), "secondary":!secondary.is_empty(),
+                "toggle":toggle.is_some(),"offsets":offsets.len(),"rows":blocks.len(),"cues":cues.len(),
+            }),
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                f.notice(&e);
+                return None;
+            }
+        };
         let active = cues.iter().rposition(|v| {
             ms(&v["ms"]) <= self.status.position_ms
                 && v["endMs"]
@@ -2552,14 +2606,14 @@ impl Drawer<'_> {
                     .is_none_or(|end| end > self.status.position_ms)
         });
         let h = if self.touch { 44. } else { 32. };
-        if !primary.is_empty() {
+        if plan.primary {
             f.row(h, |ui, [x, y, w, h]| {
                 let progress = if cues.is_empty() {
                     String::new()
                 } else if let Some(i) = active {
                     format!("{} / {}", i + 1, cues.len())
                 } else {
-                    format!("共 {} 句", cues.len())
+                    plan.total.clone()
                 };
                 let tail = if progress.is_empty() {
                     0.
@@ -2572,7 +2626,7 @@ impl Drawer<'_> {
                     .chain(primary)
                     .map(|b| {
                         let off = matches!(b.action, Action::Run("tracks.subtitles", _));
-                        let label = if off { "关闭" } else { b.label.as_str() };
+                        let label = if off { &plan.off } else { b.label.as_str() };
                         let on = if off { !b.active } else { b.active };
                         crate::tabs::Entry::new(label, on, b.action.clone())
                     })
@@ -2591,13 +2645,15 @@ impl Drawer<'_> {
             });
             f.y += 7.2;
             f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
-        } else if let Some(btn) = toggle {
+        } else if plan.toggle
+            && let Some(btn) = toggle
+        {
             f.row(58.4, |ui, b @ [x, y, w, h]| {
                 card(ui, b);
                 left(
                     ui,
                     [x + 15., y, w - 75., h],
-                    "字幕与歌词",
+                    &plan.title,
                     (13., 400, theme.ink),
                 );
                 hit(ui, b, btn.action.clone());
@@ -2612,17 +2668,19 @@ impl Drawer<'_> {
             });
             f.y += 8.;
         }
-        if !secondary.is_empty() || offsets.len() >= 3 {
+        if plan.secondary || plan.offsets {
             f.row(h, |ui, [x, y, w, h]| {
-                if !secondary.is_empty() {
-                    let selected = secondary.iter().find(|v| v.active).unwrap_or(&secondary[0]);
+                if plan.secondary
+                    && let Some(first) = secondary.first()
+                {
+                    let selected = secondary.iter().find(|v| v.active).unwrap_or(first);
                     let value = if payload(&selected.action)["track"].is_null() {
-                        "关闭"
+                        &plan.off
                     } else {
                         &selected.label
                     };
                     let width = (ui.measure(value, 13., false) + 62.).min(w - 180.);
-                    left(ui, [x, y, 26., h], "双语", (12., 400, theme.muted));
+                    left(ui, [x, y, 26., h], &plan.dual, (12., 400, theme.muted));
                     let r = [x + 30.4, y, width, h];
                     panel(ui, r, h / 2., theme.soft, theme.line);
                     left(
@@ -2634,17 +2692,16 @@ impl Drawer<'_> {
                     ui.icon("down", x + width + 3., y + h / 2. - 7.5, 15., theme.muted);
                     hit(ui, r, Action::Menu(secondary.to_vec()));
                 }
-                if offsets.len() >= 3 {
-                    right(ui, [x, y, w - 123.2, h], "偏移", (12., 400, theme.muted));
-                    let label = offsets[1]
-                        .label
-                        .trim_start_matches("复位（")
-                        .trim_end_matches(" 秒）");
-                    let value = if label == "已同步" {
-                        "0.0s".into()
-                    } else {
-                        format!("{label}s")
-                    };
+                if plan.offsets
+                    && let Some(offsets) = offsets.get(..3)
+                {
+                    right(
+                        ui,
+                        [x, y, w - 123.2, h],
+                        &plan.offset,
+                        (12., 400, theme.muted),
+                    );
+                    let value = &view.shift;
                     for (i, (dx, width, title)) in [
                         (120., 32., "−"),
                         (84.8, 49.6, value.as_str()),
@@ -2654,7 +2711,7 @@ impl Drawer<'_> {
                     .enumerate()
                     {
                         let r = [x + w - dx, y, width, h];
-                        let disabled = i == 1 && label == "已同步";
+                        let disabled = i == 1 && view.synced;
                         let tint = |c: Color| if disabled { c.with_a(c.a() / 2) } else { c };
                         panel(ui, r, h / 2., tint(theme.soft), tint(theme.line));
                         center(
@@ -2674,12 +2731,12 @@ impl Drawer<'_> {
             f.y += 7.2;
             f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         }
-        let query = if cues.len() >= 15 {
+        let query = if plan.search {
             s(&self.route["drawerSubtitleQuery"]).trim().to_lowercase()
         } else {
             String::new()
         };
-        if cues.len() >= 15 {
+        if plan.search {
             f.y += 7.2;
             f.row(
                 if self.touch { 46. } else { 38. },
@@ -2690,7 +2747,7 @@ impl Drawer<'_> {
                         ui,
                         [x + 34., y, w - 76., h],
                         if query.is_empty() {
-                            "搜索字幕或歌词…"
+                            &plan.query
                         } else {
                             &query
                         },
@@ -2708,7 +2765,7 @@ impl Drawer<'_> {
                         ui,
                         b,
                         Action::Input {
-                            label: "搜索字幕或歌词…".into(),
+                            label: plan.query.clone(),
                             initial: query.clone(),
                             submit: Box::new(params(
                                 json!({"kind":"findSubtitle","text":"$input"}),
@@ -2856,10 +2913,10 @@ impl Drawer<'_> {
                 f.y += 5.6;
             }
             if !query.is_empty() && !matched_any {
-                f.notice("未找到匹配的字幕");
+                f.notice(&plan.no_matches);
             }
-            if blocks.is_empty() && toggle.is_none() {
-                f.notice("暂无字幕");
+            if let Some(empty) = &plan.empty {
+                f.notice(empty);
             }
         });
         active_cue_scroll
@@ -2940,7 +2997,7 @@ impl Drawer<'_> {
         let parts = self.parts();
         let chapters = self.chapters();
         let mut tracks = Vec::new();
-        if chapters.is_empty() && self.settings["showVideoChapters"] != false {
+        if chapters.is_empty() && self.preferences.keep_chapters {
             for b in self.tracks.chapters.as_slice() {
                 if let TrackWidget::Row {
                     title,
@@ -3577,7 +3634,7 @@ impl Drawer<'_> {
         let style = self
             .tracks
             .style
-            .unwrap_or_else(|| crate::tracks::DanmakuStyle::read(&self.settings["danmaku"]));
+            .unwrap_or_else(|| crate::tracks::DanmakuStyle::read(&self.preferences.style));
         let menu = match decide::<DanmakuMenu>(
             &self.vm,
             "danmaku",
@@ -4360,11 +4417,21 @@ mod tests {
         assert!(!scene_matches(&json!({"nodes":[]}), &[]));
     }
 
+    fn scene_plan(active: bool, saved: usize) -> Rc<ScenePanel> {
+        decide(
+            &crate::script::Script::new().unwrap().program(),
+            "plugins",
+            json!({"nodes":1,"saved":saved,"count":1,"active":active,
+            "loaded":true,"manage":true,"order":false,"bypassed":false,"names":1,"capacity":20}),
+        )
+        .unwrap()
+    }
     #[test]
     fn unavailable_scene_can_be_copied_renamed_or_deleted_without_active_nodes() {
         let item =
             json!({"id":"s","name":"夜间","nodes":[{"pluginId":"missing","nodeId":"effect"}]});
-        let Action::Menu(menu) = scene_menu(&item, &[], true) else {
+        let plan = scene_plan(false, 1);
+        let Action::Menu(menu) = plan.menu_action(&item, &[]) else {
             panic!()
         };
         let action = |label: &str| &menu.iter().find(|b| b.label == label).unwrap().action;
@@ -4398,7 +4465,7 @@ mod tests {
             )
         );
         assert!(!menu.iter().any(|b| b.label == "用当前设置覆盖"));
-        let Action::Confirm(_, remove) = scene_remove(&item) else {
+        let Action::Confirm(_, remove) = plan.remove_action(&item) else {
             panic!()
         };
         assert_eq!(
@@ -4410,7 +4477,8 @@ mod tests {
     #[test]
     fn only_confirmed_overwrite_saves_active_nodes_with_an_id() {
         let nodes = [json!({"pluginId":"vendor.c","nodeId":"filter"})];
-        let Action::Input { submit, .. } = scene_save(&nodes, false) else {
+        let Action::Input { submit, .. } = scene_save(&nodes, &scene_plan(true, 1).save_title)
+        else {
             panic!()
         };
         assert_eq!(
@@ -4418,7 +4486,7 @@ mod tests {
             Action::Run("audioScenes.save", json!({"name":"$input","nodes":nodes}))
         );
         let item = json!({"id":"s","name":"通勤"});
-        let Action::Menu(menu) = scene_menu(&item, &nodes, false) else {
+        let Action::Menu(menu) = scene_plan(true, 20).menu_action(&item, &nodes) else {
             panic!()
         };
         assert!(!menu.iter().any(|b| b.label == "另存为"));

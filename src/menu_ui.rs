@@ -374,7 +374,7 @@ fn viewport(ui: &Ui<'_>, kind: Kind) -> Rect {
     let primary = chrome::primary(ui.route);
     let dock = chrome::Dock::new(ui.w, ui.h, ui.settings, primary);
     let has_mini = ui.settings["immersive"] != true
-        && ui.settings["enableMiniPlayer"] != false
+        && ui.scene.preferences.mini
         && ui.route.params["playerUi"].is_object()
         && !matches!(ui.route.name, "detail" | "player" | "live");
     let dock_clearance = if has_mini {

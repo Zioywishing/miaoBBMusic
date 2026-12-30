@@ -168,3 +168,82 @@ test('区间书签在写入中禁用删除和保存，离开媒体后不再展�
     visible: false,
   });
 });
+
+test('场景管理对容量、活动链和临时直通采用同一次决策', () => {
+  const event = {
+    type: 'plugins',
+    count: 0,
+    nodes: 0,
+    active: false,
+    saved: 1,
+    capacity: 20,
+    loaded: true,
+    manage: true,
+    bypassed: true,
+    order: true,
+    names: 0,
+  } as const;
+  expect(drawerEvent(event)).toMatchObject({
+    manage: true,
+    edit: '完成',
+    menu: [{ action: 'restore' }, { action: 'rename' }, { action: 'copy' }],
+    save: false,
+    expanded: false,
+    temporary: { enableBypass: false, label: '恢复插件' },
+  });
+  expect(
+    drawerEvent({ ...event, saved: 20, nodes: 3, count: 3, names: 3, active: true }),
+  ).toMatchObject({
+    menu: [{ action: 'restore' }, { action: 'rename' }, { action: 'overwrite' }],
+    save: false,
+    temporary: null,
+    expanded: true,
+    moves: [
+      [null, 1],
+      [0, 2],
+      [1, null],
+    ],
+  });
+  expect(drawerEvent({ ...event, saved: 0, loaded: false, bypassed: false })).toMatchObject({
+    loading: true,
+    edit: null,
+    manage: false,
+    scenes: false,
+    temporary: null,
+  });
+  expect(drawerEvent({ ...event, saved: 0, count: 1, names: 1 })).toMatchObject({
+    temporary: { enableBypass: true, label: '全部直通' },
+    expanded: false,
+    moves: [[null, null]],
+  });
+});
+test('字幕抽屉在十五句开启搜索，切换字幕后按新面板复位', () => {
+  const event = {
+    type: 'subtitles',
+    rows: 3,
+    cues: 15,
+    toggle: true,
+    primary: true,
+    secondary: false,
+    offsets: 3,
+  } as const;
+  expect(drawerEvent(event)).toMatchObject({
+    search: true,
+    toggle: false,
+    offsets: true,
+    total: '共 15 句',
+  });
+  expect(drawerEvent({ ...event, cues: 14, offsets: 2, primary: false })).toMatchObject({
+    search: false,
+    toggle: true,
+    offsets: false,
+  });
+  expect(
+    drawerEvent({ ...event, rows: 0, cues: 0, toggle: false, primary: false, offsets: 0 }),
+  ).toMatchObject({
+    empty: '暂无字幕',
+    search: false,
+    toggle: false,
+    total: '',
+  });
+});

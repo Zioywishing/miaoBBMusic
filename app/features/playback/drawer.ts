@@ -113,6 +113,7 @@ type DrawerEvent =
       secondary: boolean;
       offsets: number;
       toggle: boolean;
+      rows: number;
     }
   | {
       type: 'info';
@@ -369,6 +370,8 @@ function queue(e: Queue) {
 }
 function plugins(e: Scenes) {
   const scenes = !!(e.nodes || e.saved);
+  const manage = !!e.saved && e.manage;
+  const temporary = e.count ? (!scenes ? true : null) : e.bypassed ? false : null;
   const room = e.saved < e.capacity;
   const menu = [
     { label: '恢复场景', action: 'restore' },
@@ -379,13 +382,30 @@ function plugins(e: Scenes) {
   return {
     scenes,
     loading: !e.loaded && !e.nodes,
-    manage: !!e.saved && e.manage,
+    manage,
+    heading: '声效场景',
+    edit: e.saved ? (manage ? '完成' : '管理') : null,
+    countLabel: '$count 个插件',
+    renameTitle: '重命名场景',
+    copyTitle: '另存为新场景（同名会覆盖）',
+    saveTitle: '保存场景（同名会覆盖）',
+    add: '+ 保存场景',
+    dry: '全部直通',
+    rearrange: '调整顺序',
+    chain: e.names ? '当前处理链：' : null,
     menu,
     remove: '删除场景「$name」？',
     overwrite: '用当前音效设置覆盖场景「$name」？',
     save: room && e.active,
     bypass: !!e.nodes,
-    temporary: e.count ? (!scenes ? true : null) : e.bypassed ? false : null,
+    temporary:
+      temporary === null
+        ? null
+        : {
+            enableBypass: temporary,
+            label: temporary ? '全部直通' : '恢复插件',
+            description: temporary ? '已启用 ' + e.count + ' 个插件节点' : '已全部直通',
+          },
     sortable: e.count > 1,
     expanded: e.count > 1 && e.order,
     moves: Array.from({ length: e.names }, (_, i) => [
@@ -514,6 +534,14 @@ export function drawerEvent(e: DrawerEvent) {
         toggle: !e.primary && e.toggle,
         secondary: e.secondary,
         offsets: e.offsets >= 3,
+        off: '关闭',
+        dual: '双语',
+        title: '字幕与歌词',
+        offset: '偏移',
+        query: '搜索字幕或歌词…',
+        noMatches: '未找到匹配的字幕',
+        empty: !e.rows && !e.toggle ? '暂无字幕' : null,
+        total: e.cues ? '共 ' + e.cues + ' 句' : '',
       };
     case 'info': {
       const rows: {

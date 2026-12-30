@@ -14,6 +14,7 @@ const post = {
   aid: true,
   article: false,
   liked: false,
+  hasId: false,
   dynamic: false,
   videoId: false,
   videoComments: false,
@@ -539,9 +540,9 @@ test('live echo and posting are scoped, line selection is limited to offered cho
 
 test('a card and its comments share a subject but can open different surfaces', () => {
   const rows = [
-    { ...post, dynamic: true, videoId: true, videoComments: true },
-    { ...post, dynamic: true, videoId: true, videoComments: false },
-    { ...post, kind: 'word', dynamic: true, typed: true },
+    { ...post, hasId: true, dynamic: true, videoId: true, videoComments: true },
+    { ...post, hasId: true, dynamic: true, videoId: true, videoComments: false },
+    { ...post, kind: 'word', hasId: true, dynamic: true, typed: true },
     { ...post, kind: 'draw', typed: true, aid: false },
     { ...post, kind: 'draw', aid: false },
   ];
@@ -552,6 +553,19 @@ test('a card and its comments share a subject but can open different surfaces', 
       { binding: { card: 'dynamic', discussion: 'dynamic' } },
       { binding: { card: 'none', discussion: 'typedComments' } },
       { binding: { card: 'none', discussion: 'none' } },
+    ],
+  });
+});
+
+test('整张图文卡片接收非数字标识，评论入口仍按独立的评论对象绑定', () => {
+  const rows = [
+    { ...post, kind: 'draw', hasId: true, aid: false, typed: true },
+    { ...post, kind: 'word', hasId: true, aid: false },
+  ];
+  expect(decide({ ...page, rows, mode: 'all' })).toMatchObject({
+    selected: [
+      { binding: { card: 'dynamic', discussion: 'typedComments' } },
+      { binding: { card: 'dynamic', discussion: 'none' } },
     ],
   });
 });

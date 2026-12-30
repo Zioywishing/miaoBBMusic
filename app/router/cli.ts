@@ -68,3 +68,18 @@ for (const name of names) {
   console.log('(' + JSON.stringify(name) + ',[' + pair.join(',') + ']),');
 }
 console.log('];');
+
+import { sheetRoutes } from './routes';
+console.log('pub(crate) const ROUTE_SHEETS: &[(&str,&str,&[&str])]=&[');
+for (const rule of sheetRoutes) {
+  console.log(
+    '(' +
+      JSON.stringify(rule.name) +
+      ',' +
+      JSON.stringify(rule.widget) +
+      ',&' +
+      JSON.stringify(rule.embeddedTabs ?? []) +
+      '),',
+  );
+}
+console.log('];');

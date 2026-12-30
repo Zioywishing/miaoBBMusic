@@ -1495,7 +1495,7 @@ fn video_tile(
                 &ui.scene.script.program(),
                 v,
                 source,
-                ui.settings["enablePlayQueue"] == true,
+                ui.scene.preferences.queue,
             ) {
                 Ok(menu) => menu,
                 Err(e) => {
@@ -1619,7 +1619,7 @@ struct QueueBar {
 
 impl QueueBar {
     fn new(ui: &mut Ui<'_>, source: Source, more: bool) -> Self {
-        let enabled = ui.settings["enablePlayQueue"] == true;
+        let enabled = ui.scene.preferences.queue;
         let mobile = ui.w <= 600.;
         let tiny = ui.w <= 360.;
         let icon = if source == Source::Local { 14.72 } else { 14.4 };

@@ -42,9 +42,24 @@ export function numberKey(v: unknown) {
     ? digits
     : '0';
 }
-export const drawer = ({ name, params: p }: Route) =>
-  name === 'image' ||
-  (name === 'space' && p.standalone !== true && (p.tab === 'followers' || p.tab === 'followings'));
+// The native transition sampler needs the same bounded classification before
+// an owner turn. The build emits these rules once, with no editable route map.
+export const sheetRoutes: readonly {
+  name: Dest;
+  widget: 'lightbox' | 'relations';
+  embeddedTabs?: readonly string[];
+}[] = [
+  { name: 'image', widget: 'lightbox' },
+  { name: 'space', widget: 'relations', embeddedTabs: ['followers', 'followings'] },
+];
+export function sheetKind({ name, params: p }: Route) {
+  return sheetRoutes.find(
+    (rule) =>
+      rule.name === name &&
+      (!rule.embeddedTabs || (p.standalone !== true && rule.embeddedTabs.includes(text(p.tab)))),
+  )?.widget;
+}
+export const drawer = (route: Route) => sheetKind(route) !== undefined;
 
 const same = (a: Params, b: Params, ...keys: string[]) =>
   keys.every((k) => (a[k] ?? null) === (b[k] ?? null));

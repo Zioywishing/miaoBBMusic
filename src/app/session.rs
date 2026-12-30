@@ -24,6 +24,7 @@ pub(crate) enum Origin {
 #[serde(default)]
 pub(crate) struct Projection {
     pub settings: Value,
+    pub display: Option<crate::bindings::view::Presentation>,
     pub policy: Option<Policy>,
     pub changed: bool,
     pub refresh: bool,
@@ -134,9 +135,17 @@ impl Writer {
 fn identity(auth: &Value) -> Value {
     json!({"status":s(&auth["status"]),"uid":writes::decimal(&auth["user"]["id"])})
 }
-pub(super) fn boot(program: &Program, auth: &Value, settings: &Value) -> anyhow::Result<Policy> {
+pub(super) fn boot(
+    program: &Program,
+    auth: &Value,
+    settings: &Value,
+    scene: &mut Scene,
+) -> anyhow::Result<Policy> {
     let projection: Projection =
         program.session(&json!({"op":"boot","auth":identity(auth),"settings":settings}))?;
+    scene.preferences = projection
+        .display
+        .ok_or_else(|| anyhow::anyhow!("missing widget presentation"))?;
     projection
         .policy
         .ok_or_else(|| anyhow::anyhow!("missing session policy"))
@@ -226,7 +235,9 @@ impl App {
     }
     fn project_preferences(&mut self, plan: &Projection) {
         let values = plan.settings.clone();
-        let Some(policy) = &plan.policy else { return };
+        let (Some(policy), Some(display)) = (&plan.policy, &plan.display) else {
+            return;
+        };
         let policy_changed = policy.mini != self.playback_policy.mini
             || policy.restore != self.playback_policy.restore;
         if values == self.settings && !plan.changed && !policy_changed {
@@ -237,8 +248,9 @@ impl App {
             restore: policy.restore,
         };
         self.settings = values;
+        self.scene.preferences.clone_from(display);
         self.scene.composition.invalidate();
-        self.tracks.apply_settings(&self.settings);
+        self.tracks.apply_display(display);
         if self.screen.page.extra["settings"].is_object() {
             self.screen.edit().extra["settings"] = self.settings.clone();
         }

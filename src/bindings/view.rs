@@ -4,6 +4,28 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::rc::Rc;
 
+/// Immutable UI projection of the settings owner. No raw preferences, edits,
+/// or native write handles are carried by the widgets.
+#[derive(Clone, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Presentation {
+    pub queue: bool,
+    pub keep_queue: bool,
+    pub chapters: bool,
+    pub keep_chapters: bool,
+    pub mini: bool,
+    pub history: bool,
+    pub auto: bool,
+    pub aspect: String,
+    pub mirror: bool,
+    pub subtitles: bool,
+    pub comments: bool,
+    pub default_comments: bool,
+    pub danmaku: bool,
+    pub language: String,
+    pub style: Value,
+}
+
 /// One read-only result per pure layout function. Keep the full input so that
 /// even a change to a nested field invalidates it. Never cache command results.
 pub(crate) struct Projection<T>(Option<(Value, Rc<T>)>, bool);
@@ -211,8 +233,7 @@ pub(crate) enum Row {
     FeedGate,
     Errors,
     GroupList {
-        mode: crate::social_ui::GroupMode,
-        editor: GroupEditor,
+        widget: GroupWidget,
         width: f32,
     },
     LiveTabs,
@@ -403,7 +424,55 @@ pub(crate) struct GroupEntry {
     pub editable: bool,
 }
 #[derive(Deserialize, Debug)]
-pub(crate) struct GroupEditor {
-    pub rows: Vec<GroupEntry>,
-    pub save: Option<Vec<String>>,
+pub(crate) struct CreateGroup {
+    pub label: String,
+    pub prompt: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(tag = "part", rename_all = "camelCase")]
+pub(crate) enum GroupWidget {
+    AssignmentHeading {
+        label: String,
+        named: String,
+        hint: String,
+    },
+    MembersHeading {
+        fallback: String,
+        unit: String,
+    },
+    AssignmentPlaceholder,
+    TagsPlaceholder,
+    PeoplePlaceholder,
+    Empty {
+        message: String,
+    },
+    Switches {
+        rows: Vec<GroupEntry>,
+        unit: String,
+    },
+    Submit {
+        create: CreateGroup,
+        save: Option<Vec<String>>,
+        commit: String,
+        reset: String,
+        done: String,
+    },
+    People {
+        assign: String,
+    },
+    Append {
+        label: String,
+    },
+    Create {
+        label: String,
+        prompt: String,
+    },
+    Tags {
+        rows: Vec<GroupEntry>,
+        unit: String,
+        rename: String,
+        prompt: String,
+        remove: String,
+        confirm: String,
+    },
 }

@@ -118,3 +118,15 @@ test('样式数字保留单精度可回读的最短表示', () => {
     expect(row.kind === 'style' && row.items[3]?.label).toBe('速度 ' + n + '×');
   }
 });
+
+test('抽屉偏移显示和复位按钮分别从轨道数值派生', () => {
+  for (const [offset, text, label] of [
+    [-500, '-0.5s', '复位（-0.5 秒）'],
+    [0, '0.0s', '已同步'],
+    [1500, '+1.5s', '复位（+1.5 秒）'],
+  ] as const) {
+    const panel = trackPanel(input, { ...local, offset }, true).caption!;
+    expect(panel.shift).toEqual({ text, synced: offset === 0 });
+    expect(panel.offsets[1]?.label).toEqual(label);
+  }
+});

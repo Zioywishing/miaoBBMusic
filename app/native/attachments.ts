@@ -1,5 +1,5 @@
 import type { NodeHandle } from '@lim/ui-core';
-type Layer = 'outgoing' | 'chrome' | 'overlay';
+type Layer = 'outgoing' | 'chrome' | 'overlay' | 'underlay';
 
 // Only a mounted node may be exported to the owner. The host releases its
 // children before unmounting the Signals tree. A later mount starts empty.

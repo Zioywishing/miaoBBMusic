@@ -67,6 +67,42 @@ function apply(base: Fields, patch: Fields) {
   return next;
 }
 
+// Project just the fields consumed by already mounted native controls. Missing
+// chapter/queue flags have a separate meaning for an existing track or list.
+function presentation(v: Fields) {
+  const dm = v.danmaku && typeof v.danmaku === 'object' ? (v.danmaku as Fields) : {};
+  const language = typeof v.subtitlePreferredLan === 'string' ? v.subtitlePreferredLan.trim() : '';
+  const comments = v.showDanmaku === true;
+  const subtitles = switchValue(v.showSubtitles, v.subtitleEnabled, false);
+  return Object.freeze({
+    queue: v.enablePlayQueue === true,
+    keepQueue: v.enablePlayQueue !== false,
+    chapters: v.showVideoChapters === true,
+    keepChapters: v.showVideoChapters !== false,
+    mini: v.enableMiniPlayer !== false,
+    history: v.showSearchHistory !== false,
+    auto: switchValue(v.autoPlayNext, v.autoNext, false),
+    aspect: typeof v.aspectRatio === 'string' ? v.aspectRatio : '',
+    mirror: v.mirrorHorizontal === true,
+    subtitles,
+    comments,
+    defaultComments: dm.enabled !== false,
+    danmaku: comments && dm.enabled !== false,
+    language: language || 'zh-CN',
+    style: Object.freeze({
+      opacity: dm.opacity,
+      speed: dm.speed,
+      area: dm.area,
+      fontSize: dm.fontSize,
+      blockScroll: dm.blockScroll,
+      blockTop: dm.blockTop,
+      blockBottom: dm.blockBottom,
+      preventOverlap: dm.preventOverlap,
+    }),
+  });
+}
+export const emptyPresentation = presentation({});
+
 // Device preferences have a single ordered write stream. A completion changes
 // the confirmed values, then any newer intent is projected over those values.
 export function canCommit(saving: boolean, pending: boolean) {
@@ -89,6 +125,7 @@ export class Settings {
       ...this.confirmed,
     }),
   );
+  readonly display = computed(() => presentation(this.projected()));
   readonly theme = computed(() => {
     const value = this.projected();
     return typeof value.themeMode === 'string'

@@ -358,7 +358,7 @@ impl App {
     }
     pub(super) fn fetch_chapters(&mut self) {
         let extra = &self.screen.page.extra;
-        if extra["detail"].is_null() || self.settings["showVideoChapters"] != true {
+        if extra["detail"].is_null() || !self.scene.preferences.chapters {
             return;
         }
         let bvid = extra["detail"]["bvid"]

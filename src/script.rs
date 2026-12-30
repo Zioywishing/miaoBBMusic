@@ -40,7 +40,18 @@ pub(crate) enum EditorPlacement {
     },
 }
 #[derive(Debug)]
+pub(crate) struct Sheet {
+    pub node: NodeId,
+    pub gallery: bool,
+    pub interactive: bool,
+    pub scrim: bool,
+    pub title: String,
+    pub placeholder: String,
+}
+#[derive(Debug)]
 pub struct Layout {
+    pub(crate) sheets: Vec<Sheet>,
+    pub underlay: NodeId,
     pub(crate) editor: Option<EditorPlacement>,
     pub(crate) banner: Option<[NodeId; 2]>,
     pub(crate) dialog: Option<Dialog>,
@@ -474,7 +485,41 @@ impl Script {
                     Ok([get("login")?, get("dismiss")?])
                 })
                 .transpose()?;
+            let mounts: Array = result.get("sheets")?;
+            let mut sheets = Vec::with_capacity(mounts.len());
+            let resources = state["sheets"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if mounts.len() != resources.len() {
+                return Err(Exception::throw_message(ctx, "sheet count mismatch"));
+            }
+            for (index, resource) in resources.iter().enumerate() {
+                let item: Object = mounts.get(index)?;
+                let node = handle
+                    .extract_node_id(&item.get("mount")?)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+                let widget: String = item.get("widget")?;
+                let phase: String = item.get("phase")?;
+                let interactive: bool = item.get("interactive")?;
+                if resource["widget"] != widget
+                    || resource["phase"] != phase
+                    || interactive && !matches!(phase.as_str(), "current" | "enter")
+                {
+                    return Err(Exception::throw_message(ctx, "sheet scope mismatch"));
+                }
+                sheets.push(Sheet {
+                    node,
+                    gallery: widget == "lightbox",
+                    interactive,
+                    scrim: item.get("scrim")?,
+                    title: item.get("title")?,
+                    placeholder: item.get("placeholder")?,
+                });
+            }
             let layout = Layout {
+                underlay: mount("underlay")?,
+                sheets,
                 banner,
                 editor,
                 dialog,
@@ -653,6 +698,54 @@ mod tests {
         assert!(watch.header.is_none());
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
+        assert_eq!(engine.slot_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_stack_keeps_the_parent_lease_and_retires_the_outgoing_hit_first() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let mut parent =
+            json!({"widget":"relations","id":"18446744073709551611","phase":"current","own":true});
+        state["sheets"] = json!([parent]);
+        let first = script.update(&mut engine, TEST_VP, root, &state)?;
+        let lease = first.sheets[0].node;
+        assert!(first.sheets[0].interactive && first.sheets[0].scrim);
+        assert_eq!(first.sheets[0].title, "我的关注与粉丝");
+        let child =
+            engine.create_node(TEST_VP, engine.style(lease)?.clone(), Default::default())?;
+        engine.append_child(lease, child)?;
+        parent["phase"] = json!("parent");
+        let mut photo =
+            json!({"widget":"lightbox","id":"18446744073709551612","phase":"enter","own":false});
+        state["sheets"] = json!([parent, photo]);
+        let nested = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(nested.sheets[0].node, lease);
+        assert_eq!(engine.children(lease)?, &[child]);
+        assert!(nested.sheets[0].scrim && !nested.sheets[0].interactive);
+        let bound = &nested.sheets[1];
+        assert!(bound.interactive && bound.gallery && !bound.scrim);
+        parent["phase"] = json!("current");
+        photo["phase"] = json!("leave");
+        state["sheets"] = json!([parent, photo]);
+        let back = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(back.sheets[1].node, bound.node);
+        assert!(back.sheets[0].interactive && !back.sheets[1].interactive);
+        state["sheets"] = json!([parent]);
+        let done = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(done.sheets[0].node, lease);
+        assert_eq!(engine.children(lease)?, &[child]);
+        assert!(!engine.contains_node(bound.node));
+        engine.remove_node(child)?;
+        state["sheets"] = json!([]);
+        assert!(
+            script
+                .update(&mut engine, TEST_VP, root, &state)?
+                .sheets
+                .is_empty()
+        );
+        assert!(!engine.contains_node(lease));
+        script.unmount(&mut engine)?;
         assert_eq!(engine.slot_count(), 0);
         Ok(())
     }

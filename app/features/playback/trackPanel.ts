@@ -56,17 +56,17 @@ function styleNumber(input: number) {
   }
   return String(value);
 }
-function offsetLabel(ms: number) {
-  if (ms === 0) return '已同步';
+function offsetText(ms: number) {
+  if (ms === 0) return '0.0';
   const value = Math.fround(Math.fround(ms) / 1000);
-  return '复位（' + (ms > 0 ? '+' : '-') + Math.abs(value).toFixed(1) + ' 秒）';
+  return (ms > 0 ? '+' : '-') + Math.abs(value).toFixed(1);
 }
 function offsetButtons(e: TrackPanel, s: Selection) {
   const items: { label: string; ms?: number; page?: number | null; active?: boolean }[] = [];
   if (!s.primary || !e.subtitles) return items;
   items.push(
     { label: '提前 0.5 秒', ms: s.offset - 500 },
-    { label: offsetLabel(s.offset), ms: 0 },
+    { label: s.offset ? '复位（' + offsetText(s.offset) + ' 秒）' : '已同步', ms: 0 },
     { label: '延后 0.5 秒', ms: s.offset + 500 },
   );
   if (e.lines)
@@ -132,6 +132,7 @@ function captions(e: TrackPanel, s: Selection) {
     edit,
     choices,
     offsets: offsetButtons(e, s),
+    shift: { text: offsetText(s.offset) + 's', synced: s.offset === 0 },
     fetching: e.subtitles && e.catalog === 'loading',
     dual: !!s.primary,
     localLabel: '本地歌词',

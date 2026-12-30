@@ -30,25 +30,15 @@ struct Settings {
     style: Style,
 }
 
-impl Settings {
-    fn read(settings: &Value) -> Self {
-        let dm = &settings["danmaku"];
-        let show_danmaku = settings["showDanmaku"] == true;
+impl From<&crate::bindings::view::Presentation> for Settings {
+    fn from(value: &crate::bindings::view::Presentation) -> Self {
         Self {
-            subtitles: settings["showSubtitles"]
-                .as_bool()
-                .or_else(|| settings["subtitleEnabled"].as_bool())
-                .unwrap_or(false),
-            show_danmaku,
-            danmaku: show_danmaku && dm["enabled"] != false,
-            chapters: settings["showVideoChapters"] == true,
-            language: settings["subtitlePreferredLan"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("zh-CN")
-                .into(),
-            style: Style::read(dm),
+            subtitles: value.subtitles,
+            show_danmaku: value.comments,
+            danmaku: value.danmaku,
+            chapters: value.chapters,
+            language: value.language.clone(),
+            style: Style::read(&value.style),
         }
     }
 }
@@ -148,24 +138,33 @@ impl Tracks {
         self.dirty = had_video;
     }
 
-    fn load_settings(&mut self) {
-        let host = self.host.clone();
-        self.settings = self.start_load(async move {
-            let snapshot = call(&host, "app.getCoreSnapshot", json!({})).await?;
-            if !snapshot["settings"].is_object() {
-                return Err("无法读取播放设置".into());
-            }
-            Ok(Settings::read(&snapshot["settings"]))
-        });
+    fn current_preferences(&self, defaults: bool) -> Result<Settings> {
+        let presentation = self
+            .program
+            .session::<crate::bindings::view::Presentation>(
+                &json!({"op":"display","defaults":defaults}),
+            )
+            .map_err(|_| "无法读取播放设置".to_owned())?;
+        Ok(Settings::from(&presentation))
     }
 
-    /// Accept a full snapshot.settings or the direct settings.update result.
-    /// Replacing Load also drops any older in-flight snapshot from open().
-    pub fn apply_settings(&mut self, settings: &Value) {
-        if self.media.video_id.is_empty() || !settings.is_object() {
+    // An open or retry reads the same owner as the drawer. Starting a second
+    // host snapshot here can undo a newer edit on a rapid part change.
+    fn load_settings(&mut self) {
+        self.settings = match self.current_preferences(false) {
+            Ok(value) => Load::Ready(value),
+            Err(message) => Load::Error(message),
+        };
+        if let Err(message) = self.sync(false) {
+            self.settings = Load::Error(message);
+        }
+    }
+
+    pub(crate) fn apply_display(&mut self, display: &crate::bindings::view::Presentation) {
+        if self.media.video_id.is_empty() {
             return;
         }
-        let next = Settings::read(settings);
+        let next = Settings::from(display);
         let previous = self.settings.get();
         if previous == Some(&next) {
             return;

@@ -14,14 +14,32 @@ async fn fixture(settings: Value) -> (TempDir, Tracks) {
     .await
     .unwrap();
     call(&host, "settings.update", settings).await.unwrap();
-    (
-        dir,
-        Tracks::new(
-            host,
-            Handle::current(),
-            crate::script::Script::new().unwrap().program(),
-        ),
-    )
+    let snapshot = call(&host, "app.getCoreSnapshot", json!({})).await.unwrap();
+    let mut tracks = Tracks::new(
+        host,
+        Handle::current(),
+        crate::script::Script::new().unwrap().program(),
+    );
+    tracks.apply_settings(&snapshot["settings"]);
+    (dir, tracks)
+}
+
+impl Tracks {
+    // Exercise the same owner binding as the application even in tests that
+    // construct Tracks without the native window and media decoder.
+    fn apply_settings(&mut self, settings: &Value) {
+        #[derive(serde::Deserialize)]
+        struct View {
+            display: crate::bindings::view::Presentation,
+        }
+        let view = self
+            .program
+            .session::<View>(
+                &json!({"op":"snapshot","auth":{"status":"guest","uid":""},"settings":settings}),
+            )
+            .unwrap();
+        self.apply_display(&view.display);
+    }
 }
 
 async fn settle(tracks: &mut Tracks) {
@@ -1061,4 +1079,36 @@ impl TrackView {
             && self.captions.secondary.is_empty()
             && self.captions.offsets.is_empty()
     }
+}
+
+#[tokio::test]
+async fn opening_a_part_observes_the_owner_while_a_subtitle_write_is_outstanding() {
+    let (_dir, mut tracks) = fixture(json!({"showSubtitles":false})).await;
+    let _: Value = tracks
+        .program
+        .session(&json!({"op":"stage","origin":{"kind":"tracks"},"patch":{"showSubtitles":true}}))
+        .unwrap();
+    let work: Value = tracks.program.session(&json!({"op":"next"})).unwrap();
+    tracks.open("BV1FIXTURE001", "1000");
+    tracks.open("BV1FIXTURE001", "1001");
+    settle(&mut tracks).await;
+    assert!(tracks.subtitles_enabled());
+    assert_eq!(
+        call(&tracks.host, "app.getCoreSnapshot", json!({}))
+            .await
+            .unwrap()["settings"]["showSubtitles"],
+        false
+    );
+    #[derive(serde::Deserialize)]
+    struct ResultView {
+        display: crate::bindings::view::Presentation,
+    }
+    let receipt: ResultView = tracks
+        .program
+        .session(&json!({"op":"finish","id":work["id"],"settings":null}))
+        .unwrap();
+    tracks.apply_display(&receipt.display);
+    settle(&mut tracks).await;
+    assert!(!tracks.subtitles_enabled());
+    assert!(tracks.take_settings_patch().is_none());
 }

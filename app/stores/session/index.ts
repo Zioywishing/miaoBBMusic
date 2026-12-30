@@ -1,11 +1,12 @@
 import { batch, computed, signal } from '@lim/signals-runtime';
 import type { Fields } from '../../types/preferences';
-import { Settings, type Origin } from '../settings';
+import { Settings, emptyPresentation, type Origin } from '../settings';
 
 type Stamp = { epoch: number; revision: number; read: number };
 type Identity = { status: string; uid: string };
 type Event =
   | { op: 'begin' }
+  | { op: 'display'; defaults?: boolean }
   | { op: 'version' }
   | { op: 'rejected' | 'dismiss'; revision: string | null }
   | { op: 'next' }
@@ -40,11 +41,18 @@ export function createSession(settings: Settings, onReset?: () => void) {
   const state = () => {
     const values = settings.values;
     if (expiration().expired) values.sessionExpired = true;
-    return { stamp: stamp(), settings: values, policy: settings.policy };
+    return {
+      stamp: stamp(),
+      settings: values,
+      display: settings.display(),
+      policy: settings.policy,
+    };
   };
   const handle = (e: Event) => {
     const identity = account();
     switch (e.op) {
+      case 'display':
+        return e.defaults ? emptyPresentation : settings.display();
       case 'begin':
         read++;
         return stamp();

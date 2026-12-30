@@ -160,3 +160,7 @@ export function Space({ params }: PageInput, page: Snapshot) {
   return { ...scroll(...rows, ...content(tab, facts, page)), [template]: Profile };
 }
 export const model = () => disclosures('bio', 'expandPost');
+
+export function relationsHeading(own: boolean) {
+  return { title: own ? '我的关注与粉丝' : '$name的社交关系', placeholder: 'UP 主' };
+}
