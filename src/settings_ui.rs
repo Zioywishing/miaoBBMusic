@@ -1208,6 +1208,14 @@ fn control_input(keys: &[String], settings: &Value, cache: Option<u64>, loading:
     json!({"type":"controls","keys":keys,"settings":fields,"loading":loading,"cache":cache.map(byte_label)})
 }
 
+#[derive(Default)]
+pub(crate) struct Projections {
+    hub: crate::bindings::view::Projection<Hub>,
+    appearance: crate::bindings::view::Projection<Appearance>,
+    shortcuts: crate::bindings::view::Projection<Vec<ShortcutGroup>>,
+    controls: crate::bindings::view::Projection<Vec<Setting>>,
+}
+
 pub(crate) fn settings(
     ui: &mut Ui<'_>,
     page: &Page,
@@ -1228,8 +1236,12 @@ pub(crate) fn settings(
         Group::Appearance => {
             let mut fields = theme();
             fields["glassMode"] = json!(current["glassMode"].as_str());
-            let Ok(plan) =
-                vm.preferences::<Appearance>(&json!({"type":"appearance","settings":fields}))
+            let input = json!({"type":"appearance","settings":fields});
+            let Ok(plan) = ui
+                .scene
+                .preferences
+                .appearance
+                .read(input, |e| vm.preferences(e))
             else {
                 return controller_error(ui, x, y, w);
             };
@@ -1237,7 +1249,11 @@ pub(crate) fn settings(
         }
         Group::Diagnostics => return diagnostics(ui, page, x, y, w, true),
         Group::Shortcuts => {
-            let Ok(groups) = vm.preferences::<Vec<ShortcutGroup>>(&json!({"type":"shortcuts"}))
+            let Ok(groups) = ui
+                .scene
+                .preferences
+                .shortcuts
+                .read(json!({"type":"shortcuts"}), |e| vm.preferences(e))
             else {
                 return controller_error(ui, x, y, w);
             };
@@ -1251,7 +1267,12 @@ pub(crate) fn settings(
                 page.extra["storage"]["mediaCacheBytes"].as_u64(),
                 ui.loading,
             );
-            let Ok(rows) = vm.preferences::<Vec<Setting>>(&input) else {
+            let Ok(rows) = ui
+                .scene
+                .preferences
+                .controls
+                .read(input, |e| vm.preferences(e))
+            else {
                 return controller_error(ui, x, y, w);
             };
             return preference_group(ui, page, &rows, x, y, w);
@@ -1265,10 +1286,13 @@ pub(crate) fn settings(
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| user["id"].to_string());
-    let Ok(hub)=vm.preferences::<Hub>(&json!({"type":"hub","settings":theme(),"loading":ui.loading,
+    let input = json!({"type":"hub","settings":theme(),"loading":ui.loading,
         "rules":rules.is_object().then(||list(&rules["keywords"]).len()+list(&rules["ups"]).len()),
         "status":s(&ui.auth["status"]),"name":s(&user["name"]),"uid":uid,
-    })) else{return controller_error(ui,x,y,w)};
+    });
+    let Ok(hub) = ui.scene.preferences.hub.read(input, |e| vm.preferences(e)) else {
+        return controller_error(ui, x, y, w);
+    };
     let signed = hub.signed;
     let name = &hub.name;
     let tip = &hub.tip;

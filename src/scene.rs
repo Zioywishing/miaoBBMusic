@@ -282,6 +282,8 @@ pub struct Scene {
     pub search_rect: Option<Rect>,
     pub(crate) search_controls: crate::search_ui::ControlCache,
     pub(crate) feed_controls: crate::tiles::FeedCache,
+    pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Composition>,
+    pub(crate) preferences: crate::settings_ui::Projections,
     pub mini_shift: Slot<sk::Matrix>,
     pub switches: crate::components::SwitchBank,
     pub disclosures: crate::components::DisclosureBank,
@@ -458,6 +460,8 @@ impl Scene {
             search_rect: None,
             search_controls: Default::default(),
             feed_controls: Default::default(),
+            composition: Default::default(),
+            preferences: Default::default(),
             mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             switches: Default::default(),
             disclosures: Default::default(),
@@ -906,7 +910,9 @@ impl Scene {
         out
     }
 
-    pub fn clear_text(&self) {
+    pub fn clear_text(&mut self) {
+        self.composition = Default::default();
+        self.preferences = Default::default();
         self.tile_labels.clear();
         self.tile_captions.clear();
         self.library_text.clear();

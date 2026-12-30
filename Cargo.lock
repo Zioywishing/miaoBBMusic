@@ -2016,6 +2016,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resvg",
+ "rquickjs",
  "serde",
  "serde_json",
  "sha2",

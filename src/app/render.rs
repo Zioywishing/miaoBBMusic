@@ -1341,7 +1341,7 @@ impl App {
             let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
             // Fullscreen has no watch body. Avoid cloning the page and
             // building queue and track DTOs for invisible content.
-            let plan:Composition=ui.scene.script.program().composition(&json!({
+            let view = json!({
                 "route":route.name,"params":{"roomId":route.params["roomId"],"extension":route.params["extension"],
                     "section":route.params["section"],"tab":route.params["tab"],"pick":route.params["pick"],
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
@@ -1352,7 +1352,12 @@ impl App {
                     "authenticated":ui.auth["status"]=="authenticated",
                     "userId":writes::decimal(&ui.auth["user"]["id"])
                 }
-            }))?;
+            });
+            let program = ui.scene.script.program();
+            let plan = ui
+                .scene
+                .composition
+                .read(view, |input| program.composition(input))?;
             if !full && plan.surface == Surface::Stage {
                 let page = page.to_mut();
                 page.extra["queue"] = self.queue.extra();

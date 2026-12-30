@@ -1,6 +1,7 @@
 """Offline tests for the refactor evidence tools. No builds or private data required."""
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,6 +93,27 @@ class RawReports(unittest.TestCase):
 
 
 class Provenance(unittest.TestCase):
+    def test_pair_needs_frozen_beta_and_fresh_candidate(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(c, "OUT", Path(d).resolve()):
+            old, new = (c.OUT / name / "check.log" for name in ("base", "candidate"))
+            for file in old, new:
+                file.parent.mkdir()
+                file.write_text("ok")
+            current = dict(clean=True, head="a" * 40)
+            stamp = dict(candidate=current["head"], reports="candidate", base=c.BASE,
+                         since=new.stat().st_mtime_ns, frozen={old.name: c.digest(old)})
+            def check(*paths):
+                return c.paired_eligible(stamp, current, "candidate", paths)
+            self.assertTrue(check(old, new))
+            self.assertFalse(check(old))
+            stamp["since"] += 1
+            self.assertFalse(check(old, new))
+            stamp["since"] -= 1
+            old.write_text("changed")
+            self.assertFalse(check(old, new))
+            old.unlink()
+            self.assertFalse(check(old, new))
+
     def test_stale_dirty_preview_or_mismatched_evidence_cannot_pass(self):
         current = dict(clean=True, head="a" * 40)
         stamp = dict(candidate=current["head"], reports="candidate", base=c.BASE, since=100)

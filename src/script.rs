@@ -2,7 +2,7 @@
 //! full-viewport parents between calls, using the same UiEngine.
 #![forbid(unsafe_code)]
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
 use lim_text_rquickjs::TextAdapterStore;
@@ -136,8 +136,24 @@ impl Script {
                     .map_err(|e| anyhow!("install LIM text: {e}"))
             })?;
         }
-        vm.eval::<()>(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
-            .context("load MiaoBili Signals bundle")?;
+        {
+            use rquickjs::loader::{Loader, bundle::Bundle};
+            // Only the application built into this executable is trusted bytecode.
+            // No module resolver is installed and MBX scripts never take this path.
+            const APP: &[(&str, &[u8])] = &[(
+                "app.js",
+                include_bytes!(concat!(env!("OUT_DIR"), "/app.qbc")),
+            )];
+            let _phase = handle.enter_phase(EnginePhase::Script)?;
+            vm.with_ctx(|ctx| {
+                Bundle(APP)
+                    .load(&ctx, "app.js", None)
+                    .and_then(|module| module.eval())
+                    .and_then(|(_, ready)| ready.finish::<()>())
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("load MiaoBili Signals bundle: {e}"))
+            })?;
+        }
         vm.drain_jobs()?;
         Ok(Self {
             vm,

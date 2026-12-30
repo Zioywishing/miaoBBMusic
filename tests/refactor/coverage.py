@@ -368,6 +368,26 @@ def eligible(stamp, current, variant, paths):
                     p.resolve().is_relative_to(OUT) for p in paths))
 
 
+FROZEN_REPORTS = ("check.log", "decoder.log", "plugins.log", "pixels.jsonl")
+
+
+def paired_eligible(stamp, current, variant, paths):
+    # Beta was captured before the refactor. Check its exact content against the
+    # pre-run record, and apply the freshness window to every new artifact.
+    fresh = []
+    for path in paths:
+        if path.parent == OUT / "base":
+            if (path.name not in FROZEN_REPORTS or not path.is_file() or path.is_symlink()
+                    or path.resolve().parent != OUT / "base"
+                    or (stamp or {}).get("frozen", {}).get(path.name) != digest(path)):
+                return False
+        elif path.resolve().is_relative_to(OUT / "base"):
+            return False
+        else:
+            fresh.append(path)
+    return eligible(stamp, current, variant, fresh)
+
+
 def route_of(record):
     args = record["input"]
     return args[args.index("--route") + 1]
@@ -446,7 +466,7 @@ class Report:
             return {}
 
     def bound(self, *paths):
-        return eligible(self.stamp, self.current, self.variant, paths)
+        return paired_eligible(self.stamp, self.current, self.variant, paths)
 
     def proof(self, row, label, tests, reason, detail, paths=(), positive=True):
         raw = [self.register(path) for path in paths if path.is_file()]
@@ -875,9 +895,10 @@ def main():
     if args.begin:
         require(current["clean"] and current["head"] != BASE and args.reports == "candidate",
                 "begin requires clean candidate commit")
+        frozen = {name: digest(OUT / "base" / name) for name in FROZEN_REPORTS}
         with (dest / "coverage-start.json").open("x") as f:
             json.dump(dict(base=BASE, candidate=current["head"], reports=args.reports,
-                           since=time.time_ns()), f)
+                           since=time.time_ns(), frozen=frozen), f)
         return 0
     compat = None
     if args.compat:

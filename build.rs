@@ -1,4 +1,29 @@
+use rquickjs::{
+    Context, Module, Runtime,
+    module::{WriteOptions, WriteOptionsEndianness},
+};
 use std::{env, fs, path::PathBuf, process::Command};
+
+fn compile_app(output: &std::path::Path) {
+    let source = fs::read(output).expect("read application bundle");
+    let rt = Runtime::new().expect("initialize application compiler");
+    let context = Context::full(&rt).expect("initialize compiler context");
+    let options = WriteOptions {
+        endianness: match env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() {
+            Ok("little") => WriteOptionsEndianness::Little,
+            Ok("big") => WriteOptionsEndianness::Big,
+            _ => panic!("unknown target byte order"),
+        },
+        strip_source: true,
+        strip_debug: env::var("DEBUG").as_deref() == Ok("false"),
+        ..Default::default()
+    };
+    // Parse without executing the application or installing any host bindings.
+    let bytes = context
+        .with(|ctx| Module::declare(ctx, "app.js", source)?.write(options))
+        .expect("compile application module");
+    fs::write(output.with_extension("qbc"), bytes).expect("write application bytecode");
+}
 
 fn git_output(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
@@ -73,8 +98,9 @@ fn main() {
             "--minify",
             "--outfile",
         ])
-        .arg(output)
+        .arg(&output)
         .status()
         .expect("install Bun and run bun install --frozen-lockfile");
     assert!(status.success(), "application bundle failed: {status}");
+    compile_app(&output);
 }

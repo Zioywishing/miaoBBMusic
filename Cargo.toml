@@ -13,6 +13,13 @@ resolver = "3"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[workspace.dependencies]
+# The build compiler and the embedded QuickJS reader share one bytecode format.
+rquickjs = "=0.15.0"
+
+[build-dependencies]
+rquickjs.workspace = true
+
 [features]
 ganesh = ["lim-ui-core/ganesh"]
 profiling = ["lim-ui-core/profiling"]
@@ -21,6 +28,7 @@ macos-metal = ["lim-host/macos-metal"]
 android-gl = ["lim-host/android-gl"]
 
 [dependencies]
+rquickjs = { workspace = true, features = ["loader"] }
 mbx-runtime = { path = "extensions/runtime" }
 taffy = { version = "0.16", default-features = false, features = ["taffy_tree"] }
 lim-gestures = { path = "lim/plugins/portable/lim-gestures" }
