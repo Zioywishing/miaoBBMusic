@@ -47,11 +47,7 @@ pub(super) use presentation::{PlatformView, Session};
 #[cfg(target_os = "android")]
 mod presentation {
     use super::*;
-    use crate::{
-        image_view::ImageRole,
-        model::{Block, Page},
-        platform::PlatformCommand,
-    };
+    use crate::{image_view::ImageRole, model::Page, platform::PlatformCommand};
     use anyhow::{Context, Result};
     use lim_ui_core::{UiEngine, skia_safe as sk};
     use miaobb_native_core::infrastructure::image_variants::ImageTier;
@@ -140,12 +136,7 @@ mod presentation {
         fn resolve(&mut self, app: &App, published: bool, force: bool) -> Result<(Facts, Policy)> {
             if self.page.as_ptr() != Rc::as_ptr(&app.screen.page) {
                 self.page = Rc::downgrade(&app.screen.page);
-                self.hero = app
-                    .screen
-                    .page
-                    .blocks
-                    .iter()
-                    .any(|b| matches!(b, Block::Hero(_)));
+                self.hero = app.screen.page.poster.is_some();
             }
             let status = &app.player.status;
             let facts = Facts {

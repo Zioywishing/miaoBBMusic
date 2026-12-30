@@ -11,14 +11,17 @@ use crate::bindings::Controller;
 use controller::{BATCH, decide, project};
 mod account;
 mod activity;
+pub(crate) use activity::{ActivityBinding, activity_rows, recent_cards};
+mod messages;
+pub(crate) use messages::MessageBinding;
 mod favorites;
 mod picker;
 mod preferences;
 mod selection;
-pub(crate) use favorites::cloud_edit_buttons;
+pub(crate) use favorites::{FolderHit, Folders, MenuSlot, ScheduleSlot};
 pub(crate) use picker::Picker;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) async fn load(host: &Host, route: &Route, ctl: &Controller) -> Result<Page> {
     let params = &route.params;
@@ -42,18 +45,14 @@ pub(crate) async fn load(host: &Host, route: &Route, ctl: &Controller) -> Result
         "gate" => {
             let mut p = match route.name {
                 "favorites" => favorites::header(params),
-                "history" => activity::history_header(true),
+                "history" => page("观看历史"),
                 "later" => page("稍后再看"),
                 _ => page("消息"),
             };
             p.extra = json!({"auth":core["auth"],"authRequired":true});
-            p.blocks.push(Block::Empty("登录 B 站后即可查看。".into()));
-            p.blocks.push(Block::Buttons(vec![
-                Button::new("扫码登录", go("login", Value::Null)).active(true),
-            ]));
             Ok(p)
         }
-        "messages" => activity::messages(host, params, core, &plan["inbox"], ctl).await,
+        "messages" => messages::load(host, params, core, &plan["inbox"], ctl).await,
         "local" | "folders" | "timeline" | "followed" => {
             favorites::load(host, params, ctl, plan, core).await
         }
@@ -86,27 +85,7 @@ pub(crate) fn local_view(
     let plan = &guard;
     let page = match s(&plan["kind"]) {
         "local" | "timeline" => favorites::present(vm, &to.params, plan, data.clone())?,
-        "history" | "later" | "downloads" => {
-            let mut columns = data.clone();
-            // Compact snapshots may retain titles only in the original rows.
-            // Join them before filtering so subsequent switches also have them.
-            if let Some(items) = columns["items"].as_array_mut() {
-                let titles = current.blocks.iter().filter_map(|b| match b {
-                    Block::Row { title, .. } => Some(title),
-                    _ => None,
-                });
-                for (item, title) in items
-                    .iter_mut()
-                    .filter(|item| item["_library"]["visible"] != false)
-                    .zip(titles)
-                {
-                    if item["title"].is_null() {
-                        item["title"] = json!(title);
-                    }
-                }
-            }
-            activity::present(vm, &to.params, plan, columns)?
-        }
+        "history" | "later" | "downloads" => activity::present(vm, &to.params, plan, data.clone())?,
         _ => return Ok(None),
     };
     Ok(Some((page, guard["reset"] == true)))
@@ -154,22 +133,6 @@ fn page(title: impl Into<String>) -> Page {
     }
 }
 
-fn row(
-    title: impl Into<String>,
-    meta: impl Into<String>,
-    image: &str,
-    action: Action,
-    buttons: Vec<Button>,
-) -> Block {
-    Block::Row {
-        title: title.into(),
-        meta: meta.into(),
-        image: image.into(),
-        action,
-        buttons,
-    }
-}
-
 fn go(name: &'static str, params: Value) -> Action {
     Action::Go(Route::new(name, params))
 }
@@ -188,10 +151,6 @@ fn prompt(label: impl Into<String>, initial: &str, submit: Action) -> Action {
 
 fn confirm(message: impl Into<String>, method: &'static str, payload: Value) -> Action {
     Action::Confirm(message.into(), Box::new(Action::Run(method, payload)))
-}
-
-fn tab(label: &str, name: &'static str, params: Value, active: bool) -> Button {
-    Button::new(label, replace(name, params)).active(active)
 }
 
 fn strings(parts: &[&str]) -> String {

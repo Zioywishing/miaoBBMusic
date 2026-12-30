@@ -386,7 +386,7 @@ export const bridge = {
   command: commandEvent,
   composition(state: ShellState) {
     const binding = selectors.pageBinding();
-    binding?.receive(state.snapshot);
+    binding?.receive?.(state.snapshot);
     return compose({ ...state, ...binding?.project() });
   },
   present(

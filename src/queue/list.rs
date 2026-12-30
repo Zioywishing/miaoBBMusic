@@ -67,6 +67,3 @@ pub(super) fn play(item: &Item, start_ms: u64) -> Action {
         start_ms,
     }
 }
-pub(super) fn same(a: &Item, b: &Item) -> bool {
-    a.video_id == b.video_id && a.part_id == b.part_id
-}

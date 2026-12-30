@@ -1,3 +1,4 @@
+import { Relations, type RelationEvent, detailReceipt, type DetailReceipt } from './relations';
 import { ReactionJournal, type Reaction } from './reactions';
 import { delivery, type View } from './receipts';
 import { routes, type Dest } from '../../router/routes';
@@ -33,6 +34,8 @@ export type WriteInput = {
 };
 type WriteEvent =
   | Reaction
+  | RelationEvent
+  | DetailReceipt
   | WriteInput
   | { op: 'finish'; id: number; success: boolean; view: View }
   | { op: 'reset' }
@@ -156,12 +159,16 @@ function successMessage(e: WriteInput) {
 export function createWrites() {
   let serial = 0;
   let journal = new ReactionJournal();
+  let relations = new Relations();
   let failed: { id: number; undo: Patch } | undefined;
   let active:
     | { id: number; message: string; method: string; action: string; undo: Patch | null }
     | undefined;
   return (e: WriteEvent) => {
     switch (e.op) {
+      case 'detailReceipt':
+        return detailReceipt(e);
+      case 'relation':
       case 'reaction': {
         const receipt = e.phase === 'begin' ? active : failed;
         if (
@@ -173,10 +180,11 @@ export function createWrites() {
         ) {
           return e.rows.map(() => null);
         }
-        return journal.project(e);
+        return e.op === 'relation' ? relations.project(e) : journal.project(e);
       }
       case 'reset':
         journal = new ReactionJournal();
+        relations = new Relations();
         failed = undefined;
         active = undefined;
         return null;
@@ -187,7 +195,10 @@ export function createWrites() {
         if (!active || active.id !== e.id) return { accepted: false };
         const { method, action, undo, message } = active;
         failed = !e.success && undo ? { id: e.id, undo } : undefined;
-        if (!failed) journal = new ReactionJournal();
+        if (!failed) {
+          journal = new ReactionJournal();
+          relations = new Relations();
+        }
         active = undefined;
         return {
           accepted: true,
@@ -202,6 +213,7 @@ export function createWrites() {
           return { kind: active.undo && active.method === e.method ? 'duplicate' : 'busy' };
         failed = undefined;
         journal = new ReactionJournal();
+        relations = new Relations();
         const update = change(e);
         active = {
           message: successMessage(e),

@@ -5,7 +5,6 @@ import {
   List,
   cycle,
   item,
-  labels,
   limit,
   mode,
   resolve,
@@ -655,7 +654,6 @@ export class QueueController {
     const view = {
       enabled,
       mode,
-      modeLabel: labels[mode],
       auto,
       restore,
       current,

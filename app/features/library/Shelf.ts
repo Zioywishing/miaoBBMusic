@@ -1,4 +1,4 @@
-import { Show } from '@lim/signals-runtime';
+import { For, Show } from '@lim/signals-runtime';
 import { template, type WidgetTree } from '../../contracts/sections';
 
 function ShelfContents(tree: WidgetTree) {
@@ -14,12 +14,11 @@ function ShelfContents(tree: WidgetTree) {
       const header = mode() === 'tabs';
       return tree.group(
         header ? tree.group(tree.named('libraryTabs'), tree.named('gap')) : null,
-        Show({
-          when: () => tree.items()[header ? 2 : 0]?.key,
-          keyed: true,
-          children: (_, key) => tree.widget(key()),
+        For({
+          each: () => tree.items().slice(header ? 2 : 0),
+          key: (entry) => entry.key,
+          children: (_, entry) => tree.widget(entry().key),
         }),
-        tree.widget(tree.items()[tree.items().length - 1]!.key),
       );
     },
   });
@@ -40,7 +39,7 @@ export function access(p: PageInput, s: Snapshot) {
     external: policy?.external === true,
   };
 }
-export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
+export function shelf(p: PageInput, s: Snapshot, body: List | List[], width: number) {
   const { fallback, gate } = access(p, s);
   if (fallback) return { ...scroll(), [template]: ShelfContents };
   const history = p.route === 'history';
@@ -55,7 +54,7 @@ export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
           id: 'local',
           label: '本地',
           target: 'history',
-          source: '本地记录',
+          resetPicker: false,
           active: current === 'local',
         },
         {
@@ -63,7 +62,7 @@ export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
           label: 'B 站云端',
           target: 'history',
           tab: 'cloud',
-          source: 'B 站云端历史',
+          resetPicker: false,
           active: current === 'cloud',
         },
       ]
@@ -77,10 +76,10 @@ export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
         .map(([id, label]) => ({
           id: id!,
           label: label!,
-          source: label!,
+          resetPicker: p.route === 'favorites' && !draft && (id === 'local' || id === 'cloud'),
           active: id === current,
           target: id === 'later' ? 'later' : 'favorites',
-          tab: id === 'later' ? undefined : id,
+          tab: id === 'later' || (id === 'local' && p.route === 'favorites') ? undefined : id,
         }));
   const props = { kind: 'shelf', maxWidth: width, gate, draft } as const;
   const rows: Row[] = [];
@@ -89,9 +88,8 @@ export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
       { ...props, widget: { kind: 'libraryTabs', key, entries: tabs, font: 15 } },
       { kind: 'gap', height: 16 },
     );
-  rows.push(
-    { ...props, widget: body, motion: organize ? undefined : key },
-    { kind: 'gap', height: 20 },
-  );
+  for (const widget of Array.isArray(body) ? body : [body])
+    rows.push({ ...props, widget, motion: organize ? undefined : key });
+  rows.push({ kind: 'gap', height: 20 });
   return { ...scroll(...rows), [template]: ShelfContents };
 }

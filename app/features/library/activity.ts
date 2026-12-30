@@ -56,6 +56,8 @@ export function activity(kind: string, p: Fields, items: readonly Fields[]) {
       watched: later && i.watched === true,
       target: target(i),
       order: String(kind === 'search' ? 0n : ts < 1000000000000n ? ts * 1000n : ts),
+      removeLabel: '移除',
+      prompt: later || local || kind === 'me' ? undefined : '从 B 站云端历史中移除这条记录？',
       remove: later ? 'later' : local ? 'local' : 'cloud',
     };
   });

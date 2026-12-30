@@ -248,8 +248,8 @@ describe('观看与离线', () => {
     }
     const ep = { epId: huge, seasonId: '9', published: true, pubTs: huge };
     expect(event({ op: 'episodes', items: [ep, { ...ep, delayed: true }] })).toEqual([
-      { id: 'ep' + huge, order: huge },
-      { id: 'ss9', order: huge },
+      { id: 'ep' + huge, order: huge, published: true, state: '已更新' },
+      { id: 'ss9', order: huge, published: false, state: '本周停更' },
     ]);
   });
   test('下载操作和轮询独立于当前标签', () => {

@@ -201,7 +201,7 @@ export function MainLayout(
     entrance = motion;
     batch(() => {
       const incoming = binding();
-      incoming?.receive(input.snapshot);
+      incoming?.receive?.(input.snapshot);
       committed(incoming);
       address(input);
     });

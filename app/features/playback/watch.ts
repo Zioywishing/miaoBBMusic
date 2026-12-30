@@ -35,7 +35,7 @@ export type WatchInput = {
   offline: boolean;
   hero: 'none' | 'card' | 'play' | 'live';
   loading: boolean;
-  blocks: number;
+  hasContent: boolean;
   playing: boolean;
   positioned: boolean;
   started: boolean;
@@ -335,7 +335,7 @@ export function watchEvent(e: WatchInput) {
     throw new Error('无效的评论方案');
   const loading = e.discussion
     ? !q.loaded && !e.commentFailed && (e.loading || (q.route === 'dynamic' && !e.supplemented))
-    : !q.detail && (e.loading || !e.blocks || (e.hero !== 'none' && e.blocks === 1));
+    : !q.detail && (e.loading || !e.hasContent);
   const queue = queuePlan(e);
   const tabs: { id: string; title: string }[] = [];
   // Restricted PGC still shows the explanation on the comments tab.

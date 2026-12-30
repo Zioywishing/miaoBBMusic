@@ -62,17 +62,75 @@ export type ShelfKey = 'history.top' | 'favorites.pick' | 'favorites.top';
 export type Tab = {
   id: string;
   label: string;
-  source: string;
+  resetPicker: boolean;
   active: boolean;
   target: 'history' | 'favorites' | 'later';
   tab?: string | undefined;
 };
+export type FolderFilter = {
+  query: string;
+  sort: string;
+  term: string;
+  columns: string[];
+  descending: boolean;
+  choices: { id: string; label: string; active: boolean }[];
+};
 export type List =
   | { kind: 'libraryTabs'; key: ShelfKey; entries: Tab[]; font: number }
-  | { kind: 'folderPicker'; cloud: boolean }
-  | { kind: 'cloudFolders'; external: boolean }
-  | { kind: 'subscriptions'; timeline: boolean }
-  | { kind: 'localFolders' | 'watchLater' | 'history' }
+  | {
+      kind: 'folderPicker';
+      cloud: boolean;
+      title: string;
+      mode: 'pick' | 'move' | 'copy' | 'transfer';
+      submit: string;
+      empty: string;
+    }
+  | {
+      kind: 'cloudFolders';
+      external: boolean;
+      showSearch: boolean;
+      orders: { id: string; label: string; active: boolean }[];
+    }
+  | import('./subscriptions').SubscriptionSection
+  | { kind: 'localFolders'; filter: FolderFilter }
+  | { kind: 'libraryGate'; hint: string; label: string }
+  | { kind: 'laterFilters'; all: string; unfinished: string; pending: boolean }
+  | {
+      kind: 'watchLater';
+      menu: { action: 'all' | 'viewed'; label: string; prompt: string }[];
+      loading: boolean;
+      showQueue: boolean;
+      empty: string;
+      hint: string;
+      reset: string | null;
+    }
+  | {
+      kind: 'historyTools';
+      cloud: boolean;
+      search: boolean;
+      showSearch: boolean;
+      count: string;
+      prompt: string;
+      placeholder: string;
+      erase: string;
+      confirm: string;
+      filters: { id: string; label: string; active: boolean }[];
+      menu: { id: 'retry' | 'erase' | 'pause'; label: string; active?: boolean; prompt?: string }[];
+      paused: boolean;
+      pausedLabel: string;
+      resume: string;
+      banner: string;
+      reset: string;
+    }
+  | {
+      kind: 'historyRows';
+      cloud: boolean;
+      search: boolean;
+      groups: [string, string, string, string];
+      empty: string;
+      reset: string | null;
+      footer: string;
+    }
   | {
       kind: 'storageSummary';
       loading: boolean;
@@ -164,6 +222,7 @@ export type Group =
   | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
 import type { Dest } from '../router/routes';
 export interface PageInput {
+  folderFilter?: FolderFilter | undefined;
   editor?: GroupEditor | undefined;
   forceDark?: boolean;
   w: number;
@@ -232,7 +291,7 @@ export interface Snapshot {
   attached?: boolean;
   bar?: boolean;
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
-  stage?: { bottom?: number; hero: boolean; detail: boolean; blocks: number };
+  stage?: { bottom?: number; hero: boolean; detail: boolean; hasContent: boolean };
   community?: {
     membership?: GroupFacts | null;
     areas?: AreaInput | null;
@@ -260,6 +319,17 @@ export interface Snapshot {
     tag: boolean;
   };
   library?: {
+    folder?: { mode: string; order: string; count: number; query: boolean };
+    seasons?: import('./subscriptions').SeasonFacts;
+    activity?: {
+      watched: number;
+      pending: boolean;
+      query: boolean;
+      business: string;
+      known: boolean;
+      shadowError: boolean;
+      paused: boolean | null;
+    };
     downloads?: { count: number; done: number; known: boolean; usage: number };
     folderId: string;
     organize: boolean;
@@ -416,7 +486,8 @@ export type SearchWidget =
     }
   | { kind: 'trending'; heading: string; spacing: number; columns: number }
   | { kind: 'direct'; link: boolean; spacing: number }
-  | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkRows' };
+  | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkResult' }
+  | { kind: 'linkChoices'; edit: string; keyword: string; prompt: string };
 export type Plan = {
   [template]: PageTemplate;
   title?: string;
@@ -454,6 +525,6 @@ export type GroupEditor = {
   save: string[] | null;
 };
 export type BoundPage = {
-  receive: (snapshot: Snapshot | undefined) => void;
-  project: () => Pick<PageInput, 'editor'>;
+  receive?: (snapshot: Snapshot | undefined) => void;
+  project: () => Pick<PageInput, 'editor' | 'folderFilter'>;
 };

@@ -9,7 +9,6 @@ pub(super) struct View {
     pub updating: bool,
     pub enabled: bool,
     pub mode: String,
-    pub mode_label: String,
     pub auto: bool,
     pub restore: bool,
     pub current: Option<usize>,

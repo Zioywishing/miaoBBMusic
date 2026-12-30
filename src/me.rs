@@ -1,7 +1,7 @@
 //! Account hub. An unauthed session can still use the local library.
 use crate::{
     chrome,
-    model::{Action, Block, Card, Page, Route},
+    model::{Action, Page, Route},
     ui::Ui,
 };
 
@@ -144,47 +144,31 @@ pub(crate) fn recent(
             }
             return left;
         }
-        for (i, b) in page.blocks.iter().enumerate() {
-            if let Block::Row {
-                title,
-                image,
-                action,
-                ..
-            } = b
-            {
-                let v = &page.extra["recent"][i];
-                let pos = v["positionMs"].as_u64().unwrap_or_default();
-                let dur = v["durationMs"].as_u64().unwrap_or_default();
-                let card = Card {
-                    title: title.clone(),
-                    cover: image.clone(),
-                    action: action.clone(),
-                    meta: String::new(),
-                    badge: String::new(),
-                };
-                ui.cover(&card, left, 0., cw, ch, 16.);
-                if dur > 0 {
-                    ui.rect(
-                        left + 10.,
-                        ch - 6.,
-                        cw - 20.,
-                        2.,
-                        1.,
-                        skia_safe::Color::WHITE.with_a(110),
-                    );
-                    ui.rect(
-                        left + 10.,
-                        ch - 6.,
-                        (cw - 20.) * pos.min(dur) as f32 / dur as f32,
-                        2.,
-                        1.,
-                        skia_safe::Color::WHITE,
-                    );
-                }
-                ui.text(title, left, ch + 8., cw, 14., false, p.ink, 2);
-                ui.hit(left, 0., cw, ch + 52., action.clone());
-                left += cw + step_gap;
+        for (v, card) in crate::library::recent_cards(page) {
+            let pos = v["positionMs"].as_u64().unwrap_or_default();
+            let dur = v["durationMs"].as_u64().unwrap_or_default();
+            ui.cover(&card, left, 0., cw, ch, 16.);
+            if dur > 0 {
+                ui.rect(
+                    left + 10.,
+                    ch - 6.,
+                    cw - 20.,
+                    2.,
+                    1.,
+                    skia_safe::Color::WHITE.with_a(110),
+                );
+                ui.rect(
+                    left + 10.,
+                    ch - 6.,
+                    (cw - 20.) * pos.min(dur) as f32 / dur as f32,
+                    2.,
+                    1.,
+                    skia_safe::Color::WHITE,
+                );
             }
+            ui.text(&card.title, left, ch + 8., cw, 14., false, p.ink, 2);
+            ui.hit(left, 0., cw, ch + 52., card.action);
+            left += cw + step_gap;
         }
         left
     });
@@ -205,14 +189,7 @@ mod tests {
         let settings = json!({});
         let auth = json!({"status":"authenticated","user":{"id":1,"name":"喵春"}});
         let loaded = Page {
-            blocks: vec![Block::Row {
-                title: "最近观看测试".into(),
-                meta: String::new(),
-                image: String::new(),
-                action: Action::Go(Route::new("detail", json!({"videoId":"BV1"}))),
-                buttons: vec![],
-            }],
-            extra: json!({"recent":[{"positionMs":10000,"durationMs":60000}]}),
+            extra: json!({"recent":[{"title":"最近观看测试","positionMs":10000,"durationMs":60000,"_library":{"target":{"type":"detail","video":"BV1","start":"0"}}}]}),
             ..Page::default()
         };
         for w in [390., 1024., 1360.] {
@@ -252,7 +229,7 @@ mod tests {
                 };
                 let composition:crate::bindings::view::Composition=ui.scene.script.program().composition(&json!({
                     "route":"me","w":w,"loading":loading,
-                    "snapshot":{"empty":page.blocks.is_empty(),"pending":loading,"authenticated":false,"userId":"0"}
+                    "snapshot":{"empty":!page.extra["recent"].is_array(),"pending":loading,"authenticated":false,"userId":"0"}
                 })).unwrap();
                 let mut y = 0.;
                 use crate::bindings::view::Row;

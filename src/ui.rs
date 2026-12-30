@@ -6,7 +6,6 @@ use crate::{
     image_view::{CustomImageGeometry, ImageFade, ImagePolicy, ImageRole, ImageSpec, ImageStage},
     model::*,
     scene::*,
-    tiles,
 };
 use lim_text::{
     ParagraphLayout,
@@ -976,50 +975,52 @@ impl Ui<'_> {
         }
         if buttons.is_empty() { 0. } else { dy + h }
     }
-    pub fn block(&mut self, b: &Block, x: f32, y: f32, w: f32) -> f32 {
-        let p = self.p;
-        match b {
-            Block::Grid(cards) => tiles::grid(self, cards, x, y, w),
-            Block::Section(s) => self.text(s, x, y + 6., w, 16., true, p.ink, 2) + 18.,
-            Block::Text(s) => self.text(s, x, y, w, 14., false, p.secondary, 0) + 14.,
-            Block::Buttons(btns) => self.buttons(btns, x, y, w) + 14.,
-            Block::Empty(s) => {
-                self.center(s, x, y, w, 108., 14., false, p.muted);
-                116.
-            }
-            Block::Row {
-                title,
-                meta,
-                image,
-                action,
-                buttons,
-            } => {
-                let iw = if image.is_empty() { 0. } else { 74. };
-                if iw > 0. {
-                    self.image(image, x, y + 9., 62., 52., 8.);
-                }
-                let tw = w - iw;
-                let mut dh = self.text(title, x + iw, y + 8., tw, 14., true, p.ink, 3) + 8.;
-                if !meta.is_empty() {
-                    dh += self.text(meta, x + iw, y + dh + 4., tw, 13., false, p.muted, 3) + 4.
-                }
-                dh = (dh + 8.).max(if iw > 0. { 70. } else { 44. });
-                if *action != Action::None {
-                    self.hit(x, y, w, dh, action.clone())
-                }
-                if !buttons.is_empty() {
-                    dh += self.buttons(buttons, x + iw, y + dh, tw) + 10.;
-                }
-                self.rect(x, y + dh, w, 1., 0., p.line);
-                dh + 8.
-            }
-            Block::Hero(card) => {
-                let h = (w * 9. / 16.).min(self.h * 0.65);
-                self.cover(card, x, y, w, h, 12.);
-                self.hit(x, y, w, h, card.action.clone());
-                h + self.text(&card.title, x, y + h + 12., w, 18., true, p.ink, 3) + 26.
-            }
+    pub fn issues(&mut self, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+        let mut h = 0.;
+        for issue in &page.issues {
+            h += self.action_row(
+                &format!("{}加载失败", issue.label),
+                &issue.detail,
+                "",
+                &Action::Refresh,
+                &[Button::new("重试", Action::Refresh)],
+                x,
+                y + h,
+                w,
+            );
         }
+        h
+    }
+    pub fn action_row(
+        &mut self,
+        title: &str,
+        meta: &str,
+        image: &str,
+        action: &Action,
+        buttons: &[Button],
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let p = self.p;
+        let iw = if image.is_empty() { 0. } else { 74. };
+        if iw > 0. {
+            self.image(image, x, y + 9., 62., 52., 8.);
+        }
+        let tw = w - iw;
+        let mut dh = self.text(title, x + iw, y + 8., tw, 14., true, p.ink, 3) + 8.;
+        if !meta.is_empty() {
+            dh += self.text(meta, x + iw, y + dh + 4., tw, 13., false, p.muted, 3) + 4.
+        }
+        dh = (dh + 8.).max(if iw > 0. { 70. } else { 44. });
+        if *action != Action::None {
+            self.hit(x, y, w, dh, action.clone())
+        }
+        if !buttons.is_empty() {
+            dh += self.buttons(buttons, x + iw, y + dh, tw) + 10.;
+        }
+        self.rect(x, y + dh, w, 1., 0., p.line);
+        dh + 8.
     }
     pub fn field(&mut self, x: f32, y: f32, w: f32, h: f32, placeholder: &str, size: f32) {
         // Place the native Android editable at the actual transformed LIM node.

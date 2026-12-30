@@ -1,7 +1,7 @@
 //! Search field geometry, glass, measured rails and windowed result cards. Dimensions follow SearchPageView, EditorialTabs and the
 //! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
 use crate::bindings::{Program, view::Destination};
-use crate::model::{Action, Block, Card, Page, Route};
+use crate::model::{Action, Button, Card, Page, Route};
 use crate::ui::Ui;
 use lim_ui_core::{BoundsPolicy, DrawOp, HitMode, NodeShape, Reactive, Slot, VisualSpec};
 use miaobb_native_core::infrastructure::bilibili::{
@@ -601,7 +601,12 @@ pub(crate) enum Widget {
         link: bool,
         spacing: f32,
     },
-    LinkRows,
+    LinkChoices {
+        edit: String,
+        keyword: String,
+        prompt: String,
+    },
+    LinkResult,
     SearchFailures,
     SearchTabs {
         before: f32,
@@ -724,14 +729,36 @@ impl Field {
                     bottom += quick_jump(ui, &preview, link.then_some(page), left, bottom, width);
                 }
             }
-            Widget::LinkRows => {
-                for block in &page.blocks {
-                    if matches!(block, Block::Row { .. } | Block::Buttons(_)) {
-                        bottom += ui.block(block, left, bottom, width);
-                    }
+            Widget::LinkChoices {
+                edit,
+                keyword,
+                prompt,
+            } => {
+                if let Some(resolved) = &page.link {
+                    let buttons = [
+                        Button::new(
+                            edit,
+                            Action::Input {
+                                label: prompt.clone(),
+                                initial: query.into(),
+                                submit: Box::new(Action::Go(Route::new(
+                                    "search",
+                                    json!({"query":"$input"}),
+                                ))),
+                            },
+                        ),
+                        Button::new(keyword, bind_query(&resolved.keyword, query)),
+                    ];
+                    bottom += ui.buttons(&buttons, left, bottom, width) + 14.;
                 }
             }
-            Widget::SearchFailures => bottom += failures(ui, page, left, y, width),
+            Widget::LinkResult => {
+                if let Some((title, action)) = page.link.as_ref().and_then(|v| v.target.as_ref()) {
+                    bottom += ui.action_row(title, query, "", action, &[], left, bottom, width);
+                }
+                bottom += ui.issues(page, left, bottom, width);
+            }
+            Widget::SearchFailures => bottom += ui.issues(page, left, y, width),
             Widget::SearchTabs { before, after } => {
                 bottom += before + tabs(ui, query, view, x, y + before, w) + after
             }
@@ -1153,20 +1180,13 @@ fn quick_jump(
     let mut error = None;
     let mut action = &jump.action;
     if let Some(page) = resolved {
-        for block in &page.blocks {
-            if let Block::Row {
-                meta,
-                action: target,
-                ..
-            } = block
-            {
-                if matches!(target, Action::Refresh) {
-                    error = Some(meta.as_str());
-                    action = target;
-                } else if jump.kind == JumpKind::Short {
-                    action = target;
-                }
-            }
+        if let Some(issue) = page.issues.first() {
+            error = Some(issue.detail.as_str());
+            action = &Action::Refresh;
+        } else if jump.kind == JumpKind::Short
+            && let Some((_, target)) = page.link.as_ref().and_then(|v| v.target.as_ref())
+        {
+            action = target;
         }
     }
     let label = if busy {
@@ -1556,22 +1576,6 @@ fn empty(
     224.
 }
 
-fn failures(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let mut height = 0.;
-    for block in &page.blocks {
-        if matches!(
-            block,
-            Block::Row {
-                action: Action::Refresh,
-                ..
-            }
-        ) {
-            height += ui.block(block, x, y + height, w);
-        }
-    }
-    height
-}
-
 fn results(
     ui: &mut Ui<'_>,
     page: &Page,
@@ -1585,7 +1589,7 @@ fn results(
     let gap = layout_px(GAP);
     let reset = view.reset.is_some();
     let mut top = y;
-    top += failures(ui, page, x, top, w);
+    top += ui.issues(page, x, top, w);
     let p = ui.p;
     // A retained response must match its template during a tab transition.
     let entries = if page.extra["tab"] == active {
@@ -1594,10 +1598,13 @@ fn results(
         &[]
     };
     let clips = matches!(&view.card, ResultCard::Clips);
+    let cards = if page.extra["tab"] == active {
+        page.cards()
+    } else {
+        &[]
+    };
     let has_loaded = if clips {
-        page.blocks
-            .iter()
-            .any(|block| matches!(block, Block::Grid(cards) if !cards.is_empty()))
+        !cards.is_empty()
     } else {
         !entries.is_empty()
     };
@@ -1623,37 +1630,16 @@ fn results(
         } else {
             24.
         };
-        let mut grids = page
-            .blocks
-            .iter()
-            .filter(|block| matches!(block, Block::Grid(cards) if !cards.is_empty()))
-            .peekable();
-        let first = grids.next();
-        if let Some(block) = first {
-            // If an append produced a second Grid, occupy the unused columns
-            // in the last row of the first page before starting a new row.
-            let combined;
-            let block = if grids.peek().is_some() {
-                let mut cards = Vec::new();
-                for grid in std::iter::once(block).chain(grids) {
-                    if let Block::Grid(batch) = grid {
-                        cards.extend_from_slice(batch);
-                    }
-                }
-                combined = Block::Grid(cards);
-                &combined
-            } else {
-                block
-            };
-            top += (ui.block(block, x, top, w) - row_gap).max(0.);
+        if !cards.is_empty() {
+            top += (crate::tiles::grid(ui, cards, x, top, w) - row_gap).max(0.);
         }
         if ui.loading {
-            if first.is_some() {
+            if !cards.is_empty() {
                 top += row_gap;
             }
             top += crate::tiles::skeleton(ui, x, top, w) - row_gap;
         }
-        first.is_some()
+        !cards.is_empty()
     } else {
         top += card_grid(ui, entries, view, x, top, w);
         !entries.is_empty()

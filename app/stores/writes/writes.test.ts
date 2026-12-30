@@ -128,7 +128,6 @@ test('reaction receipts restore only the projected fields from this account and 
     count: '18446744073709551615',
     hasCount: true,
     counter: true,
-    button: false,
   };
   const event = {
     op: 'reaction',
@@ -177,7 +176,6 @@ test('reaction batches are bounded, a failed unlike at zero restores zero', () =
     hasLiked: true,
     hasCount: true,
     counter: true,
-    button: false,
   };
   const apply = {
     op: 'reaction' as const,
@@ -192,4 +190,90 @@ test('reaction batches are bounded, a failed unlike at zero restores zero', () =
   expect(write(apply)).toEqual([{ ...row, liked: false }]);
   write({ op: 'finish', id: 1, success: false, view });
   expect(write({ ...apply, phase: 'rollback', rows: [{ ...row, liked: false }] })).toEqual([row]);
+});
+
+test('relation rollback restores each matching projection, keeps refreshed counts and rejects a different owner', () => {
+  const write = createWrites();
+  write(base);
+  const req = {
+    op: 'relation',
+    phase: 'begin',
+    field: 'video',
+    id: 1,
+    entity: base.videoId,
+    value: true,
+    selectLike: false,
+  } as const;
+  const rows = [
+    {
+      key: 'first',
+      scope: 'detail' as const,
+      cells: { liked: false, likes: '18446744073709551615' },
+    },
+    { key: 'cache', scope: 'detail' as const, cells: { liked: true, likes: '99', dirty: true } },
+  ];
+  expect(write({ ...req, entity: 'BVother', rows })).toEqual([null, null]);
+  expect(write({ ...req, rows })).toEqual([
+    { key: 'first', set: { liked: true, dirty: true }, unset: [] },
+    null,
+  ]);
+  write({ op: 'finish', view, id: 1, success: false });
+  const applied = [
+    { key: 'first', scope: 'detail' as const, cells: { liked: true, likes: '71', dirty: true } },
+    rows[1]!,
+    { key: 'new', scope: 'detail' as const, cells: { liked: true, likes: '5' } },
+  ];
+  expect(write({ ...req, phase: 'rollback', rows: applied })).toEqual([
+    { key: 'first', set: { liked: false }, unset: ['dirty'] },
+    null,
+    null,
+  ]);
+  write({ op: 'reset' });
+  expect(write({ ...req, phase: 'rollback', rows: applied })).toEqual([null, null, null]);
+});
+test('coin and triple settle on the current confirmed counters without double credit', () => {
+  const write = createWrites();
+  const req = {
+    op: 'relation',
+    phase: 'confirmed',
+    field: 'coin',
+    id: 0,
+    entity: 'BV1',
+    value: '2',
+    selectLike: true,
+  } as const;
+  const row = {
+    key: 'm',
+    scope: 'detail' as const,
+    cells: { liked: true, likes: '77', coined: '1', coins: '9007199254740993', favorites: '9' },
+  };
+  expect(write({ ...req, rows: [row] })).toEqual([
+    { key: 'm', set: { coined: '3', coins: '9007199254740995', dirty: true }, unset: [] },
+  ]);
+  expect(write({ ...req, field: 'triple', rows: [row] })).toEqual([
+    {
+      key: 'm',
+      set: {
+        coined: '2',
+        coins: '9007199254740994',
+        dirty: true,
+        favorites: '10',
+        favorite: true,
+        favorited: true,
+      },
+      unset: [],
+    },
+  ]);
+  expect(
+    write({
+      ...req,
+      field: 'triple',
+      rows: [
+        {
+          ...row,
+          cells: { ...row.cells, coined: '2', favorite: true, favorited: true, dirty: true },
+        },
+      ],
+    }),
+  ).toEqual([null]);
 });

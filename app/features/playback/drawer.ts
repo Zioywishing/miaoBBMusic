@@ -1,3 +1,4 @@
+import { queuePanel, practice, type QueuePanelFacts, type PracticeFacts } from './queuePanel';
 import { presets } from '../../stores/player/danmaku';
 import type { DanmakuStyle } from '../../contracts/danmaku';
 import { packageSections } from '../plugins/Detail';
@@ -64,15 +65,16 @@ type Scenes = {
   order: boolean;
   names: number;
 };
-type Queue = QueueFacts & {
-  type: 'queue';
-  tab: string;
-  current: boolean;
-  reorder: boolean;
-  sections: number;
-  playingSection: number;
-  chosenSection: number | null;
-};
+type Queue = QueueFacts &
+  QueuePanelFacts & {
+    type: 'queue';
+    tab: string;
+    current: boolean;
+    reorder: boolean;
+    sections: number;
+    playingSection: number;
+    chosenSection: number | null;
+  };
 type DrawerEvent =
   | { type: 'open'; key: 'player.more' | 'player.queue' | 'player.sleep'; target: string }
   | ({ type: 'catalog' } & CatalogFacts)
@@ -80,6 +82,7 @@ type DrawerEvent =
   | { type: 'route'; section: string; fromHub: boolean; live: boolean; full: boolean }
   | Hub
   | Queue
+  | PracticeFacts
   | Scenes
   | { type: 'quality'; values: number[]; current: number; live: boolean }
   | { type: 'line'; count: number; current: number | null }
@@ -323,6 +326,7 @@ function queue(e: Queue) {
     active: tab,
     tabs,
     label: mode,
+    playMode,
     section: chosen,
   } = selection({
     ...e,
@@ -343,7 +347,6 @@ function queue(e: Queue) {
       ? '合集与队列'
       : '播放队列'
     : queueLabel({ ...e, trackChapters: 0 })[0];
-  const reorder = count > 1 && e.reorder;
   return {
     title,
     tab,
@@ -353,10 +356,15 @@ function queue(e: Queue) {
     next: !e.autoNext,
     chosen,
     enqueue: enabled,
-    sort: count > 1,
-    reorder,
-    clear: !reorder,
-    filter: { chapters: chapters >= 15, parts: parts >= 15 },
+    panel: queuePanel(e),
+    icon:
+      playMode === 'single' ? 'single' : enabled && playMode === 'shuffle' ? 'shuffle' : 'repeat',
+    modeCaption: '自动连播',
+    chapterTitle: '视频章节 (' + chapters + ')',
+    partTitle: '分 P (' + parts + ')',
+    parts: parts > 1 && (!options.length || tab === 'parts'),
+    list: enabled && tab === 'queue',
+    filter: { threshold: 15, chapters: '筛章节…', parts: '筛分 P…', season: '筛合集…' },
   };
 }
 function plugins(e: Scenes) {
@@ -461,6 +469,8 @@ export function drawerEvent(e: DrawerEvent) {
       return hub(e);
     case 'queue':
       return queue(e);
+    case 'practice':
+      return practice(e);
     case 'plugins':
       return plugins(e);
     case 'sleep':

@@ -2,6 +2,7 @@
 //! The decoder clock, resource addresses, I/O and drawing caches stay here.
 mod context;
 mod drawer;
+pub(crate) use drawer::QueuePanel;
 mod list;
 mod practice;
 mod protocol;
@@ -10,9 +11,9 @@ mod store;
 mod tests;
 
 use crate::bindings::Program;
-use crate::model::{Action, Block, Button, Host, Page, Result, call};
+use crate::model::{Action, Host, Result, call};
 use context::Covers;
-use list::{Rows, play, same};
+use list::{Rows, play};
 pub(crate) use miaobb_native_core::infrastructure::storage::sqlite::SavedQueueItem as Item;
 use practice::Practice;
 use protocol::{Effects, LookupPlan, Projection, Reply, Timer, View};

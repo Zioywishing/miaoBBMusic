@@ -59,8 +59,6 @@ pub(super) struct Patch {
     pub field: Field,
     pub id: String,
     pub value: Value,
-    pub previous_status: Option<u64>,
-    pub previous_follow: Option<bool>,
 }
 pub(super) fn decimal(v: &Value) -> String {
     v.as_u64()

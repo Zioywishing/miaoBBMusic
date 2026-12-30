@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    bindings::Program,
-    search_ui::{bind_query, search_projection},
-};
+use crate::{bindings::Program, search_ui::search_projection};
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
@@ -162,7 +159,6 @@ struct IdleOptions {
     suggest: bool,
     history: bool,
     hot: bool,
-    keyword: Value,
 }
 
 #[derive(Deserialize)]
@@ -397,7 +393,7 @@ async fn feed(
     blocked
         .map_err(|_| "无法读取屏蔽规则，请重试")?
         .clips(&mut out, &data);
-    discovery_pager(&mut out, &resolved, &data, owner).await?;
+    pager(&mut out, &resolved, &data, owner).await?;
     if let Some(next) = &mut out.next
         && out.extra["weeklyIssues"].is_array()
     {
@@ -424,20 +420,6 @@ async fn search(
         format!("搜索 · {q}")
     });
     out.extra = json!({"query":q,"showSearchDiscovery":plan.show_discovery,"history":[],"hot":[],"items":[]});
-    let search_button = || {
-        Button::new(
-            if q.is_empty() {
-                "搜索视频、番剧、影视或粘贴链接"
-            } else {
-                "修改关键词"
-            },
-            input(
-                "搜索视频、番剧、影视或粘贴链接",
-                q,
-                go("search", json!({"query":"$input"})),
-            ),
-        )
-    };
     let (method, mut payload, record_history, cursor, active) = match plan.mode {
         SearchMode::Idle(options) => {
             discovery(host, route, &mut out, options).await;
@@ -446,20 +428,14 @@ async fn search(
         SearchMode::Link { keyword } => {
             let target = search_jump(host, q).await.ok_or("无法识别链接，请重试")?;
             out.extra["link"] = json!(true);
-            out.blocks.push(Block::Buttons(vec![
-                search_button(),
-                Button::new("按关键词搜索", bind_query(&keyword, q)),
-            ]));
-            match target {
-                Ok((title, action)) => out.blocks.push(Block::Row {
-                    title,
-                    meta: q.to_owned(),
-                    image: String::new(),
-                    action,
-                    buttons: vec![],
-                }),
-                Err(error) => unavailable(&mut out, "链接", error),
-            }
+            let target = match target {
+                Ok(hit) => Some(hit),
+                Err(error) => {
+                    unavailable(&mut out, "链接", error);
+                    None
+                }
+            };
+            out.link = Some(Box::new(SearchLink { target, keyword }));
             return Ok(out);
         }
         SearchMode::Results {
@@ -507,52 +483,21 @@ async fn search(
     if history.is_err() {
         unavailable(&mut out, "搜索历史", "无法保存本次搜索记录".into());
     }
-    discovery_pager(&mut out, route, &data, owner).await?;
+    pager(&mut out, route, &data, owner).await?;
     out.extra["total"] = data["total"].take();
     if matches!(method, SearchMethod::Videos) {
-        let list = items(&data["items"]);
-        if !list.is_empty() {
-            grid(
-                &mut out,
-                list.iter().map(clip_card).collect(),
-                "暂无可显示的视频",
-            );
-        }
+        out.clips = Some(items(&data["items"]).iter().map(clip_card).collect());
     }
     out.extra["items"] = data["items"].take();
     Ok(out)
 }
 
-async fn discovery_pager(
-    out: &mut Page,
-    route: &Route,
-    data: &Value,
-    owner: &impl CatalogOwner,
-) -> Result<()> {
-    pager(out, route, data, owner).await?;
-    if out.next.is_some() {
-        out.blocks.retain(|block| !matches!(block, Block::Empty(_)));
-    }
-    Ok(())
-}
-
 async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOptions) {
     let term = s(&route.params["suggest"]);
-    let search_chip = |query: &str| Button::new(query, bind_query(&options.keyword, query));
     if options.suggest {
         match call(host, "search.suggest", json!({"term":term})).await {
-            Ok(data) => {
-                out.blocks.push(Block::Section(format!("与「{term}」相关")));
-                let buttons = items(&data["items"])
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(search_chip)
-                    .collect::<Vec<_>>();
-                if !buttons.is_empty() {
-                    out.blocks.push(Block::Buttons(buttons));
-                } else {
-                    out.blocks.push(Block::Empty("没有更多相关搜索".into()));
-                }
+            Ok(mut data) => {
+                out.extra["suggestions"] = data["items"].take();
             }
             Err(error) => unavailable(out, "搜索建议", error),
         }
@@ -754,7 +699,7 @@ async fn live(
             } else {
                 card.action = Action::None;
             }
-            out.blocks.push(Block::Hero(card));
+            out.poster = Some(card);
             out.extra["room"] = data;
             return Ok(out);
         }

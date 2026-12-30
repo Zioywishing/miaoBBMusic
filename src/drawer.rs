@@ -2,7 +2,7 @@
 //! are local to the panel. The stage owner handles motion and outside clicks.
 use crate::{
     controls::live_line,
-    model::{Action, Block, Button, Page, Route},
+    model::{Action, Block, Button, Route},
     playback::Status,
     ui::{Palette, Ui},
 };
@@ -92,6 +92,111 @@ fn decide<T: DeserializeOwned + 'static>(
         vm.drawer(event)
             .map_err(|_| "播放器设置加载失败，请重新打开".into())
     })
+}
+
+#[derive(Deserialize)]
+struct QueueChoice {
+    key: String,
+    label: String,
+}
+#[derive(Deserialize)]
+struct ClearPrompt {
+    label: String,
+    prompt: String,
+}
+#[derive(Deserialize)]
+struct NextHint {
+    prefix: String,
+    confirm: String,
+    cancel: String,
+}
+#[derive(Deserialize)]
+struct QueueItems {
+    heading: String,
+    toggle: Option<String>,
+    reorder: bool,
+    clear: Option<ClearPrompt>,
+    blocked: Option<usize>,
+    moves: bool,
+    remove: bool,
+    countdown: Option<NextHint>,
+    reading: Option<String>,
+    updating: Option<String>,
+    retry: Option<String>,
+    live: Option<String>,
+    loading: bool,
+    empty: Option<String>,
+}
+#[derive(Deserialize)]
+struct EpisodeFilter {
+    threshold: usize,
+    chapters: String,
+    parts: String,
+    season: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuePlan {
+    mode: String,
+    icon: String,
+    mode_caption: String,
+    auto_next: bool,
+    next: bool,
+    options: Vec<QueueChoice>,
+    tab: String,
+    chosen: usize,
+    enqueue: bool,
+    parts: bool,
+    list: bool,
+    chapter_title: String,
+    part_title: String,
+    filter: EpisodeFilter,
+    panel: QueueItems,
+}
+#[derive(Deserialize)]
+struct BookmarkRetry {
+    prefix: String,
+    label: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Point {
+    A,
+    B,
+}
+#[derive(Deserialize)]
+struct PointControl {
+    point: Point,
+    name: String,
+    nudge: bool,
+}
+#[derive(Deserialize)]
+struct Mark {
+    delta: i64,
+    label: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PracticePlan {
+    summary: String,
+    clear: Option<String>,
+    points: [PointControl; 2],
+    marks: [Mark; 2],
+    set: String,
+    show_save: bool,
+    save: Option<String>,
+    heading: String,
+    limit: usize,
+    progress: Option<String>,
+    retry: Option<BookmarkRetry>,
+    visible: bool,
+    remove: Option<String>,
+    active: String,
+    untitled: String,
+}
+
+fn bookmark_time(ms: u64) -> String {
+    format!("{:02}:{:02}.{}", ms / 60_000, ms / 1000 % 60, ms / 100 % 10)
 }
 
 #[derive(Deserialize)]
@@ -361,7 +466,7 @@ struct Drawer<'a> {
     vm: Program,
     status: &'a Status,
     tracks: &'a crate::tracks::TrackView,
-    queue: &'a Page,
+    queue: &'a crate::queue::QueuePanel,
     route: &'a Value,
     props: &'a Value,
     settings: &'a Value,
@@ -373,7 +478,7 @@ pub fn render(
     section: &str,
     status: &crate::playback::Status,
     tracks: &crate::tracks::TrackView,
-    queue: &Page,
+    queue: &crate::queue::QueuePanel,
     stage: [f32; 4],
     popup: &mut crate::app::popup::Popup,
     extensions: &mut crate::extensions::Extensions,
@@ -856,24 +961,7 @@ impl Drawer<'_> {
         if self.settings["enablePlayQueue"] == false {
             return 0;
         }
-        self.queue.extra["items"].as_array().map_or_else(
-            || {
-                self.queue
-                    .blocks
-                    .iter()
-                    .filter(|b| {
-                        matches!(
-                            b,
-                            Block::Row {
-                                action: Action::Run("queue.play", _),
-                                ..
-                            }
-                        )
-                    })
-                    .count()
-            },
-            Vec::len,
-        )
+        list(&self.queue.extra["items"]).len()
     }
     fn queue_facts(&self) -> Value {
         let chapters = self.chapters().len();
@@ -1977,31 +2065,38 @@ fn payload(action: &Action) -> &Value {
 impl Drawer<'_> {
     fn practice(&self, f: &mut Flow<'_, '_>) {
         let theme = f.ui.p;
-        let blocks = &self.queue.blocks;
         let points = self.points();
         let active = matches!(points,[Some(a),Some(b)] if b>a);
         let count = ms(self
             .props
             .get("loopCount")
             .unwrap_or(&self.queue.extra["loopCount"]));
-        let clear = button(blocks, "queue.loopClear");
+        let q = self.queue;
+        let view = match decide::<PracticePlan>(
+            &self.vm,
+            "practice",
+            json!({
+                "playing":q.playing,"a":points[0].is_some(),"b":points[1].is_some(),"active":active,
+                "count":count.to_string(),"saving":q.saving,"loading":q.loading,"failed":q.bookmark_error.is_some()
+            }),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
+        };
+        let clear = &view.clear;
         f.row(32., |ui, [x, y, w, h]| {
-            let summary = if active || count > 0 {
-                format!("已循环 {count} 次")
-            } else {
-                "按 A / B 键快速标记区间".into()
-            };
+            let summary = view.summary.as_str();
             left(
                 ui,
                 [x + 2.4, y, w - if clear.is_some() { 108. } else { 4.8 }, h],
-                &summary,
+                summary,
                 (13., 400, theme.muted),
             );
             if let Some(b) = clear {
                 let r = [x + w - 102.4, y, 100., h];
                 panel(ui, r, h / 2., theme.soft, theme.line);
-                center(ui, r, "清除循环 (X)", (12., 500, theme.ink));
-                hit(ui, r, b.action.clone());
+                center(ui, r, b, (12., 500, theme.ink));
+                hit(ui, r, q.action("queue.loopClear"));
             }
         });
         f.y += 14.;
@@ -2009,13 +2104,12 @@ impl Drawer<'_> {
         f.row(2. + row_h * 2., |ui, b @ [x, y, w, _]| {
             card(ui, b);
             ui.rect(x + 13., y + 1. + row_h, w - 14., 1., 0., theme.line);
-            for (i, (name, mark, nudge)) in [
-                ("A 点", "queue.loopA", "queue.nudgeA"),
-                ("B 点", "queue.loopB", "queue.nudgeB"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (i, control) in view.points.iter().enumerate() {
+                let (mark, nudge) = match control.point {
+                    Point::A => ("queue.loopA", "queue.nudgeA"),
+                    Point::B => ("queue.loopB", "queue.nudgeB"),
+                };
+                let name = &control.name;
                 let cy = y + 1. + (i as f32 + 0.5) * row_h;
                 let stamp = points[i].map_or_else(|| "--:--.-".into(), clock_point);
                 left(
@@ -2031,10 +2125,10 @@ impl Drawer<'_> {
                     (14., 600, theme.ink),
                 );
                 let h = if self.touch { 44. } else { 34. };
-                let set = button(blocks, mark).map_or_else(|| run(mark), |b| b.action.clone());
-                for (delta, label, dx, width) in
-                    [(-500, "-0.5s", 171.2, 46.), (500, "+0.5s", 121.2, 48.6)]
-                {
+                let set = q.action(mark);
+                for (step, (dx, width)) in view.marks.iter().zip([(171.2, 46.), (121.2, 48.6)]) {
+                    let delta = step.delta;
+                    let label = &step.label;
                     let r = [x + w - dx, cy - h / 2., width, h];
                     center(
                         ui,
@@ -2043,14 +2137,14 @@ impl Drawer<'_> {
                         (
                             12.,
                             400,
-                            if points[i].is_some() {
+                            if control.nudge {
                                 theme.muted
                             } else {
                                 theme.muted.with_a(89)
                             },
                         ),
                     );
-                    if points[i].is_some() {
+                    if control.nudge {
                         let mut args = payload(&set).clone();
                         args["deltaMs"] = json!(delta);
                         hit(ui, r, Action::Run(nudge, args));
@@ -2058,7 +2152,7 @@ impl Drawer<'_> {
                 }
                 let r = [x + w - 68.6, cy - h / 2., 55.6, h];
                 panel(ui, r, 8., theme.hover, theme.line);
-                center(ui, r, "设当前", (12., 550, theme.ink));
+                center(ui, r, &view.set, (12., 550, theme.ink));
                 hit(ui, r, set);
             }
         });
@@ -2067,19 +2161,28 @@ impl Drawer<'_> {
         f.y += 14.;
         let bookmarks = list(&self.queue.extra["bookmarks"]);
         f.row(19.5, |ui, b| {
-            left(ui, b, "片段书签", (13., 500, theme.muted));
+            left(ui, b, &view.heading, (13., 500, theme.muted));
             right(
                 ui,
                 b,
-                &format!("{}/50", bookmarks.len()),
+                &format!("{}/{}", bookmarks.len(), view.limit),
                 (12., 400, theme.muted),
             );
         });
         f.y += 10.;
-        if active {
-            let save=blocks.iter().find_map(|b|match b{
-                Block::Buttons(items)=>items.iter().find(|v|matches!(&v.action,Action::Input{submit,..} if matches!(submit.as_ref(),Action::Run("queue.bookmarkSave",_)))),
-                _=>None,
+        if view.show_save {
+            let save = view.save.as_ref().and_then(|label| {
+                let [Some(a), Some(b)] = points else {
+                    return None;
+                };
+                Some(Action::Input {
+                    label: label.clone(),
+                    initial: format!("{} – {}", bookmark_time(a), bookmark_time(b)),
+                    submit: Box::new(Action::Run(
+                        "queue.bookmarkSave",
+                        json!({"session":q.session,"label":"$input"}),
+                    )),
+                })
             });
             f.row(
                 if self.touch { 52.4 } else { 42.4 },
@@ -2114,9 +2217,9 @@ impl Drawer<'_> {
                         },
                         (12., 550, theme.on_cta),
                     );
-                    if let Some(btn) = save {
-                        hit(ui, b, btn.action.clone());
-                        if let Action::Input { submit, .. } = &btn.action {
+                    if let Some(action) = save {
+                        hit(ui, b, action.clone());
+                        if let Action::Input { submit, .. } = &action {
                             let mut data = payload(submit).clone();
                             data["label"] = json!("");
                             hit(ui, r, Action::Run("queue.bookmarkSave", data));
@@ -2135,51 +2238,32 @@ impl Drawer<'_> {
                 );
             });
         }
-        let mut saved = Vec::new();
-        for b in blocks {
-            match b {
-                Block::Text(t) if t.contains("书签") => {
-                    f.row(34., |ui, r| left(ui, r, t, (12., 400, theme.muted)))
-                }
-                Block::Buttons(items)
-                    if items.iter().any(|v| {
-                        matches!(
-                            v.action,
-                            Action::Run(
-                                "queue.bookmarkSave" | "queue.bookmarks" | "queue.bookmarkRemove",
-                                _
-                            )
-                        )
-                    }) =>
-                {
-                    chips(f, items, 34., false)
-                }
-                Block::Row {
-                    title,
-                    meta,
-                    action: Action::Run("queue.bookmarkApply", args),
-                    buttons,
-                    ..
-                } => {
-                    let bm = bookmarks
-                        .iter()
-                        .find(|v| v["id"] == args["id"])
-                        .unwrap_or(&Value::Null);
-                    saved.push((
-                        ms(&bm["startMs"]),
-                        ms(&bm["endMs"]),
-                        ms(&bm["createdAt"]),
-                        title,
-                        meta,
-                        args,
-                        buttons,
-                    ));
-                }
-                _ => {}
-            }
+        if let Some(text) = &view.progress {
+            f.row(34., |ui, r| left(ui, r, text, (12., 400, theme.muted)))
         }
-        saved.sort_by_key(|row| (row.0, row.1, row.2));
-        for (i, (_, _, _, title, meta, args, buttons)) in saved.into_iter().enumerate() {
+        if let (Some(retry), Some((failure, action))) = (&view.retry, &q.bookmark_error) {
+            let text = format!("{}{failure}", retry.prefix);
+            f.row(34., |ui, r| left(ui, r, &text, (12., 400, theme.muted)));
+            chips(f, &[Button::new(&retry.label, action.clone())], 34., false);
+        }
+        if !view.visible {
+            return;
+        }
+        let mut saved: Vec<_> = bookmarks.iter().collect();
+        saved.sort_by_key(|item| {
+            (
+                ms(&item["startMs"]),
+                ms(&item["endMs"]),
+                ms(&item["createdAt"]),
+            )
+        });
+        for (i, item) in saved.into_iter().enumerate() {
+            let (a, b) = (ms(&item["startMs"]), ms(&item["endMs"]));
+            let selected = active && points == [Some(a), Some(b)];
+            let status = if selected { view.active.as_str() } else { "" };
+            let title = item["label"].as_str().unwrap_or(&view.untitled);
+            let meta = format!("{status}{} – {}", bookmark_time(a), bookmark_time(b));
+            let args = json!({"session":q.session,"id":item["id"]});
             f.y += if i == 0 { 10. } else { 4. };
             f.row(
                 if self.touch { 54. } else { 50. },
@@ -2188,11 +2272,7 @@ impl Drawer<'_> {
                         ui,
                         b,
                         10.,
-                        if meta.starts_with("循环中") {
-                            theme.hover
-                        } else {
-                            theme.soft
-                        },
+                        if selected { theme.hover } else { theme.soft },
                         theme.line,
                     );
                     left(
@@ -2204,13 +2284,22 @@ impl Drawer<'_> {
                     left(
                         ui,
                         [x + 13., y + h / 2. + 1., w - 70., 18.],
-                        meta,
+                        &meta,
                         (12., 400, theme.muted),
                     );
                     hit(ui, b, Action::Run("queue.bookmarkApply", args.clone()));
-                    if let Some(delete) = buttons.first() {
+                    if let Some(prompt) = &view.remove {
                         ui.icon("trash", x + w - 34.6, y + h / 2. - 7.6, 15.2, theme.muted);
-                        ui.hit(x + w - 49., y, 44., h, delete.action.clone());
+                        ui.hit(
+                            x + w - 49.,
+                            y,
+                            44.,
+                            h,
+                            Action::Confirm(
+                                prompt.clone(),
+                                Box::new(Action::Run("queue.bookmarkRemove", args)),
+                            ),
+                        );
                     }
                 },
             );
@@ -2426,27 +2515,7 @@ fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
             });
         }
         Block::Section(v) => f.label(v),
-        _ => {
-            if f.draw {
-                f.y += f.ui.block(b, f.x, f.y, f.w);
-            }
-        }
     }
-}
-
-fn group_buttons<'a>(blocks: &'a [Block], key: &str) -> &'a [Button] {
-    blocks
-        .iter()
-        .find_map(|b| match b {
-            Block::Buttons(v)
-                if v.first()
-                    .is_some_and(|v| matches!(&v.action,Action::Run(k,_) if *k==key)) =>
-            {
-                Some(v.as_slice())
-            }
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 impl Drawer<'_> {
@@ -2864,9 +2933,6 @@ impl Drawer<'_> {
     fn queue(&self, f: &mut Flow<'_, '_>) {
         let theme = f.ui.p;
         let extra = &self.queue.extra;
-        let queue_enabled = self.queue_enabled();
-        let queue_len = self.queue_count();
-        let season_len = self.episodes();
         let parts = self.parts();
         let chapters = self.chapters();
         let mut tracks = Vec::new();
@@ -2887,59 +2953,38 @@ impl Drawer<'_> {
         } else {
             chapters
         };
-        let mut options = Vec::new();
-        if !chapters.is_empty() {
-            options.push(("chapters", "章节", chapters.len()));
-        }
-        if season_len > 0 {
-            options.push(("season", "合集", season_len));
-        }
-        if parts.len() > 1 {
-            options.push(("parts", "分 P", parts.len()));
-        }
-        if queue_enabled {
-            let short = options.len() >= 3;
-            options.push(("queue", if short { "队列" } else { "播放队列" }, queue_len));
-        }
-        let tabs = if queue_enabled {
-            (!chapters.is_empty() && (season_len > 0 || parts.len() > 1 || queue_len > 0))
-                || (season_len > 0 && (parts.len() > 1 || queue_len > 0))
-        } else {
-            options.len() > 1
+        let season = self.season();
+        let sections = list(&season["sections"]);
+        let vid = self.video_id();
+        let active = sections
+            .iter()
+            .position(|v| {
+                list(&v["episodes"])
+                    .iter()
+                    .any(|ep| self.current_episode(ep, &vid))
+            })
+            .unwrap_or_default();
+        let mut facts = self.queue_facts();
+        let index = extra["currentIndex"].as_i64().unwrap_or(-1);
+        facts.as_object_mut().unwrap().extend(json!({
+           "sections":sections.len(),"chosenSection":self.route["drawerSeason"].as_u64().and_then(|i|u32::try_from(i).ok()),
+           "playingSection":active,"tab":s(&self.route["drawerQueueTab"]),"current":index>=0,"currentIndex":index,
+           "reorder":self.route["drawerReorder"]==true,"saving":self.queue.updating,"resolving":self.queue.resolving,
+           "live":self.queue.live,"ready":extra["ready"]==true,"failed":self.queue.error.is_some(),
+           "countdown":extra["autoNextSeconds"]
+        }).as_object().unwrap().clone());
+        let view = match decide::<QueuePlan>(&self.vm, "queue", facts) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
         };
-        let selected = s(&self.route["drawerQueueTab"]);
-        let tab = if tabs && options.iter().any(|(k, _, _)| *k == selected) {
-            selected
-        } else if queue_enabled
-            && tabs
-            && queue_len > 0
-            && extra["currentIndex"].as_i64().unwrap_or(-1) >= 0
-        {
-            "queue"
-        } else if season_len > 0 {
-            "season"
-        } else if parts.len() > 1 {
-            "parts"
-        } else if !chapters.is_empty() {
-            "chapters"
-        } else if queue_enabled {
-            "queue"
-        } else {
-            ""
-        };
+        let tab = view.tab.as_str();
         f.row(57.2, |ui, r @ [x, y, w, h]| {
             card(ui, r);
-            let (label, path) = match s(&extra["playMode"]) {
-                "single" => (
-                    "单曲循环",
-                    Some("M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3 M11 11l1-1v4"),
-                ),
-                "loop" if queue_enabled => ("列表循环", None),
-                "shuffle" if queue_enabled => (
-                    "随机",
-                    Some("M18 3l3 3-3 3 M18 15l3 3-3 3 M3 6h2c7 0 7 12 14 12h2 M3 18h2c2 0 3-1 5-3 M14 9c2-2 3-3 5-3h2"),
-                ),
-                _ => (if queue_enabled { "顺序" } else { "顺序播放" }, None),
+            let label=&view.mode;
+            let path=match view.icon.as_str(){
+                "single"=>Some("M17 2l4 4-4 4 M3 11V9a3 3 0 0 1 3-3h15 M7 22l-4-4 4-4 M21 13v2a3 3 0 0 1-3 3H3 M11 11l1-1v4"),
+                "shuffle"=>Some("M18 3l3 3-3 3 M18 15l3 3-3 3 M3 6h2c7 0 7 12 14 12h2 M3 18h2c2 0 3-1 5-3 M14 9c2-2 3-3 5-3h2"),
+                _=>None
             };
             let bw = ui.measure(label, 13., false) + 48.4;
             let b = [x + 8.2, y + 11.6, bw, 34.];
@@ -2951,13 +2996,11 @@ impl Drawer<'_> {
             }
             left(ui, [x + 43.6, y, bw - 47., h], label, (13., 500, theme.ink));
             hit(ui, b, run("queue.mode"));
-            let on = extra["autoNext"]
-                .as_bool()
-                .unwrap_or(self.settings["autoPlayNext"] == true);
+            let on=view.auto_next;
             left(
                 ui,
                 [x + w - 113., y, 54., h],
-                "自动连播",
+                &view.mode_caption,
                 (13., 400, theme.secondary),
             );
             let toggle_x = (x + 8.2 + bw + 8.).min(x + w - 113.);
@@ -2966,7 +3009,7 @@ impl Drawer<'_> {
                 y,
                 (x + w - toggle_x).max(100.),
                 h,
-                Action::Run("queue.autoNext", json!({"enabled": !on})),
+                Action::Run("queue.autoNext", json!({"enabled":view.next})),
             );
             switch(
                 ui,
@@ -2977,16 +3020,17 @@ impl Drawer<'_> {
                 Action::None,
             );
         });
-        if tabs {
+        if !view.options.is_empty() {
             f.y += 14.;
-            let choices: Vec<_> = options
+            let choices: Vec<_> = view
+                .options
                 .iter()
-                .map(|&(key, label, count)| {
+                .map(|item| {
                     Button::new(
-                        format!("{label} ({count})"),
-                        params(json!({"kind":"chooseList","tab":key})),
+                        &item.label,
+                        params(json!({"kind":"chooseList","tab":item.key})),
                     )
-                    .active(tab == key)
+                    .active(tab == item.key)
                 })
                 .collect();
             f.row(if self.touch { 48.4 } else { 42.4 }, |ui, b| {
@@ -2999,23 +3043,23 @@ impl Drawer<'_> {
         f.y += 14.;
         f.route_body("drawer.queue.tabs", |f| {
             if tab == "season" {
-                let episodes = self.season_head(f);
-                self.episode_list(f, "season", episodes);
+                let episodes = self.season_head(f, view.chosen, view.enqueue);
+                self.episode_list(f, "season", episodes, &view.filter);
             } else if tab == "chapters" {
-                f.label(&format!("视频章节 ({})", chapters.len()));
+                f.label(&view.chapter_title);
                 f.y += 8.;
-                self.episode_list(f, "chapters", chapters);
+                self.episode_list(f, "chapters", chapters, &view.filter);
             } else {
-                if parts.len() > 1 && (!tabs || tab == "parts") {
-                    f.label(&format!("分 P ({})", parts.len()));
+                if view.parts {
+                    f.label(&view.part_title);
                     f.y += 8.;
-                    self.episode_list(f, "parts", parts);
-                    if !tabs && queue_enabled {
+                    self.episode_list(f, "parts", parts, &view.filter);
+                    if view.options.is_empty() && view.enqueue {
                         f.y += 14.;
                     }
                 }
-                if queue_enabled && tab == "queue" {
-                    self.queue_items(f);
+                if view.list {
+                    self.queue_items(f, &view.panel);
                 }
             }
         });
@@ -3027,24 +3071,16 @@ impl Drawer<'_> {
             || (!vid.is_empty() && (episode_id(ep) == vid || ep["videoId"] == vid))
     }
 
-    fn season_head(&self, f: &mut Flow<'_, '_>) -> &[Value] {
+    fn season_head(&self, f: &mut Flow<'_, '_>, chosen: usize, queue_enabled: bool) -> &[Value] {
         let theme = f.ui.p;
         let season = self.season();
         let sections = list(&season["sections"]);
         let vid = self.video_id();
         let current = |ep: &Value| self.current_episode(ep, &vid);
-        let active = sections
-            .iter()
-            .position(|v| list(&v["episodes"]).iter().any(current))
-            .unwrap_or_default();
-        let chosen = self.route["drawerSeason"]
-            .as_u64()
-            .map_or(active, |i| i as usize);
-        let Some(section) = sections.get(chosen).or_else(|| sections.first()) else {
+        let Some(section) = sections.get(chosen) else {
             return &[];
         };
         let count = self.episodes();
-        let queue_enabled = self.queue_enabled();
         let has_controls = sections.len() > 1 || queue_enabled;
         let cy = if self.touch { 44. } else { 36. };
         let card_h = if has_controls { 55. + cy } else { 47. };
@@ -3133,22 +3169,28 @@ impl Drawer<'_> {
         list(&section["episodes"])
     }
 
-    fn episode_list(&self, f: &mut Flow<'_, '_>, kind: &str, items: &[Value]) {
+    fn episode_list(
+        &self,
+        f: &mut Flow<'_, '_>,
+        kind: &str,
+        items: &[Value],
+        filter: &EpisodeFilter,
+    ) {
         let theme = f.ui.p;
         let chapter = kind == "chapters";
         let part = kind == "parts";
-        let query = if items.len() >= 15 {
+        let query = if items.len() >= filter.threshold {
             s(&self.route["drawerQuery"]).trim().to_lowercase()
         } else {
             String::new()
         };
-        if items.len() >= 15 {
+        if items.len() >= filter.threshold {
             let hint = if chapter {
-                "筛章节…"
+                &filter.chapters
             } else if part {
-                "筛分 P…"
+                &filter.parts
             } else {
-                "筛合集…"
+                &filter.season
             };
             f.row(
                 if self.touch { 46. } else { 38. },
@@ -3275,15 +3317,11 @@ impl Drawer<'_> {
         }
     }
 
-    fn queue_items(&self, f: &mut Flow<'_, '_>) {
+    fn queue_items(&self, f: &mut Flow<'_, '_>, view: &QueueItems) {
         let theme = f.ui.p;
         let count = self.queue_count();
         let extra = &self.queue.extra;
-        let reorder = count > 1 && self.route["drawerReorder"] == true;
-        let actions = group_buttons(&self.queue.blocks, "queue.mode");
-        let clear = actions
-            .iter()
-            .find(|v| matches!(v.action, Action::Confirm(..)));
+        let reorder = view.reorder;
         let h = if count == 0 {
             18.
         } else if self.touch {
@@ -3295,17 +3333,21 @@ impl Drawer<'_> {
             left(
                 ui,
                 [x + 3.2, y, w - 116., h],
-                &format!("播放队列 ({count})"),
+                &view.heading,
                 (12., 500, theme.muted),
             );
             let mut dx = x + w - 3.2;
-            if let Some(button) = clear.filter(|_| !reorder) {
+            if let Some(button) = &view.clear {
                 dx -= 44.8;
                 let r = [dx, y, 44.8, h];
-                center(ui, r, "清空", (12., 500, theme.muted));
-                hit(ui, r, button.action.clone());
+                center(ui, r, &button.label, (12., 500, theme.muted));
+                hit(
+                    ui,
+                    r,
+                    Action::Confirm(button.prompt.clone(), Box::new(run("queue.clear"))),
+                );
             }
-            if count > 1 {
+            if let Some(label) = &view.toggle {
                 let r = [dx - 58., y, 54., h];
                 panel(
                     ui,
@@ -3317,7 +3359,7 @@ impl Drawer<'_> {
                 center(
                     ui,
                     r,
-                    if reorder { "完成" } else { "排序" },
+                    label,
                     (12., 500, if reorder { theme.ink } else { theme.muted }),
                 );
                 hit(
@@ -3328,137 +3370,132 @@ impl Drawer<'_> {
             }
         });
         f.y += 8.;
-        let loading =
-            count == 0
-                && extra["ready"] == false
-                && !self.queue.blocks.iter().any(
-                    |b| matches!(b, Block::Buttons(v) if v.iter().any(|btn| btn.label == "重试")),
-                );
+        let loading = view.loading;
         let reorder_slots = f.ui.scene.disclosures.bind(
             f.ui.engine,
             "drawer.queue.reorder",
             reorder,
             f.ui.scene.reduced,
         );
-        let mut index = 0_usize;
-        let mut practice = false;
-        for block in &self.queue.blocks {
-            match block {
-                Block::Section(label) => {
-                    practice = !label.starts_with("播放队列");
-                    continue;
+        let notice = |f: &mut Flow<'_, '_>, text: &str| {
+            controls_block(f, &Block::Text(text.into()), self.touch);
+            f.y += 6.;
+        };
+        let buttons = |f: &mut Flow<'_, '_>, items| {
+            controls_block(f, &Block::Buttons(items), self.touch);
+            f.y += 6.;
+        };
+        if let Some(next) = &view.countdown {
+            notice(
+                f,
+                &format!("{}{}", next.prefix, s(&extra["autoNextTarget"]["title"])),
+            );
+            buttons(
+                f,
+                vec![
+                    Button::new(&next.confirm, run("queue.confirmAutoNext")).active(true),
+                    Button::new(&next.cancel, run("queue.cancelAutoNext")),
+                ],
+            );
+        }
+        for label in [&view.reading, &view.updating].into_iter().flatten() {
+            notice(f, label);
+        }
+        if let (Some(label), Some((message, action))) = (&view.retry, &self.queue.error) {
+            notice(f, message);
+            buttons(f, vec![Button::new(label, action.clone())]);
+        }
+        if let Some(label) = &view.live {
+            notice(f, label);
+        }
+        for (i, row) in list(&extra["items"]).iter().take(count).enumerate() {
+            let title = if s(&row["title"]).is_empty() {
+                s(&row["videoId"])
+            } else {
+                s(&row["title"])
+            };
+            let action = if view.blocked == Some(i) {
+                Action::None
+            } else {
+                self.queue.row("queue.play", i)
+            };
+            if i > 0 {
+                f.y += 3.2;
+            }
+            f.row(61.6, |ui, b @ [x, y, w, h]| {
+                let on = extra["currentIndex"] == i;
+                if on && !reorder {
+                    ui.scene.watch.drawer_episode.mark(
+                        ("queue", &extra["items"][i]["videoId"], i),
+                        y,
+                        h,
+                    );
                 }
-                _ if practice => continue,
-                Block::Buttons(items) if items.as_slice() == actions => continue,
-                Block::Empty(_) if count == 0 => continue,
-                Block::Text(t) if loading && t == "正在读取播放设置…" => continue,
-                Block::Row {
+                let size = if self.touch { 44. } else { 36. };
+                let sub = format!(
+                    "{} · {}",
+                    s(&row["authorName"]),
+                    time(ms(&row["durationMs"]))
+                );
+                let width = w - 24. - if reorder { size * 2. + 4. } else { size };
+                if on {
+                    panel(ui, b, 10., theme.soft, theme.strong);
+                }
+                left(
+                    ui,
+                    [x + 13., y + 8.6, width, 24.],
                     title,
-                    meta,
-                    action,
-                    buttons,
-                    ..
-                } => {
-                    let i = index;
-                    index += 1;
-                    if i > 0 {
-                        f.y += 3.2;
-                    }
-                    f.row(61.6, |ui, b @ [x, y, w, h]| {
-                        let on = extra["currentIndex"] == i;
-                        if on && !reorder {
-                            ui.scene.watch.drawer_episode.mark(
-                                ("queue", &extra["items"][i]["videoId"], i),
-                                y,
-                                h,
-                            );
-                        }
-                        let size = if self.touch { 44. } else { 36. };
-                        let row = &extra["items"][i];
-                        let sub = if row.is_object() {
-                            format!(
-                                "{} · {}",
-                                s(&row["authorName"]),
-                                time(ms(&row["durationMs"]))
-                            )
-                        } else {
-                            meta.clone()
-                        };
-                        let width = w - 24. - if reorder { size * 2. + 4. } else { size };
-                        if on {
-                            panel(ui, b, 10., theme.soft, theme.strong);
-                        }
-                        left(
-                            ui,
-                            [x + 13., y + 8.6, width, 24.],
-                            title,
-                            (16., if on { 600 } else { 400 }, theme.ink),
-                        );
-                        left(
-                            ui,
-                            [x + 13., y + 35., width, 18.],
-                            &sub,
-                            (12., 400, theme.muted),
-                        );
-                        hit(ui, b, action.clone());
-                        let menu = match buttons.first().map(|v| &v.action) {
-                            Some(Action::Menu(opts)) => opts.as_slice(),
-                            _ => buttons.as_slice(),
-                        };
-                        let get = |method: &str| {
-                            menu.iter()
-                                .find(|btn| matches!(&btn.action,Action::Run(op,_) if *op==method))
-                        };
-                        if reorder {
-                            let (shift, opacity) = reorder_slots
-                                .map(|(s, o)| (Some(s), Some(o)))
-                                .unwrap_or((None, None));
-                            crate::controls::layer(ui, shift, opacity, true, |ui| {
-                                for (n, key, path) in [
-                                    (1., "queue.up", "M12 19V5 M5 12l7-7 7 7"),
-                                    (0., "queue.down", "M12 5v14 M5 12l7 7 7-7"),
-                                ] {
-                                    let sx = x + w - size - 5. - n * (size + 4.);
-                                    let button = get(key);
-                                    glyph(
-                                        ui,
-                                        path,
-                                        sx + size / 2. - 8.,
-                                        y + h / 2. - 8.,
-                                        16.,
-                                        if button.is_some() {
-                                            theme.ink
-                                        } else {
-                                            theme.muted.with_a(90)
-                                        },
-                                    );
-                                    ui.hit(
-                                        sx,
-                                        y,
-                                        size,
-                                        h,
-                                        button.map_or(Action::None, |v| v.action.clone()),
-                                    );
-                                }
-                            });
-                        } else if let Some(remove) = get("queue.remove") {
-                            let sx = x + w - size - 5.;
-                            ui.icon(
-                                "trash",
+                    (16., if on { 600 } else { 400 }, theme.ink),
+                );
+                left(
+                    ui,
+                    [x + 13., y + 35., width, 18.],
+                    &sub,
+                    (12., 400, theme.muted),
+                );
+                hit(ui, b, action.clone());
+                if view.moves {
+                    let (shift, opacity) = reorder_slots
+                        .map(|(s, o)| (Some(s), Some(o)))
+                        .unwrap_or((None, None));
+                    crate::controls::layer(ui, shift, opacity, true, |ui| {
+                        for (n, key, path) in [
+                            (1., "queue.up", "M12 19V5 M5 12l7-7 7 7"),
+                            (0., "queue.down", "M12 5v14 M5 12l7 7 7-7"),
+                        ] {
+                            let sx = x + w - size - 5. - n * (size + 4.);
+                            let button = match key {
+                                "queue.up" if i > 0 => Some(self.queue.row(key, i)),
+                                "queue.down" if i + 1 < count => Some(self.queue.row(key, i)),
+                                _ => None,
+                            };
+                            glyph(
+                                ui,
+                                path,
                                 sx + size / 2. - 8.,
                                 y + h / 2. - 8.,
                                 16.,
-                                theme.muted,
+                                if button.is_some() {
+                                    theme.ink
+                                } else {
+                                    theme.muted.with_a(90)
+                                },
                             );
-                            ui.hit(sx, y, size, h, remove.action.clone());
+                            ui.hit(sx, y, size, h, button.unwrap_or(Action::None));
                         }
                     });
+                } else if view.remove {
+                    let sx = x + w - size - 5.;
+                    ui.icon(
+                        "trash",
+                        sx + size / 2. - 8.,
+                        y + h / 2. - 8.,
+                        16.,
+                        theme.muted,
+                    );
+                    ui.hit(sx, y, size, h, self.queue.row("queue.remove", i));
                 }
-                _ => {
-                    controls_block(f, block, self.touch);
-                    f.y += 6.;
-                }
-            }
+            });
         }
         if count == 0 {
             if loading {
@@ -3473,15 +3510,10 @@ impl Drawer<'_> {
                         ui.rect(x + 13., y + 37., (w - 42.) * 0.36, 11., 5.5, theme.hover);
                     });
                 }
-            } else {
+            } else if let Some(empty) = &view.empty {
                 f.row(53.5, |ui, b| {
                     card(ui, b);
-                    center(
-                        ui,
-                        b,
-                        "队列为空，可从视频详情或收藏添加。",
-                        (13., 400, theme.muted),
-                    );
+                    center(ui, b, empty, (13., 400, theme.muted));
                 });
             }
         }

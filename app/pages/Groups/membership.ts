@@ -25,7 +25,7 @@ export function model({ params }: Route) {
   const source = signal<GroupFacts | null>(null);
   const selected = signal<string[] | null>(null);
   const state = computed(() => membership(source(), selected()));
-  const binding: BoundPage = {
+  const binding = {
     receive(snapshot) {
       const facts = snapshot?.community?.membership;
       if (!facts || numberKey(facts.mid) !== mid) {
@@ -42,7 +42,7 @@ export function model({ params }: Route) {
       source(facts);
     },
     project: computed(() => ({ editor: state().visible })),
-  };
+  } satisfies BoundPage;
   return {
     binding,
     read: () => ({}),

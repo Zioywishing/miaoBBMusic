@@ -69,7 +69,7 @@
 | 字幕和章节 | 主播放器和抽屉共享同一次更新的 TrackView，详情借用队列只读切片。弹幕样式由轨道控制器修改，抽屉从数值生成菜单 | 轨道不再追加到目录页。字幕、章节和弹幕分别投影，未挂载字幕的详情页不建立逐行歌词。原生处理时间、翻译对齐、滑动采样和词句窗口 | subtitle_rows_preserve、list_modes_and_insert_next、danmaku_picker_uses_current、drawer.test |
 | 更新和安装 | createUpdater 按检查、下载、安装票据推进状态，派生命令、按钮和提示。关闭时撤销后续回执资格 | UpdateDialog 持有原生资源与界面投影，退出帧沿用最后投影。下载进度、包校验、权限和系统操作保留在平台侧 | update.test、install_apk、update_dialog |
 
-详情和抽屉的原生轨道行仍携带操作载荷。通用页面容器也仍有原生列表和菜单使用的 Block 与 Action，清理这部分要逐个跟踪可点击项和回滚路径。
+通用页面已经移除 blocks 字段和通用块绘制入口。轨道控件内部仍有带操作载荷的 Block，原生命中区仍通过 Action 关联宿主资源。
 
 ### 从页面信号到挂载控件
 
@@ -80,3 +80,15 @@
 - 搜索卡片使用 [SearchResults](../app/pages/Search/components/SearchResults.ts) 的模板。列表保留原始字段，用户、直播和番剧入口传目标编号。搜索链接继续由宿主解析及校验。
 - 关注与空间动态只保留可见行及绑定。屏蔽的原帖内容在保存列表前剔除。个人空间的屏蔽入口与提示由页面生成。解除屏蔽回执必须匹配当前资料的编号。直播分区选择由当前地址和可用编号派生，更新期间可继续显示共享栏。
 - 详情、图文和评论取消了与真实控件并存的第二套行列表。目录加载器仍负责取得原始正文、游标与原生媒体资源。详情摘要仅在相应面板请求，按当前分 P 核对回包。下载入口由播放布局按当前上下文选择。
+
+### 消息与历史记录的可见行
+
+- 消息中心的 [links](../app/features/inbox/links.ts) 在主 VM 上分别为正文、缩略图、头像和回复选择目标。每批至多 64 行，只使用类型、参与者数量和若干目标字段是否可用。原生按相同行号绑定原始标识和正文，保留视频评论根、相册对象与动态 ID 的区别。翻页连同绑定一起追加，账号切换撤销请求。乐观更新日志只改命中的消息目标，标签和下一次点击都读取同一条记录。真实引擎用例从已挂载的命中区发起点赞和回复，覆盖失败回滚和直达楼中楼。
+- 历史页按角色组合工具栏和历史列表，稍后再看组合筛选栏和视频列表，访客可单独挂载登录提示。顶栏的切页目标直接由 Shelf 指定。历史页负责云端开关、错误重试、搜索条件及分组标题，稍后再看负责计数、清理菜单和空态恢复。组内本地日期换算、文字测量、横向动画和网格可视窗口由原生执行。
+- 列表的持久数据仍在宿主，TS 的条目规则产生目标、筛选与移除类型。宿主的绑定与完整数据列对齐。隐藏行不会挤占删除目标，翻页追加和移除均保持对应关系。相关端到端测试为 `later_hidden_rows_remain_aligned_after_removal_and_return_to_all` 和 `local_and_cloud_progress_use_the_correct_media_identity`。个人页的最近观看复用同一播放目标，不另建一份行列表。
+
+### 收藏、播放面板与跨页写入
+
+- [收藏实例](../app/pages/Favorites/model.ts)按页面维护搜索和排序，computed 与当前实例的投影直接驱动控件。订阅栏、日历和列表由 [subscriptions](../app/pages/Favorites/subscriptions.ts) 选择。实际载入的收藏夹标识同时用于后续查询、展示和写入回执，原生把行命中与原始位置绑定，非法行不改变同级索引。见 missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries、favorite_receipt_preserves_invalid_siblings_and_rejects_different_folders。
+- [Relations](../app/stores/writes/relations.ts) 记录每次写操作实际改动的单元格。写入、账号、媒体和行身份限制适用范围，每次至多处理 64 个目标。失败只恢复值仍等于本次预写结果的字段，区分无字段、空值和字符串表示的大整数。原生保留与页面资源相连的行，按标识投影和应用差异。
+- 播放布局接收独立的封面资源。详情和抽屉共用 [selection](../app/features/episodes/selection.ts)，保留仅有分 P 与队列时的折叠差异。[queuePanel](../app/features/playback/queuePanel.ts) 生成排序、清空、倒计时、加载反馈、循环与书签操作的可见条件。QueueController 持有播放会话和队列，Rust 绑定当前行和书签标识、采样位置及命中几何。见 drawer.test.ts 及真实引擎用例 drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session。

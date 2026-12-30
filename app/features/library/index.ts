@@ -1,15 +1,9 @@
+import { folderControls, remoteFolder, resourceActions, type FolderEvent } from './folderControls';
+import { messageBindings, type MessageFacts } from '../inbox/links';
 import { pagination } from '../../composables/pagination';
 import { completion, type Completion } from './completion';
 import type { Fields } from '../../utils/scalars';
-import {
-  request,
-  local,
-  daySelection,
-  episode,
-  folderPolicy,
-  folderOrder,
-  resources,
-} from './policy';
+import { request, local, daySelection, scheduleEntry, folderOrder, resources } from './policy';
 import { activity, download, listSummary } from './activity';
 import {
   summary,
@@ -22,6 +16,7 @@ import {
 
 type Event =
   | Completion
+  | { op: 'messages'; items: MessageFacts[] }
   | { op: 'access'; name: string; p: Fields; status: string }
   | { op: 'request'; name: string; p: Fields; status: unknown }
   | {
@@ -39,6 +34,7 @@ type Event =
   | { op: 'activity'; kind: string; p: Fields; items: Fields[] }
   | { op: 'downloads'; p: Fields; status: string[] }
   | { op: 'summary'; kind: string; p: Fields; count: number; done: number; running: boolean }
+  | FolderEvent
   | { op: 'folders'; p: Fields; items: Fields[] }
   | { op: 'folderOrder'; query: string; sort: string }
   | { op: 'folder'; requested: number | null; first: number | null; root: number | null }
@@ -62,6 +58,8 @@ type Event =
 export function createLibrary(favorites: FavoriteDrafts) {
   return function libraryEvent(e: Event) {
     switch (e.op) {
+      case 'messages':
+        return messageBindings(e.items);
       case 'completion':
         return completion(e);
       case 'access':
@@ -75,21 +73,26 @@ export function createLibrary(favorites: FavoriteDrafts) {
       case 'days':
         return daySelection(e.days, e.date);
       case 'episodes':
-        return e.items.map(episode);
+        return e.items.map(scheduleEntry);
       case 'activity':
         return activity(e.kind, e.p, e.items);
       case 'downloads':
         return e.status.map((s) => download(e.p.tab, s));
       case 'summary':
         return listSummary(e.kind, e.p, e.count, e.done, e.running);
+      case 'folderControls':
+      case 'localFolders':
+        return folderControls(e);
       case 'folders':
-        return e.items.map((f) => folderPolicy(e.p, f));
+        return e.items.map((f) => remoteFolder(e.p, f));
       case 'folderOrder':
         return folderOrder(e.query, e.sort);
       case 'folder':
         return e.requested ?? e.first ?? e.root;
-      case 'resources':
-        return resources(e.p, e.signed, e.subscribed, e.count);
+      case 'resources': {
+        const facts = resources(e.p, e.signed, e.subscribed, e.count);
+        return { ...facts, menu: resourceActions(facts) };
+      }
       case 'resourceItems':
         return e.items.map((i) => ({
           open: i.invalid !== true,

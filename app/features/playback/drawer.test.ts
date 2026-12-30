@@ -50,3 +50,121 @@ test('直接命令和别名在挂载同一分区时加载相同的资源', () =>
     open('sleep'),
   );
 });
+
+const listFacts = {
+  type: 'queue' as const,
+  tab: 'queue',
+  enabled: true,
+  count: 3,
+  episodes: 0,
+  parts: 2,
+  chapters: 0,
+  trackChapters: 0,
+  playMode: 'order',
+  autoNext: true,
+  current: true,
+  currentIndex: 1,
+  ready: true,
+  failed: false,
+  saving: false,
+  live: false,
+  resolving: false,
+  countdown: null,
+  reorder: false,
+  sections: 0,
+  playingSection: 0,
+  chosenSection: null,
+};
+test('分 P 和队列共存时沿用折叠展示，组合列表才选择当前行或手动页签', () => {
+  expect(drawerEvent(listFacts)).toMatchObject({
+    tab: 'parts',
+    options: [],
+    parts: true,
+    list: false,
+  });
+  const edition = { ...listFacts, episodes: 6, trackChapters: 4, sections: 2, playingSection: 1 };
+  const view = drawerEvent({ ...edition, tab: 'unknown' });
+  expect(view).toMatchObject({
+    tab: 'queue',
+    chosen: 1,
+    list: true,
+    options: [
+      { key: 'chapters', label: '章节 (4)' },
+      { key: 'season', label: '合集 (6)' },
+      { key: 'parts', label: '分 P (2)' },
+      { key: 'queue', label: '队列 (3)' },
+    ],
+  });
+  expect(drawerEvent({ ...edition, tab: 'season', chosenSection: 0 })).toMatchObject({
+    tab: 'season',
+    chosen: 0,
+    parts: false,
+    list: false,
+  });
+  expect(drawerEvent({ ...edition, tab: 'season', chosenSection: 9 })).toMatchObject({ chosen: 0 });
+  expect(
+    drawerEvent({ ...edition, enabled: false, playMode: 'shuffle', tab: 'queue' }),
+  ).toMatchObject({ tab: 'season', enqueue: false, mode: '顺序播放' });
+});
+test('队列加载、倒计时和排序互斥操作由同一份投影确定', () => {
+  expect(drawerEvent({ ...listFacts, parts: 1, count: 0, ready: false })).toMatchObject({
+    panel: { loading: true, empty: null, toggle: null, clear: null },
+  });
+  expect(
+    drawerEvent({
+      ...listFacts,
+      parts: 1,
+      failed: true,
+      saving: true,
+      resolving: true,
+      reorder: true,
+      countdown: 3,
+    }),
+  ).toMatchObject({
+    tab: 'queue',
+    list: true,
+    panel: {
+      blocked: 1,
+      clear: null,
+      toggle: '完成',
+      moves: true,
+      remove: false,
+      retry: '重试',
+      updating: '正在保存播放设置…',
+      countdown: { prefix: '3 秒后播放 ' },
+    },
+  });
+  expect(drawerEvent({ ...listFacts, count: 1, reorder: true })).toMatchObject({
+    panel: { toggle: null, remove: true, moves: false },
+  });
+});
+test('区间书签在写入中禁用删除和保存，离开媒体后不再展示旧失败', () => {
+  const marks = {
+    type: 'practice' as const,
+    playing: true,
+    a: true,
+    b: true,
+    active: true,
+    saving: false,
+    loading: false,
+    failed: false,
+    count: '9007199254740993',
+  };
+  expect(drawerEvent(marks)).toMatchObject({
+    clear: '清除循环 (X)',
+    save: '书签名称',
+    summary: '已循环 9007199254740993 次',
+  });
+  expect(drawerEvent({ ...marks, saving: true })).toMatchObject({
+    save: null,
+    remove: null,
+    progress: '正在更新书签…',
+  });
+  expect(drawerEvent({ ...marks, failed: true })).toMatchObject({ retry: { label: '重试' } });
+  expect(drawerEvent({ ...marks, failed: true, playing: false })).toMatchObject({
+    retry: null,
+    clear: null,
+    save: null,
+    visible: false,
+  });
+});

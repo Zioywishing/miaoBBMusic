@@ -392,7 +392,7 @@ fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
 }
 
 pub(crate) struct Watch<'a> {
-    blocks: &'a [Block],
+    failure: Option<&'a str>,
     tracks: TrackPanel<'a>,
     queue: crate::queue::ReadingQueue<'a>,
     detail: &'a Value,
@@ -427,17 +427,11 @@ impl<'a> Watch<'a> {
     ) -> Self {
         let extra = &page.extra;
         let detail = &extra["detail"];
-        let blocks = page.blocks.as_slice();
+
         let tracks = controls.map(TrackPanel::read).unwrap_or_default();
-        let hero = blocks.iter().find_map(|b| {
-            if let Block::Hero(c) = b {
-                Some(c)
-            } else {
-                None
-            }
-        });
+        let hero = page.poster.as_ref();
         Self {
-            blocks,
+            failure: page.failure.as_deref(),
             tracks,
             queue,
             detail,
@@ -515,14 +509,14 @@ impl<'a> Watch<'a> {
             None
         };
         let desc = if self.hero.is_none() {
-            error_description(self.blocks)
+            self.failure.unwrap_or_default()
         } else {
             ""
         };
         let mut event = json!({
             "discussion":discussion,"query":query,"signed":auth["status"]=="authenticated","offline":d["offline"]==true,
             "hero":match self.hero.map(|c|&c.action){None=>"none",Some(Action::Play{..})=>"play",Some(Action::Live{..})=>"live",_=>"card"},
-            "loading":ui.loading,"blocks":self.blocks.len(),"playing":playing,"positioned":ui.position_ms>=1000,
+            "loading":ui.loading,"hasContent":self.failure.is_some(),"playing":playing,"positioned":ui.position_ms>=1000,
             "started":n(&extra["startMs"])>0,"pending":ui.pending,
             "selected":token(&p[if ui.w>DESKTOP{"watchSide"}else{"watchMobile"}]),"tab":token(&p["tab"]),
             "expanded":p["expandedInfo"]==true,"description":p["descriptionOpen"]==true,
@@ -652,8 +646,8 @@ pub(crate) fn stage_facts(ui: &Ui<'_>, page: &Page) -> Value {
     if !matches!(ui.route.name, "player" | "detail") {
         return Value::Null;
     }
-    let blocks = &page.blocks;
-    json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default(),"blocks":blocks.len(),"hero":blocks.iter().any(|b|matches!(b,Block::Hero(_))),"detail":page.extra["detail"].is_object()})
+
+    json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default(),"hasContent":page.failure.is_some(),"hero":page.poster.is_some(),"detail":page.extra["detail"].is_object()})
 }
 
 impl Watch<'_> {
@@ -697,16 +691,6 @@ impl Watch<'_> {
     }
 }
 
-fn error_description(blocks: &[Block]) -> &str {
-    blocks
-        .iter()
-        .find_map(|b| match b {
-            Block::Text(t) | Block::Empty(t) => Some(t.as_str()),
-            Block::Row { meta, .. } => Some(meta.as_str()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
 fn detail_error(ui: &mut Ui<'_>, error: &ErrorPanel, w: f32) -> f32 {
     let (title, hint, retry) = (&error.title, &error.hint, error.retry);
     let p = ui.p;
@@ -1501,13 +1485,9 @@ impl Watch<'_> {
                 y = plan.paint(self, ui, y + 12., w);
             }
         } else {
-            // Standalone host pages, e.g. a live stream without a video DTO.
-            for block in self.blocks {
-                if !matches!(block, Block::Hero(_)) {
-                    y += ui.block(block, 0., y, w);
-                }
+            if let Some(message) = self.failure {
+                y += ui.text(message, 0., y, w, 14., false, ui.p.secondary, 0) + 14.;
             }
-            return y;
         }
         y
     }
@@ -5158,7 +5138,6 @@ mod tests {
             ),
             buttons: vec![],
         };
-        let catalog = [Block::Text("详情".into())];
         let mut view = crate::tracks::TrackView::default();
         view.general.push(Block::Buttons(vec![switch]));
         view.captions.rows.extend([
@@ -5168,15 +5147,15 @@ mod tests {
         ]);
         view.chapters.push(seek(12000, 22000));
         let page = Page {
-            blocks: catalog.to_vec(),
+            failure: Some("详情".into()),
             ..Page::default()
         };
         let watch = Watch::from_page(&page, Some(&view), Default::default(), Rc::default());
-        let catalog = watch.blocks;
+        let catalog = watch.failure;
         let track = watch.tracks;
         assert!(!track.login);
         assert!(track.toggle.is_some_and(|b| b.active));
-        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog, Some("详情"));
         assert_eq!(track.lines.len(), 1);
         assert_eq!(track.lines[0].translation, "第一行译文");
         assert_eq!(track.active(1099), None);
@@ -5247,19 +5226,19 @@ mod tests {
         let route = Route::root("detail");
         let settings = json!({"coarsePointer": true});
         let auth = json!({"status": "authenticated", "user": {"id": "3"}});
-        let hero = Block::Hero(crate::model::Card {
+        let hero = crate::model::Card {
             title: "测试视频标题".into(),
             meta: "测试作者  ·  1.2万".into(),
             cover: String::new(),
             badge: String::new(),
             action: Action::None,
-        });
+        };
         let empty = Page {
-            blocks: vec![hero.clone()],
+            poster: Some(hero.clone()),
             ..Default::default()
         };
         let loaded = Page {
-            blocks: vec![hero],
+            poster: Some(hero),
             extra: json!({
                 "videoId": "BV1TEST",
                 "detail": {

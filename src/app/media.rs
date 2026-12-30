@@ -852,12 +852,10 @@ impl App {
                 }
                 let mut items = v["items"].as_array().cloned().unwrap_or_default();
                 if key == "ui.playChart" {
-                    for block in &self.screen.page.blocks {
-                        if let Block::Grid(cards) = block {
-                            for c in cards {
-                                items.push(json!({"videoId":media_key(c),"title":c.title,"coverId":c.cover}));
-                            }
-                        }
+                    for c in self.screen.page.cards() {
+                        items.push(
+                            json!({"videoId":media_key(c),"title":c.title,"coverId":c.cover}),
+                        );
                     }
                 } else if key == "ui.queueAdd" {
                     items.push(self.screen.page.extra["detail"].clone())

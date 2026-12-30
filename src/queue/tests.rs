@@ -264,7 +264,7 @@ async fn auto_next_is_opt_in_countdown_cancels_and_single_repeats_even_when_off(
         .unwrap();
     q.begin(&action(1));
     q.ended();
-    assert_eq!(q.page().extra["autoNextSeconds"], 3);
+    assert_eq!(q.panel().extra["autoNextSeconds"], 3);
     q.handle("queue.cancelAutoNext", Value::Null, 0).unwrap();
     assert!(q.countdown.is_none() && q.take_action().is_none());
     q.begin(&action(1));
@@ -607,20 +607,15 @@ async fn drawer_actions_use_scoped_ids_and_a_b_handles_reversed_points() {
     let mut q = Queue::new(host, Handle::current());
     until(&mut q, |q| q.view.ready).await;
     q.begin(&action(1));
-    let page = q.page();
-    let button = |op: &str| {
-        page.blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Buttons(v) => Some(v.as_slice()),
-                _ => None,
-            })
-            .flatten()
-            .find_map(|button| match &button.action {
-                Action::Run(method, payload) if *method == op => Some(payload.clone()),
-                _ => None,
-            })
-            .unwrap()
+    let page = q.panel();
+    let session = q.view.session;
+    let button = |op: &'static str| {
+        let Action::Run(method, payload) = page.action(op) else {
+            panic!()
+        };
+        assert_eq!(method, op);
+        assert_eq!(payload["session"], session);
+        payload
     };
     q.handle("queue.loopA", button("queue.loopA"), 5_000)
         .unwrap();

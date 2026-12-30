@@ -276,7 +276,7 @@ fn mount_content(
         let mut range = y;
         let mut field = crate::search_ui::Field::default();
         let mut feed = crate::tiles::GridState::default();
-        if error.is_none() || page.blocks.iter().any(|b| !matches!(b, Block::Text(_))) {
+        if error.is_none() || page.has_projection() {
             for (row, &node) in plan.rows.iter().zip(&plan.children) {
                 if !matches!(
                     row,
@@ -1574,8 +1574,8 @@ impl App {
                     "search":crate::search_ui::facts(&ui,&page),
                     "library":crate::library_ui::facts(&ui,&page),
                     "login":crate::settings_ui::login_facts(&ui,&page),"account":crate::settings_ui::account_facts(&ui,&page),"pluginId":!s(&route.params["id"]).is_empty(),
-                    "empty":page.blocks.is_empty(),
-                    "hasGrid":page.blocks.iter().any(|b|matches!(b,Block::Grid(cards) if !cards.is_empty())),
+                    "empty":!page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a|!a.is_empty()),
+                    "hasGrid":!page.cards().is_empty(),
                     "next":page.next.is_some(),"pending":ui.loading,
                     "authenticated":ui.auth["status"]=="authenticated",
                     "userId":writes::decimal(&ui.auth["user"]["id"])
@@ -2198,7 +2198,7 @@ impl App {
                         section,
                         &self.player.status,
                         controls.get_or_insert_with(|| self.tracks.view()),
-                        &self.queue.page(),
+                        &self.queue.panel(),
                         if split {
                             [0., 0., w, h]
                         } else {

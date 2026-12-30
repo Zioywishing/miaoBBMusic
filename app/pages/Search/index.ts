@@ -34,7 +34,16 @@ function searchSections(
   const rows: SearchWidget[] = [searchMetrics(view.idle)];
   if (view.preview) rows.push({ kind: 'direct', link: view.linkPage, spacing: 12 });
   if (!view.idle) rows.push(...resultParts());
-  if (view.fallback) rows.push({ kind: 'linkRows' });
+  if (view.fallback)
+    rows.push(
+      {
+        kind: 'linkChoices',
+        edit: '修改关键词',
+        keyword: '按关键词搜索',
+        prompt: '搜索视频、番剧、影视或粘贴链接',
+      },
+      { kind: 'linkResult' },
+    );
   if (view.discovery) rows.push({ kind: 'searchFailures' });
   if (view.history) rows.push(historyStyle(phone));
   if (view.hot) rows.push(Trending(phone));
@@ -58,7 +67,10 @@ function SearchContents(tree: WidgetTree) {
     tree.transition(
       Show({ when: () => view().preview, children: () => tree.named('direct') }),
       Show({ when: () => !model.idle(), children: () => SearchResults(tree) }),
-      Show({ when: () => view().fallback, children: () => tree.named('linkRows') }),
+      Show({
+        when: () => view().fallback,
+        children: () => tree.group(tree.named('linkChoices'), tree.named('linkResult')),
+      }),
       Show({ when: () => view().discovery, children: () => tree.named('searchFailures') }),
       SearchHistory(tree, model.showHistory, () => view().hot),
       SearchSuggestions(tree, model.showSuggestions),

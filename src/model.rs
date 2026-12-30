@@ -90,24 +90,60 @@ impl std::fmt::Debug for AccountResources {
             .finish()
     }
 }
+#[derive(Clone, Debug)]
+pub(crate) struct LoadIssue {
+    pub label: String,
+    pub detail: String,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct SearchLink {
+    pub target: Option<(String, Action)>,
+    pub keyword: Value,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Page {
     pub(crate) account: AccountResources,
+    pub(crate) folders: Box<crate::library::Folders>,
+    pub(crate) calendar: Vec<crate::library::ScheduleSlot>,
+    pub(crate) activity: Vec<crate::library::ActivityBinding>,
     // Ordered with the owner's visible post projection. No mutable post state.
+    pub(crate) messages: Vec<crate::library::MessageBinding>,
     pub(crate) posts: Vec<crate::bindings::view::PostBinding>,
     pub(crate) projection: ProjectionId,
     pub title: String,
-    pub blocks: Vec<Block>,
+    // A native cover lease and playback target, never a second page widget.
+    pub(crate) poster: Option<Card>,
+    // None while the first result is outstanding. An empty batch is a real response.
+    pub(crate) clips: Option<Vec<Card>>,
+    pub(crate) issues: Vec<LoadIssue>,
+    pub(crate) link: Option<Box<SearchLink>>,
+    pub(crate) failure: Option<String>,
     pub next: Option<Route>, // Next page for infinite scrolling, including the server cursor.
     pub extra: Value,        // Screen-specific metadata, e.g. detail, related, comments.
     pub refresh_ms: Option<u64>, // auto-refresh while visible
+}
+impl Page {
+    pub(crate) fn cards(&self) -> &[Card] {
+        self.clips.as_deref().unwrap_or_default()
+    }
+    pub(crate) fn has_projection(&self) -> bool {
+        self.poster.is_some()
+            || self.clips.is_some()
+            || self.link.is_some()
+            || !self.issues.is_empty()
+            || !self.folders.nodes.is_empty()
+            || !self.folders.videos.is_empty()
+            || !self.calendar.is_empty()
+            || !self.activity.is_empty()
+            || !self.messages.is_empty()
+            || !self.posts.is_empty()
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Section(String),
     Text(String),
     Buttons(Vec<Button>), // horizontal chips, wraps
-    Grid(Vec<Card>), // responsive 16:9 covers + badge overlaid bottom right, title & meta below
     Row {
         title: String,
         meta: String,
@@ -115,7 +151,6 @@ pub enum Block {
         action: Action,
         buttons: Vec<Button>,
     },
-    Hero(Card), // large 16:9 image, play icon for Action::Play/Live
     Empty(String),
 }
 #[derive(Clone, Debug, PartialEq)]

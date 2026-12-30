@@ -210,7 +210,7 @@ fn visible_posts_and_reposts_follow_the_catalog_blocklist() {
         page.extra["dynamics"],
         json!([{"id":"1"},{"id":"3","orig":{"id":"5","authorMid":"5"}}])
     );
-    page.blocks.push(Block::Text("转发自 无关内容".into()));
+    page.extra["unrelated"] = json!("转发自 无关内容");
     let visible: Vec<_> = crate::social_ui::posts(&page, "dynamics")
         .into_iter()
         .map(|(v, show_quote)| (s(&v["id"]), show_quote))

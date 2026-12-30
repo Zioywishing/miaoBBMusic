@@ -4,7 +4,7 @@
 use crate::catalog::FeedPlan;
 #[cfg(test)]
 use crate::catalog::feed_input;
-use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::model::{Action, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde_json::{Value, json};
@@ -1065,7 +1065,7 @@ fn ranking_summary(
             let (choices, name) = picker.choices(list);
             let span = weekly_span(&name);
             weekly_picker(ui, &choices, &summary(&span, count), x, y, w)
-        } else if ui.loading || page.blocks.is_empty() {
+        } else if ui.loading || !page.has_projection() {
             weekly_picker_skeleton(ui, x, y, w)
         } else {
             let mut label = Label::new(
@@ -1109,17 +1109,7 @@ impl<'a> GridState<'a> {
         if w <= 0. {
             return 0.;
         }
-        let count: usize = page
-            .blocks
-            .iter()
-            .map(|b| {
-                if let Block::Grid(cards) = b {
-                    cards.len()
-                } else {
-                    0
-                }
-            })
-            .sum();
+        let count = page.cards().len();
         self.0 = Some((style, count));
         if style.ranked {
             let boards = style.plan.buttons(ui.route.name);
@@ -1148,23 +1138,9 @@ impl<'a> GridState<'a> {
         let mut used = 0.;
         let layout = Grid::new(ui.route.name, ui.w, w);
         let gap = style.gap;
-        // Pagination can append another block. Keep the same grid row and rank
-        // sequence across page boundaries without copying the cards or images.
-        let cards = page
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                Block::Grid(cards) => Some(cards.as_slice()),
-                _ => None,
-            })
-            .flatten();
-
+        let cards = page.cards().iter();
         crate::tabs::route_body(ui, key, |ui| {
-            for block in &page.blocks {
-                if let Block::Row { .. } = block {
-                    used += ui.block(block, x, y + used, w);
-                }
-            }
+            used += ui.issues(page, x, y + used, w);
             if style.content != Contents::Grid {
                 if style.content == Contents::Pending {
                     used += draw_placeholders(ui, x, y + used, layout, 8, ranked) + gap;

@@ -215,7 +215,7 @@ pub(crate) fn apply_cloud_resume(
     page: &mut crate::model::Page,
     result: &CloudResumeResolved,
 ) -> bool {
-    use crate::model::{Action, Block};
+    use crate::model::Action;
     let extra = &mut page.extra;
     if extra["videoId"] != result.video_id
         || extra["partId"] != result.initial_part
@@ -242,30 +242,13 @@ pub(crate) fn apply_cloud_resume(
             extra[key] = Value::Null;
         }
     }
-    for block in &mut page.blocks {
-        match block {
-            Block::Hero(card) => {
-                if let Action::Play {
-                    part_id, start_ms, ..
-                } = &mut card.action
-                {
-                    part_id.clone_from(&result.part_id);
-                    *start_ms = result.start_ms;
-                }
-            }
-            Block::Buttons(buttons) => {
-                for button in buttons {
-                    if let Action::Replace(r) = &button.action
-                        && r.name == "detail"
-                        && !r.params["partId"].is_null()
-                        && r.params["startMs"] == 0
-                    {
-                        button.active = r.params["partId"] == result.part_id;
-                    }
-                }
-            }
-            _ => {}
-        }
+    // Chapter and part selectors derive from the updated media identity.
+    if let Some(Action::Play {
+        part_id, start_ms, ..
+    }) = page.poster.as_mut().map(|card| &mut card.action)
+    {
+        part_id.clone_from(&result.part_id);
+        *start_ms = result.start_ms;
     }
     true
 }

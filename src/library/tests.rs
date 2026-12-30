@@ -29,13 +29,31 @@ async fn view(host: &Host, name: &'static str, params: Value) -> Page {
     load(host, &Route::new(name, params)).await.unwrap()
 }
 
-fn buttons(p: &Page) -> impl Iterator<Item = &Button> {
-    p.blocks.iter().flat_map(|b| match b {
-        Block::Row { buttons, .. } | Block::Buttons(buttons) => buttons.as_slice(),
-        _ => &[],
-    })
+pub(crate) fn local_inventory(vm: &Program, params: &Value, data: Value) -> Page {
+    favorites::present(vm, params, &json!({"kind":"local"}), data).unwrap()
 }
-
+pub(crate) fn cloud_inventory(vm: &Program, params: &Value, data: Value) -> Page {
+    let mut p = favorites::header(params);
+    favorites::cloud_folders(vm, params, &mut p, data).unwrap();
+    p
+}
+fn buttons(p: &Page) -> impl Iterator<Item = &Button> {
+    p.folders
+        .create
+        .iter()
+        .chain(p.folders.menu.iter().filter_map(|slot| match slot {
+            MenuSlot::Bound(b) => Some(b),
+            _ => None,
+        }))
+        .chain(
+            p.folders
+                .nodes
+                .iter()
+                .chain(&p.folders.videos)
+                .flat_map(|hit| &hit.buttons),
+        )
+        .chain(activity_rows(p).flat_map(|(_, hit)| hit.remove.iter()))
+}
 fn button<'a>(p: &'a Page, label: &str) -> &'a Action {
     &buttons(p)
         .find(|b| b.label == label)
@@ -44,13 +62,27 @@ fn button<'a>(p: &'a Page, label: &str) -> &'a Action {
 }
 
 fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
-    p.blocks.iter().filter_map(|block| match block {
-        Block::Row { title, action, .. } => Some((title.as_str(), action)),
-        _ => None,
-    })
+    p.folders
+        .nodes
+        .iter()
+        .chain(&p.folders.videos)
+        .map(|hit| (hit.title.as_str(), &hit.open))
+        .chain(activity_rows(p).map(|(item, hit)| (s(&item["title"]), &hit.open)))
+}
+fn shelf_menu(page: &Page, route: Route, name: &str) -> Action {
+    crate::library_ui::tests::mounted_shelf(page, route)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Menu(buttons) => buttons
+                .into_iter()
+                .find(|b| b.label == name)
+                .map(|b| b.action),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing menu: {name}"))
 }
 
-use crate::library_ui::tests::mounted_downloads;
+use crate::library_ui::tests::{mounted_downloads, mounted_shelf};
 use crate::settings_ui::tests::{command, mounted_actions};
 fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
     mounted_actions(page, Route::new("settings", json!({"section":section})))
@@ -102,7 +134,7 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     }
     let waiting = view(&host, "login", Value::Null).await;
     assert_eq!(waiting.refresh_ms, Some(2000));
-    assert!(waiting.blocks.is_empty());
+    assert!(waiting.failure.is_none() && waiting.issues.is_empty() && waiting.cards().is_empty());
     let image = waiting.account.qr.as_ref().unwrap();
     assert!(!format!("{waiting:?}").contains(image));
     assert!(image.starts_with("http://127.0.0.1:"));
@@ -124,7 +156,12 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     assert_eq!(expired.extra["auth"]["status"], "expired");
     execute(&host, &login_hit(&expired, "auth.startQrLogin")).await;
     assert!(
-        matches!(button(&view(&other,"later",Value::Null).await,"扫码登录"), Action::Go(r) if r.name == "login")
+        crate::library_ui::tests::mounted_shelf(
+            &view(&other, "later", Value::Null).await,
+            Route::root("later")
+        )
+        .iter()
+        .any(|a| matches!(a,Action::Go(r) if r.name=="login"))
     );
     account::set_deadlines(&host, false).await;
     let account = view(&host, "login", Value::Null).await;
@@ -270,7 +307,15 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
     );
     assert!(rows(&cloud).any(|(_,a)| matches!(a,Action::Go(r) if r.params["videoId"]=="ep216794" && r.params["startMs"]==420000)));
     assert!(rows(&cloud).any(|(_,a)| matches!(a,Action::Go(r) if r.params["videoId"]=="BV1FIXTURE002" && r.params["startMs"]==0)));
-    execute(&host, button(&cloud, "暂停云端记录")).await;
+    execute(
+        &host,
+        &shelf_menu(
+            &cloud,
+            Route::new("history", json!({"tab":"cloud"})),
+            "暂停记录云端历史",
+        ),
+    )
+    .await;
     assert_eq!(
         call(&host, "history.cloudShadowGet", json!({}))
             .await
@@ -287,7 +332,11 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
     let later = view(&host, "later", json!({"pending":true})).await;
     assert_eq!(rows(&later).count(), 1);
     assert!(matches!(rows(&later).next().unwrap().1,Action::Go(r) if r.params["startMs"]==90000));
-    let Action::Confirm(_, clear) = button(&later, "清空列表") else {
+    let Action::Confirm(_, clear) = &shelf_menu(
+        &later,
+        Route::new("later", json!({"pending":true})),
+        "清空列表",
+    ) else {
         panic!()
     };
     execute(&host, clear).await;
@@ -298,7 +347,16 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
 async fn message_links_preserve_root_and_full_width_dynamic_id() {
     let (_dir, host) = fixture().await;
     let p = view(&host, "messages", Value::Null).await;
-    let Action::Go(reply_route) = button(&p, "回复") else {
+    let control = |icon: &str| {
+        p.messages
+            .iter()
+            .zip(list(&p.extra["items"]))
+            .flat_map(|(binding, item)| binding.controls(item))
+            .find(|(_, id, _, _)| *id == icon)
+            .unwrap()
+            .3
+    };
+    let Action::Go(reply_route) = control("reply") else {
         panic!("expected direct navigation on reply button")
     };
     assert_eq!(reply_route.name, "detail");
@@ -309,11 +367,16 @@ async fn message_links_preserve_root_and_full_width_dynamic_id() {
     assert_eq!(reply_route.params["focusRootRpid"], 900002);
     assert_eq!(reply_route.params["focusRpid"], 900003);
     assert_eq!(reply_route.params["autoReply"], true);
-    execute(&host, button(&p, "点赞")).await;
+    execute(&host, &control("like")).await;
     let likes = view(&host, "messages", json!({"tab":"like"})).await;
-    assert!(rows(&likes).any(|(_,a)|matches!(a,Action::Go(r) if r.name=="dynamic" && r.params["dynamicId"]=="9876543210123456789")));
+    assert!(likes.messages.iter().zip(list(&likes.extra["items"])).any(|(binding,item)|matches!(binding.cover(item),Action::Go(r) if r.name=="dynamic" && r.params["dynamicId"]=="9876543210123456789")));
     for tab in ["at", "system"] {
-        assert!(rows(&view(&host, "messages", json!({"tab":tab})).await).count() > 0);
+        assert!(
+            !view(&host, "messages", json!({"tab":tab}))
+                .await
+                .messages
+                .is_empty()
+        );
     }
 }
 
@@ -366,7 +429,7 @@ async fn settings_and_quota_write_through_native_host() {
     );
     for tab in ["content", "blocklist", "storage", "diagnostics"] {
         let loaded = view(&host, "settings", json!({"tab":tab})).await;
-        assert!(loaded.blocks.is_empty());
+        assert!(loaded.failure.is_none() && loaded.issues.is_empty() && loaded.cards().is_empty());
         let hits = mounted_actions(&loaded, Route::new("settings", json!({"tab":tab})));
         if tab == "storage" {
             assert_eq!(hits.len(), 1);
@@ -383,13 +446,40 @@ async fn settings_and_quota_write_through_native_host() {
         }
     }
     for tab in ["pgc", "timeline"] {
+        let page = view(&host, "favorites", json!({"tab":tab})).await;
+        assert!(page.failure.is_none() && page.issues.is_empty() && page.cards().is_empty());
+        let hits = mounted_shelf(&page, Route::new("favorites", json!({"tab":tab})));
+        assert!(hits.len() > 2, "{tab} missing controls");
         assert!(
-            view(&host, "favorites", json!({"tab":tab}))
-                .await
-                .blocks
-                .len()
-                > 2
+            hits.iter()
+                .any(|a| matches!(a,Action::Go(r) if r.name=="detail"))
         );
+        if tab == "pgc" {
+            let menu = hits
+                .iter()
+                .find_map(|a| match a {
+                    Action::Menu(m)
+                        if m.iter().any(|b| {
+                            matches!(b.action, Action::Run("pgc.followStatusUpdate", _))
+                        }) =>
+                    {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .expect("mounted season choices");
+            let item = &page.extra["items"][0];
+            assert_eq!(menu.len(), 4);
+            for (i, b) in menu.iter().take(3).enumerate() {
+                assert!(
+                    matches!(&b.action,Action::Run("pgc.followStatusUpdate",v) if v["seasonId"]==item["seasonId"]&&v["status"]==i+1)
+                );
+                assert_eq!(b.active, item["followStatus"] == i + 1);
+            }
+            assert!(
+                matches!(&menu[3].action,Action::Confirm(prompt,a) if prompt.contains(s(&item["title"])) && matches!(&**a,Action::Run("pgc.follow",v) if v["follow"]==false&&v["seasonId"]==item["seasonId"]))
+            );
+        }
     }
 }
 
@@ -398,7 +488,7 @@ async fn mbx_routes_do_not_use_the_retired_registry() {
     let (_dir, host) = fixture().await;
     for route in ["plugin", "plugins"] {
         let screen = view(&host, route, json!({})).await;
-        assert!(screen.blocks.is_empty());
+        assert!(screen.failure.is_none() && screen.issues.is_empty() && screen.cards().is_empty());
     }
 }
 
@@ -410,7 +500,7 @@ async fn default_cloud_selection_can_import_without_invalid_items() {
     let folder_id = &cloud.extra["folderId"];
     assert_eq!(*folder_id, cloud.extra["folders"][0]["id"]);
     assert_eq!(list(&cloud.extra["items"]).len(), 15);
-    assert!(matches!(button(&cloud, "导入本地"), Action::Menu(_)));
+    assert!(matches!(button(&cloud, "导入到本地"), Action::Menu(_)));
     run(
         &host,
         "cloudFavorites.importLocal",
@@ -679,7 +769,9 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
     .await
     .unwrap();
     assert_eq!(completed.refresh_ms, None);
-    assert!(completed.blocks.is_empty());
+    assert!(
+        completed.failure.is_none() && completed.issues.is_empty() && completed.cards().is_empty()
+    );
     let hits = mounted_downloads(&completed);
     assert!(hits.iter().any(|action|matches!(action,Action::Play{video_id,part_id,..} if video_id=="BV1FIXTURE002" && part_id=="1002")));
     let Action::Confirm(prompt, remove) = &command(&hits, "downloads.remove").unwrap() else {
@@ -694,14 +786,18 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
 async fn timeline_opens_the_season_when_an_episode_is_delayed() {
     let (_dir, host) = fixture().await;
     let timeline = view(&host, "favorites", json!({"tab":"timeline"})).await;
-    assert!(
-        rows(&timeline)
-            .any(|(_, open)| matches!(open,Action::Go(r) if r.params["videoId"]=="ss45002"))
+    let actions = mounted_shelf(
+        &timeline,
+        Route::new("favorites", json!({"tab":"timeline"})),
     );
-    assert!(
-        rows(&timeline)
-            .any(|(_, open)| matches!(open,Action::Go(r) if r.params["videoId"]=="ep374625"))
-    );
+    for video in ["ss45002", "ep374625"] {
+        assert!(
+            actions
+                .iter()
+                .any(|open| matches!(open,Action::Go(r) if r.params["videoId"]==video)),
+            "missing {video}"
+        );
+    }
     assert_eq!(list(&timeline.extra["days"]).len(), 13);
 }
 
@@ -711,14 +807,13 @@ async fn cloud_default_folder_can_change_intro_and_privacy_only() {
     let p = view(&host, "favorites", json!({"tab":"cloud"})).await;
     let default = &p.extra["folders"][0];
     assert_eq!(default["isDefault"], true);
-    let actions = p
-        .blocks
+    let actions = &p
+        .folders
+        .nodes
         .iter()
-        .find_map(|block| match block {
-            Block::Row { title, buttons, .. } if title == s(&default["title"]) => Some(buttons),
-            _ => None,
-        })
-        .unwrap();
+        .find(|entry| entry.title == s(&default["title"]))
+        .unwrap()
+        .buttons;
     assert!(
         !actions
             .iter()
@@ -827,4 +922,39 @@ fn cursor_projection_preserves_native_types_and_skips_private_fields() {
         controller::params(&route),
         json!({"folderId":"18446744073709551615"})
     );
+}
+
+#[tokio::test]
+async fn missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries() {
+    let (_dir, host) = fixture().await;
+    for requested in [1, u64::MAX] {
+        let params = json!({"tab":"cloud","folderId":requested});
+        let page = view(&host, "favorites", params.clone()).await;
+        let actual = number(&page.extra["folderId"]);
+        assert_eq!(actual, number(&page.extra["folders"][0]["id"]));
+        assert_ne!(actual, requested);
+        assert_eq!(page.folders.videos.len(), list(&page.extra["items"]).len());
+        assert!(page.failure.is_none() && page.issues.is_empty() && page.cards().is_empty());
+        let Action::Go(transfer) = button(&page, "整理") else {
+            panic!()
+        };
+        assert_eq!(transfer.params["srcFolderId"], actual);
+        let Action::Confirm(_, remove) = button(&page, "移除") else {
+            panic!()
+        };
+        assert!(
+            matches!(&**remove,Action::Run("cloudFavorites.deal",v) if v["delFolderIds"]==json!([actual]))
+        );
+        let hits = mounted_shelf(&page, Route::new("favorites", params));
+        let orders: Vec<_> = hits
+            .iter()
+            .filter_map(|a| match a {
+                Action::Replace(route) if route.params["order"].is_string() => Some(&route.params),
+                _ => None,
+            })
+            .collect();
+        assert!(!orders.is_empty());
+        assert!(orders.iter().all(|target| target["folderId"] == actual));
+        assert!(hits.iter().any(|a|matches!(a,Action::Input{submit,..} if matches!(&**submit,Action::Replace(route) if route.params["folderId"]==actual && route.params["keyword"]=="$input"))));
+    }
 }

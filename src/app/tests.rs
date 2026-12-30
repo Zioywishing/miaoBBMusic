@@ -175,17 +175,7 @@ fn real_shell_pagination_search_ime_back_and_density() {
     let mut b = Bench::new();
     b.resize(1280., 800., 1.);
     b.settled();
-    let keys = b
-        .app
-        .screen
-        .page
-        .blocks
-        .iter()
-        .filter_map(|blk| match blk {
-            Block::Grid(c) => Some(c.len()),
-            _ => None,
-        })
-        .sum::<usize>();
+    let keys = b.app.screen.page.cards().len();
     assert_eq!(keys, 12, "tall view must auto-fill");
     assert!(matches!(
         b.app.scene.action_at(&mut b.engine, 158., 124.).unwrap(),
@@ -955,14 +945,10 @@ fn library_window_preserves_extent_and_reanchors_after_list_shrinks() {
     let mut items = vec![];
     for i in 0..120 {
         let id = format!("BV{i:010}");
-        items.push(json!({"bvid":id,"videoId":id,"authorName":"作者","durationMs":85000}));
-        page.blocks.push(Block::Row {
-            title: format!("第 {i} 个视频 {}", "有长有短的标题".repeat(i % 5)),
-            meta: String::new(),
-            image: String::new(),
-            action: Action::Go(Route::new("detail", json!({"videoId":id}))),
-            buttons: vec![],
-        });
+        items.push(
+            json!({"bvid":id,"videoId":id,"authorName":"作者","durationMs":85000,
+            "title":format!("第 {i} 个视频 {}", "有长有短的标题".repeat(i % 5))}),
+        );
     }
     page.extra = json!({"items":items});
     let mounted = |app: &App| {
@@ -999,7 +985,6 @@ fn library_window_preserves_extent_and_reanchors_after_list_shrinks() {
     assert!((b.app.scene.lanes["page"].state.max_offset()[1] - max_y).abs() < 0.01);
     let last = mounted(&b.app);
     assert!(last.contains(&119) && !last.contains(&0) && last.len() < 40);
-    b.app.screen.edit().blocks.truncate(3);
     b.app.screen.edit().extra["items"]
         .as_array_mut()
         .unwrap()
@@ -1274,8 +1259,7 @@ fn poster_can_return_before_autoplay_and_missing_destination_falls_back() {
                 .next_back()
                 .unwrap()
                 .edit()
-                .blocks
-                .clear();
+                .clips = None;
         }
         assert!(b.app.back(&mut b.engine));
         assert!(matches!(
@@ -1808,17 +1792,13 @@ fn watch_tabs_share_collapse_and_keep_the_long_list_behind_a_short_one() {
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1test"})));
     assert!(b.app.page_event("select", false));
     b.app.screen.stale = false;
-    b.app
-        .screen
-        .edit()
-        .blocks
-        .push(Block::Hero(crate::model::Card {
-            title: "测试视频".into(),
-            meta: String::new(),
-            cover: String::new(),
-            badge: String::new(),
-            action: Action::None,
-        }));
+    b.app.screen.edit().poster = Some(crate::model::Card {
+        title: "测试视频".into(),
+        meta: String::new(),
+        cover: String::new(),
+        badge: String::new(),
+        action: Action::None,
+    });
     let items = (1..60)
         .map(|id| json!({"memberName":"作者","rpid":id,"message":"一条长评论".repeat(10),"replyCount":3}))
         .collect::<Vec<_>>();
@@ -1999,17 +1979,13 @@ fn comment_editor_bench() -> Bench {
     b.app.cancel_requests();
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BVtest"})));
     b.app.screen.stale = false;
-    b.app
-        .screen
-        .edit()
-        .blocks
-        .push(Block::Hero(crate::model::Card {
-            title: "长列表测试".into(),
-            meta: String::new(),
-            cover: String::new(),
-            badge: String::new(),
-            action: Action::None,
-        }));
+    b.app.screen.edit().poster = Some(crate::model::Card {
+        title: "长列表测试".into(),
+        meta: String::new(),
+        cover: String::new(),
+        badge: String::new(),
+        action: Action::None,
+    });
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BVtest","aid":42},"comments":{"items":[],"isEnd":true},"supplemented":true});
     b
 }
@@ -2214,17 +2190,13 @@ fn watch_autofills_short_pages_with_mixed_cursors_and_threads_until_end() {
     let aid = 456_789_012_345_u64;
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1FIXTURE001"})));
     b.app.screen.stale = false;
-    b.app
-        .screen
-        .edit()
-        .blocks
-        .push(Block::Hero(crate::model::Card {
-            title: "测试连续分页".into(),
-            meta: String::new(),
-            cover: String::new(),
-            badge: String::new(),
-            action: Action::None,
-        }));
+    b.app.screen.edit().poster = Some(crate::model::Card {
+        title: "测试连续分页".into(),
+        meta: String::new(),
+        cover: String::new(),
+        badge: String::new(),
+        action: Action::None,
+    });
     b.app.screen.edit().extra = json!({"detail":{"bvid":"BV1FIXTURE001","aid":aid,"parts":[{"id":"1"}]},
         "comments":{"items":[{"rpid":980001,"message":"第一条"}],"isEnd":false,"total":4,"oidStr":aid.to_string(),"replyType":1,"next":0,"nextOffset":"cursor-b"},"supplemented":true});
     b.app.offsets = Some(Default::default());
@@ -2963,35 +2935,7 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
     b.app.screen.stale = false;
     {
         let page = b.app.screen.edit();
-        page.blocks = vec![
-            Block::Buttons(vec![
-                Button::new(
-                    "全部",
-                    Action::Replace(Route::new("later", json!({"filter":"all"}))),
-                )
-                .active(true),
-                Button::new(
-                    "未看",
-                    Action::Replace(Route::new("later", json!({"filter":"unwatched"}))),
-                ),
-            ]),
-            Block::Row {
-                title: "已看视频".into(),
-                meta: String::new(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-            Block::Row {
-                title: "未看视频".into(),
-                meta: String::new(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-        ];
-        page.extra =
-            json!({"items":[{"bvid":"BV1","watched":true},{"bvid":"BV2","watched":false}]});
+        page.extra = json!({"items":[{"bvid":"BV1","title":"已看视频","watched":true},{"bvid":"BV2","title":"未看视频","watched":false}]});
     }
     let generation = b.app.generation;
     b.app.navigate(
@@ -3004,16 +2948,8 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
         "local later filter must not fetch"
     );
     assert!(!b.app.fetching);
-    let rows: Vec<_> = b
-        .app
-        .screen
-        .page
-        .blocks
-        .iter()
-        .filter_map(|blk| match blk {
-            Block::Row { title, .. } => Some(title.as_str()),
-            _ => None,
-        })
+    let rows: Vec<_> = crate::library::activity_rows(&b.app.screen.page)
+        .map(|(item, _)| s(&item["title"]))
         .collect();
     assert_eq!(rows, vec!["未看视频"]);
     b.app.navigate(
@@ -3022,55 +2958,14 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
         true,
     );
     assert_eq!(b.app.generation, generation);
-    assert_eq!(
-        b.app
-            .screen
-            .page
-            .blocks
-            .iter()
-            .filter(|blk| matches!(blk, Block::Row { .. }))
-            .count(),
-        2
-    );
+    assert_eq!(crate::library::activity_rows(&b.app.screen.page).count(), 2);
 
     // 2. Pure local-filter `downloads`: zero network fetch across completed/active/all.
     b.app.screen = Screen::new(Route::root("downloads"));
     b.app.screen.stale = false;
     {
         let page = b.app.screen.edit();
-        page.blocks = vec![
-            Block::Buttons(vec![
-                Button::new(
-                    "全部",
-                    Action::Replace(Route::new("downloads", json!({"tab":"all"}))),
-                )
-                .active(true),
-                Button::new(
-                    "进行中",
-                    Action::Replace(Route::new("downloads", json!({"tab":"active"}))),
-                ),
-                Button::new(
-                    "已完成",
-                    Action::Replace(Route::new("downloads", json!({"tab":"completed"}))),
-                ),
-            ]),
-            Block::Row {
-                title: "下载中".into(),
-                meta: String::new(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-            Block::Row {
-                title: "已完成".into(),
-                meta: String::new(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-        ];
-        page.extra =
-            json!({"items":[{"id":"1","status":"downloading"},{"id":"2","status":"completed"}]});
+        page.extra = json!({"items":[{"id":"1","title":"下载中","status":"downloading"},{"id":"2","title":"已完成","status":"completed"}]});
     }
     let generation = b.app.generation;
     b.app.navigate(
@@ -3139,29 +3034,6 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
     b.app.screen.stale = false;
     {
         let page = b.app.screen.edit();
-        page.blocks = vec![
-            Block::Buttons(vec![
-                Button::new(
-                    "本地",
-                    Action::Replace(Route::new("history", json!({"tab":"local"}))),
-                )
-                .active(true),
-            ]),
-            Block::Row {
-                title: "交响乐现场".into(),
-                meta: "作者甲".into(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-            Block::Row {
-                title: "编程教程".into(),
-                meta: "作者乙".into(),
-                image: String::new(),
-                action: Action::None,
-                buttons: vec![],
-            },
-        ];
         page.extra = json!({"items":[
             {"title":"交响乐现场","authorName":"作者甲"},
             {"title":"编程教程","authorName":"作者乙"}
@@ -3178,16 +3050,7 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
         "local history keyword filter must not fetch"
     );
     assert!(!b.app.fetching);
-    assert_eq!(
-        b.app
-            .screen
-            .page
-            .blocks
-            .iter()
-            .filter(|blk| matches!(blk, Block::Row { .. }))
-            .count(),
-        1
-    );
+    assert_eq!(crate::library::activity_rows(&b.app.screen.page).count(), 1);
 
     // 4. `space` in-page tab switch preserves `profile` on cache miss and hits
     //    TabCache on return with zero network fetch; `go.space` relations drawer
@@ -3622,21 +3485,19 @@ fn inline_video_bench() -> Bench {
     b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1INLINE"})));
     assert!(b.app.page_event("select", false));
     b.app.screen.stale = false;
-    std::rc::Rc::make_mut(&mut b.app.screen.page)
-        .blocks
-        .push(Block::Hero(crate::model::Card {
+    std::rc::Rc::make_mut(&mut b.app.screen.page).poster = Some(crate::model::Card {
+        title: "Inline".into(),
+        meta: String::new(),
+        cover: String::new(),
+        badge: String::new(),
+        action: Action::Play {
+            video_id: "BV1INLINE".into(),
+            part_id: "1003".into(),
             title: "Inline".into(),
-            meta: String::new(),
             cover: String::new(),
-            badge: String::new(),
-            action: Action::Play {
-                video_id: "BV1INLINE".into(),
-                part_id: "1003".into(),
-                title: "Inline".into(),
-                cover: String::new(),
-                start_ms: 0,
-            },
-        }));
+            start_ms: 0,
+        },
+    });
     b.app.media.current = Some(Action::Play {
         video_id: "BV1INLINE".into(),
         part_id: "1003".into(),
@@ -4331,17 +4192,13 @@ fn episode_auto_reveal_in_a_long_queue_yields_to_manual_scrolling() {
         json!({"videoId":"BV1test","watchSide":"queue"}),
     ));
     b.app.screen.stale = false;
-    b.app
-        .screen
-        .edit()
-        .blocks
-        .push(Block::Hero(crate::model::Card {
-            title: "分P选集".into(),
-            meta: String::new(),
-            cover: String::new(),
-            badge: String::new(),
-            action: Action::None,
-        }));
+    b.app.screen.edit().poster = Some(crate::model::Card {
+        title: "分P选集".into(),
+        meta: String::new(),
+        cover: String::new(),
+        badge: String::new(),
+        action: Action::None,
+    });
     let parts = (1..=92)
         .map(|i| json!({"id":i.to_string(),"title":format!("第{i}集")}))
         .collect::<Vec<_>>();
@@ -4589,16 +4446,12 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
 
     let like_action = b
         .app
-        .screen
-        .page
-        .blocks
+        .scene
+        .order
         .iter()
-        .find_map(|block| match block {
-            Block::Row { buttons, .. } => buttons.iter().find_map(|btn| {
-                matches!(&btn.action, Action::Run("comments.like", _)).then(|| btn.action.clone())
-            }),
-            _ => None,
-        })
+        .filter_map(|node| b.app.scene.actions.get(node))
+        .find(|a| matches!(a, Action::Run("comments.like", _)))
+        .cloned()
         .expect("messages page must expose comments.like button");
 
     // Dispatch optimistic like: UI flips to liked immediately before the host completes.
@@ -4710,17 +4563,12 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
 
     let reply_action = b
         .app
-        .screen
-        .page
-        .blocks
+        .scene
+        .order
         .iter()
-        .find_map(|block| match block {
-            Block::Row { buttons, .. } => buttons
-                .iter()
-                .find(|btn| btn.label == "回复")
-                .map(|btn| btn.action.clone()),
-            _ => None,
-        })
+        .filter_map(|node| b.app.scene.actions.get(node))
+        .find(|a| matches!(a,Action::Go(r) if r.params["autoReply"]==true))
+        .cloned()
         .expect("messages reply row must expose 回复 button");
     assert!(
         matches!(&reply_action, Action::Go(r) if r.name == "detail" && r.params["autoReply"] == true)
@@ -4804,16 +4652,21 @@ fn local_patch_removes_watch_later_without_full_reload() {
     let gen_before = b.app.generation;
     let remove = b
         .app
-        .screen
-        .page
-        .blocks
+        .scene
+        .order
         .iter()
-        .find_map(|block| match block {
-            Block::Row { buttons, .. } => buttons.iter().find_map(|btn| {
-                matches!(&btn.action, Action::Run("watchLater.remove", _))
-                    .then(|| btn.action.clone())
-            }),
-            _ => None,
+        .filter_map(|n| b.app.scene.actions.get(n))
+        .find_map(|a| {
+            let Action::Menu(menu) = a else { return None };
+            menu.iter().find_map(|b| match &b.action {
+                act @ Action::Run("watchLater.remove", _) => Some(act.clone()),
+                Action::Confirm(_, inner)
+                    if matches!(inner.as_ref(), Action::Run("watchLater.remove", _)) =>
+                {
+                    Some(inner.as_ref().clone())
+                }
+                _ => None,
+            })
         })
         .expect("later page must expose watchLater.remove");
 
@@ -5125,7 +4978,7 @@ fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
     let show = |b: &mut Bench, auth: Value, qr: bool| {
         let page = b.app.screen.edit();
         page.extra = json!({"auth":auth});
-        page.blocks.clear();
+        page.failure = None;
         if qr {
             page.account.qr = Some("http://127.0.0.1/qr".into());
         }
@@ -5400,4 +5253,123 @@ fn group_switches_update_the_mounted_page_without_reloading_or_editing_its_addre
         });
         assert_eq!(save, expected);
     }
+}
+
+#[test]
+fn later_hidden_rows_remain_aligned_after_removal_and_return_to_all() {
+    let mut b = Bench::new();
+    b.resize(800., 1000., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.screen = Screen::new(Route::root("later"));
+    b.app.screen.stale = false;
+    b.app.screen.edit().extra = json!({"items":[
+        {"videoId":"BV1HIDDEN","title":"已看","watched":true},
+        {"videoId":"BV1DELETE","title":"删除","watched":false},
+        {"videoId":"BV1RETAIN","title":"保留","watched":false}]});
+    let generation = b.app.generation;
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("later", json!({"pending":true})),
+        true,
+    );
+    let visible = |app: &App| {
+        crate::library::activity_rows(&app.screen.page)
+            .map(|(item, hit)| {
+                let Action::Go(r) = &hit.open else { panic!() };
+                let Action::Run("watchLater.remove", target) = &hit.remove[0].action else {
+                    panic!()
+                };
+                assert_eq!(r.params["videoId"], item["videoId"]);
+                assert_eq!(target["videoId"], item["videoId"]);
+                s(&item["videoId"]).to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible(&b.app), ["BV1DELETE", "BV1RETAIN"]);
+    assert!(super::navigation::patch_later_remove(
+        b.app.screen.edit(),
+        &json!({"videoId":"BV1DELETE"})
+    ));
+    assert_eq!(visible(&b.app), ["BV1RETAIN"]);
+    b.app.navigate(&mut b.engine, Route::root("later"), true);
+    assert_eq!(visible(&b.app), ["BV1HIDDEN", "BV1RETAIN"]);
+    assert_eq!(b.app.generation, generation);
+    assert!(!b.app.fetching);
+}
+
+#[test]
+fn drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.);
+    b.settled();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("settings.update", json!({"enablePlayQueue":true})),
+    );
+    b.settled();
+    assert_eq!(b.app.queue.extra()["enabled"], true);
+    let part = |id: &str| Action::Play {
+        video_id: "BV1FIXTURE002".into(),
+        part_id: id.into(),
+        title: "Fixture".into(),
+        cover: String::new(),
+        start_ms: 0,
+    };
+    let first = part("9007199254740993");
+    b.app.queue.begin(&first);
+    b.app.media.current = Some(first);
+    b.app.present_modal(Modal::Drawer("queue".into()), false);
+    b.app.invalidate();
+    b.draw();
+    let binding = |app: &App, method: &str| {
+        app.scene
+            .actions
+            .values()
+            .find_map(|a| match a {
+                Action::Run(k, p) if *k == method => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {method}"))
+    };
+    let row = binding(&b.app, "queue.play");
+    assert_eq!(row["index"], 0);
+    assert_eq!(row["videoId"], "BV1FIXTURE002");
+    assert_eq!(row["partId"], "9007199254740993");
+    assert_eq!(row, binding(&b.app, "queue.remove"));
+    b.app.close_modal(false);
+    b.app.present_modal(Modal::Drawer("loop".into()), false);
+    b.app.invalidate();
+    b.draw();
+    for (key, ms) in [("queue.loopA", 1500), ("queue.loopB", 4200)] {
+        let arg = binding(&b.app, key);
+        b.app.queue.handle(key, arg, ms).unwrap();
+    }
+    b.app.invalidate();
+    b.draw();
+    let save = b
+        .app
+        .scene
+        .actions
+        .values()
+        .find_map(|a| match a {
+            Action::Input { submit, .. } => match submit.as_ref() {
+                Action::Run("queue.bookmarkSave", p) => Some(p.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("bookmark save action");
+    b.app.queue.begin(&part("1001"));
+    b.app
+        .queue
+        .handle("queue.loopRange", json!({"startMs":1600,"endMs":5100}), 0)
+        .unwrap();
+    let error = b
+        .app
+        .queue
+        .handle("queue.bookmarkSave", save, 0)
+        .unwrap_err();
+    assert!(error.contains("已切换"), "{error}");
 }

@@ -2,6 +2,13 @@ import { mailbox } from '../../stores/inbox';
 import { uint, text, type Fields } from '../../utils/scalars';
 // IDs, timestamps and counts arrive as decimal strings. Cursors and media
 // metadata stay in the native result and are referenced by field or index.
+export function seasonFilters(p: Fields) {
+  return {
+    followType: String(uint(p.followType) || 1n),
+    followStatus: String(uint(p.followStatus)),
+    timelineType: String(uint(p.timelineType) || 1n),
+  };
+}
 export function query(p: Fields) {
   return text(p.keyword) || text(p.query);
 }
@@ -49,9 +56,7 @@ export function request(name: string, p: Fields, status: unknown) {
     keyword: query(p),
     business: typeof p.business === 'string' ? p.business : 'all',
     page: String(uint(p.page) || 1n),
-    followType: String(uint(p.followType) || 1n),
-    followStatus: String(uint(p.followStatus)),
-    timelineType: String(uint(p.timelineType) || 1n),
+    ...seasonFilters(p),
     order: typeof p.order === 'string' ? p.order : 'mtime',
     recentLimit: 12,
     inbox: kind === 'messages' ? mailbox(p.tab) : undefined,
@@ -147,6 +152,19 @@ export function daySelection(days: readonly Fields[], date: unknown) {
   };
 }
 
+export function scheduleEntry(i: Fields) {
+  const published = i.published === true && i.delayed !== true;
+  const index = text(i.pubIndex);
+  const state =
+    i.delayed === true
+      ? text(i.delayReason) || '本周停更'
+      : published
+        ? index
+          ? '更新至 ' + index
+          : '已更新'
+        : [index, '待开播'].filter(Boolean).join(' · ');
+  return { ...episode(i), published, state };
+}
 export function episode(i: Fields) {
   const ep = uint(i.epId),
     season = uint(i.seasonId);

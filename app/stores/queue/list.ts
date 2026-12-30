@@ -1,11 +1,5 @@
 import type { Mode, Fields } from '../../types/preferences';
 export { mode, type Mode, type Fields } from '../../types/preferences';
-export const labels = {
-  order: '顺序播放',
-  loop: '列表循环',
-  single: '单曲循环',
-  shuffle: '随机播放',
-};
 export const cycle: Record<Mode, Mode> = {
   order: 'loop',
   loop: 'single',

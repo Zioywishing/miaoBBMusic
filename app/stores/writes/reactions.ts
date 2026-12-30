@@ -7,7 +7,6 @@ type Row = {
   hasLiked: boolean;
   hasCount: boolean;
   counter: boolean;
-  button: boolean;
 };
 export type Reaction = {
   op: 'reaction';
@@ -53,10 +52,6 @@ export class ReactionJournal {
         if (event.phase === 'begin' && !entry) {
           this.changes.set(key, { before: row, applied: result });
         }
-      }
-      if (result && row.button) {
-        const label = result.liked ? '已赞' : '点赞';
-        return { ...result, label: result.count === null ? label : label + ' ' + result.count };
       }
       return result;
     });

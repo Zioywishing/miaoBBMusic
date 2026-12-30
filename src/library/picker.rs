@@ -34,8 +34,11 @@ impl Picker {
                         ("local", s(&body["folderId"]).to_owned())
                     }
                     Action::Run("cloudFavorites.deal", body) => {
-                        let id =
-                            number(&body["addFolderIds"][0]).max(number(&body["delFolderIds"][0]));
+                        let id = match (list(&body["addFolderIds"]), list(&body["delFolderIds"])) {
+                            ([add], []) if !button.active => number(add),
+                            ([], [remove]) if button.active => number(remove),
+                            _ => return Value::Null,
+                        };
                         (
                             "cloud",
                             if id == 0 {

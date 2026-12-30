@@ -1001,17 +1001,12 @@ mod tests {
             vec![json!({"videoId":"BV1FIXTURE002","partId":"1000","title":"下一条"})],
             false,
         );
-        let page = app.queue.page();
-        for block in page.blocks {
-            if let Block::Row {
-                action: action @ Action::Run("queue.play", _),
-                ..
-            } = block
-            {
-                let node = app.scene.layer(&mut engine, app.scene.root, 100., 40.);
-                app.scene.actions.insert(node, action);
-                app.scene.order.push(node);
-            }
+        let page = app.queue.panel();
+        for index in 0..page.extra["items"].as_array().unwrap().len() {
+            let action = page.row("queue.play", index);
+            let node = app.scene.layer(&mut engine, app.scene.root, 100., 40.);
+            app.scene.actions.insert(node, action);
+            app.scene.order.push(node);
         }
         app.modal = Some(Modal::Drawer("queue".into()));
         assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(1), false));

@@ -238,14 +238,6 @@ fn go(name: &'static str, params: Value) -> Action {
     Action::Go(Route::new(name, params))
 }
 
-fn input(label: &str, initial: &str, action: Action) -> Action {
-    Action::Input {
-        label: label.into(),
-        initial: initial.into(),
-        submit: Box::new(action),
-    }
-}
-
 fn merge(base: &Value, changes: Value) -> Value {
     let mut map = base.as_object().cloned().unwrap_or_default();
     if let Value::Object(updates) = changes {
@@ -300,12 +292,9 @@ async fn pager(
 }
 
 fn unavailable(page: &mut Page, what: &str, error: String) {
-    page.blocks.push(Block::Row {
-        title: format!("{what}加载失败"),
-        meta: error,
-        image: String::new(),
-        action: Action::Refresh,
-        buttons: vec![Button::new("重试", Action::Refresh)],
+    page.issues.push(LoadIssue {
+        label: what.to_owned(),
+        detail: error,
     });
 }
 
@@ -348,14 +337,6 @@ fn clip_card(item: &Value) -> Card {
             go("detail", target)
         },
     }
-}
-
-fn grid(page: &mut Page, cards: Vec<Card>, empty: &str) {
-    page.blocks.push(if cards.is_empty() {
-        Block::Empty(empty.to_owned())
-    } else {
-        Block::Grid(cards)
-    });
 }
 
 // Compile each keyword once per page. Do not let a bad legacy regex hide
@@ -407,7 +388,7 @@ impl Blocklist {
             .filter(|item| !self.hides(&item["authorId"], s(&item["title"])))
             .map(clip_card)
             .collect();
-        grid(page, cards, "暂无可显示的视频");
+        page.clips = Some(cards);
     }
 
     fn filter_comments(&self, data: &mut Value) {

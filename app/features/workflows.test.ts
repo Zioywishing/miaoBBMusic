@@ -232,7 +232,7 @@ const watch: WatchInput = {
   offline: false,
   hero: 'play',
   loading: false,
-  blocks: 2,
+  hasContent: true,
   playing: true,
   positioned: true,
   started: false,

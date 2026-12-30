@@ -61,7 +61,7 @@ impl Screen {
     fn feed(&self, id: u64) -> Value {
         json!({"name":self.route.name,"id":id,"stale":self.stale,"category":self.page.extra["category"],
             "categories":self.page.extra["showHomeCategories"],
-            "grid":self.page.blocks.iter().any(|b|matches!(b,Block::Grid(cards) if !cards.is_empty()))})
+            "grid":!self.page.cards().is_empty()})
     }
     pub fn new(route: Route) -> Self {
         Self {
@@ -150,6 +150,9 @@ fn append_page(page: &mut Page, mut more: Page) {
         page.next = more.next.take()
     }
     page.posts.append(&mut more.posts);
+    page.messages.append(&mut more.messages);
+    page.activity.append(&mut more.activity);
+    page.folders.videos.append(&mut more.folders.videos);
     for key in ["items", "dynamics"] {
         if let Some(items) = more.extra.get_mut(key).and_then(Value::as_array_mut) {
             if let Some(old) = page.extra[key].as_array_mut() {
@@ -173,31 +176,21 @@ fn append_page(page: &mut Page, mut more: Page) {
             page.extra[key] = value.clone()
         }
     }
-    let mut merged = false;
-    if let Some(Block::Grid(existing)) =
-        page.blocks.iter_mut().find(|b| matches!(b, Block::Grid(_)))
-    {
-        for b in &mut more.blocks {
-            if let Block::Grid(fresh) = b {
-                let mut keys = existing
-                    .iter()
-                    .map(|c| media_key(c).to_owned())
-                    .filter(|k| !k.is_empty())
-                    .collect::<std::collections::HashSet<_>>();
-                existing.extend(
-                    fresh.drain(..).filter(|c| {
-                        media_key(c).is_empty() || keys.insert(media_key(c).to_owned())
-                    }),
-                );
-                merged = true;
-            }
-        }
-    }
-    for b in more.blocks {
-        if matches!(&b, Block::Row { .. })
-            || !merged && matches!(b, Block::Grid(_) | Block::Text(_) | Block::Hero(_))
-        {
-            page.blocks.push(b)
+    page.issues.append(&mut more.issues);
+    if let Some(fresh) = more.clips {
+        if let Some(existing) = &mut page.clips {
+            let mut keys = existing
+                .iter()
+                .map(|c| media_key(c).to_owned())
+                .filter(|key| !key.is_empty())
+                .collect::<std::collections::HashSet<_>>();
+            existing.extend(
+                fresh
+                    .into_iter()
+                    .filter(|c| media_key(c).is_empty() || keys.insert(media_key(c).to_owned())),
+            );
+        } else {
+            page.clips = Some(fresh);
         }
     }
 }
@@ -496,10 +489,8 @@ impl App {
                                 }
                             }
                             if plan.jump
-                                && let Some(Block::Row {
-                                    action: Action::Go(r),
-                                    ..
-                                }) = page.blocks.iter().find(|b| matches!(b, Block::Row { .. }))
+                                && let Some((_, Action::Go(r))) =
+                                    page.link.as_ref().and_then(|v| v.target.as_ref())
                             {
                                 self.navigate(engine, r.clone(), false);
                                 return;
@@ -507,6 +498,14 @@ impl App {
                             let old = &self.screen.page.extra;
                             for key in &plan.copy {
                                 if !old[key].is_null() {
+                                    if key == "folders" {
+                                        page.folders
+                                            .nodes
+                                            .clone_from(&self.screen.page.folders.nodes);
+                                        page.folders
+                                            .create
+                                            .clone_from(&self.screen.page.folders.create);
+                                    }
                                     page.extra[key] = old[key].clone();
                                 }
                             }
@@ -530,7 +529,7 @@ impl App {
                             }
                             if plan.watch {
                                 if plan.play
-                                    && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
+                                    && let Some(card) = self.screen.page.poster.as_ref()
                                 {
                                     let a = card.action.clone();
                                     if !self.matches_media(&a) {
@@ -556,7 +555,7 @@ impl App {
                                 self.ensure_focus_comment();
                             }
                             if plan.live
-                                && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
+                                && let Some(card) = self.screen.page.poster.as_ref()
                             {
                                 let card_action = card.action.clone();
                                 let card_title = card.title.clone();
@@ -598,7 +597,7 @@ impl App {
                         });
                         if plan.initial {
                             self.screen.page = Page {
-                                blocks: vec![Block::Text(error.clone())],
+                                failure: Some(error.clone()),
                                 ..Default::default()
                             }
                             .into();
@@ -864,7 +863,13 @@ impl App {
                         {
                             let mid = resolve_follow_mid(p, &self.screen.page.extra);
                             if !mid.is_empty() {
-                                self.apply_follow(&mid, follow);
+                                self.relation_pages(relations::Projection {
+                                    phase: reactions::Phase::Confirmed,
+                                    field: "following",
+                                    entity: &mid,
+                                    value: json!(follow),
+                                    select_like: false,
+                                });
                             }
                         }
                         if let Some(update) = receipt.update {
@@ -1107,9 +1112,7 @@ impl App {
                     cover: hero.cover.clone(),
                     start_ms: 0,
                 };
-                std::rc::Rc::make_mut(&mut new.page)
-                    .blocks
-                    .push(Block::Hero(hero));
+                std::rc::Rc::make_mut(&mut new.page).poster = Some(hero);
                 if changes_view && let Some(img) = hit.image {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
                         |((mut page, _), (palette, _))| {
@@ -1353,7 +1356,8 @@ impl App {
         self.invalidate();
         if self.screen.stale {
             self.load(
-                !self.screen.page.blocks.is_empty()
+                self.screen.page.has_projection()
+                    || self.screen.page.failure.is_some()
                     || self.screen.page.extra["comments"].is_object()
                     || self.screen.page.extra["groups"].is_array()
                     || self.screen.page.extra["items"].is_array()
@@ -1750,15 +1754,7 @@ impl App {
                 return true;
             }
         };
-        let applied = match plan.local.as_deref() {
-            Some("later") => self.apply_local_later_filter(route),
-            Some("downloads") => self.apply_local_downloads_tab(route),
-            Some("timeline") => self.apply_local_timeline_date(route),
-            Some("folder") => self.apply_local_favorites_folder(route),
-            Some("history") => self.apply_local_history_filter(route),
-            _ => false,
-        };
-        if applied {
+        if plan.local.is_some() && self.apply_library_view(route) {
             return true;
         }
         if matches!(plan.mode, router::ReplaceMode::Retain) {
@@ -1837,21 +1833,19 @@ impl App {
                 transitional.extra = Value::Object(next_extra);
             }
         }
-        if route.name == "ranking" && route.params["board"] == "weekly" {
-            for idx in 0..2 {
-                if let Some(block) = self.screen.page.blocks.get(idx) {
-                    transitional.blocks.push(block.clone());
-                }
-            }
-            if let Some(Block::Buttons(choices)) = transitional.blocks.get_mut(1) {
-                let target_num = num(&route.params["weeklyNumber"]);
-                for btn in choices.iter_mut() {
-                    if let Action::Replace(r) = &btn.action {
-                        btn.active = num(&r.params["weeklyNumber"]) == target_num;
-                    }
-                }
-            }
+        // Keep the matching folder targets with the rail while its body reloads.
+        if transitional.extra["folders"].is_array() {
+            transitional
+                .folders
+                .nodes
+                .clone_from(&self.screen.page.folders.nodes);
+            transitional
+                .folders
+                .create
+                .clone_from(&self.screen.page.folders.create);
         }
+        // The retained weekly issue resource is already in SHARED_HEADER_KEYS.
+        // Rebind against the new address. No old result grid or active flag.
         let mut next_offsets = Offsets::new();
         for (k, v) in preserved_rails {
             next_offsets.insert(k, v);
@@ -1862,26 +1856,6 @@ impl App {
         self.offsets = Some(next_offsets);
         self.load_with_hints(false, true);
         true
-    }
-
-    fn apply_local_later_filter(&mut self, route: &Route) -> bool {
-        self.apply_library_view(route)
-    }
-
-    fn apply_local_timeline_date(&mut self, route: &Route) -> bool {
-        self.apply_library_view(route)
-    }
-
-    fn apply_local_downloads_tab(&mut self, route: &Route) -> bool {
-        self.apply_library_view(route)
-    }
-
-    fn apply_local_favorites_folder(&mut self, route: &Route) -> bool {
-        self.apply_library_view(route)
-    }
-
-    fn apply_local_history_filter(&mut self, route: &Route) -> bool {
-        self.apply_library_view(route)
     }
 
     fn apply_library_view(&mut self, route: &Route) -> bool {
@@ -1975,21 +1949,17 @@ impl App {
                 }
                 return;
             }
-            Detail => payload.is_some_and(|p| {
-                patch_detail_mutation(self.screen.edit(), method, p);
-                true
+            Detail | LaterAdd | LaterDelete => payload.is_some_and(|p| {
+                let vm = self.scene.script.program();
+                relations::confirm(&vm, self.screen.edit(), method, p).unwrap_or(false)
             }),
-            Pgc => {
-                payload.is_some_and(|p| patch_favorites_pgc_mutation(self.screen.edit(), method, p))
-            }
-            LaterAdd | LaterDelete => {
-                let queued = matches!(update, LaterAdd);
-                let page = self.screen.edit();
-                page.extra["detail"]["relation"]["watchLater"] = json!(queued);
-                page.extra["watchLater"] = json!(queued);
-                page.extra["_relationDirty"] = json!(true);
-                return;
-            }
+            Pgc => payload.is_some_and(|p| {
+                if method == "pgc.follow" && p["follow"] == false {
+                    return remove_subscription(self.screen.edit(), p);
+                }
+                let vm = self.scene.script.program();
+                relations::confirm(&vm, self.screen.edit(), method, p).unwrap_or(false)
+            }),
             LaterRemove => {
                 let changed = payload.is_some_and(|p| patch_later_remove(self.screen.edit(), p));
                 if changed {
@@ -1999,10 +1969,7 @@ impl App {
             }
             History => payload.is_some_and(|p| patch_history_remove(self.screen.edit(), p)),
             Local => payload.is_some_and(|p| patch_local_favorite_remove(self.screen.edit(), p)),
-            Cloud => {
-                let params = self.screen.route.params.clone();
-                payload.is_some_and(|p| patch_cloud_favorite_remove(self.screen.edit(), &params, p))
-            }
+            Cloud => payload.is_some_and(|p| patch_cloud_favorite_remove(self.screen.edit(), p)),
             Search => payload.is_some_and(|p| patch_search_history_remove(self.screen.edit(), p)),
             Block => {
                 let route = self.screen.route.name;
@@ -2093,69 +2060,46 @@ impl App {
         match patch.field {
             Field::Comment => self.project_reactions(phase, false, id, on),
             Field::Dynamic => self.project_reactions(phase, true, id, on),
-            Field::Following => self.apply_follow(id, on),
-            Field::Video | Field::Season | Field::Status => {
-                let apply = |page: &mut Page| {
-                    let detail = &page.extra["detail"];
-                    if matches!(patch.field, Field::Video) {
-                        if !detail.is_object()
-                            || !(detail["bvid"] == *id || page.extra["videoId"] == *id)
-                        {
-                            return false;
-                        }
-                        patch_detail_mutation(
-                            page,
-                            "video.interact",
-                            &json!({"videoId":id,"action":if on{"like"}else{"unlike"}}),
-                        );
-                        return true;
-                    }
-                    let is_status = matches!(patch.field, Field::Status);
-                    let args = json!({"seasonId":id,"follow":on,"status":patch.value});
-                    if !detail.is_object() {
-                        return is_status
-                            && patch_favorites_pgc_mutation(page, "pgc.followStatusUpdate", &args);
-                    }
-                    if writes::decimal(&detail["pgc"]["seasonId"]) != *id {
-                        return false;
-                    }
-                    patch_detail_mutation(
-                        page,
-                        if is_status {
-                            "pgc.updateFollowStatus"
-                        } else {
-                            "pgc.follow"
-                        },
-                        &args,
-                    );
-                    if let Some(prev) = patch.previous_follow {
-                        page.extra["detail"]["pgc"]["following"] = json!(prev)
-                    }
-                    if let Some(prev) = patch.previous_status {
-                        page.extra["detail"]["pgc"]["followStatus"] = json!(prev)
-                    }
-                    true
+            Field::Following | Field::Video | Field::Season | Field::Status => {
+                let field = match patch.field {
+                    Field::Following => "following",
+                    Field::Video => "video",
+                    Field::Season => "season",
+                    Field::Status => "status",
+                    _ => unreachable!(),
                 };
-                let mut changed = apply(self.screen.edit());
-                for old in self.retained_pages.values_mut() {
-                    changed |= apply(old.edit());
-                }
-                self.tab_cache
-                    .for_each_page_mut(|page| changed |= apply(page));
-                changed
+                let value = if matches!(patch.field, Field::Status) {
+                    json!(patch.value.as_u64().map(|n| n.to_string()))
+                } else {
+                    patch.value
+                };
+                self.relation_pages(relations::Projection {
+                    phase,
+                    field,
+                    entity: id,
+                    value,
+                    select_like: false,
+                })
             }
         }
     }
 
-    fn apply_follow(&mut self, mid: &str, following: bool) -> bool {
+    fn relation_pages(&mut self, projection: relations::Projection<'_>) -> bool {
+        let vm = self.scene.script.program();
         let mut changed = false;
-        changed |= patch_page_follow(self.screen.edit(), mid, following);
-        for old in self.retained_pages.values_mut() {
-            changed |= patch_page_follow(old.edit(), mid, following);
+        let mut failed = false;
+        let mut apply = |page: &mut Page| match projection.page(&vm, page) {
+            Ok(updated) => changed |= updated,
+            Err(_) => failed = true,
+        };
+        apply(self.screen.edit());
+        for entry in self.retained_pages.values_mut() {
+            apply(entry.edit());
         }
-        self.tab_cache.for_each_page_mut(|page| {
-            changed |= patch_page_follow(page, mid, following);
-        });
+        self.tab_cache.for_each_page_mut(apply);
+        if failed {
+            self.screen.stale = true;
+        }
         changed
     }
 }
@@ -2169,100 +2113,23 @@ fn bump_u64(v: &mut Value, up: bool) {
     });
 }
 
-fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
-    let mut changed = false;
-    let matches_mid = |v: &Value| v.as_u64().is_some_and(|n| n.to_string() == mid) || s(v) == mid;
-    if page.extra["detail"].is_object() && matches_mid(&page.extra["detail"]["authorId"]) {
-        if page.extra["detail"]["relation"]["following"] != json!(following) {
-            page.extra["detail"]["relation"]["following"] = json!(following);
-            page.extra["_relationDirty"] = json!(true);
-            changed = true;
-        }
-    }
-    if page.extra["profile"].is_object() && matches_mid(&page.extra["profile"]["mid"]) {
-        if page.extra["profile"]["following"] != json!(following) {
-            page.extra["profile"]["following"] = json!(following);
-            bump_u64(&mut page.extra["profile"]["fans"], following);
-            changed = true;
-        }
-    }
-    if page.extra["room"].is_object() && matches_mid(&page.extra["room"]["uid"]) {
-        if page.extra["room"]["following"] != json!(following) {
-            page.extra["room"]["following"] = json!(following);
-            changed = true;
-        }
-    }
-    if page.extra["article"].is_object() && matches_mid(&page.extra["article"]["authorMid"]) {
-        if page.extra["article"]["following"] != json!(following) {
-            page.extra["article"]["following"] = json!(following);
-            changed = true;
-        }
-    }
-    if let Some(items) = page.extra["items"].as_array_mut() {
-        for item in items.iter_mut() {
-            if matches_mid(&item["mid"]) {
-                for field in ["isFollowing", "following"] {
-                    if item[field].is_boolean() && item[field] != following {
-                        item[field] = following.into();
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-    changed
-}
-
-fn patch_favorites_pgc_mutation(page: &mut Page, method: &str, payload: &Value) -> bool {
-    let season_id = num(&payload["seasonId"]);
-    if season_id == 0 {
+fn remove_subscription(page: &mut Page, payload: &Value) -> bool {
+    let id = num(&payload["seasonId"]);
+    if id == 0 {
         return false;
     }
     let Some(items) = page.extra["items"].as_array_mut() else {
         return false;
     };
-    let Some(pos) = items.iter().position(|v| num(&v["seasonId"]) == season_id) else {
+    let Some(pos) = items.iter().position(|item| num(&item["seasonId"]) == id) else {
         return false;
     };
-    if method == "pgc.follow" && payload["follow"] == false {
-        items.remove(pos);
-        bump_u64(&mut page.extra["total"], false);
-        let mut row_idx = 0usize;
-        page.blocks.retain(|block| {
-            if matches!(block, Block::Row { .. }) {
-                let keep = row_idx != pos;
-                row_idx += 1;
-                keep
-            } else {
-                true
-            }
-        });
-        return true;
-    }
-    let new_status = num(&payload["status"]);
-    if new_status > 0 {
-        items[pos]["followStatus"] = json!(new_status);
-        let mut row_idx = 0usize;
-        for block in &mut page.blocks {
-            if let Block::Row { buttons, .. } = block {
-                if row_idx == pos {
-                    for btn in buttons.iter_mut() {
-                        if let Action::Run("pgc.followStatusUpdate" | "pgc.updateFollowStatus", p) =
-                            &btn.action
-                        {
-                            btn.active = num(&p["status"]) == new_status;
-                        }
-                    }
-                    return true;
-                }
-                row_idx += 1;
-            }
-        }
-    }
-    false
+    items.remove(pos);
+    bump_u64(&mut page.extra["total"], false);
+    true
 }
 
-fn patch_later_remove(page: &mut Page, payload: &Value) -> bool {
+pub(super) fn patch_later_remove(page: &mut Page, payload: &Value) -> bool {
     let target_vid = s(&payload["videoId"]);
     let target_aid = num(&payload["aid"]);
     let Some(items) = page.extra["items"].as_array_mut() else {
@@ -2275,35 +2142,12 @@ fn patch_later_remove(page: &mut Page, payload: &Value) -> bool {
     }) else {
         return false;
     };
+    if page.activity.len() != items.len() {
+        return false;
+    }
     items.remove(pos);
-    let total = items.len();
-    let watched = items.iter().filter(|i| i["watched"] == true).count();
-    let mut row_idx = 0usize;
-    page.blocks.retain(|b| {
-        if matches!(b, Block::Row { .. }) {
-            let keep = row_idx != pos;
-            row_idx += 1;
-            keep
-        } else {
-            true
-        }
-    });
-    for block in &mut page.blocks {
-        if let Block::Buttons(btns) = block {
-            for btn in btns.iter_mut() {
-                if btn.label.starts_with("全部 ") {
-                    btn.label = format!("全部 {total}");
-                } else if btn.label.starts_with("未看完 ") {
-                    btn.label = format!("未看完 {}", total.saturating_sub(watched));
-                }
-            }
-            break;
-        }
-    }
-    if total == 0 {
-        page.blocks
-            .push(Block::Empty("稍后再看中还没有视频".into()));
-    }
+    page.activity.remove(pos);
+    page.extra["_library"]["count"] = json!(page.activity.len());
     true
 }
 
@@ -2322,33 +2166,12 @@ fn patch_history_remove(page: &mut Page, payload: &Value) -> bool {
     }) else {
         return false;
     };
+    if page.activity.len() != items.len() {
+        return false;
+    }
     items.remove(pos);
-    let remaining = items.len();
-    let mut row_idx = 0usize;
-    page.blocks.retain(|b| {
-        if matches!(b, Block::Row { .. }) {
-            let keep = row_idx != pos;
-            row_idx += 1;
-            keep
-        } else {
-            true
-        }
-    });
-    // Drop orphaned time-bucket section headers that no longer have rows under them.
-    let mut cleaned = Vec::with_capacity(page.blocks.len());
-    let blocks = std::mem::take(&mut page.blocks);
-    for (i, block) in blocks.iter().enumerate() {
-        if matches!(block, Block::Section(_))
-            && !matches!(blocks.get(i + 1), Some(Block::Row { .. }))
-        {
-            continue;
-        }
-        cleaned.push(block.clone());
-    }
-    if remaining == 0 && !cleaned.iter().any(|b| matches!(b, Block::Empty(_))) {
-        cleaned.push(Block::Empty("还没有观看记录".into()));
-    }
-    page.blocks = cleaned;
+    page.activity.remove(pos);
+    page.extra["_library"]["count"] = json!(page.activity.len());
     true
 }
 
@@ -2379,44 +2202,15 @@ fn patch_local_favorite_remove(page: &mut Page, payload: &Value) -> bool {
     if !remove_from_tree(&mut page.extra["favorites"], folder_id, video_id) {
         return false;
     }
-    let mut removed_row = false;
-    page.blocks.retain(|block| {
-        if let Block::Row {
-            action: Action::Go(r),
-            ..
-        } = block
-            && r.name == "detail"
-            && s(&r.params["videoId"]) == video_id
-            && !removed_row
-        {
-            removed_row = true;
-            return false;
-        }
-        true
-    });
-    let remaining_rows = page
-        .blocks
-        .iter()
-        .filter(|b| matches!(b, Block::Row { action: Action::Go(r), .. } if r.name == "detail"))
-        .count();
-    for block in &mut page.blocks {
-        if let Block::Section(title) = block
-            && title.starts_with("视频 · ")
-        {
-            *title = format!("视频 · {remaining_rows}");
-        }
+    if s(&page.extra["folderId"]) == folder_id {
+        page.folders
+            .videos
+            .retain(|hit| !matches!(&hit.open, Action::Go(r) if s(&r.params["videoId"])==video_id));
     }
-    if remaining_rows == 0 {
-        page.blocks
-            .retain(|b| !matches!(b, Block::Section(t) if t.starts_with("视频 · ")));
-        page.blocks.push(Block::Empty(
-            "还没有本地收藏。可在视频详情页选择收藏夹。".into(),
-        ));
-    }
-    removed_row
+    true
 }
 
-fn patch_cloud_favorite_remove(page: &mut Page, params: &Value, payload: &Value) -> bool {
+fn patch_cloud_favorite_remove(page: &mut Page, payload: &Value) -> bool {
     let del_ids: Vec<u64> = payload["delFolderIds"]
         .as_array()
         .map(|a| a.iter().map(num).filter(|&v| v > 0).collect())
@@ -2425,7 +2219,7 @@ fn patch_cloud_favorite_remove(page: &mut Page, params: &Value, payload: &Value)
         .as_array()
         .map(|a| a.iter().map(num).filter(|&v| v > 0).collect())
         .unwrap_or_default();
-    let current_folder = num(&params["folderId"]).max(num(&page.extra["folderId"]));
+    let current_folder = num(&page.extra["folderId"]);
     if !add_ids.is_empty() || current_folder == 0 || !del_ids.contains(&current_folder) {
         return false;
     }
@@ -2449,21 +2243,9 @@ fn patch_cloud_favorite_remove(page: &mut Page, params: &Value, payload: &Value)
             }
         }
     }
-    let mut video_row_idx = 0usize;
-    page.blocks.retain(|block| {
-        if let Block::Row {
-            action: Action::Go(r),
-            ..
-        } = block
-            && r.name == "detail"
-        {
-            let keep = video_row_idx != pos;
-            video_row_idx += 1;
-            keep
-        } else {
-            true
-        }
-    });
+    if pos < page.folders.videos.len() {
+        page.folders.videos.remove(pos);
+    }
     true
 }
 
@@ -2479,11 +2261,6 @@ fn patch_search_history_remove(page: &mut Page, payload: &Value) -> bool {
     arr.retain(|v| s(v) != keyword);
     if arr.len() == before {
         return false;
-    }
-    for block in &mut page.blocks {
-        if let Block::Buttons(btns) = block {
-            btns.retain(|b| b.label != keyword);
-        }
     }
     true
 }
@@ -2529,80 +2306,6 @@ fn patch_blocklist_remove(
     false
 }
 
-fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
-    let detail = &mut page.extra["detail"];
-    if !detail.is_object() {
-        return;
-    }
-    let mut touched_relation = false;
-    match method {
-        "video.interact" => match s(&payload["action"]) {
-            "like" | "unlike" => {
-                let liked = s(&payload["action"]) == "like";
-                if detail["relation"]["liked"] != json!(liked) {
-                    detail["relation"]["liked"] = json!(liked);
-                    bump_u64(&mut detail["stats"]["like"], liked);
-                }
-                touched_relation = true;
-            }
-            "coin" => {
-                let add = num(&payload["multiply"]).max(1);
-                let old = num(&detail["relation"]["coined"]);
-                detail["relation"]["coined"] = json!(old.saturating_add(add));
-                let total = num(&detail["stats"]["coin"]);
-                detail["stats"]["coin"] = json!(total.saturating_add(add));
-                if payload["selectLike"] == true && detail["relation"]["liked"] != true {
-                    detail["relation"]["liked"] = json!(true);
-                    bump_u64(&mut detail["stats"]["like"], true);
-                }
-                touched_relation = true;
-            }
-            "triple" => {
-                if detail["relation"]["liked"] != true {
-                    detail["relation"]["liked"] = json!(true);
-                    bump_u64(&mut detail["stats"]["like"], true);
-                }
-                let old = num(&detail["relation"]["coined"]);
-                let add = 2u64.saturating_sub(old);
-                detail["relation"]["coined"] = json!(old.max(2));
-                let total = num(&detail["stats"]["coin"]);
-                detail["stats"]["coin"] = json!(total.saturating_add(add));
-                if detail["relation"]["favorited"] != true {
-                    detail["relation"]["favorited"] = json!(true);
-                    bump_u64(&mut detail["stats"]["favorite"], true);
-                }
-                page.extra["favorite"] = json!(true);
-                touched_relation = true;
-            }
-            "follow" | "unfollow" => {
-                let following = s(&payload["action"]) == "follow";
-                if payload["targetMid"].is_null()
-                    || num(&detail["authorId"]) == num(&payload["targetMid"])
-                {
-                    detail["relation"]["following"] = json!(following);
-                    touched_relation = true;
-                }
-            }
-            _ => {}
-        },
-        "pgc.follow" => {
-            let follow = payload["follow"] == true;
-            detail["pgc"]["following"] = json!(follow);
-            if !follow {
-                detail["pgc"]["followStatus"] = json!(0);
-            }
-        }
-        "pgc.updateFollowStatus" | "pgc.followStatusUpdate" => {
-            detail["pgc"]["following"] = json!(true);
-            detail["pgc"]["followStatus"] = payload["status"].clone();
-        }
-        _ => {}
-    }
-    if touched_relation {
-        page.extra["_relationDirty"] = json!(true);
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn moderation_receipt_cannot_clear_another_profiles_banner() {
@@ -2618,4 +2321,49 @@ fn moderation_receipt_cannot_clear_another_profiles_banner() {
     assert!(update(&mut page, "9007199254740993"));
     assert_eq!(page.extra["profileBlocked"], false);
     assert!(!update(&mut page, "9007199254740993"));
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_receipt_preserves_invalid_siblings_and_rejects_different_folders() {
+    use crate::library::FolderHit;
+    let mut page = Page {
+        extra: json!({"folderId":100,"items":[{"aid":1,"invalid":true},{"aid":2},{"aid":3}],"folders":[{"id":100,"mediaCount":3}]}),
+        ..Page::default()
+    };
+    for i in 0..3 {
+        page.folders.videos.push(FolderHit {
+            source: i,
+            private: false,
+            title: format!("v{i}"),
+            meta: String::new(),
+            image: String::new(),
+            open: Action::None,
+            buttons: vec![],
+        });
+    }
+    for id in [1, 101] {
+        assert!(!patch_cloud_favorite_remove(
+            &mut page,
+            &json!({"aid":2,"delFolderIds":[id]})
+        ));
+    }
+    assert!(patch_cloud_favorite_remove(
+        &mut page,
+        &json!({"aid":2,"delFolderIds":[100]})
+    ));
+    assert_eq!(page.extra["folders"][0]["mediaCount"], 2);
+    assert_eq!(page.extra["items"][1]["aid"], 3);
+    assert_eq!(
+        page.folders
+            .videos
+            .iter()
+            .map(|v| v.title.as_str())
+            .collect::<Vec<_>>(),
+        ["v0", "v2"]
+    );
+    assert!(!patch_cloud_favorite_remove(
+        &mut page,
+        &json!({"aid":2,"delFolderIds":[100]})
+    ));
 }

@@ -214,7 +214,7 @@ impl Detail {
             hero.badge
         };
         hero.action = play(start_ms);
-        out.blocks.push(Block::Hero(hero));
+        out.poster = Some(hero);
 
         Ok(out)
     }

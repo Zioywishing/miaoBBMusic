@@ -2,8 +2,8 @@
 //! Layout uses the viewport for CSS media queries and the parent content box
 //! for grid tracks. The host owns requests, route changes and pending actions.
 use crate::image_view::{ImageRole, ImageSpec};
-use crate::library::Picker;
-use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::library::{FolderHit, MenuSlot, Picker};
+use crate::model::{Action, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
@@ -79,32 +79,18 @@ fn input(label: &str, value: &str, action: Action) -> Action {
     }
 }
 
+#[cfg(test)]
 fn button<'a>(buttons: &'a [Button], label: &str) -> Option<&'a Button> {
     buttons.iter().find(|b| b.label == label)
 }
 
+#[cfg(test)]
 fn action(buttons: &[Button], label: &str) -> Action {
     button(buttons, label).map_or(Action::None, |b| b.action.clone())
 }
 
-fn groups(page: &Page) -> impl Iterator<Item = &[Button]> {
-    page.blocks.iter().filter_map(|b| match b {
-        Block::Buttons(buttons) => Some(buttons.as_slice()),
-        _ => None,
-    })
-}
-
-fn group<'a>(page: &'a Page, label: &str) -> &'a [Button] {
-    groups(page)
-        .find(|g| button(g, label).is_some())
-        .unwrap_or_default()
-}
-
 fn gate_required(page: &Page) -> bool {
     page.extra["authRequired"] == true
-        || groups(page)
-            .flatten()
-            .any(|b| matches!(&b.action,Action::Go(route) if route.name=="login"))
 }
 
 pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
@@ -122,31 +108,31 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
         let quota=data["quotaBytes"].as_u64().filter(|v|*v>0).unwrap_or(2*GB);
         json!({"known":data["items"].is_array(),"count":items.len(),"done":done.unwrap_or_else(||items.iter().filter(|i|i["status"]=="completed").count() as u64),"usage":used as f64/quota as f64})
     });
-    json!({"downloads":downloads,"login":gate_required(page),"records":list(&page.extra["items"]).len(),
+    let activity=matches!(ui.route.name,"later"|"history").then(||{
+        let items=list(&page.extra["items"]);
+        let watched=if ui.route.name=="later" { items.iter().filter(|i| i["watched"]==true).count() }else{0};
+        json!({"watched":watched,"query":!history_query(ui.route).is_empty(),"business":s(&ui.route.params["business"]),
+          "known":page.extra["items"].is_array(),"paused":page.extra["paused"].as_bool(),"shadowError":page.extra["shadowError"]==true,
+          "pending":page.extra["_library"]["pending"]==true})
+    });
+    let seasons=matches!(s(&ui.route.params["tab"]),"pgc"|"timeline").then(||{
+        let source=&page.extra;
+        let days:Vec<_>=list(&source["days"]).iter().map(|day|json!({"date":s(&day["date"]),"isToday":day["isToday"]==true,"dayOfWeek":n(&day["dayOfWeek"]),"count":list(&day["episodes"]).len()})).collect();
+        json!({"days":days,"followStatus":n(&ui.route.params["followStatus"]).to_string(),"followType":n(&ui.route.params["followType"]).to_string(),
+         "timelineType":n(&ui.route.params["timelineType"]).to_string(),"date":s(&ui.route.params["date"]),
+         "total":source["total"].as_u64().map(|x|x.to_string()).unwrap_or_default()})
+    });
+    let folder=(ui.route.name=="favorites").then(||{
+        let selected=n(&page.extra["folderId"]);
+        let count=list(&page.extra["folders"]).iter().find(|f|n(&f["id"])==selected).and_then(|f|f["mediaCount"].as_u64()).unwrap_or_else(||n(&page.extra["mediaCount"]));
+        json!({"mode":s(&ui.route.params["mode"]),"count":count,"query":!s(&ui.route.params["keyword"]).is_empty(),"order":s(&ui.route.params["order"])})
+    });
+    json!({"folder":folder,"seasons":seasons,"activity":activity,"downloads":downloads,"login":gate_required(page),"records":list(&page.extra["items"]).len(),
  "missing":page.extra.is_null(),"folderId":n(&ui.route.params["folderId"]).to_string(),
  "organize":n(&ui.route.params["srcFolderId"])>0})
 }
 
-#[derive(Clone)]
-struct RowData {
-    title: String,
-    meta: String,
-    image: String,
-    open: Action,
-    buttons: Vec<Button>,
-}
-
-impl RowData {
-    fn from_row(r: Row<'_>) -> Self {
-        Self {
-            title: r.title.to_owned(),
-            meta: r.meta.to_owned(),
-            image: r.image.to_owned(),
-            open: r.open.clone(),
-            buttons: r.buttons.to_vec(),
-        }
-    }
-
+impl FolderHit {
     fn as_row(&self) -> Row<'_> {
         Row {
             title: &self.title,
@@ -198,25 +184,6 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn from_block(block: &'a Block) -> Option<Self> {
-        match block {
-            Block::Row {
-                title,
-                meta,
-                image,
-                action,
-                buttons,
-            } => Some(Self {
-                title,
-                meta,
-                image,
-                open: action,
-                buttons,
-            }),
-            _ => None,
-        }
-    }
-
     fn route(self) -> Option<&'a Route> {
         match self.open {
             Action::Go(route) | Action::Replace(route) => Some(route),
@@ -233,10 +200,6 @@ impl<'a> Row<'a> {
             action: self.open.clone(),
         }
     }
-}
-
-fn rows(page: &Page) -> impl Iterator<Item = Row<'_>> {
-    page.blocks.iter().filter_map(Row::from_block)
 }
 
 /// A horizontal strip with the same coordinate system as its containing LIM node.
@@ -711,7 +674,7 @@ fn empty(ui: &mut Ui<'_>, b: Strip, message: &str, hint: &str, reset: Option<But
 fn gate(
     ui: &mut Ui<'_>,
     b: Strip,
-    page: &Page,
+    _page: &Page,
     icon: &str,
     title: &str,
     hint: &str,
@@ -762,13 +725,8 @@ fn gate(
             .label(ui, title, 22.5, 15., true, ui.p.ink);
     }
     lines.down((h - body) * 0.5 + heading).draw(ui, &p);
-    let login = groups(page)
-        .flatten()
-        .find(|b| matches!(&b.action,Action::Go(r) if r.name=="login"));
     let primary = target.is_none();
-    let a = target.unwrap_or_else(|| {
-        login.map_or_else(|| Action::Go(Route::root("login")), |b| b.action.clone())
-    });
+    let a = target.unwrap_or_else(|| Action::Go(Route::root("login")));
     let width = ui.measure(cta, 14., primary) + if simple { 42. } else { 34. };
     pill(ui, start.down(body - bh).limit(width), bh, cta, primary, a);
     h + 64.
@@ -793,16 +751,16 @@ fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: 
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Tab {
     id: String,
     label: String,
-    source: String,
+    reset_picker: bool,
     active: bool,
     target: crate::bindings::view::Destination,
     tab: Option<String>,
 }
-fn tab_buttons(ui: &Ui<'_>, page: &Page, draft: &Picker, pick: bool, tabs: &[Tab]) -> Vec<Button> {
-    let initial = group(page, &tabs[0].source);
+fn tab_buttons(ui: &Ui<'_>, draft: &Picker, pick: bool, tabs: &[Tab]) -> Vec<Button> {
     tabs.iter()
         .map(|tab| {
             let action = if pick {
@@ -812,16 +770,14 @@ fn tab_buttons(ui: &Ui<'_>, page: &Page, draft: &Picker, pick: bool, tabs: &[Tab
                     draft.tab(&tab.id)
                 }
             } else {
-                let route = tab.tab.as_ref().map_or_else(
+                let mut route = tab.tab.as_ref().map_or_else(
                     || Route::root(tab.target.0),
                     |id| Route::new(tab.target.0, json!({"tab":id})),
                 );
-                button(initial, &tab.source).map_or(Action::Replace(route), |btn| {
-                    match &btn.action {
-                        Action::Go(route) => Action::Replace(route.clone()),
-                        other => other.clone(),
-                    }
-                })
+                if tab.reset_picker {
+                    route.params["pick"] = json!("");
+                }
+                Action::Replace(route)
             };
             Button::new(&tab.label, action).active(tab.active)
         })
@@ -1811,65 +1767,39 @@ impl QueueBar {
 }
 
 fn activity_entries(page: &Page) -> Vec<Video<'_>> {
-    rows(page)
-        .zip(
-            list(&page.extra["items"])
-                .iter()
-                .filter(|i| i["_library"]["visible"] != false),
-        )
-        .map(|(row, item)| Video { row, item })
+    crate::library::activity_rows(page)
+        .map(|(item, hit)| Video {
+            row: Row {
+                title: s(&item["title"]),
+                meta: "",
+                image: cover(item),
+                open: &hit.open,
+                buttons: &hit.remove,
+            },
+            item,
+        })
         .collect()
 }
 
-fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if gate_required(page) {
-        return gate(
-            ui,
-            b,
-            page,
-            "",
-            "",
-            "登录后管理 B 站稍后再看",
-            "去登录",
-            None,
-        );
-    }
-    let data = &page.extra;
-    let pending = data["_library"]["pending"] == true;
-    let all = list(&data["items"]);
-    let watched = all
-        .iter()
-        .filter(|i| i["_library"]["watched"] == true)
-        .count();
-    let loading = ui.loading && all.is_empty();
-    let mobile = ui.w <= 600.;
-    let controls = groups(page).next().unwrap_or_default();
-    let menu: Vec<Button> = controls
-        .iter()
-        .filter(|b| !matches!(b.action, Action::Replace(_)))
-        .cloned()
-        .collect();
-    let all_label = if loading {
-        "全部".to_owned()
-    } else {
-        format!("全部 {}", all.len())
-    };
-    let unwatched_label = if loading {
-        "未看完".to_owned()
-    } else {
-        format!("未看完 {}", all.len().saturating_sub(watched))
-    };
-    let all_action = Action::Replace(Route::root("later"));
-    let unwatched_action = Action::Replace(Route::new("later", json!({"pending": true})));
-    let filter_entries = [
-        crate::tabs::Entry::new(&all_label, !pending, all_action.clone()),
-        crate::tabs::Entry::new(&unwatched_label, pending, unwatched_action),
+fn later_filters(ui: &mut Ui<'_>, b: Strip, all: &str, unfinished: &str, pending: bool) -> f32 {
+    let entries = [
+        crate::tabs::Entry::new(all, !pending, Action::Replace(Route::root("later"))),
+        crate::tabs::Entry::new(
+            unfinished,
+            pending,
+            Action::Replace(Route::new("later", json!({"pending":true}))),
+        ),
     ];
-    crate::tabs::text_tabs(ui, "later.filter", b.x, b.y, b.w, &filter_entries, 14.);
-
+    crate::tabs::text_tabs(ui, "later.filter", b.x, b.y, b.w, &entries, 14.);
+    56.
+}
+fn later(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &LaterView) -> f32 {
+    let loading = view.loading;
+    let mobile = ui.w <= 600.;
+    let menu = view.menu();
     let entries = activity_entries(page);
     let bar = QueueBar::new(ui, Source::Later, loading || !menu.is_empty());
-    let mut y = 56.;
+    let mut y = 0.;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "later.filter", |ui| {
         if loading {
@@ -1878,28 +1808,20 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             body_h = y + videos(ui, b.down(y), &[], Source::Later, 8);
             return;
         }
-        if !all.is_empty() {
+        if view.show_queue {
             bar.draw(ui, b.down(y), &entries, menu);
             y += bar.height() + if mobile { 16. } else { 20. };
         }
         body_h = y + if entries.is_empty() {
-            if pending {
-                empty(
-                    ui,
-                    b.down(y),
-                    "列表里的视频都看完了",
-                    "",
-                    Some(Button::new(&all_label, all_action)),
-                )
-            } else {
-                empty(
-                    ui,
-                    b.down(y),
-                    "稍后再看列表为空",
-                    "可在任意视频卡片「⋯」或播放页一键加入",
-                    None,
-                )
-            }
+            empty(
+                ui,
+                b.down(y),
+                &view.empty,
+                &view.hint,
+                view.reset
+                    .as_ref()
+                    .map(|label| Button::new(label, Action::Replace(Route::root("later")))),
+            )
         } else {
             videos(ui, b.down(y), &entries, Source::Later, 8)
         };
@@ -1998,75 +1920,43 @@ fn folder_cards(
     56. + folders.len().div_ceil(2) as f32 * pitch
 }
 
-fn build_local_folders(page: &Page) -> Vec<RowData> {
-    let root = &page.extra["favorites"];
-    let row_by_id: HashMap<&str, Row<'_>> = rows(page)
-        .filter_map(|row| {
-            let r = row.route()?;
-            (r.name == "favorites").then_some((s(&r.params["folderId"]), row))
-        })
-        .collect();
-    if !root.is_object() {
-        return rows(page)
-            .filter(|row| row.route().is_some_and(|r| r.name == "favorites"))
-            .map(RowData::from_row)
-            .collect();
-    }
-    let videos: HashMap<&str, &Value> = list(&page.extra["favoriteVideos"])
-        .iter()
-        .map(|v| (video_id(v), v))
-        .collect();
-    let mut flat = Vec::new();
-    folder_paths(root, "", &mut flat);
-    flat.into_iter()
-        .map(|(node, _)| {
-            let cid = s(&node["id"]);
-            if let Some(&r) = row_by_id.get(cid) {
-                return RowData::from_row(r);
-            }
-            let title = s(&node["name"]);
-            let vids = list(&node["videoIds"]);
-            let img = vids
-                .iter()
-                .find_map(|item| videos.get(s(item)).map(|v| cover(v)))
-                .unwrap_or("");
-            let buttons = if node["id"] == root["id"] {
-                vec![]
-            } else {
-                vec![
-                    Button::new(
-                        "重命名",
-                        input(
-                            "收藏夹新名称",
-                            title,
-                            Action::Run(
-                                "favorite.renameNode",
-                                json!({"nodeId": cid, "name": "$input"}),
-                            ),
-                        ),
-                    ),
-                    Button::new(
-                        "删除",
-                        Action::Confirm(
-                            format!("删除“{title}”和其中的所有收藏及子收藏夹？"),
-                            Box::new(Action::Run("favorite.deleteNode", json!({"nodeId": cid}))),
-                        ),
-                    ),
-                ]
-            };
-            RowData {
-                title: title.to_owned(),
-                meta: format!(
-                    "{} 个视频 · {} 个子收藏夹",
-                    vids.len(),
-                    list(&node["children"]).len()
-                ),
-                image: img.to_owned(),
-                open: Action::Go(Route::new("favorites", json!({"folderId": cid}))),
-                buttons,
-            }
-        })
-        .collect()
+#[derive(Debug, serde::Deserialize)]
+struct FolderOrder {
+    id: String,
+    label: String,
+    active: bool,
+}
+#[derive(Debug, serde::Deserialize)]
+struct FolderFilter {
+    query: String,
+    sort: String,
+    choices: Vec<FolderOrder>,
+    term: String,
+    columns: Vec<String>,
+    descending: bool,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudFolders {
+    external: bool,
+    show_search: bool,
+    orders: Vec<FolderOrder>,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Pickup {
+    Pick,
+    Move,
+    Copy,
+    Transfer,
+}
+#[derive(Debug, serde::Deserialize)]
+struct FolderPicker {
+    cloud: bool,
+    title: String,
+    mode: Pickup,
+    submit: String,
+    empty: String,
 }
 
 fn active_local_folder_id<'a>(ui: &'a Ui<'_>, page: &'a Page) -> &'a str {
@@ -2075,48 +1965,30 @@ fn active_local_folder_id<'a>(ui: &'a Ui<'_>, page: &'a Page) -> &'a str {
         .unwrap_or_else(|| s(&ui.route.params["folderId"]))
 }
 
-fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let folders = build_local_folders(page);
+fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, filter: &FolderFilter) -> f32 {
+    let folders = &page.folders.nodes;
+    let add = page
+        .folders
+        .create
+        .first()
+        .map_or(Action::None, |b| b.action.clone());
     let wide = ui.w > crate::chrome::NARROW;
     let has_folder_param = !s(&ui.route.params["folderId"]).is_empty();
     if !wide && has_folder_param {
-        return local_detail(ui, b, page, &folders);
+        return local_detail(ui, b, page, folders, filter);
     }
     if !wide {
         if folders.is_empty() && ui.loading {
             return folder_cards_skeleton(ui, b, "我的收藏夹", 4);
         }
         if folders.is_empty() {
-            return local_detail(ui, b, page, &folders);
+            return local_detail(ui, b, page, folders, filter);
         }
-        let root = &page.extra["favorites"];
-        let add = input(
-            "收藏夹名称",
-            "",
-            Action::Run(
-                "favorite.createFolder",
-                json!({"parentId":root["id"],"name":"$input"}),
-            ),
-        );
-        let folder_rows: Vec<Row<'_>> = folders.iter().map(RowData::as_row).collect();
+        let folder_rows: Vec<Row<'_>> = folders.iter().map(FolderHit::as_row).collect();
         return folder_cards(ui, b, "我的收藏夹", &folder_rows, add);
     }
     let width = (b.w * 0.28).clamp(180., 256.);
     let rail = b.at(0., 0., width);
-    let root = &page.extra["favorites"];
-    let root_id = if s(&root["id"]).is_empty() {
-        json!("root")
-    } else {
-        root["id"].clone()
-    };
-    let add = input(
-        "收藏夹名称",
-        "",
-        Action::Run(
-            "favorite.createFolder",
-            json!({"parentId": root_id, "name":"$input"}),
-        ),
-    );
     rail.line(ui, "我的收藏夹", 44., 15., true, ui.p.ink);
     crate::components::icon_button(
         ui,
@@ -2209,11 +2081,18 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         ui,
         b.at(width + 24., 0., b.w - width - 24.),
         page,
-        &folders,
+        folders,
+        filter,
     ))
 }
 
-fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData]) -> f32 {
+fn local_detail(
+    ui: &mut Ui<'_>,
+    b: Strip,
+    page: &Page,
+    folder_list: &[FolderHit],
+    filter: &FolderFilter,
+) -> f32 {
     let data = &page.extra;
     let mobile = ui.w <= 600.;
     let tiny = ui.w <= 360.;
@@ -2253,99 +2132,30 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
             (&data["favorites"], s(&data["favorites"]["name"])),
             |(node, p)| (*node, p.as_str()),
         );
-    let controls = group(page, "新建收藏夹");
-    let create_action = button(controls, "新建收藏夹")
-        .map(|b| b.action.clone())
-        .unwrap_or_else(|| {
-            input(
-                "收藏夹名称",
-                "",
-                Action::Run(
-                    "favorite.createFolder",
-                    json!({"parentId": if folder_id.is_empty() { "root" } else { folder_id }, "name": "$input"}),
-                ),
-            )
-        });
+    let create_action = page
+        .folders
+        .create
+        .get(1)
+        .map_or(Action::None, |b| b.action.clone());
     let mut menu = folders
         .get(folder_id)
         .map_or_else(Vec::new, |r| r.buttons.to_vec());
-    menu.extend([
-        Button::new(
-            "导出全部备份 (.json)",
-            input(
-                "保存到新的 .json 文件，输入完整路径",
-                "",
-                Action::Run("library.exportJson", json!({"path":"$input"})),
-            ),
-        ),
-        Button::new(
-            "导入备份 (.json)",
-            input(
-                "输入要合并的 .json 备份文件完整路径",
-                "",
-                Action::Run("library.importJson", json!({"path":"$input"})),
-            ),
-        ),
-    ]);
-    menu.extend(controls.iter().filter(|i| i.label != "新建收藏夹").cloned());
+    menu.extend(page.folders.menu.iter().filter_map(|slot| match slot {
+        MenuSlot::Bound(b) => Some(b.clone()),
+        _ => None,
+    }));
     let lookup: HashMap<_, _> = list(&data["favoriteVideos"])
         .iter()
         .map(|item| (video_id(item), item))
         .collect();
-    let row_by_vid: HashMap<&str, Row<'_>> = rows(page)
-        .filter_map(|row| {
-            let r = row.route()?;
-            (r.name == "detail").then_some((s(&r.params["videoId"]), row))
-        })
-        .collect();
-    let owned_entries: Vec<(RowData, &Value)> = if selected.is_object() {
-        list(&selected["videoIds"])
-            .iter()
-            .filter_map(|vid_val| {
-                let vid = s(vid_val);
-                let item = *lookup.get(vid)?;
-                let row_data = if let Some(&r) = row_by_vid.get(vid) {
-                    RowData::from_row(r)
-                } else {
-                    let title = s(&item["title"]);
-                    RowData {
-                        title: if title.is_empty() {
-                            vid.to_owned()
-                        } else {
-                            title.to_owned()
-                        },
-                        meta: String::new(),
-                        image: cover(item).to_owned(),
-                        open: Action::Go(Route::new("detail", json!({"videoId": vid}))),
-                        buttons: vec![Button::new(
-                            "移除",
-                            Action::Confirm(
-                                "从当前收藏夹移除这个视频？".into(),
-                                Box::new(Action::Run(
-                                    "favorite.removeVideo",
-                                    json!({"folderId": folder_id, "videoId": vid}),
-                                )),
-                            ),
-                        )],
-                    }
-                };
-                Some((row_data, item))
-            })
-            .collect()
-    } else {
-        rows(page)
-            .filter_map(|row| {
-                let r = row.route()?;
-                let item = *lookup.get(s(&r.params["videoId"]))?;
-                (r.name == "detail").then_some((RowData::from_row(row), item))
-            })
-            .collect()
-    };
-    let entries: Vec<_> = owned_entries
+    let entries: Vec<_> = page
+        .folders
+        .videos
         .iter()
-        .map(|(row, item)| Video {
-            row: row.as_row(),
-            item,
+        .filter_map(|hit| {
+            let row = hit.as_row();
+            let item = *lookup.get(s(&row.route()?.params["videoId"]))?;
+            Some(Video { row, item })
         })
         .collect();
     // Child chips and folder selector have different scopes.
@@ -2457,25 +2267,15 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
         );
     }
     let mut y = h + gap;
-    let query = s(&ui.route.params["localQuery"]).to_string();
-    let key = s(&ui.route.params["localSort"]).to_string();
+    let query = filter.query.as_str();
     let reset = param("localQuery", "");
     if !entries.is_empty() || !query.is_empty() {
-        let options = [
-            ("added", "默认顺序"),
-            ("title", "标题"),
-            ("author", "UP 主"),
-            ("duration", "时长"),
-        ];
-        let sort = options
+        let choices = filter
+            .choices
             .iter()
-            .find(|(k, _)| *k == key)
-            .unwrap_or(&options[0]);
-        let choices = options
-            .iter()
-            .map(|&(k, label)| Button::new(label, param("localSort", k)).active(k == sort.0))
+            .map(|opt| Button::new(&opt.label, param("localSort", &opt.id)).active(opt.active))
             .collect();
-        let iw = width(ui, sort.1, 13., Weight::MEDIUM) + SELECT_EXTRA;
+        let iw = width(ui, &filter.sort, 13., Weight::MEDIUM) + SELECT_EXTRA;
         let wrap = b.w < 224. + dp(10.4) + iw;
         let ih = if mobile { dp(44.4) } else { 38. };
         let fw =
@@ -2490,9 +2290,9 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
             ui,
             b.at(0., field_y, fw),
             ih,
-            &query,
+            query,
             "搜收藏夹…",
-            input("筛选当前收藏夹", &query, param("localQuery", "$input")),
+            input("筛选当前收藏夹", query, param("localQuery", "$input")),
             reset.clone(),
         );
         let target = if wrap {
@@ -2500,7 +2300,7 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
         } else {
             b.right(iw).down(y + dp((height - control) * 0.5))
         };
-        select(ui, target, control, sort.1, choices);
+        select(ui, target, control, &filter.sort, choices);
         y += height + gap;
     }
     if !children.is_empty() {
@@ -2535,30 +2335,8 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
         y += 36. + 20.;
     }
     let mut filtered = entries;
-    if !query.is_empty() || !key.is_empty() {
-        #[derive(serde::Deserialize)]
-        struct Order {
-            term: String,
-            columns: Vec<String>,
-            descending: bool,
-        }
-        let order = match ui
-            .scene
-            .script
-            .program()
-            .library::<Order>(&json!({"op":"folderOrder","query":query,"sort":key}))
-        {
-            Ok(plan) => plan,
-            Err(e) => {
-                return y + empty(
-                    ui,
-                    b.down(y),
-                    &e.to_string(),
-                    "",
-                    Some(Button::new("重试", Action::Refresh)),
-                );
-            }
-        };
+    if !filter.term.is_empty() || !filter.columns.is_empty() {
+        let order = filter;
         if !order.term.is_empty() {
             filtered.retain(|v| {
                 v.row.title.to_lowercase().contains(order.term.as_str())
@@ -2605,7 +2383,7 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData])
 }
 
 fn create_cloud(page: &Page) -> Action {
-    let choices = group(page, "新建私密收藏夹");
+    let choices = &page.folders.create;
     if choices.is_empty() {
         Action::None
     } else {
@@ -2613,20 +2391,12 @@ fn create_cloud(page: &Page) -> Action {
     }
 }
 
-fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -> f32 {
+fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &FolderPicker, draft: &Picker) -> f32 {
     let b = b.limit(448.);
-    let mode = s(&ui.route.params["mode"]).to_string();
-    let organize = n(&ui.route.params["srcFolderId"]) > 0;
-    let title = if organize {
-        match mode.as_str() {
-            "move" => "移动至收藏夹",
-            "copy" => "复制至收藏夹",
-            _ => "选择目标收藏夹",
-        }
-    } else {
-        "收藏到"
-    };
-    let entries: Vec<_> = rows(page).collect();
+    let organize = !matches!(view.mode, Pickup::Pick);
+    let cloud = view.cloud;
+    let title = &view.title;
+    let entries = &page.folders.nodes;
     let loading = entries.is_empty() && ui.loading;
     let hint = s(&ui.route.params["sourceTitle"]).to_owned();
     let extra = if hint.is_empty() { 0. } else { 29.12 };
@@ -2663,10 +2433,26 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
     for (index, row) in entries.iter().enumerate() {
         let count = row.meta.rsplit(SEP).next().unwrap_or_default();
         let (selected, a) = if organize {
-            let a = match mode.as_str() {
-                "" => Action::Menu(row.buttons.to_vec()),
-                "move" => action(row.buttons, "移到此处"),
-                _ => action(row.buttons, "复制到此"),
+            let a = match view.mode {
+                Pickup::Move | Pickup::Copy => row
+                    .buttons
+                    .iter()
+                    .find_map(|btn| match (&view.mode, &btn.action) {
+                        (Pickup::Move, Action::Confirm(_, action))
+                            if matches!(
+                                &**action,
+                                Action::Run("cloudFavorites.moveResources", _)
+                            ) =>
+                        {
+                            Some(btn.action.clone())
+                        }
+                        (Pickup::Copy, Action::Run("cloudFavorites.copyResources", _)) => {
+                            Some(btn.action.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Action::None),
+                _ => Action::Menu(row.buttons.clone()),
             };
             (false, a)
         } else {
@@ -2686,7 +2472,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
             at.at(end, 0., tw + 1.)
                 .label(ui, count, 44., 12., false, ui.p.muted);
             end -= 10.;
-            if row.meta.starts_with("私密") {
+            if row.private {
                 end -= 18.;
                 at.at(end, 0., 12.).icon(ui, "lock", 44., 12., ui.p.muted);
             }
@@ -2703,7 +2489,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
             }
         }
         at.at(38., 0., end - 38.)
-            .line(ui, row.title, 44., 14., false, ui.p.ink);
+            .line(ui, &row.title, 44., 14., false, ui.p.ink);
         if !ui.pending {
             at.hit(ui, 44., a);
         }
@@ -2719,18 +2505,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
         pill(ui, at.right(64.), 44., "重试", false, retry);
         at.y += step;
     } else if !loading && entries.is_empty() {
-        at.label(
-            ui,
-            if organize {
-                "暂无其他自建收藏夹"
-            } else {
-                "暂无可用的收藏夹"
-            },
-            44.,
-            13.,
-            false,
-            ui.p.muted,
-        );
+        at.label(ui, &view.empty, 44., 13., false, ui.p.muted);
         at.y += step;
     }
     if !organize {
@@ -2741,7 +2516,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
             .buttons
             .clone()
             .unwrap_or((Action::None, Action::None));
-        let label = if ui.pending { "保存中…" } else { "完成" };
+        let label = &view.submit;
         at.fill(ui, 1., 0., ui.p.line);
         pill(
             ui,
@@ -2754,49 +2529,6 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool, draft: &Picker) -
         pill(ui, footer.right(width), h, label, true, submit);
     }
     h
-}
-
-fn synthesize_cloud_folder_row(folder: &Value) -> RowData {
-    let id = n(&folder["id"]);
-    let title = s(&folder["title"]);
-    let collected = folder["ownership"] == "collected";
-    let scope = if collected {
-        "已订阅"
-    } else if folder["isPrivate"] == true {
-        "私密"
-    } else {
-        "公开"
-    };
-    let buttons = if collected {
-        vec![Button::new(
-            "取消订阅",
-            Action::Confirm(
-                format!("取消订阅“{title}”？"),
-                Box::new(Action::Run(
-                    "cloudFavorites.unsubscribe",
-                    json!({"folderId": id}),
-                )),
-            ),
-        )]
-    } else if folder["_library"]["mode"] == "edit" {
-        crate::library::cloud_edit_buttons(folder)
-    } else {
-        vec![]
-    };
-    RowData {
-        title: title.to_owned(),
-        meta: join(&[
-            scope,
-            s(&folder["ownerName"]),
-            &format!("{} 个视频", n(&folder["mediaCount"])),
-        ]),
-        image: cover(folder).to_owned(),
-        open: Action::Go(Route::new(
-            "favorites",
-            json!({"tab": "cloud", "folderId": id, "readOnly": collected, "subscribed": collected}),
-        )),
-        buttons,
-    }
 }
 
 fn cloud_rail(
@@ -2965,6 +2697,7 @@ fn cloud_detail(
     b: Strip,
     page: &Page,
     selected: Option<(&Value, Row<'_>)>,
+    view: &CloudFolders,
     entries: &[Video<'_>],
 ) -> f32 {
     let data = &page.extra;
@@ -3068,37 +2801,22 @@ fn cloud_detail(
     } else {
         s(&folder["intro"])
     };
-    let filters = group(page, "最近收藏");
-    let mut menu = vec![];
-    menu.push(Button::new("导入到本地", action(filters, "导入本地")));
-    menu.push(Button::new("刷新收藏夹", Action::Refresh));
-    if let Some((folder, row)) = selected
-        && folder["ownership"] != "collected"
-    {
-        let edits: Vec<_> = row
-            .buttons
-            .iter()
-            .filter(|btn| btn.label != "删除")
-            .cloned()
-            .collect();
-        if !edits.is_empty() {
-            menu.push(Button::new("编辑收藏夹", Action::Menu(edits)));
+    let bound = selected.map_or(&[][..], |(_, row)| row.buttons);
+    let menu=page.folders.menu.iter().filter_map(|slot|match slot{
+        MenuSlot::Bound(b)=>Some(b.clone()),
+        MenuSlot::Edits(label)=>{
+            let edits:Vec<_>=bound.iter().filter(|b|match &b.action{
+                Action::Confirm(_,a)|Action::Input{submit:a,..}=>matches!(&**a,Action::Run("cloudFavorites.edit",_)),
+                _=>false,
+            }).cloned().collect();
+            (!edits.is_empty()).then(||Button::new(label,Action::Menu(edits)))
         }
-    }
-    menu.extend(
-        filters
-            .iter()
-            .filter(|btn| matches!(btn.label.as_str(), "清理失效视频" | "订阅" | "取消订阅"))
-            .cloned(),
-    );
-    if let Some((_, row)) = selected {
-        if let Some(btn) = button(row.buttons, "删除") {
-            menu.push(Button::new("删除收藏夹", btn.action.clone()));
-        }
-        if let Some(btn) = button(row.buttons, "取消订阅") {
-            menu.push(btn.clone());
-        }
-    }
+        MenuSlot::Delete(label)=>bound.iter().find_map(|b|match &b.action{
+            Action::Confirm(_,action) if matches!(&**action,Action::Run("cloudFavorites.delete",_))=>Some(Button::new(label,b.action.clone())),
+            _=>None
+        }),
+        MenuSlot::Detach=>bound.iter().find(|b|matches!(&b.action,Action::Confirm(_,a) if matches!(&**a,Action::Run("cloudFavorites.unsubscribe",_)))).cloned()
+    }).collect();
     let body = b.inset(pad_x, y + py);
     let wrap = body.w < 192. + 16. + bar.width();
     let text_w = if wrap {
@@ -3167,52 +2885,29 @@ fn cloud_detail(
     }
     y += h + dp(18.4);
     let keyword = s(&ui.route.params["keyword"]).to_owned();
-    let search = count >= 12 || !keyword.is_empty();
-    let reset = filters
-        .iter()
-        .find(|i| i.label.starts_with("清除"))
-        .map_or_else(
-            || {
-                let mut next = ui.route.params.clone();
-                next["page"] = json!(1);
-                next["keyword"] = Value::Null;
-                Action::Replace(Route::new("favorites", next))
-            },
-            |i| i.action.clone(),
-        );
-    let search_action = button(filters, "搜索")
-        .map(|b| b.action.clone())
-        .unwrap_or_else(|| {
-            let mut next = ui.route.params.clone();
-            next["page"] = json!(1);
-            next["keyword"] = json!("$input");
-            input(
-                "搜索收藏夹",
-                &keyword,
-                Action::Replace(Route::new("favorites", next)),
-            )
-        });
-    let current_order = ui.route.params["order"].as_str().unwrap_or("mtime");
+    let search = view.show_search;
+    let replace = |key: &str, val: Value| {
+        let mut next = ui.route.params.clone();
+        if !data["folderId"].is_null() {
+            next["folderId"] = data["folderId"].clone();
+        }
+        for name in ["readOnly", "subscribed"] {
+            if data["_folderAccess"][name].is_boolean() {
+                next[name] = data["_folderAccess"][name].clone();
+            }
+        }
+        next["page"] = json!(1);
+        next[key] = val;
+        Action::Replace(Route::new("favorites", next))
+    };
+    let reset = replace("keyword", Value::Null);
+    let search_action = input("搜索收藏夹", &keyword, replace("keyword", json!("$input")));
     if count > 0 || !keyword.is_empty() {
-        let order_opts = [
-            ("mtime", "最近收藏"),
-            ("view", "最多播放"),
-            ("pubtime", "最新投稿"),
-        ];
-        let order_entries: Vec<_> = order_opts
+        let order_entries: Vec<_> = view
+            .orders
             .iter()
-            .enumerate()
-            .map(|(idx, &(value, label))| {
-                let act = filters.get(idx).map_or_else(
-                    || {
-                        let mut next = ui.route.params.clone();
-                        next["page"] = json!(1);
-                        next["order"] = json!(value);
-                        Action::Replace(Route::new("favorites", next))
-                    },
-                    |btn| btn.action.clone(),
-                );
-                crate::tabs::Entry::new(label, current_order == value, act)
+            .map(|opt| {
+                crate::tabs::Entry::new(&opt.label, opt.active, replace("order", json!(opt.id)))
             })
             .collect();
         if search && mobile {
@@ -3308,7 +3003,8 @@ fn cloud_detail(
     y + body_h
 }
 
-fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, public: bool) -> f32 {
+fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &CloudFolders) -> f32 {
+    let public = view.external;
     if gate_required(page) {
         return gate(
             ui,
@@ -3322,35 +3018,17 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, public: bool) -> f32 
         );
     }
     let folders = list(&page.extra["folders"]);
-    let folder_row_by_id: HashMap<u64, Row<'_>> = rows(page)
-        .filter_map(|r| {
-            let rt = r.route()?;
-            (rt.name == "favorites").then_some((n(&rt.params["folderId"]), r))
-        })
-        .collect();
-    let owned_folder_rows: Vec<(&Value, RowData)> = folders
+    let folder_rows: Vec<_> = page
+        .folders
+        .nodes
         .iter()
-        .map(|f| {
-            let id = n(&f["id"]);
-            let rd = folder_row_by_id
-                .get(&id)
-                .map(|&r| RowData::from_row(r))
-                .unwrap_or_else(|| synthesize_cloud_folder_row(f));
-            (f, rd)
-        })
-        .collect();
-    let folder_rows: Vec<(&Value, Row<'_>)> = owned_folder_rows
-        .iter()
-        .map(|(f, rd)| (*f, rd.as_row()))
+        .filter_map(|node| Some((folders.get(node.source)?, node.as_row())))
         .collect();
     let param_fid = n(&ui.route.params["folderId"]);
-    let selected = if param_fid > 0 {
-        param_fid
-    } else if !page.extra["folderId"].is_null() {
-        n(&page.extra["folderId"])
-    } else {
-        folders.first().map_or(0, |f| n(&f["id"]))
-    };
+    let selected = page.extra["folderId"]
+        .as_u64()
+        .or_else(|| s(&page.extra["folderId"]).parse().ok())
+        .unwrap_or(param_fid);
     let current = folder_rows
         .iter()
         .find(|(f, _)| n(&f["id"]) == selected)
@@ -3405,59 +3083,35 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, public: bool) -> f32 
         rail = cloud_rail(ui, b.at(0., 0., 264.), page, &folder_rows, selected);
         main = b.at(288., 0., b.w - 288.);
     }
-    let entries: Vec<_> = rows(page)
-        .filter(|r| r.route().is_none_or(|t| t.name != "favorites"))
+    let entries: Vec<_> = page
+        .folders
+        .videos
+        .iter()
         .zip(list(&page.extra["items"]))
-        .map(|(row, item)| Video { row, item })
+        .map(|(hit, item)| Video {
+            row: hit.as_row(),
+            item,
+        })
         .collect();
-    rail.max(cloud_detail(ui, main, page, current, &entries))
+    rail.max(cloud_detail(ui, main, page, current, view, &entries))
 }
 
-fn history_tools(
-    ui: &mut Ui<'_>,
-    b: Strip,
-    page: &Page,
-    cloud: bool,
-    total: usize,
-    keyword: &str,
-) -> (f32, Action) {
-    let controls = group(page, "搜索历史");
-    let default_search = {
-        let mut next = json!({
-            "tab": ui.route.params["tab"],
-            "business": ui.route.params["business"],
-            "keyword": "$input",
-        });
-        if !cloud {
-            next["query"] = Value::Null;
-        }
-        input(
-            "输入标题或 UP 主名称",
-            keyword,
-            Action::Replace(Route::new("history", next)),
-        )
-    };
-    let search = button(controls, "搜索历史").map_or(default_search, |btn| btn.action.clone());
-    let default_clear = Action::Replace(Route::new(
-        "history",
-        json!({
-            "tab": ui.route.params["tab"],
-            "business": ui.route.params["business"],
-        }),
-    ));
-    let clear = controls
-        .iter()
-        .find(|btn| btn.label.starts_with("清除"))
-        .map_or(default_clear, |btn| btn.action.clone());
+fn history_tools(ui: &mut Ui<'_>, b: Strip, view: &HistoryTools) -> f32 {
+    let cloud = view.cloud;
+    let keyword = history_query(ui.route).to_owned();
+    let keyword = keyword.as_str();
+    let next = json!({"tab":ui.route.params["tab"],"business":ui.route.params["business"],"keyword":"$input"});
+    let search = input(
+        &view.prompt,
+        keyword,
+        Action::Replace(Route::new("history", next)),
+    );
+    let clear = reset_history(ui.route);
     let mobile = ui.w <= 600.;
     if !cloud {
-        let show = total >= 10 || !keyword.is_empty();
+        let show = view.show_search;
         let stacked = ui.w <= 480. && show;
-        let count = if total > 0 {
-            format!("{total} 条记录")
-        } else {
-            String::new()
-        };
+        let count = view.count.as_str();
         let ctl = if mobile { dp(42.4) } else { control(ui) };
         let field_h = if mobile { dp(42.4) } else { 38. };
         let h = if show && !stacked {
@@ -3465,10 +3119,10 @@ fn history_tools(
         } else {
             ctl
         };
-        let clear_w = ui.measure("清空历史", 13., false) + dp(14.4) + dp(7.2) + 2. * dp(13.6);
-        let title_w = ui.measure(&count, 13., false) + 0.5;
+        let clear_w = ui.measure(&view.erase, 13., false) + dp(14.4) + dp(7.2) + 2. * dp(13.6);
+        let title_w = ui.measure(count, 13., false) + 0.5;
         b.at(0., 0., title_w)
-            .line(ui, &count, h, 13., false, ui.p.muted);
+            .line(ui, count, h, 13., false, ui.p.muted);
         let erase = b.right(clear_w).down((h - ctl) * 0.5);
         icon_label(
             ui,
@@ -3476,24 +3130,19 @@ fn history_tools(
             ctl,
             "trash",
             14.4,
-            "清空历史",
+            &view.erase,
             13.,
             7.2,
-            if total > 0 {
+            if !count.is_empty() {
                 ui.p.muted
             } else {
                 ui.p.muted.with_a(107)
             },
         );
-        if total > 0 {
-            let clear_local = button(controls, "清空本地记录").map_or_else(
-                || {
-                    Action::Confirm(
-                        "清空这台设备上的全部观看记录？".into(),
-                        Box::new(Action::Run("history.clear", json!({}))),
-                    )
-                },
-                |btn| btn.action.clone(),
+        if !count.is_empty() {
+            let clear_local = Action::Confirm(
+                view.confirm.clone(),
+                Box::new(Action::Run("history.clear", json!({}))),
             );
             erase.hit(ui, ctl, clear_local);
         }
@@ -3510,40 +3159,27 @@ fn history_tools(
                 field_box,
                 field_h,
                 keyword,
-                "搜索历史记录",
+                &view.placeholder,
                 search,
                 clear.clone(),
             );
         }
-        return (
-            h + if stacked { dp(9.6) + field_h } else { 0. } + dp(21.6),
-            clear,
-        );
+        return h + if stacked { dp(9.6) + field_h } else { 0. } + dp(21.6);
     }
     let gap = if mobile { 16. } else { 20. };
     let stacked = ui.w <= crate::chrome::NARROW;
-    let current_biz = ui.route.params["business"].as_str().unwrap_or("all");
-    let raw_filters = group(page, "全部");
-    let biz_defs = [
-        ("all", "全部"),
-        ("archive", "视频"),
-        ("pgc", "番剧"),
-        ("live", "直播"),
-    ];
-    let biz_entries: Vec<_> = biz_defs
+    let biz_entries: Vec<_> = view
+        .filters
         .iter()
-        .enumerate()
-        .map(|(idx, &(value, label))| {
-            let act = raw_filters.get(idx).map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "history",
-                        json!({"tab": "cloud", "business": value, "keyword": keyword}),
-                    ))
-                },
-                |btn| btn.action.clone(),
-            );
-            crate::tabs::Entry::new(label, current_biz == value, act)
+        .map(|f| {
+            crate::tabs::Entry::new(
+                &f.label,
+                f.active,
+                Action::Replace(Route::new(
+                    "history",
+                    json!({"tab":"cloud","business":f.id,"keyword":keyword}),
+                )),
+            )
         })
         .collect();
     let fw = if stacked { b.w } else { 256. };
@@ -3563,17 +3199,7 @@ fn history_tools(
         &biz_entries,
         13.,
     );
-    let menu = controls
-        .iter()
-        .filter(|b| b.label != "搜索历史" && !b.label.starts_with("清除"))
-        .map(|b| {
-            if matches!(b.action, Action::Run("history.cloudShadowSet", _)) {
-                Button::new("暂停记录云端历史", b.action.clone()).active(b.active)
-            } else {
-                b.clone()
-            }
-        })
-        .collect::<Vec<_>>();
+    let menu = view.menu();
     icon_action(
         ui,
         b.right(44.),
@@ -3596,16 +3222,16 @@ fn history_tools(
         field_box,
         if stacked { 40. } else { 36. },
         keyword,
-        "搜索 B 站云端历史…",
+        &view.placeholder,
         search,
         clear.clone(),
     );
     let mut y = if stacked { 90. } else { 40. };
-    let paused = page.extra["paused"] == true;
+    let paused = view.paused;
     crate::components::disclosure(ui, "history.paused", paused, |ui| {
         let at = b.down(y + gap);
         let content = at.inset(16.2, 11.4);
-        let label = "已暂停记录 B 站云端观看历史";
+        let label = view.paused_label.as_str();
         let wrap = ui.measure(label, 13., false) + 24. + 10.4 + 75.6 > content.w;
         let bh = 54.8 + if wrap { 29.9 } else { 0. };
         panel(ui, at, bh, 12.);
@@ -3621,37 +3247,34 @@ fn history_tools(
         } else {
             content.right(75.6)
         };
-        let resume_action = button(controls, "恢复云端记录").map_or_else(
-            || Action::Run("history.cloudShadowSet", json!({"paused": false})),
-            |btn| btn.action.clone(),
-        );
+        let resume_action = Action::Run("history.cloudShadowSet", json!({"paused":false}));
         crate::components::pill(
             ui,
             Rect::from_xywh(resume.x, resume.y, resume.w, 32.),
             Color::TRANSPARENT,
             Some(ui.p.strong),
         );
-        resume.label(ui, "恢复记录", 32., 12., false, ui.p.ink);
+        resume.label(ui, &view.resume, 32., 12., false, ui.p.ink);
         resume.hit(ui, 32., resume_action);
         y += gap + bh;
     });
-    let has_keyword = !keyword.is_empty();
+    let has_keyword = view.search;
     crate::components::disclosure(ui, "history.searchBanner", has_keyword, |ui| {
         let at = b.down(y + gap);
         at.at(0., 0., at.w - 80.8).line(
             ui,
-            &format!("关键词“{keyword}”的云端历史结果"),
+            &view.banner.replace("{query}", keyword),
             32.,
             13.,
             false,
             ui.p.muted,
         );
         at.right(68.8)
-            .label(ui, "清除搜索", 32., 12., false, ui.p.ink);
+            .label(ui, &view.reset, 32., 12., false, ui.p.ink);
         at.right(68.8).hit(ui, 32., clear.clone());
         y += gap + 32.;
     });
-    (y + gap, clear)
+    y + gap
 }
 
 fn history_bucket(stamp: &Value, today: chrono::NaiveDate) -> usize {
@@ -3663,25 +3286,12 @@ fn history_bucket(stamp: &Value, today: chrono::NaiveDate) -> usize {
     }
 }
 
-fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let cloud = ui.route.params["tab"] == "cloud";
-    if gate_required(page) {
-        return gate(
-            ui,
-            b,
-            page,
-            "",
-            "",
-            "登录后同步查看 B 站云端观看历史，支持跨设备断点续播。",
-            "去登录",
-            None,
-        );
-    }
-    let all = list(&page.extra["items"]);
-    let keyword = first(&ui.route.params, &["keyword", "query"]).to_owned();
-    let query = keyword.to_lowercase();
-    let (mut y, reset) = history_tools(ui, b, page, cloud, all.len(), &keyword);
-    let searching = cloud && !query.is_empty();
+fn history(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &HistoryRows) -> f32 {
+    let cloud = view.cloud;
+    let keyword = history_query(ui.route).to_owned();
+    let reset = reset_history(ui.route);
+    let y = 0.;
+    let searching = view.search;
     let mut entries = activity_entries(page);
     entries.sort_by_key(|v| std::cmp::Reverse(n(&v.item["_library"]["order"])));
     let mut body_h = 0.;
@@ -3704,27 +3314,8 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                     );
                 return;
             }
-            let (text, cta) = if searching {
-                (
-                    format!("未找到与“{keyword}”匹配的云端历史记录。"),
-                    Some(Button::new("清除搜索", reset)),
-                )
-            } else if cloud {
-                let kind = match s(&ui.route.params["business"]) {
-                    "archive" => "视频",
-                    "live" => "直播",
-                    "pgc" => "番剧与影视",
-                    _ => "云端",
-                };
-                (format!("暂无{kind}观看历史"), None)
-            } else if !query.is_empty() {
-                (
-                    "没有找到匹配的观看记录".to_string(),
-                    Some(Button::new("清除筛选", reset)),
-                )
-            } else {
-                ("还没有观看历史".to_string(), None)
-            };
+            let text = view.empty.replace("{query}", &keyword);
+            let cta = view.reset.as_ref().map(|label| Button::new(label, reset));
             body_h = empty(ui, b.down(y), &text, "", cta);
             return;
         }
@@ -3738,8 +3329,7 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                 buckets[history_bucket(&v.item["watchedAt"], today)].push(v);
             }
             let mut first = true;
-            for (label, bucket) in ["今天", "昨天", "本周", "更早"].into_iter().zip(buckets)
-            {
+            for (label, bucket) in view.groups.iter().map(String::as_str).zip(buckets) {
                 if bucket.is_empty() {
                     continue;
                 }
@@ -3767,18 +3357,7 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             if page.next.is_none() {
                 cy += 1. + gap;
             }
-            cy += footer(
-                ui,
-                b.down(cy),
-                page,
-                if searching {
-                    "已显示全部搜索结果"
-                } else {
-                    "已显示全部云端历史"
-                },
-                20.,
-                8.,
-            );
+            cy += footer(ui, b.down(cy), page, &view.footer, 20., 8.);
         }
         body_h = cy - y;
     };
@@ -3787,95 +3366,188 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     } else {
         draw_body(ui);
     }
-    y += body_h;
-    y
+    body_h
 }
 
-fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
-    let kind = n(&ui.route.params["followType"]).max(1);
-    let status = n(&ui.route.params["followStatus"]).min(3) as usize;
-    let options = group(page, "追番");
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "tab", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum SeasonAddress {
+    Pgc {
+        follow_type: u8,
+        follow_status: Option<u8>,
+    },
+    Timeline {
+        timeline_type: Option<u8>,
+        date: Option<String>,
+    },
+}
+impl SeasonAddress {
+    fn replace(&self) -> Action {
+        let params = match self {
+            Self::Pgc {
+                follow_type,
+                follow_status,
+            } => {
+                let mut v = json!({"tab":"pgc","followType":follow_type});
+                if let Some(status) = follow_status {
+                    v["followStatus"] = json!(status);
+                }
+                v
+            }
+            Self::Timeline {
+                timeline_type,
+                date,
+            } => {
+                let mut v = json!({"tab":"timeline"});
+                if let Some(kind) = timeline_type {
+                    v["timelineType"] = json!(kind);
+                }
+                if let Some(day) = date {
+                    v["date"] = json!(day);
+                }
+                v
+            }
+        };
+        Action::Replace(Route::new("favorites", params))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SeasonChoice {
+    label: String,
+    active: bool,
+    target: SeasonAddress,
+}
+fn season_choices(choices: &[SeasonChoice]) -> Vec<crate::tabs::Entry<'_>> {
+    choices
+        .iter()
+        .map(|c| crate::tabs::Entry::new(&c.label, c.active, c.target.replace()))
+        .collect()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SubscriptionTabs {
+    kinds: Vec<SeasonChoice>,
+    states: Vec<SeasonChoice>,
+    count: Option<String>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct CalendarTabs {
+    types: Vec<SeasonChoice>,
+    days: Vec<SeasonChoice>,
+    loading: bool,
+    count: Option<String>,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum NoticeTarget {
+    Login,
+    Search,
+    #[serde(untagged)]
+    Address(SeasonAddress),
+}
+#[derive(Debug, serde::Deserialize)]
+struct SubscriptionNotice {
+    title: String,
+    hint: String,
+    label: String,
+    target: NoticeTarget,
+}
+impl SubscriptionNotice {
+    fn draw(&self, ui: &mut Ui<'_>, page: &Page, b: Strip) -> f32 {
+        let action = match &self.target {
+            NoticeTarget::Login => Action::Go(Route::root("login")),
+            NoticeTarget::Search => Action::Go(Route::root("search")),
+            NoticeTarget::Address(target) => target.replace(),
+        };
+        gate(
+            ui,
+            b,
+            page,
+            "film",
+            &self.title,
+            &self.hint,
+            &self.label,
+            Some(action),
+        )
+    }
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "command", rename_all = "camelCase")]
+enum SeasonCommand {
+    Mark {
+        status: u8,
+        label: String,
+        text: String,
+    },
+    Unfollow {
+        label: String,
+        prompt: String,
+    },
+}
+impl SeasonCommand {
+    fn bind(&self, season: u64, status: u64, title: &str) -> Button {
+        match self {
+            Self::Mark {
+                status: next,
+                label,
+                ..
+            } => Button::new(
+                label,
+                Action::Run(
+                    "pgc.followStatusUpdate",
+                    json!({"seasonId":season,"status":next}),
+                ),
+            )
+            .active(u64::from(*next) == status),
+            Self::Unfollow { label, prompt } => Button::new(
+                label,
+                Action::Confirm(
+                    prompt.replace("{title}", title),
+                    Box::new(Action::Run(
+                        "pgc.follow",
+                        json!({"seasonId":season,"follow":false}),
+                    )),
+                ),
+            ),
+        }
+    }
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonGrid {
+    loading: bool,
+    menu: Vec<SeasonCommand>,
+    with_status: bool,
+    unwatched: String,
+    footer: String,
+}
+#[derive(Debug, serde::Deserialize)]
+struct EpisodeGrid {
+    loading: bool,
+    time: String,
+    untitled: String,
+    empty: String,
+}
+fn subscription_tabs(ui: &mut Ui<'_>, b: Strip, tabs: &SubscriptionTabs) -> f32 {
     let font = if ui.w <= 360. { 12.5 } else { 13. };
     let compact = ui.w <= 680.;
     let seg_h = if compact { 40. } else { 36. };
-    let seg_w = (if compact { 216f32 } else { 228f32 }).min(b.w);
-    let kind_entries = [
-        crate::tabs::Entry::new(
-            "追番",
-            !timeline && kind == 1,
-            button(options, "追番").map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "favorites",
-                        json!({"tab": "pgc", "followType": 1}),
-                    ))
-                },
-                |b| b.action.clone(),
-            ),
-        ),
-        crate::tabs::Entry::new(
-            "追剧",
-            !timeline && kind == 2,
-            button(options, "追剧").map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "favorites",
-                        json!({"tab": "pgc", "followType": 2}),
-                    ))
-                },
-                |b| b.action.clone(),
-            ),
-        ),
-        crate::tabs::Entry::new(
-            "时间表",
-            timeline,
-            button(group(page, "追番日历"), "追番日历").map_or_else(
-                || Action::Replace(Route::new("favorites", json!({"tab": "timeline"}))),
-                |b| b.action.clone(),
-            ),
-        ),
-    ];
-    let th = crate::tabs::segmented(ui, "pgc.kind", b.x, b.y, seg_w, seg_h, &kind_entries, font);
-    let tw = seg_w;
-    if timeline {
-        let mut sched_h = 0.;
-        crate::tabs::route_body(ui, "pgc.kind", |ui| {
-            sched_h = schedule(ui, b.down(th + 16.), page);
-        });
-        return th + 16. + sched_h;
+    let tw = (if compact { 216f32 } else { 228f32 }).min(b.w);
+    let th = crate::tabs::segmented(
+        ui,
+        "pgc.kind",
+        b.x,
+        b.y,
+        tw,
+        seg_h,
+        &season_choices(&tabs.kinds),
+        font,
+    );
+    if tabs.states.is_empty() {
+        return th + 16.;
     }
-    if gate_required(page) {
-        return th
-            + 16.
-            + gate(
-                ui,
-                b.down(th + 16.),
-                page,
-                "film",
-                "未登录 B 站账号",
-                "登录后同步查看你的追番与追剧清单及续看进度，也可切至上方「时间表」免登录浏览本周新番排期",
-                "去登录",
-                None,
-            );
-    }
-    let raw_statuses = group(page, "全部");
-    let status_labels = ["全部", "想看", "在看", "看过"];
-    let status_entries: Vec<_> = status_labels
-        .iter()
-        .enumerate()
-        .map(|(i, &label)| {
-            let act = raw_statuses.get(i).map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "favorites",
-                        json!({"tab": "pgc", "followType": kind, "followStatus": i}),
-                    ))
-                },
-                |btn| btn.action.clone(),
-            );
-            crate::tabs::Entry::new(label, status == i, act)
-        })
-        .collect();
+    let status_entries = season_choices(&tabs.states);
     let status_box = if compact {
         b.down(th + dp(7.2))
     } else {
@@ -3894,52 +3566,20 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
         status_box.down(sh).fill(ui, 1., 0., ui.p.line);
     }
     let y = th + 16. + if compact { dp(7.2) + sh + 1. } else { 0. };
-    let items = list(&page.extra["items"]);
-    let entries: Vec<_> = rows(page).zip(items).collect();
-    let total = page.extra["total"].as_u64().unwrap_or(items.len() as u64);
-    let loading = ui.loading && entries.is_empty();
-    if !loading {
-        let text = format!("共 {total} 部");
-        let width = ui.measure(&text, 12., false) + 1.;
-        b.right(width).label(ui, &text, th, 12., false, ui.p.muted);
+    if let Some(text) = &tabs.count {
+        let width = ui.measure(text, 12., false) + 1.;
+        b.right(width).label(ui, text, th, 12., false, ui.p.muted);
     }
+    y
+}
+
+fn season_grid(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &SeasonGrid) -> f32 {
+    let entries = list(&page.extra["items"]);
+    let loading = view.loading;
+    let compact = ui.w <= 680.;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "pgc.kind", |ui| {
         crate::tabs::route_body(ui, "pgc.status", |ui| {
-            if !loading && entries.is_empty() {
-                let noun = if kind == 2 { "影视" } else { "番剧" };
-                let (heading, hint, cta, target) = if status == 0 {
-                    (
-                        if kind == 2 {
-                            "还没有追剧记录"
-                        } else {
-                            "还没有追番记录"
-                        }
-                        .to_string(),
-                        "可在搜索页「番剧 / 影视」或播放页一键加入",
-                        "去搜索发现",
-                        Action::Go(Route::root("search")),
-                    )
-                } else {
-                    (
-                        format!("暂无「{}」的{noun}", status_labels[status]),
-                        "可在卡片更多菜单或播放页调整观影状态",
-                        "查看全部",
-                        status_entries[0].action.clone(),
-                    )
-                };
-                body_h = gate(
-                    ui,
-                    b.down(y),
-                    page,
-                    "film",
-                    &heading,
-                    hint,
-                    cta,
-                    Some(target),
-                );
-                return;
-            }
             let small = ui.w <= 420.;
             let pad = if small { 13. } else { dp(14.6) };
             let gap = if small { 12. } else { dp(14.4) };
@@ -3952,7 +3592,7 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
             };
             let mut h = grid(
                 ui,
-                b.down(y),
+                b,
                 if loading { 6 } else { entries.len() },
                 cols,
                 16.,
@@ -3972,14 +3612,27 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
                             .fill(ui, 13.12, 6., ui.p.soft);
                         return h;
                     }
-                    let (row, item) = entries[i];
-                    ui.cover(&row.card(), poster.x, poster.y, pw, ph, 10.);
+                    let item = &entries[i];
+                    let season = n(&item["seasonId"]);
+                    let status = n(&item["followStatus"]);
+                    let title_text = s(&item["title"]);
+                    let card = Card {
+                        title: title_text.into(),
+                        meta: String::new(),
+                        cover: cover(item).into(),
+                        badge: String::new(),
+                        action: Action::Go(Route::new(
+                            "detail",
+                            json!({"videoId":format!("ss{season}")}),
+                        )),
+                    };
+                    ui.cover(&card, poster.x, poster.y, pw, ph, 10.);
                     poster.edge(ui, ph, 10., inner_color(ui));
-                    b.hit(ui, h, row.open.clone());
+                    b.hit(ui, h, card.action);
                     let menu_size = if touch_controls(ui) { 40. } else { 32. };
                     let title = paragraph(
                         ui,
-                        row.title,
+                        title_text,
                         text.w - menu_size - 2.4,
                         if small { 14. } else { 14.72 },
                         1.4,
@@ -3989,22 +3642,27 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
                         false,
                     );
                     text.draw(ui, &title);
-                    let selected = row
-                        .buttons
+                    let selected = view
+                        .menu
                         .iter()
-                        .find(|b| b.active)
-                        .map_or("", |b| b.label.as_str());
+                        .find_map(|entry| match entry {
+                            SeasonCommand::Mark {
+                                status: key, text, ..
+                            } if u64::from(*key) == status => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
                     let meta = join(&[
                         s(&item["seasonTypeName"]),
                         s(&item["indexShow"]),
-                        if status == 0 { selected } else { "" },
+                        if view.with_status { selected } else { "" },
                     ]);
                     text.down(title.height().max(40.) + dp(5.6))
                         .line(ui, &meta, 17.5, 12.5, false, ui.p.muted);
                     let progress = s(&item["progress"]);
                     let line = text.down(ph - dp(16.848));
-                    if progress.is_empty() || progress == "尚未观看" {
-                        line.line(ui, "尚未观看", 16.848, 12.48, false, ui.p.muted);
+                    if progress.is_empty() || progress == view.unwatched {
+                        line.line(ui, &view.unwatched, 16.848, 12.48, false, ui.p.muted);
                     } else {
                         line.at(0., 0., 13.)
                             .icon(ui, "history", 16.848, 13., ui.p.muted);
@@ -4017,22 +3675,10 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
                             ui.p.secondary,
                         );
                     }
-                    let menu = row
-                        .buttons
+                    let menu = view
+                        .menu
                         .iter()
-                        .map(|btn| {
-                            let label = match btn.label.as_str() {
-                                "想看" | "在看" | "看过" => format!("标记为{}", btn.label),
-                                "取消追看" => if kind == 2 {
-                                    "取消追剧"
-                                } else {
-                                    "取消追番"
-                                }
-                                .into(),
-                                other => other.into(),
-                            };
-                            Button::new(label, btn.action.clone()).active(btn.active)
-                        })
+                        .map(|command| command.bind(season, status, title_text))
                         .collect();
                     icon_action(
                         ui,
@@ -4046,63 +3692,16 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
                 },
             );
             if !loading {
-                h += 16.
-                    + footer(
-                        ui,
-                        b.down(y + h + 16.),
-                        page,
-                        &format!("已显示全部 {total} 部"),
-                        dp(5.6),
-                        12.,
-                    );
+                h += 16. + footer(ui, b.down(h + 16.), page, &view.footer, dp(5.6), 12.);
             }
             body_h = h;
         });
     });
-    y + body_h
+    body_h
 }
 
-// usePgcTimeline exposes a seven-day window even when the host supplies
-// more days. Keep each episode and its host action together while sorting.
-fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let kind = n(&ui.route.params["timelineType"]).max(1);
-    let days = list(&page.extra["days"]);
-    let selection = &page.extra["_library"];
-    let selected = days.get(n(&selection["index"]) as usize);
-    let episodes = selected.map_or(&[][..], |d| list(&d["episodes"]));
-    let owned_entries: Vec<_> = rows(page)
-        .zip(list(&selection["episodes"]))
-        .filter_map(|(row, index)| Some((RowData::from_row(row), episodes.get(n(index) as usize)?)))
-        .collect();
-    let raw_types = group(page, "国创");
-    let type_entries = [
-        crate::tabs::Entry::new(
-            "番剧",
-            kind == 1,
-            button(raw_types, "番剧").map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "favorites",
-                        json!({"tab": "timeline", "timelineType": 1}),
-                    ))
-                },
-                |btn| btn.action.clone(),
-            ),
-        ),
-        crate::tabs::Entry::new(
-            "国创",
-            kind == 4,
-            button(raw_types, "国创").map_or_else(
-                || {
-                    Action::Replace(Route::new(
-                        "favorites",
-                        json!({"tab": "timeline", "timelineType": 4}),
-                    ))
-                },
-                |btn| btn.action.clone(),
-            ),
-        ),
-    ];
+fn calendar_tabs(ui: &mut Ui<'_>, b: Strip, tabs: &CalendarTabs) -> f32 {
+    let type_entries = season_choices(&tabs.types);
     let th = crate::tabs::text_tabs(
         ui,
         "timeline.kind",
@@ -4115,46 +3714,16 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     b.down(th).fill(ui, 1., 0., ui.p.line);
     let th = th + 1.;
     let mut y = th + dp(14.4);
-    let loading = ui.loading && days.is_empty();
+    let loading = tabs.loading;
     let strip_h = 50.;
     let strip_total = strip_h + dp(17.6); // exact 67.6 dp matching loaded/skeleton
-    if !days.is_empty() {
-        let count = format!("当日 {} 部", owned_entries.len());
-        let width = ui.measure(&count, 12.48, false) + 1.;
-        b.right(width)
-            .label(ui, &count, th, 12.48, false, ui.p.muted);
-        let window = n(&selection["start"]) as usize..n(&selection["end"]) as usize;
-        let selected_date = selected.map(|d| s(&d["date"])).unwrap_or("");
-        let day_labels: Vec<(String, bool, Action)> = days
-            .get(window)
-            .unwrap_or_default()
-            .iter()
-            .map(|day| {
-                let today = day["isToday"] == true;
-                let week = if today {
-                    "今天"
-                } else {
-                    ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-                        [n(&day["dayOfWeek"]).min(7) as usize]
-                };
-                let date_str = s(&day["date"]);
-                let label = if date_str.is_empty() {
-                    week.to_owned()
-                } else {
-                    format!("{week} {date_str}")
-                };
-                let active = date_str == selected_date;
-                let act = Action::Replace(Route::new(
-                    "favorites",
-                    json!({"tab": "timeline", "timelineType": kind, "date": day["date"]}),
-                ));
-                (label, active, act)
-            })
-            .collect();
-        let day_entries: Vec<_> = day_labels
-            .iter()
-            .map(|(label, active, act)| crate::tabs::Entry::new(label, *active, act.clone()))
-            .collect();
+    if !tabs.days.is_empty() {
+        if let Some(count) = &tabs.count {
+            let width = ui.measure(count, 12.48, false) + 1.;
+            b.right(width)
+                .label(ui, count, th, 12.48, false, ui.p.muted);
+        }
+        let day_entries = season_choices(&tabs.days);
         crate::tabs::pill_strip(
             ui,
             "timeline.day",
@@ -4178,15 +3747,25 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         });
         y += strip_total;
     }
+    y
+}
+
+fn episode_grid(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &EpisodeGrid) -> f32 {
+    let selection = &page.extra["_library"];
+    let episodes = list(&page.extra["days"])
+        .get(n(&selection["index"]) as usize)
+        .map_or(&[][..], |d| list(&d["episodes"]));
+    let owned_entries = &page.calendar;
+    let loading = view.loading;
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "timeline.kind", |ui| {
         crate::tabs::route_body(ui, "timeline.day", |ui| {
             if !loading && owned_entries.is_empty() {
-                let at = b.limit(448.).down(y + 24.);
+                let at = b.limit(448.).down(24.);
                 panel(ui, at, 135.75, 16.);
                 at.down(37.).icon(ui, "calendar", 29.6, 29.6, ui.p.muted);
                 at.down(78.6)
-                    .label(ui, "当天暂无排期更新", 20.15, 13., false, ui.p.muted);
+                    .label(ui, &view.empty, 20.15, 13., false, ui.p.muted);
                 body_h = 183.75;
                 return;
             }
@@ -4198,7 +3777,7 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             let ph = dp(pw * POSTER_RATIO);
             body_h = grid(
                 ui,
-                b.down(y),
+                b,
                 if loading { 4 } else { owned_entries.len() },
                 if single { 1 } else { 2 },
                 13.6,
@@ -4217,14 +3796,24 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                             .fill(ui, 12., 6., ui.p.soft);
                         return h;
                     }
-                    let (row_data, item) = &owned_entries[i];
-                    let row = row_data.as_row();
+                    let slot = &owned_entries[i];
+                    let Some(item) = episodes.get(slot.index) else {
+                        return 0.;
+                    };
+                    let title_text = s(&item["title"]);
+                    let card = Card {
+                        title: title_text.into(),
+                        cover: cover(item).into(),
+                        meta: String::new(),
+                        badge: String::new(),
+                        action: slot.action.clone(),
+                    };
                     let title = paragraph(
                         ui,
-                        if row.title.is_empty() {
-                            "未命名番剧"
+                        if title_text.is_empty() {
+                            &view.untitled
                         } else {
-                            row.title
+                            title_text
                         },
                         body.w,
                         if small { 14. } else { 14.72 },
@@ -4248,29 +3837,12 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                     let body = body.down(dp((ph - body_h).max(0.) * 0.5));
                     panel(ui, b, h, 12.);
                     poster.fill(ui, ph, 8., ui.p.soft);
-                    ui.cover(&row.card(), poster.x, poster.y, pw, ph, 8.);
+                    ui.cover(&card, poster.x, poster.y, pw, ph, 8.);
                     poster.edge(ui, ph, 8., inner_color(ui));
-                    let published = item["published"] == true && item["delayed"] != true;
-                    let idx = s(&item["pubIndex"]);
-                    let reason = s(&item["delayReason"]);
-                    let state = if item["delayed"] == true {
-                        if reason.is_empty() {
-                            "本周停更"
-                        } else {
-                            reason
-                        }
-                        .to_string()
-                    } else if published {
-                        if idx.is_empty() {
-                            "已更新".to_owned()
-                        } else {
-                            format!("更新至 {idx}")
-                        }
-                    } else {
-                        join(&[idx, "待开播"])
-                    };
+                    let published = slot.published;
+                    let state = &slot.state;
                     let time = if s(&item["pubTime"]).is_empty() {
-                        "--:--"
+                        view.time.as_str()
                     } else {
                         s(&item["pubTime"])
                     };
@@ -4288,7 +3860,7 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                         .label(ui, "·", 16.875, 12.5, false, ui.p.muted);
                     body.at(tw + dot, 0., body.w - tw - dot).line(
                         ui,
-                        &state,
+                        state,
                         16.875,
                         12.5,
                         false,
@@ -4303,13 +3875,13 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                         body.down(body_h - 18.)
                             .line(ui, follows, 18., 12., false, ui.p.muted);
                     }
-                    b.hit(ui, h, row.open.clone());
+                    b.hit(ui, h, card.action);
                     h
                 },
             );
         });
     });
-    y + body_h
+    body_h
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4356,76 +3928,8 @@ fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
     }
 }
 
-fn dynamic_message_id(target: &Value) -> &str {
-    let explicit = s(&target["dynamicId"]);
-    if !explicit.is_empty() {
-        return explicit;
-    }
-    if n(&target["replyType"]) == 17 || s(&target["oidStr"]).len() >= 17 {
-        return s(&target["oidStr"]);
-    }
-    ""
-}
-
-fn message_target(item: &Value, row: Row<'_>) -> Action {
-    let target = &item["target"];
-    if target.is_null() {
-        return action(row.buttons, "个人空间");
-    }
-    if !s(&target["bvid"]).is_empty() && target["kind"] != "other" {
-        let mut route = row
-            .route()
-            .filter(|r| r.name == "detail")
-            .cloned()
-            .unwrap_or_else(|| Route::new("detail", json!({"videoId":target["bvid"]})));
-        route.params["tab"] = json!("comments");
-        route.params["watchSide"] = json!("comments");
-        route.params["watchMobile"] = json!("comments");
-        if n(&target["rpid"]) > 0 {
-            route.params["focusRpid"] = target["rpid"].clone();
-        }
-        if n(&target["rootRpid"]) > 0 {
-            route.params["focusRootRpid"] = target["rootRpid"].clone();
-        }
-        return Action::Go(route);
-    }
-    if target["kind"] == "dynamic" {
-        let dyn_id = dynamic_message_id(target);
-        if !dyn_id.is_empty() {
-            let mut params = json!({"dynamicId": dyn_id});
-            if !s(&target["oidStr"]).is_empty() {
-                params["oidStr"] = target["oidStr"].clone();
-            }
-            if n(&target["replyType"]) > 0 {
-                params["replyType"] = target["replyType"].clone();
-            }
-            if n(&target["rpid"]) > 0 {
-                params["focusRpid"] = target["rpid"].clone();
-            }
-            if n(&target["rootRpid"]) > 0 {
-                params["focusRootRpid"] = target["rootRpid"].clone();
-            }
-            return Action::Go(Route::new("dynamic", params));
-        }
-        if n(&target["oidStr"]) > 0 && matches!(n(&target["replyType"]), 11 | 17) {
-            let mut params = json!({
-                "replyType": target["replyType"],
-                "oidStr": target["oidStr"],
-            });
-            if n(&target["rpid"]) > 0 {
-                params["focusRpid"] = target["rpid"].clone();
-            }
-            if n(&target["rootRpid"]) > 0 {
-                params["focusRootRpid"] = target["rootRpid"].clone();
-            }
-            return Action::Go(Route::new("comments", params));
-        }
-    }
-    param("messageNotice", "unsupported")
-}
-
 struct Message<'a> {
-    row: Row<'a>,
+    binding: &'a crate::library::MessageBinding,
     item: &'a Value,
     body: Strip,
     h: f32,
@@ -4441,7 +3945,6 @@ struct Message<'a> {
     wrap: bool,
     content: Option<Paragraph>,
     quote: Option<Paragraph>,
-    like: Option<&'a Button>,
 }
 
 impl<'a> Message<'a> {
@@ -4449,7 +3952,7 @@ impl<'a> Message<'a> {
         ui: &mut Ui<'_>,
         b: Strip,
         item: &'a Value,
-        row: Row<'a>,
+        binding: &'a crate::library::MessageBinding,
         now: &DateTime<Local>,
     ) -> Self {
         let mobile = ui.w <= 600.;
@@ -4464,7 +3967,7 @@ impl<'a> Message<'a> {
         });
         let avatar = if mobile { 40. } else { 44. };
         let gap = dp(if mobile { 11.2 } else { 12.8 });
-        let system = item["kind"] == "system";
+        let system = binding.system;
         let thumb = !system && ui.w >= 360. && !cover(&item["target"]).is_empty();
         let left = px + if system { 0. } else { avatar + gap };
         // The empty auto thumbnail track still contributes a grid gap.
@@ -4479,7 +3982,7 @@ impl<'a> Message<'a> {
         let head_w = (body.w - time_w - if time_w > 0. { 8. } else { 0. }).max(1.);
         let title = if system {
             if s(&item["title"]).is_empty() {
-                "系统通知"
+                &binding.title_fallback
             } else {
                 s(&item["title"])
             }
@@ -4500,21 +4003,10 @@ impl<'a> Message<'a> {
         let summary = if system {
             None
         } else {
-            let label = match s(&item["kind"]) {
-                "reply" => "回复了你的评论",
-                "at" => "@了你",
-                "like" => "赞了你的内容",
-                _ => "",
-            };
-            let extra = n(&item["extraActorsCount"]);
-            let text = if extra > 0 {
-                format!("等 {} 人{label}", extra + 1)
-            } else {
-                label.into()
-            };
+            let text = binding.summary.as_str();
             Some(paragraph(
                 ui,
-                &text,
+                text,
                 head_w,
                 13.125,
                 1.45,
@@ -4567,18 +4059,14 @@ impl<'a> Message<'a> {
         if let Some(p) = &quote {
             height += dp(6.4) + 2. * dp(7.2) + p.height();
         }
-        let like = row.buttons.iter().find(|b| {
-            item["target"]["kind"] != "other"
-                && matches!(&b.action, Action::Run("comments.like", _))
-        });
-        if like.is_some() {
+        if binding.has_controls() {
             height += dp(6.4) + if touch { 36. } else { dp(2.4) + 28. };
         }
         if !system {
             height = height.max(if thumb { 42. } else { avatar });
         }
         Self {
-            row,
+            binding,
             item,
             body,
             h: height + pad * 2.,
@@ -4594,14 +4082,12 @@ impl<'a> Message<'a> {
             wrap,
             content,
             quote,
-            like,
         }
     }
 
     fn draw(&self, ui: &mut Ui<'_>, b: Strip) {
-        let row = self.row;
-        let actor = action(row.buttons, "个人空间");
-        let target = message_target(self.item, row);
+        let actor = self.binding.actor(self.item);
+        let target = self.binding.body(self.item);
         b.hit(ui, self.h, target.clone());
         let body = Strip {
             y: b.y + self.pad,
@@ -4617,7 +4103,7 @@ impl<'a> Message<'a> {
                 avatar.x,
                 avatar.y,
                 side,
-                row.image,
+                s(&self.item["actorAvatarResourceId"]),
                 crate::components::Avatar::Creator(if name.is_empty() { "B" } else { name }, 13.12),
             );
             avatar.hit(ui, side, actor);
@@ -4636,7 +4122,7 @@ impl<'a> Message<'a> {
                     .with_backdrop(ui.p.soft),
                 );
                 t.edge(ui, 42., 10., inner_color(ui));
-                t.hit(ui, 42., row.open.clone());
+                t.hit(ui, 42., self.binding.cover(self.item));
             }
         }
         body.draw(ui, &self.name);
@@ -4666,21 +4152,13 @@ impl<'a> Message<'a> {
             at.hit(ui, h, target);
             y += dp(6.4) + h;
         }
-        if let Some(btn) = self.like {
+        if self.binding.has_controls() {
             let pad = dp(if self.touch { 8.8 } else { 5.6 });
             let gap = if self.touch { 8. } else { 12. };
             let h = if self.touch { 36. } else { 28. };
             let at = body.down(y + dp(6.4) + dp(2.4));
             let mut x = -pad;
-            for (label, icon, active, a) in [
-                (
-                    if btn.active { "已赞" } else { "赞" },
-                    if btn.active { "liked" } else { "like" },
-                    btn.active,
-                    btn.action.clone(),
-                ),
-                ("回复", "reply", false, action(row.buttons, "回复")),
-            ] {
+            for (label, icon, active, a) in self.binding.controls(self.item) {
                 let w = ui.measure(label, 12., false) + 2. * pad + dp(4.8) + dp(13.6);
                 let target = at.at(x, 0., w);
                 let color = if active {
@@ -4844,7 +4322,9 @@ fn messages_body(ui: &mut Ui<'_>, list_box: Strip, page: &Page, view: &Mailbox) 
             return;
         }
         let now = Local::now();
-        let messages: Vec<_> = rows(page)
+        let messages: Vec<_> = page
+            .messages
+            .iter()
             .zip(items)
             .map(|(row, item)| Message::layout(ui, list_box.inset(1., 1.), item, row, &now))
             .collect();
@@ -5599,6 +5079,125 @@ impl Key {
     }
 }
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LaterCommand {
+    All,
+    Viewed,
+}
+#[derive(Debug, serde::Deserialize)]
+struct LaterOption {
+    action: LaterCommand,
+    label: String,
+    prompt: String,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaterView {
+    menu: Vec<LaterOption>,
+    loading: bool,
+    show_queue: bool,
+    empty: String,
+    hint: String,
+    reset: Option<String>,
+}
+impl LaterView {
+    fn menu(&self) -> Vec<Button> {
+        self.menu
+            .iter()
+            .map(|c| {
+                let key = match c.action {
+                    LaterCommand::All => "watchLater.clearAll",
+                    LaterCommand::Viewed => "watchLater.clearViewed",
+                };
+                Button::new(
+                    &c.label,
+                    Action::Confirm(c.prompt.clone(), Box::new(Action::Run(key, json!({})))),
+                )
+            })
+            .collect()
+    }
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum HistoryCommand {
+    Retry,
+    Pause,
+    Erase,
+}
+#[derive(Debug, serde::Deserialize)]
+struct HistoryOption {
+    id: HistoryCommand,
+    label: String,
+    #[serde(default)]
+    active: bool,
+    prompt: Option<String>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct HistoryFilter {
+    id: String,
+    label: String,
+    active: bool,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryTools {
+    cloud: bool,
+    search: bool,
+    show_search: bool,
+    count: String,
+    prompt: String,
+    placeholder: String,
+    erase: String,
+    confirm: String,
+    filters: Vec<HistoryFilter>,
+    menu: Vec<HistoryOption>,
+    paused: bool,
+    paused_label: String,
+    resume: String,
+    banner: String,
+    reset: String,
+}
+impl HistoryTools {
+    fn menu(&self) -> Vec<Button> {
+        self.menu
+            .iter()
+            .filter_map(|c| {
+                let a = match c.id {
+                    HistoryCommand::Retry => Action::Refresh,
+                    HistoryCommand::Pause => {
+                        Action::Run("history.cloudShadowSet", json!({"paused":!c.active}))
+                    }
+                    HistoryCommand::Erase => Action::Confirm(
+                        c.prompt.clone()?,
+                        Box::new(Action::Run("history.cloudClear", json!({}))),
+                    ),
+                };
+                Some(Button::new(&c.label, a).active(c.active))
+            })
+            .collect()
+    }
+}
+#[derive(Debug, serde::Deserialize)]
+struct HistoryRows {
+    cloud: bool,
+    search: bool,
+    groups: [String; 4],
+    empty: String,
+    reset: Option<String>,
+    footer: String,
+}
+
+fn history_query(route: &Route) -> &str {
+    first(&route.params, &["keyword", "query"])
+}
+fn reset_history(route: &Route) -> Action {
+    let mut params = json!({"tab":route.params["tab"],"business":route.params["business"]});
+    if !history_query(route).is_empty() {
+        params["keyword"] = Value::Null;
+    }
+    Action::Replace(Route::new("history", params))
+}
+#[derive(Debug, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum List {
     LibraryTabs {
@@ -5606,18 +5205,28 @@ enum List {
         entries: Vec<Tab>,
         font: f32,
     },
-    LocalFolders,
-    CloudFolders {
-        external: bool,
+    LocalFolders {
+        filter: FolderFilter,
     },
-    FolderPicker {
-        cloud: bool,
+    CloudFolders(CloudFolders),
+    FolderPicker(FolderPicker),
+    SubscriptionTabs(SubscriptionTabs),
+    SubscriptionNotice(SubscriptionNotice),
+    SeasonGrid(SeasonGrid),
+    CalendarTabs(CalendarTabs),
+    EpisodeGrid(EpisodeGrid),
+    LaterFilters {
+        all: String,
+        unfinished: String,
+        pending: bool,
     },
-    Subscriptions {
-        timeline: bool,
+    LibraryGate {
+        hint: String,
+        label: String,
     },
-    WatchLater,
-    History,
+    WatchLater(LaterView),
+    HistoryTools(HistoryTools),
+    HistoryRows(HistoryRows),
     StorageSummary {
         loading: bool,
         clear: String,
@@ -5664,8 +5273,19 @@ impl ShelfData {
             && page.extra["_library"]["count"]
                 .as_u64()
                 .is_some_and(|count| count != list(&page.extra["items"]).len() as u64);
-        let restored = if ((page.blocks.is_empty() && !page.extra["_library"]["count"].is_number())
-            || changed)
+        // Compact records can carry title columns without any bound targets.
+        // A projected window is valid only when it covers the full source,
+        // including records currently hidden by the owner's predicate.
+        let incomplete = matches!(ui.route.name, "later" | "history")
+            && page.activity.len() != list(&page.extra["items"]).len();
+        let restored = if ((!page.extra["folders"].is_array()
+            && page.folders.nodes.is_empty()
+            && page.activity.is_empty()
+            && !page.extra["_library"]["count"].is_number()
+            && !page.extra["_library"]["index"].is_number()
+            && ui.route.params["tab"] != "pgc")
+            || changed
+            || incomplete)
             && !ui.loading
             && (page.extra["items"].is_array() || page.extra["days"].is_array())
         {
@@ -5686,7 +5306,13 @@ impl ShelfData {
             Picker::read(
                 &vm,
                 &ui.route.params,
-                rows(restored.as_ref().unwrap_or(page)).map(|r| r.buttons.first()),
+                restored
+                    .as_ref()
+                    .unwrap_or(page)
+                    .folders
+                    .nodes
+                    .iter()
+                    .map(|r| r.buttons.first()),
                 ui.pending,
                 ui.loading,
             )?
@@ -5724,7 +5350,7 @@ impl ShelfData {
                     if entries.is_empty() {
                         return;
                     }
-                    let source = tab_buttons(ui, page, draft, style.draft, entries);
+                    let source = tab_buttons(ui, draft, style.draft, entries);
                     let tabs = source
                         .iter()
                         .map(|entry| {
@@ -5737,12 +5363,46 @@ impl ShelfData {
                         .collect::<Vec<_>>();
                     crate::tabs::text_tabs(ui, key.id(), b.x, b.y, b.w, &tabs, *font)
                 }
-                List::CloudFolders { external } => cloud_favorites(ui, b, page, *external),
-                List::LocalFolders => local_favorites(ui, b, page),
-                List::FolderPicker { cloud } => picker(ui, b, page, *cloud, draft),
-                List::Subscriptions { timeline } => follows(ui, b, page, *timeline),
-                List::History => history(ui, b, page),
-                List::WatchLater => later(ui, b, page),
+                List::CloudFolders(view) => cloud_favorites(ui, b, page, view),
+                List::LocalFolders { filter } => local_favorites(ui, b, page, filter),
+                List::FolderPicker(view) => picker(ui, b, page, view, draft),
+                List::SubscriptionTabs(view) => subscription_tabs(ui, b, view),
+                List::SubscriptionNotice(view) => {
+                    let mut h = 0.;
+                    let mut paint = |ui: &mut Ui<'_>| {
+                        h = view.draw(ui, page, b);
+                    };
+                    if matches!(view.target, NoticeTarget::Login) {
+                        paint(ui);
+                    } else {
+                        crate::tabs::route_body(ui, "pgc.kind", |ui| {
+                            crate::tabs::route_body(ui, "pgc.status", paint)
+                        });
+                    }
+                    h
+                }
+                List::SeasonGrid(view) => season_grid(ui, b, page, view),
+                List::CalendarTabs(view) => {
+                    let mut h = 0.;
+                    crate::tabs::route_body(ui, "pgc.kind", |ui| h = calendar_tabs(ui, b, view));
+                    h
+                }
+                List::EpisodeGrid(view) => {
+                    let mut h = 0.;
+                    crate::tabs::route_body(ui, "pgc.kind", |ui| {
+                        h = episode_grid(ui, b, page, view)
+                    });
+                    h
+                }
+                List::HistoryTools(view) => history_tools(ui, b, view),
+                List::HistoryRows(view) => history(ui, b, page, view),
+                List::LaterFilters {
+                    all,
+                    unfinished,
+                    pending,
+                } => later_filters(ui, b, all, unfinished, *pending),
+                List::LibraryGate { hint, label } => gate(ui, b, page, "", "", hint, label, None),
+                List::WatchLater(view) => later(ui, b, page, view),
                 List::StorageSummary {
                     prompt,
                     presets,
@@ -6026,14 +5686,16 @@ pub(crate) mod tests {
     #[test]
     fn message_opens_at_the_comment_and_preserves_large_ids() {
         let item = json!({"target":{"kind":"video","bvid":"BV23","rpid":9007199254740993u64,"rootRpid":42}});
-        let row = Row {
-            title: "",
-            meta: "",
-            image: "",
-            open: &Action::None,
-            buttons: &[],
+        let vm = crate::script::Script::new().unwrap().program();
+        let open = |item: &Value| {
+            let bindings: Vec<crate::library::MessageBinding> = vm
+                .library(&crate::library::MessageBinding::event(
+                    std::slice::from_ref(item),
+                ))
+                .unwrap();
+            bindings[0].body(item)
         };
-        let Action::Go(target) = message_target(&item, row) else {
+        let Action::Go(target) = open(&item) else {
             panic!()
         };
         assert_eq!(target.name, "detail");
@@ -6052,7 +5714,7 @@ pub(crate) mod tests {
             "rpid":8001,
             "rootRpid":8000
         }});
-        let Action::Go(dyn_target) = message_target(&draw_item, row) else {
+        let Action::Go(dyn_target) = open(&draw_item) else {
             panic!()
         };
         assert_eq!(dyn_target.name, "dynamic");
@@ -6085,13 +5747,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn mounted_downloads(page: &Page) -> Vec<Action> {
+        mounted_shelf(page, Route::root("downloads"))
+    }
+    pub(crate) fn mounted_shelf(page: &Page, route: Route) -> Vec<Action> {
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
                     let (_, _, scene) = mount_library(
                         800.,
                         1500.,
-                        &Route::root("downloads"),
+                        &route,
                         page,
                         &json!({"status":"authenticated"}),
                         false,
@@ -6282,7 +5947,7 @@ pub(crate) mod tests {
             ]}),
             ..Page::default()
         };
-        // Even with empty page.blocks (local filter switch), items render from page.extra["items"].
+        // Even without a prepared window (local filter switch), items render from page.extra["items"].
         let route_all = Route::root("later");
         let (_, _, scene_all) = mount_library(900., 800., &route_all, &page, &auth, false);
         assert!(
@@ -6320,38 +5985,7 @@ pub(crate) mod tests {
         let (loading_h, _, _) = mount_library(600., 800., &route, &Page::default(), &auth, true);
         assert!(loading_h > 250., "picker loading should reserve 4 rows");
 
-        let loaded = Page {
-            blocks: vec![
-                Block::Row {
-                    title: "默认收藏夹".into(),
-                    meta: "1 个视频".into(),
-                    image: String::new(),
-                    action: Action::None,
-                    buttons: vec![Button::new(
-                        "收藏",
-                        Action::Run(
-                            "favorite.addVideo",
-                            json!({"folderId":"root","videoId":"BV1FIXTURE001"}),
-                        ),
-                    )],
-                },
-                Block::Row {
-                    title: "TabletA".into(),
-                    meta: "0 个视频".into(),
-                    image: String::new(),
-                    action: Action::None,
-                    buttons: vec![Button::new(
-                        "收藏",
-                        Action::Run(
-                            "favorite.addVideo",
-                            json!({"folderId":"f2","videoId":"BV1FIXTURE001"}),
-                        ),
-                    )],
-                },
-            ],
-            extra: json!({"favorites":{}}),
-            ..Page::default()
-        };
+        let loaded=PICKER_VM.with(|vm|crate::library::tests::local_inventory(vm,&route.params,json!({"favorites":{"id":"root","name":"默认收藏夹","videoIds":["BV1FIXTURE002"],"children":[{"id":"f2","name":"TabletA","videoIds":[]}]}})));
         let (_, _, scene) = mount_library(600., 800., &route, &loaded, &auth, false);
         let param_hits = scene
             .actions
@@ -6488,6 +6122,8 @@ pub(crate) mod tests {
             ..Page::default()
         };
         let route = Route::new("favorites", json!({"tab":"cloud","folderId":1001}));
+        let page = PICKER_VM
+            .with(|vm| crate::library::tests::cloud_inventory(vm, &route.params, page.extra));
         let (_, _, scene) = mount_library(800., 700., &route, &page, &auth, false);
         assert!(
             !scene.actions.values().any(|a| matches!(a, Action::Back)),

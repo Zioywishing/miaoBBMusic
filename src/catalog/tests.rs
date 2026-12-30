@@ -63,20 +63,11 @@ async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Result<
 }
 
 fn cards(p: &Page) -> &[Card] {
-    p.blocks
-        .iter()
-        .find_map(|block| match block {
-            Block::Grid(cards) => Some(cards.as_slice()),
-            _ => None,
-        })
-        .expect("missing media grid")
+    p.clips.as_deref().expect("missing media grid")
 }
 
 fn hero(p: &Page) -> &Card {
-    let Block::Hero(hero) = &p.blocks[0] else {
-        panic!("missing media cover")
-    };
-    hero
+    p.poster.as_ref().expect("missing media cover")
 }
 
 fn route(a: &Action) -> &Route {
@@ -84,16 +75,6 @@ fn route(a: &Action) -> &Route {
         Action::Go(r) | Action::Replace(r) => r,
         _ => panic!("expected navigation, got {a:?}"),
     }
-}
-
-fn row_routes(p: &Page) -> impl Iterator<Item = &Route> {
-    p.blocks.iter().filter_map(|block| match block {
-        Block::Row {
-            action: Action::Go(r),
-            ..
-        } => Some(r),
-        _ => None,
-    })
 }
 
 async fn execute(host: &Host, action: &Action) {
@@ -347,7 +328,7 @@ async fn link_plan_keeps_ids_and_explicit_zero_without_tracking_fields() {
         let page = load(&host, &Route::new("search", json!({"query":query})))
             .await
             .unwrap();
-        let target = row_routes(&page).next().unwrap();
+        let target = route(&page.link.as_ref().unwrap().target.as_ref().unwrap().1);
         assert_eq!(target.name, name);
         assert_eq!(target.params, params);
     }
@@ -540,7 +521,7 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     assert_eq!(first.extra["comments"]["oidStr"], "100001");
     let view = Route::new("comments", json!({"videoId":"BV1FIXTURE001"}));
     let hits = crate::watch::widget_targets(&first, &view);
-    assert!(first.blocks.is_empty());
+    assert!(first.cards().is_empty() && first.issues.is_empty());
     let list = hits
         .iter()
         .find_map(|a| match a {
@@ -773,7 +754,7 @@ async fn hidden_results_keep_source_totals_and_next_page() {
     .unwrap();
     assert_eq!(live.extra["total"], 2);
     assert!(items(&live.extra["items"]).is_empty());
-    assert!(!live.blocks.iter().any(|b| matches!(b, Block::Grid(_))));
+    assert!(live.clips.is_none());
     call(
         &host,
         "blocklist.addKeyword",
@@ -785,7 +766,7 @@ async fn hidden_results_keep_source_totals_and_next_page() {
         .await
         .unwrap();
     assert!(items(&hidden.extra["items"]).is_empty());
-    assert!(!hidden.blocks.iter().any(|b| matches!(b, Block::Empty(_))));
+    assert!(hidden.cards().is_empty() && hidden.issues.is_empty());
     assert_eq!(hidden.next.unwrap().params["cursor"], "page-2");
 }
 
@@ -1161,11 +1142,15 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
     .await
     .unwrap();
     assert!(comments.extra["comments"]["items"].is_array());
+    let actions = crate::watch::widget_targets(
+        &comments,
+        &Route::new("comments", json!({"videoId":"BV1FIXTURE001"})),
+    );
     assert!(
-        !comments
-            .blocks
-            .iter()
-            .any(|b| matches!(b, Block::Buttons(bs) if bs.iter().any(|x| x.label == "表情")))
+        !actions.is_empty()
+            && !actions.iter().any(
+                |a| matches!(a, Action::Menu(items) if items.iter().any(|item|item.label=="表情"))
+            )
     );
     let live = load(
         &host,
@@ -1191,8 +1176,8 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
         load(&host, &Route::root("image"))
             .await
             .unwrap()
-            .blocks
-            .is_empty()
+            .has_projection()
+            == false
     );
 }
 
@@ -1314,7 +1299,7 @@ async fn detail_widgets_bind_download_part_and_release_stale_summary() {
         json!({"videoId":"BV1FIXTURE002","partId":"1002","tab":"download","quality":64,"page":2}),
     );
     let page = load(&host, &route).await.unwrap();
-    assert!(matches!(&page.blocks[..], [Block::Hero(_)]));
+    assert!(page.poster.is_some() && page.cards().is_empty() && page.issues.is_empty());
     let hits = crate::watch::widget_targets(&page, &route);
     for mode in ["video", "audio"] {
         assert!(hits.iter().any(|a|matches!(a,Action::Run("downloads.start",p) if p["mode"]==mode&&p["partId"]=="1002"&&p["quality"]==64)),"{hits:?}");

@@ -30,6 +30,7 @@ mod overlays;
 mod platform_view;
 pub(crate) mod popup;
 mod reactions;
+mod relations;
 mod render;
 mod router;
 pub(crate) mod session;
@@ -41,7 +42,7 @@ use crate::{
     catalog,
     images::Images,
     library,
-    model::{Action, Block, Button, Host, Page, Route, call},
+    model::{Action, Button, Host, Page, Route, call},
     platform::{PlatformBridge, PlatformCommand, PlatformEvent},
     playback::Playback,
     queue::Queue,

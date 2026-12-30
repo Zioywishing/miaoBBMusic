@@ -8,7 +8,7 @@ test('group selection belongs to the addressed member, suspends on leave and dro
     b = '9223372036854775806';
   const enter = (mid: string) => scope.enter({ name: 'groups', params: { mid } });
   const supply = (mid: string, stored = ['-10', '101']) =>
-    scope.binding()!.receive({
+    scope.binding()!.receive!({
       community: { membership: { mid, tags: ['-10', '0', '101', a], stored, tag: '' } },
     } as Snapshot);
   const toggle = (id: string | null, generation = 1) =>

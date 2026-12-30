@@ -20,82 +20,43 @@ struct State {
     has_liked: bool,
     has_count: bool,
     counter: bool,
-    button: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
 }
 
-enum Row<'a> {
-    Item(&'a mut Value, bool),
-    Button(&'a mut Button),
-}
+struct Row<'a>(&'a mut Value, bool);
 impl Row<'_> {
     fn snapshot(&self, key: String) -> State {
-        match self {
-            Self::Item(v, counter) => State {
-                key,
-                liked: v["liked"].as_bool(),
-                count: v["likeCount"].as_u64().map(|v| v.to_string()),
-                has_liked: v.get("liked").is_some(),
-                has_count: v.get("likeCount").is_some(),
-                counter: *counter,
-                button: false,
-                label: None,
-            },
-            Self::Button(b) => {
-                let count = b
-                    .label
-                    .split_once(' ')
-                    .and_then(|(_, n)| n.parse::<u64>().ok())
-                    .map(|n| n.to_string());
-                State {
-                    key,
-                    liked: Some(b.active),
-                    has_liked: true,
-                    has_count: count.is_some(),
-                    counter: count.is_some(),
-                    count,
-                    button: true,
-                    label: None,
-                }
-            }
+        let Self(v, counter) = self;
+        State {
+            key,
+            liked: v["liked"].as_bool(),
+            count: v["likeCount"].as_u64().map(|v| v.to_string()),
+            has_liked: v.get("liked").is_some(),
+            has_count: v.get("likeCount").is_some(),
+            counter: *counter,
         }
     }
     fn apply(self, state: State) {
-        match self {
-            Self::Item(v, counter) => {
-                let Some(obj) = v.as_object_mut() else {
-                    return;
-                };
-                if state.has_liked {
-                    obj.insert("liked".into(), json!(state.liked));
-                } else {
-                    obj.remove("liked");
-                }
-                if counter {
-                    if state.has_count {
-                        obj.insert(
-                            "likeCount".into(),
-                            json!(state.count.and_then(|n| n.parse::<u64>().ok())),
-                        );
-                    } else {
-                        obj.remove("likeCount");
-                    }
-                }
-            }
-            Self::Button(b) => {
-                if let Some(label) = state.label {
-                    b.label = label;
-                }
-                b.active = state.liked.unwrap_or_default();
-                if let Action::Run("comments.like", p) = &mut b.action {
-                    p["liked"] = json!(!b.active);
-                }
+        let Self(v, counter) = self;
+        let Some(obj) = v.as_object_mut() else {
+            return;
+        };
+        if state.has_liked {
+            obj.insert("liked".into(), json!(state.liked));
+        } else {
+            obj.remove("liked");
+        }
+        if counter {
+            if state.has_count {
+                obj.insert(
+                    "likeCount".into(),
+                    json!(state.count.and_then(|n| n.parse::<u64>().ok())),
+                );
+            } else {
+                obj.remove("likeCount");
             }
         }
     }
 }
-
 struct Visit<'a, F> {
     dynamic: bool,
     entity: &'a str,
@@ -110,7 +71,7 @@ impl<F: FnMut(String, Row<'_>)> Visit<'_, F> {
     }
     fn item(&mut self, v: &mut Value, key: &str, counter: bool) {
         if self.matching(&v[if self.dynamic { "id" } else { "rpid" }]) {
-            (self.f)(key.to_owned(), Row::Item(v, counter));
+            (self.f)(key.to_owned(), Row(v, counter));
         }
     }
     fn comment(&mut self, v: &mut Value, key: &str) {
@@ -158,17 +119,6 @@ impl<F: FnMut(String, Row<'_>)> Visit<'_, F> {
             for item in items {
                 if let Some(target) = item.get_mut("target") {
                     self.item(target, &key, false);
-                }
-            }
-        }
-        for block in &mut page.blocks {
-            let (Block::Buttons(buttons) | Block::Row { buttons, .. }) = block else {
-                continue;
-            };
-            for b in buttons {
-                if matches!(&b.action, Action::Run("comments.like",p) if self.matching(&p["rpid"]))
-                {
-                    (self.f)(format!("{id}/button"), Row::Button(b));
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! Routes select content. The scene owns transient motion and gestures.
 use crate::bindings::view::{Destination, Link, Moderation, PostLink};
 use crate::image_view::{ImageRole, ImageSpec};
-use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::model::{Action, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
 use regex::Regex;
@@ -388,13 +388,7 @@ fn filter(route: &Route, changes: Value) -> Action {
     Action::Replace(Route::new(route.name, patch(&base, changes)))
 }
 fn cards(page: &Page) -> impl Iterator<Item = &Card> {
-    page.blocks
-        .iter()
-        .filter_map(|b| match b {
-            Block::Grid(v) => Some(v),
-            _ => None,
-        })
-        .flatten()
+    page.cards().iter()
 }
 fn count(value: &Value, compact: bool) -> String {
     let number = n(value);
@@ -745,11 +739,9 @@ impl CopyBlock {
 }
 
 // The room and drawer have independent scroll frames. Initial request
-// failures arrive as a single text block outside the normal page renderer.
+// failures have no loaded rows or server-side item metadata.
 fn initial_error(ui: &mut Ui<'_>, page: &Page, a: Area) -> Option<f32> {
-    let [Block::Text(message)] = page.blocks.as_slice() else {
-        return None;
-    };
+    let message = page.failure.as_deref()?;
     if ui.loading || page.extra.is_object() {
         return None;
     }
@@ -772,19 +764,7 @@ fn initial_error(ui: &mut Ui<'_>, page: &Page, a: Area) -> Option<f32> {
     Some(172.)
 }
 pub(crate) fn error_blocks(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let mut h = 0.;
-    for b in &page.blocks {
-        if matches!(
-            b,
-            Block::Row {
-                action: Action::Refresh,
-                ..
-            }
-        ) {
-            h += ui.block(b, a.x, a.y + h, a.w);
-        }
-    }
-    h
+    ui.issues(page, a.x, a.y, a.w)
 }
 fn empty(ui: &mut Ui<'_>, a: Area, label: &str) -> f32 {
     a.center(ui, label, 224., 14., false, ui.p.muted);
@@ -3003,14 +2983,12 @@ fn notice(
     let Some(message) = page.extra[key].as_str() else {
         return 0.;
     };
-    ui.block(
-        &Block::Row {
-            title: title.into(),
-            meta: message.to_owned(),
-            image: String::new(),
-            action: Action::Refresh,
-            buttons: vec![Button::new(retry, Action::Refresh)],
-        },
+    ui.action_row(
+        title,
+        message,
+        "",
+        &Action::Refresh,
+        &[Button::new(retry, Action::Refresh)],
         a.x,
         a.y,
         a.w,
@@ -4151,7 +4129,7 @@ pub(crate) fn room_stage(
     stage.fill(ui, h, r, Color::BLACK);
     if !v.is_object() {
     } else if online {
-        if let Some(Block::Hero(card)) = page.blocks.iter().find(|b| matches!(b, Block::Hero(_))) {
+        if let Some(card) = page.poster.as_ref() {
             with_image_background(ui, Color::TRANSPARENT, |ui| ui.cover(card, x, y, w, h, r));
             stage.hit(ui, h, card.action.clone());
         }
@@ -4715,7 +4693,7 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
     let room = &page.extra["room"];
     let msg = s(&page.extra["commentsError"]);
     let profile=(ui.route.name=="space").then(||{
-        let videos=page.blocks.iter().map(|block|match block{Block::Grid(v)=>v.len(),_=>0}).sum::<usize>();
+        let videos=page.cards().len();
         json!({
             "owner":is_self(ui),"keyword":!s(&ui.route.params["keyword"]).is_empty(),
             "denied":page.extra["privacyHidden"]==true,"blocked":page.extra["profileBlocked"],
