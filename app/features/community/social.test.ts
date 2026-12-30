@@ -264,6 +264,32 @@ test('comment plan preserves album oid, focus and independent dynamic ID', () =>
   expect(decide({ ...query, standalone: true, first: false })).toMatchObject({ seek: '' });
 });
 
+test('dynamic comments never pair a rejected article subject with an unrelated list ID', () => {
+  const item = {
+    ...query,
+    route: 'dynamic',
+    detail: false,
+    video: '',
+    oid: '',
+    replyType: 0,
+    articleOid: null,
+    articleType: 17,
+    commentId: '300011',
+    commentType: 11,
+  };
+  expect(decide(item)).toMatchObject({ enabled: false, target: null });
+  expect(decide({ ...item, articleOid: '', articleType: 0 })).toMatchObject({
+    enabled: true,
+    target: { oidStr: '300011', replyType: 11 },
+  });
+  expect(decide({ ...item, articleOid: big })).toMatchObject({
+    target: { oidStr: big, replyType: 17 },
+  });
+  expect(decide({ ...item, oid: big, replyType: 11 })).toMatchObject({
+    target: { oidStr: big, replyType: 11 },
+  });
+});
+
 test('sort, pagination and hidden video comments obey focus and access gates', () => {
   expect(decide(query)).toMatchObject({ enabled: true, seek: '900002', sort: 'hot' });
   expect(decide({ ...query, interact: false })).toMatchObject({ enabled: false });

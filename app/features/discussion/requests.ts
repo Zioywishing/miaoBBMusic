@@ -1,13 +1,16 @@
+// Empty means absent. A redacted invalid ID (null) must stop fallback to a
+// different subject even when that subject has a valid numeric ID.
+type SubjectId = string | null;
 type Subject = {
   route: string;
-  oid: string;
+  oid: SubjectId;
   replyType: number;
-  commentId: string;
+  commentId: SubjectId;
   commentType: number;
-  articleId: string;
-  articleOid: string;
+  articleId: SubjectId;
+  articleOid: SubjectId;
   articleType: number;
-  dynamicId: string;
+  dynamicId: SubjectId;
   canonical: string;
   canonicalType: number;
   video: string;
@@ -100,9 +103,11 @@ function subject(e: Subject, canonical: boolean): Target | null {
   if (e.route === 'dynamic') {
     // Album notifications can resolve to an article whose fallback type is 17.
     if (e.oid && e.replyType === 11) return { oidStr: e.oid, replyType: 11 };
-    const oidStr = e.articleOid || e.oid || e.commentId || e.articleId || e.dynamicId;
+    const oidStr = [e.articleOid, e.oid, e.commentId, e.articleId, e.dynamicId].find(
+      (value) => value !== '' && value !== undefined,
+    );
     return oidStr
-      ? { oidStr, replyType: e.articleType || e.replyType || e.commentType || 17 }
+      ? { oidStr, replyType: e.articleType || Math.max(e.replyType, e.commentType) || 17 }
       : null;
   }
   if (e.route === 'comments' && e.oid) return { oidStr: e.oid, replyType: e.replyType || 1 };

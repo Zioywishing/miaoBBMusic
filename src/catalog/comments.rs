@@ -9,6 +9,17 @@ pub(crate) fn id(value: &Value) -> String {
     }
 }
 
+// Never forward opaque identifiers. An absent field permits a fallback, but a
+// present, invalid identifier still occupies its place in the subject order.
+fn subject_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => Some(String::new()),
+        Value::String(_) if s(value).is_empty() => Some(String::new()),
+        Value::String(_) if !s(value).bytes().all(|b| b.is_ascii_digit()) => None,
+        _ => Some(id(value)).filter(|v| !v.is_empty()),
+    }
+}
+
 pub(crate) fn discussion_input(route: &Route, extra: &Value) -> Value {
     let p = &route.params;
     let article = &extra["article"];
@@ -21,10 +32,10 @@ pub(crate) fn discussion_input(route: &Route, extra: &Value) -> Value {
     };
     let number = |v: &Value| u32::try_from(num(v)).unwrap_or_default();
     json!({
-        "route":route.name,"oid":id(&p["oidStr"]),"replyType":number(&p["replyType"]),
-        "commentId":id(&p["commentIdStr"]),"commentType":number(&p["commentType"]),
-        "articleOid":id(&article["commentIdStr"]),"articleId":id(&article["id"]),
-        "articleType":number(&article["commentType"]),"dynamicId":id(&p["dynamicId"]),
+        "route":route.name,"oid":subject_id(&p["oidStr"]),"replyType":number(&p["replyType"]),
+        "commentId":subject_id(&p["commentIdStr"]),"commentType":number(&p["commentType"]),
+        "articleOid":subject_id(&article["commentIdStr"]),"articleId":subject_id(&article["id"]),
+        "articleType":number(&article["commentType"]),"dynamicId":subject_id(&p["dynamicId"]),
         "canonical":id(&comments["oidStr"]),"canonicalType":number(&comments["replyType"]),
         "detail":detail.is_object(),"video":token(video),
         "aid":id(if detail.is_object(){&detail["aid"]}else{&p["aid"]}),

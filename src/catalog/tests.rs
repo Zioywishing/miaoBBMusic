@@ -1257,6 +1257,40 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
 }
 
 #[tokio::test]
+async fn dynamic_invalid_article_subject_cannot_borrow_the_list_comment_id() {
+    let (_dir, host) = fixture().await;
+    let owner = crate::script::Script::new().unwrap().program();
+    let route = Route::new(
+        "dynamic",
+        json!({"dynamicId":"dyn-draw-2","commentIdStr":"300011","commentType":11,"kind":"draw","liked":true}),
+    );
+    let mut page = super::load(
+        &host,
+        &route,
+        plan(&owner, &route, &Value::Null, Default::default()),
+        &owner,
+    )
+    .await
+    .unwrap();
+    let projection = discussion_input(&route, &page.extra);
+    assert!(projection["articleOid"].is_null());
+    assert!(!projection.to_string().contains("dyn-draw-2"));
+    let query = comment_query(&owner, &route, &page.extra).unwrap();
+    assert!(!query.enabled && query.target.is_none());
+    let extra = dynamic_supplement(&host, &route, &page.extra, query)
+        .await
+        .unwrap();
+    assert!(extra["comments"].is_null());
+    page.extra["article"]["commentIdStr"] = Value::Null;
+    page.extra["article"]["commentType"] = Value::Null;
+    let query = comment_query(&owner, &route, &page.extra).unwrap();
+    assert_eq!(
+        query.target,
+        Some(json!({"oidStr":"300011","replyType":11}))
+    );
+}
+
+#[tokio::test]
 async fn social_album_comments_keep_identity_and_never_replace_article_mutations() {
     let (_dir, host) = fixture().await;
     let owner = crate::script::Script::new().unwrap().program();
