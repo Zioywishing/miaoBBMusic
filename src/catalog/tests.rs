@@ -595,8 +595,11 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
     let (_, direct) = search_jump(&host, id).await.unwrap().unwrap();
     let r = route(&direct);
     let mut entry = load(&host, r).await.unwrap();
-    assert_eq!(entry.extra["cloudProgress"]["positionMs"], 88_000);
+    // Fresh local seek (< 60s) immediately wins without blocking detail() on video.cloudProgress.
+    assert!(entry.extra["cloudProgress"].is_null());
     assert_eq!(entry.extra["progressChecked"], true);
+    assert_eq!(entry.extra["cloudResumePending"], false);
+    assert_eq!(entry.extra["relationLoaded"], false);
     assert!(
         matches!(&hero(&entry).action,Action::Play{part_id,start_ms:12_000,..} if part_id == "1002")
     );
@@ -604,8 +607,9 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
     // synthetic 60 s parts. Give the first part a duration where it is valid.
     entry.extra["detail"]["parts"][0]["durationMs"] = json!(180_000);
     let fresh = detail_supplement(&host, r, &entry.extra).await.unwrap();
-    assert_eq!(fresh["cloudProgress"]["positionMs"], 88_000);
     assert_eq!(fresh["partId"], "1002");
+    assert_eq!(fresh["relationLoaded"], true);
+    assert!(fresh["detail"]["relation"].is_object());
     entry.extra["resume"]["watchedAt"] = json!(1);
     let stale = detail_supplement(&host, r, &entry.extra).await.unwrap();
     apply_detail_supplement(&mut entry, stale);
@@ -614,10 +618,11 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
     assert!(
         matches!(&hero(&entry).action,Action::Play{part_id,start_ms:12_000,..} if part_id == "1002")
     );
-    // Exercise the legacy, not-yet-checked path separately.
+    // Exercise the deferred-cloud path (as resolved concurrently with media.resolve).
     entry.extra["progressChecked"] = json!(false);
     let deferred = detail_supplement(&host, r, &entry.extra).await.unwrap();
     apply_detail_supplement(&mut entry, deferred);
+    assert_eq!(entry.extra["cloudProgress"]["positionMs"], 88_000);
     assert_eq!(entry.extra["partId"], "1000");
     assert!(
         matches!(&hero(&entry).action,Action::Play{part_id,start_ms:88_000,..} if part_id == "1000")
@@ -643,7 +648,56 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
         let fresh = load(&host, r).await.unwrap();
         assert_eq!(fresh.extra["partId"], "1000");
         assert_eq!(fresh.extra["startMs"], 0);
+        assert_eq!(fresh.extra["cloudResumePending"], true);
     }
+}
+
+#[tokio::test]
+async fn resolve_media_with_cloud_resume_runs_concurrently_and_preserves_dirty_relation() {
+    let (_dir, host) = fixture().await;
+    call(
+        &host,
+        "settings.update",
+        json!({"syncCloudHistory":true,"resumePlayback":true}),
+    )
+    .await
+    .unwrap();
+    let id = "BV1FIXTURE001";
+    let r = Route::new("detail", json!({"videoId": id}));
+    let mut entry = load(&host, &r).await.unwrap();
+    assert_eq!(entry.extra["cloudResumePending"], true);
+    assert_eq!(entry.extra["relationLoaded"], false);
+    assert!(entry.extra["detail"]["relation"].is_null());
+
+    // Give part 0 a 180s duration so fixture cloud progress (88s on cid 1000) is valid.
+    entry.extra["detail"]["parts"][0]["durationMs"] = json!(180_000);
+    // Simulate a multi-part video starting on part 1001 where cloud points to part 1000.
+    let mut play_payload = json!({
+        "videoId": id,
+        "partId": "1001",
+        "startMs": 0,
+        "quality": 64,
+        "cloudResume": build_cloud_resume_payload(&entry.extra),
+    });
+    let (media_res, cloud_res) = resolve_media_with_cloud_resume(&host, &mut play_payload).await;
+    assert!(media_res.is_ok(), "media resolve failed: {media_res:?}");
+    let cr = cloud_res.expect("cloud resume resolved");
+    assert_eq!(cr.part_id, "1000");
+    assert_eq!(cr.start_ms, 88_000);
+    assert!(cr.part_changed);
+    assert_eq!(cr.cloud_progress["positionMs"], 88_000);
+    assert_eq!(play_payload["partId"], "1000");
+    assert_eq!(play_payload["startMs"], 88_000);
+    assert!(play_payload.get("cloudResume").is_none());
+
+    // If user mutated relation before supplement arrives, apply_detail_supplement must preserve it!
+    let supplement = detail_supplement(&host, &r, &entry.extra).await.unwrap();
+    assert_eq!(supplement["detail"]["relation"]["liked"], false);
+    entry.extra["detail"]["relation"]["liked"] = json!(true);
+    entry.extra["_relationDirty"] = json!(true);
+    apply_detail_supplement(&mut entry, supplement);
+    assert_eq!(entry.extra["detail"]["relation"]["liked"], true);
+    assert_eq!(entry.extra["detail"]["relation"]["coined"], 0);
 }
 
 #[tokio::test]

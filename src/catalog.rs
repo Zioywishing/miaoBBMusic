@@ -63,7 +63,10 @@ mod tests;
 mod video;
 #[cfg(test)]
 use browse::search_jump;
-pub use video::{apply_detail_supplement, detail_supplement};
+pub use video::{
+    CloudResumeResolved, apply_detail_supplement, build_cloud_resume_payload, detail_supplement,
+    resolve_media_with_cloud_resume,
+};
 
 pub async fn load(host: &Host, route: &Route) -> Result<Page> {
     match route.name {

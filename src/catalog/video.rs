@@ -7,7 +7,11 @@ pub(super) async fn detail(host: &Host, route: &Route) -> Result<Page> {
         return Err("缺少视频编号".into());
     }
     let (detail, core, history) = tokio::join!(
-        call(host, "video.getDetail", json!({"videoId":requested_id})),
+        call(
+            host,
+            "video.getDetail",
+            json!({"videoId":requested_id,"deferRelation":true})
+        ),
         call(host, "app.getCoreSnapshot", json!({})),
         call(host, "history.list", json!({})),
     );
@@ -40,8 +44,9 @@ pub(super) async fn detail(host: &Host, route: &Route) -> Result<Page> {
         });
     let auto_resume =
         yes(&settings["resumePlayback"]) && explicit.is_none() && p["startMs"].is_null();
-    // Resolve the optional authenticated checkpoint before creating the
-    // autoplay action. A slow comments rail must not seek a playing video.
+    // Defer the authenticated cloud checkpoint so it runs in parallel with
+    // media.resolve (playurl) inside the playback resolver instead of blocking
+    // detail load serially before playurl even starts.
     let read_cloud = auto_resume
         && core["auth"]["status"] == "authenticated"
         && settings["syncCloudHistory"] != false
@@ -49,25 +54,16 @@ pub(super) async fn detail(host: &Host, route: &Route) -> Result<Page> {
         && !yes(&data["offline"])
         && num(&p["partId"]) == 0
         && num(&p["partNumber"]) == 0;
-    let query = json!({"videoId":bvid,"partId":data["parts"][0]["id"],"aid":data["aid"]});
-    let checkpoint = panel(host, "video.cloudProgress", &query, read_cloud).await;
-    let cloud = checkpoint
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|v| &v["progress"])
-        .unwrap_or(&Value::Null);
+    let local_val = previous.unwrap_or(&Value::Null);
     let resume = if auto_resume {
-        resume_candidate(
-            &data,
-            previous.unwrap_or(&Value::Null),
-            &core["auth"],
-            settings,
-            cloud,
-        )
+        resume_candidate(&data, local_val, &core["auth"], settings, &Value::Null)
     } else {
         None
     };
+    // A recent valid local seek (< 60s) always outranks cloud progress, so
+    // playback can start immediately without waiting on video.cloudProgress.
+    let local_fresh_wins = resume.is_some() && is_fresh_local_seek(local_val);
+    let cloud_resume_pending = read_cloud && !local_fresh_wins;
     let selected = explicit
         .filter(|&i| i < parts.len())
         .or_else(|| resume.map(|r| r.0))
@@ -90,19 +86,21 @@ pub(super) async fn detail(host: &Host, route: &Route) -> Result<Page> {
     });
     let favorite = contains_video(&core["favorites"], bvid);
     let keep_supplement = yes(&p["_keepSupplement"]);
+    let relation_loaded = data["relation"].is_object()
+        || yes(&data["offline"])
+        || core["auth"]["status"] != "authenticated"
+        || pgc.is_object();
     out.extra = json!({
         "detail":data,"videoId":playback_id,"partId":part_id,"startMs":start_ms,"auth":core["auth"],
         "settings":settings, "resume":previous, "autoResume":auto_resume, "favorite":favorite,
-        "cloudProgress":cloud,"progressChecked":read_cloud
+        "cloudProgress":Value::Null,"progressChecked":local_fresh_wins,
+        "cloudResumePending":cloud_resume_pending,"relationLoaded":relation_loaded
     });
     if !keep_supplement {
         out.extra["supplemented"] = json!(false);
         out.extra["related"] = json!([]);
         out.extra["tags"] = json!([]);
         out.extra["chapters"] = json!([]);
-    }
-    if let Err(error) = checkpoint {
-        out.extra["cloudProgressError"] = error.into();
     }
     let mut hero = clip_card(&data);
     let play = |ms| Action::Play {
@@ -349,6 +347,27 @@ fn contains_video(folder: &Value, bvid: &str) -> bool {
         || items(&folder["children"])
             .iter()
             .any(|child| contains_video(child, bvid))
+}
+
+fn is_fresh_local_seek(local: &Value) -> bool {
+    let position = num(&local["positionMs"]);
+    if position <= 5_000 {
+        return false;
+    }
+    let timestamp = num(&local["watchedAt"]);
+    if timestamp == 0 {
+        return false;
+    }
+    let watched = if timestamp < 1_000_000_000_000 {
+        timestamp * 1_000
+    } else {
+        timestamp
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    now.saturating_sub(watched) < 60_000
 }
 
 // These are the same guard intervals used for the manual resume prompt.
@@ -813,7 +832,12 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
         result["_chaptersPartId"] = extra["partId"].clone();
         return Ok(result);
     }
-    let (related, comments, tags, chapters, progress, blocked) = tokio::join!(
+    let need_relation = !yes(&extra["relationLoaded"])
+        && !data["relation"].is_object()
+        && extra["auth"]["status"] == "authenticated"
+        && !data["pgc"].is_object();
+    let relation_target = json!({"videoId":bvid,"authorId":data["authorId"]});
+    let (related, comments, tags, chapters, progress, relation, blocked) = tokio::join!(
         panel(
             host,
             "video.related",
@@ -839,9 +863,18 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
                 panel(host, "video.cloudProgress", &cloud_target, cloud).await
             }
         },
+        panel(host, "video.relation", &relation_target, need_relation),
         Blocklist::read(host),
     );
     let blocked = blocked?;
+    if need_relation {
+        if let Ok(Some(mut value)) = relation
+            && value["relation"].is_object()
+        {
+            result["detail"]["relation"] = value["relation"].take();
+        }
+        result["relationLoaded"] = json!(true);
+    }
     set_watch_comments(&mut result, comments, append, &blocked);
     for (key, field, response) in [
         ("related", "items", related),
@@ -923,7 +956,99 @@ pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
             }
         }
     }
-    if yes(&extra["autoResume"]) && num(&extra["startMs"]) > 0 {
+    // Preserve optimistic/committed user interaction mutations made while supplement was in flight.
+    if yes(&page.extra["_relationDirty"]) {
+        let mut merged = page.extra["detail"]["relation"].clone();
+        if let (Some(dst), Some(src)) = (
+            merged.as_object_mut(),
+            extra["detail"]["relation"].as_object(),
+        ) {
+            for (k, v) in src {
+                dst.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        extra["detail"]["relation"] = merged;
+        extra["_relationDirty"] = json!(true);
+        if page.extra["watchLater"].is_boolean() {
+            extra["watchLater"] = page.extra["watchLater"].clone();
+        }
+        if page.extra["favorite"].is_boolean() {
+            extra["favorite"] = page.extra["favorite"].clone();
+        }
+        if page.extra["detail"]["stats"].is_object() {
+            extra["detail"]["stats"] = page.extra["detail"]["stats"].clone();
+        }
+    } else if extra["detail"]["relation"].is_object() {
+        let rel = &extra["detail"]["relation"];
+        let favorite = yes(&extra["favorite"]) || yes(&rel["favorited"]);
+        let liked = yes(&rel["liked"]);
+        let following = yes(&rel["following"]);
+        let coined = num(&rel["coined"]);
+        let bvid = s(&extra["detail"]["bvid"]).if_empty(s(&extra["videoId"]));
+        for block in &mut page.blocks {
+            match block {
+                Block::Row { buttons, .. } => {
+                    for button in buttons {
+                        if let Action::Run("video.interact", p) = &mut button.action
+                            && matches!(s(&p["action"]), "follow" | "unfollow")
+                        {
+                            button.label = if following { "已关注" } else { "关注" }.into();
+                            button.active = following;
+                            p["action"] = json!(if following { "unfollow" } else { "follow" });
+                        }
+                    }
+                }
+                Block::Buttons(buttons) => {
+                    for button in buttons.iter_mut() {
+                        if let Action::Run("video.interact", p) = &mut button.action
+                            && matches!(s(&p["action"]), "like" | "unlike")
+                        {
+                            let label = if liked { "已赞" } else { "点赞" };
+                            button.label = format!(
+                                "{label} {}",
+                                count(&extra["detail"]["stats"]["like"])
+                            );
+                            button.active = liked;
+                            p["action"] = json!(if liked { "unlike" } else { "like" });
+                        } else if let Action::Go(r) = &button.action
+                            && r.name == "favorites"
+                            && s(&r.params["pick"]) == bvid
+                        {
+                            button.active = favorite;
+                        }
+                    }
+                    if coined >= 2 {
+                        for button in buttons.iter_mut() {
+                            if matches!(&button.action, Action::Confirm(_, a) if matches!(a.as_ref(), Action::Run("video.interact", p) if s(&p["action"]) == "coin"))
+                            {
+                                button.label = "已投 2 枚硬币".into();
+                                button.action = Action::None;
+                                button.active = true;
+                            }
+                        }
+                        buttons.retain(|button| {
+                            !matches!(&button.action, Action::Confirm(_, a) if matches!(a.as_ref(), Action::Run("video.interact", p) if s(&p["action"]) == "triple"))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Preserve a cloud resume decision already finalized by the playback resolver.
+    if yes(&page.extra["progressChecked"]) {
+        extra["progressChecked"] = json!(true);
+        extra["cloudResumePending"] = json!(false);
+        extra["partId"] = page.extra["partId"].clone();
+        extra["startMs"] = page.extra["startMs"].clone();
+        if page.extra["cloudProgress"].is_object() {
+            extra["cloudProgress"] = page.extra["cloudProgress"].clone();
+        }
+        if page.extra["cloudProgressError"].is_string() {
+            extra["cloudProgressError"] = page.extra["cloudProgressError"].clone();
+        }
+    }
+    if yes(&extra["autoResume"]) && num(&extra["startMs"]) > 0 && !yes(&page.extra["progressChecked"]) {
         for block in &mut page.blocks {
             match block {
                 Block::Hero(Card {
@@ -937,7 +1062,7 @@ pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
                     *start_ms = num(&extra["startMs"]);
                 }
                 Block::Buttons(buttons) => {
-                    for button in buttons {
+                    for button in buttons.iter_mut() {
                         if let Action::Replace(r) = &button.action
                             && r.name == "detail"
                             && num(&r.params["partId"]) > 0
@@ -952,6 +1077,233 @@ pub fn apply_detail_supplement(page: &mut Page, mut extra: Value) {
         }
     }
     page.extra = extra;
+}
+
+/// Outcome of resolving `video.cloudProgress` in parallel with `media.resolve`.
+#[derive(Clone, Debug)]
+pub struct CloudResumeResolved {
+    pub video_id: String,
+    pub part_id: String,
+    pub start_ms: u64,
+    pub part_changed: bool,
+    pub cloud_progress: Value,
+    pub error: Option<String>,
+}
+
+/// Build the compact cloud-resume descriptor passed to the playback resolver
+/// when `detail()` defers `video.cloudProgress` to run alongside `playurl`.
+pub fn build_cloud_resume_payload(extra: &Value) -> Value {
+    let data = &extra["detail"];
+    let bvid = s(&data["bvid"]).if_empty(s(&extra["videoId"]));
+    let parts: Vec<Value> = items(&data["parts"])
+        .iter()
+        .map(|part| json!({"id": part["id"], "durationMs": part["durationMs"]}))
+        .collect();
+    let default_part_id = parts
+        .first()
+        .map(|part| part["id"].clone())
+        .unwrap_or_else(|| extra["partId"].clone());
+    json!({
+        "videoId": extra["videoId"],
+        "bvid": bvid,
+        "aid": data["aid"],
+        "defaultPartId": default_part_id,
+        "durationMs": data["durationMs"],
+        "parts": parts,
+        "local": extra["resume"],
+        "auth": extra["auth"],
+        "settings": {
+            "resumePlayback": extra["settings"]["resumePlayback"],
+            "syncCloudHistory": extra["settings"]["syncCloudHistory"],
+        }
+    })
+}
+
+fn evaluate_cloud_resume(
+    cfg: &Value,
+    initial_part_id: &str,
+    initial_start_ms: u64,
+    cloud: &Value,
+    error: Option<String>,
+) -> CloudResumeResolved {
+    let detail_stub = json!({
+        "parts": cfg["parts"],
+        "durationMs": cfg["durationMs"],
+        "pgc": Value::Null,
+    });
+    let parts = items(&cfg["parts"]);
+    let (target_part_id, raw_start_ms) = if let Some((idx, ms)) = resume_candidate(
+        &detail_stub,
+        &cfg["local"],
+        &cfg["auth"],
+        &cfg["settings"],
+        cloud,
+    ) {
+        let part = parts.get(idx);
+        let pid = part
+            .map(|p| s(&p["id"]).to_owned())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| initial_part_id.to_owned());
+        let dur = part.map_or(0, |p| num(&p["durationMs"]));
+        let clamped = if dur > 0 && ms >= dur { 0 } else { ms };
+        (pid, clamped)
+    } else {
+        (initial_part_id.to_owned(), initial_start_ms)
+    };
+    CloudResumeResolved {
+        video_id: s(&cfg["videoId"]).to_owned(),
+        part_changed: !target_part_id.is_empty() && target_part_id != initial_part_id,
+        part_id: target_part_id,
+        start_ms: raw_start_ms,
+        cloud_progress: cloud.clone(),
+        error,
+    }
+}
+
+/// Resolves `media.resolve` and, when `payload["cloudResume"]` is present,
+/// concurrently resolves `video.cloudProgress` (bounded at 1500ms) so cloud
+/// resume adds zero serial wait to the critical path while preserving exact
+/// first-frame seek & multi-part cross-part resume.
+pub async fn resolve_media_with_cloud_resume(
+    host: &Host,
+    payload: &mut Value,
+) -> (Result<Value>, Option<CloudResumeResolved>) {
+    let cloud_cfg = payload
+        .as_object_mut()
+        .and_then(|obj| obj.remove("cloudResume"))
+        .filter(Value::is_object);
+
+    let dispatch_media = |req: Value| async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            host.dispatch("media.resolve", req),
+        )
+        .await
+        .map_err(|_| "播放地址请求超时，请重试".to_owned())
+        .and_then(|res| res.map_err(|e| e.to_string()))
+    };
+
+    let Some(cfg) = cloud_cfg else {
+        return (dispatch_media(payload.clone()).await, None);
+    };
+
+    let initial_part_id = s(&payload["partId"]).to_owned();
+    let initial_start_ms = payload["startMs"].as_u64().unwrap_or_default();
+    let cloud_query = json!({
+        "videoId": cfg["bvid"],
+        "partId": cfg["defaultPartId"],
+        "aid": cfg["aid"],
+    });
+    let cloud_fut = async {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            host.dispatch("video.cloudProgress", cloud_query),
+        )
+        .await
+        {
+            Ok(Ok(val)) => (val["progress"].clone(), None),
+            Ok(Err(err)) => (Value::Null, Some(err.to_string())),
+            Err(_) => (Value::Null, Some("加载超时，请重试".to_owned())),
+        }
+    };
+
+    // Guard to release an already-resolved source if this future is cancelled mid-flight.
+    struct LeaseGuard {
+        host: Host,
+        source_id: Option<String>,
+    }
+    impl Drop for LeaseGuard {
+        fn drop(&mut self) {
+            if let Some(sid) = self.source_id.take()
+                && !sid.is_empty()
+            {
+                let host = self.host.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = host.dispatch("media.release", json!({"sourceId": sid})).await;
+                    });
+                }
+            }
+        }
+    }
+
+    let is_multi_part = items(&cfg["parts"]).len() > 1;
+    if !is_multi_part {
+        let media_fut = dispatch_media(payload.clone());
+        let (media_res, (cloud_val, cloud_err)) = tokio::join!(media_fut, cloud_fut);
+        let outcome = evaluate_cloud_resume(
+            &cfg,
+            &initial_part_id,
+            initial_start_ms,
+            &cloud_val,
+            cloud_err,
+        );
+        payload["startMs"] = json!(outcome.start_ms);
+        return (media_res, Some(outcome));
+    }
+
+    // Multi-part video: race cloudProgress against initial media.resolve so a
+    // cross-part cloud checkpoint can cancel P1 immediately instead of waiting.
+    let media_fut = dispatch_media(payload.clone());
+    tokio::pin!(media_fut);
+    tokio::pin!(cloud_fut);
+    let mut media_res: Option<Result<Value>> = None;
+    let mut cloud_done: Option<(Value, Option<String>)> = None;
+
+    tokio::select! {
+        biased;
+        c = &mut cloud_fut => {
+            cloud_done = Some(c);
+        }
+        m = &mut media_fut => {
+            media_res = Some(m);
+        }
+    }
+
+    let (cloud_val, cloud_err) = match cloud_done {
+        Some(c) => c,
+        None => {
+            let mut guard = LeaseGuard {
+                host: host.clone(),
+                source_id: media_res
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|v| v["sourceId"].as_str())
+                    .map(str::to_owned),
+            };
+            let c = cloud_fut.await;
+            guard.source_id = None;
+            c
+        }
+    };
+    let outcome = evaluate_cloud_resume(
+        &cfg,
+        &initial_part_id,
+        initial_start_ms,
+        &cloud_val,
+        cloud_err,
+    );
+    payload["partId"] = json!(outcome.part_id);
+    payload["startMs"] = json!(outcome.start_ms);
+
+    if outcome.part_changed {
+        // Release P1 if it already completed; if still in flight, dropping media_fut cancels it.
+        if let Some(Ok(ref old_info)) = media_res
+            && let Some(sid) = old_info["sourceId"].as_str().filter(|s| !s.is_empty())
+        {
+            let _ = host
+                .dispatch("media.release", json!({"sourceId": sid}))
+                .await;
+        }
+        let target_res = dispatch_media(payload.clone()).await;
+        (target_res, Some(outcome))
+    } else {
+        let final_res = match media_res {
+            Some(res) => res,
+            None => media_fut.await,
+        };
+        (final_res, Some(outcome))
+    }
 }
 
 async fn panel(host: &Host, method: &str, payload: &Value, enabled: bool) -> Result<Option<Value>> {

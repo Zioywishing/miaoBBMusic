@@ -171,7 +171,11 @@ impl App {
                             || screen.page.extra["videoId"] == *video_id)
             }
             Some(Action::Live { room_id, .. }) => {
-                r.name == "live" && r.params["roomId"] == *room_id
+                r.name == "live"
+                    && (r.params["roomId"] == *room_id
+                        || screen.page.extra["room"]["roomId"] == *room_id
+                        || (screen.page.extra["room"]["shortId"].as_u64().unwrap_or(0) > 0
+                            && screen.page.extra["room"]["shortId"] == *room_id))
             }
             _ => false,
         }
@@ -201,7 +205,22 @@ impl App {
                 } else {
                     self.queue.begin(&a);
                     self.tracks.open(video_id, part_id);
-                    self.player.play(json!({"videoId":video_id,"partId":part_id,"title":title,"coverUrl":cover,"startMs":start_ms}));
+                    let mut play_payload = json!({
+                        "videoId": video_id,
+                        "partId": part_id,
+                        "title": title,
+                        "coverUrl": cover,
+                        "startMs": start_ms,
+                    });
+                    if matches!(self.screen.route.name, "detail" | "player")
+                        && self.screen.page.extra["cloudResumePending"] == true
+                        && self.screen.page.extra["videoId"] == *video_id
+                        && self.screen.page.extra["partId"] == *part_id
+                    {
+                        play_payload["cloudResume"] =
+                            catalog::build_cloud_resume_payload(&self.screen.page.extra);
+                    }
+                    self.player.play(play_payload);
                 }
                 self.media.title = title.clone();
                 self.media.cover = cover.clone();
@@ -367,6 +386,68 @@ impl App {
         let ready = self.player.status.video_ready;
         let status = self.player.status.clone();
         if self.player.poll() {
+            if let Some(cloud_res) = self.player.take_cloud_resume()
+                && matches!(self.screen.route.name, "detail" | "player")
+                && self.screen.page.extra["videoId"] == cloud_res.video_id
+            {
+                let page = self.screen.edit();
+                page.extra["progressChecked"] = json!(true);
+                page.extra["cloudResumePending"] = json!(false);
+                if let Some(err) = cloud_res.error {
+                    page.extra["cloudProgressError"] = json!(err);
+                } else {
+                    page.extra["cloudProgress"] = cloud_res.cloud_progress;
+                    if let Some(map) = page.extra.as_object_mut() {
+                        map.remove("cloudProgressError");
+                    }
+                }
+                page.extra["partId"] = json!(cloud_res.part_id);
+                page.extra["startMs"] = json!(cloud_res.start_ms);
+                for block in &mut page.blocks {
+                    match block {
+                        Block::Hero(card) => {
+                            if let Action::Play {
+                                part_id, start_ms, ..
+                            } = &mut card.action
+                            {
+                                *part_id = cloud_res.part_id.clone();
+                                *start_ms = cloud_res.start_ms;
+                            }
+                        }
+                        Block::Buttons(buttons) => {
+                            for button in buttons {
+                                if let Action::Replace(r) = &button.action
+                                    && r.name == "detail"
+                                    && !r.params["partId"].is_null()
+                                    && r.params["startMs"] == 0
+                                {
+                                    button.active = r.params["partId"] == cloud_res.part_id;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if cloud_res.part_changed {
+                    if let Some(Action::Play {
+                        part_id, start_ms, ..
+                    }) = &mut self.media.current
+                    {
+                        *part_id = cloud_res.part_id.clone();
+                        *start_ms = cloud_res.start_ms;
+                    }
+                    if let Some(route) = &mut self.media.route {
+                        route.params["partId"] = json!(cloud_res.part_id);
+                        route.params["startMs"] = json!(cloud_res.start_ms);
+                    }
+                    self.tracks.open(&cloud_res.video_id, &cloud_res.part_id);
+                    if self.in_stage() {
+                        self.queue.context(&self.screen.page.extra);
+                    }
+                    self.fetch_chapters();
+                }
+                self.invalidate();
+            }
             let pos = self.player.status.position_ms;
             if let Some(ms) = self.queue.loop_seek(pos) {
                 self.player.seek(ms)

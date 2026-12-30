@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, HttpBody};
@@ -20,6 +19,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::infrastructure::http::{ResettableClient, webpki_client_builder};
@@ -32,6 +32,14 @@ const LIVE_HLS_MAX_SESSIONS: usize = 64;
 const LIVE_HLS_MAX_SEGMENTS_PER_TOKEN: usize = 128;
 const LIVE_HLS_MAX_PLAYLIST_BYTES: usize = 512 * 1024;
 pub const UPSTREAM_BOUNDED_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const CDN_HEALTH_MAX_HOSTS: usize = 256;
+const CDN_FAIL_DEMOTE_TTL: Duration = Duration::from_secs(120);
+const CDN_REPEAT_FAIL_DEMOTE_TTL: Duration = Duration::from_secs(300);
+const CDN_SLOW_DEMOTE_TTL: Duration = Duration::from_secs(60);
+const CDN_BOUNDED_PREF_TTL: Duration = Duration::from_secs(600);
+const DEFAULT_MEDIA_HEDGE_DELAY: Duration = Duration::from_millis(200);
+const DEFAULT_LIVE_HLS_HEDGE_DELAY: Duration = Duration::from_millis(300);
+const MAX_HEDGED_INFLIGHT: usize = 3;
 const CHROME_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
@@ -247,6 +255,116 @@ impl LiveHlsRegistry {
     }
 }
 
+#[derive(Clone, Debug)]
+struct HostHealthEntry {
+    demoted_until: Option<Instant>,
+    slow_until: Option<Instant>,
+    prefers_bounded_until: Option<Instant>,
+    consecutive_failures: u32,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct CdnHostHealth {
+    hosts: HashMap<String, HostHealthEntry>,
+}
+
+fn url_host_key(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+impl CdnHostHealth {
+    fn host_rank(&self, url: &str, now: Instant) -> u8 {
+        let Some(key) = url_host_key(url) else {
+            return 0;
+        };
+        let Some(entry) = self.hosts.get(&key) else {
+            return 0;
+        };
+        if entry.demoted_until.is_some_and(|until| until > now) {
+            2
+        } else if entry.slow_until.is_some_and(|until| until > now) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn prefers_bounded(&self, url: &str, now: Instant) -> bool {
+        if host_prefers_bounded_range(url) {
+            return true;
+        }
+        let Some(key) = url_host_key(url) else {
+            return false;
+        };
+        self.hosts
+            .get(&key)
+            .and_then(|entry| entry.prefers_bounded_until)
+            .is_some_and(|until| until > now)
+    }
+
+    fn entry_mut(&mut self, url: &str, now: Instant) -> Option<&mut HostHealthEntry> {
+        let key = url_host_key(url)?;
+        if !self.hosts.contains_key(&key) && self.hosts.len() >= CDN_HEALTH_MAX_HOSTS {
+            if let Some(oldest_key) = self
+                .hosts
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(k, _)| k.clone())
+            {
+                self.hosts.remove(&oldest_key);
+            }
+        }
+        let entry = self.hosts.entry(key).or_insert_with(|| HostHealthEntry {
+            demoted_until: None,
+            slow_until: None,
+            prefers_bounded_until: None,
+            consecutive_failures: 0,
+            last_seen: now,
+        });
+        entry.last_seen = now;
+        Some(entry)
+    }
+
+    fn record_success(&mut self, url: &str, learned_bounded: bool, now: Instant) {
+        if let Some(entry) = self.entry_mut(url, now) {
+            entry.demoted_until = None;
+            entry.slow_until = None;
+            entry.consecutive_failures = 0;
+            if learned_bounded {
+                entry.prefers_bounded_until = Some(now + CDN_BOUNDED_PREF_TTL);
+            }
+        }
+    }
+
+    fn record_failure(&mut self, url: &str, now: Instant) {
+        if let Some(entry) = self.entry_mut(url, now) {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            let ttl = if entry.consecutive_failures >= 2 {
+                CDN_REPEAT_FAIL_DEMOTE_TTL
+            } else {
+                CDN_FAIL_DEMOTE_TTL
+            };
+            entry.demoted_until = Some(now + ttl);
+        }
+    }
+
+    fn record_slow(&mut self, url: &str, now: Instant) {
+        if let Some(entry) = self.entry_mut(url, now) {
+            entry.slow_until = Some(now + CDN_SLOW_DEMOTE_TTL);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hosts.clear();
+    }
+}
+
 pub struct NativeMediaGateway {
     origin: String,
     listener: Mutex<Option<TcpListener>>,
@@ -255,7 +373,10 @@ pub struct NativeMediaGateway {
     remote_client: ResettableClient,
     network_generation: watch::Sender<u64>,
     image_resolver: RwLock<CompositeImageResolver>,
+    cdn_health: RwLock<CdnHostHealth>,
     upstream_chunk_bytes: u64,
+    media_hedge_delay: Duration,
+    live_hls_hedge_delay: Duration,
 }
 
 impl NativeMediaGateway {
@@ -293,7 +414,10 @@ impl NativeMediaGateway {
             .expect("valid media proxy client"),
             network_generation,
             image_resolver: RwLock::new(CompositeImageResolver::new()),
+            cdn_health: RwLock::new(CdnHostHealth::default()),
             upstream_chunk_bytes: UPSTREAM_BOUNDED_CHUNK_BYTES,
+            media_hedge_delay: DEFAULT_MEDIA_HEDGE_DELAY,
+            live_hls_hedge_delay: DEFAULT_LIVE_HLS_HEDGE_DELAY,
         })
     }
 
@@ -302,6 +426,10 @@ impl NativeMediaGateway {
     /// reconnect immediately on the new network.
     pub fn reset_network_connections(&self) {
         let _ = self.remote_client.reset();
+        self.cdn_health
+            .write()
+            .expect("cdn health lock poisoned")
+            .clear();
         self.network_generation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
@@ -1179,6 +1307,245 @@ fn build_hls_playlist_response(rewritten: String) -> Response<Body> {
         .expect("valid hls playlist response")
 }
 
+enum LivePlaylistAttempt {
+    Ok {
+        attempt_id: usize,
+        source_idx: usize,
+        url: String,
+        base_url: reqwest::Url,
+        playlist_text: String,
+    },
+    HttpStatus {
+        attempt_id: usize,
+        url: String,
+        status: StatusCode,
+    },
+    Failed {
+        attempt_id: usize,
+        url: String,
+    },
+}
+
+enum LivePlaylistSelect {
+    Ok {
+        winning_idx: usize,
+        base_url: reqwest::Url,
+        playlist_text: String,
+    },
+    Status(StatusCode),
+    NetworkChanged,
+    Exhausted,
+}
+
+async fn select_live_hls_playlist(
+    gateway: &Arc<NativeMediaGateway>,
+    playlist_urls: &[String],
+    start_idx: usize,
+    net_rx: &mut watch::Receiver<u64>,
+) -> LivePlaylistSelect {
+    let now = Instant::now();
+    let mut ordered: Vec<(usize, String)> = (0..playlist_urls.len())
+        .map(|offset| {
+            let idx = (start_idx + offset) % playlist_urls.len();
+            (idx, playlist_urls[idx].clone())
+        })
+        .collect();
+    if ordered.len() > 1 {
+        let health = gateway.cdn_health.read().expect("cdn health lock poisoned");
+        ordered.sort_by_key(|(_, url)| health.host_rank(url, now));
+    }
+
+    let hedge_delay = gateway.live_hls_hedge_delay;
+    let mut in_flight: JoinSet<LivePlaylistAttempt> = JoinSet::new();
+    let mut pending: HashMap<usize, (String, Instant)> = HashMap::new();
+    let mut next_attempt_id = 0usize;
+    let mut next_idx = 0usize;
+    let mut last_launch = Instant::now();
+    let mut fallback_status: Option<StatusCode> = None;
+
+    let spawn_one = |in_flight: &mut JoinSet<LivePlaylistAttempt>,
+                     pending: &mut HashMap<usize, (String, Instant)>,
+                     next_attempt_id: &mut usize,
+                     last_launch: &mut Instant,
+                     source_idx: usize,
+                     url: String| {
+        let attempt_id = *next_attempt_id;
+        *next_attempt_id = next_attempt_id.wrapping_add(1);
+        let launched = Instant::now();
+        *last_launch = launched;
+        pending.insert(attempt_id, (url.clone(), launched));
+        let gw = Arc::clone(gateway);
+        let mut task_net_rx = gw.network_generation.subscribe();
+        in_flight.spawn(async move {
+            let upstream = match send_cancellable(gw.live_request(&url, None), &mut task_net_rx).await {
+                UpstreamSend::Response(resp) => resp,
+                UpstreamSend::NetworkChanged | UpstreamSend::Failed => {
+                    return LivePlaylistAttempt::Failed { attempt_id, url };
+                }
+            };
+            let status = upstream.status();
+            if !status.is_success() {
+                return LivePlaylistAttempt::HttpStatus {
+                    attempt_id,
+                    url,
+                    status,
+                };
+            }
+            let base_url = upstream.url().clone();
+            let Some(raw_bytes) =
+                read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES, &mut task_net_rx).await
+            else {
+                return LivePlaylistAttempt::Failed { attempt_id, url };
+            };
+            let Ok(playlist_text) = String::from_utf8(raw_bytes) else {
+                return LivePlaylistAttempt::Failed { attempt_id, url };
+            };
+            LivePlaylistAttempt::Ok {
+                attempt_id,
+                source_idx,
+                url,
+                base_url,
+                playlist_text,
+            }
+        });
+    };
+
+    if let Some((source_idx, url)) = ordered.first().cloned() {
+        next_idx = 1;
+        spawn_one(
+            &mut in_flight,
+            &mut pending,
+            &mut next_attempt_id,
+            &mut last_launch,
+            source_idx,
+            url,
+        );
+    }
+
+    while next_idx < ordered.len() || !in_flight.is_empty() {
+        let can_hedge = next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT;
+        let deadline = tokio::time::Instant::from_std(last_launch + hedge_delay);
+        tokio::select! {
+            biased;
+            changed = net_rx.changed() => {
+                in_flight.abort_all();
+                if changed.is_ok() {
+                    return LivePlaylistSelect::NetworkChanged;
+                }
+                return LivePlaylistSelect::Exhausted;
+            }
+            Some(joined) = in_flight.join_next() => {
+                match joined {
+                    Ok(LivePlaylistAttempt::Ok {
+                        attempt_id,
+                        source_idx,
+                        url,
+                        base_url,
+                        playlist_text,
+                    }) => {
+                        pending.remove(&attempt_id);
+                        let now = Instant::now();
+                        {
+                            let mut health =
+                                gateway.cdn_health.write().expect("cdn health lock poisoned");
+                            health.record_success(&url, false, now);
+                            for (loser_url, launched_at) in pending.values() {
+                                if loser_url != &url
+                                    && now.saturating_duration_since(*launched_at) >= hedge_delay
+                                {
+                                    health.record_slow(loser_url, now);
+                                }
+                            }
+                        }
+                        in_flight.abort_all();
+                        return LivePlaylistSelect::Ok {
+                            winning_idx: source_idx,
+                            base_url,
+                            playlist_text,
+                        };
+                    }
+                    Ok(LivePlaylistAttempt::HttpStatus {
+                        attempt_id,
+                        url,
+                        status,
+                    }) => {
+                        pending.remove(&attempt_id);
+                        let has_more = next_idx < ordered.len() || !in_flight.is_empty();
+                        if should_failover_status(status) && has_more {
+                            gateway
+                                .cdn_health
+                                .write()
+                                .expect("cdn health lock poisoned")
+                                .record_failure(&url, Instant::now());
+                            fallback_status = Some(status);
+                            if next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT {
+                                let (source_idx, next_url) = ordered[next_idx].clone();
+                                next_idx += 1;
+                                spawn_one(
+                                    &mut in_flight,
+                                    &mut pending,
+                                    &mut next_attempt_id,
+                                    &mut last_launch,
+                                    source_idx,
+                                    next_url,
+                                );
+                            }
+                        } else if !should_failover_status(status) {
+                            in_flight.abort_all();
+                            return LivePlaylistSelect::Status(status);
+                        } else {
+                            gateway
+                                .cdn_health
+                                .write()
+                                .expect("cdn health lock poisoned")
+                                .record_failure(&url, Instant::now());
+                            fallback_status = Some(status);
+                        }
+                    }
+                    Ok(LivePlaylistAttempt::Failed { attempt_id, url }) => {
+                        pending.remove(&attempt_id);
+                        gateway
+                            .cdn_health
+                            .write()
+                            .expect("cdn health lock poisoned")
+                            .record_failure(&url, Instant::now());
+                        if next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT {
+                            let (source_idx, next_url) = ordered[next_idx].clone();
+                            next_idx += 1;
+                            spawn_one(
+                                &mut in_flight,
+                                &mut pending,
+                                &mut next_attempt_id,
+                                &mut last_launch,
+                                source_idx,
+                                next_url,
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if can_hedge => {
+                let (source_idx, next_url) = ordered[next_idx].clone();
+                next_idx += 1;
+                spawn_one(
+                    &mut in_flight,
+                    &mut pending,
+                    &mut next_attempt_id,
+                    &mut last_launch,
+                    source_idx,
+                    next_url,
+                );
+            }
+        }
+    }
+
+    match fallback_status {
+        Some(status) => LivePlaylistSelect::Status(status),
+        None => LivePlaylistSelect::Exhausted,
+    }
+}
+
 async fn serve_live_hls_playlist(
     State(gateway): State<Arc<NativeMediaGateway>>,
     Path(token): Path<String>,
@@ -1198,52 +1565,29 @@ async fn serve_live_hls_playlist(
     }
     let start_idx = session.active_index.load(Ordering::Relaxed) % session.playlist_urls.len();
     let mut net_rx = gateway.network_generation.subscribe();
-    let mut chosen: Option<(usize, reqwest::Response)> = None;
     let mut retried_after_network_change = false;
-    'outer: loop {
-        for offset in 0..session.playlist_urls.len() {
-            let idx = (start_idx + offset) % session.playlist_urls.len();
-            let candidate_url = &session.playlist_urls[idx];
-            let upstream = match send_cancellable(
-                gateway.live_request(candidate_url, None),
-                &mut net_rx,
-            )
+    let (winning_idx, base_url, playlist_text) = loop {
+        match select_live_hls_playlist(&gateway, &session.playlist_urls, start_idx, &mut net_rx)
             .await
-            {
-                UpstreamSend::Response(resp) => resp,
-                UpstreamSend::NetworkChanged if !retried_after_network_change => {
-                    retried_after_network_change = true;
-                    continue 'outer;
-                }
-                UpstreamSend::NetworkChanged | UpstreamSend::Failed => continue,
-            };
-            let status = upstream.status();
-            let has_more = offset + 1 < session.playlist_urls.len();
-            if should_failover_status(status) && has_more {
+        {
+            LivePlaylistSelect::Ok {
+                winning_idx,
+                base_url,
+                playlist_text,
+            } => break (winning_idx, base_url, playlist_text),
+            LivePlaylistSelect::NetworkChanged if !retried_after_network_change => {
+                retried_after_network_change = true;
                 continue;
             }
-            chosen = Some((idx, upstream));
-            break 'outer;
+            LivePlaylistSelect::Status(status) => {
+                return response(status, Body::empty(), &[], None);
+            }
+            LivePlaylistSelect::NetworkChanged | LivePlaylistSelect::Exhausted => {
+                return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+            }
         }
-        break;
-    }
-    let Some((winning_idx, upstream)) = chosen else {
-        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
     };
-    let status = upstream.status();
-    if !status.is_success() {
-        return response(status, Body::empty(), &[], None);
-    }
     session.active_index.store(winning_idx, Ordering::Relaxed);
-    let base_url = upstream.url().clone();
-    let Some(raw_bytes) =
-        read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES, &mut net_rx).await
-    else {
-        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
-    };
-    let Ok(playlist_text) = String::from_utf8(raw_bytes) else {
-        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
-    };
     #[cfg(test)]
     let allow_insecure = session.allow_insecure_for_test;
     #[cfg(not(test))]
@@ -1398,6 +1742,263 @@ struct MediaQuery {
     variant_only: bool,
 }
 
+enum SeekableAttemptOutcome {
+    Response {
+        attempt_id: usize,
+        source_idx: usize,
+        url: String,
+        resp: reqwest::Response,
+        used_bounded: bool,
+        is_bounded_retry: bool,
+    },
+    Failed {
+        attempt_id: usize,
+        url: String,
+    },
+}
+
+enum SeekableSelect {
+    Chosen(usize, reqwest::Response, bool),
+    NetworkChanged,
+    Exhausted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_seekable_upstream(
+    gateway: &Arc<NativeMediaGateway>,
+    candidates: &[(usize, String)],
+    cookie_header: Option<&HeaderValue>,
+    referer: Option<&HeaderValue>,
+    req_range: ClientRange,
+    chunk_bytes: u64,
+    net_rx: &mut watch::Receiver<u64>,
+) -> SeekableSelect {
+    let now = Instant::now();
+    let mut ordered = candidates.to_vec();
+    if ordered.len() > 1 {
+        let health = gateway.cdn_health.read().expect("cdn health lock poisoned");
+        ordered.sort_by_key(|(_, url)| health.host_rank(url, now));
+    }
+
+    let can_bound = range_exceeds_chunk(req_range, chunk_bytes);
+    let hedge_delay = gateway.media_hedge_delay;
+    let mut in_flight: JoinSet<SeekableAttemptOutcome> = JoinSet::new();
+    let mut pending: HashMap<usize, (String, Instant, bool)> = HashMap::new();
+    let mut next_attempt_id = 0usize;
+    let mut next_idx = 0usize;
+    let mut last_launch = Instant::now();
+    let mut fallback: Option<(usize, reqwest::Response, bool)> = None;
+
+    let spawn_one = |in_flight: &mut JoinSet<SeekableAttemptOutcome>,
+                     pending: &mut HashMap<usize, (String, Instant, bool)>,
+                     next_attempt_id: &mut usize,
+                     last_launch: &mut Instant,
+                     source_idx: usize,
+                     url: String,
+                     force_bounded: bool,
+                     is_bounded_retry: bool| {
+        let attempt_id = *next_attempt_id;
+        *next_attempt_id = next_attempt_id.wrapping_add(1);
+        let launched = Instant::now();
+        *last_launch = launched;
+        let used_bounded = can_bound
+            && (force_bounded
+                || gateway
+                    .cdn_health
+                    .read()
+                    .expect("cdn health lock poisoned")
+                    .prefers_bounded(&url, launched));
+        let range_hdr = if used_bounded {
+            bounded_range_header(req_range.start, req_range.end, chunk_bytes)
+        } else {
+            full_range_header(req_range)
+        };
+        pending.insert(attempt_id, (url.clone(), launched, is_bounded_retry));
+        let gw = Arc::clone(gateway);
+        let cookie = cookie_header.cloned();
+        let ref_hdr = referer.cloned();
+        let mut task_net_rx = gw.network_generation.subscribe();
+        in_flight.spawn(async move {
+            let request = gw.remote_request(&url, cookie.as_ref(), ref_hdr.as_ref(), Some(&range_hdr));
+            match send_cancellable(request, &mut task_net_rx).await {
+                UpstreamSend::Response(resp) => SeekableAttemptOutcome::Response {
+                    attempt_id,
+                    source_idx,
+                    url,
+                    resp,
+                    used_bounded,
+                    is_bounded_retry,
+                },
+                UpstreamSend::NetworkChanged | UpstreamSend::Failed => {
+                    SeekableAttemptOutcome::Failed { attempt_id, url }
+                }
+            }
+        });
+    };
+
+    if let Some((source_idx, url)) = ordered.first().cloned() {
+        next_idx = 1;
+        spawn_one(
+            &mut in_flight,
+            &mut pending,
+            &mut next_attempt_id,
+            &mut last_launch,
+            source_idx,
+            url,
+            false,
+            false,
+        );
+    }
+
+    while next_idx < ordered.len() || !in_flight.is_empty() {
+        let can_hedge = next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT;
+        let deadline = tokio::time::Instant::from_std(last_launch + hedge_delay);
+        tokio::select! {
+            biased;
+            changed = net_rx.changed() => {
+                in_flight.abort_all();
+                if changed.is_ok() {
+                    return SeekableSelect::NetworkChanged;
+                }
+                return SeekableSelect::Exhausted;
+            }
+            Some(joined) = in_flight.join_next() => {
+                match joined {
+                    Ok(SeekableAttemptOutcome::Response {
+                        attempt_id,
+                        source_idx,
+                        url,
+                        resp,
+                        used_bounded,
+                        is_bounded_retry,
+                    }) => {
+                        pending.remove(&attempt_id);
+                        let status = resp.status();
+                        if can_bound && !used_bounded && should_retry_bounded_range(status) {
+                            spawn_one(
+                                &mut in_flight,
+                                &mut pending,
+                                &mut next_attempt_id,
+                                &mut last_launch,
+                                source_idx,
+                                url,
+                                true,
+                                true,
+                            );
+                            if next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT {
+                                let (next_source_idx, next_url) = ordered[next_idx].clone();
+                                next_idx += 1;
+                                spawn_one(
+                                    &mut in_flight,
+                                    &mut pending,
+                                    &mut next_attempt_id,
+                                    &mut last_launch,
+                                    next_source_idx,
+                                    next_url,
+                                    false,
+                                    false,
+                                );
+                            }
+                            continue;
+                        }
+                        let has_more = next_idx < ordered.len() || !in_flight.is_empty();
+                        if should_failover_status(status) && has_more {
+                            gateway
+                                .cdn_health
+                                .write()
+                                .expect("cdn health lock poisoned")
+                                .record_failure(&url, Instant::now());
+                            fallback = Some((source_idx, resp, used_bounded));
+                            if next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT {
+                                let (next_source_idx, next_url) = ordered[next_idx].clone();
+                                next_idx += 1;
+                                spawn_one(
+                                    &mut in_flight,
+                                    &mut pending,
+                                    &mut next_attempt_id,
+                                    &mut last_launch,
+                                    next_source_idx,
+                                    next_url,
+                                    false,
+                                    false,
+                                );
+                            }
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if status.is_success() {
+                            let mut health =
+                                gateway.cdn_health.write().expect("cdn health lock poisoned");
+                            health.record_success(&url, is_bounded_retry, now);
+                            for (loser_url, launched_at, loser_retry) in pending.values() {
+                                if loser_url != &url
+                                    && (*loser_retry
+                                        || now.saturating_duration_since(*launched_at)
+                                            >= hedge_delay)
+                                {
+                                    health.record_slow(loser_url, now);
+                                }
+                            }
+                        } else if should_failover_status(status) {
+                            gateway
+                                .cdn_health
+                                .write()
+                                .expect("cdn health lock poisoned")
+                                .record_failure(&url, now);
+                        }
+                        in_flight.abort_all();
+                        return SeekableSelect::Chosen(source_idx, resp, used_bounded);
+                    }
+                    Ok(SeekableAttemptOutcome::Failed { attempt_id, url }) => {
+                        pending.remove(&attempt_id);
+                        gateway
+                            .cdn_health
+                            .write()
+                            .expect("cdn health lock poisoned")
+                            .record_failure(&url, Instant::now());
+                        if next_idx < ordered.len() && in_flight.len() < MAX_HEDGED_INFLIGHT {
+                            let (next_source_idx, next_url) = ordered[next_idx].clone();
+                            next_idx += 1;
+                            spawn_one(
+                                &mut in_flight,
+                                &mut pending,
+                                &mut next_attempt_id,
+                                &mut last_launch,
+                                next_source_idx,
+                                next_url,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if can_hedge => {
+                let (next_source_idx, next_url) = ordered[next_idx].clone();
+                next_idx += 1;
+                spawn_one(
+                    &mut in_flight,
+                    &mut pending,
+                    &mut next_attempt_id,
+                    &mut last_launch,
+                    next_source_idx,
+                    next_url,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    match fallback {
+        Some((source_idx, resp, used_bounded)) => {
+            SeekableSelect::Chosen(source_idx, resp, used_bounded)
+        }
+        None => SeekableSelect::Exhausted,
+    }
+}
+
 async fn serve_media(
     State(gateway): State<Arc<NativeMediaGateway>>,
     Path(token): Path<String>,
@@ -1484,47 +2085,39 @@ async fn serve_media(
         let mut net_rx = gateway.network_generation.subscribe();
         let mut chosen: Option<(usize, reqwest::Response, bool)> = None;
         let mut retried_after_network_change = false;
-        'outer: loop {
-            for (attempt_idx, (source_idx, candidate_url, is_variant)) in
-                attempts.iter().enumerate()
-            {
-                let mut used_bounded = false;
-                let upstream_res = if let Some(req_range) = effective_range {
-                    let can_bound = range_exceeds_chunk(req_range, chunk_bytes);
-                    let prefer_bounded = can_bound && host_prefers_bounded_range(candidate_url);
-                    let initial_range = if prefer_bounded {
-                        used_bounded = true;
-                        bounded_range_header(req_range.start, req_range.end, chunk_bytes)
-                    } else {
-                        full_range_header(req_range)
-                    };
-                    let request = gateway.remote_request(
-                        candidate_url,
-                        cookie_header.as_ref(),
-                        referer.as_ref(),
-                        Some(&initial_range),
-                    );
-                    let first = send_cancellable(request, &mut net_rx).await;
-                    match first {
-                        UpstreamSend::Response(resp)
-                            if can_bound
-                                && !used_bounded
-                                && should_retry_bounded_range(resp.status()) =>
-                        {
-                            used_bounded = true;
-                            let bounded =
-                                bounded_range_header(req_range.start, req_range.end, chunk_bytes);
-                            let retry_req = gateway.remote_request(
-                                candidate_url,
-                                cookie_header.as_ref(),
-                                referer.as_ref(),
-                                Some(&bounded),
-                            );
-                            send_cancellable(retry_req, &mut net_rx).await
-                        }
-                        other => other,
+        if let Some(req_range) = effective_range {
+            let seekable_candidates: Vec<(usize, String)> = attempts
+                .iter()
+                .map(|(source_idx, url, _)| (*source_idx, url.clone()))
+                .collect();
+            loop {
+                match select_seekable_upstream(
+                    &gateway,
+                    &seekable_candidates,
+                    cookie_header.as_ref(),
+                    referer.as_ref(),
+                    req_range,
+                    chunk_bytes,
+                    &mut net_rx,
+                )
+                .await
+                {
+                    SeekableSelect::Chosen(source_idx, resp, used_bounded) => {
+                        chosen = Some((source_idx, resp, used_bounded));
+                        break;
                     }
-                } else {
+                    SeekableSelect::NetworkChanged if !retried_after_network_change => {
+                        retried_after_network_change = true;
+                        continue;
+                    }
+                    SeekableSelect::NetworkChanged | SeekableSelect::Exhausted => break,
+                }
+            }
+        } else {
+            'outer: loop {
+                for (attempt_idx, (source_idx, candidate_url, is_variant)) in
+                    attempts.iter().enumerate()
+                {
                     let request = if let Some(headers) = headers {
                         let mut headers = headers.clone();
                         if let Some(range) = raw_client_range {
@@ -1539,30 +2132,29 @@ async fn serve_media(
                             raw_client_range,
                         )
                     };
-                    send_cancellable(request, &mut net_rx).await
-                };
-                let upstream = match upstream_res {
-                    UpstreamSend::Response(resp) => resp,
-                    UpstreamSend::NetworkChanged if !retried_after_network_change => {
-                        retried_after_network_change = true;
-                        continue 'outer;
+                    let upstream = match send_cancellable(request, &mut net_rx).await {
+                        UpstreamSend::Response(resp) => resp,
+                        UpstreamSend::NetworkChanged if !retried_after_network_change => {
+                            retried_after_network_change = true;
+                            continue 'outer;
+                        }
+                        UpstreamSend::NetworkChanged | UpstreamSend::Failed => continue,
+                    };
+                    let status = upstream.status();
+                    let has_more_candidates = attempt_idx + 1 < attempts.len();
+                    let should_retry = if *is_variant {
+                        should_failover_variant_status(status)
+                    } else {
+                        should_failover_status(status)
+                    };
+                    if should_retry && has_more_candidates {
+                        continue;
                     }
-                    UpstreamSend::NetworkChanged | UpstreamSend::Failed => continue,
-                };
-                let status = upstream.status();
-                let has_more_candidates = attempt_idx + 1 < attempts.len();
-                let should_retry = if *is_variant {
-                    should_failover_variant_status(status)
-                } else {
-                    should_failover_status(status)
-                };
-                if should_retry && has_more_candidates {
-                    continue;
+                    chosen = Some((*source_idx, upstream, false));
+                    break 'outer;
                 }
-                chosen = Some((*source_idx, upstream, used_bounded));
-                break 'outer;
+                break;
             }
-            break;
         }
         let Some((winning_idx, upstream, used_bounded)) = chosen else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
@@ -2771,5 +3363,226 @@ mod tests {
         let r_redir = client.get(&redir_failover_url).send().await.unwrap();
         assert_eq!(r_redir.status(), reqwest::StatusCode::OK);
         assert_eq!(r_redir.bytes().await.unwrap().as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn hedged_race_beats_stalled_cdn_demotes_slow_host_and_resets_on_network_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload = b"fast-backup-video-bytes".to_vec();
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_srv = Arc::clone(&slow_hits);
+        let slow_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = slow_listener.accept().await {
+                let hits = Arc::clone(&slow_hits_srv);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(2_500)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+                        .await;
+                });
+            }
+        });
+
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits_srv = Arc::clone(&fast_hits);
+        let fast_payload = payload.clone();
+        let fast_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = fast_listener.accept().await {
+                let hits = Arc::clone(&fast_hits_srv);
+                let data = fast_payload.clone();
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len() - 1,
+                        data.len(),
+                        data.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                });
+            }
+        });
+
+        let mut gw = NativeMediaGateway::bind_local().await.unwrap();
+        gw.media_hedge_delay = Duration::from_millis(40);
+        let gateway = Arc::new(gw);
+
+        let url_a = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![
+                        format!("http://{slow_addr}/a.m4s"),
+                        format!("http://{fast_addr}/a.m4s"),
+                    ],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+        // A second distinct registration pointing at the same slow+fast hosts verifies cross-video host health!
+        let url_b = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![
+                        format!("http://{slow_addr}/b.m4s"),
+                        format!("http://{fast_addr}/b.m4s"),
+                    ],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+
+        let server = Arc::clone(&gateway);
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Request 1: hedged backup wins well before the 600ms stall on slow_addr.
+        let t0 = Instant::now();
+        let resp1 = client.get(&url_a).send().await.unwrap();
+        assert_eq!(resp1.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp1.bytes().await.unwrap().as_ref(), payload.as_slice());
+        assert!(
+            t0.elapsed() < Duration::from_millis(1_500),
+            "hedged race should beat 2500ms stall, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+
+        // Request 2 (different video token, same hosts): slow_addr is soft-demoted, so fast_addr goes first with 0 slow hits!
+        let t1 = Instant::now();
+        let resp2 = client.get(&url_b).send().await.unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp2.bytes().await.unwrap().as_ref(), payload.as_slice());
+        assert!(t1.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(
+            slow_hits.load(Ordering::SeqCst),
+            1,
+            "demoted slow host should be skipped on subsequent videos"
+        );
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
+
+        // Network reset clears learned host health.
+        gateway.reset_network_connections();
+        let rank = gateway
+            .cdn_health
+            .read()
+            .unwrap()
+            .host_rank(&format!("http://{slow_addr}/b.m4s"), Instant::now());
+        assert_eq!(rank, 0);
+    }
+
+    #[tokio::test]
+    async fn live_hls_playlist_hedged_race_beats_stalled_primary_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let slow_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = slow_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(2_500)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 7\r\nConnection: close\r\n\r\n#EXTM3U")
+                        .await;
+                });
+            }
+        });
+
+        let fast_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = fast_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:1.0,\nseg0.m4s\n";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut gw = NativeMediaGateway::bind_local().await.unwrap();
+        gw.live_hls_hedge_delay = Duration::from_millis(40);
+        let gateway = Arc::new(gw);
+        let token = Uuid::new_v4().simple().to_string();
+        gateway.live_hls.write().unwrap().insert(
+            token.clone(),
+            LiveHlsSession {
+                playlist_urls: vec![
+                    format!("http://{slow_addr}/live/index.m3u8"),
+                    format!("http://{fast_addr}/live/index.m3u8"),
+                ],
+                active_index: Arc::new(AtomicUsize::new(0)),
+                segments: Arc::new(RwLock::new(LiveSegmentAllowlist::default())),
+                allow_insecure_for_test: true,
+            },
+        );
+        let playlist_url = format!("{}/live-hls/{token}/playlist.m3u8", gateway.origin);
+        let server = Arc::clone(&gateway);
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t0 = Instant::now();
+        let resp = client.get(&playlist_url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("/live-hls/"), "expected rewritten segment URI: {body}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1_500),
+            "hedged live playlist should beat 2500ms stall, took {:?}",
+            t0.elapsed()
+        );
+        // Active index switched to backup index 1!
+        let active = gateway
+            .live_hls
+            .read()
+            .unwrap()
+            .sessions
+            .get(&token)
+            .unwrap()
+            .active_index
+            .load(Ordering::Relaxed);
+        assert_eq!(active, 1);
     }
 }

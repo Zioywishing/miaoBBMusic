@@ -89,6 +89,7 @@ struct Session {
     switch_line: Option<usize>,
     stopped: bool,
     dirty: bool,
+    cloud_resume: Option<crate::catalog::CloudResumeResolved>,
     wake: crate::wakeup::WakeupHub,
     waiter: Arc<mpv::Waiter>,
     #[cfg(test)]
@@ -107,6 +108,7 @@ impl Default for Session {
             switch_line: None,
             stopped: false,
             dirty: false,
+            cloud_resume: None,
             wake: crate::wakeup::WakeupHub::new(),
             waiter: mpv::Waiter::new(),
             #[cfg(test)]
@@ -127,6 +129,7 @@ pub struct Playback {
     filters: Arc<str>,
     request: Option<Value>,
     active: Option<Shared>,
+    pending_cloud_resume: Option<crate::catalog::CloudResumeResolved>,
     pub status: Status,
     pub frame: Option<Frame>,
 }
@@ -143,9 +146,14 @@ impl Playback {
             filters: Arc::from(""),
             request: None,
             active: None,
+            pending_cloud_resume: None,
             status: Status::default(),
             frame: None,
         }
+    }
+
+    pub fn take_cloud_resume(&mut self) -> Option<crate::catalog::CloudResumeResolved> {
+        self.pending_cloud_resume.take()
     }
 
     pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
@@ -341,6 +349,7 @@ impl Playback {
         self.cancel();
         self.frame = None;
         self.request = None;
+        self.pending_cloud_resume = None;
         self.status = Status {
             volume: self.status.volume,
             speed: self.status.speed,
@@ -353,8 +362,18 @@ impl Playback {
             return false;
         };
         let mut state = active.lock().unwrap();
+        if let Some(cloud_resume) = state.cloud_resume.take() {
+            if let Some(req) = self.request.as_mut().and_then(Value::as_object_mut) {
+                req.remove("cloudResume");
+                req.insert("startMs".into(), json!(cloud_resume.start_ms));
+                if cloud_resume.part_changed && !cloud_resume.part_id.is_empty() {
+                    req.insert("partId".into(), json!(cloud_resume.part_id));
+                }
+            }
+            self.pending_cloud_resume = Some(cloud_resume);
+        }
         if !std::mem::take(&mut state.dirty) {
-            return false;
+            return self.pending_cloud_resume.is_some();
         }
         self.status = state.status.clone();
         if !self.status.video_ready {
@@ -625,12 +644,34 @@ async fn run(
     } else {
         ("media.resolve", "media.release")
     };
-    let source = tokio::select! {
-        biased;
-        _ = cancelled => return Ok(()),
-        result = tokio::time::timeout(Duration::from_secs(45), host.dispatch(resolve, request.clone())) =>
-            result.map_err(|_| "获取播放地址超时，请重试")?.map_err(|e| e.to_string())?,
+    let (source, cloud_resume) = if live {
+        let source = tokio::select! {
+            biased;
+            _ = cancelled => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(45), host.dispatch(resolve, request.clone())) =>
+                result.map_err(|_| "获取播放地址超时，请重试")?.map_err(|e| e.to_string())?,
+        };
+        (source, None)
+    } else {
+        let (res, cloud_resume) = tokio::select! {
+            biased;
+            _ = cancelled => return Ok(()),
+            result = crate::catalog::resolve_media_with_cloud_resume(&host, &mut request) => result,
+        };
+        (res?, cloud_resume)
     };
+    if let Some(cr) = cloud_resume {
+        let wake = {
+            let mut state = session.lock().unwrap();
+            if state.seek.is_none() {
+                state.status.position_ms = cr.start_ms;
+            }
+            state.cloud_resume = Some(cr);
+            state.dirty = true;
+            state.wake.clone()
+        };
+        wake.wake();
+    }
     let release_payload = json!({"sourceId":source["sourceId"]});
     #[cfg(test)]
     {
