@@ -763,6 +763,47 @@ fn fixture_author_block_can_be_undone() {
 }
 
 #[test]
+fn danmaku_picker_uses_current_owner_options_and_releases_hits_on_dismiss() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Fixture".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app
+        .dispatch(&mut b.engine, Action::Run("player.more", json!("danmaku")));
+    b.draw();
+    let pick =
+        |kind: &str, value: Value| Action::Run("ui.control", json!({"kind":kind,"value":value}));
+    let mode = pick("danmakuMode", json!(5));
+    let color = pick("danmakuColor", json!("#00CD00"));
+    for action in [&mode, &color] {
+        assert!(
+            b.app.scene.actions.values().any(|a| a == action),
+            "{action:?}"
+        );
+        b.app.dispatch(&mut b.engine, action.clone());
+        b.draw();
+    }
+    assert_eq!(b.app.tray_view["drawerDmMode"], 5);
+    assert_eq!(b.app.tray_view["drawerDmColor"], "#00CD00");
+    b.app.close_modal(true);
+    b.draw();
+    assert!(
+        !b.app
+            .scene
+            .actions
+            .values()
+            .any(|a| a == &mode || a == &color)
+    );
+}
+
+#[test]
 fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
     let mut b = Bench::new();
     b.app.media.current = Some(Action::Play {
@@ -4452,11 +4493,10 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
     };
 
     // Open update dialog via real open_prompt path (Android installable).
-    b.app.open_prompt(Modal::Update(update::UpdateDialog {
-        manifest: manifest.clone(),
-        can_install: true,
-        stage: update::UpdateStage::Available,
-    }));
+    b.app.open_prompt(Modal::Update(update::UpdateDialog::new(
+        manifest.clone(),
+        true,
+    )));
     b.draw();
     assert!(
         b.app
@@ -4477,9 +4517,7 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
     // Simulate download completion -> install handoff -> NeedsPermission -> Launched -> Cancelled.
     let apk_path = b.app.path.join("updates").join(&manifest.apk_name);
     if let Some(Modal::Update(d)) = b.app.modal.as_mut() {
-        d.stage = update::UpdateStage::Installing {
-            apk_path: apk_path.clone(),
-        };
+        d.file = Some(apk_path.clone());
     }
     let owner = b.app.scene.script.program();
     let issued: Value = owner
@@ -4505,13 +4543,9 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
             message: None,
         },
     );
-    assert!(matches!(
-        &b.app.modal,
-        Some(Modal::Update(update::UpdateDialog {
-            stage: update::UpdateStage::ReadyToInstall { .. },
-            ..
-        }))
-    ));
+    assert!(
+        matches!(&b.app.modal,Some(Modal::Update(d)) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装"))
+    );
     // Subsequent Cancelled broadcast after Launched is still handled cleanly.
     b.app.handle_platform_event(
         &mut b.engine,
@@ -4521,13 +4555,9 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
             message: None,
         },
     );
-    assert!(matches!(
-        &b.app.modal,
-        Some(Modal::Update(update::UpdateDialog {
-            stage: update::UpdateStage::ReadyToInstall { hint: Some(h), .. },
-            ..
-        })) if h.contains("已取消安装")
-    ));
+    assert!(
+        matches!(&b.app.modal,Some(Modal::Update(d)) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装")&&d.hint.as_deref().is_some_and(|h|h.contains("已取消安装")))
+    );
     b.draw();
 
     // Cancel closes via unified popup.hide animation (motion invariant #2).

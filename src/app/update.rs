@@ -9,35 +9,59 @@ use crate::{
 pub(crate) struct UpdateDialog {
     pub manifest: UpdateManifest,
     pub can_install: bool,
-    pub stage: UpdateStage,
+    // The installer capability and progress counters never enter JS.
+    pub(super) file: Option<PathBuf>,
+    pub(super) progress: (u64, u64),
+    pub(super) hint: Option<String>,
+    pub(super) view: Option<UpdateView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct UpdateView {
+    pub title: String,
+    pub meta: String,
+    pub fallback: String,
+    pub block_dismiss: bool,
+    pub status: Option<Status>,
+    pub primary: Option<String>,
+    pub secondary: String,
+    pub browser: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(super) struct Status {
+    pub kind: StatusKind,
+    pub height: u8,
+    pub offset: u8,
+    pub text: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum StatusKind {
+    Meter,
+    Hint,
+    Error,
 }
 
 impl UpdateDialog {
-    pub(crate) fn is_busy(&self) -> bool {
-        matches!(
-            self.stage,
-            UpdateStage::Downloading { .. } | UpdateStage::Installing { .. }
-        )
+    pub(super) fn new(manifest: UpdateManifest, can_install: bool) -> Self {
+        Self {
+            manifest,
+            can_install,
+            file: None,
+            view: None,
+            hint: None,
+            progress: (0, 0),
+        }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum UpdateStage {
-    Available,
-    Downloading {
-        downloaded: u64,
-        total: u64,
-    },
-    Installing {
-        apk_path: PathBuf,
-    },
-    ReadyToInstall {
-        apk_path: PathBuf,
-        hint: Option<String>,
-    },
-    Failed {
-        message: String,
-    },
+    // Project only on transitions. Progress samples and exit frames reuse
+    // the render data without crossing the VM boundary.
+    pub(super) fn project(&mut self, program: &crate::bindings::Program) -> anyhow::Result<()> {
+        let m = &self.manifest;
+        let view:UpdateView=program.updater(&json!({"type":"view","canInstall":self.can_install,"version":m.version,"commit":m.commit,"size":crate::updater::format_bytes(m.apk_size)}))?;
+        self.view = Some(view);
+        Ok(())
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -152,11 +176,7 @@ impl App {
                 self.invalidate();
             }
             Ok(CheckOutcome::Available(manifest)) => {
-                let dialog = UpdateDialog {
-                    manifest,
-                    can_install: self.build_info.can_install_in_app(),
-                    stage: UpdateStage::Available,
-                };
+                let dialog = UpdateDialog::new(manifest, self.build_info.can_install_in_app());
                 self.open_prompt(Modal::Update(dialog));
             }
             Err(error) => {
@@ -179,16 +199,19 @@ impl App {
             Err(e) => self.notify(e.to_string()),
             Ok(Decision::Browser) => self.open_update_in_browser(),
             Ok(Decision::Install) => {
-                if let UpdateStage::ReadyToInstall { apk_path, .. } = dialog.stage.clone() {
+                if let Some(apk_path) = dialog.file.clone() {
                     self.begin_apk_install(apk_path)
                 }
             }
             Ok(Decision::Download { id }) => {
                 let manifest = dialog.manifest.clone();
-                dialog.stage = UpdateStage::Downloading {
-                    downloaded: 0,
-                    total: manifest.apk_size,
-                };
+                dialog.file = None;
+                dialog.hint = None;
+                dialog.progress = (0, manifest.apk_size);
+                if let Err(e) = dialog.project(&self.scene.script.program()) {
+                    self.notify(e.to_string());
+                    return;
+                }
 
                 let dir = self.path.clone();
                 let tx = self.tx.clone();
@@ -233,7 +256,7 @@ impl App {
             return;
         }
         if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
-            dialog.stage = UpdateStage::Downloading { downloaded, total };
+            dialog.progress = (downloaded, total);
             self.invalidate();
         }
     }
@@ -257,7 +280,11 @@ impl App {
             Ok(apk_path) => self.begin_apk_install(apk_path),
             Err(message) => {
                 if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
-                    dialog.stage = UpdateStage::Failed { message };
+                    dialog.file = None;
+                    dialog.hint = Some(message);
+                    if let Err(e) = dialog.project(&self.scene.script.program()) {
+                        self.notify(e.to_string());
+                    }
                     self.invalidate();
                 } else {
                     self.notify(message);
@@ -278,9 +305,12 @@ impl App {
             return;
         }
         if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
-            dialog.stage = UpdateStage::Installing {
-                apk_path: apk_path.clone(),
-            };
+            dialog.file = Some(apk_path.clone());
+            dialog.hint = None;
+            if let Err(e) = dialog.project(&self.scene.script.program()) {
+                self.notify(e.to_string());
+                return;
+            }
         }
         self.updater.install_request = Some(req);
         if let Err(message) = self.platform.install_apk(req, &apk_path) {
@@ -305,12 +335,6 @@ impl App {
             }
             return;
         };
-        let file = match &dialog.stage {
-            UpdateStage::Installing { apk_path } | UpdateStage::ReadyToInstall { apk_path, .. } => {
-                Some(apk_path.clone())
-            }
-            _ => None,
-        };
         let status = match status {
             InstallApkStatus::Launched => "Launched",
             InstallApkStatus::NeedsPermission => "NeedsPermission",
@@ -318,7 +342,7 @@ impl App {
             InstallApkStatus::Failed => "Failed",
         };
         let reply = self.scene.script.program().updater(
-            &json!({"type":"result","id":request_id,"status":status,"verified":file.is_some(),"message":message}),
+            &json!({"type":"result","id":request_id,"status":status,"verified":dialog.file.is_some(),"message":message}),
         );
         self.updater.install_request = None;
         let notice = match reply {
@@ -330,26 +354,24 @@ impl App {
                 if keep {
                     self.updater.install_request = Some(request_id)
                 }
-                if let Some(apk_path) = file {
-                    dialog.stage = UpdateStage::ReadyToInstall {
-                        apk_path,
-                        hint: Some(message),
-                    }
-                }
+                dialog.hint = Some(message);
                 notice
             }
             Ok(Decision::Failed { message, notice }) => {
-                dialog.stage = UpdateStage::Failed { message };
+                dialog.file = None;
+                dialog.hint = Some(message);
                 notice
             }
-            Ok(_) => None,
+            Ok(_) => return,
             Err(e) => {
-                dialog.stage = UpdateStage::Failed {
-                    message: e.to_string(),
-                };
-                None
+                self.notify(e.to_string());
+                return;
             }
         };
+        if let Err(e) = dialog.project(&self.scene.script.program()) {
+            self.notify(e.to_string());
+            return;
+        }
         if let Some(message) = notice {
             self.notify(message)
         }

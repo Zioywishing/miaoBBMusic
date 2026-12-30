@@ -27,22 +27,57 @@ test('menu replacement preserves the underlying sheet and closing aborts an acti
 });
 
 test('only a matching cursor can page comments. Sorting and inline queue changes reset the right lane', () => {
-  const params = { drawer: false, comments: true, cursor: true, matches: false };
-  const input = { op: 'run', system: false, key: 'ui.control', params } as const;
-  expect(commandEvent(input)).toEqual({ effect: 'ignore' });
-  expect(commandEvent({ ...input, params: { ...params, matches: true } })).toEqual({
-    effect: 'comments',
-  });
-  expect(commandEvent({ ...input, params: { ...params, sort: 'hot' } })).toEqual({
+  const input = { op: 'run', system: false, key: 'ui.comments' } as const;
+  expect(commandEvent({ ...input, cursor: { present: true, matches: false } })).toEqual({
     effect: 'ignore',
   });
-  expect(commandEvent({ ...input, params: { ...params, sort: 'time', queue: 'season' } })).toEqual({
+  expect(commandEvent({ ...input, cursor: { present: false, matches: true } })).toEqual({
+    effect: 'ignore',
+  });
+  expect(commandEvent({ ...input, cursor: { present: true, matches: true } })).toEqual({
+    effect: 'comments',
+  });
+  const run = (
+    control: NonNullable<Extract<Parameters<typeof commandEvent>[0], { op: 'run' }>['control']>,
+  ) => commandEvent({ ...input, key: 'ui.control', control });
+  expect(run({ kind: 'sortComments', order: 'hot' })).toEqual({ effect: 'ignore' });
+  expect(run({ kind: 'sortComments', order: 'newer' })).toEqual({ effect: 'invalid' });
+  expect(run({ kind: 'sortComments', order: 'time', tab: 'season' })).toEqual({
     effect: 'patch',
     reset: true,
-    inline: true,
-    section: true,
+    inline: false,
     drawer: false,
     supplement: true,
+  });
+  expect(run({ kind: 'episodeTab', tab: 'season', order: 'time' })).toEqual({
+    effect: 'patch',
+    reset: false,
+    inline: true,
+    drawer: false,
+    supplement: false,
+  });
+  expect(run({ kind: 'chooseList', tab: 'season' })).toEqual({
+    effect: 'patch',
+    reset: false,
+    inline: false,
+    drawer: true,
+    supplement: false,
+  });
+  expect(run({ kind: 'retryPanel' })).toEqual({
+    effect: 'patch',
+    reset: false,
+    inline: false,
+    drawer: false,
+    supplement: true,
+  });
+  for (const mounted of [false, true])
+    for (const busy of [false, true]) {
+      expect(commandEvent({ ...input, key: 'ui.favorite', picker: { mounted, busy } })).toEqual({
+        effect: mounted && !busy ? 'editFavorite' : 'ignore',
+      });
+    }
+  expect(commandEvent({ ...input, key: 'ui.dismissSuggestions' })).toEqual({
+    effect: 'dismissSuggestions',
   });
   for (const key of [
     'messages.readSystem',

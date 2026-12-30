@@ -112,6 +112,8 @@ export function controls(p: Params) {
     })),
     rows,
     reset: filtered ? reset : null,
+    resetLabel: '重置筛选',
+    resetEmptyLabel: '重置筛选条件',
     open: filters.length > 0 && p.filterOpen === true,
     keyword: target(p, id, false),
     repeat: current,
@@ -159,7 +161,6 @@ export function searchPlan(input: SearchInput) {
       suggest: input.hasSuggest,
       history: !input.hasSuggest && showHistory,
       hot: !input.hasSuggest && showDiscovery,
-      edit: p.edit === true,
       keyword: target(p, searchTab(p), false),
     };
   }
@@ -177,9 +178,9 @@ export function searchPlan(input: SearchInput) {
       if (choice !== row.options[0][0]) Object.assign(payload, row.request(choice));
     } else payload[row.key] = p[row.key];
   }
-  const view = controls(p);
   const filtered =
-    view.reset !== null || (tab.id === 'video' && (Number(p.tid) > 0 || Number(p.duration) > 0));
+    tab.filters.some((row) => selected(row, p) !== row.options[0][0]) ||
+    (tab.id === 'video' && (Number(p.tid) > 0 || Number(p.duration) > 0));
   const record =
     Number(p.page ?? 1) <= 1 &&
     (typeof p._skipHistory === 'boolean' ? !p._skipHistory : tab.id === 'video' && !filtered);
@@ -190,6 +191,6 @@ export function searchPlan(input: SearchInput) {
     payload,
     record,
     cursor: tab.method === 'videos' || tab.method === 'users',
-    view,
+    active: tab.id,
   };
 }

@@ -63,21 +63,55 @@ fn seek_row(title: &str, ms: u64, image: &str, cue: Option<(u64, &str)>) -> Bloc
     }
 }
 
+/// An ephemeral view of a single media binding. The catalog never receives
+/// these controls. Both the reading column and drawer borrow the same view.
+#[derive(Debug, Default)]
+pub(crate) struct TrackView {
+    pub general: Vec<Block>,
+    pub captions: Captions,
+    pub chapters: Vec<Block>,
+    pub danmaku_count: usize,
+    pub style: Option<Style>,
+}
+#[derive(Debug, Default)]
+pub(crate) struct Captions {
+    pub primary: Vec<Button>,
+    pub secondary: Vec<Button>,
+    pub offsets: Vec<Button>,
+    pub rows: Vec<Block>,
+    pub login: bool,
+    pub fetching_catalog: bool,
+    pub loading: bool,
+    pub retry: Option<Button>,
+}
+
+impl Captions {
+    fn status<T>(&mut self, name: &str, state: &Load<T>, target: &str) {
+        if matches!(state, Load::Loading(_)) {
+            self.loading = true;
+        }
+        if matches!(state, Load::Error(_)) {
+            self.retry = Some(retry_button("重试", target));
+        }
+        status(&mut self.rows, name, state, target);
+    }
+}
 impl Tracks {
-    pub fn blocks(&self) -> Vec<Block> {
-        let mut out = Vec::new();
+    pub(crate) fn view(&self) -> TrackView {
+        let mut view = TrackView::default();
+        let out = &mut view.general;
         if self.media.video_id.is_empty() {
-            return out;
+            return view;
         }
         let Some(prefs) = self.settings.get() else {
-            status(&mut out, "播放设置", &self.settings, "settings");
+            status(out, "播放设置", &self.settings, "settings");
             if matches!(self.settings, Load::Error(_)) {
                 out.push(Block::Buttons(vec![Button::new(
                     "手动选择",
                     Action::Run("tracks.manual", json!({})),
                 )]));
             }
-            return out;
+            return view;
         };
 
         let mut switches = vec![
@@ -91,17 +125,17 @@ impl Tracks {
         out.push(Block::Buttons(switches));
 
         if prefs.danmaku {
-            status(&mut out, "弹幕", &self.comments, "danmaku");
+            status(out, "弹幕", &self.comments, "danmaku");
             if let Some(stream) = self.comments.get() {
+                view.danmaku_count = stream.len();
                 if stream.len() == 0 {
                     out.push(Block::Empty("暂无可显示的弹幕".into()));
-                } else if self.show_style {
-                    out.push(Block::Section(format!("弹幕 · {} 条", stream.len())));
                 }
             }
         }
         if self.show_style {
             let style = prefs.style;
+            view.style = Some(style);
             let option = |label: &str, key: &str| {
                 Button::new(label, Action::Run("tracks.style", json!({"key":key})))
             };
@@ -111,7 +145,6 @@ impl Tracks {
                 option("底部", "bottom").active(style.bottom),
                 option("防重叠", "overlap").active(style.prevent_overlap),
             ]));
-            // The drawer reads the final token, with units only for % and ×.
             out.push(Block::Buttons(vec![
                 option(&format!("不透明度 {:.0}%", style.opacity * 100.), "opacity"),
                 option(&format!("范围 {:.0}%", style.area * 100.), "area"),
@@ -121,14 +154,14 @@ impl Tracks {
         }
 
         if self.subtitles_enabled() {
-            self.subtitle_blocks(&mut out);
+            self.caption_controls(&mut view.captions);
         }
         if self.chapters_enabled() {
-            out.push(Block::Section("章节".into()));
+            let out = &mut view.chapters;
             if self.chapters.idle() {
-                status(&mut out, "章节", &self.catalog, "catalog");
+                status(out, "章节", &self.catalog, "catalog");
             } else {
-                status(&mut out, "章节", &self.chapters, "chapters");
+                status(out, "章节", &self.chapters, "chapters");
             }
             if let Some(chapters) = self.chapters.get() {
                 if chapters.is_empty() {
@@ -144,13 +177,14 @@ impl Tracks {
                 }
             }
         }
-        out
+        view
     }
 
-    fn subtitle_blocks(&self, out: &mut Vec<Block>) {
-        out.push(Block::Section("字幕与歌词".into()));
-        status(out, "在线字幕", &self.catalog, "catalog");
-        status(out, "本地歌词", &self.lyrics, "lyrics");
+    fn caption_controls(&self, view: &mut Captions) {
+        view.fetching_catalog = matches!(self.catalog, Load::Loading(_));
+        view.status("在线字幕", &self.catalog, "catalog");
+        view.status("本地歌词", &self.lyrics, "lyrics");
+        let out = &mut view.rows;
         let mut primary = vec![];
         let mut secondary = vec![
             Button::new(
@@ -190,19 +224,16 @@ impl Tracks {
                 add(&track.label, Choice::Online(i), json!(i));
             }
             if catalog.need_login {
+                view.login = true;
                 out.push(Block::Text("请登录后重新获取在线字幕".into()));
             } else if catalog.tracks.is_empty() {
                 out.push(Block::Empty("此分 P 暂无在线字幕".into()));
             }
         }
-        if !primary.is_empty() {
-            out.push(Block::Buttons(primary));
-        }
+        view.primary = primary;
         if secondary.len() > 1 {
-            out.push(Block::Section("第二字幕".into()));
-            out.push(Block::Buttons(secondary));
+            view.secondary = secondary;
         }
-
         self.lyric_controls(out);
         if !self.editor.busy() && matches!(self.lyrics, Load::Ready(_)) && self.local().is_none() {
             let refresh = retry_button("重新读取", "lyrics");
@@ -229,9 +260,10 @@ impl Tracks {
             if let Some(Choice::Online(index)) = choice
                 && let Some(track) = self.catalog.get().and_then(|c| c.tracks.get(index))
             {
-                status(out, &track.label, &track.cues, target);
+                view.status(&track.label, &track.cues, target);
                 if track.cues.get().is_some_and(|c| c.lines.is_empty()) {
-                    out.push(Block::Empty(format!("{} 没有字幕内容", track.label)));
+                    view.rows
+                        .push(Block::Empty(format!("{} 没有字幕内容", track.label)));
                 }
             }
         }
@@ -252,7 +284,7 @@ impl Tracks {
             offset("延后 0.5 秒", self.offset_ms + 500),
         ];
         let Some(cues) = self.cues(self.primary).filter(|c| !c.lines.is_empty()) else {
-            out.push(Block::Buttons(controls));
+            view.offsets = controls;
             return;
         };
         let page = |label: &str, index: Option<usize>| {
@@ -263,7 +295,7 @@ impl Tracks {
         } else {
             controls.push(page(&format!("逐句查看 · {}", cues.lines.len()), Some(0)));
         }
-        out.push(Block::Buttons(controls));
+        view.offsets = controls;
         if self.line_page.is_some() {
             let secondary = self.cues(self.secondary);
             for (n, line) in cues.lines.iter().enumerate() {
@@ -274,7 +306,7 @@ impl Tracks {
                 if self.primary == Some(Choice::Lyrics) {
                     self.line_controls(&mut row, n, line);
                 }
-                out.push(row);
+                view.rows.push(row);
             }
         }
     }

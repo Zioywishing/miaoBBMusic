@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     bindings::Program,
-    search_ui::{Controls, bind_query, search_projection},
+    search_ui::{bind_query, search_projection},
 };
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
@@ -53,20 +53,25 @@ pub(crate) struct ReadResources {
     pub issues: Value,
     pub areas: Value,
 }
-pub(crate) struct LoadPlan(Plan, ReadResources);
+type Commit = tokio::sync::oneshot::Receiver<Result<()>>;
+pub(crate) struct LoadPlan {
+    request: Plan,
+    resources: ReadResources,
+    commit: Option<Commit>,
+}
 impl LoadPlan {
-    pub(crate) fn submit(mut self, writer: &crate::app::session::Writer) -> Result<Self> {
-        if let Plan::Feed(feed) = &mut self.0
+    pub(crate) fn submit(mut self, persist: impl FnOnce(String) -> Result<Commit>) -> Result<Self> {
+        if let Plan::Feed(feed) = &mut self.request
             && let Some(category) = feed.save.take()
         {
-            feed.receipt = Some(writer.category(category)?);
+            self.commit = Some(persist(category)?);
         }
         Ok(self)
     }
 }
 enum Plan {
     Other,
-    Feed(FeedPlan),
+    Feed(FeedRequest),
     Search(SearchPlan),
     Following(social::Feed),
     Space(social::Space),
@@ -77,13 +82,21 @@ enum Plan {
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct FeedPlan {
+struct FeedRequest {
     title: String,
     method: FeedMethod,
     payload: Value,
     save: Option<String>,
-    #[serde(skip)]
-    receipt: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    show: bool,
+    picker: Option<IssueQuery>,
+}
+#[derive(Deserialize, Debug)]
+struct IssueQuery {
+    source: IssueSource,
+    failure: String,
+}
+#[derive(Deserialize, Debug)]
+pub(crate) struct FeedPlan {
     pub(crate) show: bool,
     pub(crate) empty: String,
     tabs: Vec<Tab>,
@@ -106,11 +119,9 @@ struct Tab {
 
 #[derive(Deserialize, Debug)]
 pub(crate) struct Picker {
-    source: IssueSource,
     selected: Option<u32>,
     params: Value,
     pub(crate) title: String,
-    failure: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -141,7 +152,7 @@ enum SearchMode {
         payload: Value,
         record: bool,
         cursor: bool,
-        view: Box<Controls>,
+        active: String,
     },
 }
 
@@ -151,7 +162,6 @@ struct IdleOptions {
     suggest: bool,
     history: bool,
     hot: bool,
-    edit: bool,
     keyword: Value,
 }
 
@@ -253,7 +263,11 @@ pub(crate) fn plan(
         }
         _ => Plan::Other,
     };
-    Ok(LoadPlan(plan, resources))
+    Ok(LoadPlan {
+        request: plan,
+        resources,
+        commit: None,
+    })
 }
 
 pub(super) async fn load(
@@ -262,8 +276,15 @@ pub(super) async fn load(
     plan: LoadPlan,
     owner: &impl CatalogOwner,
 ) -> Result<Page> {
-    let resources = plan.1;
-    match (route.name, plan.0) {
+    let LoadPlan {
+        request,
+        resources,
+        commit,
+    } = plan;
+    if let Some(receipt) = commit {
+        receipt.await.map_err(|_| "首页分类请求已取消")??;
+    }
+    match (route.name, request) {
         ("home" | "ranking", Plan::Feed(plan)) => {
             feed(host, route, plan, owner, resources.issues).await
         }
@@ -331,12 +352,11 @@ impl Picker {
 async fn feed(
     host: &Host,
     route: &Route,
-    mut plan: FeedPlan,
+    plan: FeedRequest,
     owner: &impl CatalogOwner,
     cached_issues: Value,
 ) -> Result<Page> {
     let mut out = page(&plan.title);
-    out.blocks.push(Block::Buttons(plan.buttons(route.name)));
     let method = match plan.method {
         FeedMethod::Recommended => {
             out.extra = json!({"showHomeCategories":plan.show,"category":plan.payload["category"]});
@@ -346,9 +366,6 @@ async fn feed(
     };
     if plan.save.is_some() {
         return Err("首页分类尚未提交".into());
-    }
-    if let Some(receipt) = plan.receipt.take() {
-        receipt.await.map_err(|_| "首页分类请求已取消")??;
     }
     let resolved = Route::new(route.name, merge(&route.params, plan.payload.clone()));
     let issues = async {
@@ -369,10 +386,7 @@ async fn feed(
     if let Some(picker) = plan.picker {
         match issues {
             Ok(list) if !items(&list).is_empty() => {
-                let (choices, name) = picker.choices(items(&list));
                 out.extra["weeklyIssues"] = list;
-                out.extra["weeklyName"] = json!(name);
-                out.blocks.push(Block::Buttons(choices));
             }
             Err(error) => unavailable(&mut out, &picker.failure, error),
             _ => {}
@@ -380,10 +394,6 @@ async fn feed(
     }
     out.extra["chartLabel"] = data["chartLabel"].clone();
     out.extra["freshIdx"] = data["freshIdx"].clone();
-    if !s(&data["chartLabel"]).is_empty() {
-        out.blocks
-            .push(Block::Section(s(&data["chartLabel"]).into()));
-    }
     blocked
         .map_err(|_| "无法读取屏蔽规则，请重试")?
         .clips(&mut out, &data);
@@ -428,9 +438,8 @@ async fn search(
             ),
         )
     };
-    let (method, mut payload, record_history, cursor, view) = match plan.mode {
+    let (method, mut payload, record_history, cursor, active) = match plan.mode {
         SearchMode::Idle(options) => {
-            out.blocks.push(Block::Buttons(vec![search_button()]));
             discovery(host, route, &mut out, options).await;
             return Ok(out);
         }
@@ -458,11 +467,10 @@ async fn search(
             payload,
             record,
             cursor,
-            view,
-        } => (method, payload, record, cursor, view),
+            active,
+        } => (method, payload, record, cursor, active),
     };
-    out.extra["tab"] = json!(view.active);
-    view.append_controls(&mut out, q);
+    out.extra["tab"] = json!(active);
     payload["query"] = json!(q);
     if cursor && p["cursor"].is_string() {
         payload["cursor"] = p["cursor"].clone();
@@ -502,14 +510,7 @@ async fn search(
     out.extra["items"] = data["items"].clone();
     out.extra["total"] = data["total"].clone();
     let list = items(&data["items"]);
-    if let Some(total) = data["total"].as_u64().filter(|v| *v > 0) {
-        out.blocks.push(Block::Section(format!("{total} 条结果")));
-    }
-    if list.is_empty() {
-        out.blocks.push(Block::Empty(
-            "没有匹配的内容，试试其他关键词或筛选条件".into(),
-        ));
-    } else {
+    if !list.is_empty() {
         match method {
             SearchMethod::Users => {
                 for item in list {
@@ -570,7 +571,6 @@ async fn discovery_pager(
 async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOptions) {
     let term = s(&route.params["suggest"]);
     let search_chip = |query: &str| Button::new(query, bind_query(&options.keyword, query));
-    let edit = options.edit;
     if options.suggest {
         match call(host, "search.suggest", json!({"term":term})).await {
             Ok(data) => {
@@ -607,40 +607,8 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOpti
         }
     );
     match history {
-        Ok(data) if !items(&data["items"]).is_empty() => {
-            out.extra["history"] = data["items"].clone();
-            if !options.hot {
-                return;
-            }
-            out.blocks.push(Block::Section("搜索历史".into()));
-            let mut controls = items(&data["items"])
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|keyword| {
-                    if edit {
-                        Button::new(
-                            format!("移除 {keyword}"),
-                            Action::Run("search.history.remove", json!({"keyword":keyword})),
-                        )
-                    } else {
-                        search_chip(keyword)
-                    }
-                })
-                .collect::<Vec<_>>();
-            controls.push(Button::new(
-                if edit { "完成" } else { "管理" },
-                replace(route, json!({"edit":!edit})),
-            ));
-            if edit {
-                controls.push(Button::new(
-                    "全部清空",
-                    confirm(
-                        "清空本机的搜索历史？",
-                        Action::Run("search.history.clear", json!({})),
-                    ),
-                ));
-            }
-            out.blocks.push(Block::Buttons(controls));
+        Ok(mut data) if !items(&data["items"]).is_empty() => {
+            out.extra["history"] = data["items"].take();
         }
         Err(_) => unavailable(out, "搜索历史", "无法读取本机搜索记录".into()),
         _ => {}
@@ -652,17 +620,6 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOpti
         Ok(data) => {
             out.extra["hot"] = data["items"].clone();
             out.extra["items"] = data["items"].clone();
-            out.blocks.push(Block::Section("热门搜索".into()));
-            for (i, item) in items(&data["items"]).iter().enumerate() {
-                let term = s(&item["keyword"]);
-                out.blocks.push(Block::Row {
-                    title: format!("{:02}   {}", i + 1, s(&item["showName"]).if_empty(term)),
-                    meta: String::new(),
-                    image: s(&item["iconResourceId"]).into(),
-                    action: bind_query(&merge(&options.keyword, json!({"_search":item})), term),
-                    buttons: vec![],
-                });
-            }
         }
         Err(error) => unavailable(out, "热门搜索", error),
     }

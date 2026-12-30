@@ -841,14 +841,6 @@ pub fn placeholders_for(
 #[cfg(test)]
 pub(crate) type FeedCache = crate::catalog::DiscoveryCache<FeedPlan>;
 
-// The controls are also present during the initial placeholder pass.
-fn tabs<'a>(page: &'a Page, route: &Route, plan: &FeedPlan) -> Cow<'a, [Button]> {
-    if let Some(Block::Buttons(buttons)) = page.blocks.first() {
-        return Cow::Borrowed(buttons);
-    }
-    Cow::Owned(plan.buttons(route.name))
-}
-
 // Shared horizontal pill strip with 160 ms sliding active capsule and edge fades.
 fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
     let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
@@ -874,19 +866,11 @@ fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
     crate::tabs::pill_strip(ui, id, id, x, y, w, h, &entries, font);
 }
 
-fn home_header(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    plan: &FeedPlan,
-    x: f32,
-    y: f32,
-    w: f32,
-    gap: f32,
-) -> f32 {
+fn home_header(ui: &mut Ui<'_>, plan: &FeedPlan, x: f32, y: f32, w: f32, gap: f32) -> f32 {
     if !plan.show {
         return 0.;
     }
-    let categories = tabs(page, ui.route, plan);
+    let categories = plan.buttons(ui.route.name);
     let height = if large_controls(ui) { 44.0 } else { 34.0 };
     let h = height + 2.0 * layout_px(2.4);
     tab_strip(
@@ -1070,17 +1054,11 @@ fn ranking_summary(
     w: f32,
     gap: f32,
 ) -> f32 {
-    let boards = tabs(page, ui.route, plan);
+    let boards = plan.buttons(ui.route.name);
     let x = x + layout_px(3.2);
     let w = (w - 2.0 * layout_px(3.2)).max(0.0);
     let h = if let Some(picker) = &plan.picker {
-        if let Some(Block::Buttons(choices)) = page.blocks.get(1)
-            && !choices.is_empty()
-            && choices.iter().any(|b| b.active)
-        {
-            let span = weekly_span(string(&page.extra["weeklyName"]));
-            weekly_picker(ui, choices, &summary(&span, count), x, y, w)
-        } else if let Some(list) = page.extra["weeklyIssues"]
+        if let Some(list) = page.extra["weeklyIssues"]
             .as_array()
             .filter(|items| !items.is_empty())
         {
@@ -1144,10 +1122,10 @@ impl<'a> GridState<'a> {
             .sum();
         self.0 = Some((style, count));
         if style.ranked {
-            let boards = tabs(page, ui.route, &style.plan);
+            let boards = style.plan.buttons(ui.route.name);
             ranking_bar(ui, &boards, style.play.as_deref(), count > 0, x, y, w) + style.gap
         } else {
-            home_header(ui, page, &style.plan, x, y, w, style.gap)
+            home_header(ui, &style.plan, x, y, w, style.gap)
         }
     }
     pub(crate) fn issues(&self, ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
@@ -1304,7 +1282,6 @@ mod tests {
 
     #[test]
     fn category_selection_and_weekly_summary() {
-        let page = Page::default();
         let settings = json!({"showHomeCategories":true,"lastFeedCategory":"music"});
         let script = crate::script::Script::new().unwrap();
         let program = script.program();
@@ -1319,13 +1296,13 @@ mod tests {
                 .get(&program, feed_input(&home, &settings), false)
                 .unwrap()
         ));
-        let saved = tabs(&page, &home, &saved);
+        let saved = saved.buttons(home.name);
         assert_eq!(saved.iter().find(|b| b.active).unwrap().label, "音乐");
         let route = Route::new("home", json!({"category":"popular"}));
         let explicit = cache
             .get(&program, feed_input(&route, &settings), false)
             .unwrap();
-        let explicit = tabs(&page, &route, &explicit);
+        let explicit = explicit.buttons(route.name);
         assert_eq!(explicit.iter().find(|b| b.active).unwrap().label, "热门");
         let span = weekly_span("每周必看第 371 期 05.01-05.07");
         assert_eq!(summary(&span, 12), "05.01 - 05.07 · 共 12 个视频");

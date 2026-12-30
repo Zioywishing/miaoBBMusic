@@ -360,7 +360,7 @@ struct Drawer<'a> {
     header: &'a Header,
     vm: Program,
     status: &'a Status,
-    tracks: &'a [Block],
+    tracks: &'a crate::tracks::TrackView,
     queue: &'a Page,
     route: &'a Value,
     props: &'a Value,
@@ -372,7 +372,7 @@ pub fn render(
     ui: &mut Ui<'_>,
     section: &str,
     status: &crate::playback::Status,
-    tracks: &[Block],
+    tracks: &crate::tracks::TrackView,
     queue: &Page,
     stage: [f32; 4],
     popup: &mut crate::app::popup::Popup,
@@ -878,7 +878,9 @@ impl Drawer<'_> {
     fn queue_facts(&self) -> Value {
         let chapters = self.chapters().len();
         let track_chapters = if chapters == 0 && self.settings["showVideoChapters"] != false {
-            track_blocks(self.tracks, "章节", "")
+            self.tracks
+                .chapters
+                .as_slice()
                 .iter()
                 .filter(|b| {
                     matches!(
@@ -953,7 +955,11 @@ impl Drawer<'_> {
             NativeLabel::Quality => s(&self.props["qualityLabel"]).trim().to_owned(),
             NativeLabel::Line => live_line(&self.status.lines, self.status.line).into_owned(),
             NativeLabel::Timer => s(&self.props["sleepLabel"]).into(),
-            NativeLabel::Subtitle => buttons(self.tracks, "tracks.primary")
+            NativeLabel::Subtitle => self
+                .tracks
+                .captions
+                .primary
+                .iter()
                 .find(|b| b.active)
                 .map(|b| b.label.clone())
                 .unwrap_or_default(),
@@ -1055,13 +1061,13 @@ impl Drawer<'_> {
             "videoChoices":!st.qualities.is_empty(),"audioChoices":!st.audio_qualities.is_empty(),"lines":!st.lines.is_empty(),
             "speed":st.speed.clamp(0.,u32::MAX as f64),
             "showDanmaku":self.settings["showDanmaku"]==true,
-            "danmaku":self.props["danmakuEnabled"].as_bool().unwrap_or_else(||button(self.tracks,"tracks.danmaku").is_some_and(|b|b.active)),
+            "danmaku":self.props["danmakuEnabled"].as_bool().unwrap_or_else(||button(&self.tracks.general,"tracks.danmaku").is_some_and(|b|b.active)),
             "comments":self.danmaku_count().to_string(),"queue":self.queue_facts(),"aspect":self.aspect(),"mirror":self.mirror(),
             "downloading":self.props["downloadPending"]==true,"focus":self.audio_focus(),"subtitles":self.settings["showSubtitles"]==true,
-            "loading":self.props["subtitleStatus"]=="loading"||self.tracks.iter().any(|b|matches!(b,Block::Row{title,meta,..} if title=="在线字幕"&&meta=="正在加载…")),
-            "login":self.props["subtitleNeedLogin"]==true||self.tracks.iter().any(|b|matches!(b,Block::Text(v) if v.contains("登录"))),
-            "primary":button(self.tracks,"tracks.primary").is_some(),
-            "selected":self.props["subtitleActive"]!=false&&buttons(self.tracks,"tracks.primary").any(|b|b.active),
+            "loading":self.props["subtitleStatus"]=="loading"||self.tracks.captions.fetching_catalog,
+            "login":self.props["subtitleNeedLogin"]==true||self.tracks.captions.login,
+            "primary":!self.tracks.captions.primary.is_empty(),
+            "selected":self.props["subtitleActive"]!=false&&self.tracks.captions.primary.iter().any(|b|b.active),
             "range":range,"bookmarks":list(&self.queue.extra["bookmarks"]).len(),"timer":!s(&self.props["sleepLabel"]).is_empty(),
             "plugins":self.active_plugins().min(u32::MAX as usize),"external":self.props["externalEffect"]==true
         });
@@ -2428,20 +2434,6 @@ fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
     }
 }
 
-fn track_blocks<'a>(blocks: &'a [Block], name: &str, until: &str) -> &'a [Block] {
-    let Some(start) = blocks
-        .iter()
-        .position(|b| matches!(b,Block::Section(v) if v==name))
-    else {
-        return &[];
-    };
-    let rest = &blocks[start + 1..];
-    let end = rest
-        .iter()
-        .position(|b| matches!(b,Block::Section(v) if v==until))
-        .unwrap_or(rest.len());
-    &rest[..end]
-}
 fn group_buttons<'a>(blocks: &'a [Block], key: &str) -> &'a [Button] {
     blocks
         .iter()
@@ -2460,16 +2452,16 @@ fn group_buttons<'a>(blocks: &'a [Block], key: &str) -> &'a [Button] {
 impl Drawer<'_> {
     fn subtitles(&self, f: &mut Flow<'_, '_>) -> Option<(usize, f32, f32)> {
         let theme = f.ui.p;
-        let toggle = button(self.tracks, "tracks.subtitles");
-        let blocks = track_blocks(self.tracks, "字幕与歌词", "章节");
-        let blocks = if blocks.is_empty() && toggle.is_none() {
-            self.tracks
+        let toggle = button(&self.tracks.general, "tracks.subtitles");
+        let view = &self.tracks.captions;
+        let blocks = if view.rows.is_empty() && toggle.is_none() {
+            &self.tracks.general
         } else {
-            blocks
+            &view.rows
         };
-        let primary = group_buttons(blocks, "tracks.primary");
-        let secondary = group_buttons(blocks, "tracks.secondary");
-        let offsets = group_buttons(blocks, "tracks.offset");
+        let primary = view.primary.as_slice();
+        let secondary = view.secondary.as_slice();
+        let offsets = view.offsets.as_slice();
         let cues: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
@@ -2669,20 +2661,22 @@ impl Drawer<'_> {
         let mut matched_any = false;
         f.route_body("drawer.subtitles.tracks", |f| {
             let mut line_index = 0_usize;
+            let mut line_actions = offsets.get(3..);
             for block in blocks {
+                if matches!(
+                    block,
+                    Block::Row {
+                        action: Action::Run("player.seek", _),
+                        ..
+                    }
+                ) && let Some(actions) = line_actions.take()
+                {
+                    if !actions.is_empty() {
+                        chips(f, actions, h, false);
+                    }
+                    f.y += 5.6;
+                }
                 match block {
-                    Block::Section(name) if name == "第二字幕" => continue,
-                    Block::Buttons(v)
-                        if !v.is_empty()
-                            && (v.as_slice() == primary || v.as_slice() == secondary) =>
-                    {
-                        continue;
-                    }
-                    Block::Buttons(v) if v.len() >= 3 && v.as_slice() == offsets => {
-                        if v.len() > 3 {
-                            chips(f, &v[3..], h, false);
-                        }
-                    }
                     Block::Row {
                         title,
                         meta,
@@ -2782,6 +2776,12 @@ impl Drawer<'_> {
                 }
                 f.y += 5.6;
             }
+            if let Some(actions) = line_actions {
+                if !actions.is_empty() {
+                    chips(f, actions, h, false);
+                }
+                f.y += 5.6;
+            }
             if !query.is_empty() && !matched_any {
                 f.notice("未找到匹配的字幕");
             }
@@ -2871,7 +2871,7 @@ impl Drawer<'_> {
         let chapters = self.chapters();
         let mut tracks = Vec::new();
         if chapters.is_empty() && self.settings["showVideoChapters"] != false {
-            for b in track_blocks(self.tracks, "章节", "") {
+            for b in self.tracks.chapters.as_slice() {
                 if let Block::Row {
                     title,
                     action: Action::Run("player.seek", v),
@@ -3488,34 +3488,87 @@ impl Drawer<'_> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DanmakuMenu {
+    guest: bool,
+    display: String,
+    count_label: String,
+    send_label: String,
+    hint: String,
+    color: String,
+    mode: u32,
+    font_size: u32,
+    modes: Vec<Choice>,
+    colors: Vec<DanmakuColor>,
+    area_label: String,
+    areas: Vec<Choice>,
+    sliders: [DanmakuSlider; 3],
+    switches: Vec<DanmakuSwitch>,
+}
+#[derive(Deserialize)]
+struct DanmakuColor {
+    rgb: u32,
+    value: String,
+    active: bool,
+}
+#[derive(Deserialize)]
+struct DanmakuSwitch {
+    key: String,
+    label: String,
+    on: bool,
+}
+#[derive(Deserialize, Clone)]
+struct DanmakuSlider {
+    key: String,
+    title: String,
+    label: String,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+}
+
 impl Drawer<'_> {
     fn danmaku_count(&self) -> u64 {
         self.props["danmakuCount"]
             .as_u64()
-            .or_else(|| {
-                self.tracks.iter().find_map(|b| {
-                    if let Block::Section(v) = b {
-                        v.strip_prefix("弹幕 · ")?.strip_suffix(" 条")?.parse().ok()
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or_default()
+            .unwrap_or(self.tracks.danmaku_count as u64)
     }
 
     fn danmaku(&self, f: &mut Flow<'_, '_>) {
         let theme = f.ui.p;
-        let settings = &self.settings["danmaku"];
-        let toggle = button(self.tracks, "tracks.danmaku");
+        let style = self
+            .tracks
+            .style
+            .unwrap_or_else(|| crate::tracks::DanmakuStyle::read(&self.settings["danmaku"]));
+        let menu = match decide::<DanmakuMenu>(
+            &self.vm,
+            "danmaku",
+            json!({
+                "guest":f.ui.auth["status"]=="anonymous",
+                "mode":self.route["drawerDmMode"].as_u64().unwrap_or(1),
+                "color":self.route["drawerDmColor"].as_str().unwrap_or("#FFFFFF"),
+                "style":style,"count":self.danmaku_count()
+            }),
+        ) {
+            Ok(menu) => menu,
+            Err(message) => return f.notice(&message),
+        };
+        let toggle = button(&self.tracks.general, "tracks.danmaku");
         let enabled = toggle.map_or(self.props["danmakuEnabled"] == true, |t| t.active);
         f.row(62., |ui, b @ [x, y, w, h]| {
             card(ui, b);
-            left(ui, [x + 15., y, 60., h], "弹幕显示", (14., 600, theme.ink));
+            left(
+                ui,
+                [x + 15., y, 60., h],
+                &menu.display,
+                (14., 600, theme.ink),
+            );
             left(
                 ui,
                 [x + 79., y, w - 146., h],
-                &format!("共 {} 条弹幕", self.danmaku_count()),
+                &menu.count_label,
                 (12., 400, theme.muted),
             );
             let action = toggle.map_or_else(|| run("player.danmaku"), |v| v.action.clone());
@@ -3530,49 +3583,30 @@ impl Drawer<'_> {
             );
         });
         f.y += 14.;
-        let mode = self.route["drawerDmMode"].as_u64().unwrap_or(1);
-        let color = self.route["drawerDmColor"].as_str().unwrap_or("#FFFFFF");
         f.row(40.4,|ui,b @ [x,y,w,h]|{
             panel(ui,b,h/2.,theme.soft,theme.line);
-            let guest=ui.auth["status"]=="anonymous";
-            let hint=if guest{"登录后发送弹幕"}else{"发一条友善的弹幕…"};
-            left(ui,[x+17.,y,w-82.,h],hint,(13.,400,ui.p.tertiary));
-            right(ui,[x+17.,y,w-36.,h],"发送",(12.,550,theme.muted.with_a(140)));
+            left(ui,[x+17.,y,w-82.,h],&menu.hint,(13.,400,ui.p.tertiary));
+            right(ui,[x+17.,y,w-36.,h],&menu.send_label,(12.,550,theme.muted.with_a(140)));
             let send=Action::Run("danmaku.send",json!({"cid":self.part_id(),"partId":self.part_id(),"videoId":self.video_id(),
-                "bvid":self.video_id(),"text":"$input","timeMs":self.status.position_ms,"color":color,"mode":mode,"fontSize":25}));
-            hit(ui,b,if guest{Action::Go(Route::root("login"))}else{Action::Input{label:hint.into(),initial:String::new(),submit:Box::new(send)}});
+                "bvid":self.video_id(),"text":"$input","timeMs":self.status.position_ms,"color":menu.color,"mode":menu.mode,"fontSize":menu.font_size}));
+            hit(ui,b,if menu.guest{Action::Go(Route::root("login"))}else{Action::Input{label:menu.hint.clone(),initial:String::new(),submit:Box::new(send)}});
         });
         f.y += 9.6;
         f.row(38.8, |ui, [x, y, w, h]| {
-            let entries = [
-                crate::tabs::Entry::new(
-                    "滚动",
-                    mode == 1,
-                    params(json!({"kind":"danmakuMode","value": 1})),
-                ),
-                crate::tabs::Entry::new(
-                    "顶部",
-                    mode == 5,
-                    params(json!({"kind":"danmakuMode","value": 5})),
-                ),
-                crate::tabs::Entry::new(
-                    "底部",
-                    mode == 4,
-                    params(json!({"kind":"danmakuMode","value": 4})),
-                ),
-            ];
+            let entries: Vec<_> = menu
+                .modes
+                .iter()
+                .map(|c| crate::tabs::Entry::new(&c.label, c.active, c.action()))
+                .collect();
             crate::tabs::segmented(ui, "drawer.danmaku.mode", x, y, w, h, &entries, 12.);
         });
         f.y += 9.6;
         f.row(28.4, |ui, [x, y, w, h]| {
-            let colors: [u32; 8] = [
-                0xffffff, 0xfe0302, 0xff7204, 0xffff00, 0x00cd00, 0x66ccff, 0xcc0273, 0x89d5ff,
-            ];
-            for (i, rgb) in colors.into_iter().enumerate() {
-                let value = format!("#{rgb:06X}");
-                let left = x + 2.4 + i as f32 * (w - 26.8) / 7.;
+            let gaps = menu.colors.len().saturating_sub(1).max(1) as f32;
+            for (i, swatch) in menu.colors.iter().enumerate() {
+                let left = x + 2.4 + i as f32 * (w - 26.8) / gaps;
                 let top = y + 3.2;
-                if color == value {
+                if swatch.active {
                     ui.rect(left - 4., top - 4., 30., 30., 15., theme.ink);
                     ui.rect(left - 2., top - 2., 26., 26., 13., theme.surface);
                 }
@@ -3580,7 +3614,7 @@ impl Drawer<'_> {
                     ui,
                     [left, top, 22., 22.],
                     11.,
-                    Color::new(0xff000000 | rgb),
+                    Color::new(0xff000000 | swatch.rgb),
                     Color::new(0x5cffffff),
                 );
                 ui.hit(
@@ -3588,65 +3622,34 @@ impl Drawer<'_> {
                     y,
                     34.,
                     h,
-                    params(json!({"kind":"danmakuColor","value":value})),
+                    params(json!({"kind":"danmakuColor","value":swatch.value})),
                 );
             }
         });
         f.y += 14.;
-        let style = |key: &str| {
-            buttons(self.tracks, "tracks.style").find(|b| payload(&b.action)["key"] == key)
-        };
-        let number = |key: &str, default: f32| {
-            style(key)
-                .and_then(|b| {
-                    let raw = b.label.split_whitespace().last()?;
-                    let v = raw.trim_end_matches(['×', '%']).parse::<f32>().ok()?;
-                    Some(if raw.ends_with('%') { v / 100. } else { v })
-                })
-                .unwrap_or_else(|| settings[key].as_f64().map_or(default, |v| v as f32))
-        };
-        let opacity = number("opacity", 0.85);
-        let area = number("area", 0.5);
-        let size = number("fontSize", 20.);
-        let speed = number("speed", 1.);
         let area_h = 40.4;
         f.row(262.4 + area_h, |ui, b @ [x, y, w, _]| {
             card(ui, b);
             let tw = w - 30.;
-            for (dy, title, label, key, v, min, max, step) in [
-                (
-                    15.,
-                    "透明度",
-                    format!("{:.0}%", opacity * 100.),
-                    "opacity",
-                    opacity,
-                    0.2,
-                    1.,
-                    0.05,
-                ),
-                (
-                    121.2 + area_h,
-                    "字号",
-                    format!("{size:.0}px"),
-                    "fontSize",
-                    size,
-                    14.,
-                    28.,
-                    1.,
-                ),
-                (
-                    190.3 + area_h,
-                    "速度",
-                    format!("{speed:.1}×"),
-                    "speed",
-                    speed,
-                    0.6,
-                    1.6,
-                    0.1,
-                ),
-            ] {
+            for (slider_data, dy) in menu
+                .sliders
+                .iter()
+                .zip([15., 121.2 + area_h, 190.3 + area_h])
+            {
+                let DanmakuSlider {
+                    key,
+                    title,
+                    label,
+                    value: v,
+                    min,
+                    max,
+                    step,
+                } = slider_data.clone();
+                if !(min < max && step > 0.) {
+                    continue;
+                }
                 let row = [x + 15., y + dy, tw, 19.5];
-                left(ui, row, title, (13., 400, theme.secondary));
+                left(ui, row, &title, (13., 400, theme.secondary));
                 right(ui, row, &label, (12., 400, theme.muted));
                 slider(
                     ui,
@@ -3665,32 +3668,15 @@ impl Drawer<'_> {
             left(
                 ui,
                 [x + 15., y + 84.1, tw, 19.5],
-                "显示区域",
+                &menu.area_label,
                 (13., 400, theme.secondary),
             );
             let ty = y + 109.2;
-            let entries = [
-                crate::tabs::Entry::new(
-                    "1/4",
-                    (area - 0.25).abs() < 0.01,
-                    Action::Run("tracks.style", json!({"key": "area", "value": 0.25})),
-                ),
-                crate::tabs::Entry::new(
-                    "1/2",
-                    (area - 0.5).abs() < 0.01,
-                    Action::Run("tracks.style", json!({"key": "area", "value": 0.5})),
-                ),
-                crate::tabs::Entry::new(
-                    "3/4",
-                    (area - 0.75).abs() < 0.01,
-                    Action::Run("tracks.style", json!({"key": "area", "value": 0.75})),
-                ),
-                crate::tabs::Entry::new(
-                    "全屏",
-                    (area - 1.0).abs() < 0.01,
-                    Action::Run("tracks.style", json!({"key": "area", "value": 1.0})),
-                ),
-            ];
+            let entries: Vec<_> = menu
+                .areas
+                .iter()
+                .map(|c| crate::tabs::Entry::new(&c.label, c.active, c.action()))
+                .collect();
             crate::tabs::segmented(
                 ui,
                 "drawer.danmaku.area",
@@ -3703,56 +3689,35 @@ impl Drawer<'_> {
             );
         });
         f.y += 14.;
-        f.row(222.8, |ui, b @ [x, y, w, _]| {
-            card(ui, b);
-            for (i, (label, key, switch_key, field)) in [
-                ("屏蔽顶部", "top", "drawer.danmaku.top", "blockTop"),
-                ("屏蔽底部", "bottom", "drawer.danmaku.bottom", "blockBottom"),
-                ("屏蔽滚动", "scroll", "drawer.danmaku.scroll", "blockScroll"),
-                (
-                    "防重叠",
-                    "overlap",
-                    "drawer.danmaku.overlap",
-                    "preventOverlap",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let btn = style(key);
-                let on = btn.map_or_else(
-                    || settings[field].as_bool().unwrap_or(key == "overlap"),
-                    |b| {
-                        if key == "overlap" {
-                            b.active
-                        } else {
-                            !b.active
-                        }
-                    },
-                );
-                let top = y + 1. + 55.2 * i as f32;
-                if i > 0 {
-                    ui.rect(x + 15., top, w - 16., 1., 0., theme.line);
+        f.row(
+            2. + 55.2 * menu.switches.len() as f32,
+            |ui, b @ [x, y, w, _]| {
+                card(ui, b);
+                for (i, item) in menu.switches.iter().enumerate() {
+                    let top = y + 1. + 55.2 * i as f32;
+                    if i > 0 {
+                        ui.rect(x + 15., top, w - 16., 1., 0., theme.line);
+                    }
+                    left(
+                        ui,
+                        [x + 15., top, w - 75., 55.2],
+                        &item.label,
+                        (13., 400, theme.ink),
+                    );
+                    let action = Action::Run("tracks.style", json!({"key":item.key}));
+                    hit(ui, [x + 1., top, w - 2., 55.2], action);
+                    switch(
+                        ui,
+                        &format!("drawer.danmaku.{}", item.key),
+                        x + w - 15.,
+                        top + 27.6,
+                        item.on,
+                        Action::None,
+                    );
                 }
-                left(
-                    ui,
-                    [x + 15., top, w - 75., 55.2],
-                    label,
-                    (13., 400, theme.ink),
-                );
-                let action = btn.map_or_else(
-                    || Action::Run("tracks.style", json!({"key":key})),
-                    |v| v.action.clone(),
-                );
-                hit(ui, [x + 1., top, w - 2., 55.2], action);
-                switch(ui, switch_key, x + w - 15., top + 27.6, on, Action::None);
-            }
-        });
-        for block in self
-            .tracks
-            .iter()
-            .take_while(|b| !matches!(b,Block::Section(s) if s=="字幕与歌词" || s=="章节"))
-        {
+            },
+        );
+        for block in &self.tracks.general {
             if matches!(block, Block::Row { .. } | Block::Empty(_) | Block::Text(_)) {
                 controls_block(f, block, self.touch);
             }

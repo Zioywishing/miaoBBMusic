@@ -25,7 +25,7 @@ impl Queue {
         })
     }
 
-    /// Shared with the catalog detail screen's queue tab.
+    /// Drawer and diagnostic snapshot. Inline reading uses the borrowed projection.
     pub fn extra(&self) -> Value {
         let prefs = &self.view;
         let enabled = prefs.enabled;

@@ -13,7 +13,7 @@ use crate::bindings::Program;
 use crate::model::{Action, Block, Button, Host, Page, Result, call};
 use context::Covers;
 use list::{Rows, play, same};
-use miaobb_native_core::infrastructure::storage::sqlite::SavedQueueItem as Item;
+pub(crate) use miaobb_native_core::infrastructure::storage::sqlite::SavedQueueItem as Item;
 use practice::Practice;
 use protocol::{Effects, LookupPlan, Projection, Reply, Timer, View};
 use serde_json::{Value, json};
@@ -23,6 +23,32 @@ use std::{
 };
 use store::{Command, Event, Request, Store};
 use tokio::{runtime::Handle, sync::oneshot, task::AbortHandle};
+
+/// A borrowed render projection. Item addresses and captions never cross the
+/// VM boundary. Dropping the borrow is required before accepting a queue edit.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ReadingQueue<'a> {
+    pub items: &'a [Item],
+    pub selected: Option<usize>,
+    pub mode: &'a str,
+    pub auto: Option<bool>,
+    pub a: Option<u64>,
+    pub b: Option<u64>,
+}
+
+impl Queue {
+    pub(crate) fn reading(&self) -> ReadingQueue<'_> {
+        let enabled = self.view.enabled;
+        ReadingQueue {
+            items: if enabled { &self.list.items } else { &[] },
+            selected: self.list.current.filter(|_| enabled),
+            mode: &self.view.mode,
+            auto: Some(self.view.auto),
+            a: self.practice.a,
+            b: self.practice.b,
+        }
+    }
+}
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 

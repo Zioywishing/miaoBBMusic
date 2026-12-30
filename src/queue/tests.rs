@@ -78,6 +78,13 @@ async fn list_modes_and_insert_next_follow_the_cursor() {
     )
     .unwrap();
     assert_eq!(q.list.current, Some(1));
+    let inline = q.reading();
+    assert_eq!(inline.selected, Some(1));
+    assert!(std::ptr::eq(inline.items, q.list.items.as_slice()));
+    assert_eq!(
+        serde_json::to_value(inline.items).unwrap(),
+        q.extra()["items"]
+    );
     assert_eq!(q.list.items[1].video_id, "BV1FIXTURE002");
     assert_eq!(q.list.items[2].part_id, "1000");
     assert_eq!(q.list.items[2].title, "重新录制");
@@ -120,6 +127,7 @@ async fn disabled_queue_never_accumulates_items_but_keeps_context_and_single_loo
     let mut q = Queue::new(host.clone(), Handle::current());
     until(&mut q, |q| q.view.ready).await;
     assert_eq!(q.extra()["enabled"], false);
+    assert!(q.reading().items.is_empty() && q.reading().selected.is_none());
     q.begin(&action(1));
     assert!(q.list.items.is_empty());
     assert_eq!(q.extra()["items"], json!([]));

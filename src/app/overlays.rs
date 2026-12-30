@@ -35,7 +35,7 @@ impl App {
             }
         }
     }
-    pub(super) fn present_modal(&mut self, modal: Modal, capture: bool) {
+    pub(super) fn present_modal(&mut self, mut modal: Modal, capture: bool) {
         let kind = match &modal {
             Modal::Input(..) => "input",
             Modal::Confirm(..) => "confirm",
@@ -58,6 +58,13 @@ impl App {
         {
             let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());
             self.drawer_parent = Some((section.clone(), positions));
+        }
+        if let Modal::Update(dialog) = &mut modal
+            && let Err(e) = dialog.project(&self.scene.script.program())
+        {
+            self.overlay::<()>(json!({"op":"close"}));
+            self.notify(e.to_string());
+            return;
         }
         self.tray_stamp = plan.stamp;
         self.modal = Some(modal);

@@ -50,13 +50,18 @@ async fn settle(tracks: &mut Tracks) {
 }
 
 fn action(tracks: &Tracks, label: &str) -> Action {
-    let blocks = tracks.blocks();
+    let blocks = tracks.view();
     let button = blocks
+        .general
         .iter()
+        .chain(&blocks.captions.rows)
         .flat_map(|block| match block {
             Block::Buttons(items) | Block::Row { buttons: items, .. } => items.as_slice(),
             _ => &[],
         })
+        .chain(&blocks.captions.primary)
+        .chain(&blocks.captions.secondary)
+        .chain(&blocks.captions.offsets)
         .find(|button| button.label.starts_with(label))
         .unwrap_or_else(|| panic!("missing {label} in {blocks:?}"));
     button.action.clone()
@@ -71,15 +76,20 @@ fn press(tracks: &mut Tracks, label: &str) {
 }
 
 fn has_seek(tracks: &Tracks, expected: u64) -> bool {
-    tracks.blocks().iter().any(|b| {
-        matches!(b,
+    {
+        let view = tracks.view();
+        view.captions.rows.iter().chain(&view.chapters).any(|b| {
+            matches!(b,
         Block::Row { action: Action::Run("player.seek", args), .. } if args["ms"] == expected)
-    })
+        })
+    }
 }
 
 fn line_payload(tracks: &Tracks, text: &str) -> Value {
     tracks
-        .blocks()
+        .view()
+        .captions
+        .rows
         .into_iter()
         .find_map(|block| match block {
             Block::Row {
@@ -123,7 +133,7 @@ async fn drawer_lines_pair_source_times_and_shift_both_boundaries() {
     );
     assert_eq!(t.subtitle(2500), "甲\nA");
     assert_eq!(t.subtitle(3500), "");
-    assert!(t.blocks().iter().any(|b| matches!(b,
+    assert!(t.view().chapters.iter().any(|b| matches!(b,
         Block::Row { action: Action::Run("player.seek", args), .. } if args == &json!({"ms":45000}))));
     t.handle("tracks.offset", json!({"ms":-1500})).unwrap();
     assert_eq!(
@@ -259,7 +269,7 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
     assert!(t.danmaku(8320).is_empty());
     t.clear();
     assert!(t.poll() && !t.poll());
-    assert!(t.blocks().is_empty() && t.subtitle(0).is_empty());
+    assert!(t.view().is_empty() && t.subtitle(0).is_empty());
     assert!(
         t.handle("tracks.subtitles", json!({"enabled":true}))
             .is_err()
@@ -368,7 +378,7 @@ async fn fresh_settings_override_open_and_cancel_old_requests_without_writing_ba
     assert!(t.take_settings_patch().is_none());
     t.clear();
     t.apply_settings(&all);
-    assert!(t.blocks().is_empty() && t.catalog.idle() && t.comments.idle());
+    assert!(t.view().is_empty() && t.catalog.idle() && t.comments.idle());
 }
 
 #[tokio::test]
@@ -485,7 +495,7 @@ async fn reload_local_lyrics_and_recover_only_failed_remote_cues() {
         catalog.tracks[0].cues =
             Load::Error("request for https://example.org/?token=secret".into());
     }
-    assert!(!format!("{:?}", t.blocks()).contains("token="));
+    assert!(!format!("{:?}", t.view()).contains("token="));
     assert_eq!(t.subtitle(1000), "甲");
     press(&mut t, "重试");
     settle(&mut t).await;
@@ -524,7 +534,7 @@ async fn settings_language_cue_switches_and_stale_part_requests() {
     t.open("BV1FIXTURE001", "1000");
     t.clear();
     tokio::task::yield_now().await;
-    assert!(t.poll() && !t.poll() && t.blocks().is_empty());
+    assert!(t.poll() && !t.poll() && t.view().is_empty());
 }
 
 #[tokio::test]
@@ -861,7 +871,9 @@ async fn stale_dialog_cannot_write_another_part_or_overwrite_newer_native_data()
         "乙"
     );
     assert!(
-        t.blocks()
+        t.view()
+            .captions
+            .rows
             .iter()
             .any(|b| matches!(b, Block::Text(message) if message.contains("更改")))
     );
@@ -907,7 +919,7 @@ async fn subtitle_lines_emit_all_cues_for_full_search() {
     }
     enter(&mut t, "粘贴歌词", &lrc).await;
     t.handle("tracks.lines", json!({"page": 0})).unwrap();
-    let blocks = t.blocks();
+    let blocks = t.view().captions.rows;
     let rows: Vec<_> = blocks
         .iter()
         .filter_map(|b| match b {
@@ -999,7 +1011,9 @@ async fn stale_export_reloads_native_revision_before_creating_the_file() {
     assert!(!path.exists());
     assert_eq!(t.subtitle(0), "新内容");
     assert!(
-        t.blocks()
+        t.view()
+            .captions
+            .rows
             .iter()
             .any(|b| matches!(b,Block::Text(message) if message.contains("更改")))
     );
@@ -1034,4 +1048,15 @@ async fn owner_rejects_lossy_track_keys_and_preserves_explicit_toggles() {
     assert!(t.take_settings_patch().is_none());
     assert!(!t.should_flush(true, true).unwrap());
     assert!(t.should_flush(false, true).unwrap());
+}
+
+impl TrackView {
+    fn is_empty(&self) -> bool {
+        self.general.is_empty()
+            && self.chapters.is_empty()
+            && self.captions.rows.is_empty()
+            && self.captions.primary.is_empty()
+            && self.captions.secondary.is_empty()
+            && self.captions.offsets.is_empty()
+    }
 }

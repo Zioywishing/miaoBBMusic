@@ -19,7 +19,7 @@ fn bounded(value: f64, presets: &[f32]) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Style {
+pub(crate) struct Style {
     pub opacity: f32,
     pub speed: f32,
     pub area: f32,

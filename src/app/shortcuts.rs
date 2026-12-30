@@ -569,7 +569,7 @@ impl App {
             "showDanmaku":self.settings["showDanmaku"]==true,"showSubtitles":self.settings["showSubtitles"]==true,
             "chat":self.live_chat.enabled(),"danmaku":self.tracks.danmaku_enabled(),"subtitles":self.tracks.subtitles_enabled(),
             "timer":self.media.timer.is_some(),"stopAt":self.media.stop_at,
-            "queueCount":self.queue.extra()["items"].as_array().map_or(0,Vec::len),"plugins":!self.extensions.active_nodes().is_empty()
+            "queueCount":self.queue.reading().items.len(),"plugins":!self.extensions.active_nodes().is_empty()
         });
         let commands = match vm.keyboard::<Vec<Command>>(&request) {
             Ok(c) => c,

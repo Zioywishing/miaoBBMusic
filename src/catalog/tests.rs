@@ -42,7 +42,8 @@ async fn cached_load(host: &Host, route: &Route, resources: ReadResources) -> Re
         host.clone(),
         crate::wakeup::WakeupHub::new(),
     );
-    let request = plan(&program, route, &settings, resources).and_then(|p| p.submit(&writer));
+    let request = plan(&program, route, &settings, resources)
+        .and_then(|p| p.submit(|category| writer.category(category)));
     tokio::time::timeout(std::time::Duration::from_secs(10),async {
         let pending=super::load(host,route,request,&program);
         tokio::pin!(pending);
@@ -146,7 +147,16 @@ async fn home_preserves_independent_refresh_and_page_cursors() {
         route(&cards(&second)[0].action).params["videoId"],
         detail.params["videoId"]
     );
-    let changed = route(action(&second, "游戏"));
+    let controls: FeedPlan = crate::script::Script::new()
+        .unwrap()
+        .program()
+        .feed(&feed_input(
+            next,
+            &json!({"showHomeCategories":true,"lastFeedCategory":home.extra["category"]}),
+        ))
+        .unwrap();
+    let tabs = controls.buttons(next.name);
+    let changed = route(&tabs.iter().find(|b| b.label == "游戏").unwrap().action);
     assert!(changed.params["page"].is_null());
     assert_eq!(changed.params["category"], "rank_game");
     let restored = load(&host, &Route::root("home")).await.unwrap();
@@ -160,7 +170,23 @@ async fn rankings_expose_all_issues_and_retry_failures() {
         .await
         .unwrap();
     assert_eq!(items(&weekly.extra["weeklyIssues"]).len(), 3);
-    let target = route(action(&weekly, "第 370 期 · 深夜不插电合辑"));
+    let vm = crate::script::Script::new().unwrap().program();
+    let menu = |params: &Route| {
+        vm.feed::<FeedPlan>(&feed_input(params, &Value::Null))
+            .unwrap()
+    };
+    let boards = menu(&Route::new("ranking", json!({"board":"weekly"})));
+    let (choices, _) = boards
+        .picker
+        .unwrap()
+        .choices(items(&weekly.extra["weeklyIssues"]));
+    let target = route(
+        &choices
+            .iter()
+            .find(|b| b.label == "第 370 期 · 深夜不插电合辑")
+            .unwrap()
+            .action,
+    );
     assert_eq!(target.params["weeklyNumber"], 370);
     assert_eq!(target.params["weeklyName"], "2026第370期 04.24 - 04.30");
     let older = load(&host, target).await.unwrap();
@@ -177,9 +203,28 @@ async fn rankings_expose_all_issues_and_retry_failures() {
     cached.params["_skipWeeklyIssues"] = json!(true);
     let retained = cached_load(&host, &cached, resources).await.unwrap();
     assert_eq!(retained.extra["weeklyIssues"], json!([selected]));
-    assert_eq!(retained.extra["weeklyName"], target.params["weeklyName"]);
+    let saved = menu(&cached);
+    let (choices, name) = saved
+        .picker
+        .as_ref()
+        .unwrap()
+        .choices(items(&retained.extra["weeklyIssues"]));
+    assert!(
+        choices
+            .iter()
+            .any(|v| v.active && route(&v.action).params["weeklyNumber"] == 370)
+    );
+    assert_eq!(name, target.params["weeklyName"]);
     assert_eq!(
-        route(action(&retained, "音乐")).params,
+        route(
+            &saved
+                .buttons("ranking")
+                .iter()
+                .find(|b| b.label == "音乐")
+                .unwrap()
+                .action
+        )
+        .params,
         json!({"board":"rank_music"})
     );
     let bad = Route::new("ranking", json!({"board":"weekly","weeklyNumber":99999}));
@@ -192,20 +237,19 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
     let idle = load(&host, &Route::root("search")).await.unwrap();
     assert_eq!(idle.extra["showSearchDiscovery"], false);
     assert!(items(&idle.extra["hot"]).is_empty());
-    let first = load(&host, &Route::new("search", json!({"query":"现场"})))
-        .await
-        .unwrap();
+    let query = Route::new("search", json!({"query":"现场"}));
+    let first = load(&host, &query).await.unwrap();
     assert_eq!(first.next.as_ref().unwrap().params["cursor"], "page-2");
     let second = load(&host, first.next.as_ref().unwrap()).await.unwrap();
     assert_eq!(cards(&second).len(), 6);
-    let narrowed = route(action(&second, "一天内"));
+    let day = crate::search_ui::click(first.next.as_ref().unwrap(), "一天内");
+    let narrowed = route(&day);
     assert!(narrowed.params["cursor"].is_null() && narrowed.params["page"].is_null());
+    let reset_action = crate::search_ui::click(narrowed, "重置筛选");
     let narrowed = load(&host, narrowed).await.unwrap();
     assert_eq!(cards(&narrowed).len(), 1);
     assert!(narrowed.next.is_none());
-    let reset = load(&host, route(action(&narrowed, "重置筛选")))
-        .await
-        .unwrap();
+    let reset = load(&host, route(&reset_action)).await.unwrap();
     assert_eq!(cards(&reset).len(), 6);
     for (label, target) in [
         ("UP 主", "space"),
@@ -213,7 +257,9 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
         ("影视", "detail"),
         ("直播", "live"),
     ] {
-        let section = load(&host, route(action(&first, label))).await.unwrap();
+        let section = load(&host, route(&crate::search_ui::click(&query, label)))
+            .await
+            .unwrap();
         let dest = if target == "live" {
             route(&cards(&section)[0].action)
         } else {

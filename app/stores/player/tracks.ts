@@ -1,3 +1,5 @@
+import { presets } from './danmaku';
+import type { DanmakuStyle as Style } from '../../contracts/danmaku';
 import { canCommit } from '../settings';
 // Owner-thread decisions only. Native keeps the media clock, cue buffers,
 // storage revisions, file paths and signed subtitle URLs.
@@ -5,16 +7,6 @@ type Status = 'idle' | 'loading' | 'ready' | 'error';
 type Choice = { online: number } | 'lyrics' | 'translation' | null;
 type Selection = { primary: Choice; secondary: Choice; page: number | null; offset: number };
 type Remote = { language: string; ai: boolean; state: Status };
-type Style = {
-  opacity: number;
-  speed: number;
-  area: number;
-  fontSize: number;
-  top: boolean;
-  bottom: boolean;
-  scroll: boolean;
-  preventOverlap: boolean;
-};
 type Preferences = {
   subtitles: boolean;
   chapters: boolean;
@@ -190,12 +182,6 @@ function sync({ preferences: p, resources: r, selection, chapterResult }: Sync) 
   };
 }
 
-const presets = {
-  opacity: [0.2, 0.5, 0.7, 0.85, 1],
-  speed: [0.6, 0.8, 1, 1.25, 1.6],
-  area: [0.25, 0.5, 0.75, 1],
-  fontSize: [14, 16, 18, 20, 22, 24, 26, 28],
-} as const;
 function styleChange(style: Style, { key, value }: Record<string, unknown>) {
   switch (key) {
     case 'scroll':

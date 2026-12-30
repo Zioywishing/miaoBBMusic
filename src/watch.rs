@@ -394,6 +394,7 @@ fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
 pub(crate) struct Watch<'a> {
     blocks: &'a [Block],
     tracks: TrackPanel<'a>,
+    queue: crate::queue::ReadingQueue<'a>,
     detail: &'a Value,
     extra: &'a Value,
     hero: Option<&'a Card>,
@@ -413,19 +414,21 @@ impl<'a> Watch<'a> {
         Self::build(ui, page, false, true)
     }
     fn build(ui: &mut Ui<'_>, page: &'a Page, playing: bool, discussion: bool) -> Self {
-        let mut watch = Self::from_page(page, discussion, Rc::default());
+        let mut watch = Self::from_page(page, None, Default::default(), Rc::default());
         watch.plan = project(ui, watch.snapshot(ui, playing, discussion));
         watch.loading = watch.plan.loading;
         watch
     }
-    pub(crate) fn from_page(page: &'a Page, discussion: bool, plan: Rc<Plan>) -> Self {
+    pub(crate) fn from_page(
+        page: &'a Page,
+        controls: Option<&'a crate::tracks::TrackView>,
+        queue: crate::queue::ReadingQueue<'a>,
+        plan: Rc<Plan>,
+    ) -> Self {
         let extra = &page.extra;
         let detail = &extra["detail"];
-        let (blocks, tracks) = if discussion {
-            (&page.blocks[..], TrackPanel::default())
-        } else {
-            TrackPanel::split(&page.blocks)
-        };
+        let blocks = page.blocks.as_slice();
+        let tracks = controls.map(TrackPanel::read).unwrap_or_default();
         let hero = blocks.iter().find_map(|b| {
             if let Block::Hero(c) = b {
                 Some(c)
@@ -436,6 +439,7 @@ impl<'a> Watch<'a> {
         Self {
             blocks,
             tracks,
+            queue,
             detail,
             extra,
             hero,
@@ -474,7 +478,7 @@ impl<'a> Watch<'a> {
             "cursor":n(&p["commentNext"])>0||!s(&p["commentOffset"]).is_empty(),
             "show":settings["showComments"]!=false,"interact":pgc["canInteract"]!=false
         }).as_object().unwrap().clone());
-        let queue = &extra["queue"];
+        let queue = self.queue;
         let section = self
             .sections
             .iter()
@@ -493,10 +497,10 @@ impl<'a> Watch<'a> {
             "episodes":self.sections.iter().map(|v|rows(&v["episodes"]).len()).sum::<usize>(),
             "declared":n(&d["season"]["epCount"]).to_string(),"seasons":rows(&pgc["seasons"]).len(),
             "sections":self.sections.len(),"preferred":section,"current":current,
-            "items":rows(&queue["items"]).len(),"index":queue["currentIndex"].as_i64().unwrap_or(-1).to_string(),
-            "selected":token(&p["watchQueue"]),"mode":token(&queue["playMode"]),
+            "items":queue.items.len(),"index":queue.selected.map_or(-1,|i| i as i64).to_string(),
+            "selected":token(&p["watchQueue"]),"mode":queue.mode,
             "enabled":ui.settings["enablePlayQueue"]==true,"editing":p["watchReorder"]==true,
-            "auto":queue["autoNext"].as_bool(),"setting":ui.settings["autoNext"].as_bool(),
+            "auto":queue.auto,"setting":ui.settings["autoNext"].as_bool(),
             "legacyAuto":ui.settings["autoPlayNext"]==true
         });
         let summary = &extra["summary"];
@@ -619,8 +623,13 @@ fn same_part(a: &Value, b: &Value) -> bool {
     (!s(b).is_empty() && a == b) || (n(b) > 0 && n(a) == n(b))
 }
 
-pub(crate) fn video_input(ui: &Ui<'_>, page: &Page, playing: bool) -> Value {
-    Watch::from_page(page, false, Rc::default()).snapshot(ui, playing, false)
+pub(crate) fn video_input(
+    ui: &Ui<'_>,
+    page: &Page,
+    playing: bool,
+    queue: crate::queue::ReadingQueue<'_>,
+) -> Value {
+    Watch::from_page(page, None, queue, Rc::default()).snapshot(ui, playing, false)
 }
 pub(crate) fn refresh_deadline(plan: &Plan) -> bool {
     plan.expires
@@ -645,7 +654,7 @@ pub(crate) fn stage_facts(ui: &Ui<'_>, page: &Page) -> Value {
     if !matches!(ui.route.name, "player" | "detail") {
         return Value::Null;
     }
-    let (blocks, _) = TrackPanel::split(&page.blocks);
+    let blocks = &page.blocks;
     json!({"bottom":ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or_default(),"blocks":blocks.len(),"hero":blocks.iter().any(|b|matches!(b,Block::Hero(_))),"detail":page.extra["detail"].is_object()})
 }
 
@@ -2948,7 +2957,7 @@ impl Watch<'_> {
             let h = if large { 44. } else { 32. };
             let count = tracks.lines.len();
             let active = tracks.active(ui.position_ms);
-            let progress = if count == 0 || !tracks.pager.is_empty() {
+            let progress = if count == 0 {
                 String::new()
             } else if let Some(i) = active {
                 format!("{} / {count}", i + 1)
@@ -3042,7 +3051,7 @@ impl Watch<'_> {
             };
             let active = tracks.active(ui.position_ms);
             let duration = self.part_duration();
-            let queue = &self.extra["queue"];
+            let queue = self.queue;
             let mut active_band: Option<(f32, f32)> = None;
             let view_h = ui.window.map_or(0., |(_, _, vh)| vh);
             y = windowed_rows(ui, |ui, band| {
@@ -3096,12 +3105,8 @@ impl Watch<'_> {
                     };
                     let range = cue.range(duration);
                     let looping = range.is_some_and(|(a, b)| {
-                        queue["loopA"]
-                            .as_u64()
-                            .is_some_and(|v| v.abs_diff(a) <= 250)
-                            && queue["loopB"]
-                                .as_u64()
-                                .is_some_and(|v| v.abs_diff(b) <= 250)
+                        queue.a.is_some_and(|v| v.abs_diff(a) <= 250)
+                            && queue.b.is_some_and(|v| v.abs_diff(b) <= 250)
                     });
                     if on || looping {
                         ui.rect(
@@ -3195,9 +3200,6 @@ impl Watch<'_> {
                     *auto_scroll = Some((cue_y - 52. - (view_h - 52.) * 0.35).max(header_y));
                 }
             }
-            if !tracks.pager.is_empty() {
-                y += ui.buttons(tracks.pager, x, y + 10., w) + 10.;
-            }
             return y + 44.;
         }
         if let Some(open) = tracks.open {
@@ -3287,9 +3289,7 @@ fn lyric_op(action: &Action) -> &str {
     }
 }
 
-// The host may append Tracks::blocks() to the render-time copy of the
-// catalog page. Split at the typed switch group so track actions are never
-// accidentally included in the catalog's download or summary content.
+// No catalog or chapter rows are accepted in the subtitle lane.
 #[derive(Default)]
 struct TrackPanel<'a> {
     toggle: Option<&'a Button>,
@@ -3297,7 +3297,6 @@ struct TrackPanel<'a> {
     secondary: &'a [Button],
     offsets: &'a [Button],
     open: Option<&'a Button>,
-    pager: &'a [Button],
     lines: Vec<Cue<'a>>,
     imports: Vec<&'a Button>,
     export: Option<&'a Button>,
@@ -3308,26 +3307,28 @@ struct TrackPanel<'a> {
 }
 
 impl<'a> TrackPanel<'a> {
-    fn split(blocks: &'a [Block]) -> (&'a [Block], Self) {
-        let mut panel = Self::default();
-        let Some((first, toggle)) = blocks.iter().enumerate().find_map(|(idx, b)| {
-            let Block::Buttons(buttons) = b else {
-                return None;
-            };
-            buttons
+    fn read(view: &'a crate::tracks::TrackView) -> Self {
+        let caption = &view.captions;
+        let mut panel = Self {
+            toggle: view.general.iter().find_map(|b| match b {
+                Block::Buttons(items) => items
+                    .iter()
+                    .find(|b| matches!(b.action, Action::Run("tracks.subtitles", _))),
+                _ => None,
+            }),
+            loading: caption.loading,
+            login: caption.login,
+            retry: caption.retry.as_ref(),
+            primary: &caption.primary,
+            secondary: &caption.secondary,
+            offsets: &caption.offsets,
+            open: caption
+                .offsets
                 .iter()
-                .find(|b| matches!(b.action, Action::Run("tracks.subtitles", _)))
-                .map(|b| (idx, b))
-        }) else {
-            return (blocks, panel);
+                .find(|b| matches!(&b.action,Action::Run("tracks.lines",v) if v["page"]==0)),
+            ..Default::default()
         };
-        panel.toggle = Some(toggle);
-        let (catalog, player) = blocks.split_at(first);
-        let subtitles = player
-            .iter()
-            .skip_while(|b| !matches!(b,Block::Section(name) if name=="字幕与歌词"))
-            .take_while(|b| !matches!(b,Block::Section(name) if name=="章节"));
-        for b in subtitles {
+        for b in &caption.rows {
             match b {
                 Block::Buttons(buttons) => {
                     for button in buttons {
@@ -3337,49 +3338,28 @@ impl<'a> TrackPanel<'a> {
                             _ => {}
                         }
                     }
-                    match buttons.first().map(|b| &b.action) {
-                        Some(Action::Run("tracks.primary", _)) => panel.primary = buttons,
-                        Some(Action::Run("tracks.secondary", _)) => panel.secondary = buttons,
-                        Some(Action::Run("tracks.offset", _)) => {
-                            panel.offsets = buttons;
-                            panel.open = buttons
-                                .iter()
-                                .find(|b| matches!(&b.action,Action::Run("tracks.lines",v) if v["page"]==0));
-                        }
-                        Some(Action::Run("tracks.lines", _)) => panel.pager = buttons,
-                        _ => {}
-                    }
                 }
                 Block::Row {
                     title,
-                    meta,
                     action,
                     buttons,
                     ..
                 } => match action {
                     Action::Run("player.seek", v) => panel.lines.push(Cue {
                         text: title,
-                        translation: v["secondaryText"]
-                            .as_str()
-                            .or_else(|| meta.split_once(" · ").map(|(_, t)| t))
-                            .unwrap_or_default(),
+                        translation: v["secondaryText"].as_str().unwrap_or_default(),
                         start: n(&v["ms"]),
                         end: v["endMs"].as_u64(),
                     }),
                     Action::Run("tracks.lyrics", _) => {
                         panel.remove = buttons.iter().find(|b| lyric_op(&b.action) == "remove")
                     }
-                    Action::Run("tracks.retry", _) if !meta.contains("暂未保存") => {
-                        panel.retry = buttons.first()
-                    }
-                    Action::None if meta.starts_with("正在加载") => panel.loading = true,
                     _ => {}
                 },
-                Block::Text(text) if text.contains("登录") => panel.login = true,
                 _ => {}
             }
         }
-        (catalog, panel)
+        panel
     }
 
     fn active(&self, position: u64) -> Option<usize> {
@@ -3671,8 +3651,7 @@ impl Watch<'_> {
     ) -> f32 {
         let p = ui.p;
         let large = touch(ui);
-        let queue = &self.extra["queue"];
-        let items = rows(&queue["items"]);
+        let queue = self.queue;
         let list = match active {
             "season" => {
                 let (top, section) = self.season_header(ui, x, y, w, season_count);
@@ -3682,13 +3661,18 @@ impl Watch<'_> {
             "parts" => self.parts,
             "queue" => {
                 y = self.queue_toolbar(ui, x, y, w, if tab_count > 1 { progress } else { "" });
-                items
+                &[]
             }
             _ => self.chapters,
         };
+        let count = if active == "queue" {
+            queue.items.len()
+        } else {
+            list.len()
+        };
         let mut end = y;
         let draw_list = |ui: &mut Ui<'_>, mut y: f32| {
-            let query = if self.plan.queue.filter_min.is_some_and(|n| list.len() >= n) {
+            let query = if self.plan.queue.filter_min.is_some_and(|n| count >= n) {
                 let (top, query) = list_filter(ui, x, y, w, active);
                 y = top;
                 query
@@ -3700,9 +3684,19 @@ impl Watch<'_> {
                 .chapters
                 .iter()
                 .rposition(|item| n(&item["fromMs"]) <= ui.position_ms);
-            for (i, item) in list.iter().enumerate() {
-                let title = s(&item["title"]);
-                let duration = n(&item["durationMs"]);
+            for i in 0..count {
+                // The inline queue is already strongly typed. Only chapter and
+                // episode payloads come from the native catalog.
+                let entry = if active == "queue" {
+                    queue.items.get(i)
+                } else {
+                    None
+                };
+                let item = list.get(i).unwrap_or(&Value::Null);
+                let (title, duration) = match entry {
+                    Some(row) => (row.title.as_str(), row.duration_ms),
+                    None => (s(&item["title"]), n(&item["durationMs"])),
+                };
                 let time = if active == "chapters" {
                     timestamp(n(&item["fromMs"]))
                 } else if duration > 0 || active == "parts" {
@@ -3737,10 +3731,15 @@ impl Watch<'_> {
                             Action::Go(Route::new("detail", params)),
                         )
                     }
-                    RowAction::Play => (
-                        queue["currentIndex"] == i,
-                        queue_action("queue.play", item, i),
-                    ),
+                    RowAction::Play => {
+                        let Some(row) = entry else {
+                            continue;
+                        };
+                        (
+                            queue.selected == Some(i),
+                            queue_action("queue.play", row, i),
+                        )
+                    }
                     RowAction::Part => {
                         let current = &self.extra["partId"];
                         let same = (!s(current).is_empty() && item["id"] == *current)
@@ -3787,8 +3786,8 @@ impl Watch<'_> {
                     ui.border(x, y, w, h, 10., p.line);
                 }
                 let text = if on || hover { p.ink } else { p.secondary };
-                if active == "queue" {
-                    queue_row(ui, x, y, w, h, item, i, &self.plan.queue, on, &time, action);
+                if let Some(row) = entry {
+                    queue_row(ui, x, y, w, h, row, i, &self.plan.queue, on, &time, action);
                     y += h;
                     continue;
                 }
@@ -3812,11 +3811,11 @@ impl Watch<'_> {
                     let b = n(&item["toMs"]).max(a.saturating_add(self.plan.queue.min_loop));
                     let duration = self.part_duration();
                     let b = if duration > 0 { b.min(duration) } else { b };
-                    let looping = queue["loopA"]
-                        .as_u64()
+                    let looping = queue
+                        .a
                         .is_some_and(|ms| ms.abs_diff(a) <= self.plan.queue.tolerance)
-                        && queue["loopB"]
-                            .as_u64()
+                        && queue
+                            .b
                             .is_some_and(|ms| ms.abs_diff(b) <= self.plan.queue.tolerance);
                     if self.plan.queue.looping {
                         let right = x + w - loop_w - 1.;
@@ -4161,10 +4160,10 @@ impl Watch<'_> {
     }
 }
 
-fn queue_action(method: &'static str, item: &Value, index: usize) -> Action {
+fn queue_action(method: &'static str, item: &crate::queue::Item, index: usize) -> Action {
     Action::Run(
         method,
-        json!({"index":index,"videoId":item["videoId"],"partId":item["partId"]}),
+        json!({"index":index,"videoId":item.video_id,"partId":item.part_id}),
     )
 }
 
@@ -4174,7 +4173,7 @@ fn queue_row(
     y: f32,
     w: f32,
     h: f32,
-    item: &Value,
+    item: &crate::queue::Item,
     i: usize,
     plan: &QueuePlan,
     on: bool,
@@ -4194,8 +4193,8 @@ fn queue_row(
     };
     let tw = ui.measure(time, 11.52, false);
     let text_w = left - start - 57. - tw;
-    let title = s(&item["title"]);
-    let author = s(&item["authorName"]);
+    let title = &item.title;
+    let author = &item.author_name;
     label(
         ui,
         &(i + 1).to_string(),
@@ -5011,20 +5010,32 @@ mod tests {
         .active(true);
         let seek = |ms, end| Block::Row {
             title: "第一句".into(),
-            meta: "00:01 · 第一行译文".into(),
+            meta: "00:01".into(),
             image: String::new(),
-            action: Action::Run("player.seek", json!({"ms":ms,"endMs":end})),
+            action: Action::Run(
+                "player.seek",
+                json!({"ms":ms,"endMs":end,"secondaryText":"第一行译文"}),
+            ),
             buttons: vec![],
         };
-        let blocks = [
-            Block::Text("详情".into()),
-            Block::Buttons(vec![switch]),
-            Block::Section("字幕与歌词".into()),
-            seek(1100, 2000),
+        let catalog = [Block::Text("详情".into())];
+        let mut view = crate::tracks::TrackView::default();
+        view.general.push(Block::Buttons(vec![switch]));
+        view.captions.rows.extend([
+            Block::Text("登录不是状态标志".into()),
             Block::Section("章节".into()),
-            seek(12000, 22000),
-        ];
-        let (catalog, track) = TrackPanel::split(&blocks);
+            seek(1100, 2000),
+        ]);
+        view.chapters.push(seek(12000, 22000));
+        let page = Page {
+            blocks: catalog.to_vec(),
+            ..Page::default()
+        };
+        let watch = Watch::from_page(&page, Some(&view), Default::default(), Rc::default());
+        let catalog = watch.blocks;
+        let track = watch.tracks;
+        assert!(!track.login);
+        assert!(track.toggle.is_some_and(|b| b.active));
         assert_eq!(catalog.len(), 1);
         assert_eq!(track.lines.len(), 1);
         assert_eq!(track.lines[0].translation, "第一行译文");

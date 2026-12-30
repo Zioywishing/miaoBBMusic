@@ -59,3 +59,14 @@
 `tests/refactor/ownership.py` 记录代码位置和语法解析缺口，`tests/test_vm_contract.py` 检查导入方向及桥接面。`tests/refactor/filter_probe.py` 在隔离目录向 TS 新增筛选栏、移动评论入口、改变显式队列的自动切换规则。只在测试模块增加观察代码。正式产品不携带实验规则。
 
 原生仍有部分列表行、专用弹层、插件操作绑定和播放控件的业务组合及本地化文案。部分实时部件仍依赖原生重建。页面卸载、真实服务、设备、像素差分和性能须分别核查。这里列出的挂载点与用例不能替代这些验收。
+
+### 读写入口的补充记录
+
+| 作用域 | 唯一写入与派生 | 原生资源、拒绝条件和释放 | 回归入口 |
+|---|---|---|---|
+| 搜索、推荐与榜单 | Search 的筛选模型维护展开状态。地址经 Router 恢复，标签、重置、分类及期号菜单由 TS 生成。分类写入经过 Settings | 后台只取请求数据。搜索桥用生成的有限契约验证字段，选择期号只改目标身份。放弃未完成的载入会释放接收端 | filter_probe、search_restores_history、category_failure |
+| 讨论和选集动作 | commands 按语义区分切排序、翻页、换列表和重试。挂载范围接受后才能重置滚动和触发补取 | 原生比对游标，拒绝上一批不匹配的继续请求。游标内容不发给命令分类器 | commands.test、owners.test、watch_append |
+| 字幕和章节 | 主播放器和抽屉共享同一次更新的 TrackView，详情借用队列只读切片。弹幕样式由轨道控制器修改，抽屉从数值生成菜单 | 轨道不再追加到目录页。字幕、章节和弹幕分别投影，未挂载字幕的详情页不建立逐行歌词。原生处理时间、翻译对齐、滑动采样和词句窗口 | subtitle_rows_preserve、list_modes_and_insert_next、danmaku_picker_uses_current、drawer.test |
+| 更新和安装 | createUpdater 按检查、下载、安装票据推进状态，派生命令、按钮和提示。关闭时撤销后续回执资格 | UpdateDialog 持有原生资源与界面投影，退出帧沿用最后投影。下载进度、包校验、权限和系统操作保留在平台侧 | update.test、install_apk、update_dialog |
+
+详情和抽屉的原生轨道行仍携带操作载荷。通用页面容器也仍有原生列表和菜单使用的 Block 与 Action，清理这部分要逐个跟踪可点击项和回滚路径。

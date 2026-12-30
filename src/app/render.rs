@@ -135,6 +135,8 @@ fn mount_content(
     ui: &mut Ui<'_>,
     layout: &Layout,
     page: &Page,
+    tracks: Option<&crate::tracks::TrackView>,
+    queue: crate::queue::ReadingQueue<'_>,
     plan: &Mounted,
     bottom: f32,
     error: Option<(&str, Action)>,
@@ -151,7 +153,7 @@ fn mount_content(
         let video = plan
             .media
             .as_ref()
-            .map(|value| crate::watch::Watch::from_page(page, false, value.clone()));
+            .map(|value| crate::watch::Watch::from_page(page, tracks, queue, value.clone()));
         if plan.surface == Surface::Stage && video.is_none() {
             ui.scene.error = Some(anyhow::anyhow!("missing playback layout"));
             return None;
@@ -555,7 +557,7 @@ fn modal(
     let p = ui.p;
     let (w, h) = (ui.w, ui.h);
     ui.hit(0., 0., w, h, run("ui.dismiss"));
-    if matches!(dialog, Modal::Update(u) if u.is_busy()) {
+    if matches!(dialog, Modal::Update(u) if u.view.as_ref().is_some_and(|v|v.block_dismiss)) {
         // Prevent accidental backdrop taps from cancelling an active APK download.
         ui.hit(0., 0., w, h, Action::None);
     }
@@ -714,13 +716,14 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
     let width = 416f32.min((safe.width() - 32.).max(1.));
     let pad = if width < 340. { 18. } else { 24. };
     let inner = (width - pad * 2.).max(1.);
-    let has_status = !matches!(dialog.stage, update::UpdateStage::Available);
-    let status_h = match &dialog.stage {
-        update::UpdateStage::Available => 0.,
-        update::UpdateStage::Downloading { .. } => 44.,
-        update::UpdateStage::Installing { .. } => 30.,
-        update::UpdateStage::ReadyToInstall { .. } | update::UpdateStage::Failed { .. } => 44.,
+    let Some(view) = dialog.view.as_ref() else {
+        return;
     };
+    let has_status = view.status.is_some();
+    let status_h = view
+        .status
+        .as_ref()
+        .map_or(0., |status| f32::from(status.height));
     let notes_h = ((safe.height() - 230. - status_h).clamp(84., 156.)).max(64.);
     let footer_h = 44.;
     let height = (pad
@@ -741,31 +744,15 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
     ui.hit(x, y, width, height, Action::None);
 
     let m = &dialog.manifest;
-    let title = if m.version.contains("-beta") && !m.commit.is_empty() {
-        format!("发现新版本 v{} ({})", m.version, m.commit)
-    } else {
-        format!("发现新版本 v{}", m.version)
-    };
-    let meta = if dialog.can_install {
-        format!(
-            "安装包 {} · ARM64",
-            crate::updater::format_bytes(m.apk_size)
-        )
-    } else {
-        format!(
-            "安装包 {} · 前往浏览器下载",
-            crate::updater::format_bytes(m.apk_size)
-        )
-    };
-
+    let (title, meta) = (&view.title, &view.meta);
     let mut top = y + pad;
-    ui.text(&title, x + pad, top, inner, 18., true, p.ink, 1);
+    ui.text(title, x + pad, top, inner, 18., true, p.ink, 1);
     top += 28.;
-    ui.text(&meta, x + pad, top, inner, 13., false, p.muted, 1);
+    ui.text(meta, x + pad, top, inner, 13., false, p.muted, 1);
     top += 22. + 14.;
 
     let notes_text = if m.notes.is_empty() {
-        "本次更新包含问题修复与体验改进。"
+        view.fallback.as_str()
     } else {
         m.notes.as_str()
     };
@@ -788,11 +775,11 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
     });
     top += avail_notes_h;
 
-    if has_status {
+    if let Some(status) = &view.status {
         top += 12.;
-        match &dialog.stage {
-            update::UpdateStage::Available => {}
-            update::UpdateStage::Downloading { downloaded, total } => {
+        match status.kind {
+            update::StatusKind::Meter => {
+                let (downloaded, total) = &dialog.progress;
                 let denom = (*total).max(*downloaded).max(1);
                 let frac = (*downloaded as f32 / denom as f32).clamp(0., 1.);
                 let pct = (frac * 100.0).round() as u32;
@@ -803,7 +790,7 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
                 );
                 let right_w = ui.measure(&progress_label, 12., false).min(inner * 0.65);
                 ui.text(
-                    "正在下载安装包…",
+                    &status.text,
                     x + pad,
                     top,
                     (inner - right_w - 8.).max(1.),
@@ -829,51 +816,31 @@ fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
                     ui.rect(x + pad, bar_y, fill_w, 6., 3., p.cta);
                 }
             }
-            update::UpdateStage::Installing { .. } => {
+            update::StatusKind::Hint | update::StatusKind::Error => {
+                let failed = status.kind == update::StatusKind::Error;
+                let text = dialog.hint.as_deref().unwrap_or(&status.text);
                 ui.text(
-                    "正在校验并拉起系统安装界面…",
+                    text,
                     x + pad,
-                    top + 4.,
+                    top + f32::from(status.offset),
                     inner,
                     13.,
                     false,
-                    p.muted,
+                    if failed { p.danger } else { p.muted },
                     2,
                 );
             }
-            update::UpdateStage::ReadyToInstall { hint, .. } => {
-                let text = hint.as_deref().unwrap_or("安装包已就绪，点击继续安装");
-                ui.text(text, x + pad, top, inner, 13., false, p.muted, 2);
-            }
-            update::UpdateStage::Failed { message } => {
-                ui.text(message, x + pad, top, inner, 13., false, p.danger, 2);
-            }
         }
     }
-
     let by = y + height - pad - 40.;
-    let primary_label = match &dialog.stage {
-        update::UpdateStage::Downloading { .. } | update::UpdateStage::Installing { .. } => None,
-        update::UpdateStage::ReadyToInstall { .. } => Some("继续安装"),
-        update::UpdateStage::Failed { .. } => Some("重试"),
-        update::UpdateStage::Available => Some(if dialog.can_install {
-            "立即更新"
-        } else {
-            "前往下载"
-        }),
-    };
-    let cancel_label = if dialog.can_install || dialog.is_busy() {
-        "取消"
-    } else {
-        "关闭"
-    };
+    let primary_label = view.primary.as_deref();
+    let cancel_label = view.secondary.as_str();
     let cancel_w = (ui.measure(cancel_label, 14., true) + 32.).clamp(72., 96.);
     let primary_w = primary_label
         .map(|l| (ui.measure(l, 14., true) + 36.).clamp(88., 116.))
         .unwrap_or(0.);
 
-    if dialog.can_install {
-        let link_label = "浏览器打开";
+    if let Some(link_label) = view.browser.as_deref() {
         let link_w = ui.measure(link_label, 13., false) + 12.;
         let max_link_w = inner - cancel_w - if primary_w > 0. { primary_w + 8. } else { 0. } - 8.;
         if max_link_w >= link_w {
@@ -1577,13 +1544,9 @@ impl App {
             // Fullscreen has no watch body. Avoid cloning the page and
             // building queue and track DTOs for invisible content.
             let ime = settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
+            let queue = self.queue.reading();
             let video = if !full && matches!(route.name, "detail" | "player") {
-                let page = page.to_mut();
-                page.extra["queue"] = self.queue.extra();
-                if in_stage {
-                    page.blocks.extend(self.tracks.blocks());
-                }
-                crate::watch::video_input(&ui, page, in_stage)
+                crate::watch::video_input(&ui, &page, in_stage, queue)
             } else {
                 Value::Null
             };
@@ -1623,6 +1586,10 @@ impl App {
             let plan = ui.scene.composition.read(view, |input| {
                 crate::watch::present(&ui.scene.script, ui.engine, input)
             })?;
+            // Do not allocate cues, chapter rows or lyric edit actions when
+            // the active reading tab has no mounted caption lane.
+            let mut controls = (in_stage && !full && plan.outlets.contains_key("subtitles"))
+                .then(|| self.tracks.view());
             ui.parent = ui.scene.layer(ui.engine, plan.backdrop, w, h);
             if route.name == "plugin" {
                 let page = page.to_mut();
@@ -1743,6 +1710,8 @@ impl App {
                     &mut ui,
                     &layout,
                     &page,
+                    controls.as_ref(),
+                    queue,
                     &plan,
                     bottom + mini_h + reserve + sb,
                     if drawer { None } else { error },
@@ -2221,7 +2190,7 @@ impl App {
                         &mut ui,
                         section,
                         &self.player.status,
-                        &self.tracks.blocks(),
+                        controls.get_or_insert_with(|| self.tracks.view()),
                         &self.queue.page(),
                         if split {
                             [0., 0., w, h]

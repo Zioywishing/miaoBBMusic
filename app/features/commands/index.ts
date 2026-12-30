@@ -1,3 +1,4 @@
+import type { Intent } from '../../contracts/controls';
 import { closeOverlay } from '../../stores/notifications';
 /** UI commands are not host methods. Payloads (including clipboard contents,
  * signed links and native document tokens) stay at their original bindings. */
@@ -5,6 +6,7 @@ const actions = {
   'ui.loginHint': 'login',
   'ui.notice': 'notice',
   'ui.dismiss': 'dismiss',
+  'ui.dismissSuggestions': 'dismissSuggestions',
   'ui.submit': 'submit',
   'ui.update.check': 'check',
   'ui.update.start': 'update',
@@ -94,14 +96,13 @@ type Activation = {
   op: 'run';
   key: string;
   system: boolean;
-  params?: {
-    sort?: unknown;
-    current?: unknown;
-    cursor: boolean;
-    matches: boolean;
-    queue?: unknown;
-    drawer: boolean;
-    comments: boolean;
+  cursor?: { present: boolean; matches: boolean };
+  picker?: { mounted: boolean; busy: boolean };
+  control?: {
+    kind: Intent['kind'] | null;
+    current?: string | null;
+    order?: string | null;
+    tab?: string | null;
   };
 };
 type Input =
@@ -127,23 +128,26 @@ type Input =
     }
   | { op: 'dismiss'; composer: boolean; sending: boolean };
 
-function run({ key, params: p, system }: Activation) {
+function run({ key, cursor, picker, control, system }: Activation) {
   if (key === 'ui.retrySystem') return { effect: system ? 'refresh' : 'system' };
-  if (key === 'ui.control' || key === 'ui.comments') {
-    if (!p) return { effect: 'invalid' };
-    if (p.sort === undefined && p.cursor) return { effect: p.matches ? 'comments' : 'ignore' };
-    if (
-      p.sort !== undefined &&
-      (p.sort === p.current || (p.sort === 'hot' && p.current !== 'time'))
-    )
-      return { effect: 'ignore' };
+  if (key === 'ui.favorite')
+    return { effect: picker?.mounted && !picker.busy ? 'editFavorite' : 'ignore' };
+  if (key === 'ui.comments')
+    return { effect: cursor?.present && cursor.matches ? 'comments' : 'ignore' };
+  if (key === 'ui.control') {
+    if (!control?.kind) return { effect: 'invalid' };
+    const { kind, order, current } = control;
+    const reset = kind === 'sortComments';
+    if (reset) {
+      if (order !== 'hot' && order !== 'time') return { effect: 'invalid' };
+      if (order === (current === 'time' ? 'time' : 'hot')) return { effect: 'ignore' };
+    }
     return {
       effect: 'patch',
-      reset: p.sort !== undefined,
-      inline: p.queue !== undefined,
-      section: p.queue === 'season',
-      drawer: p.drawer,
-      supplement: p.comments,
+      reset,
+      inline: kind === 'episodeTab',
+      drawer: kind === 'chooseList',
+      supplement: reset || kind === 'retryPanel',
     };
   }
   if (Object.prototype.hasOwnProperty.call(actions, key))

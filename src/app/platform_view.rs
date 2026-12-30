@@ -852,7 +852,7 @@ mod fixtures {
         "part":part,"live":p.live,"offline":p.offline,"paused":p.paused,"frame":p.video_ready,
         "position":p.position_ms,"duration":p.duration_ms,"speed":p.speed,"volume":p.volume,"audioOnly":p.audio_only,
         "quality":p.quality,"line":p.line,"playerError":p.error.is_some(),
-        "queue":app.queue.extra()["items"].as_array().map_or(0,Vec::len),
+        "queue":app.queue.reading().items.len(),
         "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.stage.has_visual()).count(),
         "width":(app.w*dpr).round(),"height":((app.h - app.keyboard.height).max(0.) * dpr).round(),
         "extensions":ext,"scroll":scroll,"targets":targets});

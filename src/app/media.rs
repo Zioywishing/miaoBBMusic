@@ -1,4 +1,15 @@
 use super::*;
+
+#[derive(serde::Deserialize)]
+struct DrawerOpen {
+    target: String,
+    captions: bool,
+    comments: bool,
+    downloads: bool,
+    queue: bool,
+    scenes: bool,
+    inventory: bool,
+}
 pub(super) enum CoverSource {
     Card {
         decor: Option<std::rc::Rc<crate::scene::CoverDecor>>,
@@ -789,17 +800,28 @@ impl App {
             "player.confirmAutoNext" => result = self.queue.handle("queue.confirmAutoNext", v, ms),
             "player.clearLoop" => result = self.queue.handle("queue.loopClear", v, ms),
             "player.more" | "player.queue" | "player.sleep" => {
-                let tab = key
-                    .strip_prefix("player.")
-                    .filter(|_| key != "player.more")
-                    .unwrap_or(s(&v));
-                if matches!(tab, "subtitles" | "tracks") {
+                let target = v
+                    .as_str()
+                    .filter(|value| {
+                        value.len() <= 48 && value.bytes().all(|c| c.is_ascii_alphanumeric())
+                    })
+                    .unwrap_or_default();
+                let Ok(open) = self
+                    .scene
+                    .script
+                    .program()
+                    .drawer::<DrawerOpen>(&json!({"type":"open","key":key,"target":target}))
+                else {
+                    self.notify("播放器设置加载失败，请重新打开");
+                    return;
+                };
+                if open.captions {
                     result = self.tracks.handle("tracks.lines", json!({"page":0}));
                 }
-                if tab == "download" {
+                if open.downloads {
                     self.download_options();
                 }
-                if tab == "danmaku" {
+                if open.comments {
                     result = self
                         .tracks
                         .handle("tracks.showStyle", json!({"enabled":true}));
@@ -809,17 +831,17 @@ impl App {
                     Ok(())
                 });
                 self.forget_drawer();
-                if tab == "queue" {
+                if open.queue {
                     self.scene.watch.drawer_episode.reset();
                 }
-                self.present_modal(Modal::Drawer(tab.into()), false);
-                if tab == "queue" {
+                self.present_modal(Modal::Drawer(open.target), false);
+                if open.queue {
                     self.page_intent(router::PageIntent::OpenQueue);
                 }
-                if matches!(tab, "plugins" | "scenes" | "audioScenes") {
+                if open.scenes {
                     self.audio_scene("audioScenes.list", json!({}))
                 }
-                if matches!(tab, "plugins" | "scenes" | "audioScenes" | "extension") {
+                if open.inventory {
                     self.extensions_changed();
                 }
             }

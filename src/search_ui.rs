@@ -24,6 +24,10 @@ pub(crate) struct Controls {
     tabs: [Choice; 5],
     rows: Vec<Filter>,
     reset: Option<Value>,
+    #[serde(rename = "resetLabel")]
+    reset_label: String,
+    #[serde(rename = "resetEmptyLabel")]
+    reset_empty_label: String,
     open: bool,
     keyword: Value,
     repeat: Value,
@@ -69,30 +73,7 @@ pub(crate) fn bind_query(params: &Value, query: &str) -> Action {
     Action::Replace(Route::new("search", params))
 }
 
-impl Choice {
-    fn button(&self, query: &str) -> Button {
-        Button::new(&self.label, bind_query(&self.params, query)).active(self.active)
-    }
-}
-
 impl Controls {
-    pub(crate) fn append_controls(&self, page: &mut Page, query: &str) {
-        page.blocks.push(Block::Buttons(
-            self.tabs.iter().map(|t| t.button(query)).collect(),
-        ));
-        for row in &self.rows {
-            page.blocks.push(Block::Buttons(
-                row.options.iter().map(|o| o.button(query)).collect(),
-            ));
-        }
-        if let Some(params) = &self.reset {
-            page.blocks.push(Block::Buttons(vec![Button::new(
-                "重置筛选",
-                bind_query(params, query),
-            )]));
-        }
-    }
-
     fn keyword(&self, route: &Route, term: &str) -> Action {
         match term_state(route, term) {
             Term::Empty => Action::None,
@@ -1079,7 +1060,8 @@ fn filter_panel(
     let reset_h = if touch(ui) { 44. } else { 32. };
     let reset_pad = layout_px(9.6);
     let reset_icon = layout_px(13.12);
-    let reset_text = reset.then(|| Caption::inline(ui, "重置筛选", (12.16, 1.25, 500), ui.p.muted));
+    let reset_text =
+        reset.then(|| Caption::inline(ui, &view.reset_label, (12.16, 1.25, 500), ui.p.muted));
     let reset_w = reset_text
         .as_ref()
         .map_or(0., |text| 2. * reset_pad + reset_icon + gap + text.width);
@@ -1545,7 +1527,7 @@ fn empty(
     let top = y + layout_px((224. - h) / 2.);
     message.align(ui, Rect::from_xywh(x, top, w, message.height), true);
     if reset {
-        let label = Caption::inline(ui, "重置筛选条件", (14., 1.25, 500), ui.p.ink);
+        let label = Caption::inline(ui, &view.reset_empty_label, (14., 1.25, 500), ui.p.ink);
         let width = label.width + 34.;
         let left = x + layout_px((w - width) / 2.);
         let top = top + message.height + layout_px(GAP);
@@ -2561,6 +2543,28 @@ fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
 }
 
 #[cfg(test)]
+pub(crate) fn click(route: &Route, label: &str) -> Action {
+    let controls = ControlCache::default()
+        .get(
+            &crate::script::Script::new().unwrap().program(),
+            control_input(&route.params),
+            false,
+        )
+        .unwrap();
+    let query = s(&route.params["query"]);
+    if label == controls.reset_label && controls.reset.is_some() {
+        return controls.reset(query);
+    }
+    let choice = controls
+        .tabs
+        .iter()
+        .chain(controls.rows.iter().flat_map(|row| row.options.iter()))
+        .find(|choice| choice.label == label)
+        .unwrap_or_else(|| panic!("missing {label}"));
+    bind_query(&choice.params, query)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2581,23 +2585,6 @@ mod tests {
             text,
         )
         .unwrap()
-    }
-
-    fn click(route: &Route, label: &str) -> Action {
-        let view = controls(route);
-        let query = s(&route.params["query"]);
-        let mut page = Page::default();
-        view.append_controls(&mut page, query);
-        page.blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Buttons(buttons) => buttons
-                    .iter()
-                    .find(|b| b.label == label)
-                    .map(|b| b.action.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing {label}"))
     }
 
     #[test]

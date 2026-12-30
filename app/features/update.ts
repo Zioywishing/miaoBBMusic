@@ -1,4 +1,4 @@
-import { signal } from '@lim/signals-runtime';
+import { computed, signal } from '@lim/signals-runtime';
 // No package URL, file path, installation authority or unverified file enters
 // this reducer. The native controller matches request ids before delivery.
 type Stage = 'available' | 'downloading' | 'installing' | 'ready' | 'failed';
@@ -57,7 +57,47 @@ export function updateEvent(event: Input) {
   }
 }
 
+type Metadata = {
+  type: 'view';
+  canInstall: boolean;
+  version: string;
+  commit: string;
+  size: string;
+};
+
+function actions(stage: Stage, install: boolean) {
+  const meter = stage === 'downloading',
+    launching = stage === 'installing';
+  const busy = meter || launching;
+  const status =
+    stage === 'available'
+      ? null
+      : meter
+        ? { kind: 'meter', height: 44, offset: 0, text: '正在下载安装包…' }
+        : launching
+          ? { kind: 'hint', height: 30, offset: 4, text: '正在校验并拉起系统安装界面…' }
+          : stage === 'ready'
+            ? { kind: 'hint', height: 44, offset: 0, text: '安装包已就绪，点击继续安装' }
+            : { kind: 'error', height: 44, offset: 0, text: '无法下载更新' };
+  return {
+    blockDismiss: busy,
+    status,
+    primary: busy
+      ? null
+      : stage === 'ready'
+        ? '继续安装'
+        : stage === 'failed'
+          ? '重试'
+          : install
+            ? '立即更新'
+            : '前往下载',
+    secondary: install || busy ? '取消' : '关闭',
+    browser: install ? '浏览器打开' : null,
+  };
+}
+
 type Receipt =
+  | Metadata
   | { type: 'checked'; id: number; available: boolean }
   | { type: 'show' | 'close' | 'dispose' }
   | { type: 'downloaded'; id: number; verified: boolean }
@@ -74,8 +114,23 @@ export function createUpdater() {
   let download: number | undefined;
   let installer: number | undefined;
   const stage = signal<Stage | undefined>(undefined);
+  const availableActions = computed(() => {
+    const active = stage();
+    return active && { installer: actions(active, true), link: actions(active, false) };
+  });
   return (e: Receipt) => {
     switch (e.type) {
+      case 'view': {
+        const buttons = availableActions();
+        if (!buttons) return null;
+        const hash = e.version.includes('-beta') && e.commit ? ' (' + e.commit + ')' : '';
+        return {
+          title: '发现新版本 v' + e.version + hash,
+          meta: '安装包 ' + e.size + ' · ' + (e.canInstall ? 'ARM64' : '前往浏览器下载'),
+          fallback: '本次更新包含问题修复与体验改进。',
+          ...(e.canInstall ? buttons.installer : buttons.link),
+        };
+      }
       case 'dispose':
         checking = download = installer = undefined;
         stage(undefined);

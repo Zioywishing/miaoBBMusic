@@ -1,6 +1,8 @@
 //! Tracks for the current on-demand video part. NativeHost owns fetching and
 //! storage. The app submits player preference changes via settings.update.
 mod controls;
+pub(crate) use controls::TrackView;
+pub(crate) use danmaku::Style as DanmakuStyle;
 mod danmaku;
 mod data;
 mod format;

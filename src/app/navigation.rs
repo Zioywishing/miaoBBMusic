@@ -21,7 +21,6 @@ const SHARED_HEADER_KEYS: &[&str] = &[
     "areas",
     "folders",
     "weeklyIssues",
-    "weeklyName",
     "unread",
     "inboxUser",
     "favorites",
@@ -253,7 +252,7 @@ impl App {
         let plan = (
             matches!(options.source, Source::Library),
             catalog::plan(&program, &route, &self.settings, resources)
-                .and_then(|p| p.submit(&self.settings_io)),
+                .and_then(|p| p.submit(|category| self.settings_io.category(category))),
         );
         self.request = Some(
             self.runtime
@@ -295,7 +294,7 @@ impl App {
             Ok(library) => (
                 library,
                 catalog::plan(&program, &route, &self.settings, Default::default())
-                    .and_then(|p| p.submit(&self.settings_io)),
+                    .and_then(|p| p.submit(|category| self.settings_io.category(category))),
             ),
             Err(e) => (false, Err(e.to_string())),
         };

@@ -1,3 +1,5 @@
+import { presets } from '../../stores/player/danmaku';
+import type { DanmakuStyle } from '../../contracts/danmaku';
 import { packageSections } from '../plugins/Detail';
 import type { PackageFacts } from '../../contracts/package';
 import { catalogSections } from '../plugins/Catalog';
@@ -72,6 +74,7 @@ type Queue = QueueFacts & {
   chosenSection: number | null;
 };
 type DrawerEvent =
+  | { type: 'open'; key: 'player.more' | 'player.queue' | 'player.sleep'; target: string }
   | ({ type: 'catalog' } & CatalogFacts)
   | ({ type: 'packageDetail' } & PackageFacts)
   | { type: 'route'; section: string; fromHub: boolean; live: boolean; full: boolean }
@@ -92,7 +95,14 @@ type DrawerEvent =
       queue: number;
     }
   | { type: 'display'; aspect: string; mirror: boolean }
-  | { type: 'danmaku'; guest: boolean; mode: number; color: string; area: number }
+  | {
+      type: 'danmaku';
+      guest: boolean;
+      mode: number;
+      color: string;
+      style: DanmakuStyle;
+      count: number;
+    }
   | {
       type: 'subtitles';
       cues: number;
@@ -432,6 +442,19 @@ export function drawerEvent(e: DrawerEvent) {
       return packageSections(e, true);
     case 'catalog':
       return catalogSections(e, true);
+    case 'open': {
+      const target = e.key === 'player.more' ? e.target : e.key.slice('player.'.length);
+      const section = drawerSection(target);
+      return {
+        target,
+        captions: section === 'subtitles',
+        comments: section === 'danmaku',
+        downloads: section === 'download',
+        queue: section === 'queue',
+        scenes: section === 'plugins',
+        inventory: section === 'plugins' || section === 'extension',
+      };
+    }
     case 'route':
       return route(e);
     case 'hub':
@@ -472,27 +495,8 @@ export function drawerEvent(e: DrawerEvent) {
         choice(quality(q, false), q === e.current, e.editable ? 'download' : 'none', q),
       );
     case 'danmaku':
-      return {
-        guest: e.guest,
-        hint: e.guest ? '登录后发送弹幕' : '发一条友善的弹幕…',
-        mode: e.mode,
-        color: e.color,
-        fontSize: 25,
-        modes: [
-          choice('滚动', e.mode === 1, 'mode', 1),
-          choice('顶部', e.mode === 5, 'mode', 5),
-          choice('底部', e.mode === 4, 'mode', 4),
-        ],
-        colors: [
-          0xffffff, 0xfe0302, 0xff7204, 0xffff00, 0x00cd00, 0x66ccff, 0xcc0273, 0x89d5ff,
-        ].map((rgb) => {
-          const value = '#' + rgb.toString(16).padStart(6, '0').toUpperCase();
-          return { rgb, value, active: e.color === value };
-        }),
-        areas: ['1/4', '1/2', '3/4', '全屏'].map((label, i) =>
-          choice(label, Math.abs(e.area - (i + 1) / 4) < 0.01, 'area', (i + 1) / 4),
-        ),
-      };
+      return danmakuControls(e);
+
     case 'subtitles':
       return {
         search: e.cues >= 15,
@@ -529,4 +533,79 @@ export function drawerEvent(e: DrawerEvent) {
       return rows;
     }
   }
+}
+
+export function danmakuControls(e: Extract<DrawerEvent, { type: 'danmaku' }>) {
+  const { style: s } = e;
+  const bounds = (key: keyof typeof presets) => {
+    const choices = presets[key];
+    return { min: choices[0], max: choices[choices.length - 1]! };
+  };
+  // The native labels round f32 halfway cases to the even digit (1.25 -> 1.2).
+  const rounded = (x: number) => {
+    const floor = Math.floor(x);
+    return x - floor === 0.5 && floor % 2 === 0 ? floor : Math.round(x);
+  };
+  return {
+    display: '弹幕显示',
+    countLabel: '共 ' + e.count + ' 条弹幕',
+    sendLabel: '发送',
+    areaLabel: '显示区域',
+    sliders: [
+      {
+        key: 'opacity',
+        title: '透明度',
+        label: rounded(Math.fround(s.opacity * 100)) + '%',
+        value: s.opacity,
+        ...bounds('opacity'),
+        step: 0.05,
+      },
+      {
+        key: 'fontSize',
+        title: '字号',
+        label: rounded(Math.fround(s.fontSize)) + 'px',
+        value: s.fontSize,
+        ...bounds('fontSize'),
+        step: 1,
+      },
+      {
+        key: 'speed',
+        title: '速度',
+        label: (rounded(Math.fround(s.speed) * 10) / 10).toFixed(1) + '×',
+        value: s.speed,
+        ...bounds('speed'),
+        step: 0.1,
+      },
+    ],
+    switches: [
+      { key: 'top', label: '屏蔽顶部', on: !s.top },
+      { key: 'bottom', label: '屏蔽底部', on: !s.bottom },
+      { key: 'scroll', label: '屏蔽滚动', on: !s.scroll },
+      { key: 'overlap', label: '防重叠', on: s.preventOverlap },
+    ],
+    guest: e.guest,
+    hint: e.guest ? '登录后发送弹幕' : '发一条友善的弹幕…',
+    mode: e.mode,
+    color: e.color,
+    fontSize: 25,
+    modes: [
+      choice('滚动', e.mode === 1, 'mode', 1),
+      choice('顶部', e.mode === 5, 'mode', 5),
+      choice('底部', e.mode === 4, 'mode', 4),
+    ],
+    colors: [0xffffff, 0xfe0302, 0xff7204, 0xffff00, 0x00cd00, 0x66ccff, 0xcc0273, 0x89d5ff].map(
+      (rgb) => {
+        const value = '#' + rgb.toString(16).padStart(6, '0').toUpperCase();
+        return { rgb, value, active: e.color === value };
+      },
+    ),
+    areas: presets.area.map((value, i) =>
+      choice(
+        ['1/4', '1/2', '3/4', '全屏'][i]!,
+        Math.abs(e.style.area - value) < 0.01,
+        'area',
+        value,
+      ),
+    ),
+  };
 }

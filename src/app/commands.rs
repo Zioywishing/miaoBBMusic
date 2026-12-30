@@ -50,6 +50,8 @@ pub(super) enum Effect {
     Clear,
     Append,
     DismissSession,
+    DismissSuggestions,
+    EditFavorite,
     Comments,
     Patch {
         reset: bool,
@@ -83,42 +85,32 @@ impl App {
             self.screen.fields = v;
             return;
         }
-        if key == "ui.dismissSuggestions" {
-            self.cancel_suggestions();
-            self.invalidate();
-            return;
-        }
-        if key == "ui.favorite"
-            && let Some(edit) = v.get("favoriteEdit")
-        {
-            if self.screen.route.name == "favorites" && self.operation.is_none() {
-                let request = json!({"op":"editFavorite","video":s(&self.screen.route.params["pick"]),"edit":edit});
-                match self.scene.script.program().library::<bool>(&request) {
-                    Ok(true) => self.invalidate(),
-                    Ok(false) => {}
-                    Err(e) => self.notify(e.to_string()),
-                }
-            }
-            return;
-        }
         let mut event = json!({"op":"run","key":key,
             "system":self.screen.route.name=="messages"&&self.screen.route.params["tab"]=="system"});
-        if matches!(key, "ui.comments" | "ui.control") {
-            let data = &self.screen.page.extra["comments"];
-            let mut params = json!({
-                "current":self.screen.param("commentSort"),
-                "cursor":v["commentNext"].is_number()||v["commentOffset"].is_string(),
-                "matches":data["next"]==v["commentNext"]&&data["nextOffset"]==v["commentOffset"],
-                "drawer":v["kind"]=="chooseList",
-                "comments":v["kind"]=="sortComments"||v["kind"]=="retryPanel"
-            });
-            if v["kind"] == "sortComments" {
-                params["sort"] = v["order"].clone();
+        match key {
+            // Only compare opaque cursors here. Never pass cursor content or the
+            // native action's full payload through the command classifier.
+            "ui.comments" => {
+                let data = &self.screen.page.extra["comments"];
+                event["cursor"] = json!({
+                    "present":v["commentNext"].is_number()||v["commentOffset"].is_string(),
+                    "matches":data["next"]==v["commentNext"]&&data["nextOffset"]==v["commentOffset"]
+                });
             }
-            if v["kind"] == "episodeTab" {
-                params["queue"] = v["tab"].clone();
+            "ui.control" => {
+                let token = |key: &str| {
+                    v[key]
+                        .as_str()
+                        .filter(|k| k.len() <= 32 && k.bytes().all(|c| c.is_ascii_alphabetic()))
+                };
+                event["control"] = json!({"kind":token("kind"),"order":token("order"),"tab":token("tab"),
+                    "current":self.screen.param("commentSort")});
             }
-            event["params"] = params;
+            "ui.favorite" => {
+                event["picker"] = json!({"mounted":self.screen.route.name=="favorites" && v.get("favoriteEdit").is_some(),
+                    "busy":self.operation.is_some()});
+            }
+            _ => {}
         }
         let Some(effect) = self.command::<Effect>(event) else {
             return;
@@ -143,6 +135,18 @@ impl App {
                 false,
             ),
             Effect::Refresh => self.refresh_page(),
+            Effect::DismissSuggestions => {
+                self.cancel_suggestions();
+                self.invalidate();
+            }
+            Effect::EditFavorite => {
+                let request = json!({"op":"editFavorite","video":s(&self.screen.route.params["pick"]),"edit":v["favoriteEdit"]});
+                match self.scene.script.program().library::<bool>(&request) {
+                    Ok(true) => self.invalidate(),
+                    Ok(false) => {}
+                    Err(e) => self.notify(e.to_string()),
+                }
+            }
             Effect::Comments => {
                 self.fetch_comment_page(v["commentNext"].clone(), v["commentOffset"].clone())
             }
