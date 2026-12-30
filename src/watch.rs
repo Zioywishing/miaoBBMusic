@@ -3,6 +3,7 @@
 mod comments;
 mod editor;
 mod rail;
+use crate::catalog::{social_id, token};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
@@ -13,6 +14,7 @@ pub(crate) use comments::{
 pub(crate) use editor::{comment_editor, inline_send_editor};
 pub(crate) use rail::Rail;
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use skia_safe::textlayout::{
     Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle,
@@ -24,6 +26,7 @@ use skia_safe::{
 };
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,157 +189,404 @@ impl Layout {
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Plan {
+    loading: bool,
+    stage: bool,
+    seek: bool,
+    error: Option<ErrorPanel>,
+    tabs: Vec<Choice>,
+    active: String,
+    queue: QueuePlan,
+    controls: Controls,
+    discussion: DiscussionPlan,
+    related: String,
+    resume: Option<Resume>,
+    expires: Option<String>,
+    expanded: bool,
+    expand: Option<Value>,
+    staff: bool,
+    preview: bool,
+    description: bool,
+    toggle_description: Value,
+    tags_failed: bool,
+    tag_limit: usize,
+    download: bool,
+    collapse: Value,
+    summary: Summary,
+}
+#[derive(Deserialize)]
+struct ErrorPanel {
+    title: String,
+    hint: String,
+    retry: bool,
+}
+#[derive(Deserialize, Clone)]
+struct Choice {
+    id: String,
+    title: String,
+    #[serde(default)]
+    count: String,
+}
+#[derive(Deserialize, Default)]
+struct DiscussionPlan {
+    signed: bool,
+    disabled: bool,
+    thread: bool,
+    compose: bool,
+    target: Value,
+    focus: String,
+    switching: bool,
+    state: String,
+    more: String,
+}
+#[derive(Deserialize, Default)]
+struct Summary {
+    show: bool,
+    open: bool,
+    pending: bool,
+    retry: bool,
+    empty: String,
+    toggle: Click,
+}
+#[derive(Deserialize)]
+struct Resume {
+    index: usize,
+    ms: String,
+    seek: bool,
+    prefix: String,
+    label: String,
+    dismiss: Value,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct QueuePlan {
+    tabs: Vec<Choice>,
+    active: String,
+    count: String,
+    progress: String,
+    section: usize,
+    sections: bool,
+    seasons: bool,
+    enqueue: bool,
+    section_patch: Value,
+    row: RowAction,
+    part_patch: Value,
+    filter_min: Option<usize>,
+    reveal: bool,
+    editing: bool,
+    reorder: bool,
+    clear: bool,
+    up_from: usize,
+    down_until: usize,
+    mode: String,
+    label: String,
+    auto: bool,
+    toggle: Option<Toggle>,
+    #[serde(rename = "loop")]
+    looping: bool,
+    min_loop: u64,
+    tolerance: u64,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+enum RowAction {
+    Play,
+    Time,
+    Episode,
+    #[default]
+    Part,
+}
+#[derive(Deserialize)]
+struct Toggle {
+    queue: bool,
+    patch: Value,
+}
+#[derive(Deserialize, Default)]
+struct Controls {
+    actions: [Control; 3],
+    follow: Option<Control>,
+    more: Vec<Control>,
+    author: bool,
+    enabled: bool,
+}
+#[derive(Deserialize, Default)]
+struct Control {
+    label: String,
+    click: Click,
+    active: bool,
+    icon: Option<Glyph>,
+}
+#[derive(Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Click {
+    #[default]
+    None,
+    Login,
+    Favorite,
+    Later,
+    Enqueue,
+    Restart,
+    Download,
+    Patch {
+        patch: Value,
+    },
+    Detail {
+        patch: Value,
+    },
+    Share {
+        url: String,
+    },
+    Progress {
+        url: String,
+    },
+    Interact {
+        action: String,
+        multiply: u8,
+        #[serde(rename = "selectLike")]
+        select_like: bool,
+    },
+    Follow {
+        follow: bool,
+    },
+    Series {
+        follow: bool,
+    },
+    Status {
+        status: u8,
+    },
+    Confirm {
+        text: String,
+        click: Box<Click>,
+    },
+    Menu {
+        buttons: Vec<Control>,
+    },
+}
+
+// Exact, bounded memoization of pure projections. The cache holds no VM, page,
+// command, media resource or playback clock. A local-history freshness boundary
+// is the only scheduled invalidation; progress links bind at mount time.
+thread_local! {
+    static PLANS: RefCell<Vec<(Value, Rc<Plan>, Option<u64>)>> = const { RefCell::new(Vec::new()) };
+}
+fn project(ui: &mut Ui<'_>, mut input: Value) -> Rc<Plan> {
+    if let Some(hit) = PLANS.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|(key, _, until)| key == &input && until.is_none_or(|t| now_ms() < t))
+            .map(|(_, plan, _)| plan.clone())
+    }) {
+        return hit;
+    }
+    input["now"] = json!(now_ms().to_string());
+    let plan = match ui.scene.script.program().watch::<Plan>(&input) {
+        Ok(plan) => Rc::new(plan),
+        Err(error) => {
+            ui.scene.error = Some(error);
+            return Rc::default();
+        }
+    };
+    input.as_object_mut().unwrap().remove("now");
+    let until = plan.expires.as_deref().and_then(|t| t.parse().ok());
+    PLANS.with_borrow_mut(|cache| {
+        cache.retain(|(key, _, _)| key != &input);
+        cache.truncate(3);
+        cache.insert(0, (input, plan.clone(), until));
+    });
+    plan
+}
+
 struct Watch<'a> {
     blocks: &'a [Block],
     tracks: TrackPanel<'a>,
     detail: &'a Value,
     extra: &'a Value,
-    fallback_target: Value,
     hero: Option<&'a Card>,
     loading: bool,
-    playing: bool,
-    comments: bool,
-    related: bool,
-    subtitles: bool,
     chapters: &'a [Value],
     parts: &'a [Value],
     sections: &'a [Value],
-    season: bool,
+    plan: Rc<Plan>,
 }
 
 impl<'a> Watch<'a> {
-    fn new(ui: &Ui<'_>, page: &'a Page, playing: bool) -> Self {
+    fn new(ui: &mut Ui<'_>, page: &'a Page, playing: bool) -> Self {
+        Self::build(ui, page, playing, false)
+    }
+    fn new_discussion(ui: &mut Ui<'_>, page: &'a Page) -> Self {
+        Self::build(ui, page, false, true)
+    }
+    fn build(ui: &mut Ui<'_>, page: &'a Page, playing: bool, discussion: bool) -> Self {
         let extra = &page.extra;
         let detail = &extra["detail"];
-        let (blocks, tracks) = TrackPanel::split(&page.blocks);
-        let hero = blocks.iter().find_map(|block| match block {
-            Block::Hero(card) => Some(card),
-            _ => None,
+        let (blocks, tracks) = if discussion {
+            (&page.blocks[..], TrackPanel::default())
+        } else {
+            TrackPanel::split(&page.blocks)
+        };
+        let hero = blocks.iter().find_map(|b| {
+            if let Block::Hero(c) = b {
+                Some(c)
+            } else {
+                None
+            }
         });
-        let loading = !detail.is_object()
-            && (ui.loading || blocks.is_empty() || (hero.is_some() && blocks.len() == 1));
-        let online = detail["offline"] != true;
+        let mut watch = Self {
+            blocks,
+            tracks,
+            detail,
+            extra,
+            hero,
+            loading: false,
+            chapters: rows(&extra["chapters"]),
+            parts: rows(&detail["parts"]),
+            sections: rows(&detail["season"]["sections"]),
+            plan: Rc::default(),
+        };
+        let input = watch.snapshot(ui, playing, discussion);
+        watch.plan = project(ui, input);
+        watch.loading = watch.plan.loading;
+        watch
+    }
+
+    fn snapshot(&self, ui: &Ui<'_>, playing: bool, discussion: bool) -> Value {
+        let extra = self.extra;
+        let d = self.detail;
+        let pgc = &d["pgc"];
+        let rel = &d["relation"];
+        let p = &ui.route.params;
         let settings = if ui.settings.is_object() {
             ui.settings
         } else {
             &extra["settings"]
         };
-        let p = &ui.route.params;
-        let focus = n(&p["focusRpid"]) > 0 || n(&p["focusRootRpid"]) > 0;
-        let sections = rows(&detail["season"]["sections"]);
-        let season = sections
-            .iter()
-            .any(|section| !rows(&section["episodes"]).is_empty())
-            || rows(&detail["pgc"]["seasons"]).len() > 1;
-        Self {
-            blocks,
-            tracks,
-            detail,
-            extra,
-            fallback_target: Value::Null,
-            hero,
-            loading,
-            playing,
-            comments: online && (settings["showComments"] != false || focus),
-            related: online && settings["showRelated"] != false,
-            subtitles: settings["showSubtitles"] == true,
-            chapters: if settings["showVideoChapters"] == true {
-                rows(&extra["chapters"])
-            } else {
-                &[]
-            },
-            parts: rows(&detail["parts"]),
-            sections,
-            season,
-        }
-    }
-
-    fn new_discussion(ui: &Ui<'_>, page: &'a Page) -> Self {
-        let extra = &page.extra;
-        let art = &extra["article"];
-        let p = &ui.route.params;
-        let oid = [
-            s(&extra["comments"]["oidStr"]),
-            s(&art["commentIdStr"]),
-            s(&p["oidStr"]),
-            s(&p["commentIdStr"]),
-            s(&art["id"]),
-            s(&p["dynamicId"]),
-        ]
-        .into_iter()
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
-        let reply_type = n(&extra["comments"]["replyType"])
-            .max(n(&art["commentType"]))
-            .max(n(&p["replyType"]))
-            .max(n(&p["commentType"]));
-        let fallback_target = if !oid.is_empty() {
-            json!({
-                "oidStr": oid,
-                "replyType": if reply_type > 0 { reply_type } else { 17 },
-            })
-        } else if !s(&p["videoId"]).is_empty() || n(&p["aid"]) > 0 {
-            json!({"videoId": p["videoId"], "aid": p["aid"]})
-        } else {
-            Value::Null
-        };
-        let loading = !extra["comments"].is_object()
-            && s(&extra["commentsError"]).is_empty()
-            && (ui.loading || (ui.route.name == "dynamic" && extra["supplemented"] != true));
-        Self {
-            blocks: &page.blocks,
-            tracks: TrackPanel::default(),
-            detail: &Value::Null,
-            extra,
-            fallback_target,
-            hero: None,
-            loading,
-            playing: false,
-            comments: true,
-            related: false,
-            subtitles: false,
-            chapters: &[],
-            parts: &[],
-            sections: &[],
-            season: false,
-        }
-    }
-
-    fn queue(&self) -> bool {
-        self.parts.len() > 1
-            || self.season
-            || !self.chapters.is_empty()
-            || !rows(&self.extra["queue"]["items"]).is_empty()
-    }
-
-    fn total(&self) -> u64 {
-        self.extra["comments"]["total"]
-            .as_u64()
-            .unwrap_or_else(|| {
-                let video_reply = n(&self.detail["stats"]["reply"]);
-                if video_reply > 0 {
-                    video_reply
-                } else {
-                    n(&self.extra["article"]["commentCount"])
-                }
-            })
-    }
-
-    fn disabled(&self) -> bool {
-        self.detail["pgc"]["canInteract"] == false
-    }
-
-    fn authenticated(&self, ui: &Ui<'_>) -> bool {
         let auth = if ui.auth.is_object() {
             ui.auth
         } else {
-            &self.extra["auth"]
+            &extra["auth"]
         };
-        auth["status"] == "authenticated"
+        let c = &extra["comments"];
+        let error = s(&extra["commentsError"]);
+        let mut query = crate::catalog::discussion_input(ui.route, extra);
+        query.as_object_mut().unwrap().extend(json!({
+            "type":"query","standalone":ui.route.name=="comments","thread":social_id(&p["root"]),
+            "first":p["next"].is_null()&&p["offset"].is_null()&&n(&p["page"])<=1,
+            "sort":token(&p["commentSort"]),"routeSort":token(&p["sort"]),
+            "previous":token(&extra["commentSort"]),"loaded":c.is_object(),
+            "cursor":n(&p["commentNext"])>0||!s(&p["commentOffset"]).is_empty(),
+            "show":settings["showComments"]!=false,"interact":pgc["canInteract"]!=false
+        }).as_object().unwrap().clone());
+        let queue = &extra["queue"];
+        let section = self
+            .sections
+            .iter()
+            .position(|v| !p["watchSection"].is_null() && v["sectionId"] == p["watchSection"]);
+        let current = self.sections.iter().position(|v| {
+            rows(&v["episodes"])
+                .iter()
+                .any(|ep| self.current_episode(ep))
+        });
+        let part = self
+            .parts
+            .iter()
+            .position(|part| same_part(&part["id"], &extra["partId"]));
+        let queue_input = json!({
+            "parts":self.parts.len(),"chapters":self.chapters.len(),"showChapters":settings["showVideoChapters"]==true,
+            "episodes":self.sections.iter().map(|v|rows(&v["episodes"]).len()).sum::<usize>(),
+            "declared":n(&d["season"]["epCount"]).to_string(),"seasons":rows(&pgc["seasons"]).len(),
+            "sections":self.sections.len(),"preferred":section,"current":current,
+            "items":rows(&queue["items"]).len(),"index":queue["currentIndex"].as_i64().unwrap_or(-1).to_string(),
+            "selected":token(&p["watchQueue"]),"mode":token(&queue["playMode"]),
+            "enabled":ui.settings["enablePlayQueue"]==true,"editing":p["watchReorder"]==true,
+            "auto":queue["autoNext"].as_bool(),"setting":ui.settings["autoNext"].as_bool(),
+            "legacyAuto":ui.settings["autoPlayNext"]==true
+        });
+        let summary = &extra["summary"];
+        let summary_failed = !s(&extra["summaryError"]).is_empty()
+            || (!summary.is_object()
+                && p["tab"] == "summary"
+                && self.tab_content().iter().any(|b| {
+                    matches!(
+                        b,
+                        Block::Row {
+                            action: Action::Refresh,
+                            ..
+                        }
+                    )
+                }));
+        let desc = if self.hero.is_none() {
+            error_description(self.blocks)
+        } else {
+            ""
+        };
+        let mut event = json!({
+            "discussion":discussion,"query":query,"signed":auth["status"]=="authenticated","offline":d["offline"]==true,
+            "hero":match self.hero.map(|c|&c.action){None=>"none",Some(Action::Play{..})=>"play",Some(Action::Live{..})=>"live",_=>"card"},
+            "loading":ui.loading,"blocks":self.blocks.len(),"playing":playing,"positioned":ui.position_ms>=1000,
+            "started":n(&extra["startMs"])>0,"pending":ui.pending,
+            "selected":token(&p[if ui.w>DESKTOP{"watchSide"}else{"watchMobile"}]),"tab":token(&p["tab"]),
+            "expanded":p["expandedInfo"]==true,"description":p["descriptionOpen"]==true,
+            "summaryClosed":p["summaryClosed"]==true,"summary":summary.is_object(),"summaryFailed":summary_failed,
+            "unsupported":summary["status"]=="unsupported","tagsFailed":!s(&extra["tagsError"]).is_empty(),
+            "staff":rows(&d["staff"]).len(),"preview":pgc["isPreview"]==true,
+            "author":n(&d["authorId"])>0,"creator":!s(&d["creator"]).is_empty(),
+            "own":n(&auth["user"]["id"])==n(&d["authorId"]),
+            "pgc":pgc.is_object(),"season":n(&pgc["seasonId"])>0,
+            "seasonType":u32::try_from(n(&pgc["seasonType"])).unwrap_or_default(),
+            "followStatus":u32::try_from(n(&pgc["followStatus"])).unwrap_or_default(),
+            "following":rel["following"]==true,"optedIn":pgc["following"]==true
+        });
+        let rest = json!({
+            "liked":rel["liked"]==true,"coined":n(&rel["coined"]).to_string(),
+            "saved":rel["favorited"]==true||extra["favorite"]==true,
+            "episode":social_id(&pgc["epId"]),"part":part,"hasPart":!s(&extra["partId"]).is_empty()||n(&extra["partId"])>0,
+            "resume":self.resume_input(ui),"queue":queue_input,"related":settings["showRelated"]!=false,
+            "subtitles":settings["showSubtitles"]==true,"supplemented":extra["supplemented"]==true,
+            "relatedEmpty":rows(&extra["related"]).is_empty(),"relatedFailed":extra["relatedError"].is_string(),
+            "closed":error.contains("关闭评论区")||error.contains("评论区已不存在"),
+            "commentFailed":!error.is_empty(),"moreFailed":extra["commentsMoreError"].is_string(),
+            "cursor":n(&c["next"])>0||!s(&c["nextOffset"]).is_empty(),"end":c["isEnd"]!=false,
+            "dismissed":p["watchFocusDismissed"]==true,"thread":ui.discussion.is_some_and(|v|v.thread.is_some()),
+            "error":{"classroom":desc.contains("课堂")||desc.contains("CHEESE"),
+                "region":(["地区","REGION","GEO_BLOCKED","-10403"].iter().any(|t|desc.contains(*t))),
+                "vip":desc.contains("大会员")||desc.contains("VIP")}
+        });
+        if let Value::Object(fields) = rest {
+            event.as_object_mut().unwrap().extend(fields);
+        }
+        event
+    }
+    fn total(&self) -> u64 {
+        self.extra["comments"]["total"].as_u64().unwrap_or_else(|| {
+            let total = n(&self.detail["stats"]["reply"]);
+            if total > 0 {
+                total
+            } else {
+                n(&self.extra["article"]["commentCount"])
+            }
+        })
+    }
+    fn disabled(&self) -> bool {
+        self.plan.discussion.disabled
+    }
+    fn login_or(&self, ui: &Ui<'_>, action: Action) -> Action {
+        if self.authenticated(ui) {
+            action
+        } else {
+            self.bind(ui, &Click::Login)
+        }
+    }
+    fn authenticated(&self, _ui: &Ui<'_>) -> bool {
+        self.plan.discussion.signed
     }
 
-    fn play_at(&self, ms: u64, part: &str) -> Action {
-        if self.playing && (part.is_empty() || part == s(&self.extra["partId"])) {
+    fn play_at(&self, ms: u64) -> Action {
+        self.play_target(self.plan.seek, ms, None)
+    }
+    fn play_target(&self, seek: bool, ms: u64, part: Option<&Value>) -> Action {
+        if seek {
             return Action::Run("ui.seek", json!({"positionMs":ms}));
         }
         let Some(Card {
@@ -353,18 +603,24 @@ impl<'a> Watch<'a> {
         else {
             return Action::None;
         };
+        let id = part
+            .map(|id| {
+                id.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| social_id(id))
+            })
+            .filter(|s| !s.is_empty());
         Action::Play {
             video_id: video_id.clone(),
-            part_id: if part.is_empty() {
-                part_id.clone()
-            } else {
-                part.into()
-            },
+            part_id: id.unwrap_or_else(|| part_id.clone()),
             title: title.clone(),
             cover: cover.clone(),
             start_ms: ms,
         }
     }
+}
+fn same_part(a: &Value, b: &Value) -> bool {
+    (!s(b).is_empty() && a == b) || (n(b) > 0 && n(a) == n(b))
 }
 
 pub fn render(
@@ -386,7 +642,7 @@ pub fn render(
         .max(0.) as f32;
     let layout = Layout::with_safe_top(ui.w, ui.h, safe_top);
     let p = ui.p;
-    if watch.hero.is_none() && !watch.loading {
+    if let Some(error) = &watch.plan.error {
         let safe = crate::components::window(ui, false);
         let row = crate::components::video_row(ui, [x, y, w, h]);
         let top = row.bottom + 4.;
@@ -396,7 +652,7 @@ pub fn render(
             top,
             safe.width(),
             (safe.bottom - top).max(1.),
-            |ui| detail_error(ui, page, safe.width()),
+            |ui| detail_error(ui, error, safe.width()),
         );
         crate::components::TopBar::layout(row, 0., 0.).back(ui, p.ink);
         return (h, None);
@@ -410,7 +666,7 @@ pub fn render(
     if let Some(hero) = watch.hero {
         // Keep the transition anchor even if the network artwork is missing.
         ui.cover(hero, sx, sy, sw, sh, radius);
-        if !playing && matches!(hero.action, Action::Play { .. } | Action::Live { .. }) {
+        if watch.plan.stage {
             ui.hit(sx, sy, sw, sh, hero.action.clone());
         }
     } else {
@@ -426,41 +682,18 @@ pub fn render(
     (h, Some(layout.stage))
 }
 
-fn detail_error(ui: &mut Ui<'_>, page: &Page, w: f32) -> f32 {
-    let desc = page
-        .blocks
+fn error_description(blocks: &[Block]) -> &str {
+    blocks
         .iter()
         .find_map(|b| match b {
             Block::Text(t) | Block::Empty(t) => Some(t.as_str()),
             Block::Row { meta, .. } => Some(meta.as_str()),
             _ => None,
         })
-        .unwrap_or_default();
-    let (title, hint, retry) = if desc.contains("课堂") || desc.contains("CHEESE") {
-        (
-            "B 站课堂内容暂不支持站内播放",
-            "请在官方客户端查看该课程内容。",
-            false,
-        )
-    } else if desc.contains("地区")
-        || desc.contains("REGION")
-        || desc.contains("GEO_BLOCKED")
-        || desc.contains("-10403")
-    {
-        (
-            "当前地区暂无播放版权",
-            "当前网络地区暂不支持播放该剧集，可返回浏览其他内容。",
-            false,
-        )
-    } else if desc.contains("大会员") || desc.contains("VIP") {
-        (
-            "该剧集为大会员专享，暂无法播放",
-            "可在官方客户端查看，或返回浏览其他内容。",
-            false,
-        )
-    } else {
-        ("视频信息加载失败", "请检查网络连接后重试。", true)
-    };
+        .unwrap_or_default()
+}
+fn detail_error(ui: &mut Ui<'_>, error: &ErrorPanel, w: f32) -> f32 {
+    let (title, hint, retry) = (&error.title, &error.hint, error.retry);
     let p = ui.p;
     let width = w.min(448.);
     let x = (w - width) * 0.5;
@@ -821,7 +1054,8 @@ fn avatar(ui: &mut Ui<'_>, name: &str, url: &str, x: f32, y: f32, size: f32, fon
 
 // Additional Lucide paths not present in icons.rs (or filled variants for
 // active Like/Star states), under the same @lucide/vue licenses as icons.rs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Glyph {
     Like,
     Coins,
@@ -873,32 +1107,7 @@ fn glyph(ui: &mut Ui<'_>, kind: Glyph, x: f32, y: f32, size: f32, color: Color, 
     });
 }
 
-struct Tab {
-    id: &'static str,
-    title: &'static str,
-    count: String,
-}
-
-impl Tab {
-    fn new(id: &'static str, title: &'static str) -> Self {
-        Self {
-            id,
-            title,
-            count: String::new(),
-        }
-    }
-
-    fn counted(id: &'static str, title: &'static str, count: String) -> Self {
-        Self { id, title, count }
-    }
-}
-
-fn selected<'a>(tabs: &'a [Tab], value: &str) -> &'a str {
-    tabs.iter()
-        .find(|t| t.id == value)
-        .or_else(|| tabs.first())
-        .map_or("", |t| t.id)
-}
+type Tab = Choice;
 
 impl Watch<'_> {
     fn retry_supplement(&self, panel: &'static str) -> Action {
@@ -911,39 +1120,16 @@ impl Watch<'_> {
         }))
     }
 
-    fn tabs(&self) -> Vec<Tab> {
-        let mut tabs = Vec::new();
-        if self.comments {
-            let n = self.total();
-            tabs.push(Tab::counted(
-                "comments",
-                "评论",
-                if n > 0 { count(n, true) } else { String::new() },
-            ));
-        }
-        if self.queue() {
-            tabs.push(Tab::new("queue", "选集"))
-        }
-        if self.related {
-            tabs.push(Tab::new("related", "推荐"))
-        }
-        tabs
-    }
-
     fn content(&self, ui: &mut Ui<'_>, layout: &Layout) {
         let wide = layout.rail > 0.;
-        let mut tabs = self.tabs();
-        let params = &ui.route.params;
-        let key = if wide { "watchSide" } else { "watchMobile" };
-        let chosen = s(&params[key]);
-        // Subtitle tools are reached from the player; surface an active tab
-        // only while viewing subtitles so the sliding underline stays intact.
-        let active = if self.subtitles && chosen == "subtitles" {
-            tabs.push(Tab::new("subtitles", "字幕"));
-            "subtitles"
-        } else {
-            selected(&tabs, chosen)
-        };
+        let mut tabs = self.plan.tabs.clone();
+        if let Some(tab) = tabs.iter_mut().find(|t| t.id == "comments") {
+            let total = self.total();
+            if total > 0 {
+                tab.count = count(total, true);
+            }
+        }
+        let active = self.plan.active.as_str();
         let safe_top = if wide { layout.top } else { 0. };
         let top = layout.top;
         let bottom = ui.settings["safeAreaInsetBottom"]
@@ -960,13 +1146,11 @@ impl Watch<'_> {
         let inner = (width - 2. * pad).max(1.);
         let room = (layout.height - bottom).max(1.);
         ui.scene.watch.remember(ui.offsets);
-        let closed = s(&self.extra["commentsError"]).contains("关闭评论区")
-            || s(&self.extra["commentsError"]).contains("评论区已不存在");
-        if ui.discussion.is_some_and(|v| v.thread.is_some()) && active == "comments" {
+        if self.plan.discussion.thread {
             self.thread_panel(ui, layout.left, top, width, room, pad, bottom);
             return;
         }
-        let compose = active == "comments" && !self.disabled() && !closed && room > 168.;
+        let compose = self.plan.discussion.compose && room > 168.;
         let foot = if compose { 64. } else { 0. };
         let id = match (wide, active) {
             (true, "comments") => "watch-side-comments",
@@ -1118,7 +1302,7 @@ impl Watch<'_> {
     fn info(&self, ui: &mut Ui<'_>, mut y: f32, w: f32, _desktop: bool) -> f32 {
         let p = ui.p;
         let title = self.hero.map_or("", |card| card.title.trim());
-        let expanded = ui.route.params["expandedInfo"] == true;
+        let expanded = self.plan.expanded;
         if !title.is_empty() {
             let h = ui.text(
                 title,
@@ -1137,14 +1321,8 @@ impl Watch<'_> {
                 18.,
                 p.muted,
             );
-            if !self.loading {
-                ui.hit(
-                    0.,
-                    y - 6.,
-                    w,
-                    (h + 10.).max(44.),
-                    local(json!({"expandedInfo":!expanded})),
-                );
+            if let Some(patch) = &self.plan.expand {
+                ui.hit(0., y - 6., w, (h + 10.).max(44.), local(patch.clone()));
             }
             y += h;
         } else {
@@ -1232,11 +1410,11 @@ impl Watch<'_> {
         } else if self.detail.is_object() {
             y = self.interactions(ui, y + 5.6, w);
             let staff = rows(&self.detail["staff"]);
-            let show_staff = expanded && !self.detail["pgc"].is_object() && staff.len() > 1;
+            let show_staff = self.plan.staff;
             crate::components::disclosure(ui, "watch.staff", show_staff, |ui| {
                 y = staff_strip(ui, staff, y + 10.4, w);
             });
-            if self.detail["pgc"]["isPreview"] == true {
+            if self.plan.preview {
                 y += 10.4;
                 let h = 2. + 17.6 + 13. * 1.45;
                 panel(ui, 0., y, w, h, 12., p.line);
@@ -1254,30 +1432,25 @@ impl Watch<'_> {
                 );
                 y += h;
             }
-            let resume = self.resume_candidate(ui);
+            let resume = self.plan.resume.as_ref();
             crate::components::disclosure(ui, "watch.resume", resume.is_some(), |ui| {
-                if let Some((part, ms)) = resume {
-                    y = self.resume_bar(ui, y + 12., w, part, ms);
+                if let Some(prompt) = resume {
+                    y = self.resume_bar(ui, y + 12., w, prompt);
                 }
             });
             crate::components::disclosure(ui, "watch.description.card", expanded, |ui| {
                 y = self.description(ui, y + 12., w);
             });
-            let show_summary = expanded
-                && self.authenticated(ui)
-                && !self.detail["pgc"].is_object()
-                && !s(&self.detail["bvid"]).is_empty()
-                && !s(&self.extra["partId"]).is_empty()
-                && self.detail["offline"] != true;
+            let show_summary = self.plan.summary.show;
             crate::components::disclosure(ui, "watch.summary.card", show_summary, |ui| {
                 y = self.summary(ui, y + 10.4, w);
             });
-            if ui.route.params["tab"] == "download" {
+            if self.plan.download {
                 y += 12.;
                 for block in self.tab_content() {
                     y += ui.block(block, 0., y, w);
                 }
-                let back = detail_change(ui.route, json!({"tab":"info"}));
+                let back = detail_change(ui.route, self.plan.collapse.clone());
                 y += ui.buttons(&[Button::new("收起", back)], 0., y, w);
             }
         } else {
@@ -1303,46 +1476,6 @@ impl Watch<'_> {
         offset.map_or(&[], |index| &self.blocks[index + 1..])
     }
 
-    fn primary(&self) -> &[Button] {
-        self.blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Buttons(buttons)
-                    if buttons
-                        .iter()
-                        .any(|b| matches!(&b.action,Action::Go(r) if r.name=="favorites")) =>
-                {
-                    Some(buttons.as_slice())
-                }
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
-    fn share_url(&self, time: u64) -> String {
-        let ep = n(&self.detail["pgc"]["epId"]);
-        let id = s(&self.detail["bvid"]);
-        let mut link = if ep > 0 {
-            format!("https://www.bilibili.com/bangumi/play/ep{ep}")
-        } else {
-            let mut link = format!("https://www.bilibili.com/video/{id}");
-            if let Some(i) = self
-                .parts
-                .iter()
-                .position(|p| p["id"] == self.extra["partId"])
-                && i > 0
-            {
-                link.push_str(&format!("?p={}", i + 1));
-            }
-            link
-        };
-        if time > 0 {
-            link.push(if link.contains('?') { '&' } else { '?' });
-            link.push_str(&format!("t={time}"));
-        }
-        link
-    }
-
     fn part_duration(&self) -> u64 {
         self.parts
             .iter()
@@ -1352,144 +1485,64 @@ impl Watch<'_> {
             .unwrap_or_else(|| n(&self.detail["durationMs"]))
     }
 
-    fn more(&self, ui: &Ui<'_>) -> Action {
-        let mut buttons = vec![];
-        let actions = self.primary();
-        if let Some(b) = actions.iter().find(|b| {
-            matches!(&b.action,Action::Confirm(_,a)
-            if matches!(a.as_ref(),Action::Run("video.interact",v) if v["action"]=="triple"))
-        }) {
-            buttons.push(Button::new("一键三连", self.login_or(ui, b.action.clone())));
-        }
-        if ui.settings["enablePlayQueue"] == true {
-            // Preserve the resolved episode and selected CID. The detail DTO
-            // alone may expose only bvid and an array of several candidate parts.
-            let item = json!({
-                "videoId":self.extra["videoId"], "partId":self.extra["partId"],
-                "title":self.detail["title"],"authorName":self.detail["creator"],
-                "authorId":self.detail["authorId"],"coverId":self.detail["coverResourceId"],
-                "durationMs":self.part_duration()
-            });
-            buttons.push(Button::new(
-                "加入播放队列",
-                Action::Run("ui.enqueueAll", json!({"items":[item]})),
-            ));
-        }
-        if let Some(item) = actions.iter().find_map(|button| match &button.action {
-            Action::Run("watchLater.add" | "watchLater.remove", item) => Some(item),
-            _ => None,
-        }) {
-            // Resolve membership only if this menu is actually opened. Until
-            // then the detail DTO carries the video identity, not membership.
-            let action = Action::Run("ui.detailLater", item.clone());
-            buttons.push(Button::new("加入稍后再看", self.login_or(ui, action)));
-        }
-        if !s(&self.detail["bvid"]).is_empty() || n(&self.detail["pgc"]["epId"]) > 0 {
-            buttons.push(Button::new("复制视频链接", copy(&self.share_url(0))));
-            if self.playing && ui.position_ms >= 1000 {
-                buttons.push(Button::new(
-                    format!("复制当前进度链接（{}）", timestamp(ui.position_ms)),
-                    copy(&self.share_url(ui.position_ms / 1000)),
-                ));
-            }
-        }
-        if let Some(b) = actions
-            .iter()
-            .find(|b| matches!(&b.action, Action::Play { start_ms: 0, .. }))
-        {
-            buttons.push(Button::new(&b.label, self.play_at(0, "")));
-        }
-        if self.detail["offline"] != true {
-            buttons.push(Button::new(
-                "下载",
-                if self.playing {
-                    Action::Run("player.more", json!("download"))
-                } else {
-                    detail_change(ui.route, json!({"tab":"download"}))
-                },
-            ));
-        }
-        Action::Menu(buttons)
+    fn button(&self, ui: &Ui<'_>, c: &Control) -> Button {
+        let caption = c.label.replace("{time}", &timestamp(ui.position_ms / 1000));
+        Button::new(caption, self.bind(ui, &c.click)).active(c.active)
     }
 
-    fn login_or(&self, ui: &Ui<'_>, action: Action) -> Action {
-        if self.authenticated(ui) {
-            action
-        } else {
-            Action::Go(Route::root("login"))
-        }
-    }
-
-    fn coin(&self, ui: &Ui<'_>, coined: u64, liked: bool) -> Action {
-        if coined >= 2 {
-            return Action::None;
-        }
-        let mut options = vec![];
-        for amount in 1..=(2 - coined) {
-            for select_like in [false, true] {
-                if liked && select_like {
-                    continue;
-                }
-                let text = format!(
-                    "{amount} 枚硬币{}",
-                    if select_like { "，同时点赞" } else { "" }
-                );
-                let action = Action::Run(
-                    "video.interact",
-                    json!({
-                        "videoId":self.detail["bvid"], "action":"coin",
-                        "multiply":amount, "selectLike":select_like,
-                    }),
-                );
-                let confirm = Action::Confirm(format!("确认投{text}？"), Box::new(action));
-                options.push(
-                    Button::new(text, confirm).active(amount == 2 - coined && select_like != liked),
-                );
+    fn bind(&self, ui: &Ui<'_>, click: &Click) -> Action {
+        let d = self.detail;
+        let video = &d["bvid"];
+        let season = &d["pgc"]["seasonId"];
+        match click {
+            Click::None => Action::None,
+            Click::Login => Action::Go(Route::root("login")),
+            Click::Favorite => Action::Go(Route::new("favorites", json!({"pick":video}))),
+            Click::Later => Action::Run("ui.detailLater", json!({"videoId":video,"aid":d["aid"]})),
+            Click::Enqueue => Action::Run(
+                "ui.enqueueAll",
+                json!({"items":[{
+                    "videoId":self.extra["videoId"],"partId":self.extra["partId"],
+                    "title":d["title"],"authorName":d["creator"],"authorId":d["authorId"],
+                    "coverId":d["coverResourceId"],"durationMs":self.part_duration()
+                }]}),
+            ),
+            Click::Restart => self.play_at(0),
+            Click::Download => Action::Run("player.more", json!("download")),
+            Click::Patch { patch } => local(patch.clone()),
+            Click::Detail { patch } => detail_change(ui.route, patch.clone()),
+            Click::Share { url } => copy(url),
+            Click::Progress { url } => copy(&format!("{url}{}", ui.position_ms / 1000)),
+            Click::Interact {
+                action,
+                multiply,
+                select_like,
+            } => Action::Run(
+                "video.interact",
+                json!({
+                    "videoId":video,"action":action,"multiply":multiply,"selectLike":select_like
+                }),
+            ),
+            Click::Follow { follow } => Action::Run(
+                "video.interact",
+                json!({
+                    "targetMid":d["authorId"],"action":if *follow {"follow"}else{"unfollow"}
+                }),
+            ),
+            Click::Series { follow } => {
+                Action::Run("pgc.follow", json!({"seasonId":season,"follow":follow}))
+            }
+            Click::Status { status } => Action::Run(
+                "pgc.updateFollowStatus",
+                json!({"seasonId":season,"status":status}),
+            ),
+            Click::Confirm { text, click } => {
+                Action::Confirm(text.clone(), Box::new(self.bind(ui, click)))
+            }
+            Click::Menu { buttons } => {
+                Action::Menu(buttons.iter().map(|c| self.button(ui, c)).collect())
             }
         }
-        self.login_or(ui, Action::Menu(options))
-    }
-
-    fn follow(&self, ui: &Ui<'_>) -> Option<Button> {
-        let pgc = &self.detail["pgc"];
-        if !pgc.is_object() {
-            return self.blocks.iter().find_map(|b| match b {
-                Block::Row {buttons,..} => buttons.iter().find(|btn| match &btn.action {
-                    Action::Run("video.interact",v) => v["action"]=="follow",
-                    Action::Confirm(_,action) => matches!(action.as_ref(),Action::Run("video.interact",v) if v["action"]=="unfollow"),
-                    _ => false
-                }).map(|b| Button::new(&b.label,self.login_or(ui,b.action.clone())).active(b.active)),
-                _ => None,
-            });
-        }
-        let choices = self.blocks.iter().find_map(|b| match b {
-            Block::Buttons(buttons)
-                if buttons.first().is_some_and(|b| match &b.action {
-                    Action::Run("pgc.follow", _) => true,
-                    Action::Confirm(_, a) => matches!(a.as_ref(), Action::Run("pgc.follow", _)),
-                    _ => false,
-                }) =>
-            {
-                Some(buttons)
-            }
-            _ => None,
-        })?;
-        let verb = if matches!(n(&pgc["seasonType"]), 1 | 4) {
-            "追番"
-        } else {
-            "追剧"
-        };
-        let first = &choices[0];
-        if !first.active {
-            return Some(Button::new(verb, self.login_or(ui, first.action.clone())));
-        }
-        let mut opts = choices[1..].to_vec();
-        let text = opts
-            .iter()
-            .find(|b| b.active)
-            .map_or_else(|| format!("已{verb}"), |b| b.label.clone());
-        opts.push(Button::new(format!("取消{verb}"), first.action.clone()));
-        Some(Button::new(text, self.login_or(ui, Action::Menu(opts))).active(true))
     }
 
     fn interactions(&self, ui: &mut Ui<'_>, mut y: f32, w: f32) -> f32 {
@@ -1497,7 +1550,7 @@ impl Watch<'_> {
         let d = self.detail;
         let pgc = &d["pgc"];
         let stats = &d["stats"];
-        let rel = &d["relation"];
+        let controls = &self.plan.controls;
         let status = s(&pgc["publishStatus"])
             .split([',', '，', '·'])
             .map(str::trim)
@@ -1571,7 +1624,7 @@ impl Watch<'_> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let follow = self.follow(ui);
+        let follow = controls.follow.as_ref().map(|c| self.button(ui, c));
         let compact = w <= 480.;
         let small = w <= 320.;
         let stack = true;
@@ -1598,51 +1651,21 @@ impl Watch<'_> {
         let reserve = if follow.is_some() { follow_w + 12. } else { 0. };
         let identity = (36. + 10. + text_w + 5.6).min((w - reserve).max(0.));
 
-        let liked = rel["liked"] == true;
-        let coined = n(&rel["coined"]);
-        let primary = self.primary();
-        let like = primary.iter().find(|b| {
-            matches!(&b.action,Action::Run("video.interact",payload)
-            if matches!(s(&payload["action"]),"like"|"unlike"))
-        });
-        let favorite = primary
-            .iter()
-            .find(|b| matches!(&b.action,Action::Go(route) if route.name=="favorites"));
-        let saved = favorite.is_some_and(|b| b.active)
-            || rel["favorited"] == true
-            || self.extra["favorite"] == true;
-        let action_count = |key: &str, fallback: &str| {
-            let num = n(&stats[key]);
-            if num > 0 {
-                count(num, false)
+        let actions = controls.actions.each_ref().map(|c| {
+            let glyph = c.icon.unwrap_or(Glyph::Star);
+            let key = match glyph {
+                Glyph::Like => "like",
+                Glyph::Coins => "coin",
+                _ => "favorite",
+            };
+            let total = n(&stats[key]);
+            let title = if total > 0 {
+                count(total, false)
             } else {
-                fallback.into()
-            }
-        };
-        let actions = [
-            (
-                Glyph::Like,
-                action_count("like", "赞"),
-                liked,
-                like.map_or(Action::None, |b| self.login_or(ui, b.action.clone())),
-            ),
-            (
-                Glyph::Coins,
-                action_count("coin", "投币"),
-                coined > 0,
-                if like.is_some() {
-                    self.coin(ui, coined, liked)
-                } else {
-                    Action::None
-                },
-            ),
-            (
-                Glyph::Star,
-                action_count("favorite", if saved { "已收藏" } else { "收藏" }),
-                saved,
-                favorite.map_or(Action::None, |b| b.action.clone()),
-            ),
-        ];
+                c.label.clone()
+            };
+            (glyph, title, c.active, self.bind(ui, &c.click))
+        });
         let h = if large { 44. } else { 36. };
         let more_w = if small { 40. } else { h };
         let (pad, icon_gap, size, gap) = if small {
@@ -1691,7 +1714,7 @@ impl Watch<'_> {
                 p.muted,
             );
         }
-        if n(&d["authorId"]) > 0 {
+        if controls.author {
             if ui.hovered(0., cy - 20.4, identity, 40.8) {
                 ui.rect(46., ty + 19., name_w, 1., 0., p.strong);
             }
@@ -1700,9 +1723,9 @@ impl Watch<'_> {
         if let Some(btn) = follow {
             let x = if stack { w - follow_w } else { identity + 12. };
             let fy = cy - follow_h * 0.5;
-            let hover = !ui.pending && ui.hovered(x, fy, follow_w, follow_h);
+            let hover = controls.enabled && ui.hovered(x, fy, follow_w, follow_h);
             let dim = |c: Color| {
-                if ui.pending {
+                if !controls.enabled {
                     c.with_a((c.a() as f32 * 0.6).round() as u8)
                 } else {
                     c
@@ -1758,7 +1781,7 @@ impl Watch<'_> {
                     color,
                 );
             }
-            if !ui.pending {
+            if controls.enabled {
                 ui.hit(x, cy - 22., follow_w, 44., btn.action);
             }
         }
@@ -1766,11 +1789,11 @@ impl Watch<'_> {
         let mut x = if wrap { 0. } else { w - actions_w };
         for ((kind, text, on, action), width) in actions.into_iter().zip(widths) {
             let disabled = action == Action::None || self.disabled();
-            let hover = !disabled && !ui.pending && ui.hovered(x, ay, width, h);
+            let hover = !disabled && controls.enabled && ui.hovered(x, ay, width, h);
             let color = if on || hover { p.ink } else { p.secondary };
             let ink = if disabled {
                 color.with_a(107)
-            } else if ui.pending {
+            } else if !controls.enabled {
                 color.with_a((color.a() as f32 * 0.6).round() as u8)
             } else {
                 color
@@ -1778,7 +1801,7 @@ impl Watch<'_> {
             let icon_color = if on {
                 if disabled {
                     p.accent.with_a(107)
-                } else if ui.pending {
+                } else if !controls.enabled {
                     p.accent.with_a((p.accent.a() as f32 * 0.6).round() as u8)
                 } else {
                     p.accent
@@ -1816,7 +1839,7 @@ impl Watch<'_> {
                     ink,
                 );
             }
-            if !disabled && !ui.pending {
+            if !disabled && controls.enabled {
                 ui.hit(x, ay, width, h, action);
             }
             x += width + gap;
@@ -1832,7 +1855,13 @@ impl Watch<'_> {
             "more",
             icon,
             p.secondary,
-            self.more(ui),
+            Action::Menu(
+                controls
+                    .more
+                    .iter()
+                    .map(|item| self.button(ui, item))
+                    .collect(),
+            ),
         );
         (ay + h).max(y + row)
     }
@@ -2193,7 +2222,7 @@ impl<'a> Rich<'a> {
                 }
                 Inline::Chip(text, size, jump) => {
                     let action = match jump {
-                        Jump::Time(ms) => watch.play_at(ms, ""),
+                        Jump::Time(ms) => watch.play_at(ms),
                         Jump::Video => {
                             let id = if text[..2].eq_ignore_ascii_case("BV") {
                                 format!("BV{}", &text[2..])
@@ -2310,7 +2339,7 @@ fn accordion(
 impl Watch<'_> {
     fn description(&self, ui: &mut Ui<'_>, y: f32, w: f32) -> f32 {
         let p = ui.p;
-        let open = ui.route.params["descriptionOpen"] == true;
+        let open = self.plan.description;
         let raw = self.detail["description"].as_str().unwrap_or_default();
         let caption = description_caption(raw, open);
         let width = (w - 34.).max(1.);
@@ -2338,12 +2367,12 @@ impl Watch<'_> {
                 }
                 tags.push((x, tag_y, tw, name));
                 x += tw + 7.2;
-                if tags.len() == 12 {
+                if tags.len() == self.plan.tag_limit {
                     break;
                 }
             }
         }
-        let tags_error = open && !s(&self.extra["tagsError"]).is_empty();
+        let tags_error = self.plan.tags_failed;
         let gap = if body.is_none() { 4. } else { 25. };
         if !tags.is_empty() {
             height += gap + tag_y + tag_h;
@@ -2357,7 +2386,7 @@ impl Watch<'_> {
             &caption,
             open,
             height + 12.,
-            local(json!({"descriptionOpen":!open})),
+            local(self.plan.toggle_description.clone()),
         );
         crate::components::disclosure(ui, "watch.description.body", open, |ui| {
             if let Some(rich) = body {
@@ -2416,21 +2445,16 @@ impl Watch<'_> {
 
     fn summary(&self, ui: &mut Ui<'_>, y: f32, w: f32) -> f32 {
         let p = ui.p;
-        let params = &ui.route.params;
-        let selected = params["tab"] == "summary";
-        let open = selected && params["summaryClosed"] != true;
-        let toggle = if selected {
-            local(json!({"summaryClosed":open}))
-        } else {
-            detail_change(ui.route, json!({"tab":"summary","summaryClosed":false}))
-        };
+        let plan = &self.plan.summary;
+        let open = plan.open;
+        let toggle = self.bind(ui, &plan.toggle);
         let summary = &self.extra["summary"];
         let width = (w - 34.).max(1.);
         let mut lines = vec![];
         let mut dividers = vec![];
         let mut height = 0.;
         let mut retry = false;
-        let pending = ui.loading && !summary.is_object();
+        let pending = plan.pending;
         if open && !pending {
             let lead = s(&summary["summary"]);
             if !lead.is_empty() {
@@ -2472,24 +2496,8 @@ impl Watch<'_> {
                 }
             }
             if lines.is_empty() {
-                retry = !s(&self.extra["summaryError"]).is_empty()
-                    || (!summary.is_object()
-                        && self.tab_content().iter().any(|block| {
-                            matches!(
-                                block,
-                                Block::Row {
-                                    action: Action::Refresh,
-                                    ..
-                                }
-                            )
-                        }));
-                let msg = if retry {
-                    "AI 视频总结加载失败，请稍后重试。"
-                } else if summary["status"] == "unsupported" {
-                    "当前视频暂不支持 AI 总结"
-                } else {
-                    "该视频暂未生成 AI 总结"
-                };
+                retry = plan.retry;
+                let msg = &plan.empty;
                 let para = paragraph(
                     ui,
                     msg,
@@ -2531,7 +2539,7 @@ impl Watch<'_> {
                         top + dy - extra,
                         tw,
                         26. + 2. * extra,
-                        self.play_at(ms, ""),
+                        self.play_at(ms),
                     );
                 }
                 paint_text(ui, &para, 17. + left, top + dy, width - left);
@@ -2547,57 +2555,62 @@ impl Watch<'_> {
 }
 
 impl Watch<'_> {
-    fn resume_candidate(&self, ui: &Ui<'_>) -> Option<(usize, u64)> {
-        let first=self.parts.first()?;
-        let p=&ui.route.params;
-        let duration=|part:&Value|{
-            let ms=n(&part["durationMs"]);
-            if ms>0 {ms} else {n(&self.detail["durationMs"])}
+    fn resume_input(&self, ui: &Ui<'_>) -> Option<Value> {
+        let first = self.parts.first()?;
+        let p = &ui.route.params;
+        let duration = |part: &Value| {
+            let ms = n(&part["durationMs"]);
+            if ms > 0 {
+                ms
+            } else {
+                n(&self.detail["durationMs"])
+            }
         };
-        let clock=|id:&Value,ms:&Value|{
-            let index=self.parts.iter().position(|part|n(&part["id"])==n(id));
+        let clock = |id: &Value, ms: &Value| {
+            let index = self.parts.iter().position(|part| n(&part["id"]) == n(id));
             json!({"index":index,"ms":n(ms).to_string(),"duration":duration(&self.parts[index.unwrap_or(0)]).to_string()})
         };
-        let previous=&self.extra["resume"];
-        let cloud=&self.extra["cloudProgress"];
-        let pgc=&self.detail["pgc"];
-        let mut remote=clock(&cloud["cid"],&cloud["positionMs"]);
-        if remote["index"].is_null(){remote["index"]=json!(-1)}
-        remote["finished"]=json!(cloud["finished"]==true);
-        let mut local=clock(&previous["partId"],&previous["positionMs"]);
-        if local["index"].is_null(){local["index"]=json!(0)}
-        let input=json!({
+        let previous = &self.extra["resume"];
+        let cloud = &self.extra["cloudProgress"];
+        let pgc = &self.detail["pgc"];
+        let mut remote = clock(&cloud["cid"], &cloud["positionMs"]);
+        if remote["index"].is_null() {
+            remote["index"] = json!(-1)
+        }
+        remote["finished"] = json!(cloud["finished"] == true);
+        let mut local = clock(&previous["partId"], &previous["positionMs"]);
+        if local["index"].is_null() {
+            local["index"] = json!(0)
+        }
+        let input = json!({
             "dismissed":p["resumeDismissed"]==true,"explicitTime":!p["startMs"].is_null(),
             "explicitPart":n(&p["partId"])>0||n(&p["partNumber"])>0,
             "automatic":ui.settings["resumePlayback"]==true,"show":ui.settings["showResumePrompt"]==true,
-            "signed":self.authenticated(ui),"sync":ui.settings["syncCloudHistory"]!=false,
-            "now":now_ms().to_string(),"watched":n(&previous["watchedAt"]).to_string(),
+            "sync":ui.settings["syncCloudHistory"]!=false,
+            "watched":n(&previous["watchedAt"]).to_string(),
             "local":local,"cloud":remote,
             "episode":pgc.is_object().then(||json!({"ms":n(&pgc["lastTimeMs"]).to_string(),"duration":duration(first).to_string(),
                 "finished":pgc["lastFinished"]==true,"same":n(&pgc["lastEpId"])!=0&&pgc["lastEpId"]==pgc["epId"]}))
         });
-        let (index,ms)=ui.scene.script.program().resume::<Option<(usize,String)>>(&input)
-            .unwrap_or_else(|error|{eprintln!("{error}");None})?;
-        self.parts.get(index)?;
-        Some((index,ms.parse().ok()?))
+        Some(input)
     }
 
-    fn resume_bar(&self, ui: &mut Ui<'_>, y: f32, w: f32, part: usize, ms: u64) -> f32 {
+    fn resume_bar(&self, ui: &mut Ui<'_>, y: f32, w: f32, prompt: &Resume) -> f32 {
+        let Some(part) = self.parts.get(prompt.index) else {
+            return y;
+        };
+        let Ok(ms) = prompt.ms.parse::<u64>() else {
+            return y;
+        };
         let p = ui.p;
         let large = touch(ui);
         let small = ui.w <= 360.;
-        let id = s(&self.parts[part]["id"]);
-        let part_num = if self.parts.len() > 1 && id != s(&self.extra["partId"]) {
-            format!("P{} ", part + 1)
-        } else {
-            String::new()
-        };
-        let text = format!("上次看到 {part_num}{}", timestamp(ms));
+        let text = format!("{}{}", prompt.prefix, timestamp(ms));
         let bh = if large { 40. } else { 32. };
         let dismiss = if small { 36. } else { bh };
         let height = bh + if small { 14.8 } else { 16.4 };
         let size = if small { 12.48 } else { 13. };
-        let bw = ui.measure("继续播放", size, true) + if small { 21.2 } else { 26. };
+        let bw = ui.measure(&prompt.label, size, true) + if small { 21.2 } else { 26. };
         let bx = w - if small { 7.4 } else { 9. } - dismiss - 4. - bw;
         let left = if small { 9.8 } else { 14.6 };
         let start = left + 14.4 + if small { 4.8 } else { 6.4 };
@@ -2616,8 +2629,14 @@ impl Watch<'_> {
             p.secondary,
         );
         crate::components::pill(ui, Rect::from_xywh(bx, top, bw, bh), p.soft, None);
-        ui.center("继续播放", bx, top, bw, bh, size, true, p.ink);
-        ui.hit(bx, top, bw, bh, self.play_at(ms, id));
+        ui.center(&prompt.label, bx, top, bw, bh, size, true, p.ink);
+        ui.hit(
+            bx,
+            top,
+            bw,
+            bh,
+            self.play_target(prompt.seek, ms, Some(&part["id"])),
+        );
         let dx = bx + bw + 4.;
         crate::components::icon_button(
             ui,
@@ -2625,17 +2644,14 @@ impl Watch<'_> {
             "close",
             16.,
             p.muted,
-            local(json!({"resumeDismissed":true})),
+            local(prompt.dismiss.clone()),
         );
         y + height
     }
 
     fn auto_next(&self, ui: &mut Ui<'_>, right: f32, y: f32) {
         let p = ui.p;
-        let queue_auto = self.extra["queue"]["autoNext"].as_bool();
-        let auto = queue_auto
-            .or_else(|| ui.settings["autoNext"].as_bool())
-            .unwrap_or(ui.settings["autoPlayNext"] == true);
+        let auto = self.plan.queue.auto;
         let tx = right - 40.;
         let tw = advance(ui, "连播", 12., false);
         let label_color = if ui.pending {
@@ -2653,31 +2669,27 @@ impl Watch<'_> {
             if ui.pending { 0.6 } else { 1. },
             false,
         );
-        if !ui.pending {
+        if let Some(t) = &self.plan.queue.toggle {
             ui.hit(
                 tx - 7.2 - tw,
                 y,
                 47.2 + tw,
                 44.,
-                if queue_auto.is_some() {
-                    Action::Run("queue.autoNext", json!({"enabled":!auto}))
-                } else {
-                    Action::Run(
-                        "settings.update",
-                        json!({"autoNext":!auto,"autoPlayNext":!auto}),
-                    )
-                },
+                Action::Run(
+                    if t.queue {
+                        "queue.autoNext"
+                    } else {
+                        "settings.update"
+                    },
+                    t.patch.clone(),
+                ),
             );
         }
     }
     fn related_list(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         let related = rows(&self.extra["related"]);
-        if self.loading
-            || self.extra["supplemented"] != true
-                && related.is_empty()
-                && self.extra["relatedError"].is_null()
-        {
+        if self.plan.related == "loading" {
             let text_x = x + 130.4;
             let text_w = (w - 130.4).max(1.);
             for _ in 0..5 {
@@ -2697,7 +2709,7 @@ impl Watch<'_> {
             }
             return y - 4.;
         }
-        if self.extra["relatedError"].is_string() {
+        if self.plan.related == "retry" {
             return retry_panel(
                 ui,
                 x,
@@ -3085,8 +3097,8 @@ impl Watch<'_> {
                             width,
                         );
                     }
-                    ui.hit(x + 1., y, w - size - 7.6, h, self.play_at(ms, ""));
-                    if self.playing
+                    ui.hit(x + 1., y, w - size - 7.6, h, self.play_at(ms));
+                    if self.plan.seek
                         && let Some((start, end)) = range
                     {
                         let bx = x + w - size - 1.;
@@ -3539,59 +3551,11 @@ impl Watch<'_> {
     fn queue_panel(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         let large = touch(ui);
-        let mut tabs = Vec::new();
-        let season_count = self
-            .sections
-            .iter()
-            .map(|s| rows(&s["episodes"]).len())
-            .sum::<usize>()
-            .max(n(&self.detail["season"]["epCount"]) as usize);
-        if !self.chapters.is_empty() {
-            tabs.push(Tab::counted(
-                "chapters",
-                "章节",
-                self.chapters.len().to_string(),
-            ));
-        }
-        if self.season {
-            let title = if self.detail["pgc"].is_object() {
-                "选集"
-            } else {
-                "合集"
-            };
-            tabs.push(Tab::counted("season", title, season_count.to_string()));
-        }
-        if self.parts.len() > 1 {
-            tabs.push(Tab::counted("parts", "分 P", self.parts.len().to_string()));
-        }
-        let queue = &self.extra["queue"];
-        let items = rows(&queue["items"]);
-        if !items.is_empty() {
-            tabs.push(Tab::counted(
-                "queue",
-                if tabs.len() >= 3 {
-                    "队列"
-                } else {
-                    "播放队列"
-                },
-                items.len().to_string(),
-            ));
-        }
-        let preferred = s(&ui.route.params["watchQueue"]);
-        let active = if tabs.iter().any(|tab| tab.id == preferred) {
-            preferred
-        } else if self.season {
-            "season"
-        } else if self.parts.len() > 1 {
-            "parts"
-        } else {
-            selected(&tabs, preferred)
-        };
-        let progress = format!(
-            "{}/{}",
-            queue["currentIndex"].as_i64().unwrap_or(-1) + 1,
-            items.len()
-        );
+        let plan = &self.plan.queue;
+        let tabs = &plan.tabs;
+        let season_count = plan.count.parse::<usize>().unwrap_or_default();
+        let active = plan.active.as_str();
+        let progress = plan.progress.clone();
         if tabs.len() > 1 {
             let h = if large { 44. } else { 32. };
             let compact = ui.w <= 380.;
@@ -3679,7 +3643,7 @@ impl Watch<'_> {
         };
         let mut end = y;
         let draw_list = |ui: &mut Ui<'_>, mut y: f32| {
-            let query = if list.len() >= 15 && active != "queue" {
+            let query = if self.plan.queue.filter_min.is_some_and(|n| list.len() >= n) {
                 let (top, query) = list_filter(ui, x, y, w, active);
                 y = top;
                 query
@@ -3718,9 +3682,9 @@ impl Watch<'_> {
                     y += 3.2;
                 }
                 shown = true;
-                let (on, action) = match active {
-                    "chapters" => (chapter == Some(i), self.play_at(n(&item["fromMs"]), "")),
-                    "season" => {
+                let (on, action) = match self.plan.queue.row {
+                    RowAction::Time => (chapter == Some(i), self.play_at(n(&item["fromMs"]))),
+                    RowAction::Episode => {
                         let params =
                             json!({"videoId":episode_id(item),"partId":item["partId"],"tile":item});
                         (
@@ -3728,15 +3692,16 @@ impl Watch<'_> {
                             Action::Go(Route::new("detail", params)),
                         )
                     }
-                    "queue" => (
+                    RowAction::Play => (
                         queue["currentIndex"] == i,
                         queue_action("queue.play", item, i),
                     ),
-                    _ => {
+                    RowAction::Part => {
                         let current = &self.extra["partId"];
                         let same = (!s(current).is_empty() && item["id"] == *current)
                             || (n(current) > 0 && n(&item["id"]) == n(current));
-                        let params = json!({"partId":item["id"],"partNumber":null,"startMs":0,"summaryClosed":false});
+                        let mut params = self.plan.queue.part_patch.clone();
+                        params["partId"] = item["id"].clone();
                         (same, detail_change(ui.route, params))
                     }
                 };
@@ -3757,7 +3722,7 @@ impl Watch<'_> {
                         }
                     }
                 };
-                if on && active != "chapters" && query.is_empty() {
+                if on && self.plan.queue.reveal && query.is_empty() {
                     ui.scene.watch.inline_episode.mark(
                         (
                             active,
@@ -3778,7 +3743,7 @@ impl Watch<'_> {
                 }
                 let text = if on || hover { p.ink } else { p.secondary };
                 if active == "queue" {
-                    queue_row(ui, x, y, w, h, item, i, list.len(), on, &time, action);
+                    queue_row(ui, x, y, w, h, item, i, &self.plan.queue, on, &time, action);
                     y += h;
                     continue;
                 }
@@ -3799,16 +3764,16 @@ impl Watch<'_> {
                         text,
                     );
                     let a = n(&item["fromMs"]);
-                    let b = n(&item["toMs"]).max(a.saturating_add(600));
+                    let b = n(&item["toMs"]).max(a.saturating_add(self.plan.queue.min_loop));
                     let duration = self.part_duration();
                     let b = if duration > 0 { b.min(duration) } else { b };
                     let looping = queue["loopA"]
                         .as_u64()
-                        .is_some_and(|ms| ms.abs_diff(a) <= 250)
+                        .is_some_and(|ms| ms.abs_diff(a) <= self.plan.queue.tolerance)
                         && queue["loopB"]
                             .as_u64()
-                            .is_some_and(|ms| ms.abs_diff(b) <= 250);
-                    if self.playing {
+                            .is_some_and(|ms| ms.abs_diff(b) <= self.plan.queue.tolerance);
+                    if self.plan.queue.looping {
                         let right = x + w - loop_w - 1.;
                         let loop_top = y + (h - loop_w) * 0.5;
                         let color = if looping {
@@ -3914,7 +3879,7 @@ impl Watch<'_> {
         let pgc = &self.detail["pgc"];
         let seasons = rows(&pgc["seasons"]);
         let large = touch(ui);
-        if seasons.len() > 1 {
+        if self.plan.queue.seasons {
             let h = if large { 44. } else { 32. };
             let entries: Vec<_> = seasons
                 .iter()
@@ -3946,21 +3911,7 @@ impl Watch<'_> {
         let Some(first) = self.sections.first() else {
             return (y, &[]);
         };
-        let section = self
-            .sections
-            .iter()
-            .find(|section| {
-                !ui.route.params["watchSection"].is_null()
-                    && section["sectionId"] == ui.route.params["watchSection"]
-            })
-            .or_else(|| {
-                self.sections.iter().find(|section| {
-                    rows(&section["episodes"])
-                        .iter()
-                        .any(|ep| self.current_episode(ep))
-                })
-            })
-            .unwrap_or(first);
+        let section = self.sections.get(self.plan.queue.section).unwrap_or(first);
         let episodes = || self.sections.iter().flat_map(|s| rows(&s["episodes"]));
         let pos = episodes().position(|ep| self.current_episode(ep));
         let tail = pos.map_or_else(
@@ -3981,8 +3932,8 @@ impl Watch<'_> {
         );
         ui.center(&tail, x + w - tw, y, tw, 21., 12., false, p.muted);
         y += 26.6;
-        let queue_enabled = ui.settings["enablePlayQueue"] == true;
-        let show_controls = self.sections.len() > 1 || queue_enabled;
+        let queue_enabled = self.plan.queue.enqueue;
+        let show_controls = self.plan.queue.sections || queue_enabled;
         if !show_controls {
             ui.rect(x, y + 2., w, 1., 0., p.line);
             return (y + 10.2, rows(&section["episodes"]));
@@ -3993,7 +3944,7 @@ impl Watch<'_> {
         } else {
             0.
         };
-        if self.sections.len() > 1 {
+        if self.plan.queue.sections {
             let label_for = |entry: &Value| {
                 format!(
                     "{}（{}）",
@@ -4007,7 +3958,7 @@ impl Watch<'_> {
                 .map(|entry| {
                     Button::new(
                         label_for(entry),
-                        local(json!({"watchSection":entry["sectionId"],"seasonFilter":""})),
+                        local(json!({"watchSection":entry["sectionId"],"seasonFilter":self.plan.queue.section_patch["seasonFilter"]})),
                     )
                     .active(entry["sectionId"] == section["sectionId"])
                 })
@@ -4086,17 +4037,20 @@ impl Watch<'_> {
     fn queue_toolbar(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32, progress: &str) -> f32 {
         let p = ui.p;
         let h = if touch(ui) { 44. } else { 36. };
-        let queue = &self.extra["queue"];
-        let mode = match s(&queue["playMode"]) {
-            "loop" => ("列表循环", None),
-            "single" => ("单曲循环", Some(Glyph::RepeatOne)),
-            "shuffle" => ("随机", Some(Glyph::Shuffle)),
-            _ => ("顺序", Some(Glyph::Ordered)),
-        };
-        let can_reorder = rows(&queue["items"]).len() > 1;
-        let editing = can_reorder && ui.route.params["watchReorder"] == true;
+        let queue = &self.plan.queue;
+        let mode = (
+            queue.label.as_str(),
+            match queue.mode.as_str() {
+                "loop" => None,
+                "single" => Some(Glyph::RepeatOne),
+                "shuffle" => Some(Glyph::Shuffle),
+                _ => Some(Glyph::Ordered),
+            },
+        );
+        let can_reorder = queue.reorder;
+        let editing = queue.editing;
         let mut right = x + w;
-        if !editing {
+        if queue.clear {
             let width = ui.measure("清空", 12., false) + 21.2;
             right -= width;
             ui.center("清空", right, y, width, h, 12., false, p.muted);
@@ -4171,18 +4125,18 @@ fn queue_row(
     h: f32,
     item: &Value,
     i: usize,
-    len: usize,
+    plan: &QueuePlan,
     on: bool,
     time: &str,
     select: Action,
 ) {
     let p = ui.p;
     let size = if touch(ui) { 44. } else { 36. };
-    let editing = len > 1 && ui.route.params["watchReorder"] == true;
+    let editing = plan.editing;
     let controls = if editing { size * 2. + 1.6 } else { size };
     let left = x + w - 1. - controls;
     // The desktop grip still reserves space before it becomes visible on hover.
-    let start = if len > 1 && !editing && !coarse_pointer(ui.settings) {
+    let start = if plan.reorder && !editing && !coarse_pointer(ui.settings) {
         x + 20.
     } else {
         x
@@ -4230,11 +4184,11 @@ fn queue_row(
     let inset = (size - 14.4) * 0.5;
     if editing {
         for (x, icon, enabled, method) in [
-            (left, Glyph::ArrowUp, i > 0, "queue.up"),
+            (left, Glyph::ArrowUp, i >= plan.up_from, "queue.up"),
             (
                 left + size + 1.6,
                 Glyph::ArrowDown,
-                i + 1 < len,
+                i < plan.down_until,
                 "queue.down",
             ),
         ] {
@@ -4316,20 +4270,17 @@ impl Watch<'_> {
         } else if self.detail.is_object() {
             json!({"videoId":self.detail["bvid"],"aid":self.detail["aid"]})
         } else {
-            self.fallback_target.clone()
+            self.plan.discussion.target.clone()
         }
     }
 
     fn comment_list(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         let data = &self.extra["comments"];
-        let params = &ui.route.params;
-        let switching_sort = self.extra["commentSort"].is_string()
-            && (self.extra["commentSort"] == "time")
-                != (params["commentSort"] == "time" || params["sort"] == "time");
+        let discussion = &self.plan.discussion;
+        let switching_sort = discussion.switching;
         let error = s(&self.extra["commentsError"]);
-        let terminal =
-            !switching_sort && (error.contains("关闭评论区") || error.contains("评论区已不存在"));
+        let terminal = discussion.state == "closed";
         let large = touch(ui);
         if self.disabled() {
             ui.center("该剧集暂未开放评论", x, y, w, 160., 14., false, p.muted);
@@ -4348,13 +4299,10 @@ impl Watch<'_> {
             ui.center(error, x + 20., y + 62.8, w - 40., 21., 14., false, p.muted);
             return y + 115.8;
         }
-        if self.loading
-            || (switching_sort && !data.is_object())
-            || !data.is_object() && error.is_empty() && self.extra["supplemented"] != true
-        {
+        if discussion.state == "loading" {
             return comment_skeleton_rows(ui, x, y, w, 4);
         }
-        if !error.is_empty() && !switching_sort {
+        if discussion.state == "retry" {
             return retry_panel(
                 ui,
                 x,
@@ -4368,12 +4316,7 @@ impl Watch<'_> {
 
         let mut seen = std::collections::HashSet::new();
         let items = || std::iter::once(&data["pinned"]).chain(rows(&data["items"]));
-        let root = n(&params["focusRootRpid"]);
-        let focus = if root > 0 {
-            root
-        } else {
-            n(&params["focusRpid"])
-        };
+        let focus = discussion.focus.parse::<u64>().unwrap_or_default();
         let parent = ui.parent;
         let order = ui.scene.order.len();
         if switching_sort {
@@ -4394,7 +4337,7 @@ impl Watch<'_> {
         y = windowed_rows(ui, |ui, band| {
             seen.clear();
             let mut y = y;
-            if focus > 0 && params["watchFocusDismissed"] != true {
+            if focus > 0 {
                 let focused_state = ui.discussion.and_then(|d| d.focused.as_ref());
                 let located = focused_state
                     .and_then(|f| f.root.as_ref())
@@ -4535,11 +4478,10 @@ impl Watch<'_> {
             ui.scene.order.truncate(order);
             return y;
         }
-        let has_cursor = n(&data["next"]) > 0 || !s(&data["nextOffset"]).is_empty();
-        if data["isEnd"] == false && has_cursor {
+        if discussion.more != "end" {
             let change =
                 local(json!({"commentNext":data["next"],"commentOffset":data["nextOffset"]}));
-            if self.extra["commentsMoreError"].is_string() {
+            if discussion.more == "retry" {
                 // An append failure belongs under the previous rows. Retry
                 // the same opaque cursor instead of refreshing the video.
                 y += 16.;
@@ -4855,7 +4797,7 @@ mod tests {
                 select_all: false,
                 cursor: 0,
             };
-            let watch = Watch::new(&ui, page, true);
+            let watch = Watch::new(&mut ui, page, true);
             let end = if thread {
                 windowed_rows(&mut ui, |ui, band| {
                     rows(&page.extra["comments"]["items"][0]["repliesPreview"])
@@ -5055,10 +4997,12 @@ mod tests {
         assert_eq!(count(1234, true), "1.2k");
         assert_eq!(count(10000, true), "1万");
         assert_eq!(timestamp(3_600_000), "1:00:00");
-        let program=crate::script::Script::new().unwrap().program();
-        let valid_resume=|ms:u64,duration:u64|program.resume::<Option<(usize,String)>>(&json!({
+        let program = crate::script::Script::new().unwrap().program();
+        let valid_resume = |ms: u64, duration: u64| {
+            program.resume::<Option<(usize,String)>>(&json!({
             "local":{"index":0,"ms":ms.to_string(),"duration":duration.to_string()},"signed":false
-        })).unwrap().is_some();
+        })).unwrap().is_some()
+        };
         assert!(!valid_resume(4999, 90_000));
         assert!(valid_resume(5000, 90_000));
         assert!(valid_resume(79_999, 90_000));
@@ -5153,7 +5097,7 @@ mod tests {
                 select_all: false,
                 cursor: 0,
             };
-            let watch = Watch::new(&ui, page, true);
+            let watch = Watch::new(&mut ui, page, true);
             watch.info(&mut ui, 0., 390., false)
         };
         let skel_h = measure_info(&empty, true);

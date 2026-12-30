@@ -1,11 +1,13 @@
 //! FollowingPageView, DynamicFeedCard, LivePageView, SpacePageView and
 //! their drawers. Dimensions below are CSS border boxes at the 16px root.
 //! Routes select content. The scene owns transient motion and gestures.
+use crate::bindings::view::{Destination, Link};
 use crate::image_view::{ImageRole, ImageSpec};
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skia_safe::{
     Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
@@ -15,6 +17,7 @@ use skia_safe::{
         RectHeightStyle, RectWidthStyle, TextAlign, TextDecoration, TextStyle,
     },
 };
+use std::{cell::RefCell, rc::Rc};
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
@@ -57,14 +60,312 @@ fn signed_in(ui: &Ui<'_>) -> bool {
 fn go(name: &'static str, params: Value) -> Action {
     Action::Go(Route::new(name, params))
 }
-fn user(mid: &Value) -> Action {
-    match n(mid) {
-        0 => Action::None,
-        mid => go("space", json!({"mid":mid})),
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Context {
+    signed_in: bool,
+    auth_known: bool,
+    pending: bool,
+    owner: bool,
+    collection: bool,
+    tab: String,
+    order: String,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+struct Tab {
+    label: String,
+    active: bool,
+    params: Value,
+    counter: Option<String>,
+}
+impl Tab {
+    fn entry<'a>(&'a self, route: &Route) -> crate::tabs::Entry<'a> {
+        crate::tabs::Entry::new(&self.label, self.active, filter(route, self.params.clone()))
     }
 }
-fn login() -> Action {
-    Action::Go(Route::root("login"))
+
+#[derive(Deserialize)]
+struct Stat {
+    label: String,
+    key: String,
+    tab: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Interaction {
+    Follow,
+    Unfollow,
+    Login,
+    Disabled,
+}
+
+#[derive(Deserialize)]
+struct Control {
+    active: bool,
+    label: String,
+    icon: String,
+    group: Option<String>,
+    intent: Interaction,
+    confirm: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Subject {
+    Mid,
+    Uid,
+    AuthorMid,
+}
+#[derive(Deserialize)]
+struct Buttons {
+    target: Subject,
+    #[serde(rename = "self")]
+    own: Option<Control>,
+    unknown: Option<Control>,
+    inactive: Control,
+    active: Control,
+    mutual: Control,
+}
+
+struct Bound<'a> {
+    style: &'a Control,
+    action: Action,
+    group: Option<(&'a str, Action)>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PostLink {
+    Video,
+    Dynamic,
+    VideoComments,
+    TypedComments,
+    AidComments,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PostCommand {
+    Copy,
+    Author,
+    Refresh,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Like {
+    Like,
+    Unlike,
+    Login,
+    Disabled,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostControls {
+    dest: Destination,
+    read: String,
+    expand: String,
+    collapse: String,
+    card: Vec<PostLink>,
+    comments: Vec<PostLink>,
+    article_comments: Vec<PostLink>,
+    default_type: u64,
+    like: Like,
+    unlike: Like,
+    label: String,
+    comment: String,
+    menu: Vec<PostCommand>,
+    copy: String,
+    author: String,
+    refresh: String,
+}
+#[derive(Deserialize)]
+struct AllUsers {
+    label: String,
+    params: Value,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Controls {
+    login: Link,
+    feed_gate: bool,
+    gate_on_prompt: bool,
+    space_login: bool,
+    feed_title: String,
+    feed_hint: String,
+    live_hint: String,
+    chat_hint: String,
+    chat_enabled: bool,
+    user: Destination,
+    all: AllUsers,
+    group: Destination,
+    stats: [Stat; 3],
+    manage: Option<String>,
+    profile: Buttons,
+    members: Buttons,
+    relations: Buttons,
+    author: Buttons,
+    room: Buttons,
+    post: PostControls,
+    stream: bool,
+    feed_tabs: [Tab; 3],
+    space_tab: String,
+    space_tabs: Vec<Tab>,
+    orders: Vec<Tab>,
+    relation_tabs: [Tab; 2],
+    relation_search: bool,
+    relation_page: bool,
+    followed: bool,
+    live_gate: bool,
+    live_tabs: [Tab; 2],
+}
+
+// Memoize pure, identity-free plans on the owner thread. Never cache a bound
+// Action, account, page, Program or JS value, even across stacked drawers.
+thread_local! {
+    static PLANS: RefCell<Vec<(Context,Rc<Controls>)>> = const {RefCell::new(Vec::new())};
+}
+fn plan(ui: &Ui<'_>) -> anyhow::Result<Rc<Controls>> {
+    let token = |key: &str| {
+        let t = s(&ui.route.params[key]);
+        if t.len() <= 24 && t.bytes().all(|b| b.is_ascii_alphabetic()) {
+            t.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    let ctx = Context {
+        signed_in: signed_in(ui),
+        auth_known: ui.auth["status"].is_string(),
+        pending: ui.pending,
+        owner: is_self(ui),
+        collection: ui.route.name == "collection",
+        tab: token("tab"),
+        order: token("order"),
+        mode: token("feedType"),
+    };
+    if let Some(hit) = PLANS.with_borrow(|plans| {
+        plans
+            .iter()
+            .rev()
+            .find(|(k, _)| k == &ctx)
+            .map(|(_, v)| v.clone())
+    }) {
+        return Ok(hit);
+    }
+    let result = Rc::new(
+        ui.scene
+            .script
+            .program()
+            .social_controls::<Controls>(&ctx)?,
+    );
+    PLANS.with_borrow_mut(|plans| {
+        if plans.len() >= 16 {
+            plans.remove(0);
+        }
+        plans.push((ctx, result.clone()));
+    });
+    Ok(result)
+}
+fn controls(ui: &mut Ui<'_>) -> Option<Rc<Controls>> {
+    match plan(ui) {
+        Ok(v) => Some(v),
+        Err(error) => {
+            ui.scene.error = Some(error);
+            None
+        }
+    }
+}
+impl Controls {
+    fn login(&self) -> Action {
+        Action::Go(Route::root(self.login.dest.0))
+    }
+    fn user(&self, mid: &Value) -> Action {
+        match n(mid) {
+            0 => Action::None,
+            mid => go(self.user.0, json!({"mid":mid})),
+        }
+    }
+    fn gated(&self, page: &Page) -> bool {
+        self.feed_gate
+            || (self.gate_on_prompt
+                && buttons(page)
+                    .any(|b| matches!(&b.action,Action::Go(r) if r.name==self.login.dest.0)))
+    }
+    fn like(&self, v: &Value) -> Action {
+        let intent = if v["liked"] == true {
+            &self.post.unlike
+        } else {
+            &self.post.like
+        };
+        if n(&v["id"]) == 0 {
+            return Action::None;
+        }
+        match intent {
+            Like::Login => self.login(),
+            Like::Disabled => Action::None,
+            Like::Like | Like::Unlike => Action::Run(
+                "dynamic.like",
+                json!({"dynamicId":v["id"],"like":matches!(intent,Like::Like)}),
+            ),
+        }
+    }
+    fn bind<'a>(&self, ui: &Ui<'_>, buttons: &'a Buttons, v: &Value) -> Option<Bound<'a>> {
+        let mid = match buttons.target {
+            Subject::Mid => &v["mid"],
+            Subject::Uid => &v["uid"],
+            Subject::AuthorMid => &v["authorMid"],
+        };
+        let id = n(mid);
+        if id == 0 {
+            return None;
+        }
+        let own = id == n(&ui.auth["user"]["id"]);
+        let style = if own {
+            buttons.own.as_ref()?
+        } else {
+            match (v["following"].as_bool(), v["isFollowing"].as_bool()) {
+                (Some(true), _) | (_, Some(true)) if v["mutual"] == true => &buttons.mutual,
+                (Some(true), _) | (_, Some(true)) => &buttons.active,
+                (None, None) => buttons.unknown.as_ref()?,
+                _ => &buttons.inactive,
+            }
+        };
+        let action = match style.intent {
+            Interaction::Disabled => Action::None,
+            Interaction::Login => self.login(),
+            Interaction::Follow | Interaction::Unfollow => {
+                if own || !signed_in(ui) || ui.pending {
+                    return None;
+                }
+                let run = Action::Run(
+                    "video.interact",
+                    json!({"targetMid":mid,"action":style.intent}),
+                );
+                match &style.confirm {
+                    Some(prompt) => Action::Confirm(prompt.clone(), Box::new(run)),
+                    None => run,
+                }
+            }
+        };
+        let group = style
+            .group
+            .as_deref()
+            .map(|label| (label, go(self.group.0, json!({"mid":id,"name":v["name"]}))));
+        Some(Bound {
+            style,
+            action,
+            group,
+        })
+    }
+}
+fn user_link(ui: &Ui<'_>, mid: &Value) -> Action {
+    match plan(ui) {
+        Ok(p) => p.user(mid),
+        Err(e) => {
+            eprintln!("{e}");
+            Action::None
+        }
+    }
 }
 fn local(params: Value) -> Action {
     Action::Run("ui.params", params)
@@ -508,7 +809,7 @@ fn empty(ui: &mut Ui<'_>, a: Area, label: &str) -> f32 {
     a.center(ui, label, 224., 14., false, ui.p.muted);
     224.
 }
-fn login_gate(ui: &mut Ui<'_>, a: Area, live: bool) -> f32 {
+fn login_gate(ui: &mut Ui<'_>, plan: &Controls, a: Area, live: bool) -> f32 {
     let bh = if touch(ui) { 44. } else { 36. };
     if live {
         let height = 32. + 16. + 21. + 16. + bh + 66.;
@@ -516,17 +817,11 @@ fn login_gate(ui: &mut Ui<'_>, a: Area, live: bool) -> f32 {
         let b = a.limit(384.).down((total - height) * 0.5);
         b.panel(ui, height, 16.);
         ui.icon("live", b.x + b.w * 0.5 - 16., b.y + 33., 32., ui.p.muted);
-        b.down(81.).center(
-            ui,
-            "登录后查看关注的开播主播",
-            21.,
-            14.,
-            false,
-            ui.p.secondary,
-        );
+        b.down(81.)
+            .center(ui, &plan.live_hint, 21., 14., false, ui.p.secondary);
         b.down(118.)
             .limit(76.)
-            .action(ui, "去登录", bh, true, login());
+            .action(ui, &plan.login.label, bh, true, plan.login());
         total
     } else {
         let h = 32. + 24. + 20.640625 + bh + CARD_GAP * 3.;
@@ -534,18 +829,12 @@ fn login_gate(ui: &mut Ui<'_>, a: Area, live: bool) -> f32 {
         let b = a.down((total - h) * 0.5);
         glyph(ui, "users", b.x + b.w * 0.5 - 16., b.y, 32., ui.p.muted);
         b.down(32. + CARD_GAP)
-            .center(ui, "登录后查看关注动态", 24., 16., true, ui.p.ink);
-        b.down(56. + CARD_GAP * 2.).center(
-            ui,
-            "登录后查看关注 UP 主的最新投稿",
-            20.64,
-            13.76,
-            false,
-            ui.p.muted,
-        );
+            .center(ui, &plan.feed_title, 24., 16., true, ui.p.ink);
+        b.down(56. + CARD_GAP * 2.)
+            .center(ui, &plan.feed_hint, 20.64, 13.76, false, ui.p.muted);
         b.down(h - bh)
             .limit(76.)
-            .action(ui, "去登录", bh, true, login());
+            .action(ui, &plan.login.label, bh, true, plan.login());
         total
     }
 }
@@ -843,7 +1132,7 @@ impl Rich {
                 }) {
                     end = hit.start() + 1 + name.len();
                     label = &text[hit.start()..end];
-                    action = user(mid);
+                    action = user_link(ui, mid);
                 }
             } else if raw.starts_with(|c: char| c.is_ascii_digit()) {
                 continue;
@@ -902,9 +1191,7 @@ impl Rich {
         builder.add_text(&text[start..]);
         let mut para = builder.build();
         para.layout(w.max(1.));
-        let inline_grows = inline
-            .iter()
-            .any(|Inline::Emote(_, d)| *d > size * leading);
+        let inline_grows = inline.iter().any(|Inline::Emote(_, d)| *d > size * leading);
         let height = if text.is_empty() {
             0.
         } else if inline_grows {
@@ -1183,7 +1470,7 @@ pub fn image_step(route: &Route, delta: isize) -> Action {
     }
     Lightbox::new(&route.params).map_or(Action::None, |gallery| gallery.step(delta))
 }
-fn dynamic_route(v: &Value) -> Action {
+fn dynamic_route(post: &PostControls, v: &Value) -> Action {
     let id = s(&v["id"]);
     if id.is_empty() {
         return Action::None;
@@ -1209,43 +1496,62 @@ fn dynamic_route(v: &Value) -> Action {
         let preview: String = text.chars().take(240).collect();
         params["previewText"] = json!(preview);
     }
-    go("dynamic", params)
+    go(post.dest.0, params)
 }
 
-fn comment_link(v: &Value, article: bool) -> Action {
+fn post_link(post: &PostControls, v: &Value, links: &[PostLink], article: bool) -> Action {
     let video = &v["video"];
     let id = first(video, &["bvid", "id", "videoId"]);
     let kind = s(&v["kind"]);
     let ty = n(&v["commentType"]);
-    if kind == "av" && matches!(ty, 0 | 1) && !id.is_empty() {
-        return go(
-            "detail",
-            json!({
-                "videoId": id,
-                "tab": "comments",
-                "watchSide": "comments",
-                "watchMobile": "comments",
-                "tile": video,
-                "authorId": video["authorId"],
-            }),
-        );
+    for link in links {
+        match link {
+            PostLink::Video if kind == "av" && video.is_object() => return clip(video).action,
+            PostLink::Dynamic if n(&v["id"]) > 0 => return dynamic_route(post, v),
+            PostLink::VideoComments if kind == "av" && matches!(ty, 0 | 1) && !id.is_empty() => {
+                return go(
+                    "detail",
+                    json!({
+                        "videoId": id, "tab": "comments", "watchSide": "comments",
+                        "watchMobile": "comments", "tile": video, "authorId": video["authorId"],
+                    }),
+                );
+            }
+            PostLink::TypedComments => {
+                let auto = (article || matches!(kind, "word" | "forward")) && n(&v["id"]) > 0;
+                let oid = fallback(s(&v["commentIdStr"]), if auto { s(&v["id"]) } else { "" });
+                let ty = if ty == 0 && auto {
+                    post.default_type
+                } else {
+                    ty
+                };
+                if !oid.is_empty() && ty > 0 {
+                    return go(
+                        "comments",
+                        json!({"oidStr":oid,"replyType":ty,"authorMid":v["authorMid"],"commentCount":v["commentCount"]}),
+                    );
+                }
+            }
+            PostLink::AidComments if n(&video["aid"]) > 0 => {
+                return go("comments", json!({"aid":video["aid"],"videoId":id}));
+            }
+            _ => {}
+        }
     }
-    if !article && n(&v["id"]) > 0 {
-        return dynamic_route(v);
-    }
-    let auto = (article || matches!(kind, "word" | "forward")) && n(&v["id"]) > 0;
-    let oid = fallback(s(&v["commentIdStr"]), if auto { s(&v["id"]) } else { "" });
-    let ty = if ty == 0 && auto { 17 } else { ty };
-    if !oid.is_empty() && ty > 0 {
-        go(
-            "comments",
-            json!({"oidStr":oid,"replyType":ty,"authorMid":v["authorMid"],"commentCount":v["commentCount"]}),
-        )
-    } else if n(&video["aid"]) > 0 {
-        go("comments", json!({"aid":video["aid"],"videoId":id}))
-    } else {
-        Action::None
-    }
+    Action::None
+}
+
+fn comment_link(post: &PostControls, v: &Value, article: bool) -> Action {
+    post_link(
+        post,
+        v,
+        if article {
+            &post.article_comments
+        } else {
+            &post.comments
+        },
+        article,
+    )
 }
 
 struct Attachment {
@@ -1580,7 +1886,7 @@ impl<'a> Gallery<'a> {
 enum Piece<'a> {
     Paragraph(CopyBlock),
     Body(Rich, bool),
-    Link(&'static str, Action),
+    Link(String, Action, bool),
     Media(Attachment),
     Pictures(Gallery<'a>),
     Quote(Vec<(f32, Piece<'a>)>, f32),
@@ -1641,19 +1947,32 @@ impl<'a> Body<'a> {
                 || (expanded && body.body.para.line_number() > 6);
             let h = body.body.height;
             result.push(Piece::Body(body, !nested && expanded), h);
-            if !nested && !full && toggle {
+            if !nested
+                && !full
+                && toggle
+                && let Some(plan) = controls(ui)
+            {
                 result.push(
                     Piece::Link(
-                        if expanded { "收起" } else { "展开全文" },
+                        if expanded {
+                            &plan.post.collapse
+                        } else {
+                            &plan.post.expand
+                        }
+                        .clone(),
                         local(json!({(key):!expanded})),
+                        false,
                     ),
                     if touch(ui) { 44. } else { 36. },
                 );
             }
         }
-        if !nested && full {
+        if !nested
+            && full
+            && let Some(plan) = controls(ui)
+        {
             result.push(
-                Piece::Link("阅读全文", dynamic_route(v)),
+                Piece::Link(plan.post.read.clone(), dynamic_route(&plan.post, v), true),
                 if touch(ui) { 44. } else { 40. },
             );
         }
@@ -1695,8 +2014,8 @@ impl<'a> Body<'a> {
                 Piece::Body(body, false) => body.draw(ui, b),
                 Piece::Media(card) => card.draw(ui, b),
                 Piece::Pictures(images) => images.draw(ui, b),
-                Piece::Link(label, action) => {
-                    let full = *label == "阅读全文";
+                Piece::Link(label, action, full) => {
+                    let full = *full;
                     let h = if touch(ui) {
                         44.
                     } else if full {
@@ -1745,7 +2064,7 @@ impl<'a> Body<'a> {
                         (40. - hh) * 0.5,
                         width.max(if touch(ui) { 44. } else { 0. }),
                     )
-                    .hit(ui, hh, user(&v["authorMid"]));
+                    .hit(ui, hh, user_link(ui, &v["authorMid"]));
                 }
                 Piece::Deleted(text) => {
                     b.line(ui, text, 28.16, 13.44, false, ui.p.muted);
@@ -1804,7 +2123,7 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
         (40. - hit_h) * 0.5,
         (dx + nw).max(if touch(ui) { 44. } else { 0. }),
     )
-    .hit(ui, hit_h, user(&v["authorMid"]));
+    .hit(ui, hit_h, user_link(ui, &v["authorMid"]));
     if !time.is_empty() {
         let x = dx + nw + 7.2;
         a.at(x, if article { 0. } else { 1. }, a.w - x).line(
@@ -1817,23 +2136,27 @@ fn byline(ui: &mut Ui<'_>, a: Area, v: &Value, article: bool) {
         );
     }
 }
-fn footer(ui: &mut Ui<'_>, v: &Value, a: Area, h: f32) {
+fn footer(ui: &mut Ui<'_>, plan: &Controls, v: &Value, a: Area, h: f32) {
     let liked = v["liked"] == true;
-    let comments = comment_link(v, false);
+    let comments = comment_link(&plan.post, v, false);
     let inactive = matches!(comments, Action::None);
     let mut left = 0.;
     let actions = [
         (
             "likeCount",
             if liked { "liked" } else { "like" },
-            "赞",
-            Action::Run("dynamic.like", json!({"dynamicId":v["id"],"like":!liked})),
+            plan.post.label.as_str(),
+            plan.like(v),
             true,
         ),
         (
             "commentCount",
             "comment",
-            if inactive { "0" } else { "评论" },
+            if inactive {
+                "0"
+            } else {
+                plan.post.comment.as_str()
+            },
             comments,
             !inactive,
         ),
@@ -1933,6 +2256,7 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
     let pad_x = if mobile { 16. } else { 20. };
     let pad_y = if mobile { 16. } else { 18. };
     let button = if touch(ui) { 44. } else { 34. };
+    let Some(plan) = controls(ui) else { return 0. };
     let mut any_expanded = false;
     for &(post, orig) in entries {
         let b = a.down(h);
@@ -1946,15 +2270,11 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
         if ui.visible_band(b.y, card_h) {
             // Standard 20 dp solid card on B1 warm-grey background per UI guidelines.
             b.fill(ui, card_h, 20., ui.p.surface);
-            let card_open = if post["kind"] == "av" && post["video"].is_object() {
-                clip(&post["video"]).action
-            } else {
-                dynamic_route(post)
-            };
+            let card_open = post_link(&plan.post, post, &plan.post.card, false);
             b.hit(ui, card_h, card_open);
             byline(ui, inside, post, false);
             Body::draw(ui, content, &body.parts);
-            footer(ui, post, content.down(fy), button);
+            footer(ui, &plan, post, content.down(fy), button);
         }
         h += card_h + CARD_GAP;
     }
@@ -1981,7 +2301,7 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
     h
 }
 
-fn up_strip(ui: &mut Ui<'_>, a: Area) -> f32 {
+fn up_strip(ui: &mut Ui<'_>, plan: &Controls, a: Area) -> f32 {
     let Some(state) = ui.following else { return 0. };
     let portal = &state.portal;
     let loading = state.loading && portal.is_null();
@@ -2004,17 +2324,18 @@ fn up_strip(ui: &mut Ui<'_>, a: Area) -> f32 {
         let p = ui.p;
         let mut left = 0.;
         let w = if mobile { 64. } else { 72. };
-        let all_action = go(
-            "space",
-            json!({"mid":account,"tab":"followings","standalone":true}),
-        );
+        let all_action = go(plan.user.0, patch(&plan.all.params, json!({"mid":account})));
         for (v, on) in std::iter::once((&Value::Null, false)).chain(creators) {
             let all = v.is_null();
-            let name = if all { "全部" } else { s(&v["name"]) };
+            let name = if all {
+                plan.all.label.as_str()
+            } else {
+                s(&v["name"])
+            };
             let action = if all {
                 all_action.clone()
             } else {
-                go("space", json!({"mid":v["mid"]}))
+                go(plan.user.0, json!({"mid":v["mid"]}))
             };
             let b = Area {
                 x: left,
@@ -2089,15 +2410,12 @@ fn up_strip(ui: &mut Ui<'_>, a: Area) -> f32 {
     rail_fades(ui, a, height, offset, total, "following.ups");
     height
 }
-const FEED_TABS: [(&str, &str, f32, f32); 3] = [
-    ("video", "视频", 64., 24.),
-    ("all", "全部动态", 88., 52.),
-    ("draw", "图文", 64., 24.),
-];
+const FEED_TABS: [(&str, f32, f32); 3] =
+    [("video", 64., 24.), ("all", 88., 52.), ("draw", 64., 24.)];
 
 pub(crate) fn indicator(kind: &str) -> [f32; 2] {
     let mut x = 4.;
-    for (key, _, step, width) in FEED_TABS {
+    for (key, step, width) in FEED_TABS {
         if kind == key {
             return [x, width];
         }
@@ -2107,10 +2425,7 @@ pub(crate) fn indicator(kind: &str) -> [f32; 2] {
 }
 
 pub fn following_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
-    if !signed_in(ui)
-        && (ui.auth["status"].is_string()
-            || buttons(page).any(|b| matches!(&b.action, Action::Go(r) if r.name == "login")))
-    {
+    if plan(ui).is_ok_and(|p| p.gated(page)) {
         return 0.;
     }
     let mobile = ui.w <= MOBILE;
@@ -2125,19 +2440,22 @@ pub fn following_header_height(ui: &Ui<'_>, page: &Page) -> f32 {
 }
 
 pub fn following_header(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
     let a = Area { x, y, w };
     let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
-    let h = up_strip(ui, a) + gap;
-    let extent = FEED_TABS.iter().map(|t| t.2).sum::<f32>();
+    let h = up_strip(ui, &plan, a) + gap;
+    let extent = FEED_TABS.iter().map(|t| t.1).sum::<f32>();
     let slots = crate::components::row(
         Rect::from_xywh(a.x, a.y + h, extent, 44.),
-        FEED_TABS.map(|t| Some(t.2)),
+        FEED_TABS.map(|t| Some(t.1)),
     );
-    for ((key, label, _, _), r) in FEED_TABS.into_iter().zip(slots) {
-        let active = fallback(s(&ui.route.params["feedType"]), "video") == key;
-        let item = crate::tabs::TabItem::new(r, active);
-        item.label(ui, label, 16., 6., 0.);
-        if active {
+    for (tab, r) in plan.feed_tabs.iter().zip(slots) {
+        let item = crate::tabs::TabItem::new(r, tab.active);
+        item.label(ui, &tab.label, 16., 6., 0.);
+        if tab.active {
+            let key = s(&tab.params["feedType"]);
             crate::tabs::underline(
                 ui,
                 a.x,
@@ -2147,7 +2465,7 @@ pub fn following_header(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
                 ui.following.map(|v| &v.transition),
             );
         } else {
-            let action = filter(ui.route, json!({"feedType":key}));
+            let action = filter(ui.route, tab.params.clone());
             item.hit(ui, || action);
         }
     }
@@ -2164,11 +2482,11 @@ pub fn following_content(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -
 }
 
 fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    if !signed_in(ui)
-        && (ui.auth["status"].is_string()
-            || buttons(page).any(|b| matches!(&b.action,Action::Go(r) if r.name=="login")))
-    {
-        return login_gate(ui, a, false);
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    if plan.gated(page) {
+        return login_gate(ui, &plan, a, false);
     }
     let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
     let mut h = following_header(ui, a.x, a.y, a.w) + gap;
@@ -2177,6 +2495,9 @@ fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
 }
 
 fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
     let mut h = 0.;
     h += error_blocks(ui, page, a.down(h));
     if !page.extra["dynamics"].is_array()
@@ -2186,16 +2507,14 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
             .any(|b| matches!(b,Block::Row{title,..} if title=="关注动态加载失败"))
     {
         if let Some(b) =
-            buttons(page).find(|b| matches!(&b.action,Action::Go(r) if r.name=="login"))
+            buttons(page).find(|b| matches!(&b.action,Action::Go(r) if r.name==plan.login.dest.0))
         {
             h += ui.buttons(std::slice::from_ref(b), a.x, a.y + h, a.w);
         }
         return h;
     }
     let entries = posts(page, "dynamics");
-    if fallback(s(&ui.route.params["feedType"]), "video") != "video"
-        && (page.extra["dynamics"].is_array() || cards(page).next().is_none())
-    {
+    if plan.stream && (page.extra["dynamics"].is_array() || cards(page).next().is_none()) {
         return h + stream(ui, page, a.down(h), &entries, "关注动态暂时为空");
     }
     let clips: Vec<_> = if page.extra["dynamics"].is_array() {
@@ -2252,33 +2571,6 @@ fn row_actions(page: &Page) -> &[Button] {
         })
         .unwrap_or_default()
 }
-fn group_link(buttons: &[Button], v: &Value) -> Action {
-    buttons
-        .iter()
-        .find(|b| b.label == "设置分组")
-        .map(|b| b.action.clone())
-        .unwrap_or_else(|| go("groups", json!({"mid":n(&v["mid"]),"name":v["name"]})))
-}
-fn follow_action(ui: &Ui<'_>, buttons: &[Button], mid: &Value, following: bool) -> Action {
-    if !signed_in(ui) {
-        return login();
-    }
-    if let Some(b) = buttons
-        .iter()
-        .find(|b| matches!(b.label.as_str(), "关注" | "已关注"))
-    {
-        return b.action.clone();
-    }
-    let run = Action::Run(
-        "video.interact",
-        json!({"targetMid":mid,"action":if following {"unfollow"} else {"follow"}}),
-    );
-    if following {
-        Action::Confirm("确定取消关注这位 UP 主？".into(), Box::new(run))
-    } else {
-        run
-    }
-}
 fn icon_button(
     ui: &mut Ui<'_>,
     b: Area,
@@ -2313,15 +2605,16 @@ fn icon_button(
         .center(ui, label, h, font, primary, color);
     b.hit(ui, h, action);
 }
-fn follow_button(ui: &mut Ui<'_>, a: Area, h: f32, active: bool, action: Action) {
+fn bound_button(ui: &mut Ui<'_>, a: Area, h: f32, button: Bound<'_>) {
+    let style = button.style;
     icon_button(
         ui,
         a,
         h,
-        if active { "已关注" } else { "关注" },
-        if active { "user-check" } else { "user-plus" },
-        !active,
-        action,
+        &style.label,
+        &style.icon,
+        !style.active,
+        button.action,
     );
 }
 fn toggle(ui: &mut Ui<'_>, a: Area, key: &str, expanded: bool) {
@@ -2348,7 +2641,7 @@ fn toggle(ui: &mut Ui<'_>, a: Area, key: &str, expanded: bool) {
         local(json!({(key):!expanded})),
     );
 }
-fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
+fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) -> f32 {
     let narrow = ui.w <= 680.;
     let small = ui.w <= MOBILE;
     let coarse = touch(ui);
@@ -2389,13 +2682,18 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
         return h;
     }
     let actions = row_actions(page);
-    let active = v["following"] == true;
-    let group = signed_in(ui) && active;
-    let own = is_self(ui);
+    let mut button = plan.bind(ui, &plan.profile, v);
+    // A reused profile must still belong to this route.
+    if n(&v["mid"]) != n(&ui.route.params["mid"]) {
+        button = None;
+    }
+    let active = button.as_ref().is_some_and(|b| b.style.active);
+    let group = button.as_mut().and_then(|b| b.group.take());
+    let own = button.is_none();
     let unblock = actions.iter().find(|b| b.label == "取消屏蔽");
     let side = if small { 52. } else { 64. };
     let follow_w = if active { 102.375 } else { 88.375 };
-    let group_w = if group { 76.4 + 8. } else { 0. };
+    let group_w = if group.is_some() { 76.4 + 8. } else { 0. };
     let actions_w = if own {
         0.
     } else if narrow {
@@ -2447,11 +2745,8 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     };
     let mut stats = Vec::new();
     let (mut left, mut top) = (0., stat_y);
-    for (label, key, tab) in [
-        ("粉丝", "fans", "followers"),
-        ("关注", "followingCount", "followings"),
-        ("获赞", "likeNum", ""),
-    ] {
+    for stat in &plan.stats {
+        let (label, key, tab) = (stat.label.as_str(), stat.key.as_str(), stat.tab.as_str());
         let val = count(&v[key], false);
         let lw = inline_width(ui, label, 12.8, false);
         let vx = lw
@@ -2519,31 +2814,29 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
             let hit_w = if coarse { b.w.max(44.) } else { b.w + 11.2 };
             let hit_h = if coarse { 44. } else { stat_h + 4. };
             b.at((b.w - hit_w) * 0.5, (stat_h - hit_h) * 0.5, hit_w)
-                .hit(ui, hit_h, go("space", json!({"mid":v["mid"],"tab":tab})));
+                .hit(
+                    ui,
+                    hit_h,
+                    go(plan.user.0, json!({"mid":v["mid"],"tab":tab})),
+                );
         }
     }
-    if !own {
+    if let Some(button) = button {
         let row = b.at(
             b.w - actions_w,
             if narrow { info_h + gap } else { 0. },
             actions_w,
         );
-        follow_button(
-            ui,
-            row.at(0., 0., row.w - group_w),
-            actions_h,
-            active,
-            follow_action(ui, actions, &v["mid"], active),
-        );
-        if group {
+        bound_button(ui, row.at(0., 0., row.w - group_w), actions_h, button);
+        if let Some((label, action)) = group {
             icon_button(
                 ui,
                 row.at(row.w - 76.4, 0., 76.4),
                 actions_h,
-                "分组",
+                label,
                 "groups",
                 false,
-                group_link(actions, v),
+                action,
             );
         }
     }
@@ -2574,14 +2867,14 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     }
     h
 }
-fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, tab: &str) -> f32 {
+fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &Controls) -> f32 {
     let mut h = 0.;
     let data = if page.extra["profile"].is_object() {
         &page.extra["profile"]
     } else {
         &ui.route.params["_profile"]
     };
-    let ph = profile(ui, page, a.down(h), data);
+    let ph = profile(ui, plan, page, a.down(h), data);
     if ph > 0. {
         h += ph + 20.;
     }
@@ -2591,25 +2884,16 @@ fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, tab: &str) -> f32 {
             h += ui.block(block, a.x, a.y + h, a.w);
         }
     }
-    let opts = [
-        ("videos", "投稿"),
-        ("collections", "合集"),
-        ("favorites", "收藏"),
-        ("dynamics", "动态"),
-        ("coins", "投币"),
-        ("likes", "点赞"),
-    ];
-    let items: Vec<_> = opts
+    let items: Vec<_> = plan
+        .space_tabs
         .iter()
-        .map(|&(k, t)| {
+        .map(|tab| {
+            let params = patch(&tab.params, json!({"mid":ui.route.params["mid"]}));
             Button::new(
-                t,
-                Action::Replace(Route::new(
-                    "space",
-                    json!({"mid":ui.route.params["mid"],"tab":k}),
-                )),
+                tab.label.as_str(),
+                Action::Replace(Route::new(plan.user.0, params)),
             )
-            .active(tab == k)
+            .active(tab.active)
         })
         .collect();
     let tab_h = if touch(ui) { 44. } else { 36. };
@@ -2823,25 +3107,25 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
     h + 16.
 }
 fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let tab = fallback(s(&ui.route.params["tab"]), "videos");
-    if matches!(tab, "followings" | "followers") {
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    let tab = plan.space_tab.as_str();
+    if plan.relation_page {
         return relations(ui, page, a);
     }
-    let mut h = space_head(ui, page, a, tab);
+    let mut h = space_head(ui, page, a, &plan);
     crate::tabs::route_body(ui, "space.tabs", |ui| {
-        if tab == "videos" {
+        if !plan.orders.is_empty() {
             let mobile = ui.w <= MOBILE;
-            let selected = fallback(s(&ui.route.params["order"]), "pubdate");
-            let orders: Vec<_> = [
-                ("pubdate", "最新发布"),
-                ("click", "最多播放"),
-                ("stow", "最多收藏"),
-            ]
-            .into_iter()
-            .map(|(val, label)| {
-                Button::new(label, filter(ui.route, json!({"order":val}))).active(selected == val)
-            })
-            .collect();
+            let orders: Vec<_> = plan
+                .orders
+                .iter()
+                .map(|tab| {
+                    Button::new(tab.label.as_str(), filter(ui.route, tab.params.clone()))
+                        .active(tab.active)
+                })
+                .collect();
             let th = if touch(ui) { 44. } else { 36. };
             pill_strip_buttons(
                 ui,
@@ -2873,10 +3157,10 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             |b| matches!(b,Block::Row{title,action:Action::Refresh,..} if title!="个人资料加载失败"),
         ) {
             h += ui.block(b, a.x, a.y + h, a.w);
-            if !signed_in(ui) {
+            if plan.space_login {
                 a.down(h)
                     .limit(76.)
-                    .action(ui, "去登录", 44., true, login());
+                    .action(ui, &plan.login.label, 44., true, plan.login());
                 h += 56.;
             }
             return;
@@ -2963,32 +3247,30 @@ fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
 }
 
 fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let tab = s(&ui.route.params["tab"]);
-    let following = tab == "followings";
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    let tab = plan.space_tab.as_str();
+    let following = plan.relation_search;
     let profile = &page.extra["profile"];
     let p = ui.p;
     let coarse = touch(ui);
-    let label_with = |label: &str, counter: &str| {
-        if profile[counter].is_null() {
-            label.to_owned()
+    let labels = plan.relation_tabs.each_ref().map(|t| {
+        let counter = &profile[t.counter.as_deref().unwrap_or_default()];
+        if counter.is_null() {
+            t.label.clone()
         } else {
-            format!("{label} {}", count(&profile[counter], false))
+            format!("{} {}", t.label, count(counter, false))
         }
-    };
-    let followings_label = label_with("关注", "followingCount");
-    let followers_label = label_with("粉丝", "fans");
-    let seg_entries = [
-        crate::tabs::Entry::new(
-            &followings_label,
-            tab == "followings",
-            filter(ui.route, json!({"tab":"followings","keyword":null})),
-        ),
-        crate::tabs::Entry::new(
-            &followers_label,
-            tab == "followers",
-            filter(ui.route, json!({"tab":"followers","keyword":null})),
-        ),
-    ];
+    });
+    let seg_entries: Vec<_> = plan
+        .relation_tabs
+        .iter()
+        .zip(&labels)
+        .map(|(t, label)| {
+            crate::tabs::Entry::new(label, t.active, filter(ui.route, t.params.clone()))
+        })
+        .collect();
     let seg_h = if coarse { 44. } else { 38. };
     let mut h = crate::tabs::segmented(
         ui,
@@ -3003,16 +3285,10 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     if following {
         h += 10.;
         h += search_field(ui, a.down(h), true);
-        let manage = buttons(page)
-            .find(|b| b.label == "管理分组")
-            .map(|b| b.action.clone());
-        // Always reserve the "管理分组" toolbar for the owner even while loading
-        // so the list below never jumps vertically on load.
-        if manage.is_some() || is_self(ui) {
+        if let Some(label) = plan.manage.as_deref() {
             let size = 44.;
             h += 10.;
-            let action = manage.unwrap_or_else(|| Action::Go(Route::root("groups")));
-            let label = "管理分组";
+            let action = Action::Go(Route::root(plan.group.0));
             let bw = (inline_width(ui, label, 13., false) + 14.4 + 28.).max(96.);
             let b = a.at(a.w - bw, h, bw);
             crate::components::pill(
@@ -3069,7 +3345,7 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 h += empty(ui, a.down(h), &msg);
                 return;
             }
-            let own_followings = following && is_self(ui);
+            let own_followings = plan.manage.is_some();
             let btn_w = if tiny { 64. } else { 72. };
             let actions_w = btn_w + if own_followings { gs + 6. } else { 0. };
             for i in 0..5 {
@@ -3095,30 +3371,11 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             }
             return;
         }
-        let rows: HashMap<_, _> = page
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Row {
-                    action: Action::Go(route),
-                    buttons,
-                    ..
-                } if route.name == "space" => Some((n(&route.params["mid"]), buttons.as_slice())),
-                _ => None,
-            })
-            .collect();
         for (i, u) in users.iter().enumerate() {
-            let mid = n(&u["mid"]);
-            let active = u["following"] == true || u["isFollowing"] == true;
-            let label = if !active {
-                "关注"
-            } else if u["mutual"] == true {
-                "互相关注"
-            } else {
-                "已关注"
-            };
-            let show = mid != n(&ui.auth["user"]["id"]);
-            let group = show && active && following && is_self(ui);
+            let button = plan.bind(ui, &plan.relations, u);
+            let show = button.is_some();
+            let label = button.as_ref().map_or("", |b| b.style.label.as_str());
+            let group = button.as_ref().is_some_and(|b| b.group.is_some());
             let bw = (inline_width(ui, label, 12., true) + if tiny { 19.6 } else { 26. })
                 .max(if coarse { 52. } else { 0. });
             let group_slot = if group { gs + 4.8 } else { 0. };
@@ -3142,9 +3399,9 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             );
             copy.line(ui, s(&u["name"]), 18.9, 14., true, p.ink);
             copy.down(21.14).line(ui, sign, 16.2, 12., false, p.muted);
-            identity.hit(ui, row_h, user(&u["mid"]));
-            if show {
-                let buttons = rows.get(&mid).copied().unwrap_or_default();
+            identity.hit(ui, row_h, plan.user(&u["mid"]));
+            if let Some(button) = button {
+                let active = button.style.active;
                 let right = b.at(b.w - bw - group_slot, (row_h - bh) / 2., bw);
                 right.fill(ui, bh, bh / 2., if active { p.soft } else { p.cta });
                 if active {
@@ -3158,8 +3415,8 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                     true,
                     if active { p.secondary } else { p.on_cta },
                 );
-                right.hit(ui, bh, follow_action(ui, buttons, &u["mid"], active));
-                if group {
+                right.hit(ui, bh, button.action);
+                if let Some((_, action)) = button.group {
                     let btn = b.at(b.w - gs, (row_h - gs) / 2., gs);
                     btn.fill(ui, gs, gs * 0.5, p.soft);
                     btn.edge(ui, gs, gs * 0.5, p.line);
@@ -3171,7 +3428,7 @@ fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                         14.4,
                         p.secondary,
                     );
-                    btn.hit(ui, gs, group_link(buttons, u));
+                    btn.hit(ui, gs, action);
                 }
             }
             h += py * 2. + row_h + 1.;
@@ -3214,7 +3471,10 @@ fn queue_item(card: &Card) -> Option<Value> {
     )
 }
 fn collection(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let mut h = space_head(ui, page, a, "collections");
+    let Some(plan) = controls(ui) else {
+        return 0.;
+    };
+    let mut h = space_head(ui, page, a, &plan);
     let small = ui.w <= MOBILE;
     let p = ui.p;
     let back = a.at(0., h, 122.32);
@@ -3517,30 +3777,19 @@ fn room_card(ui: &mut Ui<'_>, v: &Value, a: Area) -> f32 {
     }
     let height = ch.max(row.y - a.y + 16.2);
     a.hit(ui, height, go("live", json!({"roomId":v["roomId"]})));
-    anchor.at(0., 0., aw).hit(ui, size * 1.35, user(&v["uid"]));
+    anchor
+        .at(0., 0., aw)
+        .hit(ui, size * 1.35, user_link(ui, &v["uid"]));
     height
 }
 fn live(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let followed = ui.route.params["tab"] == "followed";
-    let tab_entries = [
-        crate::tabs::Entry::new(
-            "关注主播",
-            followed,
-            filter(
-                ui.route,
-                json!({"tab":"followed","parentAreaId":null,"areaId":null}),
-            ),
-        ),
-        crate::tabs::Entry::new(
-            "热门直播",
-            !followed,
-            filter(ui.route, json!({"tab":"popular"})),
-        ),
-    ];
+    let Some(plan) = controls(ui) else { return 0. };
+    let followed = plan.followed;
+    let tab_entries = plan.live_tabs.each_ref().map(|t| t.entry(ui.route));
     let mut h = crate::tabs::text_tabs(ui, "live.tabs", a.x, a.y, a.w, &tab_entries, 15.) + 12.;
     crate::tabs::route_body(ui, "live.tabs", |ui| {
-        if followed && !signed_in(ui) {
-            h += login_gate(ui, a.down(h), true);
+        if plan.live_gate {
+            h += login_gate(ui, &plan, a.down(h), true);
             return;
         }
         if !followed {
@@ -3590,7 +3839,7 @@ fn live(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h
 }
 
-fn live_info(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
+fn live_info(ui: &mut Ui<'_>, _page: &Page, a: Area, v: &Value) -> f32 {
     let p = ui.p;
     let narrow = ui.w <= 420.;
     let follow = v["following"] == true;
@@ -3619,23 +3868,22 @@ fn live_info(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     a.panel(ui, head_h, 12.);
     let avatar = b.at(0., (row_h - 40.) / 2., 40.);
     avatar.avatar(ui, first(v, &["avatarUrl", "avatarResourceId"]), "", 14.);
-    avatar.hit(ui, 40., user(&v["uid"]));
+    avatar.hit(ui, 40., user_link(ui, &v["uid"]));
     text.line(ui, s(&v["title"]), 22.08, 16., true, p.ink);
     meta.draw(ui, text.down(25.28));
     let aw = inline_width(ui, s(&v["uname"]), 13., false).min(text.w);
-    text.at(0., 25.28, aw).hit(ui, 19.5, user(&v["uid"]));
+    text.at(0., 25.28, aw)
+        .hit(ui, 19.5, user_link(ui, &v["uid"]));
     let btn = if narrow {
         b.down(row_h + 10.)
     } else {
         b.at(b.w - fw, (row_h - fh) / 2., fw)
     };
-    follow_button(
-        ui,
-        btn,
-        fh,
-        follow,
-        follow_action(ui, row_actions(page), &v["uid"], follow),
-    );
+    if let Some(plan) = controls(ui)
+        && let Some(binding) = plan.bind(ui, &plan.room, v)
+    {
+        bound_button(ui, btn, fh, binding);
+    }
     let desc = s(&v["description"]);
     if desc.is_empty() {
         crate::components::disclosure(ui, "live.desc", false, |_| {});
@@ -3763,7 +4011,8 @@ impl<'a> ChatLine<'a> {
 
 fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     let p = ui.p;
-    let signed = signed_in(ui);
+    let Some(plan) = controls(ui) else { return 0. };
+    let signed = plan.chat_enabled;
     let coarse = touch(ui);
     let mobile = ui.w <= crate::chrome::NARROW;
     let bottom = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
@@ -3961,11 +4210,11 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
         }
     } else {
         form.at(15., 0., form.w - 98.)
-            .line(ui, "登录后参与直播聊天", form_h, 13., false, p.muted);
+            .line(ui, &plan.chat_hint, form_h, 13., false, p.muted);
         let link = form.at(form.w - 72., 5., 67.);
         link.fill(ui, bh, bh / 2., p.cta);
         link.center(ui, "去登录", bh, 13., true, p.on_cta);
-        link.hit(ui, bh, login());
+        link.hit(ui, bh, plan.login());
     }
     height
 }
@@ -4079,7 +4328,7 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         link.fill(ui, 38., 19., Color::WHITE.with_a(20));
         link.edge(ui, 38., 19., Color::WHITE.with_a(41));
         link.center(ui, "前往主播空间", 38., 13., false, white);
-        link.hit(ui, 38., user(&v["uid"]));
+        link.hit(ui, 38., user_link(ui, &v["uid"]));
     }
     // Avoid duplicating the back button once controls::Stage::header owns the live stage chrome.
     if !has_stage {
@@ -4182,10 +4431,10 @@ fn dynamic_author_bar(ui: &mut Ui<'_>, a: Area, info: &Value) -> f32 {
     let p = ui.p;
     let name = s(&info["authorName"]);
     let time = s(&info["pubTimeLabel"]);
-    let author_mid = n(&info["authorMid"]);
-    let self_mid = n(&ui.auth["user"]["id"]);
-    let can_follow = author_mid > 0 && (self_mid == 0 || self_mid != author_mid) && info["following"].is_boolean();
-    let following = info["following"] == true;
+    let Some(plan) = controls(ui) else { return 0. };
+    let control = plan.bind(ui, &plan.author, info);
+    let can_follow = control.is_some();
+    let following = control.as_ref().is_some_and(|b| b.style.active);
     let follow_h = 34.;
     let follow_w = if can_follow {
         if following { 82. } else { 72. }
@@ -4207,24 +4456,9 @@ fn dynamic_author_bar(ui: &mut Ui<'_>, a: Area, info: &Value) -> f32 {
         tx.line(ui, name, 40., 14.5, true, p.ink);
     }
     a.at(0., 0., (av + gap + text_w).min(a.w))
-        .hit(ui, 44., user(&info["authorMid"]));
-    if can_follow {
-        let btn_action = if !signed_in(ui) {
-            login()
-        } else {
-            let run = Action::Run(
-                "video.interact",
-                json!({
-                    "targetMid": author_mid,
-                    "action": if following { "unfollow" } else { "follow" }
-                }),
-            );
-            if following {
-                Action::Confirm("确定取消关注这位 UP 主？".into(), Box::new(run))
-            } else {
-                run
-            }
-        };
+        .hit(ui, 44., plan.user(&info["authorMid"]));
+    if let Some(btn) = control {
+        let btn_action = btn.action;
         let fb = a.at(a.w - follow_w, (40. - follow_h) * 0.5, follow_w);
         crate::components::pill(
             ui,
@@ -4234,7 +4468,7 @@ fn dynamic_author_bar(ui: &mut Ui<'_>, a: Area, info: &Value) -> f32 {
         );
         fb.center(
             ui,
-            if following { "已关注" } else { "关注" },
+            &btn.style.label,
             follow_h,
             13.,
             true,
@@ -4249,7 +4483,6 @@ fn dynamic_actions_bar(ui: &mut Ui<'_>, a: Area, info: &Value, comment_total: u6
     let p = ui.p;
     let h = if touch(ui) { 44. } else { 36. };
     let liked = info["liked"] == true;
-    let dyn_id = s(&info["id"]);
     let like_label = if n(&info["likeCount"]) > 0 {
         count(&info["likeCount"], false)
     } else {
@@ -4265,13 +4498,8 @@ fn dynamic_actions_bar(ui: &mut Ui<'_>, a: Area, info: &Value, comment_total: u6
     } else {
         "0".into()
     };
-    let like_action = if dyn_id.is_empty() {
-        Action::None
-    } else if !signed_in(ui) {
-        login()
-    } else {
-        Action::Run("dynamic.like", json!({"dynamicId": dyn_id, "like": !liked}))
-    };
+    let Some(plan) = controls(ui) else { return 0. };
+    let like_action = plan.like(info);
     let mut left = 0.;
     for (icon, label, active, interactive, action) in [
         (
@@ -4281,7 +4509,13 @@ fn dynamic_actions_bar(ui: &mut Ui<'_>, a: Area, info: &Value, comment_total: u6
             like_action != Action::None,
             like_action,
         ),
-        ("comment", comment_label.as_str(), false, false, Action::None),
+        (
+            "comment",
+            comment_label.as_str(),
+            false,
+            false,
+            Action::None,
+        ),
         // Repost/forward is display-only per spec.
         ("repost", forward_label.as_str(), false, false, Action::None),
     ] {
@@ -4299,8 +4533,14 @@ fn dynamic_actions_bar(ui: &mut Ui<'_>, a: Area, info: &Value, comment_total: u6
             p.muted
         };
         glyph(ui, icon, b.x + 8., b.y + (h - iw) * 0.5, iw, color);
-        b.at(8. + iw + 6., 0., (w - iw - 14.).max(0.))
-            .line(ui, label, h, 13., active, if active { p.ink } else { color });
+        b.at(8. + iw + 6., 0., (w - iw - 14.).max(0.)).line(
+            ui,
+            label,
+            h,
+            13.,
+            active,
+            if active { p.ink } else { color },
+        );
         if interactive {
             b.hit(ui, h, action);
         }
@@ -4375,7 +4615,8 @@ fn article(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 let quote = CopyBlock::new(ui, text, b.w, 14., 1.65, 400, p.secondary, None);
                 let height = quote.height + 20.;
                 a.down(h).fill(ui, height, 10., p.soft);
-                a.at(0., h + 6., 3.).fill(ui, (height - 12.).max(8.), 1.5, p.strong);
+                a.at(0., h + 6., 3.)
+                    .fill(ui, (height - 12.).max(8.), 1.5, p.strong);
                 quote.draw(ui, b);
                 h += height + 12.;
             }
@@ -4497,19 +4738,27 @@ fn article(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h
 }
 
-fn dynamic_more_menu(info: &Value) -> Action {
+fn dynamic_more_menu(ui: &Ui<'_>, info: &Value) -> Action {
+    let Ok(plan) = plan(ui) else {
+        return Action::None;
+    };
     let mut items = Vec::new();
     let id = s(&info["id"]);
-    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-        items.push(copy_link(
-            "复制动态链接",
-            &format!("https://t.bilibili.com/{id}"),
-        ));
+    for command in &plan.post.menu {
+        match command {
+            PostCommand::Copy if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => items
+                .push(copy_link(
+                    &plan.post.copy,
+                    &format!("https://t.bilibili.com/{id}"),
+                )),
+            PostCommand::Author if n(&info["authorMid"]) > 0 => items.push(Button::new(
+                &plan.post.author,
+                plan.user(&info["authorMid"]),
+            )),
+            PostCommand::Refresh => items.push(Button::new(&plan.post.refresh, Action::Refresh)),
+            _ => {}
+        }
     }
-    if n(&info["authorMid"]) > 0 {
-        items.push(Button::new("前往 UP 主空间", user(&info["authorMid"])));
-    }
-    items.push(Button::new("刷新", Action::Refresh));
     Action::Menu(items)
 }
 
@@ -4609,7 +4858,7 @@ pub fn render_full_page(
     } else {
         "动态详情"
     };
-    let more = Some(dynamic_more_menu(&info));
+    let more = Some(dynamic_more_menu(ui, &info));
 
     if wide {
         let rail = crate::chrome::rail_width(ui.w);
@@ -4731,8 +4980,7 @@ pub fn render_full_page(
             ui.scene.error = Some(e.into());
         }
         ui.rect(0., sheet_y, w, 0.75, 0., p.line);
-        let comments_h =
-            crate::watch::render_discussion_inline(ui, page, 0., sheet_y + 1., w, pad);
+        let comments_h = crate::watch::render_discussion_inline(ui, page, 0., sheet_y + 1., w, pad);
         (sheet_y + 1. + comments_h).max(scroll_h)
     });
     if compose {
@@ -4949,30 +5197,37 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) 
         0.
     };
     let body_height = (height - safe - (inner.y - sheet.y) - head).max(0.);
-    ui.scroll("space.relations", inner.x, inner.y + head, inner.w, body_height, |ui| {
-        let b = Area {
-            x: px,
-            y: 0.,
-            w: (inner.w - 2. * px).max(1.),
-        };
-        if let Some(h) = initial_error(ui, page, b) {
-            return h;
-        }
-        let mut h = relations(ui, page, b);
-        if page.next.is_some() {
-            if ui.appending {
-                b.down(h + 10.)
-                    .center(ui, "加载更多…", 32., 12., false, p.muted);
-                h += 46.;
-            } else {
-                let more = b.limit(120.).down(h + 12.);
-                more.center(ui, "加载更多", 40., 14., false, p.secondary);
-                more.hit(ui, 40., Action::Run("ui.append", Value::Null));
-                h += 52.;
+    ui.scroll(
+        "space.relations",
+        inner.x,
+        inner.y + head,
+        inner.w,
+        body_height,
+        |ui| {
+            let b = Area {
+                x: px,
+                y: 0.,
+                w: (inner.w - 2. * px).max(1.),
+            };
+            if let Some(h) = initial_error(ui, page, b) {
+                return h;
             }
-        }
-        h + px
-    });
+            let mut h = relations(ui, page, b);
+            if page.next.is_some() {
+                if ui.appending {
+                    b.down(h + 10.)
+                        .center(ui, "加载更多…", 32., 12., false, p.muted);
+                    h += 46.;
+                } else {
+                    let more = b.limit(120.).down(h + 12.);
+                    more.center(ui, "加载更多", 40., 14., false, p.secondary);
+                    more.hit(ui, 40., Action::Run("ui.append", Value::Null));
+                    h += 52.;
+                }
+            }
+            h + px
+        },
+    );
     viewport
 }
 
@@ -4993,6 +5248,7 @@ fn groups_create_action() -> Action {
 }
 
 fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else { return 0. };
     let p = ui.p;
     let coarse = touch(ui);
     let a = a.limit(760.);
@@ -5193,7 +5449,8 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             }
             let row = card.inset(16., top);
             let active = u["following"] == true || u["isFollowing"] == true;
-            let follow_label = if active { "已关注" } else { "关注" };
+            let control = plan.bind(ui, &plan.members, u);
+            let follow_label = control.as_ref().map_or("", |b| b.style.label.as_str());
             let follow_w = (inline_width(ui, follow_label, 12., true) + 22.).max(if coarse {
                 56.
             } else {
@@ -5223,7 +5480,7 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
             if !sign.is_empty() {
                 copy.down(21.).line(ui, sign, 17., 12., false, p.muted);
             }
-            identity.hit(ui, row_h, user(&u["mid"]));
+            identity.hit(ui, row_h, plan.user(&u["mid"]));
             let follow_box = row.at(row.w - actions_w, (row_h - row_bh) * 0.5, follow_w);
             crate::components::pill(
                 ui,
@@ -5239,7 +5496,9 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 true,
                 if active { p.secondary } else { p.on_cta },
             );
-            follow_box.hit(ui, row_bh, follow_action(ui, &[], &u["mid"], active));
+            if let Some(button) = &control {
+                follow_box.hit(ui, row_bh, button.action.clone());
+            }
             let assign_box = row.at(row.w - assign_w, (row_h - row_bh) * 0.5, assign_w);
             crate::components::pill(
                 ui,
@@ -5247,8 +5506,10 @@ fn groups_page(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 p.soft,
                 Some(p.line),
             );
-            assign_box.center(ui, "设置分组", row_bh, 12., false, p.ink);
-            assign_box.hit(ui, row_bh, group_link(&[], u));
+            if let Some((title, action)) = control.and_then(|button| button.group) {
+                assign_box.center(ui, title, row_bh, 12., false, p.ink);
+                assign_box.hit(ui, row_bh, action);
+            }
         }
         h += card_h + 16.;
         if page.next.is_some() {
@@ -5660,7 +5921,9 @@ mod tests {
             extra: json!({"article":{"title":"正文"}}),
             ..Default::default()
         };
-        let action = comment_link(&article_info(&page, &route), true);
+        let plan = crate::script::Script::new().unwrap().program()
+            .social_controls::<Controls>(&json!({"tab":"","mode":"","order":"","signedIn":true,"pending":false,"authKnown":true,"owner":false,"collection":false})).unwrap();
+        let action = comment_link(&plan.post, &article_info(&page, &route), true);
         assert_eq!(
             action,
             go(
@@ -5669,7 +5932,7 @@ mod tests {
             )
         );
         let video = json!({"kind":"av","commentType":1,"video":{"bvid":"BV1a","authorId":"398"}});
-        let action = comment_link(&video, false);
+        let action = comment_link(&plan.post, &video, false);
         assert_eq!(
             action,
             go(

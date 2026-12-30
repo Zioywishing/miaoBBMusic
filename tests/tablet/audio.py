@@ -14,7 +14,7 @@ def sample(name, delay):
     return item(state, VOCALS)
 
 
-def vocals():
+def vocals(drag=False):
     separation()
     try:
         tap("extension.set", i=1)
@@ -24,9 +24,15 @@ def vocals():
         tap("extension.set", i=2)
         c = sample("vocals-only", 2.6)
         assert c["values"][2] == 1 and c["changedFrames"] > b["changedFrames"] + 15000
-        tap("player.scrub", delay=.6)
+        if drag:
+            _, _, x, y, w, _ = hits(read(), "player.scrub")[0]
+            send("swipe", x - w // 5, y, x, y, 320, delay=.6, label="player.scrub")
+        else:
+            tap("player.scrub", delay=.6)
         fresh = sample("seek-reset", .15)
         assert fresh["processedFrames"] < c["processedFrames"]
+        # A drag starting near 30% must reach the release coordinate (50%).
+        check("seek-at-midpoint", pred=lambda s: abs(s["position"] - 36000) < 2500)
         check("seek-remixed", frame=True, paused=False, timeout=20, shot=True,
               pred=lambda s: s["position"] >= 35000 and (item(s, VOCALS)["changedFrames"] or 0) > 30000)
         # Exercise over four non-overlapping windows and eviction from the ring.
@@ -39,7 +45,7 @@ def vocals():
     finally:
         if hits(read(), "extension.disable", {"id": VOCALS}):
             disable(VOCALS)
-    record("pass-group", name="vocals")
+    record("pass-group", name="vocals-drag" if drag else "vocals")
 
 
 def prism():
@@ -81,4 +87,4 @@ def prism():
 if __name__ == "__main__":
     import sys
     for name in sys.argv[1:]:
-        {"vocals": vocals, "prism": prism}[name]()
+        {"vocals": vocals, "vocals-drag": lambda: vocals(True), "prism": prism}[name]()

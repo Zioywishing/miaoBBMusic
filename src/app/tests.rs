@@ -4763,3 +4763,49 @@ fn stale_bindings_are_invalid_after_content_replacement_and_remount(){
     b.settled();
     assert!(b.app.scene.bound(&hit).is_none());
 }
+
+#[test]
+fn timeline_capture_survives_a_preview_frame_but_expires_on_track_change() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    b.app.player.status.duration_ms = 72_000;
+    b.app.scene.actions.insert(node, run("player.scrub"));
+    b.app.pointer_down(&mut b.engine, 36., 80.);
+    let initial = b.app.media.scrub.unwrap();
+    b.app.invalidate();
+    b.draw();
+    assert!(!b.app.scene.actions.contains_key(&node));
+    b.app.pointer_move(&mut b.engine, 69., 80.);
+    assert!(b.app.media.scrub.unwrap() > initial);
+    b.app.media.controller_epoch += 1;
+    b.app.pointer_up(&mut b.engine, 69., 80.);
+    assert_eq!(b.app.media.scrub, None);
+    assert!(!b.app.pointer_active());
+}
+
+#[test]
+fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    let open = Action::Go(Route::root("settings"));
+    b.app.scene.actions.insert(node, open.clone());
+    b.app.pointer_down(&mut b.engine, 36., 80.);
+    b.app.scene.actions.insert(node, Action::Go(Route::root("search")));
+    b.app.pointer_up(&mut b.engine, 36., 80.);
+    assert_eq!(b.app.screen.route.name, "home");
+    b.app.scene.actions.insert(node, open.clone());
+    b.app.pointer_down(&mut b.engine, 36., 80.);
+    b.app.invalidate();
+    b.draw();
+    let new = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    assert_ne!(new, node);
+    b.app.scene.actions.insert(new, open);
+    b.app.pointer_up(&mut b.engine, 36., 80.);
+    assert_eq!(b.app.screen.route.name, "settings");
+}

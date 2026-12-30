@@ -44,7 +44,7 @@ export PYTHONPATH=$here
 if (( $# == 0 )); then set -- accept gestures modes lifecycle; fi
 for group in "$@"; do
     case "$group" in
-      accept|gestures|modes|lifecycle|prism|vocals|fallback|community|links|ime|search-ime|home-refresh|navigation|following|watch|gallery) ;;
+      accept|gestures|modes|lifecycle|prism|vocals|vocals-drag|fallback|community|links|ime|search-ime|home-refresh|navigation|following|watch|gallery) ;;
       *) echo "Unknown test: $group" >&2; exit 2 ;;
     esac
 done
@@ -83,9 +83,9 @@ run_group() (
     if [[ $name != fallback ]]; then
         adb shell -T "run-as $pkg tee files/fixtures/fixture-cover.jpg >/dev/null" < "$out/fixture-cover.jpg"
     fi
-    if [[ -n ${LIM_TABLET_MBX_DIR:-} && ( $name == prism || $name == vocals ) ]]; then
+    if [[ -n ${LIM_TABLET_MBX_DIR:-} && ( $name == prism || $name == vocals* ) ]]; then
         local plugin=prism
-        [[ $name != vocals ]] || plugin=separation
+        [[ $name != vocals* ]] || plugin=separation
         local archive="$LIM_TABLET_MBX_DIR/$plugin.mbx"
         test -s "$archive"
         # Use only the debuggable import inbox. Do not consume any pre-existing request.
@@ -125,7 +125,7 @@ run_group() (
         modes) python3 -Bu "$here/extended.py" ;;
         lifecycle) python3 -Bu "$here/device.py" ;;
         fallback) python3 -Bu -c 'from extended import fallback; fallback()' ;;
-        prism|vocals) python3 -Bu "$here/audio.py" "$name" ;;
+        prism|vocals|vocals-drag) python3 -Bu "$here/audio.py" "$name" ;;
     esac
 )
 for group in "$@"; do

@@ -6,7 +6,7 @@ use lim_input::{
 use lim_input_router::{HitTestEntry, PointerEvent as Contact};
 use lim_ui_core::UiEngine;
 use skia_safe::Contains;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum Key {
     Back,
     Escape,
@@ -31,6 +31,7 @@ pub enum Key {
 }
 #[derive(Default)]
 pub(super) struct Editor {
+    pub ime_policy: Option<(ime::Field, lim_input::ImeConfig)>,
     pub document: lim_text_input::TextEditingController,
     pub active: bool,
     pub composing: bool,
@@ -136,7 +137,28 @@ impl EdgeZone {
     }
 }
 
+// A node id can expire between down and up during an ordinary frame.
+// Only a currently mounted binding in the original input scope may dispatch.
+#[derive(PartialEq, Eq)]
+struct InputScope {
+    page: u64,
+    media: u64,
+    menu: u64,
+    modal: Option<std::mem::Discriminant<Modal>>,
+}
+impl InputScope {
+    fn current(app: &App) -> Self {
+        Self {
+            page: app.generation,
+            media: app.media.controller_epoch,
+            menu: app.menu_id,
+            modal: app.modal.as_ref().map(std::mem::discriminant),
+        }
+    }
+}
 pub(super) struct Pointer {
+    scope: InputScope,
+    scrub: bool,
     start: (f32, f32),
     last: (f32, f32),
     gesture: gesture::Gesture,
@@ -678,16 +700,18 @@ impl App {
     fn slide(
         &mut self,
         engine: &mut UiEngine,
-        t: &Target,
-        mapping: &Option<(HitTestEntry, f32)>,
+        contact: &Pointer,
         x: f32,
         y: f32,
         commit: bool,
     ) -> bool {
-        if self.scene.view_generation != t.view_generation {
+        let Some(t) = &contact.target else {
             return false;
-        }
-        let scrub = matches!(self.scene.bound(t), Some(Action::Run("player.scrub", _)));
+        };
+        // The timeline owns this sequence. Drawing its preview replaces the
+        // LIM node itself. Keep the starting transform until release or cancel.
+        let scrub = contact.scrub;
+        let mapping = &contact.mapping;
         if t.slider.is_none() && !scrub {
             return false;
         }
@@ -992,9 +1016,6 @@ impl App {
         // touch inside a system gesture strip must prove it is not an edge swipe.
         let defer_slider = (self.coarse && vertical.is_some() && is_slider)
             || (edge.any() && (is_slider || is_scrub));
-        if !defer_slider && let Some(t) = &target {
-            self.slide(engine, t, &mapping, x, y, false);
-        }
         if self.modal.is_none()
             && crate::chrome::primary(&self.screen.route)
             && let Some(target) = &target
@@ -1009,7 +1030,9 @@ impl App {
             .filter(|_| !edge.any() && self.modal.is_none())
             .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
-        self.pointer = Some(Pointer {
+        let pointer = Pointer {
+            scope: InputScope::current(self),
+            scrub: is_scrub,
             start: (x, y),
             last: (x, y),
             at: now,
@@ -1044,11 +1067,23 @@ impl App {
             start_brightness: self.media.brightness,
             mutated_volume: false,
             mutated_brightness: false,
-        });
+        };
+        if !defer_slider {
+            self.slide(engine, &pointer, x, y, false);
+        }
+        self.pointer = Some(pointer);
         self.hover = target;
         self.dirty = true;
     }
     pub fn pointer_move(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.scope != InputScope::current(self))
+        {
+            self.pointer_cancel(engine);
+            return;
+        }
         self.mouse = (x, y);
         let Some(mut p) = self.pointer.take() else {
             let target = self.scene.hit(engine, x, y);
@@ -1138,10 +1173,7 @@ impl App {
             self.pointer = Some(p);
             return;
         }
-        if !p.defer_slider
-            && let Some(t) = &p.target
-            && self.slide(engine, t, &p.mapping, x, y, false)
-        {
+        if !p.defer_slider && self.slide(engine, &p, x, y, false) {
             p.last = (x, y);
             p.at = now;
             self.pointer = Some(p);
@@ -1183,11 +1215,8 @@ impl App {
                 return;
             }
         }
-        if p.defer_slider
-            && axis == Some(gesture::Axis::Horizontal)
-            && let Some(t) = &p.target
-        {
-            self.slide(engine, t, &p.mapping, x, y, false);
+        if p.defer_slider && axis == Some(gesture::Axis::Horizontal) && p.target.is_some() {
+            self.slide(engine, &p, x, y, false);
             p.last = (x, y);
             p.at = now;
             self.pointer = Some(p);
@@ -1273,6 +1302,14 @@ impl App {
         self.pointer = Some(p)
     }
     pub fn pointer_up(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.scope != InputScope::current(self))
+        {
+            self.pointer_cancel(engine);
+            return;
+        }
         let Some(mut p) = self.pointer.take() else {
             return;
         };
@@ -1354,9 +1391,8 @@ impl App {
             if matches!(
                 end,
                 gesture::End::Tap | gesture::End::Drag(gesture::Axis::Horizontal)
-            ) && let Some(t) = &p.target
-            {
-                self.slide(engine, t, &p.mapping, x, y, true);
+            ) {
+                self.slide(engine, &p, x, y, true);
             }
             return;
         }
@@ -1370,9 +1406,7 @@ impl App {
             }
             return;
         }
-        if let Some(t) = &p.target
-            && self.slide(engine, t, &p.mapping, x, y, true)
-        {
+        if self.slide(engine, &p, x, y, true) {
             return;
         }
         if end != gesture::End::Tap {
@@ -1382,11 +1416,9 @@ impl App {
             if !t.rect.contains(sk::Point::new(x, y)) {
                 return;
             }
-            if self
-                .scene
-                .hit(engine, x, y)
-                .is_some_and(|v| v.same_binding(&t))
-                && let Some(action) = self.scene.bound(&t).cloned()
+            if let Some(current) = self.scene.hit(engine, x, y)
+                && current.same_item(&t)
+                && let Some(action) = self.scene.bound(&current).cloned()
             {
                 self.dispatch(engine, action)
             }
@@ -1475,6 +1507,14 @@ impl App {
     }
 
     fn open_context(&mut self, engine: &mut UiEngine) {
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.scope != InputScope::current(self))
+        {
+            self.pointer_cancel(engine);
+            return;
+        }
         let Some(p) = &mut self.pointer else { return };
         let Some(action) = p.context.take() else {
             return;
@@ -1482,7 +1522,7 @@ impl App {
         let (x, y) = p.start;
         let still_here = self.modal.is_none()
             && self.scene.hit(engine, x, y).is_some_and(|t| {
-                p.target.as_ref().is_some_and(|down| down.same_binding(&t))
+                p.target.as_ref().is_some_and(|down| down.same_item(&t))
                     && self.scene.context_actions.get(&t.binding_id) == Some(&action)
             });
         self.pointer_cancel(engine);

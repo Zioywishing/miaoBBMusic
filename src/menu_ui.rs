@@ -1,16 +1,24 @@
 //! Native VideoTileContextMenu, UiPopover and UiSelect. The shell installs the
 //! transparent dismiss target underneath us and owns dispatch and transitions.
 use crate::{
+    bindings::Program,
     chrome,
+    controls::Projection,
     model::{Action, Button},
     scene::{Scene, fill},
     ui::{Palette, Ui},
 };
 use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, UiEngine, VisualSpec};
+use serde::{Deserialize, Serialize};
 use skia_safe::{
     Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, RRect, Rect,
     font_style::{Slant, Width},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle},
+};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    rc::Rc,
 };
 
 const LANE: &str = "action.menu";
@@ -23,7 +31,8 @@ const fn dp(px: f32) -> f32 {
     (px * 64.) as i32 as f32 / 64.
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum Kind {
     Video,
     Select,
@@ -35,69 +44,154 @@ enum Kind {
     Popover,
 }
 
-fn is_option(action: &Action) -> bool {
-    match action {
-        Action::Replace(route) | Action::Go(route) => {
-            (route.name == "favorites" && route.params.get("folderId").is_some())
-                || (route.name == "ranking" && route.params.get("weeklyNumber").is_some())
+// Intern the finite TS vocabulary before projecting a menu. Folder names,
+// nested actions, plugin payloads and arbitrary route parameters stay native.
+#[derive(Deserialize)]
+struct Vocabulary {
+    exact: HashSet<String>,
+    prefixes: Vec<String>,
+}
+
+#[derive(Serialize, Hash, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Descriptor {
+    action: Cow<'static, str>,
+    label: String,
+    active: bool,
+    folder: bool,
+    weekly: bool,
+    local_sort: bool,
+    watch_section: bool,
+}
+
+impl Vocabulary {
+    fn describe(&self, b: &Button) -> Descriptor {
+        let (action, props): (Cow<'static, str>, _) = match &b.action {
+            Action::Go(route) => (format!("go:{}", route.name).into(), &route.params),
+            Action::Replace(route) => (format!("replace:{}", route.name).into(), &route.params),
+            Action::Run(name, args) => (Cow::Borrowed(*name), args),
+            Action::None => ("none".into(), &serde_json::Value::Null),
+            Action::Play { .. } => ("play".into(), &serde_json::Value::Null),
+            _ => ("other".into(), &serde_json::Value::Null),
+        };
+        let label = self
+            .exact
+            .get(&b.label)
+            .or_else(|| {
+                self.prefixes
+                    .iter()
+                    .find(|prefix| b.label.starts_with(prefix.as_str()))
+            })
+            .cloned()
+            .unwrap_or_default();
+        Descriptor {
+            action,
+            label,
+            active: b.active,
+            folder: props.get("folderId").is_some(),
+            weekly: props.get("weeklyNumber").is_some(),
+            local_sort: props.get("localSort").is_some(),
+            watch_section: props.get("watchSection").is_some(),
         }
-        Action::Run("settings.update" | "downloads.setQuota", _) => true,
-        Action::Run("ui.params" | "ui.watch", v) => {
-            v.get("localSort").is_some() || v.get("watchSection").is_some()
+    }
+}
+
+#[derive(Serialize, PartialEq)]
+struct MenuInput {
+    r#type: &'static str,
+    options: Vec<Descriptor>,
+    multiple: bool,
+}
+
+#[derive(Deserialize)]
+struct Style {
+    alias: Option<String>,
+    icon: String,
+    group: u8,
+    order: u8,
+    danger: bool,
+    toggle: bool,
+    enabled: bool,
+    selected: bool,
+    highlight: bool,
+}
+#[derive(Deserialize)]
+struct Plan {
+    kind: Kind,
+    heading: bool,
+    rows: Vec<Style>,
+    focus: Option<usize>,
+}
+
+struct Menu {
+    plan: Rc<Plan>,
+    indices: Vec<usize>,
+}
+
+impl Menu {
+    fn new(program: &Program, items: &[Button]) -> anyhow::Result<Self> {
+        thread_local! {
+            static WORDS:Projection<serde_json::Value,Vocabulary>=const {Projection::new()};
+            static PLAN:Projection<MenuInput,Plan>=const {Projection::new()};
         }
-        _ => false,
+        let words =
+            WORDS.with(|cache| cache.get(program, serde_json::json!({"type":"vocabulary"})))?;
+        // One descriptor per distinct style, even in a multi-thousand-row
+        // selector. The indices are local to this particular menu instance.
+        let mut seen = HashMap::new();
+        let mut options = Vec::new();
+        let indices = items
+            .iter()
+            .map(|b| {
+                let descriptor = words.describe(b);
+                *seen.entry(descriptor).or_insert_with_key(|key| {
+                    options.push(key.clone());
+                    options.len() - 1
+                })
+            })
+            .collect();
+        let count = options.len();
+        let plan = PLAN.with(|cache| {
+            cache.get(
+                program,
+                MenuInput {
+                    r#type: "menu",
+                    options,
+                    multiple: items.len() > 1,
+                },
+            )
+        })?;
+        anyhow::ensure!(
+            plan.rows.len() == count && plan.focus.is_none_or(|i| i < count),
+            "invalid menu projection"
+        );
+        Ok(Self { plan, indices })
+    }
+
+    fn entries<'a>(&'a self, items: &'a [Button]) -> Vec<Entry<'a>> {
+        let mut rows: Vec<_> = items
+            .iter()
+            .zip(&self.indices)
+            .skip(usize::from(self.plan.heading))
+            .map(|(button, &index)| {
+                let style = &self.plan.rows[index];
+                Entry {
+                    button,
+                    label: style.alias.as_deref().unwrap_or(&button.label),
+                    icon: &style.icon,
+                    group: style.group,
+                    danger: style.danger,
+                    style,
+                    initial: self.plan.focus == Some(index),
+                }
+            })
+            .collect();
+        rows.sort_by_key(|row| row.style.order);
+        rows
     }
 }
 
 impl Kind {
-    fn of(items: &[Button]) -> Self {
-        // Folder names are user content and may coincide with an action label.
-        if items.iter().any(|b| is_option(&b.action))
-            && items
-                .iter()
-                .all(|b| b.action == Action::None || is_option(&b.action))
-        {
-            return Self::Select;
-        }
-        let has = |s: &str| items.iter().any(|b| b.label == s);
-        let queue = items
-            .iter()
-            .any(|b| matches!(b.action, Action::Run("ui.enqueueAll", _)));
-        let detail = items.iter().any(|b| {
-            matches!(b.action, Action::Run("ui.detailLater", _))
-                || matches!(b.label.as_str(), "复制视频链接" | "一键三连")
-        });
-        let video_action = items.iter().any(|b| {
-            matches!(
-                b.action,
-                Action::Run(
-                    "queue.insertNext"
-                        | "watchLater.add"
-                        | "watchLater.remove"
-                        | "blocklist.addUp"
-                        | "blocklist.removeUp"
-                        | "ui.loginHint",
-                    _
-                )
-            ) || matches!(&b.action, Action::Go(r) if r.name == "space")
-        });
-        if detail || (queue && !video_action) {
-            Self::Detail
-        } else if has("刷新收藏夹") || has("导入到本地") {
-            Self::Cloud
-        } else if has("清除已看完") || has("清空稍后再看") {
-            Self::Later
-        } else if has("暂停记录云端历史") {
-            Self::History
-        } else if has("标记为想看") || has("标记为在看") {
-            Self::Follow
-        } else if video_action || queue {
-            Self::Video
-        } else {
-            Self::Popover
-        }
-    }
-
     fn inset(self) -> f32 {
         if self == Self::Detail {
             1. + dp(4.8)
@@ -153,96 +247,14 @@ impl Kind {
 struct Entry<'a> {
     button: &'a Button,
     label: &'a str,
-    icon: &'static str,
+    icon: &'a str,
     group: u8,
     danger: bool,
+    style: &'a Style,
+    initial: bool,
 }
 
-impl<'a> Entry<'a> {
-    fn new(kind: Kind, b: &'a Button) -> Self {
-        let mut item = Self {
-            button: b,
-            label: &b.label,
-            icon: "",
-            group: 0,
-            danger: false,
-        };
-        if kind == Kind::Select {
-            return item;
-        }
-        if kind == Kind::Video {
-            item.label = match (b.label.as_str(), &b.action) {
-                ("下一首播放", Action::Run("queue.insertNext", _)) => "下一个播放",
-                ("加入队列", Action::Run("ui.enqueueAll", _)) => "加入播放队列",
-                ("稍后再看", Action::Run("watchLater.add", _)) => "加入稍后再看",
-                ("稍后再看", Action::Run("watchLater.remove", _)) => "移出稍后再看",
-                ("查看 UP 主", Action::Go(r)) if r.name == "space" => "前往 UP 主空间",
-                _ => &b.label,
-            };
-        }
-        let label = item.label;
-        let toggle = label == "移出稍后再看" && (b.active || kind == Kind::Detail);
-        item.icon = match label {
-            "下一个播放" => "next",
-            "加入播放队列" => "list-plus",
-            "加入稍后再看" => "history",
-            _ if toggle => "check",
-            "正在查询稍后再看…" | "稍后再看状态暂不可用" | "登录后查看稍后再看"
-                if kind == Kind::Detail =>
-            {
-                "space"
-            }
-            "前往 UP 主空间" => "login",
-            "屏蔽此 UP 主" | "取消屏蔽此 UP 主" => "ban",
-            "移至其他收藏夹" | "移到此处" => "move",
-            "复制到收藏夹" | "复制到此" => "copy",
-            "收藏" => "favorites",
-            "复制链接" | "复制视频链接" => "link",
-            _ if label.starts_with("复制当前进度链接") => "history",
-            "一键三连" => "sparkles",
-            "导入到本地" | "下载" => "downloads",
-            "刷新收藏夹" => "refresh",
-            "编辑收藏夹" => "edit",
-            "清理失效视频" => "eraser",
-            "取消订阅" => "unsubscribe",
-            "清除已看完" => "checks",
-            "取消追番" | "取消追剧" | "取消追看" => "unfollow",
-            "删除云端历史" | "删除历史记录" | "移出此收藏夹" | "从收藏夹移除" | "移出稍后再看"
-            | "删除收藏夹" | "清空稍后再看" | "清空云端历史" | "移除" => "trash",
-            _ if kind == Kind::Follow || kind == Kind::Later => {
-                if b.active {
-                    "check"
-                } else {
-                    "space"
-                }
-            }
-            _ if kind == Kind::Detail && matches!(b.action, Action::Play { .. }) => "play",
-            _ => "",
-        };
-        item.danger =
-            matches!(item.icon, "trash" | "unsubscribe" | "unfollow") || label == "屏蔽此 UP 主";
-        item.group = match kind {
-            Kind::Video => match item.icon {
-                "next" | "list-plus" | "history" | "check" => 0,
-                "login" | "ban" => 1,
-                "trash" => 3,
-                _ => 2,
-            },
-            Kind::Cloud => u8::from(!matches!(item.icon, "downloads" | "refresh")),
-            Kind::Later => match item.icon {
-                "checks" => 0,
-                "trash" => 1,
-                _ => 2,
-            },
-            Kind::Detail => {
-                u8::from(label.starts_with("复制") || matches!(item.icon, "downloads" | "play"))
-            }
-            Kind::History | Kind::Follow => u8::from(item.danger),
-            _ => 0,
-        };
-        item
-    }
-
+impl Entry<'_> {
     fn icon_size(&self, kind: Kind) -> (f32, f32) {
         if self.icon.is_empty() {
             return (0., 0.);
@@ -256,24 +268,8 @@ impl<'a> Entry<'a> {
     }
 
     fn switch(&self) -> bool {
-        matches!(self.button.action, Action::Run("history.cloudShadowSet", _))
+        self.style.toggle
     }
-}
-
-fn entries(kind: Kind, items: &[Button]) -> Vec<Entry<'_>> {
-    let mut rows: Vec<_> = items.iter().map(|b| Entry::new(kind, b)).collect();
-    if kind == Kind::Video {
-        rows.sort_by_key(|item| match item.icon {
-            "next" => 0,
-            "list-plus" => 1,
-            "history" | "check" => 2,
-            "login" => 3,
-            "ban" => 4,
-            "trash" => 6,
-            _ => 5,
-        });
-    }
-    rows
 }
 
 /// Resolve the actual trigger in the LIM tree. Tile payloads carry content-
@@ -554,8 +550,8 @@ struct Line<'a> {
 impl<'a> Line<'a> {
     fn new(ui: &Ui<'_>, kind: Kind, entry: Entry<'a>) -> Self {
         let p = ui.p;
-        let selected = entry.button.active;
-        let alpha = if entry.button.action != Action::None {
+        let selected = entry.style.selected;
+        let alpha = if entry.style.enabled {
             255
         } else {
             match kind {
@@ -643,7 +639,7 @@ impl<'a> Line<'a> {
             self.draw_switch(ui, w);
             return;
         }
-        if button.active && matches!(kind, Kind::Select | Kind::Popover | Kind::Later) {
+        if self.entry.style.highlight {
             ui.rect(0., y, w, h, 8., ui.p.soft);
         }
         // This retained hit node doubles as the hover/focus background, so
@@ -669,7 +665,7 @@ impl<'a> Line<'a> {
         let p = ui.p;
         let y = self.top + self.height * 0.5;
         let bx = w - dp(10.4) - 40.;
-        let active = self.entry.button.active;
+        let active = self.entry.style.selected;
         let available = bx - dp(10.4) - 12.;
         let mut hint = paragraph(
             ui,
@@ -735,7 +731,14 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
     if items.is_empty() || ui.w < 32. || ui.h < 48. {
         return;
     }
-    let kind = Kind::of(items);
+    let menu = match Menu::new(&ui.scene.script.program(), items) {
+        Ok(menu) => menu,
+        Err(error) => {
+            ui.scene.error = Some(error);
+            return;
+        }
+    };
+    let kind = menu.plan.kind;
     let coarse = ui.settings["coarsePointer"]
         .as_bool()
         .unwrap_or(cfg!(target_os = "android"));
@@ -753,22 +756,17 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
     }
     // A nested edit menu inherits its parent command's label. Do not turn
     // disabled list options (e.g. a custom download quota) into headings.
-    let (title, buttons) = match items {
-        [heading, rest @ ..]
-            if matches!(kind, Kind::Popover | Kind::Video | Kind::Detail)
-                && heading.action == Action::None
-                && !heading.active
-                && !rest.is_empty() =>
-        {
-            (Some(heading.label.as_str()), rest)
-        }
-        _ => (nested_title.as_deref(), items),
+    let title = if menu.plan.heading {
+        Some(items[0].label.as_str())
+    } else {
+        nested_title.as_deref()
     };
     let mut title = title
         .filter(|s| !s.is_empty())
         .map(|s| paragraph(ui, s, 13., 600, ui.p.ink, 1.5, false));
     let header = if title.is_some() { OPTION + 1. } else { 0. };
-    let mut rows: Vec<_> = entries(kind, buttons)
+    let mut rows: Vec<_> = menu
+        .entries(items)
         .into_iter()
         .map(|b| Line::new(ui, kind, b))
         .collect();
@@ -813,15 +811,9 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
     ui.scene.menu_anchor = Some((anchor_x, anchor_y));
     let inner_h = panel.height() - 2. * inset;
     frame(ui, panel);
-    if kind == Kind::Select {
-        let selected = rows
-            .iter()
-            .filter(|r| r.entry.button.action != Action::None)
-            .min_by_key(|r| !r.entry.button.active);
-        if let Some(row) = selected {
-            let offset = (row.top + row.height - inner_h).max(0.).min(row.top);
-            ui.offsets.entry(LANE).or_insert([0., offset]);
-        }
+    if let Some(row) = rows.iter().find(|r| r.entry.initial) {
+        let offset = (row.top + row.height - inner_h).max(0.).min(row.top);
+        ui.offsets.entry(LANE).or_insert([0., offset]);
     }
     ui.scroll(
         LANE,
@@ -865,14 +857,19 @@ pub fn highlight(
         return;
     };
     let nodes = &scene.order[start + 1..];
-    let kind = Kind::of(items);
-    let rows = entries(kind, items);
-    let enabled = || rows.iter().filter(|r| r.button.action != Action::None);
-    let initial = if kind == Kind::Select
-        && !hover.is_some_and(|id| nodes.contains(&id))
+    let menu = match Menu::new(&scene.script.program(), items) {
+        Ok(menu) => menu,
+        Err(error) => {
+            scene.error = Some(error);
+            return;
+        }
+    };
+    let rows = menu.entries(items);
+    let enabled = || rows.iter().filter(|r| r.style.enabled);
+    let initial = if !hover.is_some_and(|id| nodes.contains(&id))
         && !focus.is_some_and(|id| nodes.contains(&id))
     {
-        enabled().position(|r| r.button.active).or(Some(0))
+        enabled().position(|r| r.initial)
     } else {
         None
     };
@@ -935,6 +932,11 @@ mod tests {
     use super::*;
     use crate::model::Route;
     use serde_json::json;
+
+    fn project(items: &[Button]) -> Menu {
+        thread_local! {static VM:Program=crate::script::Script::new().unwrap().program();}
+        VM.with(|program| Menu::new(program, items).unwrap())
+    }
 
     #[test]
     fn tile_geometry_matches_the_three_pointer_layouts() {
@@ -1005,7 +1007,8 @@ mod tests {
                 Action::Menu(vec![Button::new("本地收藏", Action::Back)]),
             ),
         ];
-        let rows = entries(Kind::of(&items), &items);
+        let menu = project(&items);
+        let rows = menu.entries(&items);
         assert_eq!(rows[0].label, "下一个播放");
         assert_eq!(rows[0].button, &items[2]);
         assert_eq!(rows[1].label, "加入播放队列");
@@ -1023,12 +1026,15 @@ mod tests {
             ),
             Button::new("前往 UP 主空间", Action::Go(Route::root("space"))),
         ];
-        assert_eq!(Kind::of(&video_no_queue), Kind::Video);
+        assert_eq!(project(&video_no_queue).plan.kind, Kind::Video);
         let detail_no_queue = [
             Button::new("加入稍后再看", Action::Run("ui.detailLater", json!({}))),
-            Button::new("复制视频链接", Action::Run("ui.copy", json!({"text":"https://bilibili.com"}))),
+            Button::new(
+                "复制视频链接",
+                Action::Run("ui.copy", json!({"text":"https://bilibili.com"})),
+            ),
         ];
-        assert_eq!(Kind::of(&detail_no_queue), Kind::Detail);
+        assert_eq!(project(&detail_no_queue).plan.kind, Kind::Detail);
     }
 
     #[test]
@@ -1037,13 +1043,15 @@ mod tests {
             "移出稍后再看",
             Action::Run("watchLater.remove", json!({"aid":123})),
         );
-        let remove = Entry::new(Kind::Video, &later);
+        let menu = project(std::slice::from_ref(&later));
+        let remove = menu.entries(std::slice::from_ref(&later)).remove(0);
         assert_eq!(
             (remove.icon, remove.danger, remove.group),
             ("trash", true, 3)
         );
         let active = later.active(true);
-        let toggle = Entry::new(Kind::Video, &active);
+        let menu = project(std::slice::from_ref(&active));
+        let toggle = menu.entries(std::slice::from_ref(&active)).remove(0);
         assert_eq!(
             (toggle.icon, toggle.danger, toggle.group),
             ("check", false, 0)
@@ -1089,7 +1097,7 @@ mod tests {
                 Action::Run("downloads.setQuota", json!({"quotaBytes":4294967296u64})),
             ),
         ];
-        assert_eq!(Kind::of(&quota), Kind::Select);
+        assert_eq!(project(&quota).plan.kind, Kind::Select);
     }
 
     #[test]
@@ -1099,8 +1107,12 @@ mod tests {
             "加入稍后再看",
             Action::Run("watchLater.add", json!({"videoId":"BV1"})),
         );
-        let loading_entry = Entry::new(Kind::Detail, &loading);
-        let ready_entry = Entry::new(Kind::Detail, &ready);
+        let items = [Button::new("复制视频链接", Action::Back), loading, ready];
+        let menu = project(&items);
+        assert_eq!(menu.plan.kind, Kind::Detail);
+        let rows = menu.entries(&items);
+        let loading_entry = &rows[1];
+        let ready_entry = &rows[2];
         assert_eq!(
             loading_entry.icon_size(Kind::Detail),
             ready_entry.icon_size(Kind::Detail)

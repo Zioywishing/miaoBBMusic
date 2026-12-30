@@ -1,7 +1,12 @@
 import { changesPage, discussion, replace, routes, text, type Dest, type Route } from './routes';
 import { affected, tabKey, TabCache, type Entry } from './cache';
 
+import { load, reconnect, refresh, type Load, type Reconnect, type Refresh } from './loading';
+
 type Request =
+  | Load
+  | Refresh
+  | Reconnect
   | { op: 'boot'; categories: boolean; last: unknown }
   | {
       op: 'target';
@@ -39,6 +44,12 @@ export function createRouter() {
   let next = 0;
   return (e: Request) => {
     switch (e.op) {
+      case 'load':
+        return load(e);
+      case 'refresh':
+        return refresh(e);
+      case 'reconnect':
+        return reconnect(e);
       case 'boot':
         return e.categories && typeof e.last === 'string' ? { category: e.last } : null;
       case 'source':

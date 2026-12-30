@@ -10,6 +10,18 @@ struct ReplyRequest {
     page: u32,
     page_size: u32,
     read: catalog::ReadPolicy,
+    delay_ms: u64,
+}
+#[derive(Deserialize)]
+struct ReadFailure {
+    retry: Option<ReplyRequest>,
+    error: Option<String>,
+}
+#[derive(Deserialize)]
+struct OpenThread {
+    root: String,
+    visible: Option<String>,
+    request: ReplyRequest,
 }
 #[derive(Deserialize)]
 struct FocusPlan {
@@ -23,6 +35,7 @@ struct FocusPlan {
 }
 #[derive(Deserialize)]
 struct FocusResult {
+    visible: Option<String>,
     error: Option<String>,
     thread: bool,
     compose: bool,
@@ -35,7 +48,17 @@ struct ReplyPage {
     indices: Vec<usize>,
 }
 #[derive(Deserialize)]
+struct OpenDraft {
+    key: String,
+    root: String,
+    parent: String,
+    visible: Option<String>,
+    restore: bool,
+    grid: bool,
+}
+#[derive(Deserialize)]
 struct DraftPlan {
+    visible: Option<String>,
     key: String,
     keep: bool,
 }
@@ -46,7 +69,20 @@ struct SendPlan {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Changed {
+    drop: Vec<String>,
+    visible: Option<String>,
+    back: bool,
+    parent: Option<String>,
+    focus_error: Option<String>,
+    reload: bool,
+    refresh: bool,
+    retry: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Posted {
+    close: bool,
     reload: bool,
     refresh: bool,
     retry: bool,
@@ -179,16 +215,17 @@ pub(crate) struct Discussion {
     pub receipt: Option<Value>,
     pub waiting_ime: Option<Instant>,
     pub drafts: HashMap<String, Draft>,
-    pub last: Option<String>,
+    visible: Option<String>,
+    owner: Option<crate::bindings::Program>,
     availability: Option<(Availability, Next)>,
     epoch: u64,
     fetch: Option<AbortHandle>,
     focus_epoch: u64,
     focus_fetch: Option<AbortHandle>,
 }
-fn draft_input(target: &Value, save: bool, text: bool) -> Value {
+fn address(target: &Value) -> Value {
     let p = &target["payload"];
-    json!({"type":"draft","save":save,"text":text,
+    json!({
         "oid":social_id(&p["oidStr"]),"kind":p["replyType"].as_u64().and_then(|n|u32::try_from(n).ok()).unwrap_or_default(),
         "aid":social_id(&p["aid"]),"video":catalog::token(&p["videoId"]),
         "root":social_id(&p["root"]),"parent":social_id(&p["parent"])})
@@ -210,7 +247,8 @@ impl Discussion {
             receipt: None,
             waiting_ime: None,
             drafts: HashMap::new(),
-            last: None,
+            visible: None,
+            owner: None,
             availability: None,
             epoch: 0,
             fetch: None,
@@ -239,6 +277,11 @@ impl Discussion {
         self.focused = None;
     }
     pub fn leave(&mut self) {
+        if let Some(owner) = self.owner.take()
+            && let Err(error) = owner.composer::<()>(&json!({"type":"leave"}))
+        {
+            eprintln!("discussion teardown: {error}");
+        }
         self.availability = None;
         self.close_thread();
         self.clear_focus();
@@ -246,7 +289,7 @@ impl Discussion {
         self.panel.stop();
         self.closing = None;
         self.drafts.clear();
-        self.last = None;
+        self.visible = None;
         self.composer = None;
         self.receipt = None;
         self.grid = false;
@@ -263,14 +306,7 @@ impl Discussion {
         };
     }
     pub fn draft(&self) -> Option<&Draft> {
-        let key = self.last.as_ref()?;
-        let draft = self.drafts.get(key)?;
-        if let Some(thread) = &self.thread
-            && draft.target["payload"]["root"] != thread.target["root"]
-        {
-            return None;
-        }
-        Some(draft)
+        self.drafts.get(self.visible.as_ref()?)
     }
 }
 // Apply only confirmed mutations to loaded rows. Starting over from page
@@ -367,6 +403,117 @@ impl App {
         changed
     }
 
+    fn composer_plan<T: serde::de::DeserializeOwned>(&mut self, input: Value) -> Option<T> {
+        let owner = self.scene.script.program();
+        self.discussion.owner = Some(owner.clone());
+        match owner.composer(&input) {
+            Ok(plan) => Some(plan),
+            Err(_) => {
+                self.notify("讨论操作失败，请重试");
+                None
+            }
+        }
+    }
+
+    fn start_reply_read(&mut self, focus: bool, append: bool, plan: ReplyRequest) {
+        let d = &mut self.discussion;
+        let (mut req, epoch, fetch) = if focus {
+            let Some(f) = &mut d.focused else { return };
+            let mut req = f.target.clone();
+            req["root"] = json!(f.root_rpid);
+            f.loading = true;
+            f.error = None;
+            (req, &mut d.focus_epoch, &mut d.focus_fetch)
+        } else {
+            let Some(t) = &mut d.thread else { return };
+            t.loading = true;
+            t.error = None;
+            (t.target.clone(), &mut d.epoch, &mut d.fetch)
+        };
+        if let Some(task) = fetch.take() {
+            task.abort();
+        }
+        req["page"] = json!(plan.page);
+        req["pageSize"] = json!(plan.page_size);
+        *epoch = epoch.wrapping_add(1);
+        let (host, tx, id) = (self.host.clone(), self.tx.clone(), *epoch);
+        *fetch = Some(
+            self.runtime
+                .spawn(async move {
+                    if plan.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(plan.delay_ms)).await;
+                    }
+                    let result = catalog::video_replies(&host, req, plan.read).await;
+                    tx.send(if focus {
+                        Event::FocusComment(id, result)
+                    } else {
+                        Event::Replies(id, append, result)
+                    });
+                })
+                .abort_handle(),
+        );
+        self.invalidate();
+    }
+
+    fn reply_read_failed(&mut self, focus: bool, append: bool, error: String) {
+        // Project only known protocol and transport markers, never raw errors or URLs.
+        let lower = error.to_lowercase();
+        let markers: Vec<_> = [
+            "12006",
+            "-404",
+            "12022",
+            "没有该评论",
+            "不存在",
+            "已删除",
+            "429",
+            "403",
+            "412",
+            "-352",
+            "风控",
+            "频繁",
+            "登录",
+            "拒绝",
+            "关闭评论",
+            "游标",
+            "timeout",
+            "timed out",
+            "超时",
+            "connection reset",
+            "connection closed",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+        ]
+        .into_iter()
+        .filter(|key| lower.contains(*key))
+        .collect();
+        let plan = self.composer_plan::<ReadFailure>(json!({"type":"readError",
+            "lane":if focus {"focus"} else {"thread"}, "markers":markers}));
+        if let Some(ReadFailure {
+            retry: Some(request),
+            ..
+        }) = plan
+        {
+            self.start_reply_read(focus, append, request);
+            return;
+        }
+        let error = plan.and_then(|p| p.error).unwrap_or(error);
+        if focus {
+            self.discussion.focus_fetch = None;
+            if let Some(f) = &mut self.discussion.focused {
+                f.loading = false;
+                f.error = Some(error);
+            }
+        } else {
+            self.discussion.fetch = None;
+            if let Some(t) = &mut self.discussion.thread {
+                t.loading = false;
+                t.error = Some(error);
+            }
+        }
+        self.invalidate();
+    }
+
     pub(super) fn ensure_focus_comment(&mut self) {
         let route = &self.screen.route;
         let extra = &self.screen.page.extra;
@@ -376,7 +523,7 @@ impl App {
         input["dismissed"] = json!(p["watchFocusDismissed"] == true);
         input["auto"] = json!(p["autoReply"] == true);
         input["current"] = json!(self.discussion.focused.as_ref().map(|f| f.key.as_str()));
-        let Some(Some(plan)) = self.social::<Option<FocusPlan>>(input) else {
+        let Some(Some(plan)) = self.composer_plan::<Option<FocusPlan>>(input) else {
             return;
         };
         let Ok(root_rpid) = plan.root.parse::<u64>() else {
@@ -396,30 +543,16 @@ impl App {
             plan.target
         };
         self.discussion.clear_focus();
-        let epoch = self.discussion.focus_epoch;
         self.discussion.focused = Some(FocusedComment {
             key: plan.key,
-            target: target.clone(),
+            target,
             root_rpid,
             target_rpid,
             loading: true,
             auto_reply: plan.auto,
             ..Default::default()
         });
-        let mut req = target;
-        req["root"] = json!(root_rpid);
-        req["page"] = json!(plan.request.page);
-        req["pageSize"] = json!(plan.request.page_size);
-        let (host, tx) = (self.host.clone(), self.tx.clone());
-        self.discussion.focus_fetch = Some(
-            self.runtime
-                .spawn(async move {
-                    let result = catalog::video_replies(&host, req, plan.request.read).await;
-                    let _ = tx.send(Event::FocusComment(epoch, result));
-                })
-                .abort_handle(),
-        );
-        self.invalidate();
+        self.start_reply_read(true, false, plan.request);
     }
 
     pub(super) fn focus_comment_received(&mut self, id: u64, result: crate::model::Result<Value>) {
@@ -429,18 +562,17 @@ impl App {
         let Some(f) = self.discussion.focused.as_mut().filter(|f| f.loading) else {
             return;
         };
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => return self.reply_read_failed(true, false, error),
+        };
         self.discussion.focus_fetch = None;
         f.loading = false;
-        let missing = result.as_ref().is_err_and(|e| {
-            ["12006", "-404", "12022", "没有该评论", "不存在", "已删除"]
-                .iter()
-                .any(|key| e.contains(key))
-        });
-        let data = result.as_ref().ok().unwrap_or(&Value::Null);
-        let decision=self.scene.script.program().social::<FocusResult>(&json!({
+        let decision=self.scene.script.program().composer::<FocusResult>(&json!({
             "type":"focused","root":f.root_rpid.to_string(),"target":social_id(&json!(f.target_rpid)),
-            "replies":reply_ids(data),"hasRoot":data["root"].is_object(),"missing":missing,
-            "failed":result.is_err(),"auto":f.auto_reply,"fired":f.auto_reply_fired,
+            "replies":reply_ids(&data),"hasRoot":data["root"].is_object(),
+            "page":page_number(&data),"more":data["hasMore"]==true,
+            "auto":f.auto_reply,"fired":f.auto_reply_fired,
             "signedIn":self.auth["status"]=="authenticated","editing":self.discussion.composer.is_some()
         }));
         let Ok(plan) = decision else {
@@ -448,13 +580,13 @@ impl App {
             self.invalidate();
             return;
         };
-        f.error = plan.error.or_else(|| result.as_ref().err().cloned());
+        f.error = plan.error;
         if f.error.is_some() {
             self.invalidate();
             return;
         }
         f.root = data["root"].is_object().then(|| data["root"].clone());
-        f.replies = rows(data).to_vec();
+        f.replies = rows(&data).to_vec();
         let mut target = f.target.clone();
         target["root"] = json!(f.root_rpid);
         let mut composer = None;
@@ -487,10 +619,11 @@ impl App {
         if plan.thread {
             let original = f.root.clone().unwrap_or_default();
             self.discussion.close_thread();
+            self.discussion.visible = plan.visible;
             self.discussion.thread = Some(Replies {
                 target,
                 original,
-                page: result.unwrap_or_default(),
+                page: data,
                 ..Default::default()
             });
         }
@@ -594,39 +727,11 @@ impl App {
     }
 
     fn request_replies(&mut self, append: bool) {
-        let Some(thread) = self.discussion.thread.as_ref() else {
-            return;
-        };
-        let input = json!({"type":"replies","append":append,"loading":thread.loading,
-            "more":thread.page["hasMore"]==true,"page":page_number(&thread.page)});
-        let Some(Some(plan)) = self.social::<Option<ReplyRequest>>(input) else {
-            return;
-        };
-        let Some(t) = self.discussion.thread.as_mut() else {
-            return;
-        };
-        if let Some(task) = self.discussion.fetch.take() {
-            task.abort()
+        if let Some(Some(request)) =
+            self.composer_plan::<Option<ReplyRequest>>(json!({"type":"replies","append":append}))
+        {
+            self.start_reply_read(false, append, request);
         }
-        t.loading = true;
-        t.error = None;
-        let mut req = t.target.clone();
-        req["page"] = json!(plan.page);
-        req["pageSize"] = json!(plan.page_size);
-        self.discussion.epoch += 1;
-        let (host, tx, epoch) = (self.host.clone(), self.tx.clone(), self.discussion.epoch);
-        self.discussion.fetch = Some(
-            self.runtime
-                .spawn(async move {
-                    let _ = tx.send(Event::Replies(
-                        epoch,
-                        append,
-                        catalog::video_replies(&host, req, plan.read).await,
-                    ));
-                })
-                .abort_handle(),
-        );
-        self.invalidate();
     }
     pub(super) fn replies_received(
         &mut self,
@@ -643,42 +748,44 @@ impl App {
         if !t.loading {
             return;
         }
+        let mut data = match result {
+            Ok(data) => data,
+            Err(error) => return self.reply_read_failed(false, append, error),
+        };
         self.discussion.fetch = None;
         t.loading = false;
-        match result {
-            Ok(mut data) => {
-                let input = json!({"type":"replyPage","append":append,"previous":page_number(&t.page),
-                    "page":page_number(&data),"existing":if append{reply_ids(&t.page)}else{vec![]},
-                    "incoming":reply_ids(&data)});
-                let Ok(plan) = self.scene.script.program().social::<ReplyPage>(&input) else {
-                    t.error = Some("回复列表加载失败，请重试".into());
-                    self.invalidate();
-                    return;
-                };
-                if let Some(error) = plan.error {
-                    t.error = Some(error);
-                    self.invalidate();
-                    return;
-                }
-                if append
-                    && let Some(old) = t.page["items"].as_array_mut()
-                    && let Some(new) = data["items"].as_array_mut()
-                {
-                    if plan.indices.iter().any(|&i| i >= new.len()) {
-                        t.error = Some("回复列表数据无效".into());
-                        self.invalidate();
-                        return;
-                    }
-                    old.extend(plan.indices.into_iter().map(|i| new[i].take()));
-                    std::mem::swap(old, new);
-                }
-                t.page = data;
-            }
-            Err(e) => t.error = Some(e),
+        let input = json!({"type":"replyPage","append":append,"more":data["hasMore"]==true,
+            "page":page_number(&data),"incoming":reply_ids(&data)});
+        let Ok(plan) = self.scene.script.program().composer::<ReplyPage>(&input) else {
+            t.error = Some("回复列表加载失败，请重试".into());
+            self.invalidate();
+            return;
+        };
+        if let Some(error) = plan.error {
+            t.error = Some(error);
+            self.invalidate();
+            return;
         }
+        if append
+            && let Some(old) = t.page["items"].as_array_mut()
+            && let Some(new) = data["items"].as_array_mut()
+        {
+            if plan.indices.iter().any(|&i| i >= new.len()) {
+                t.error = Some("回复列表数据无效".into());
+                self.invalidate();
+                return;
+            }
+            old.extend(plan.indices.into_iter().map(|i| new[i].take()));
+            std::mem::swap(old, new);
+        }
+        t.page = data;
         self.invalidate()
     }
     pub(super) fn thread_back(&mut self) {
+        let Some(visible) = self.composer_plan::<Option<String>>(json!({"type":"back"})) else {
+            return;
+        };
+        self.discussion.visible = visible;
         self.discussion.close_thread();
         self.discussion.tabs.slide(self.reduced, [-16., 0.]);
         self.focus = None;
@@ -763,12 +870,30 @@ impl App {
         self.invalidate();
     }
     fn begin_comment(&mut self, mut target: Value) {
-        let Some(DraftPlan { key, .. }) = self.social(draft_input(&target, false, false)) else {
+        let input = json!({"type":"begin","address":address(&target),"grid":target["grid"]==true});
+        let Some(Some(OpenDraft {
+            key,
+            root,
+            parent,
+            visible,
+            restore,
+            grid,
+        })) = self.composer_plan::<Option<OpenDraft>>(input)
+        else {
             return;
         };
         self.close_input_session();
-        let grid = target.get_mut("grid").is_some_and(|v| v.take() == true);
-        let draft = self.discussion.drafts.remove(&key);
+        if let Some(v) = target.get_mut("grid") {
+            v.take();
+        }
+        self.discussion.visible = visible;
+        let draft = self.discussion.drafts.remove(&key).filter(|d| {
+            let r = social_id(&d.target["payload"]["root"]);
+            let a = social_id(&d.target["payload"]["parent"]);
+            restore
+                && (if r.is_empty() { &a } else { &r }) == &root
+                && (if a.is_empty() { &r } else { &a }) == &parent
+        });
         let mut editor = Editor::input(String::new());
         if let Some(d) = draft {
             editor.text = d.text;
@@ -788,9 +913,10 @@ impl App {
         self.show_grid(grid);
     }
     pub(super) fn close_comment(&mut self, save: bool) {
-        let plan = if let Some(target) = self.discussion.composer.as_ref() {
-            let input = draft_input(target, save, !self.editor.text.trim().is_empty());
-            let Some(plan) = self.social::<DraftPlan>(input) else {
+        let plan = if self.discussion.composer.is_some() {
+            let input =
+                json!({"type":"close","save":save,"text":!self.editor.text.trim().is_empty()});
+            let Some(plan) = self.composer_plan::<DraftPlan>(input) else {
                 return;
             };
             Some(plan)
@@ -798,7 +924,7 @@ impl App {
             None
         };
         let d = &mut self.discussion;
-        if let (Some(target), Some(DraftPlan { key, keep })) = (d.composer.take(), plan) {
+        if let (Some(target), Some(DraftPlan { key, keep, visible })) = (d.composer.take(), plan) {
             if !self.reduced
                 && let Some(modal) = self.modal.take()
             {
@@ -820,10 +946,8 @@ impl App {
                         caret: self.editor.cursor,
                     },
                 );
-                d.last = Some(key);
-            } else if d.last.as_ref() == Some(&key) {
-                d.last = None;
             }
+            d.visible = visible;
         }
         if d.closing.is_none() {
             d.grid = false;
@@ -846,7 +970,7 @@ impl App {
         let mut payload = target["payload"].clone();
         let name = s(&target["name"]).to_owned();
         let Some(plan) =
-            self.social::<SendPlan>(json!({"type":"send","pending":self.discussion.sending,
+            self.composer_plan::<SendPlan>(json!({"type":"send","pending":self.discussion.sending,
             "busy":self.mutation.is_some(),"text":!self.editor.text.trim().is_empty(),
             "root":social_id(&payload["root"]),"parent":social_id(&payload["parent"])}))
         else {
@@ -879,7 +1003,7 @@ impl App {
                     .as_array()
                     .is_some_and(|a| a.iter().any(matches))
         };
-        let input = json!({"type":"posted","id":social_id(id),"root":social_id(root),
+        let input = json!({"type":"posted","sending":self.discussion.sending,"id":social_id(id),"root":social_id(root),
             "standalone":self.screen.route.name=="comments","main":page["items"].is_array(),
             "exists":matches(&page["pinned"])||rows(page).iter().any(matches),
             "preview":preview(&page["pinned"])||rows(page).iter().any(preview),
@@ -888,12 +1012,12 @@ impl App {
             "thread":thread.map(|t|social_id(&t.target["root"])).unwrap_or_default(),
             "loaded":thread.is_some_and(|t|t.page["items"].is_array()),
             "inThread":thread.is_some_and(|t|rows(&t.page).iter().any(matches))});
-        if self.discussion.sending {
-            self.close_comment(false);
-        }
-        let Some(plan) = self.social::<Posted>(input) else {
+        let Some(plan) = self.composer_plan::<Posted>(input) else {
             return;
         };
+        if plan.close {
+            self.close_comment(false);
+        }
         if plan.reload {
             self.load(true);
             return;
@@ -943,72 +1067,83 @@ impl App {
             self.apply_posted(payload);
             return;
         }
-        if method == "comments.delete" {
-            self.discussion.drafts.retain(|_, draft| {
-                let p = &draft.target["payload"];
-                p["parent"] != payload["rpid"] && p["root"] != payload["rpid"]
-            });
+        let remove = method == "comments.delete";
+        let id = social_id(&payload["rpid"]);
+        let main = update_list(&mut self.screen.edit().extra["comments"], payload, remove);
+        let mut focus = String::new();
+        let mut focus_child = false;
+        if let Some(f) = &mut self.discussion.focused {
+            if let Some(row) = &mut f.root {
+                focus = social_id(&row["rpid"]);
+                update_row(row, payload, remove);
+            }
+            for row in &mut f.replies {
+                focus_child |= update_row(row, payload, remove);
+            }
+            if remove && focus_child {
+                f.replies.retain(Value::is_object);
+            }
         }
-        let page = &mut self.screen.edit().extra["comments"];
-        let thread = &mut self.discussion.thread;
-        let focused = &mut self.discussion.focused;
+        let mut thread_child = false;
+        if let Some(t) = &mut self.discussion.thread {
+            update_row(&mut t.original, payload, remove);
+            thread_child = update_list(&mut t.page, payload, remove);
+        }
+        let Some(plan) = self.composer_plan::<Changed>(json!({
+            "type":"changed","id":id,"remove":remove,"focus":focus,
+            "main":main,"focusChild":focus_child,"threadChild":thread_child,
+            "standalone":self.screen.route.name=="comments"
+        })) else {
+            return;
+        };
+        let d = &mut self.discussion;
+        for key in plan.drop {
+            d.drafts.remove(&key);
+        }
+        d.visible = plan.visible;
+        if let Some(error) = plan.focus_error
+            && let Some(f) = &mut d.focused
         {
-            let delete = method == "comments.delete";
-            let mut updated = update_list(page, payload, delete);
-            if let Some(f) = focused {
-                if let Some(f_root) = f.root.as_mut()
-                    && update_row(f_root, payload, delete)
-                {
-                    if delete {
-                        f.root = None;
-                        f.error = Some("原评论已删除".into());
-                    }
-                    updated = true;
-                }
-                let before_len = f.replies.len();
-                for row in &mut f.replies {
-                    updated |= update_row(row, payload, delete);
-                }
-                if delete {
-                    f.replies.retain(Value::is_object);
-                    if f.replies.len() != before_len
-                        && let Some(f_root) = f.root.as_mut()
-                    {
-                        bump(&mut f_root["replyCount"], false);
-                    }
-                }
+            f.root = None;
+            f.error = Some(error);
+        }
+        if let Some(parent) = plan.parent {
+            if focus_child
+                && focus == parent
+                && let Some(row) = d.focused.as_mut().and_then(|f| f.root.as_mut())
+            {
+                bump(&mut row["replyCount"], false);
             }
-            if let Some(t) = thread {
-                if delete && t.target["root"] == payload["rpid"] {
-                    self.thread_back();
-                    return;
-                }
-                updated |= update_row(&mut t.original, payload, delete);
-                if update_list(&mut t.page, payload, delete) {
-                    if delete {
-                        update_parent(page, &t.target["root"], payload, None);
-                    }
-                    updated = true;
-                }
-            }
-            if updated {
-                return;
+            if thread_child
+                && let Some(t) = &d.thread
+                && social_id(&t.target["root"]) == parent
+            {
+                update_parent(
+                    &mut self.screen.edit().extra["comments"],
+                    &t.target["root"],
+                    payload,
+                    None,
+                );
             }
         }
-        // Recover via a fresh server page if a receipt did not include a
-        // renderable comment or arrived after its target was unloaded.
-        if self.screen.route.name == "comments" {
+        if plan.back {
+            self.thread_back();
+            return;
+        }
+        if plan.reload {
             self.load(true);
             return;
         }
-        if self.discussion.thread.is_some() {
+        if plan.retry {
             self.request_replies(false);
         }
-        merge(
-            &mut self.screen.route.params,
-            json!({"commentNext":null,"commentOffset":null}),
-        );
-        self.refresh_comments()
+        if plan.refresh {
+            merge(
+                &mut self.screen.route.params,
+                json!({"commentNext":null,"commentOffset":null}),
+            );
+            self.refresh_comments();
+        }
     }
     pub(super) fn watch_action(&mut self, engine: &mut UiEngine, key: &str, v: Value) {
         match key {
@@ -1037,6 +1172,19 @@ impl App {
                 self.hover = None;
             }
             "watch.thread" => {
+                let Some(OpenThread {
+                    root,
+                    visible,
+                    request,
+                }) = self.composer_plan(json!({"type":"thread","address":address(&v)}))
+                else {
+                    return;
+                };
+                if root != social_id(&v["payload"]["root"]) {
+                    self.thread_back();
+                    return self.notify("回复目标已失效");
+                }
+                self.discussion.visible = visible;
                 self.discussion.thread = Some(Replies {
                     target: v["payload"].clone(),
                     original: v["original"].clone(),
@@ -1045,7 +1193,7 @@ impl App {
                 self.discussion.tabs.slide(self.reduced, [20., 0.]);
                 self.focus = None;
                 self.hover = None;
-                self.request_replies(false);
+                self.start_reply_read(false, false, request);
             }
             "watch.threadBack" => self.thread_back(),
             "watch.replies" => self.request_replies(v == true),

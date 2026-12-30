@@ -30,13 +30,13 @@ use lim_input::{
     KeyEvent, KeyPhase, LogicalKey, Modifiers, PhysicalKey, PointerData, PointerKind, PointerPhase,
     PointerSignal, ScrollUnit, android_bridge::android_keycode_to_key_event, pointer_buttons,
 };
-use lim_ui_core::{UiEngine, ViewportId, skia_safe as sk};
+use lim_ui_core::{ViewportId, skia_safe as sk};
 use miaobb_native_host::{HostConfig, NativeHost};
 use serde_json::{Value, json};
 
 use crate::{
+    app::platform_view::{PlatformView, Session},
     app::{App, LaunchOptions, MiaoBiliHostApp, vendor_keys},
-    image_view::ImageRole,
     images::AvifDecoder,
     platform::{
         AndroidBridgePlatform, AndroidMediaSnapshot, InstallApkStatus, PlatformCommand,
@@ -44,7 +44,6 @@ use crate::{
     },
     updater::BuildInfo,
 };
-use miaobb_native_core::infrastructure::image_variants::ImageTier;
 
 #[path = "android_documents.rs"]
 pub(crate) mod documents;
@@ -62,39 +61,6 @@ pub async fn new_host(config: HostConfig) -> Result<crate::model::Host> {
         return Ok(NativeHost::with_parts(config, store, source).await?);
     }
     Ok(NativeHost::new(config).await?)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct WindowSnapshot {
-    density: f32,
-    back: bool,
-    hand: bool,
-    fullscreen: bool,
-    keep_screen_on: bool,
-    in_stage: bool,
-    auto_rotate_fullscreen: bool,
-    portrait_video: bool,
-    screen_locked: bool,
-    light_status_bar: bool,
-    light_nav_bar: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Default)]
-struct EditorSnapshot {
-    id: u64,
-    bounds: [f32; 4],
-    top: f32,
-    alpha: f32,
-    size: f32,
-    ink: i32,
-    muted: i32,
-    active: bool,
-    search: bool,
-    multiline: bool,
-    comment: bool,
-    grid: bool,
-    sending: bool,
-    hint: &'static str,
 }
 
 #[derive(Clone, PartialEq)]
@@ -151,8 +117,7 @@ struct AndroidHostState {
     vsync_base_ns: Option<i64>,
     last_clock_ns: u64,
     last_video_gen: i32,
-    last_window: Option<WindowSnapshot>,
-    last_editor: Option<EditorSnapshot>,
+    presentation: PlatformView,
     last_session: Option<SessionClock>,
     last_artwork_cover: String,
     artwork_sent: bool,
@@ -233,54 +198,6 @@ fn jstring_opt(env: &mut JNIEnv, value: &JString) -> Result<Option<String>> {
     }
 }
 
-fn editor_frame(engine: &mut UiEngine, app: &mut App) -> Result<Option<EditorSnapshot>> {
-    let Some((node, size, ink, muted, hint)) = app.scene.field else {
-        app.close_input_session();
-        return Ok(None);
-    };
-    let mut rect = app
-        .scene
-        .bounds(engine, node)
-        .context("input node is no longer mounted")?;
-    let (id, search, multiline) = app.input_connection()?;
-    let size_on_page = engine.layout(node)?.size;
-    rect = sk::Rect::from_xywh(
-        if search {
-            rect.left
-        } else {
-            rect.center_x() - size_on_page.width * 0.5
-        },
-        rect.center_y() - size_on_page.height * 0.5,
-        size_on_page.width,
-        size_on_page.height,
-    );
-    let argb = |c: sk::Color| i32::from_be_bytes([c.a(), c.r(), c.g(), c.b()]);
-    Ok(Some(EditorSnapshot {
-        id,
-        bounds: [rect.left, rect.top, rect.width(), rect.height()],
-        top: if search {
-            app.retained.map_or(0., |(_, top)| top)
-        } else {
-            0.
-        },
-        size,
-        alpha: if search && app.previous.is_some() {
-            app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
-        } else {
-            1.
-        },
-        ink: argb(ink),
-        muted: argb(muted),
-        active: app.wants_text(),
-        search,
-        multiline,
-        comment: app.discussion.composer.is_some(),
-        grid: app.discussion.grid,
-        sending: app.discussion.sending,
-        hint,
-    }))
-}
-
 fn encode_artwork_256(image: &sk::Image) -> Option<Vec<u8>> {
     let mut surface = sk::surfaces::raster_n32_premul((256, 256))?;
     let canvas = surface.canvas();
@@ -312,260 +229,87 @@ fn collect_presentation_and_session(
         return Ok(());
     };
 
-    if !after_paint {
-        // Hide the Android native LimEditText immediately on input/back that
-        // leaves the search route (e.g. tapping search close `×`) BEFORE the
-        // next GL frame swaps, preventing 1-frame ghost placeholder text over home.
-        if state.last_editor.is_some_and(|e| e.id != 0 && e.search)
-            && (app.screen.route.name != "search" || app.modal.is_some())
-        {
-            state.last_editor = Some(EditorSnapshot::default());
-            out.push(PlatformCommand::PositionEditor {
-                id: 0,
-                initial: None,
-                hint: None,
-                bounds: [0.; 4],
-                top: 0.,
-                alpha: 0.,
-                size: 0.,
-                ink: 0,
-                muted: 0,
-                active: false,
-                search: false,
-                multiline: false,
-                comment: false,
-                grid: false,
-                sending: false,
-                caret: 0,
-            });
-        }
-    }
-
-    if after_paint {
-        let status = &app.player.status;
-        let dark = app
-            .retained
-            .map_or(app.override_dark || app.system_dark, |(p, _)| p.dark);
-        let route_name = app.screen.route.name;
-        let is_lightbox = route_name == "image";
-        let in_stage = app.in_stage();
-        let phone_stage = !app.fullscreen()
-            && app.w <= crate::chrome::NARROW
-            && ((matches!(route_name, "detail" | "player")
-                && (app.loading
-                    || app.media.playing()
-                    || app
-                        .screen
-                        .page
-                        .blocks
-                        .iter()
-                        .any(|b| matches!(b, crate::model::Block::Hero(_)))))
-                || (route_name == "live" && !app.screen.route.params["roomId"].is_null()));
-        let portrait_video = app.portrait_video();
-        let auto_rotate_fullscreen = in_stage
-            && app.media.playing()
-            && app.settings["autoRotateFullscreen"] != false
-            && !status.audio_only
-            && !app.media.locked
-            && !portrait_video
-            && app.modal.is_none()
-            && !app.editor.active;
-        let window = WindowSnapshot {
-            density: app.dpr,
-            back: app.can_back(),
-            hand: app.pointer_active(),
-            fullscreen: app.fullscreen(),
-            keep_screen_on: in_stage
-                && app.media.playing()
-                && !status.audio_only
-                && !status.paused
-                && !status.ended
-                && status.error.is_none(),
-            in_stage,
-            auto_rotate_fullscreen,
-            portrait_video,
-            screen_locked: app.media.locked,
-            light_status_bar: !dark && !is_lightbox && !phone_stage,
-            light_nav_bar: !dark && !is_lightbox,
-        };
-        let prev_window = state.last_window.replace(window);
-        // Only emit "present" when window-level attributes actually changed; ignore per-frame
-        // video rect interpolation during 320ms fullscreen/cover transitions.
-        if prev_window.is_none_or(|prev| {
-            prev.back != window.back
-                || prev.hand != window.hand
-                || prev.fullscreen != window.fullscreen
-                || prev.keep_screen_on != window.keep_screen_on
-                || prev.in_stage != window.in_stage
-                || prev.auto_rotate_fullscreen != window.auto_rotate_fullscreen
-                || prev.portrait_video != window.portrait_video
-                || prev.screen_locked != window.screen_locked
-                || prev.light_status_bar != window.light_status_bar
-                || prev.light_nav_bar != window.light_nav_bar
-        }) {
-            out.push(PlatformCommand::PresentWindow {
-                video_rect: app.video_rect().unwrap_or_default(),
-                back: window.back,
-                hand: window.hand,
-                fullscreen: window.fullscreen,
-                keep_screen_on: window.keep_screen_on,
-                in_stage: window.in_stage,
-                auto_rotate_fullscreen: window.auto_rotate_fullscreen,
-                portrait_video: window.portrait_video,
-                screen_locked: window.screen_locked,
-                light_status_bar: window.light_status_bar,
-                light_nav_bar: window.light_nav_bar,
-            });
-        }
-
-        let field = editor_frame(engine, app)?;
-        let prev_editor = state.last_editor.replace(field.unwrap_or_default());
-        let prev_active = prev_editor.filter(|e| e.id != 0);
-        let rescale = prev_window.is_some_and(|w| (w.density - window.density).abs() > 1e-4);
-        let created = field.map(|f| f.id) != prev_active.map(|f| f.id);
-        let caret = if field.is_some_and(|f| f.comment) && created {
-            app.editor
-                .text
-                .get(..app.editor.cursor)
-                .unwrap_or(&app.editor.text)
-                .encode_utf16()
-                .count() as i32
-        } else {
-            0
-        };
-
-        // Strictly emit PositionEditor BEFORE DecorateComment so HostCommandDispatcher creates or
-        // rescales the matching LimEditText before attaching comment emote ImageSpans.
-        if prev_active != field || (rescale && field.is_some()) {
-            let f = field.unwrap_or_default();
-            let (initial, hint) = if field.is_some() && created {
-                (Some(app.editor.text.clone()), Some(f.hint.to_owned()))
-            } else {
-                (None, None)
-            };
-            out.push(PlatformCommand::PositionEditor {
-                id: f.id,
-                initial,
-                hint,
-                bounds: f.bounds,
-                top: f.top,
-                alpha: f.alpha,
-                size: f.size,
-                ink: f.ink,
-                muted: f.muted,
-                active: f.active,
-                search: f.search,
-                multiline: f.multiline,
-                comment: f.comment,
-                grid: f.grid,
-                sending: f.sending,
-                caret,
-            });
-        }
-
-        if let Some(f) = field
-            && f.comment
-        {
-            if created || rescale {
-                app.discussion.emotes.decorated.clear();
+    let clock = match state.presentation.collect(
+        app,
+        engine,
+        after_paint,
+        state.last_session.is_some(),
+        force_session,
+        out,
+    )? {
+        Session::Stop => {
+            if state.last_session.take().is_some() {
+                out.push(PlatformCommand::MediaSessionStopped);
+                state.last_artwork_cover.clear();
+                state.artwork_sent = false;
             }
-            for (token, item) in &app.discussion.emotes.used {
-                if app.discussion.emotes.decorated.contains(token)
-                    || !app.editor.text.contains(token)
-                {
-                    continue;
-                }
-                let Some(url) = item["url"].as_str() else {
-                    continue;
-                };
-                if let Some(image) =
-                    app.images
-                        .request_for_role(url, ImageRole::Emote, ImageTier::Small)
-                    && let Some(data) = image.encode(None, sk::EncodedImageFormat::PNG, 100)
-                {
-                    out.push(PlatformCommand::DecorateComment {
-                        id: f.id,
-                        token: token.clone(),
-                        png_bytes: data.as_bytes().to_vec(),
-                    });
-                    app.discussion.emotes.decorated.insert(token.clone());
-                }
-            }
+            return Ok(());
         }
-    }
-
-    // MediaSession + Artwork synchronization.
-    let attached = app.media.playing();
-    let starting = app.media.transition.is_some();
-    if !attached {
-        if state.last_session.take().is_some() {
-            out.push(PlatformCommand::MediaSessionStopped);
-            state.last_artwork_cover.clear();
-            state.artwork_sent = false;
-        }
-        return Ok(());
-    }
-
-    if force_session || !starting || state.last_session.is_some() {
-        let s = &app.player.status;
-        let queue = app.queue.player_ui();
-        let clock = SessionClock {
+        Session::Wait => return Ok(()),
+        Session::Publish {
+            title,
+            artist,
+            cover,
+            position,
+            duration,
+            speed,
+            playing,
+            loading,
+            live,
+            can_prev,
+            can_next,
+        } => SessionClock {
             at: Instant::now(),
-            title: app.media.title.clone(),
-            artist: queue["authorName"].as_str().unwrap_or_default().to_owned(),
-            cover: app.media.cover.clone(),
-            position: s.position_ms,
-            duration: s.duration_ms,
-            speed: s.speed as f32,
-            playing: !s.paused && !s.ended && s.error.is_none(),
-            loading: s.loading,
-            live: s.live,
-            can_prev: queue["canPrev"].as_bool().unwrap_or(false),
-            can_next: queue["canNext"].as_bool().unwrap_or(false),
-        };
-        if force_session
-            || state
-                .last_session
-                .as_ref()
-                .is_none_or(|old| !old.current(&clock))
-        {
-            out.push(PlatformCommand::MediaSessionState {
-                title: clock.title.clone(),
-                artist: clock.artist.clone(),
-                cover_url: clock.cover.clone(),
-                position_ms: clock.position.min(i64::MAX as u64) as i64,
-                duration_ms: clock.duration.min(i64::MAX as u64) as i64,
-                speed: clock.speed,
-                playing: clock.playing,
-                loading: clock.loading,
-                live: clock.live,
-                can_prev: clock.can_prev,
-                can_next: clock.can_next,
-            });
-            state.last_session = Some(clock);
-        }
-
-        if app.media.cover != state.last_artwork_cover {
-            state.last_artwork_cover.clone_from(&app.media.cover);
-            state.artwork_sent = false;
-        }
-        if !state.artwork_sent
-            && !state.last_artwork_cover.is_empty()
-            && let Some(cover) = app.images.request_for_role(
-                &state.last_artwork_cover,
-                ImageRole::Artwork,
-                ImageTier::Medium,
-            )
-            && let Some(png_bytes) = encode_artwork_256(&cover)
-        {
-            out.push(PlatformCommand::MediaArtwork {
-                cover_url: state.last_artwork_cover.clone(),
-                png_bytes,
-            });
-            state.artwork_sent = true;
-        }
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            cover: cover.to_owned(),
+            position,
+            duration,
+            speed,
+            playing,
+            loading,
+            live,
+            can_prev,
+            can_next,
+        },
+    };
+    if clock.cover != state.last_artwork_cover {
+        state.last_artwork_cover.clone_from(&clock.cover);
+        state.artwork_sent = false;
+    }
+    if force_session
+        || state
+            .last_session
+            .as_ref()
+            .is_none_or(|old| !old.current(&clock))
+    {
+        out.push(PlatformCommand::MediaSessionState {
+            title: clock.title.clone(),
+            artist: clock.artist.clone(),
+            cover_url: clock.cover.clone(),
+            position_ms: clock.position.min(i64::MAX as u64) as i64,
+            duration_ms: clock.duration.min(i64::MAX as u64) as i64,
+            speed: clock.speed,
+            playing: clock.playing,
+            loading: clock.loading,
+            live: clock.live,
+            can_prev: clock.can_prev,
+            can_next: clock.can_next,
+        });
+        state.last_session = Some(clock);
     }
 
+    if !state.artwork_sent
+        && !state.last_artwork_cover.is_empty()
+        && let Some(cover) = app.session_artwork(&state.last_artwork_cover)
+        && let Some(png_bytes) = encode_artwork_256(&cover)
+    {
+        out.push(PlatformCommand::MediaArtwork {
+            cover_url: state.last_artwork_cover.clone(),
+            png_bytes,
+        });
+        state.artwork_sent = true;
+    }
     Ok(())
 }
 
@@ -901,24 +645,17 @@ fn pack_status(state: &AndroidHostState) -> jlong {
             state.driver.next_wakeup_delay_ms()
         }
     } else if playing {
-        // Background audio mode: keep advancing queue, sleep timer, history & MediaSession
-        // at a calm cadence with zero GPU wakeups and zero 0ms spin.
-        let base_ms = host_app.app().map_or(500u64, |app| {
-            let s = &app.player.status;
-            if s.loading {
-                250
-            } else if s.paused && !s.ended {
-                1_000
-            } else {
-                500
-            }
-        });
+        // Clamp background work to native deadlines without a zero-delay spin.
+        let base_ms = state.presentation.background_ms();
         let deadline_ms = host_app
             .app()
             .and_then(App::next_deadline)
             .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64);
-        let delay = deadline_ms.map_or(base_ms, |d| d.min(base_ms)).max(50);
-        Some(delay)
+        base_ms
+            .into_iter()
+            .chain(deadline_ms)
+            .min()
+            .map(|delay| delay.max(50))
     } else {
         None
     };
@@ -1133,8 +870,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
             vsync_base_ns: None,
             last_clock_ns: 0,
             last_video_gen: 0,
-            last_window: None,
-            last_editor: None,
+            presentation: PlatformView::default(),
             last_session: None,
             last_artwork_cover: String::new(),
             artwork_sent: false,
@@ -1234,7 +970,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeResize(
                 if first_init {
                     let trace = state.trace_frames;
                     if let Some(app) = state.driver.driver_mut().app_mut().app_mut() {
-                        app.player.set_trace_frames(trace);
+                        app.trace_playback(trace);
                     }
                     if let Some(ext_state) = state.pending_extensions_state.take() {
                         let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
@@ -1471,10 +1207,8 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDraw(
                 }
                 if video_tex_id == 0
                     && let Some(app) = state.driver.driver_mut().app_mut().app_mut()
-                    && app.media.frame.is_some()
                 {
-                    app.media.frame = None;
-                    app.dirty = true;
+                    app.clear_external_video_frame();
                 }
             }
             let tick_ns = begin.map_or(0, |t| t.elapsed().as_nanos());
@@ -1719,19 +1453,8 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetFullscreen(
             if !state.driver.driver().is_initialized() {
                 return Ok(0);
             }
-            let want = fullscreen != 0;
-            let host_app = state.driver.driver_mut().app_mut();
-            if let Some(app) = host_app.app_mut()
-                && app.in_stage()
-                && app.media.playing()
-                && !app.media.locked
-                && !app.portrait_video()
-                && app.settings["autoRotateFullscreen"] != false
-                && !app.player.status.audio_only
-                && app.modal.is_none()
-                && !app.editor.active
-            {
-                app.set_fullscreen(want);
+            if let Some(app) = state.driver.driver_mut().app_mut().app_mut() {
+                state.presentation.rotate(app, fullscreen != 0)?;
             }
             flush_commands(env, state, false, false)?;
             Ok(pack_status(state))
@@ -2108,13 +1831,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeFixtureSnapshot(
     _: JClass,
 ) -> jstring {
     entry(env, |env| {
-        let json_str = with_host(|state| {
-            let (engine, host_app) = state.driver.driver_mut().engine_and_app_mut();
-            let Some(app) = host_app.app_mut() else {
-                return Ok("{}".to_owned());
-            };
-            Ok(inspect::snapshot(engine, app).to_string())
-        })?;
+        let json_str = with_host(|state| Ok(inspect::snapshot(state)))?;
         Ok(env.new_string(json_str)?.into_raw())
     })
 }

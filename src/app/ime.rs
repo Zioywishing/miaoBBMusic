@@ -12,23 +12,69 @@ use lim_text_input::{
 };
 use lim_ui_core::UiEngine;
 
+#[derive(PartialEq, Eq, serde::Serialize)]
+pub(super) struct Field {
+    route: &'static str,
+    modal: bool,
+    composer: bool,
+    field: &'static str,
+    operation: String,
+}
+#[derive(serde::Deserialize)]
+enum Primary {
+    Search,
+    Newline,
+    Done,
+}
+#[derive(serde::Deserialize)]
+struct Policy {
+    action: Primary,
+    multiline: bool,
+}
+#[derive(serde::Deserialize)]
+enum Edit {
+    Key(Key),
+    Newline,
+    Submit,
+    Blur,
+    Copy,
+    Cut,
+    Paste,
+}
+
 impl App {
-    fn ime_config(&self) -> (ImeConfig, bool, bool) {
-        let search = self.modal.is_none() && self.screen.route.name == "search";
-        let multiline = self.discussion.composer.is_some()
-            || matches!(&self.modal, Some(Modal::Input(_, Action::Run("tracks.lyrics", p))) if p["op"] == "paste");
-        let config = ImeConfig {
-            action: if search {
-                ImeAction::Search
-            } else if multiline {
-                ImeAction::Newline
-            } else {
-                ImeAction::Done
-            },
-            multiline,
-            ..Default::default()
+    fn ime_config(&mut self) -> Result<(ImeConfig, bool, bool)> {
+        let (field, operation) = match &self.modal {
+            Some(Modal::Input(_, Action::Run(key, v))) => (*key, s(&v["op"]).to_owned()),
+            _ => ("", String::new()),
         };
-        (config, search, multiline)
+        let facts = Field {
+            route: self.screen.route.name,
+            modal: self.modal.is_some(),
+            composer: self.discussion.composer.is_some(),
+            field,
+            operation,
+        };
+        let config = match &self.editor.ime_policy {
+            Some((old, config)) if *old == facts => *config,
+            _ => {
+                let mut input = serde_json::to_value(&facts)?;
+                input["op"] = json!("imeConfig");
+                let Policy { action, multiline } = self.scene.script.program().keyboard(&input)?;
+                let config = ImeConfig {
+                    action: match action {
+                        Primary::Search => ImeAction::Search,
+                        Primary::Newline => ImeAction::Newline,
+                        Primary::Done => ImeAction::Done,
+                    },
+                    multiline,
+                    ..Default::default()
+                };
+                self.editor.ime_policy = Some((facts, config));
+                config
+            }
+        };
+        Ok((config, config.action == ImeAction::Search, config.multiline))
     }
 
     fn current_ime_state(&self) -> ImeState {
@@ -77,7 +123,13 @@ impl App {
             }
             return;
         }
-        let (config, _, multiline) = self.ime_config();
+        let (config, _, multiline) = match self.ime_config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.notify(e.to_string());
+                return;
+            }
+        };
         let (x, y) = self.shortcuts.ime_position(self, engine);
         let geom = ImeGeometry::new(InputRect::new(x, y, 1.0, 22.0));
         if !self.host_io.is_ime_open() || self.host_io.ime_session().config() != Some(&config) {
@@ -101,7 +153,7 @@ impl App {
     }
 
     pub(crate) fn input_connection(&mut self) -> Result<(u64, bool, bool)> {
-        let (config, search, multiline) = self.ime_config();
+        let (config, search, multiline) = self.ime_config()?;
         if let Some(id) = self.host_io.active_ime_connection()
             && self.host_io.ime_session().config() == Some(&config)
             && self
@@ -337,6 +389,49 @@ impl App {
         });
     }
 
+    fn apply_edit(
+        &mut self,
+        engine: &mut UiEngine,
+        action: Option<ImeAction>,
+        command: Option<EditCommand>,
+    ) -> Result<bool> {
+        let name = match command {
+            None => None,
+            Some(EditCommand::Action(_)) => Some("Action".to_string()),
+            Some(cmd) => Some(format!("{cmd:?}")),
+        };
+        let input = json!({"op":"ime","action":action.map(|a|format!("{a:?}")),"command":name});
+        match self
+            .scene
+            .script
+            .program()
+            .keyboard::<Option<Edit>>(&input)?
+        {
+            None => return Ok(false),
+            Some(Edit::Newline) => self.text("\n"),
+            Some(Edit::Submit) => self.submit(engine),
+            Some(Edit::Blur) => self.blur(),
+            Some(Edit::Key(k)) => {
+                self.key(engine, k);
+            }
+            Some(edit @ (Edit::Copy | Edit::Cut)) => {
+                if let Some(text) = self.input_text().map(str::to_owned)
+                    && self.platform.clipboard().write_text(&text).is_ok()
+                    && matches!(edit, Edit::Cut)
+                {
+                    self.editor.all = true;
+                    self.key(engine, Key::Backspace);
+                }
+            }
+            Some(Edit::Paste) => {
+                if let Ok(Some(t)) = self.platform.clipboard().read_text() {
+                    self.text(&t);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn handle_ime_event(&mut self, engine: &mut UiEngine, ev: ImeEvent) -> Result<bool> {
         match ev {
             ImeEvent::StateChanged { connection, state } => {
@@ -362,21 +457,7 @@ impl App {
                 if !self.editor.active || self.host_io.active_ime_connection() != Some(connection) {
                     return Ok(false);
                 }
-                match action {
-                    ImeAction::Newline => {
-                        self.text("\n");
-                        Ok(true)
-                    }
-                    ImeAction::Search | ImeAction::Done | ImeAction::Go | ImeAction::Send => {
-                        self.submit(engine);
-                        Ok(true)
-                    }
-                    ImeAction::Next => {
-                        self.blur();
-                        Ok(true)
-                    }
-                    _ => Ok(false),
-                }
+                self.apply_edit(engine, Some(action), None)
             }
             ImeEvent::Command {
                 connection,
@@ -385,68 +466,12 @@ impl App {
                 if !self.editor.active || self.host_io.active_ime_connection() != Some(connection) {
                     return Ok(false);
                 }
-                match command {
-                    EditCommand::Action(ImeAction::Newline) => self.text("\n"),
-                    EditCommand::Action(_) => self.submit(engine),
-                    EditCommand::DeleteBackward => {
-                        self.key(engine, Key::Backspace);
-                    }
-                    EditCommand::DeleteForward => {
-                        self.key(engine, Key::Delete);
-                    }
-                    EditCommand::MoveLeft => {
-                        self.key(engine, Key::Left);
-                    }
-                    EditCommand::MoveRight => {
-                        self.key(engine, Key::Right);
-                    }
-                    EditCommand::MoveUp => {
-                        self.key(engine, Key::Up);
-                    }
-                    EditCommand::MoveDown => {
-                        self.key(engine, Key::Down);
-                    }
-                    EditCommand::MoveLineStart | EditCommand::MoveDocStart => {
-                        self.key(engine, Key::Home);
-                    }
-                    EditCommand::MoveLineEnd | EditCommand::MoveDocEnd => {
-                        self.key(engine, Key::End);
-                    }
-                    EditCommand::InsertTab => {
-                        self.key(engine, Key::Tab);
-                    }
-                    EditCommand::InsertBacktab => {
-                        self.key(engine, Key::ShiftTab);
-                    }
-                    EditCommand::SelectAll => {
-                        self.key(engine, Key::SelectAll);
-                    }
-                    EditCommand::Cancel => {
-                        self.key(engine, Key::Escape);
-                    }
-                    EditCommand::Copy => {
-                        if let Some(t) = self.input_text() {
-                            let t = t.to_owned();
-                            let _ = self.platform.clipboard().write_text(&t);
-                        }
-                    }
-                    EditCommand::Cut => {
-                        if let Some(t) = self.input_text() {
-                            let t = t.to_owned();
-                            if self.platform.clipboard().write_text(&t).is_ok() {
-                                self.editor.all = true;
-                                self.key(engine, Key::Backspace);
-                            }
-                        }
-                    }
-                    EditCommand::Paste => {
-                        if let Ok(Some(t)) = self.platform.clipboard().read_text() {
-                            self.text(&t);
-                        }
-                    }
-                    _ => return Ok(false),
-                }
-                Ok(true)
+                let action = if let EditCommand::Action(action) = command {
+                    Some(action)
+                } else {
+                    None
+                };
+                self.apply_edit(engine, action, Some(command))
             }
             ImeEvent::Closed { connection, reason } => {
                 if self.host_io.active_ime_connection() == Some(connection) {

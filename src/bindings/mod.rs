@@ -34,13 +34,21 @@ impl Program {
         Self(runtime)
     }
 
+    #[cfg(test)]
+    entry!(resume);
+
     entry!(
+        platform,
+        controls,
+        watch,
+        drawer,
+        composer,
+        social_controls,
         documents,
         tile_menu,
         preferences,
         tracks,
         downloads,
-        resume,
         keyboard,
         command,
         composition,

@@ -26,6 +26,7 @@ mod input;
 mod media;
 mod navigation;
 mod overlay_motion;
+mod platform_view;
 pub(crate) mod popup;
 mod render;
 mod router;
@@ -1193,26 +1194,7 @@ impl App {
                 }
                 self.dirty
             }
-            PlatformEvent::EditorFocus { id, focused } => {
-                if self.host_io.active_ime_connection() == Some(lim_input::ImeConnectionId(id)) {
-                    if self.discussion.composer.is_some() {
-                        if focused && self.discussion.grid {
-                            self.show_grid(false);
-                            return true;
-                        } else if !focused && !self.discussion.grid && !self.discussion.sending {
-                            self.close_comment(true);
-                            return true;
-                        }
-                    } else if focused {
-                        self.focus_search();
-                        return true;
-                    } else if self.wants_text() {
-                        self.blur();
-                        return true;
-                    }
-                }
-                false
-            }
+            PlatformEvent::EditorFocus { id, focused } => self.platform_editor_focus(id, focused),
             PlatformEvent::ImageMemoryPressure(pressure) => {
                 self.images.set_pressure(pressure);
                 false

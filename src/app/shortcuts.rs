@@ -32,6 +32,7 @@ fn player_operation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PlayerOper
     let key = String::deserialize(d)?;
     [
         "player.toggle",
+        "player.pip",
         "player.volume",
         "player.danmaku",
         "player.subtitles",
@@ -47,13 +48,15 @@ fn player_operation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PlayerOper
     .ok_or_else(|| serde::de::Error::custom("unknown player shortcut"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) enum Shortcut {
     Key(Key),
     Palette,
     Help,
     Pip,
     RefreshList,
+    Copy,
+    Paste,
     MoveQueue(i8),
     Seek(i64),
     Jump(u8),
@@ -69,6 +72,9 @@ fn binding(
     shortcuts: bool,
 ) -> Result<Option<Shortcut>> {
     let name = match key {
+        vendor_keys::COPY => "Copy",
+        vendor_keys::PASTE => "Paste",
+        LogicalKey::INSERT => "Insert",
         vendor_keys::BROWSER_BACK => "Back",
         LogicalKey::ESCAPE => "Escape",
         LogicalKey::ENTER => "Enter",
@@ -94,6 +100,46 @@ fn binding(
      "editing":editing,"shortcuts":shortcuts,"command":mods.control()||mods.meta(),
      "shift":mods.shift(),"alt":mods.alt()}),
     )
+}
+
+#[derive(serde::Deserialize)]
+enum Effect {
+    Key(Key),
+    Copy,
+    Paste,
+    Palette,
+    Help,
+    ClosePalette,
+    Execute(usize),
+    Focus(usize),
+    Move {
+        to: u64,
+        lane: String,
+    },
+    Scroll {
+        lane: String,
+        pixels: f32,
+        pages: f32,
+        edge: Option<u8>,
+    },
+    Volume(f64),
+    Speed(f64),
+    Boost(f64),
+    Seek(i64),
+    Jump(String),
+    Player(#[serde(deserialize_with = "player_operation")] PlayerOperation),
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Plan {
+    effect: Effect,
+    #[serde(default)]
+    release: bool,
+    #[serde(default)]
+    volume_notice: bool,
+    arm: Option<bool>,
+    notice: Option<String>,
+    reveal: Option<String>,
 }
 
 impl Shortcuts {
@@ -162,32 +208,7 @@ impl Shortcuts {
         let repeat = ev.phase == KeyPhase::Repeat;
         let mods = ev.modifiers;
         let ctrl = mods.control() || mods.meta();
-        let shift = mods.shift();
         let editing = app.wants_text();
-        if editing && !mods.alt() && !repeat {
-            let copy = ev.logical == vendor_keys::COPY
-                || (ctrl
-                    && (matches!(ev.logical.as_char(), Some('c' | 'C'))
-                        || ev.logical == LogicalKey::INSERT));
-            let paste = ev.logical == vendor_keys::PASTE
-                || (ctrl && matches!(ev.logical.as_char(), Some('v' | 'V')))
-                || (!ctrl && shift && ev.logical == LogicalKey::INSERT);
-            if copy {
-                if let Some(text) = app.input_text().map(str::to_owned) {
-                    let _ = app.platform.clipboard().write_text(&text);
-                }
-                return EventResult::HANDLED;
-            }
-            if paste {
-                match app.platform.clipboard().read_text() {
-                    Ok(Some(text)) => {
-                        app.text(&text);
-                        return EventResult::HANDLED_REDRAW;
-                    }
-                    Ok(None) | Err(_) => return EventResult::HANDLED,
-                }
-            }
-        }
         let binding = match binding(&app.scene.script.program(), ev.logical, mods, editing, true) {
             Ok(result) => result,
             Err(error) => {
@@ -229,156 +250,156 @@ impl Shortcuts {
         binding: Shortcut,
         repeat: bool,
     ) -> bool {
-        use Shortcut as S;
-        if repeat
-            && !matches!(
-                binding,
-                S::Key(
-                    Key::Left
-                        | Key::Right
-                        | Key::Up
-                        | Key::Down
-                        | Key::PageUp
-                        | Key::PageDown
-                        | Key::Delete
-                        | Key::Backspace
-                ) | S::Seek(_)
-                    | S::StepRate(_)
-                    | S::MoveQueue(_)
-            )
-        {
-            return false;
-        }
-        if self.palette.is_some() {
-            return match binding {
-                S::Palette | S::Key(Key::Back | Key::Escape) => {
-                    self.palette = None;
-                    app.key(engine, Key::Escape)
+        let (overlay, menu_count) = match &app.modal {
+            Some(Modal::Menu(items, _)) => (Some("menu"), items.len()),
+            Some(Modal::Drawer(section)) => (
+                Some(if section == "queue" {
+                    "queue"
+                } else {
+                    "drawer"
+                }),
+                0,
+            ),
+            Some(_) => (Some("other"), 0),
+            None => (None, 0),
+        };
+        let row = app
+            .focus
+            .and_then(|i| app.scene.order.get(i))
+            .and_then(|id| app.scene.actions.get(id))
+            .and_then(|a| match a {
+                Action::Run("queue.play", row) => {
+                    row["index"].as_u64().and_then(|v| u32::try_from(v).ok())
                 }
-                S::Key(Key::Enter) => {
-                    self.palette = None;
-                    app.execute_command(engine)
+                _ => None,
+            });
+        let status = &app.player.status;
+        let event = json!({
+            "op":"press","binding":binding,"repeat":repeat,"palette":self.palette.is_some(),
+            "menuCount":menu_count,"focus":app.focus,"queueRow":row,"overlay":overlay,
+            "split":app.modal.as_ref().is_some_and(|m|m.split(app.fullscreen()||app.pip(),app.w,status.live)),
+            "held":self.right_held,"boosting":self.restore_speed.is_some(),"canBack":app.can_back(),
+            "canNext":app.queue.can_next(),"canPrev":app.queue.can_prev(),
+            "showDanmaku":app.settings["showDanmaku"]==true,"showSubtitles":app.settings["showSubtitles"]==true,
+            "volume":status.volume,"speed":status.speed,"duration":status.duration_ms.to_string(),
+            "route":app.screen.route.name,"room":!app.screen.route.params["roomId"].is_null(),
+            "busy":app.fetching||app.appending||app.mutation.is_some(),"stage":app.in_stage(),"live":status.live,
+            "paused":status.paused,"ended":status.ended,"error":status.error.is_some(),"audio":status.audio_only,
+            "pip":app.pip(),"editing":app.wants_text(),"modal":app.modal.is_some(),"pointer":app.pointer.is_some()
+        });
+        let decision = match app.scene.script.program().keyboard::<Option<Plan>>(&event) {
+            Ok(Some(p)) => p,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("{e}");
+                app.notify("快捷键处理失败");
+                return false;
+            }
+        };
+        if decision.release {
+            self.release_right(app);
+        }
+        if let Some(held) = decision.arm {
+            self.right_held = held;
+        }
+        match decision.effect {
+            Effect::Key(k) => {
+                let handled = app.key(engine, k);
+                if let Some(lane) = decision.reveal {
+                    app.reveal_focus(engine, &lane);
+                } else if decision.notice.is_none() {
+                    return handled;
                 }
-                S::Key(Key::Up | Key::ShiftTab) => app.select_command(engine, false),
-                S::Key(Key::Down | Key::Tab) => app.select_command(engine, true),
-                S::Key(key) => app.key(engine, key),
-                _ => false,
-            };
-        }
-        if app.wants_text() {
-            return match binding {
-                S::Key(key) => app.key(engine, key),
-                _ => false,
-            };
-        }
-        if let S::MoveQueue(direction) = binding {
-            return app.move_focused_row(engine, direction);
-        }
-        // Match render.rs: a wide fullscreen drawer sits alongside the
-        // stage. Its controls and the player's both remain keyboard targets.
-        let split = app
-            .modal
-            .as_ref()
-            .is_some_and(|m| m.split(app.fullscreen() || app.pip(), app.w, app.player.status.live));
-        if app.modal.is_some() && !split {
-            return match binding {
-                S::Key(key) => app.modal_key(engine, key),
-                _ => false,
-            };
-        }
-        match binding {
-            S::Palette => {
-                self.release_right(app);
+            }
+            Effect::Copy => {
+                if let Some(text) = app.input_text().map(str::to_owned) {
+                    let _ = app.platform.clipboard().write_text(&text);
+                }
+            }
+            Effect::Paste => {
+                if let Ok(Some(text)) = app.platform.clipboard().read_text() {
+                    app.text(&text);
+                }
+            }
+            Effect::ClosePalette => {
+                self.palette = None;
+                return app.key(engine, Key::Escape);
+            }
+            Effect::Execute(i) => {
+                self.palette = None;
+                return app.execute_command(engine, i);
+            }
+            Effect::Focus(i) => {
+                if i == 0 || i >= menu_count {
+                    return false;
+                }
+                app.focus = Some(i);
+                app.reveal_focus(engine, "action.menu");
+                app.dirty = true;
+            }
+            Effect::Scroll {
+                lane,
+                pixels,
+                pages,
+                edge,
+            } => {
+                if app.scene.scroll(engine, &lane, |state| {
+                    let y = match edge {
+                        Some(0) => 0.,
+                        Some(_) => state.max_offset()[1],
+                        None => state.offset()[1] + pixels + state.viewport_size()[1] * pages,
+                    };
+                    state.jump_to([0., y])?;
+                    Ok(())
+                }) {
+                    app.moved();
+                }
+            }
+            Effect::Move { to, lane } => return app.move_focused_row(engine, to, &lane),
+            Effect::Palette => {
                 app.open_commands(engine);
                 self.palette = Some(app.menu_id);
             }
-            S::RefreshList if app.list_refreshable() => return app.key(engine, Key::Refresh),
-            S::Key(Key::Right) if app.in_stage() && !app.player.status.live => {
-                if !repeat {
-                    self.right_held = app.can_boost();
-                    app.key(engine, Key::Right);
-                    app.notify("快进 5s");
-                } else if self.right_held && self.restore_speed.is_none() && app.can_boost() {
-                    self.restore_speed = Some(app.player.status.speed);
-                    app.media.boost = true;
-                    app.dispatch(engine, Action::Run("player.speed", json!(2.)));
-                } else {
-                    return false;
-                }
-            }
-            S::Key(Key::Left) if app.in_stage() && !app.player.status.live => {
-                app.key(engine, Key::Left);
-                app.notify("快退 5s");
-            }
-            S::Key(key @ (Key::Up | Key::Down)) if app.in_stage() => {
-                let delta = if key == Key::Up { 5. } else { -5. };
-                let percent = (app.player.status.volume * 100. + delta)
-                    .round()
-                    .clamp(0., 100.);
-                app.dispatch(engine, Action::Run("player.volume", json!(percent / 100.)));
-                app.volume_notice();
-            }
-            S::Key(Key::Back) if !app.can_back() => return false,
-            S::Key(key) => return app.key(engine, key),
-            _ if !app.in_stage() => return false,
-            S::Player("player.volume") => {
-                app.dispatch(engine, run("player.volume"));
-                app.volume_notice();
-            }
-            S::Player("player.toggle") => app.dispatch(engine, run("player.toggle")),
-            _ if app.player.status.live => return false,
-            S::Pip => app.dispatch(engine, run("player.pip")),
-            S::Help => {
-                self.release_right(app);
+            Effect::Help => {
                 app.set_pip(false);
-                app.open_shortcut_menu(engine, help_buttons());
+                let items = app.help_buttons();
+                app.open_shortcut_menu(engine, items);
             }
-            S::Seek(delta) => {
+            Effect::Volume(level) => {
+                app.dispatch(engine, Action::Run("player.volume", json!(level)))
+            }
+            Effect::Speed(speed) => app.dispatch(engine, Action::Run("player.speed", json!(speed))),
+            Effect::Boost(speed) => {
+                self.restore_speed = Some(app.player.status.speed);
+                app.media.boost = true;
+                app.dispatch(engine, Action::Run("player.speed", json!(speed)));
+            }
+            Effect::Seek(delta) => {
                 let target = app.player.status.position_ms.saturating_add_signed(delta);
                 app.dispatch(engine, Action::Run("player.seek", json!(target)));
-                app.notify(if delta < 0 {
-                    "快退 10s"
-                } else {
-                    "快进 10s"
-                });
             }
-            S::Jump(tenth) if app.player.status.duration_ms > 0 => {
-                let Some(ms) = app.scene.script.program().keyboard::<String>(
-                    &json!({"op":"jump","ms":app.player.status.duration_ms.to_string(),"tenth":tenth})
-                ).ok().and_then(|v|v.parse::<u64>().ok()) else{app.notify("无法跳转");return false;};
-                app.dispatch(engine, Action::Run("player.seek", json!(ms)));
-                app.notify(format!("跳转 {}%", tenth * 10));
-            }
-            S::StepRate(direction) => {
-                let Ok(speed) = app.scene.script.program().keyboard::<f64>(
-                    &json!({"op":"rate","speed":app.player.status.speed,"step":direction}),
-                ) else {
-                    app.notify("无法调整倍速");
+            Effect::Jump(ms) => {
+                let Ok(target) = ms.parse::<u64>() else {
+                    app.notify("无法跳转");
                     return false;
                 };
-                self.release_right(app);
-                app.dispatch(engine, Action::Run("player.speed", json!(speed)));
-                app.notify(format!("倍速 {speed}×"));
+                app.dispatch(engine, Action::Run("player.seek", json!(target)));
             }
-            S::Player(name) => {
-                let allowed = match name {
-                    "player.danmaku" => app.settings["showDanmaku"] == true,
-                    "player.subtitles" => app.settings["showSubtitles"] == true,
-                    "player.screenshot" => !app.pip(),
-                    "player.next" => app.queue.can_next(),
-                    "player.prev" => app.queue.can_prev(),
-                    "queue.loopA" | "queue.loopB" | "queue.loopClear" => true,
-                    _ => false,
-                };
-                if !allowed {
-                    return false;
-                }
-                if matches!(name, "player.next" | "player.prev") {
-                    self.release_right(app);
-                }
-                app.dispatch(engine, run(name));
+            Effect::Player(name) => app.dispatch(engine, run(name)),
+        }
+        if let Some(notice) = decision.notice {
+            app.notify(notice);
+        }
+        if decision.volume_notice {
+            let message = app
+                .scene
+                .script
+                .program()
+                .keyboard::<String>(&json!({"op":"volume","volume":app.player.status.volume}));
+            match message {
+                Ok(s) => app.notify(s),
+                Err(e) => app.notify(e.to_string()),
             }
-            _ => return false,
         }
         true
     }
@@ -393,71 +414,7 @@ impl App {
         .unwrap_or_else(|err| {eprintln!("{err}");false})
     }
 
-    fn volume_notice(&mut self) {
-        let volume = (self.player.status.volume * 100.).round();
-        if volume == 0. {
-            self.notify("已静音")
-        } else {
-            self.notify(format!("音量 {volume}%"))
-        }
-    }
-
-    fn list_refreshable(&self) -> bool {
-        self.scene.script.program().keyboard(&json!({"op":"refresh","busy":self.fetching||self.appending||self.mutation.is_some(),
-            "route":self.screen.route.name,"room":!self.screen.route.params["roomId"].is_null()}))
-        .unwrap_or_else(|err|{eprintln!("{err}");false})
-    }
-
-    fn modal_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
-        if matches!(self.modal, Some(Modal::Menu(..)))
-            && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
-        {
-            return self.key(engine, key);
-        }
-        let lane = match self.modal {
-            Some(Modal::Menu(..)) => "action.menu",
-            Some(Modal::Drawer(..)) => "drawer",
-            _ => "",
-        };
-        match key {
-            Key::Back | Key::Escape | Key::Enter => self.key(engine, key),
-            Key::Space if self.focus.is_some() => self.key(engine, key),
-            Key::Tab | Key::ShiftTab => {
-                self.key(engine, key);
-                self.reveal_focus(engine, lane);
-                true
-            }
-            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
-                if !lane.is_empty() =>
-            {
-                if self.scene.scroll(engine, lane, |state| {
-                    let height = state.viewport_size()[1];
-                    let offset = state.offset()[1];
-                    let y = match key {
-                        Key::Home => 0.,
-                        Key::End => state.max_offset()[1],
-                        Key::Up => offset - 48.,
-                        Key::Down => offset + 48.,
-                        Key::PageUp => offset - height * 0.8,
-                        _ => offset + height * 0.8,
-                    };
-                    state.jump_to([0., y])?;
-                    Ok(())
-                }) {
-                    self.moved()
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn move_focused_row(&mut self, engine: &mut UiEngine, direction: i8) -> bool {
-        if let Some(modal) = &self.modal
-            && !matches!(modal, Modal::Drawer(section) if section == "queue")
-        {
-            return false;
-        }
+    fn move_focused_row(&mut self, engine: &mut UiEngine, to: u64, lane: &str) -> bool {
         let action = |i: usize| {
             self.scene
                 .order
@@ -465,12 +422,6 @@ impl App {
                 .and_then(|id| self.scene.actions.get(id))
         };
         let Some(Action::Run("queue.play", row)) = self.focus.and_then(action) else {
-            return false;
-        };
-        let Some(from) = row["index"].as_u64() else {
-            return false;
-        };
-        let Some(to) = from.checked_add_signed(i64::from(direction)) else {
             return false;
         };
         let Some(next) = self.scene.order.iter().position(|id| {
@@ -485,14 +436,7 @@ impl App {
         payload["to"] = json!(to);
         self.dispatch(engine, Action::Run("queue.move", payload));
         self.focus = Some(next);
-        self.reveal_focus(
-            engine,
-            if self.modal.is_some() {
-                "drawer"
-            } else {
-                "page"
-            },
-        );
+        self.reveal_focus(engine, lane);
         true
     }
 
@@ -547,27 +491,11 @@ impl App {
         self.invalidate();
     }
 
-    fn select_command(&mut self, engine: &mut UiEngine, down: bool) -> bool {
+    fn execute_command(&mut self, engine: &mut UiEngine, index: usize) -> bool {
         let Some(Modal::Menu(items, _)) = &self.modal else {
             return false;
         };
-        let count = items.len().saturating_sub(1);
-        if count == 0 {
-            return false;
-        }
-        let current = self.focus.unwrap_or(1).saturating_sub(1);
-        let next = (current + if down { 1 } else { count - 1 }) % count;
-        self.focus = Some(next + 1);
-        self.reveal_focus(engine, "action.menu");
-        self.dirty = true;
-        true
-    }
-
-    fn execute_command(&mut self, engine: &mut UiEngine) -> bool {
-        let Some(Modal::Menu(items, _)) = &self.modal else {
-            return false;
-        };
-        let Some(button) = items.get(self.focus.unwrap_or(1)) else {
+        let Some(button) = items.get(index) else {
             return false;
         };
         let action = button.action.clone();
@@ -584,254 +512,122 @@ impl App {
         true
     }
 
+    fn help_buttons(&self) -> Vec<Button> {
+        match self
+            .scene
+            .script
+            .program()
+            .keyboard::<Vec<String>>(&json!({"op":"help"}))
+        {
+            Ok(labels) => {
+                let len = labels.len();
+                labels
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, title)| {
+                        Button::new(
+                            title,
+                            if i + 1 == len {
+                                run("ui.dismiss")
+                            } else {
+                                Action::None
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            Err(e) => vec![Button::new(e.to_string(), run("ui.dismiss"))],
+        }
+    }
     fn command_buttons(&self) -> Vec<Button> {
+        #[derive(serde::Deserialize)]
+        struct Command {
+            label: String,
+            terms: Option<String>,
+            run: Option<String>,
+            route: Option<crate::bindings::view::Destination>,
+            special: Option<String>,
+            #[serde(default)]
+            params: Value,
+        }
         let draft = self.editor.text.trim();
         let query = draft.to_lowercase();
         let mut items = vec![Button::new(self.command_heading(), Action::None)];
-        match crate::search_ui::palette_jump(&self.scene.script.program(), draft) {
-            Ok(Some(action)) => items.push(Button::new(format!("直达　{draft}"), action)),
-            Err(error) => items.push(Button::new(error.to_string(), Action::None)),
-            Ok(None) => {}
-        }
-        let mut add = |title: &str, keywords: &str, action: Action| {
-            let index = format!("{title} {keywords}").to_lowercase();
-            if query.split_whitespace().all(|word| index.contains(word)) {
-                items.push(Button::new(title, action));
+        let vm = self.scene.script.program();
+        let jump = match crate::search_ui::palette_jump(&vm, draft) {
+            Ok(action) => action,
+            Err(e) => {
+                items.push(Button::new(e.to_string(), Action::None));
+                None
             }
         };
-        for (title, keywords, route) in [
-            (
-                "前往首页",
-                "home shouye discover 发现 推荐",
-                Route::root("home"),
-            ),
-            ("前往我的", "me wode 个人中心", Route::root("me")),
-            (
-                "前往关注动态",
-                "following dynamic dongtai 更新",
-                Route::root("following"),
-            ),
-            ("前往搜索", "search sousuo find 查找", Route::root("search")),
-            (
-                "前往观看历史",
-                "history lishi 观看记录",
-                Route::root("history"),
-            ),
-            (
-                "前往 B 站云端历史",
-                "cloud history 跨设备",
-                Route::new("history", json!({"tab":"cloud"})),
-            ),
-            (
-                "前往我的收藏",
-                "favorites shoucang cloud 收藏夹 云端",
-                Route::root("favorites"),
-            ),
-            (
-                "前往稍后再看",
-                "watch later toview 待看",
-                Route::root("later"),
-            ),
-            (
-                "前往追番追剧",
-                "pgc bangumi anime cinema follow 番剧 影视",
-                Route::new("favorites", json!({"tab":"pgc"})),
-            ),
-            (
-                "每日新番时间表",
-                "timeline schedule bangumi anime guochuang 国创 排期 放送",
-                Route::new("favorites", json!({"tab":"timeline"})),
-            ),
-            (
-                "打开消息中心",
-                "messages inbox xiaoxi notify 通知 回复 点赞",
-                Route::root("messages"),
-            ),
-            (
-                "打开离线缓存",
-                "downloads offline cache huancun 下载",
-                Route::root("downloads"),
-            ),
-            (
-                "打开插件管理",
-                "plugins chajian extension 扩展",
-                Route::root("plugins"),
-            ),
-            (
-                "前往设置",
-                "settings shezhi preferences 偏好",
-                Route::root("settings"),
-            ),
-            (
-                "关于与诊断",
-                "about diagnostics version info 版本 信息",
-                Route::new("settings", json!({"section":"diagnostics"})),
-            ),
-        ] {
-            add(title, &format!("页面 {keywords}"), Action::Go(route));
-        }
-        add(
-            "查看快捷键说明",
-            "页面 shortcuts hotkey keyboard help 热键 键盘 ?",
-            Action::Menu(help_buttons()),
-        );
-        if self.media.playing() {
-            let status = &self.player.status;
-            if !status.live {
-                add(
-                    if status.paused {
-                        "继续播放"
-                    } else {
-                        "暂停播放"
-                    },
-                    "play pause toggle",
-                    run("player.toggle"),
-                );
-                if self.queue.can_next() {
-                    add("播放下一个", "next skip 下一条", run("player.next"));
+        let p = &self.player.status;
+        let request = json!({
+            "op":"palette","draft":!draft.is_empty(),"jump":jump.is_some(),"playing":self.media.playing(),
+            "stage":self.in_stage(),"live":p.live,"paused":p.paused,"canNext":self.queue.can_next(),
+            "audioStream":p.stream_info["audioOnly"]==true,"audio":p.audio_only,
+            "showDanmaku":self.settings["showDanmaku"]==true,"showSubtitles":self.settings["showSubtitles"]==true,
+            "chat":self.live_chat.enabled(),"danmaku":self.tracks.danmaku_enabled(),"subtitles":self.tracks.subtitles_enabled(),
+            "timer":self.media.timer.is_some(),"stopAt":self.media.stop_at,
+            "queueCount":self.queue.extra()["items"].as_array().map_or(0,Vec::len),"plugins":!self.extensions.active_nodes().is_empty()
+        });
+        let commands = match vm.keyboard::<Vec<Command>>(&request) {
+            Ok(c) => c,
+            Err(e) => {
+                items.push(Button::new(e.to_string(), Action::None));
+                return items;
+            }
+        };
+        for mut command in commands {
+            if let Some(terms) = command.terms {
+                let index = format!("{} {terms}", command.label).to_lowercase();
+                if !query.split_whitespace().all(|w| index.contains(w)) {
+                    continue;
                 }
             }
-            if status.stream_info["audioOnly"] != true {
-                add(
-                    if status.audio_only {
-                        "退出纯听模式"
-                    } else {
-                        "切换纯听模式"
-                    },
-                    "audio focus 纯音频 省电",
-                    Action::Run("player.audioFocus", json!(!status.audio_only)),
-                );
-            }
-            if self.settings["showDanmaku"] == true {
-                let on = if status.live {
-                    self.live_chat.enabled()
-                } else {
-                    self.tracks.danmaku_enabled()
-                };
-                add(
-                    if on { "关闭弹幕" } else { "开启弹幕" },
-                    "danmaku dm",
-                    run("player.danmaku"),
-                );
-            }
-            if self.settings["showSubtitles"] == true && !status.live {
-                add(
-                    if self.tracks.subtitles_enabled() {
-                        "关闭视频字幕"
-                    } else {
-                        "开启视频字幕"
-                    },
-                    "subtitle captions cc",
-                    run("player.subtitles"),
-                );
-            }
-            add(
-                "打开音效插件",
-                "plugin audio effect 声效",
-                if self.in_stage() {
-                    Action::Run("player.more", json!("plugins"))
-                } else {
-                    Action::Go(Route::root("plugins"))
-                },
-            );
-            for minutes in [15, 30, 60] {
-                add(
-                    &format!("定时关闭　{minutes} 分钟"),
-                    "sleep timer 睡眠",
-                    Action::Run("player.timer", json!(minutes)),
-                );
-            }
-            add(
-                "定时关闭　播完当前视频停止",
-                "sleep timer end",
-                Action::Run("player.timerEnd", json!("end-of-track")),
-            );
-            if self.media.stop_at.as_deref() == Some("end-of-queue")
-                || self.queue.extra()["items"]
-                    .as_array()
-                    .is_some_and(|v| v.len() > 1)
-            {
-                add(
-                    "定时关闭　播完当前队列停止",
-                    "sleep timer queue end",
-                    Action::Run("player.timerEnd", json!("end-of-queue")),
-                );
-            }
-            if self.media.timer.is_some() || self.media.stop_at.is_some() {
-                add(
-                    "取消定时关闭",
-                    "sleep timer cancel off",
-                    Action::Run("player.timer", json!(0)),
-                );
-            }
-            if !self.extensions.active_nodes().is_empty() {
-                add(
-                    "全部停用（直通音频输出）",
-                    "audio plugins bypass 音效",
-                    Action::Run("player.pluginBypass", json!(true)),
-                );
-            }
-        }
-        for (title, mode) in [
-            ("外观　跟随系统", "system"),
-            ("外观　浅色（纯白）", "light"),
-            ("外观　深色", "dark"),
-        ] {
-            add(
-                title,
-                &format!("theme appearance 主题 {mode}"),
-                Action::Run("settings.update", json!({"themeMode":mode})),
-            );
-        }
-        if !draft.is_empty() {
-            for (title, tab) in [("视频", "video"), ("UP 主", "user"), ("直播", "live")] {
-                items.push(Button::new(
-                    format!("搜索{title}「{draft}」"),
-                    Action::Go(Route::new(
-                        "search",
-                        json!({"query":draft,"tab":tab,"literal":true}),
-                    )),
-                ));
-            }
+            let action = match (command.special.as_deref(), command.route, command.run) {
+                (Some("Jump"), _, _) => {
+                    let Some(a) = jump.clone() else { continue };
+                    command.label.push_str(draft);
+                    a
+                }
+                (Some("Help"), _, _) => Action::Menu(self.help_buttons()),
+                (Some("Literal"), Some(route), _) => {
+                    command.label.push_str(&format!("「{draft}」"));
+                    command.params["query"] = json!(draft);
+                    Action::Go(Route::new(route.0, command.params))
+                }
+                (None, Some(route), _) => Action::Go(Route::new(route.0, command.params)),
+                (None, None, Some(key)) => {
+                    let Some(method) = [
+                        "player.toggle",
+                        "player.next",
+                        "player.audioFocus",
+                        "player.danmaku",
+                        "player.subtitles",
+                        "player.more",
+                        "player.timer",
+                        "player.timerEnd",
+                        "player.pluginBypass",
+                        "settings.update",
+                    ]
+                    .into_iter()
+                    .find(|m| *m == key) else {
+                        items.push(Button::new("无效的快捷命令", Action::None));
+                        continue;
+                    };
+                    Action::Run(method, command.params)
+                }
+                _ => {
+                    items.push(Button::new("无效的快捷命令", Action::None));
+                    continue;
+                }
+            };
+            items.push(Button::new(command.label, action));
         }
         items
     }
 }
-
-fn help_buttons() -> Vec<Button> {
-    let mut items = vec![Button::new("快捷键说明", Action::None)];
-    items.extend(
-        HELP.iter()
-            .map(|(key, label)| Button::new(format!("{key}　　{label}"), Action::None)),
-    );
-    items.push(Button::new("关闭", run("ui.dismiss")));
-    items
-}
-
-const HELP: &[(&str, &str)] = &[
-    ("Space / K", "播放 / 暂停"),
-    ("← / →", "快退 / 快进 5 秒"),
-    ("J / L", "快退 / 快进 10 秒"),
-    ("0–9", "跳转至 0%–90% 进度"),
-    ("[ / ]", "降低 / 提高播放速度"),
-    ("长按 →", "2.0× 倍速快进（松手恢复）"),
-    ("↑ / ↓", "增大 / 减小音量"),
-    ("M", "静音 / 取消静音"),
-    ("F", "切换全屏"),
-    ("D", "开关弹幕（开启弹幕后可用）"),
-    ("C", "开关字幕（开启字幕后可用）"),
-    ("S", "截取当前画面（PNG）"),
-    ("Esc", "关闭面板 / 退出全屏"),
-    ("A", "设定 A-B 循环起点"),
-    ("B", "设定 A-B 循环终点"),
-    ("X", "清除 A-B 循环"),
-    ("N / P", "下一个 / 上一个"),
-    ("Alt + ↑ / ↓", "调整队列顺序（聚焦队列时）"),
-    ("Ctrl / Cmd + K", "打开快捷命令"),
-    ("Ctrl / Cmd + Shift + M", "桌面端小窗置顶"),
-    ("R", "刷新当前列表"),
-    ("?", "快捷键说明（播放页）"),
-];
 
 #[cfg(test)]
 mod tests {
@@ -1049,7 +845,7 @@ mod tests {
         assert!(!keys.release_right(&mut app));
         keys.press(&mut app, &mut engine, right, false);
         keys.press(&mut app, &mut engine, right, true);
-        app.dispatch(&mut engine, Action::Menu(help_buttons()));
+        app.dispatch(&mut engine, Action::Menu(app.help_buttons()));
         keys.sync(&mut app, &mut engine);
         assert!(app.modal.is_some() && !app.media.boost);
         assert_eq!(app.player.status.speed, 1.25);

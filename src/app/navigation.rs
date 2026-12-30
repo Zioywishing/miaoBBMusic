@@ -227,79 +227,29 @@ impl App {
     }
 
     fn load_with_hints(&mut self, retain: bool, reuse_shared: bool) {
-        let mut route = self.screen.route.clone();
-        if route.name == "player" {
-            route = self
-                .media
-                .route
-                .clone()
-                .unwrap_or_else(|| Route::root("home"));
-        }
-        if route.name == "space"
-            && (reuse_shared || self.screen.stale)
-            && self.screen.page.extra["profile"].is_object()
-        {
-            route.params["_profile"] = self.screen.page.extra["profile"].clone();
-        }
-        if reuse_shared {
-            let old = &self.screen.page.extra;
-            match route.name {
-                "live"
-                    if route.params["roomId"].is_null()
-                        && route.params["tab"] != "followed"
-                        && old["areas"].is_array() =>
-                {
-                    route.params["_areas"] = old["areas"].clone();
-                }
-                "ranking"
-                    if route.params["board"] == "weekly" && old["weeklyIssues"].is_array() =>
-                {
-                    route.params["_weeklyIssues"] = old["weeklyIssues"].clone();
-                }
-                "favorites"
-                    if route.params["tab"] == "cloud"
-                        && num(&route.params["folderId"]) > 0
-                        && s(&route.params["pick"]).is_empty()
-                        && num(&route.params["srcFolderId"]) == 0
-                        && old["folders"].is_array() =>
-                {
-                    route.params["_keepFolders"] = json!(true);
-                    if let Some(folder) = old["folders"]
-                        .as_array()
-                        .and_then(|arr| arr.iter().find(|f| f["id"] == route.params["folderId"]))
-                    {
-                        let subscribed = folder["ownership"] == "collected";
-                        if route.params["readOnly"].is_null() {
-                            route.params["readOnly"] = json!(subscribed);
-                        }
-                        if route.params["subscribed"].is_null() {
-                            route.params["subscribed"] = json!(subscribed);
-                        }
-                    }
-                }
-                "messages" if route.params["cursorId"].is_null() && old["unread"].is_object() => {
-                    route.params["unread"] = old["unread"].clone();
-                }
-                "detail" if old["supplemented"] == true => {
-                    route.params["_keepSupplement"] = json!(true);
-                }
-                "search" if route.params["_skipHistory"].is_null() => {
-                    route.params["_skipHistory"] = json!(true);
-                }
-                _ => {}
-            }
-        }
+        use router::{Inbox, Source};
+        let request = self.load_request(reuse_shared);
         self.cancel_requests();
-        if route.name == "following" {
+        let (route, options) = match request {
+            Ok(request) => request,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.retry = Some(Action::Refresh);
+                self.invalidate();
+                return;
+            }
+        };
+        if options.portal {
             self.ensure_portal(false);
         }
-        if route.name == "messages" {
+        if !matches!(options.inbox, Inbox::None) {
             self.inbox.load_epoch = self.inbox.epoch;
-            if self.inbox.counts.is_object() && self.screen.stale {
+            if matches!(options.inbox, Inbox::Restore) {
                 self.screen.edit().extra["unread"] = self.inbox.counts.clone();
             }
         }
-        if self.load_extension_page(&route) {
+        if matches!(options.source, Source::Extension) {
+            self.load_extension_page(&route);
             self.invalidate();
             return;
         }
@@ -311,19 +261,18 @@ impl App {
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
         let revision = self.media.track_revision;
-        let fetch_snapshot = std::mem::take(&mut self.need_snapshot)
-            || (route.name == "home"
-                && self.settings["showHomeCategories"] == true
-                && !s(&route.params["category"]).is_empty());
+        let fetch_snapshot = options.snapshot;
+        self.need_snapshot = false;
         let program = self.scene.script.program();
-        let plan = match program.navigation::<bool>(&json!({"op":"source","name":route.name})) {
-            Ok(library) => (library, catalog::plan(&program, &route, &self.settings)),
-            Err(e) => (false, Err(e.to_string())),
-        };
+        let detail = matches!(options.source, Source::Detail);
+        let plan = (
+            matches!(options.source, Source::Library),
+            catalog::plan(&program, &route, &self.settings),
+        );
         self.request = Some(
             self.runtime
                 .spawn(async move {
-                    if route.name == "detail" {
+                    if detail {
                         let detail = match plan.1 {
                             Ok(_) => catalog::fetch_detail(&host, &route).await,
                             Err(error) => Err(error),
@@ -869,6 +818,7 @@ impl App {
                 if self.auth["user"]["id"] != v["auth"]["user"]["id"]
                     || self.auth["status"] != v["auth"]["status"]
                 {
+                    self.pointer_cancel(engine);
                     self.tab_cache.clear();
                     self.reset_account_views();
                     self.scene.clear_text();
@@ -1486,24 +1436,39 @@ impl App {
         true
     }
     pub(super) fn refresh_page(&mut self) {
+        let plan = self
+            .scene
+            .script
+            .program()
+            .navigation::<router::Refresh>(&json!({
+                "op":"refresh","name":self.screen.route.name,"stale":self.screen.stale,
+                "index":self.screen.route.params["freshIdx"].as_u64().map(|v|v.to_string()),
+            }));
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => return self.notify(e.to_string()),
+        };
         self.images.retry_failed();
         self.need_snapshot = true;
         self.tab_cache.invalidate_prefix(self.screen.route.name);
-        if self.screen.route.name == "following" {
+        if plan.portal {
             self.following.tabs.clear();
             self.ensure_portal(true);
         }
-        if self.screen.route.name == "home" {
+        if let Some(value) = plan.index {
+            let Ok(index) = value.parse::<u64>() else {
+                return self.notify("刷新序号无效");
+            };
             let p = &mut self.screen.route.params;
-            p["freshIdx"] = json!(p["freshIdx"].as_u64().unwrap_or(1) + 1);
+            p["freshIdx"] = json!(index);
             p["page"] = json!(1);
         }
-        if matches!(self.screen.route.name, "home" | "ranking" | "search") {
+        if plan.scroll {
             let mut pos = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
             pos.insert("page", [0., 0.]);
             self.offsets = Some(pos);
         }
-        self.load(!self.screen.stale)
+        self.load(plan.retain)
     }
 
     /// Evicts stale HTTP connection pools across NativeHost and Images on every
@@ -1534,36 +1499,48 @@ impl App {
         self.scan = true;
         self.dirty = true;
 
-        if self.fetching {
-            let retain = !self.loading;
-            self.load(retain);
-        } else if self.appending {
-            if let Some(handle) = self.request.take() {
-                handle.abort();
-            }
-            self.appending = false;
-            self.append();
-        } else if self.error.is_some() {
-            match self.retry.clone() {
-                Some(Action::Run("ui.append", _)) => {
-                    self.error = None;
-                    self.append();
+        use router::{Portal, Retry};
+        let retry = self.error.as_ref().and_then(|_| match &self.retry {
+            Some(Action::Run("ui.append", _)) => Some("append"),
+            Some(Action::Refresh) => Some("refresh"),
+            _ => None,
+        });
+        let plan=self.scene.script.program().navigation::<router::Reconnect>(&json!({
+            "op":"reconnect","name":self.screen.route.name,"fetching":self.fetching,"appending":self.appending,
+            "loading":self.loading,"retry":retry,"stale":self.screen.stale,"extra":self.extras.is_some(),
+            "portalPending":self.following.loading,"portalMissing":self.following.portal.is_null(),
+        }));
+        match plan {
+            Err(error) => self.notify(error.to_string()),
+            Ok(recovery) => {
+                match recovery.request {
+                    Retry::None => (),
+                    Retry::Replace => self.load(false),
+                    Retry::Retain => self.load(true),
+                    Retry::Append => {
+                        if let Some(handle) = self.request.take() {
+                            handle.abort();
+                        }
+                        self.appending = false;
+                        self.append();
+                    }
+                    Retry::Retry => {
+                        self.error = None;
+                        self.append();
+                    }
                 }
-                Some(Action::Refresh) => {
-                    self.load(!self.screen.stale);
+                if recovery.supplement {
+                    self.supplement();
                 }
-                _ => {}
+                match recovery.portal {
+                    Portal::Refresh => {
+                        self.following.loading = false;
+                        self.ensure_portal(true);
+                    }
+                    Portal::Ensure => self.ensure_portal(false),
+                    Portal::None => (),
+                }
             }
-        }
-
-        if self.extras.is_some() {
-            self.supplement();
-        }
-        if self.following.loading {
-            self.following.loading = false;
-            self.ensure_portal(true);
-        } else if self.screen.route.name == "following" && self.following.portal.is_null() {
-            self.ensure_portal(false);
         }
         if self.player.on_network_changed(true) {
             self.invalidate();

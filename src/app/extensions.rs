@@ -518,10 +518,7 @@ impl App {
         }
     }
 
-    pub(super) fn load_extension_page(&mut self, route: &Route) -> bool {
-        if !matches!(route.name, "plugin" | "plugins") {
-            return false;
-        }
+    pub(super) fn load_extension_page(&mut self, route: &Route) {
         self.screen.page = Page::default().into();
         self.screen.stale = false;
         let event = json!({"type":"surface","page":route.name,"detail":s(&route.params["id"]),
@@ -537,7 +534,6 @@ impl App {
             },
             Err(_) => self.notify("无法打开插件页面"),
         }
-        true
     }
 
     // Only enter the VM when a navigation or modal input changes. A parent

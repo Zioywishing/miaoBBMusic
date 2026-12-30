@@ -1,11 +1,12 @@
 //! PlayerView's dark settings panel. All coordinates inside the scroll lane
 //! are local to the panel. The stage owner handles motion and outside clicks.
 use crate::{
-    controls::{live_line, live_quality},
+    controls::live_line,
     model::{Action, Block, Button, Page, Route},
     playback::Status,
     ui::{Palette, Ui},
 };
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use skia_safe::{
     AutoCanvasRestore, BlurStyle, ClipOp, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin,
@@ -13,16 +14,13 @@ use skia_safe::{
     font_style::{Slant, Width},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
-use std::cell::Cell;
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 type Box4 = [f32; 4];
-const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
-const RATIOS: [(&str, &str); 4] = [
-    ("fit", "适应"),
-    ("fill", "填充"),
-    ("16:9", "16:9"),
-    ("4:3", "4:3"),
-];
 const DRAWER_SECTION_KEYS: [&str; 15] = [
     "drawer.section.hub",
     "drawer.section.quality",
@@ -45,23 +43,107 @@ thread_local! {
     static LAST_DRAWER_CUE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-fn section_key(section: &str) -> &'static str {
-    match section {
-        "quality" => "drawer.section.quality",
-        "line" => "drawer.section.line",
-        "audio" | "audioQuality" => "drawer.section.audio",
-        "speed" => "drawer.section.speed",
-        "sleep" | "timer" => "drawer.section.sleep",
-        "plugins" | "scenes" | "audioScenes" => "drawer.section.plugins",
-        "settings" | "display" => "drawer.section.display",
-        "info" => "drawer.section.info",
-        "queue" => "drawer.section.queue",
-        "loop" => "drawer.section.loop",
-        "subtitles" | "tracks" => "drawer.section.subtitles",
-        "danmaku" => "drawer.section.danmaku",
-        "download" => "drawer.section.download",
-        "extension" => "drawer.section.extension",
-        _ => "drawer.section.hub",
+// Pure projections only. One last input per fixed domain, independent of frame
+// time, VM handles, media URLs, playlist contents and platform resources.
+struct CachedPlan {
+    key: &'static str,
+    input: Value,
+    output: Rc<dyn Any>,
+}
+thread_local! {
+    static PLANS: RefCell<Vec<CachedPlan>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cached<T: 'static>(
+    key: &'static str,
+    input: Value,
+    build: impl FnOnce(&Value) -> Result<T, String>,
+) -> Result<Rc<T>, String> {
+    if let Some(plan) = PLANS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|p| p.key == key && p.input == input)
+            .and_then(|p| p.output.clone().downcast::<T>().ok())
+    }) {
+        return Ok(plan);
+    }
+    // Never hold a cache borrow while entering the shared script engine.
+    let plan = Rc::new(build(&input)?);
+    PLANS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|p| p.key != key);
+        cache.push(CachedPlan {
+            key,
+            input,
+            output: plan.clone(),
+        });
+    });
+    Ok(plan)
+}
+
+fn decide<T: DeserializeOwned + 'static>(
+    vm: &Program,
+    key: &'static str,
+    mut input: Value,
+) -> Result<Rc<T>, String> {
+    input["type"] = json!(key);
+    cached(key, input, |event| {
+        vm.drawer(event)
+            .map_err(|_| "播放器设置加载失败，请重新打开".into())
+    })
+}
+
+#[derive(Deserialize)]
+struct Header {
+    section: String,
+    title: String,
+    back: Option<String>,
+    popup: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Pick {
+    Quality,
+    Line,
+    Audio,
+    Speed,
+    Timer,
+    TimerEnd,
+    Aspect,
+    Download,
+    Mode,
+    Area,
+    None,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    label: String,
+    active: bool,
+    action: Pick,
+    value: Value,
+}
+impl Choice {
+    fn action(&self) -> Action {
+        let value = self.value.clone();
+        match self.action {
+            Pick::Quality => Action::Run("player.quality", value),
+            Pick::Line => Action::Run("player.line", value),
+            Pick::Audio => Action::Run("player.audioQuality", value),
+            Pick::Speed => Action::Run("player.speed", json!(value.as_f64())),
+            Pick::Timer => Action::Run("player.timer", value),
+            Pick::TimerEnd => Action::Run("player.timerEnd", value),
+            Pick::Aspect => params(json!({"aspectRatio":value})),
+            Pick::Download => params(json!({"drawerQuality":value})),
+            Pick::Mode => params(json!({"drawerDmMode":value})),
+            Pick::Area => Action::Run("tracks.style", json!({"key":"area","value":value})),
+            Pick::None => Action::None,
+        }
+    }
+    fn button(&self) -> Button {
+        Button::new(&self.label, self.action()).active(self.active)
     }
 }
 
@@ -275,7 +357,8 @@ impl Flow<'_, '_> {
 }
 
 struct Drawer<'a> {
-    section: &'a str,
+    header: &'a Header,
+    vm: Program,
     status: &'a Status,
     tracks: &'a [Block],
     queue: &'a Page,
@@ -302,8 +385,33 @@ pub fn render(
     }
     let route = &ui.route.params;
     let props = &route["playerUi"];
+    let vm = ui.scene.script.program();
+    let full = props["fullscreen"] == true;
+    let header = match decide::<Header>(
+        &vm,
+        "route",
+        json!({"section":section,"fromHub":props["sidebarFromHub"]!=false,"live":status.live,"full":full}),
+    ) {
+        Ok(plan) => plan,
+        Err(message) => {
+            ui.text(
+                &message,
+                sx + 16.,
+                sy + 16.,
+                sw - 32.,
+                14.,
+                false,
+                ui.p.ink,
+                1,
+            );
+            ui.hit(sx, sy, sw, sh, run("ui.dismiss"));
+            return;
+        }
+    };
+    let section = header.section.as_str();
     let d = Drawer {
-        section,
+        header: &header,
+        vm,
         status,
         tracks,
         queue,
@@ -315,7 +423,7 @@ pub fn render(
                 .as_bool()
                 .unwrap_or(cfg!(target_os = "android")),
     };
-    let full = props["fullscreen"] == true;
+
     let embedded = !full
         && matches!(ui.route.name, "detail" | "player" | "live")
         && (sw < ui.w - 1. || sh < ui.h - 1.);
@@ -329,8 +437,7 @@ pub fn render(
     } else {
         (ui.w * 0.88).min(360.)
     };
-    let downloads =
-        (section == "download").then(|| download_candidates(&ui.scene.script.program(), props));
+    let downloads = (section == "download").then(|| download_candidates(&d.vm, props));
     let has_handle = sheet && !embedded;
     // Keep horizontal/vertical header chrome invariant between single and batch
     // download states so candidates finishing never shifts the drawer header.
@@ -351,7 +458,7 @@ pub fn render(
     if full {
         ui.p = Palette::new(true);
     }
-    if full && live_selector(status.live, section) {
+    if header.popup {
         d.live_options(ui, popup, stage);
         ui.p = old;
         return;
@@ -384,18 +491,20 @@ pub fn render(
         backdrop(ui, [x, y, width, height], sheet, split, full);
     }
     ui.hit(x, y, width, height, Action::None);
-    let active_key = section_key(section);
+
     let mut section_slots = None;
     for key in DRAWER_SECTION_KEYS {
-        let slots = ui
-            .scene
-            .disclosures
-            .bind(ui.engine, key, key == active_key, ui.scene.reduced);
-        if key == active_key {
+        let slots = ui.scene.disclosures.bind(
+            ui.engine,
+            key,
+            key.strip_prefix("drawer.section.") == Some(section),
+            ui.scene.reduced,
+        );
+        if key.strip_prefix("drawer.section.") == Some(section) {
             section_slots = slots;
         }
     }
-    if !matches!(section, "subtitles" | "tracks") {
+    if section != "subtitles" {
         LAST_DRAWER_CUE.with(|c| c.set(None));
     }
     let mut active_cue_scroll: Option<(usize, f32, f32)> = None;
@@ -430,7 +539,7 @@ pub fn render(
                 );
                 end = flow.y;
                 return;
-            } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
+            } else if section == "plugins" {
                 flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
                 flow.y += 4.;
             }
@@ -512,40 +621,6 @@ fn backdrop(ui: &mut Ui<'_>, [x, y, w, h]: Box4, sheet: bool, split: bool, full:
         });
         ui.rect(x, y, 1., h, 0., Color::new(0x14ffffff));
     }
-}
-
-fn quality(value: u32, live: bool) -> String {
-    if live {
-        return live_quality(value).into();
-    }
-    match value {
-        0 => "默认",
-        6 => "240P",
-        16 => "360P",
-        32 => "480P",
-        64 => "720P",
-        74 => "720P 60帧",
-        80 => "1080P",
-        112 => "1080P 高码率",
-        116 => "1080P 60帧",
-        120 => "4K",
-        125 => "HDR",
-        126 => "杜比视界",
-        127 => "8K",
-        _ => return format!("画质 {value}"),
-    }
-    .into()
-}
-fn audio(value: u32) -> String {
-    match value {
-        0 => "默认",
-        30216 => "标准 · 64K AAC",
-        30232 => "清晰 · 132K AAC",
-        30280 => "高品质 · 192K AAC",
-        30251 => "Hi-Res 无损 · FLAC",
-        _ => return format!("音轨 {value}"),
-    }
-    .into()
 }
 
 // The web quality menu describes the selected tier. Only the stream can
@@ -649,17 +724,50 @@ fn spec(fields: &[&str]) -> String {
     if out.is_empty() { "—".into() } else { out }
 }
 
-enum HubRow<'a> {
-    Link(&'a str, String, Action),
-    AudioFocus(bool),
-    Volume(f32),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum NativeLabel {
+    Quality,
+    Codec,
+    Line,
+    Subtitle,
+    Timer,
+    Dimensions,
+    VideoSpec,
+    AudioSpec,
+    Chain,
 }
-impl HubRow<'_> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Label {
+    Text(String),
+    Ref { native: NativeLabel },
+}
+#[derive(Deserialize)]
+struct Group {
+    title: String,
+    rows: Vec<HubRow>,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum HubRow {
+    Link {
+        label: String,
+        meta: Label,
+        target: Option<String>,
+    },
+    Focus {
+        on: bool,
+        next: bool,
+    },
+    Volume,
+}
+impl HubRow {
     fn height(&self) -> f32 {
         match self {
-            Self::Link(..) => 46.,
-            Self::AudioFocus(_) => 58.4,
-            Self::Volume(_) => 71.9,
+            Self::Link { .. } => 46.,
+            Self::Focus { .. } => 58.4,
+            Self::Volume => 71.9,
         }
     }
 }
@@ -721,15 +829,14 @@ impl Drawer<'_> {
             Vec::len,
         )
     }
-    fn queue_label(&self) -> (&'static str, String) {
-        let eps = self.episodes();
-        let chapters = if self.chapters().is_empty() && self.settings["showVideoChapters"] != false
-        {
+    fn queue_facts(&self) -> Value {
+        let chapters = self.chapters().len();
+        let track_chapters = if chapters == 0 && self.settings["showVideoChapters"] != false {
             track_blocks(self.tracks, "章节", "")
                 .iter()
-                .filter(|block| {
+                .filter(|b| {
                     matches!(
-                        block,
+                        b,
                         Block::Row {
                             action: Action::Run("player.seek", _),
                             ..
@@ -738,50 +845,13 @@ impl Drawer<'_> {
                 })
                 .count()
         } else {
-            self.chapters().len()
+            0
         };
-        if !self.queue_enabled() {
-            if eps > 0 {
-                return ("合集", format!("{eps} 集"));
-            }
-            if chapters > 0 {
-                return ("章节", format!("{chapters} 章"));
-            }
-            let parts = self.parts().len();
-            if parts > 1 {
-                return ("分 P", format!("{parts} P"));
-            }
-            let extra = &self.queue.extra;
-            let meta = if s(&extra["playMode"]) == "single" {
-                "单曲循环"
-            } else if extra["autoNext"]
-                .as_bool()
-                .unwrap_or(self.settings["autoPlayNext"] == true)
-            {
-                "自动连播"
-            } else {
-                "顺序播放"
-            };
-            return ("播放模式", meta.into());
-        }
-        let count = self.queue_count();
-        let title = if eps > 0 {
-            "合集与队列"
-        } else if chapters > 0 {
-            "章节与队列"
-        } else {
-            "播放队列与分 P"
-        };
-        let meta = if count > 0 {
-            format!("{count} 首")
-        } else if eps > 0 {
-            format!("合集 · {eps} 集")
-        } else if chapters > 0 {
-            format!("章节 · {chapters} 章")
-        } else {
-            format!("{} P", self.parts().len())
-        };
-        (title, meta)
+        let extra = &self.queue.extra;
+        json!({"enabled":self.queue_enabled(),"count":self.queue_count(),
+        "episodes":self.episodes().min(u32::MAX as usize),"parts":self.parts().len(),
+        "chapters":chapters,"trackChapters":track_chapters,"playMode":s(&extra["playMode"]),
+        "autoNext":extra["autoNext"].as_bool().unwrap_or(self.settings["autoPlayNext"]==true)})
     }
     fn audio_focus(&self) -> bool {
         self.props["audioFocusMode"]
@@ -818,40 +888,55 @@ impl Drawer<'_> {
             .integer("audioQuality")
             .unwrap_or(self.status.audio_quality)
     }
-    fn video_quality(&self) -> String {
-        self.props["qualityLabel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map_or_else(
-                || quality(self.video_quality_id(), self.status.live),
-                str::to_owned,
-            )
-    }
-    fn audio_quality(&self) -> String {
-        let qn = self.audio_quality_id();
-        let info = self.stream();
-        if qn == 0 || (qn == 30251 && !info.hires_flac(qn)) {
-            let label = info.codec("audioCodecLabel", "audioCodec");
-            return if label.is_empty() {
-                "默认".into()
-            } else {
-                label.into()
-            };
-        }
-        audio(qn)
-    }
-    fn aspect(&self) -> (&'static str, &'static str) {
-        let v = self
+    fn aspect(&self) -> &str {
+        s(self
             .route
             .get("aspectRatio")
             .or_else(|| self.props.get("aspectRatio"))
-            .unwrap_or(&self.settings["aspectRatio"]);
-        RATIOS
-            .iter()
-            .copied()
-            .find(|(k, _)| *k == s(v))
-            .unwrap_or(RATIOS[0])
+            .unwrap_or(&self.settings["aspectRatio"]))
+    }
+    fn label(&self, label: &Label) -> String {
+        let info = self.stream();
+        let Label::Ref { native } = label else {
+            let Label::Text(text) = label else {
+                unreachable!()
+            };
+            return text.clone();
+        };
+        match native {
+            NativeLabel::Quality => s(&self.props["qualityLabel"]).trim().to_owned(),
+            NativeLabel::Line => live_line(&self.status.lines, self.status.line).into_owned(),
+            NativeLabel::Timer => s(&self.props["sleepLabel"]).into(),
+            NativeLabel::Subtitle => buttons(self.tracks, "tracks.primary")
+                .find(|b| b.active)
+                .map(|b| b.label.clone())
+                .unwrap_or_default(),
+            NativeLabel::Codec => info.codec("audioCodecLabel", "audioCodec").into(),
+            NativeLabel::Dimensions => {
+                let mut text = format!(
+                    "{} × {}",
+                    info.integer("videoWidth").unwrap_or_default(),
+                    info.integer("videoHeight").unwrap_or_default()
+                );
+                if let Some(fps) = info.number("fps") {
+                    text += &format!(" · {}fps", (fps * 100.).round() / 100.);
+                }
+                text
+            }
+            NativeLabel::VideoSpec => spec(&[
+                info.codec("videoCodecLabel", "videoCodec"),
+                &info.bitrate("videoBitrateKbps"),
+            ]),
+            NativeLabel::AudioSpec => info.audio_spec(),
+            NativeLabel::Chain => {
+                let chain = self.plugin_names();
+                if chain.is_empty() {
+                    "直通（未启用插件）".into()
+                } else {
+                    chain.join(" → ")
+                }
+            }
+        }
     }
     fn mirror(&self) -> bool {
         self.route
@@ -863,83 +948,13 @@ impl Drawer<'_> {
     fn points(&self) -> [Option<u64>; 2] {
         ["loopA", "loopB"].map(|k| self.props.get(k).unwrap_or(&self.queue.extra[k]).as_u64())
     }
-    fn subtitle_meta(&self) -> &str {
-        if self.props["subtitleStatus"] == "loading"
-            || self.tracks.iter().any(
-                |b| matches!(b,Block::Row{title,meta,..} if title=="在线字幕" && meta=="正在加载…"),
-            )
-        {
-            return "加载中";
-        }
-        let Some(first) = button(self.tracks, "tracks.primary") else {
-            if self.props["subtitleNeedLogin"] == true
-                || self
-                    .tracks
-                    .iter()
-                    .any(|b| matches!(b,Block::Text(v) if v.contains("登录")))
-            {
-                return "需登录";
-            }
-            return "暂无";
-        };
-        if self.props["subtitleActive"] == false {
-            return "已关";
-        }
-        if first.active {
-            return &first.label;
-        }
-        buttons(self.tracks, "tracks.primary")
-            .find(|b| b.active)
-            .map_or("已关", |b| &b.label)
-    }
-
     fn header(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
         let theme = ui.p;
-        let title = match self.section {
-            "extension" => "播放器插件",
-            "plugins" | "scenes" | "audioScenes" => "音效与插件",
-            "tracks" | "subtitles" => "字幕",
-            "loop" => "区间循环与书签",
-            "sleep" | "timer" => "定时关闭",
-            "danmaku" => "弹幕设置",
-            "info" => "媒体信息",
-            "display" | "settings" => "画面设置",
-            "download" => "缓存到本地",
-            "queue" if !self.queue_enabled() => {
-                if self.episodes() > 0 {
-                    "合集"
-                } else if !self.chapters().is_empty() {
-                    "章节"
-                } else if self.parts().len() > 1 {
-                    "分 P"
-                } else {
-                    "播放模式"
-                }
-            }
-            "queue" if self.episodes() > 0 => "合集与队列",
-            "queue" => "播放队列",
-            "quality" => "画质",
-            "line" => "线路",
-            "audio" | "audioQuality" => "音轨质量",
-            "speed" => "播放速度",
-            _ => "播放器设置",
-        };
-        let back = title != "播放器设置" && self.props["sidebarFromHub"] != false;
+        let title = &self.header.title;
         let bar_area = Rect::from_xywh((x - 10.).max(0.), (y - 3.).max(0.), w + 20., 44.);
         let bar = crate::components::TopBar::layout(bar_area, 44., 0.);
-        if back {
-            crate::components::icon_button(
-                ui,
-                bar.back,
-                "back",
-                18.,
-                theme.ink,
-                more(if self.section == "extension" {
-                    "plugins"
-                } else {
-                    ""
-                }),
-            );
+        if let Some(parent) = &self.header.back {
+            crate::components::icon_button(ui, bar.back, "back", 18., theme.ink, more(parent));
             left(
                 ui,
                 [
@@ -963,139 +978,58 @@ impl Drawer<'_> {
     }
 
     fn content(&self, f: &mut Flow<'_, '_>) -> Option<(usize, f32, f32)> {
-        match self.section {
-            "quality" | "audio" | "audioQuality" | "speed" | "line" => self.options(f),
-            "sleep" | "timer" => self.sleep(f),
-            "plugins" | "scenes" | "audioScenes" => self.plugins(f),
-            "settings" | "display" => self.display(f),
+        match self.header.section.as_str() {
+            "quality" | "audio" | "speed" | "line" => self.options(f),
+            "sleep" => self.sleep(f),
+            "plugins" => self.plugins(f),
+            "display" => self.display(f),
             "info" => self.info(f),
             "queue" => self.queue(f),
             "loop" => self.practice(f),
-            "subtitles" | "tracks" => return self.subtitles(f),
+            "subtitles" => return self.subtitles(f),
             "danmaku" => self.danmaku(f),
-            _ => self.hub(f),
+            "hub" => self.hub(f),
+            _ => f.notice("无法打开播放器设置"),
         }
         None
     }
 
     fn hub(&self, f: &mut Flow<'_, '_>) {
-        use HubRow::*;
         let st = self.status;
-        let mut play = Vec::new();
-        let available = |ok: bool, tab: &str| {
-            if ok && self.props["qualityPending"] != true {
-                more(tab)
-            } else {
-                Action::None
-            }
-        };
-        play.push(Link(
-            "画质",
-            self.video_quality(),
-            available(!st.qualities.is_empty(), "quality"),
-        ));
-        if st.live {
-            let line = live_line(&st.lines, st.line).into_owned();
-            play.push(Link("线路", line, available(!st.lines.is_empty(), "line")));
-        } else {
-            play.push(Link(
-                "音质",
-                self.audio_quality(),
-                available(!st.audio_qualities.is_empty(), "audio"),
-            ));
-            play.push(Link("倍速", format!("{}×", st.speed), more("speed")));
-        }
-        play.push(Volume(st.volume.clamp(0., 1.)));
-        if !st.live && self.settings["showDanmaku"] == true {
-            let count = self.danmaku_count();
-            let enabled = self.props["danmakuEnabled"]
-                .as_bool()
-                .unwrap_or_else(|| button(self.tracks, "tracks.danmaku").is_some_and(|b| b.active));
-            play.push(Link(
-                "弹幕设置与发送",
-                if enabled {
-                    format!("已开 · {count}")
-                } else {
-                    "已关".into()
-                },
-                more("danmaku"),
-            ));
-        }
-        if !st.live {
-            let (title, meta) = self.queue_label();
-            play.push(Link(title, meta, more("queue")));
-        }
-        play.push(Link(
-            "截取当前画面",
-            String::new(),
-            run("player.screenshot"),
-        ));
-        let mut aspect = self.aspect().1.to_string();
-        if self.mirror() {
-            aspect.push_str(" · 镜像")
-        }
-        play.push(Link("画面设置", aspect, more("settings")));
-        if !st.live {
-            let pending = self.props["downloadPending"] == true;
-            play.push(Link(
-                "缓存到本地",
-                if pending {
-                    "添加中"
-                } else {
-                    "视频 / 音频"
-                }
-                .into(),
-                if pending {
-                    Action::None
-                } else {
-                    more("download")
-                },
-            ));
-        }
         let info = self.stream();
-        let source = if st.offline || info.flag("offline") {
-            "本地缓存".into()
-        } else if info.hires_flac(self.audio_quality_id()) {
-            "Hi-Res FLAC".into()
-        } else if info.flag("audioOnly") {
-            self.audio_quality()
-        } else {
-            self.video_quality()
+        let range = match self.points() {
+            [Some(a), Some(b)] => format!("{}–{}", time(a), time(b)),
+            _ => String::new(),
         };
-        play.push(Link("媒体信息", source, more("info")));
-        self.group(f, "播放", play);
-        f.y += 14.;
-        let mut tools = vec![AudioFocus(self.audio_focus())];
-        if !st.live {
-            if self.settings["showSubtitles"] == true {
-                tools.push(Link("字幕", self.subtitle_meta().into(), more("tracks")));
+        let inputs = json!({
+            "live":st.live,"pending":self.props["qualityPending"]==true,
+            "quality":self.video_quality_id(),"customQuality":!s(&self.props["qualityLabel"]).trim().is_empty(),
+            "audio":self.audio_quality_id(),"codec":!info.codec("audioCodecLabel","audioCodec").is_empty(),
+            "hires":info.hires_flac(self.audio_quality_id()),"offline":st.offline||info.flag("offline"),"audioOnly":info.flag("audioOnly"),
+            "videoChoices":!st.qualities.is_empty(),"audioChoices":!st.audio_qualities.is_empty(),"lines":!st.lines.is_empty(),
+            "speed":st.speed.clamp(0.,u32::MAX as f64),
+            "showDanmaku":self.settings["showDanmaku"]==true,
+            "danmaku":self.props["danmakuEnabled"].as_bool().unwrap_or_else(||button(self.tracks,"tracks.danmaku").is_some_and(|b|b.active)),
+            "comments":self.danmaku_count().to_string(),"queue":self.queue_facts(),"aspect":self.aspect(),"mirror":self.mirror(),
+            "downloading":self.props["downloadPending"]==true,"focus":self.audio_focus(),"subtitles":self.settings["showSubtitles"]==true,
+            "loading":self.props["subtitleStatus"]=="loading"||self.tracks.iter().any(|b|matches!(b,Block::Row{title,meta,..} if title=="在线字幕"&&meta=="正在加载…")),
+            "login":self.props["subtitleNeedLogin"]==true||self.tracks.iter().any(|b|matches!(b,Block::Text(v) if v.contains("登录"))),
+            "primary":button(self.tracks,"tracks.primary").is_some(),
+            "selected":self.props["subtitleActive"]!=false&&buttons(self.tracks,"tracks.primary").any(|b|b.active),
+            "range":range,"bookmarks":list(&self.queue.extra["bookmarks"]).len(),"timer":!s(&self.props["sleepLabel"]).is_empty(),
+            "plugins":self.active_plugins().min(u32::MAX as usize),"external":self.props["externalEffect"]==true
+        });
+        match decide::<Vec<Group>>(&self.vm, "hub", inputs) {
+            Ok(groups) => {
+                for group in groups.iter() {
+                    self.group(f, &group.title, &group.rows);
+                    f.y += 14.;
+                }
             }
-            let bookmarks = list(&self.queue.extra["bookmarks"]).len();
-            let range = match self.points() {
-                [Some(a), Some(b)] => format!("{}–{}", time(a), time(b)),
-                _ if bookmarks > 0 => format!("{bookmarks} 个书签"),
-                _ => "未设置".into(),
-            };
-            tools.push(Link("区间循环与书签", range, more("loop")));
+            Err(e) => f.notice(&e),
         }
-        let label = self.props["sleepLabel"]
-            .as_str()
-            .filter(|l| !l.is_empty())
-            .unwrap_or("关闭");
-        tools.push(Link("定时关闭", label.into(), more("sleep")));
-        self.group(f, "扩展与工具", tools);
-        f.y += 14.;
-        let n = self.active_plugins() + usize::from(self.props["externalEffect"] == true);
-        let meta = if n == 0 {
-            "未启用".into()
-        } else {
-            format!("已启用 {n} 项")
-        };
-        self.group(f, "插件", vec![Link("管理插件", meta, more("plugins"))]);
-        f.y += 14.;
     }
-
-    fn group(&self, f: &mut Flow<'_, '_>, title: &str, rows: Vec<HubRow<'_>>) {
+    fn group(&self, f: &mut Flow<'_, '_>, title: &str, rows: &[HubRow]) {
         let theme = f.ui.p;
         f.label(title);
         f.y += 6.;
@@ -1103,13 +1037,23 @@ impl Drawer<'_> {
         f.row(height, |ui, b @ [x, top, w, _]| {
             card(ui, b);
             let mut y = top + 1.;
-            for (i, row) in rows.into_iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 let h = row.height();
                 if i > 0 {
                     ui.rect(x + 15., y, w - 16., 1., 0., theme.line);
                 }
                 match row {
-                    HubRow::Link(label, value, action) => {
+                    HubRow::Link {
+                        label,
+                        meta,
+                        target,
+                    } => {
+                        let value = self.label(meta);
+                        let action = match target.as_deref() {
+                            None => Action::None,
+                            Some("screenshot") => run("player.screenshot"),
+                            Some(section) => more(section),
+                        };
                         let (ink, muted) = if action == Action::None {
                             (theme.ink.with_a(102), theme.muted.with_a(102))
                         } else {
@@ -1132,7 +1076,8 @@ impl Drawer<'_> {
                         chevron(ui, x + w - 28.2, y + h / 2., muted);
                         hit(ui, [x + 1., y, w - 2., h], action);
                     }
-                    HubRow::AudioFocus(on) => {
+                    HubRow::Focus { on, next } => {
+                        let on = *on;
                         left(
                             ui,
                             [x + 15., y, w - 75., h],
@@ -1142,7 +1087,7 @@ impl Drawer<'_> {
                         hit(
                             ui,
                             [x + 1., y, w - 2., h],
-                            Action::Run("player.audioFocus", json!(!on)),
+                            Action::Run("player.audioFocus", json!(next)),
                         );
                         switch(
                             ui,
@@ -1153,7 +1098,8 @@ impl Drawer<'_> {
                             Action::None,
                         );
                     }
-                    HubRow::Volume(v) => {
+                    HubRow::Volume => {
+                        let v = self.status.volume.clamp(0., 1.);
                         let r = [x + 15., y + 10., w - 30., 19.5];
                         left(ui, r, "音量", (13., 400, theme.ink));
                         right(
@@ -1322,15 +1268,54 @@ pub(crate) fn live_selector(live: bool, section: &str) -> bool {
 }
 
 impl Drawer<'_> {
+    fn choices(&self) -> Result<Rc<Vec<Choice>>, String> {
+        let st = self.status;
+        let (key, input) = match self.header.section.as_str() {
+            "quality" => (
+                "quality",
+                json!({"values":st.qualities,"current":self.video_quality_id(),"live":st.live}),
+            ),
+            "audio" => (
+                "audio",
+                json!({"values":st.audio_qualities,"current":self.audio_quality_id()}),
+            ),
+            "line" => (
+                "line",
+                json!({"count":st.lines.len(),"current":(st.line<st.lines.len()).then_some(st.line)}),
+            ),
+            "speed" => ("speed", json!({"speed":st.speed.clamp(0.,u32::MAX as f64)})),
+            _ => return Err("选项不可用".into()),
+        };
+        decide(&self.vm, key, input)
+    }
+    fn choice_label(&self, choice: &Choice) -> String {
+        if matches!(choice.action, Pick::Line) {
+            live_line(&self.status.lines, ms(&choice.value) as usize).into_owned()
+        } else {
+            choice.label.clone()
+        }
+    }
     fn live_options(&self, ui: &mut Ui<'_>, popup: &mut crate::app::popup::Popup, stage: Box4) {
         let theme = ui.p;
-        let st = self.status;
-        let quality = self.section == "quality";
-        let count = if quality {
-            st.qualities.len()
-        } else {
-            st.lines.len()
+        let quality = self.header.section == "quality";
+        let choices = match self.choices() {
+            Ok(v) => v,
+            Err(e) => {
+                ui.text(
+                    &e,
+                    stage[0] + 16.,
+                    stage[1] + 16.,
+                    stage[2] - 32.,
+                    14.,
+                    false,
+                    theme.ink,
+                    1,
+                );
+                ui.hit(stage[0], stage[1], stage[2], stage[3], run("ui.dismiss"));
+                return;
+            }
         };
+        let count = choices.len();
         let [sx, sy, sw, sh] = stage;
         let [ax, ay, aw, _] = ui.scene.live_anchors[usize::from(quality)].unwrap_or([
             sx + sw - 16.,
@@ -1371,13 +1356,8 @@ impl Drawer<'_> {
         ui.border(x, y, width, height, r, theme.strong);
         ui.hit(x, y, width, height, Action::None);
         if narrow {
-            let title = if quality {
-                "直播画质"
-            } else {
-                "直播线路"
-            };
             ui.text(
-                title,
+                &self.header.title,
                 x + 16.,
                 y + 16.,
                 width - 80.,
@@ -1404,21 +1384,10 @@ impl Drawer<'_> {
             inner,
             (height - header - 10.).max(1.),
             |ui| {
-                for i in 0..count {
-                    let (label, active, action) = if quality {
-                        let q = st.qualities[i];
-                        (
-                            live_quality(q).to_owned(),
-                            q == self.video_quality_id(),
-                            Action::Run("player.quality", json!(q)),
-                        )
-                    } else {
-                        (
-                            live_line(&st.lines, i).into_owned(),
-                            i == st.line,
-                            Action::Run("player.line", json!(i)),
-                        )
-                    };
+                for (i, choice) in choices.iter().enumerate() {
+                    let label = self.choice_label(choice);
+                    let active = choice.active;
+                    let action = choice.action();
                     let y = (row + 2.) * i as f32;
                     if active {
                         ui.rect(0., y, inner, row, 8., theme.soft);
@@ -1454,78 +1423,38 @@ impl Drawer<'_> {
         );
     }
     fn options(&self, f: &mut Flow<'_, '_>) {
-        let st = self.status;
-        let first = f.y;
-        match self.section {
-            "line" => {
-                for i in 0..st.lines.len() {
-                    option(
-                        f,
-                        &live_line(&st.lines, i),
-                        i == st.line,
-                        Action::Run("player.line", json!(i)),
-                        46.,
-                    );
+        match self.choices() {
+            Ok(choices) => {
+                for c in choices.iter() {
+                    option(f, &self.choice_label(c), c.active, c.action(), 46.);
+                }
+                if !choices.is_empty() {
+                    f.y -= 4.;
                 }
             }
-            "quality" => {
-                for &value in &st.qualities {
-                    option(
-                        f,
-                        &quality(value, st.live),
-                        value == self.video_quality_id(),
-                        Action::Run("player.quality", json!(value)),
-                        46.,
-                    );
-                }
-            }
-            "audio" | "audioQuality" => {
-                for &value in &st.audio_qualities {
-                    option(
-                        f,
-                        &audio(value),
-                        value == self.audio_quality_id(),
-                        Action::Run("player.audioQuality", json!(value)),
-                        46.,
-                    );
-                }
-            }
-            _ => {
-                for rate in RATES {
-                    option(
-                        f,
-                        &format!("{rate}×"),
-                        (rate - st.speed).abs() < 0.005,
-                        Action::Run("player.speed", json!(rate)),
-                        46.,
-                    );
-                }
-            }
-        }
-        if f.y > first {
-            f.y -= 4.;
+            Err(e) => f.notice(&e),
         }
     }
 
     fn sleep(&self, f: &mut Flow<'_, '_>) {
+        #[derive(Deserialize)]
+        struct Timer {
+            summary: Option<String>,
+            cancel: Choice,
+            options: Vec<Choice>,
+        }
         let theme = f.ui.p;
-        let mode = s(&self.props["sleepMode"]);
-        let label = s(&self.props["sleepLabel"]);
         let fading = self.props["sleepFading"] == true;
-        let active = fading || !matches!(mode, "" | "off") || !label.is_empty();
-        let preset = self.props["sleepPreset"]
-            .as_u64()
-            .or_else(|| label.strip_suffix(" 分钟")?.parse().ok());
-        if active {
-            let summary = if fading {
-                "音量渐弱中，即将暂停…".into()
-            } else if mode == "end-of-track" {
-                "当前视频播完后自动停止".into()
-            } else if mode == "end-of-queue" {
-                "当前队列播完后自动停止".into()
-            } else {
-                format!("将在 {label} 后渐弱暂停")
-            };
+        let plan = match decide::<Timer>(
+            &self.vm,
+            "sleep",
+            json!({"live":self.status.live,"mode":s(&self.props["sleepMode"]),
+            "label":s(&self.props["sleepLabel"]),"fading":fading,"preset":self.props["sleepPreset"].as_u64().and_then(|n|u32::try_from(n).ok()),"queue":self.queue_count()}),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
+        };
+        if let Some(summary) = &plan.summary {
             f.row(
                 if self.touch { 59.6 } else { 51.6 },
                 |ui, b @ [x, y, w, h]| {
@@ -1533,17 +1462,12 @@ impl Drawer<'_> {
                     let bw = if fading { 74. } else { 50. };
                     let r = [x + w - bw - 13., y + 9.8, bw, h - 19.6];
                     panel(ui, r, 20., theme.surface, theme.line);
-                    center(
-                        ui,
-                        r,
-                        if fading { "取消定时" } else { "取消" },
-                        (12., 500, theme.ink),
-                    );
-                    hit(ui, r, Action::Run("player.timer", json!(0)));
+                    center(ui, r, &plan.cancel.label, (12., 500, theme.ink));
+                    hit(ui, r, plan.cancel.action());
                     left(
                         ui,
                         [x + 15., y, w - bw - 40., h],
-                        &summary,
+                        summary,
                         (13., 500, theme.ink),
                     );
                 },
@@ -1551,41 +1475,8 @@ impl Drawer<'_> {
             f.y += 12.;
         }
         let h = if self.touch { 48. } else { 46. };
-        for minutes in [0_u64, 15, 30, 45, 60] {
-            let title = if minutes == 0 {
-                "关闭".into()
-            } else {
-                format!("{minutes} 分钟")
-            };
-            let selected = if active {
-                preset == Some(minutes)
-            } else {
-                minutes == 0
-            };
-            option(
-                f,
-                &title,
-                selected,
-                Action::Run("player.timer", json!(minutes)),
-                h,
-            );
-        }
-        if !self.status.live {
-            for (id, title) in [
-                ("end-of-track", "播完当前视频停止"),
-                ("end-of-queue", "播完当前队列停止"),
-            ] {
-                if id == "end-of-queue" && self.queue_count() < 2 && mode != id {
-                    continue;
-                }
-                option(
-                    f,
-                    title,
-                    mode == id,
-                    Action::Run("player.timerEnd", json!(id)),
-                    h,
-                );
-            }
+        for c in &plan.options {
+            option(f, &c.label, c.active, c.action(), h);
         }
         f.y -= 4.;
     }
@@ -1910,9 +1801,21 @@ impl Drawer<'_> {
         let theme = f.ui.p;
         f.label("画面比例");
         f.y += 8.;
-        let options = RATIOS.map(|(v, title)| {
-            Button::new(title, params(json!({"aspectRatio":v}))).active(v == self.aspect().0)
-        });
+        #[derive(Deserialize)]
+        struct Display {
+            options: Vec<Choice>,
+            on: bool,
+            next: bool,
+        }
+        let plan = match decide::<Display>(
+            &self.vm,
+            "display",
+            json!({"aspect":self.aspect(),"mirror":self.mirror()}),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
+        };
+        let options: Vec<_> = plan.options.iter().map(Choice::button).collect();
         f.row(if self.touch { 52.4 } else { 44.4 }, |ui, b| {
             segments(ui, "drawer.aspect", b, &options, 12.)
         });
@@ -1931,8 +1834,8 @@ impl Drawer<'_> {
                 "仅翻转视频画面，不倒置弹幕与字幕",
                 (12., 400, theme.muted),
             );
-            let on = self.mirror();
-            hit(ui, b, params(json!({"mirrorHorizontal":!on})));
+            let on = plan.on;
+            hit(ui, b, params(json!({"mirrorHorizontal":plan.next})));
             switch(
                 ui,
                 "drawer.mirror",
@@ -1948,75 +1851,30 @@ impl Drawer<'_> {
         let theme = f.ui.p;
         let info = self.stream();
         let st = self.status;
-        let mut rows = Vec::new();
-        if st.offline || info.flag("offline") {
-            rows.push(("播放来源", "本地离线缓存".to_owned()));
+        #[derive(Deserialize)]
+        struct InfoRow {
+            label: String,
+            value: Label,
         }
-        // A user-selected listening mode only suspends video decoding.
-        // Keep the actual source dimensions visible when the track exists.
-        let audio_only = info.flag("audioOnly");
-        let dimensions = info.integer("videoWidth").zip(info.integer("videoHeight"));
-        let has_quality =
-            self.video_quality_id() > 0 || !s(&self.props["qualityLabel"]).trim().is_empty();
-        if st.live {
-            if has_quality && dimensions.is_some() {
-                rows.push(("画质", self.video_quality()));
-            }
-            if st.line < st.lines.len() {
-                rows.push(("线路", live_line(&st.lines, st.line).into_owned()));
-            }
-        }
-        let video = if audio_only {
-            "仅音频".into()
-        } else if let Some((w, h)) = dimensions {
-            let mut value = format!("{w} × {h}");
-            if let Some(fps) = info.number("fps") {
-                value += &format!(" · {}fps", (fps * 100.).round() / 100.);
-            }
-            value
-        } else if has_quality {
-            self.video_quality()
-        } else {
-            "—".into()
+        let rows = match decide::<Vec<InfoRow>>(
+            &self.vm,
+            "info",
+            json!({
+                "quality":self.video_quality_id(),"customQuality":!s(&self.props["qualityLabel"]).trim().is_empty(),
+                "dimensions":info.integer("videoWidth").zip(info.integer("videoHeight")).is_some(),
+                "live":st.live,"line":st.line<st.lines.len(),"offline":st.offline||info.flag("offline"),
+                "audioOnly":info.flag("audioOnly"),"focus":self.audio_focus(),"fallback":info.aac_fallback()
+            }),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
         };
-        rows.push(("视频规格", video));
-        if !audio_only {
-            rows.push((
-                "视频编码",
-                spec(&[
-                    info.codec("videoCodecLabel", "videoCodec"),
-                    &info.bitrate("videoBitrateKbps"),
-                ]),
-            ));
-        }
-        rows.push(("音频规格", info.audio_spec()));
-        let path = if audio_only {
-            "仅音频"
-        } else if self.audio_focus() {
-            "纯听模式 · 视频解码已暂停"
-        } else {
-            "视频运行中"
-        };
-        rows.push(("解码路径", path.to_owned()));
-        let chain = self.plugin_names();
-        rows.push((
-            "活跃插件链",
-            if chain.is_empty() {
-                "直通（未启用插件）".into()
-            } else {
-                chain.join(" → ")
-            },
-        ));
-        if info.aac_fallback() {
-            rows.push((
-                "音轨状态",
-                "设备不支持无损 FLAC，已自动回落高品质 AAC".into(),
-            ));
-        }
         let width = f.w - 130.;
         let mut height = 2.;
         let mut lines = Vec::new();
-        for (title, value) in rows {
+        for row in rows.iter() {
+            let title = row.label.as_str();
+            let value = self.label(&row.value);
             let style = if title == "音轨状态" {
                 (12., 400, theme.muted)
             } else {
@@ -2305,7 +2163,22 @@ impl Drawer<'_> {
 
     fn practice_rates(&self, f: &mut Flow<'_, '_>) {
         let theme = f.ui.p;
-        let rate = (self.status.speed.clamp(0.5, 2.) * 100.).round() / 100.;
+        #[derive(Deserialize)]
+        struct Rates {
+            rate: f64,
+            steps: [Option<f64>; 2],
+            reset: Option<f64>,
+            options: Vec<Choice>,
+        }
+        let plan = match decide::<Rates>(
+            &self.vm,
+            "loop",
+            json!({"speed":self.status.speed.clamp(0.,u32::MAX as f64)}),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
+        };
+        let rate = plan.rate;
         let step = if self.touch { 44. } else { 32. };
         let cell = if self.touch { 44. } else { 34. };
         let stepper = step + 6.8;
@@ -2328,11 +2201,11 @@ impl Drawer<'_> {
                     theme.line,
                 );
                 for (dx, width, label, next) in [
-                    (3.4, 41.9, "-0.05", rate - 0.05),
-                    (104., 45., "+0.05", rate + 0.05),
+                    (3.4, 41.9, "-0.05", plan.steps[0]),
+                    (104., 45., "+0.05", plan.steps[1]),
                 ] {
                     let r = [sx + dx, y + 16.4, width, step];
-                    let enabled = (0.5..=2.).contains(&next);
+                    let enabled = next.is_some();
                     center(
                         ui,
                         r,
@@ -2347,18 +2220,14 @@ impl Drawer<'_> {
                             },
                         ),
                     );
-                    if enabled {
-                        hit(
-                            ui,
-                            r,
-                            Action::Run("player.speed", json!((next * 100.).round() / 100.)),
-                        );
+                    if let Some(speed) = next {
+                        hit(ui, r, Action::Run("player.speed", json!(speed)));
                     }
                 }
                 let readout = [sx + 47.7, y + 16.4, 54.6, step];
-                if rate != 1. {
+                if let Some(reset) = plan.reset {
                     ui.rect(readout[0], readout[1], 54.6, step, step / 2., theme.hover);
-                    hit(ui, readout, Action::Run("player.speed", json!(1.)));
+                    hit(ui, readout, Action::Run("player.speed", json!(reset)));
                 }
                 center(
                     ui,
@@ -2367,7 +2236,7 @@ impl Drawer<'_> {
                     (
                         13.,
                         600,
-                        if rate == 1. {
+                        if plan.reset.is_none() {
                             theme.ink.with_a(115)
                         } else {
                             theme.ink
@@ -2375,34 +2244,29 @@ impl Drawer<'_> {
                     ),
                 );
                 let cw = (w - 26. - 3. * 5.6) / 4.;
-                for (i, &v) in RATES[..8].iter().enumerate() {
+                for (i, c) in plan.options.iter().enumerate() {
                     let r = [
                         x + 13. + (i % 4) as f32 * (cw + 5.6),
                         y + 23. + stepper + (i / 4) as f32 * (cell + 5.6),
                         cw,
                         cell,
                     ];
-                    if rate == v {
+                    if c.active {
                         ui.rect(r[0], r[1], cw, cell, 8., theme.cta);
                     } else {
                         panel(ui, r, 8., theme.surface, theme.line);
                     }
-                    let label = if v == 1. {
-                        "1.0×".into()
-                    } else {
-                        format!("{v}×")
-                    };
                     center(
                         ui,
                         r,
-                        &label,
-                        if rate == v {
+                        &c.label,
+                        if c.active {
                             (12., 600, theme.on_cta)
                         } else {
                             (12., 500, theme.muted)
                         },
                     );
-                    hit(ui, r, Action::Run("player.speed", json!(v)));
+                    hit(ui, r, c.action());
                 }
             },
         );
@@ -3817,7 +3681,25 @@ impl Drawer<'_> {
 }
 
 use crate::bindings::Program;
-use crate::download_batch::{WINDOW, decide as decide_download, selectable};
+use crate::download_batch::{WINDOW, selectable};
+fn decide_download(vm: &Program, event: &Value) -> Result<Value, String> {
+    let key = match s(&event["op"]) {
+        "guard" => "download.guard",
+        "drawer" => "download.selection",
+        "action" if event["mode"] == "audio" => "download.audio",
+        "action" => "download.video",
+        _ => return crate::download_batch::decide(vm, event),
+    };
+    // Guard errors (loading, stale part, etc.) are stable for this input too.
+    let result = cached(key, event.clone(), |input| {
+        vm.downloads::<Value>(input)
+            .map_err(|_| "无法处理缓存操作，请重试".to_owned())
+    })?;
+    if let Some(error) = result["error"].as_str() {
+        return Err(error.into());
+    }
+    Ok((*result).clone())
+}
 
 fn download_loading(props: &Value) -> bool {
     props["downloadLoading"] == true
@@ -3965,21 +3847,15 @@ fn download_action(
 
 impl Drawer<'_> {
     fn download_qualities(&self, f: &mut Flow<'_, '_>, batch: bool, plan: &Value) {
-        let values: Vec<_> = list(&plan["qualities"])
-            .iter()
-            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-            .collect();
-        let buttons: Vec<_> = values
-            .iter()
-            .map(|&qn| {
-                let action = if plan["canEdit"] != true {
-                    Action::None
-                } else {
-                    params(json!({"drawerQuality":qn}))
-                };
-                Button::new(quality(qn, false), action).active(plan["quality"] == qn)
-            })
-            .collect();
+        let choices = match decide::<Vec<Choice>>(
+            &self.vm,
+            "download",
+            json!({"values":plan["qualities"],"current":plan["quality"],"editable":plan["canEdit"]}),
+        ) {
+            Ok(v) => v,
+            Err(e) => return f.notice(&e),
+        };
+        let buttons: Vec<_> = choices.iter().map(Choice::button).collect();
         let h = match (batch, self.touch) {
             (true, true) | (false, false) => 34.,
             (true, false) => 31.2,

@@ -114,7 +114,7 @@ fn tab_slots(ui: &Ui<'_>, tabs: &[Tab], w: f32) -> Vec<([f32; 2], f32)> {
     let compact = w < 290.;
     tabs.iter()
         .map(|tab| {
-            let label = advance(ui, tab.title, 16., true).max(32.);
+            let label = advance(ui, &tab.title, 16., true).max(32.);
             let extra = if tab.id == "comments" && !compact {
                 36.
             } else {
@@ -153,7 +153,7 @@ impl Watch<'_> {
                 let title_w = (*bar + 8.).max(36.);
                 line_label(
                     ui,
-                    t.title,
+                    &t.title,
                     tx,
                     top,
                     title_w,

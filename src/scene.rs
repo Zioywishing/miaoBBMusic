@@ -208,10 +208,10 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn same_binding(&self, other: &Target) -> bool {
-        self.view_generation == other.view_generation
-            && self.binding_id == other.binding_id
-            && self.item_key == other.item_key
+    /// Compare a newly hit binding against the contact start. Never resolve
+    /// a retired node from this comparison.
+    pub fn same_item(&self, other: &Target) -> bool {
+        self.view_generation == other.view_generation && self.item_key == other.item_key
     }
 }
 

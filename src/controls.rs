@@ -9,10 +9,12 @@ pub(crate) use progress::indicator;
 use progress::Playhead;
 pub use progress::TransportClock;
 
+use crate::bindings::Program;
 use crate::model::{Action, Route};
 use crate::playback::Status;
 use crate::ui::Ui;
 use lim_ui_core::{ClipScope, HitMode, NodeShape, Prop, Reactive, SaveLayerSpec, Slot, VisualSpec};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use skia_safe::{
     AutoCanvasRestore, BlurStyle, ClipOp, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin,
@@ -21,6 +23,7 @@ use skia_safe::{
     gradient::{Colors, Gradient, Interpolation, shaders},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
+use std::cell::RefCell;
 use std::{borrow::Cow, rc::Rc, sync::OnceLock, time::Instant};
 
 const INK: Color = Color::new(0xfff2f3f5);
@@ -33,12 +36,235 @@ fn alpha(color: Color, opacity: f32) -> Color {
     color.with_a((color.a() as f32 * opacity.clamp(0., 1.)).round() as u8)
 }
 
-fn run(name: &'static str) -> Action {
-    Action::Run(name, Value::Null)
+// Pure presentation results only. The cache never stores a Program, a session
+// identifier, text from the current media, or a native action payload.
+#[derive(Default)]
+pub(crate) struct Projection<K, V>(RefCell<Option<(K, Rc<V>)>>);
+impl<K: Serialize + PartialEq, V: DeserializeOwned> Projection<K, V> {
+    pub(crate) const fn new() -> Self {
+        Self(RefCell::new(None))
+    }
+    pub(crate) fn get(&self, program: &Program, key: K) -> anyhow::Result<Rc<V>> {
+        if let Some((old, value)) = self.0.borrow().as_ref()
+            && *old == key
+        {
+            return Ok(value.clone());
+        }
+        let value = Rc::new(program.controls::<V>(&key)?);
+        self.0.replace(Some((key, value.clone())));
+        Ok(value)
+    }
 }
 
-fn more(panel: &str) -> Action {
-    Action::Run("player.more", json!(panel))
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Intent {
+    Back,
+    Restore,
+    Controls,
+    Lock,
+    Toggle,
+    Pip,
+    Settings,
+    Sleep,
+    Loop,
+    ClearLoop,
+    Next,
+    Volume,
+    Fullscreen,
+    Speed,
+    Subtitles,
+    Danmaku,
+    Scrub,
+    Retry,
+    Line,
+    Quality,
+    ConfirmAutoNext,
+    CancelAutoNext,
+    Queue,
+    Close,
+}
+
+impl Intent {
+    fn action(self) -> Action {
+        let name = match self {
+            Self::Back => return Action::Back,
+            Self::Restore => return Action::Go(Route::root("player")),
+            Self::Controls => "player.controls",
+            Self::Lock => "player.lock",
+            Self::Toggle => "player.toggle",
+            Self::Pip => "player.pip",
+            Self::Settings => "player.more",
+            Self::Sleep => "player.sleep",
+            Self::Loop => return Action::Run("player.more", json!("loop")),
+            Self::ClearLoop => "player.clearLoop",
+            Self::Next => "player.next",
+            Self::Volume => "player.volume",
+            Self::Fullscreen => "player.fullscreen",
+            Self::Speed => return Action::Run("player.more", json!("speed")),
+            Self::Subtitles => "player.subtitles",
+            Self::Danmaku => "player.danmaku",
+            Self::Scrub => "player.scrub",
+            Self::Retry => "player.retry",
+            Self::Line => return Action::Run("player.more", json!("line")),
+            Self::Quality => return Action::Run("player.more", json!("quality")),
+            Self::ConfirmAutoNext => "player.confirmAutoNext",
+            Self::CancelAutoNext => "player.cancelAutoNext",
+            Self::Queue => "player.queue",
+            Self::Close => "player.close",
+        };
+        Action::Run(name, Value::Null)
+    }
+}
+
+fn action(intent: Option<Intent>) -> Action {
+    intent.map_or(Action::None, Intent::action)
+}
+
+#[derive(Deserialize)]
+struct Control {
+    icon: String,
+    intent: Intent,
+}
+
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct StageInput {
+    r#type: &'static str,
+    full: bool,
+    landscape: bool,
+    desktop_mini: bool,
+    pip_supported: bool,
+    locked: bool,
+    drawer: bool,
+    live: bool,
+    paused: bool,
+    ended: bool,
+    loading: bool,
+    error: bool,
+    has_error: bool,
+    audio_only: bool,
+    audio_focus: bool,
+    boost: bool,
+    toast: bool,
+    notice: bool,
+    gesture: bool,
+    duration: bool,
+    muted: bool,
+    can_next: bool,
+    auto_title: bool,
+    countdown: bool,
+    sleep_label: bool,
+    end_of_track: bool,
+    loop_a: bool,
+    chapters: bool,
+    subtitles: bool,
+    subtitle_active: bool,
+    comments: bool,
+    enabled: Option<bool>,
+    default_enabled: bool,
+    lines: u32,
+    line: u32,
+    qualities: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagePlan {
+    pip: bool,
+    locked: bool,
+    boost: bool,
+    surface: Intent,
+    lock: Option<Intent>,
+    dim: bool,
+    header: bool,
+    back: Intent,
+    settings: Intent,
+    expand: Option<Intent>,
+    sleep: Option<Intent>,
+    compact_sleep: bool,
+    r#loop: Option<Intent>,
+    clear_loop: Option<Intent>,
+    error_only: bool,
+    exit: Option<Intent>,
+    retry: Intent,
+    retry_label: String,
+    alternate: Option<usize>,
+    spinner: bool,
+    notice: bool,
+    toast: bool,
+    gesture: bool,
+    auto_next: bool,
+    confirm: Option<Intent>,
+    cancel: Option<Intent>,
+    play: Control,
+    next: Option<Intent>,
+    volume: Control,
+    fullscreen: Control,
+    scrub: Option<Intent>,
+    preview: bool,
+    chapters: bool,
+    speed: Option<Intent>,
+    subtitles: Option<Intent>,
+    subtitle_active: bool,
+    comments: Option<Intent>,
+    comment_icon: String,
+    comment_alpha: f32,
+    line: Option<Intent>,
+    quality: Option<Intent>,
+}
+
+fn nonempty(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn stage_plan(
+    ui: &Ui<'_>,
+    s: &Status,
+    full: bool,
+    landscape: bool,
+) -> anyhow::Result<Rc<StagePlan>> {
+    thread_local! {static PLAN:Projection<StageInput,StagePlan>=const {Projection::new()};}
+    let p = &ui.route.params["playerUi"];
+    let key = StageInput {
+        r#type: "stage",
+        full,
+        landscape,
+        desktop_mini: p["desktopMini"] == true,
+        pip_supported: p["pipSupported"] == true,
+        locked: p["screenLocked"] == true,
+        drawer: p["sidebar"].is_boolean(),
+        live: s.live,
+        paused: s.paused,
+        ended: s.ended,
+        loading: s.loading,
+        error: s.error.as_ref().is_some_and(|s| !s.is_empty()),
+        has_error: s.error.is_some(),
+        audio_only: s.audio_only,
+        audio_focus: p["audioFocusMode"] == true,
+        boost: p["boostActive"] == true,
+        toast: nonempty(&p["hudToast"]),
+        notice: nonempty(&p["autoSwitchNotice"]),
+        gesture: p["gestureHud"]["mode"].is_string(),
+        duration: s.duration_ms > 0,
+        muted: s.volume <= 0.,
+        can_next: p["canNext"] == true,
+        auto_title: p["autoNextTarget"]["title"].is_string(),
+        countdown: p["autoNextSeconds"].as_u64().is_some_and(|n| n > 0),
+        sleep_label: nonempty(&p["sleepLabel"]),
+        end_of_track: p["sleepMode"] == "end-of-track",
+        loop_a: p["loopA"].is_u64(),
+        chapters: ui.settings["showVideoChapters"] == true,
+        subtitles: ui.settings["showSubtitles"] == true,
+        subtitle_active: p["subtitleActive"] == true,
+        comments: ui.settings["showDanmaku"] == true,
+        enabled: p["danmakuEnabled"].as_bool(),
+        default_enabled: ui.settings["danmaku"]["enabled"] != false,
+        lines: s.lines.len().try_into()?,
+        line: s.line.try_into()?,
+        qualities: !s.qualities.is_empty(),
+    };
+    PLAN.with(|plan| plan.get(&ui.scene.script.program(), key))
 }
 
 fn progress_ratio(position: u64, duration: u64) -> f32 {
@@ -163,17 +389,9 @@ pub(crate) fn pause_badge(
     });
     if active {
         layer(ui, hit_matrix, None, true, |ui| {
-            ui.hit(x, y, size, size, run("player.toggle"))
+            ui.hit(x, y, size, size, Intent::Toggle.action())
         });
     }
-}
-
-fn paused(status: &Status) -> bool {
-    status.paused || status.ended
-}
-
-fn toggle_icon(status: &Status) -> &'static str {
-    if paused(status) { "play" } else { "pause" }
 }
 
 fn volume_icon(volume: f32) -> &'static str {
@@ -573,6 +791,7 @@ impl VodLayout {
 }
 
 struct Stage<'a> {
+    plan: &'a StagePlan,
     motion: &'a StageMotion,
     rect: Bounds,
     status: &'a Status,
@@ -627,14 +846,14 @@ pub(crate) fn layer(
 }
 
 pub(crate) fn shown(ui: &Ui<'_>, status: &Status, visible: bool) -> bool {
+    thread_local! {static PLAN:Projection<Value,bool>=const {Projection::new()};}
     let props = &ui.route.params["playerUi"];
-    if props["screenLocked"] == true {
-        return visible;
-    }
-    visible
-        || paused(status)
-        || props["sidebar"].is_boolean()
-        || (!status.live && status.error.as_ref().is_some_and(|s| !s.is_empty()))
+    let key = json!({"type":"visibility","visible":visible,"locked":props["screenLocked"]==true,
+        "paused":status.paused,"ended":status.ended,"drawer":props["sidebar"].is_boolean(),"live":status.live,
+        "error":status.error.as_ref().is_some_and(|s|!s.is_empty())});
+    *PLAN
+        .with(|plan| plan.get(&ui.scene.script.program(), key))
+        .expect("controls visibility")
 }
 
 pub(crate) fn render(
@@ -653,8 +872,16 @@ pub(crate) fn render(
     }
     let route = ui.route;
     let props = &route.params["playerUi"];
-    let pip = props["desktopMini"] == true && !status.live;
+    let plan = match stage_plan(ui, status, fullscreen, w > h) {
+        Ok(plan) => plan,
+        Err(error) => {
+            ui.scene.error = Some(error);
+            return;
+        }
+    };
+    let pip = plan.pip;
     let stage = Stage {
+        plan: &plan,
         motion,
         rect,
         status,
@@ -666,14 +893,11 @@ pub(crate) fn render(
     // The surface stays interactive while the chrome is hidden. All specific
     // controls are registered afterwards, so they win over this hit target.
     motion.stretch(ui, geometry::surface, |ui| {
-        ui.hit(x, y, w, h, run("player.controls"));
+        ui.hit(x, y, w, h, plan.surface.action());
     });
     let error = status.error.as_deref().filter(|s| !s.is_empty());
-    // The host attaches "sidebar" only while Modal::Drawer is open. Its
-    // boolean selects split (true) or overlay (false) presentation.
-    let drawer_open = props["sidebar"].is_boolean();
     let mounted = shown || opacity.is_some();
-    if (!status.live || fullscreen) && !status.audio_only && props["audioFocusMode"] != true {
+    if plan.dim {
         let brightness = props["stageBrightness"].as_f64().unwrap_or(1.) as f32;
         if brightness < 0.999 {
             motion.stretch(ui, geometry::surface, |ui| {
@@ -690,10 +914,8 @@ pub(crate) fn render(
     }
     let reduced =
         ui.scene.reduced || props["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
-    let landscape = w > h;
-    let locked = fullscreen && !pip && landscape && props["screenLocked"] == true;
-    let boost = !locked && props["boostActive"] == true && !status.live;
-    if locked {
+    let boost = plan.boost;
+    if plan.locked {
         let _ = overlay_fade(ui, "player.overlay.header", false, reduced);
         let _ = overlay_fade(ui, "player.overlay.error", false, reduced);
         let _ = overlay_fade(ui, "player.overlay.spinner", false, reduced);
@@ -705,7 +927,7 @@ pub(crate) fn render(
         }
         return;
     }
-    let header_allowed = mounted && (fullscreen || !drawer_open);
+    let header_allowed = mounted && plan.header;
     let (header_keep, header_fade) = overlay_fade(ui, "player.overlay.header", !boost, reduced);
     if header_allowed && header_keep {
         layer(ui, None, opacity, shown, |ui| {
@@ -726,11 +948,11 @@ pub(crate) fn render(
     } else {
         ui.scene.clock.overlays.error = None;
     }
-    if error.is_some() && status.live {
+    if plan.error_only {
         let _ = overlay_fade(ui, "player.overlay.spinner", false, reduced);
         return;
     }
-    let spinning = error.is_none() && status.loading;
+    let spinning = plan.spinner;
     let (spinner_keep, spinner_fade) =
         overlay_fade(ui, "player.overlay.spinner", spinning, reduced);
     if spinning {
@@ -752,7 +974,7 @@ pub(crate) fn render(
         ui.scene.clock.overlays.spinner_reason.clear();
     }
     stage.hud(ui, reduced);
-    if !status.live && !pip {
+    if plan.auto_next {
         stage.auto_next(ui, reduced);
     } else {
         let _ = overlay_fade(ui, "player.overlay.autoNext", false, reduced);
@@ -764,7 +986,7 @@ pub(crate) fn render(
             } else {
                 stage.vod_bar(ui, reduced);
             }
-            if fullscreen && !pip && landscape && !boost && !drawer_open {
+            if plan.lock.is_some() {
                 stage.lock_button(ui, false);
             }
         });
@@ -774,7 +996,7 @@ pub(crate) fn render(
 impl Stage<'_> {
     fn lock_button(&self, ui: &mut Ui<'_>, locked: bool) {
         let [x, _, w, h] = self.rect;
-        if !self.fullscreen || self.pip || w <= h || w < 160. || h < 140. {
+        if w < 160. || h < 140. {
             return;
         }
         let safe_left = self.props["safeLeft"].as_f64().unwrap_or(0.) as f32;
@@ -803,7 +1025,7 @@ impl Stage<'_> {
                 18.,
                 fg,
             );
-            ui.hit(bx, by, d, d, run("player.lock"));
+            ui.hit(bx, by, d, d, action(self.plan.lock));
         });
     }
     fn header(&self, ui: &mut Ui<'_>, title: &str, reduced: bool) {
@@ -823,12 +1045,12 @@ impl Stage<'_> {
                 "expand",
                 16.,
                 INK,
-                run("player.pip"),
+                action(self.plan.expand),
             );
             return;
         }
         let raw_sleep = p["sleepLabel"].as_str().unwrap_or_default();
-        let pip = p["pipSupported"] == true;
+        let pip = self.plan.expand.is_some();
         let loop_a = p["loopA"].as_u64();
         let loop_b = p["loopB"].as_u64();
         let loop_count = p["loopCount"].as_u64();
@@ -837,12 +1059,12 @@ impl Stage<'_> {
         let area = row(self.rect);
         let compact = area.width() <= 480.;
         let pip = pip && area.width() > 496.;
-        let live_sleep = if compact && p["sleepMode"] == "end-of-track" && !raw_sleep.is_empty() {
+        let live_sleep = if compact && self.plan.compact_sleep && self.plan.sleep.is_some() {
             "终"
         } else {
             raw_sleep
         };
-        let has_sleep = !live_sleep.is_empty();
+        let has_sleep = self.plan.sleep.is_some();
         let (sleep_keep, sleep_fade) = overlay_fade(ui, "player.overlay.sleep", has_sleep, reduced);
         let sleep = if has_sleep {
             ui.scene.clock.overlays.sleep_label = live_sleep.to_owned();
@@ -853,7 +1075,7 @@ impl Stage<'_> {
             ui.scene.clock.overlays.sleep_label.clear();
             String::new()
         };
-        let has_loop = loop_a.is_some();
+        let has_loop = self.plan.r#loop.is_some();
         let (loop_keep, loop_fade) = overlay_fade(ui, "player.overlay.loop", has_loop, reduced);
         let loop_info = if let Some(a) = loop_a {
             ui.scene.clock.overlays.loop_pill = Some((a, loop_b, loop_count));
@@ -918,7 +1140,7 @@ impl Stage<'_> {
                 "back",
                 22.,
                 INK,
-                Action::Back,
+                self.plan.back.action(),
             )
         });
         let settings = bar.actions.right - 44.;
@@ -929,7 +1151,7 @@ impl Stage<'_> {
                 "settings",
                 22.,
                 INK,
-                run("player.more"),
+                self.plan.settings.action(),
             )
         });
         let extras = |ui: &mut Ui<'_>, x: f32, cy: f32| {
@@ -944,7 +1166,7 @@ impl Stage<'_> {
                     "pip",
                     18.,
                     alpha(INK, 0.92),
-                    run("player.pip"),
+                    action(self.plan.expand),
                 );
             }
             if tw > 0. {
@@ -958,7 +1180,7 @@ impl Stage<'_> {
                         (&sleep, 12., 500, INK),
                     );
                     if has_sleep {
-                        ui.hit(sx, cy - 22., tw, 44., run("player.sleep"));
+                        ui.hit(sx, cy - 22., tw, 44., action(self.plan.sleep));
                     }
                 });
             }
@@ -974,7 +1196,7 @@ impl Stage<'_> {
                     );
                     center(ui, [sx + 1.8, cy - d / 2., mw, d], (label, 12., 500, INK));
                     if has_loop {
-                        ui.hit(sx + 1., cy - 22., mw, 44., more("loop"));
+                        ui.hit(sx + 1., cy - 22., mw, 44., action(self.plan.r#loop));
                     }
                     let split = loop_slot.right - d - 1.;
                     ui.rect(split, cy - d / 2., 1., d, 0., alpha(Color::WHITE, 0.12));
@@ -984,11 +1206,7 @@ impl Stage<'_> {
                         "close",
                         13.6,
                         alpha(INK, 0.74),
-                        if has_loop {
-                            run("player.clearLoop")
-                        } else {
-                            Action::None
-                        },
+                        action(self.plan.clear_loop),
                     );
                 });
             }
@@ -1087,22 +1305,22 @@ impl Stage<'_> {
             strip,
             w,
             self.pip,
-            p["canNext"] == true,
-            ui.settings["showSubtitles"] == true,
-            ui.settings["showDanmaku"] == true,
+            self.plan.next.is_some(),
+            self.plan.subtitles.is_some(),
+            self.plan.comments.is_some(),
         );
         let size = if self.pip { 16. } else { 18. };
         let bounds = |r: Rect| [r.left, r.top, d, d];
         button(
             ui,
             bounds(play),
-            toggle_icon(s),
+            &self.plan.play.icon,
             size,
             INK,
-            run("player.toggle"),
+            self.plan.play.intent.action(),
         );
         if next.width() > 0. {
-            button(ui, bounds(next), "next", size, INK, run("player.next"));
+            button(ui, bounds(next), "next", size, INK, action(self.plan.next));
         }
         self.motion.follow(
             ui,
@@ -1112,31 +1330,38 @@ impl Stage<'_> {
                     button(
                         ui,
                         bounds(end),
-                        volume_icon(s.volume),
+                        &self.plan.volume.icon,
                         size,
                         INK,
-                        run("player.volume"),
+                        self.plan.volume.intent.action(),
                     );
                     return;
                 }
-                let expand = if self.fullscreen { "shrink" } else { "expand" };
-                button(ui, bounds(end), expand, size, INK, run("player.fullscreen"));
+                let expand = &self.plan.fullscreen.icon;
+                button(
+                    ui,
+                    bounds(end),
+                    expand,
+                    size,
+                    INK,
+                    self.plan.fullscreen.intent.action(),
+                );
                 let rate = if (s.speed - 1.).abs() < 0.001 {
                     "倍速".to_string()
                 } else {
                     format!("{}×", s.speed)
                 };
                 center(ui, bounds(speed), (&rate, 13., 550, INK));
-                ui.hit(speed.left, row, d, d, more("speed"));
+                ui.hit(speed.left, row, d, d, action(self.plan.speed));
                 if cc.width() > 0. {
-                    let active = p["subtitleActive"] == true;
+                    let active = self.plan.subtitle_active;
                     button(
                         ui,
                         bounds(cc),
                         "cc",
                         size,
                         alpha(INK, if active { 1. } else { 0.72 }),
-                        run("player.subtitles"),
+                        action(self.plan.subtitles),
                     );
                     if active {
                         ui.rect(cc.left + d * 0.32, row + d - 6.8, d * 0.36, 2., 1., INK);
@@ -1167,28 +1392,13 @@ impl Stage<'_> {
     }
 
     fn comments_button(&self, ui: &mut Ui<'_>, bounds: Bounds, size: f32) {
-        let enabled = self.props["danmakuEnabled"]
-            .as_bool()
-            .unwrap_or(ui.settings["danmaku"]["enabled"] != false);
-        let icon = if enabled || self.status.live {
-            "comment"
-        } else {
-            "comment-off"
-        };
-        let opacity = if enabled {
-            1.
-        } else if self.status.live {
-            0.52
-        } else {
-            0.58
-        };
         button(
             ui,
             bounds,
-            icon,
+            &self.plan.comment_icon,
             size,
-            alpha(INK, opacity),
-            run("player.danmaku"),
+            alpha(INK, self.plan.comment_alpha),
+            action(self.plan.comments),
         );
     }
 
@@ -1199,10 +1409,10 @@ impl Stage<'_> {
         button(
             ui,
             [x, y, d, d],
-            volume_icon(v),
+            &self.plan.volume.icon,
             size,
             INK,
-            run("player.volume"),
+            self.plan.volume.intent.action(),
         );
         if slider <= 0. {
             return;
@@ -1260,10 +1470,10 @@ impl Stage<'_> {
             active.is_some(),
             reduced,
         );
-        if !self.pip && duration > 0 {
+        if self.plan.preview {
             let mut chapter = "";
             let mut ticks = Vec::new();
-            if ui.settings["showVideoChapters"] == true
+            if self.plan.chapters
                 && let Some(chapters) = p["chapters"].as_array()
             {
                 for ch in chapters {
@@ -1404,12 +1614,12 @@ impl Stage<'_> {
             }
         }
         playhead.thumb(ui, x, cy, w, coarse(p));
-        if duration > 0 && self.status.error.is_none() {
+        if let Some(scrub) = self.plan.scrub {
             self.motion.stretch(
                 ui,
                 move |r| Rect::from_xywh(x, y, track_width(r), h),
                 |ui| {
-                    ui.hit(x, y, w, h, run("player.scrub"));
+                    ui.hit(x, y, w, h, scrub.action());
                 },
             );
         }
@@ -1479,7 +1689,7 @@ impl Stage<'_> {
         });
         self.motion
             .follow(ui, stage_center, |ui| self.error_message(ui, message));
-        if s.live && self.fullscreen {
+        if self.plan.exit.is_some() {
             let safe_top = self.props["safeTop"].as_f64().unwrap_or(0.) as f32;
             self.motion.follow(
                 ui,
@@ -1503,21 +1713,17 @@ impl Stage<'_> {
         } else {
             13.6
         };
-        let mut action = run("player.retry");
-        let mut primary = if s.live {
-            String::from("刷新流")
-        } else {
-            String::from("重试")
+        let alternate = self.plan.alternate.is_some();
+        let (primary, action) = match self.plan.alternate {
+            Some(index) => (
+                format!("切换至{}", live_line(&s.lines, index)),
+                Action::Run("player.line", json!(index)),
+            ),
+            None => (self.plan.retry_label.clone(), self.plan.retry.action()),
         };
-        let alternate = s.live && s.lines.len() > 1;
-        if alternate {
-            let index = (s.line.saturating_add(1)) % s.lines.len();
-            primary = format!("切换至{}", live_line(&s.lines, index));
-            action = Action::Run("player.line", json!(index));
-        }
         let available = (w - padding * 2.).max(1.);
         let secondary_w = if alternate {
-            ui.measure("刷新流", 13., false) + 34.
+            ui.measure(&self.plan.retry_label, 13., false) + 34.
         } else {
             0.
         };
@@ -1557,8 +1763,8 @@ impl Stage<'_> {
             };
             let bounds = [sx, sy, secondary_w, 38.];
             capsule(ui, bounds, alpha(Color::WHITE, 0.08), 0.16);
-            center(ui, bounds, ("刷新流", 13., 500, INK));
-            ui.hit(sx, sy, secondary_w, 38., run("player.retry"));
+            center(ui, bounds, (&self.plan.retry_label, 13., 500, INK));
+            ui.hit(sx, sy, secondary_w, 38., self.plan.retry.action());
         }
     }
 
@@ -1587,7 +1793,7 @@ impl Stage<'_> {
             [sx + 37.8, sy, bw - 54., d],
             ("退出全屏", 13., 500, INK),
         );
-        ui.hit(sx, sy, bw, d, run("player.fullscreen"));
+        ui.hit(sx, sy, bw, d, action(self.plan.exit));
     }
 
     fn live_bar(&self, ui: &mut Ui<'_>) {
@@ -1625,10 +1831,10 @@ impl Stage<'_> {
                 button(
                     ui,
                     [x + pad, row, d, d],
-                    toggle_icon(s),
+                    &self.plan.play.icon,
                     16.8,
                     INK,
-                    run("player.toggle"),
+                    self.plan.play.intent.action(),
                 );
                 button(
                     ui,
@@ -1636,7 +1842,7 @@ impl Stage<'_> {
                     "reload",
                     16.8,
                     INK,
-                    run("player.retry"),
+                    self.plan.retry.action(),
                 );
 
                 let label_x = x + pad + 2. * step + 4.;
@@ -1691,11 +1897,11 @@ impl Stage<'_> {
         let text_h = if touch { 36. } else { 28. };
         let size = if tiny { 11.52 } else { 12. };
         let switches = [
-            (s.lines.len() > 1, line_name.as_ref(), "line"),
-            (!s.qualities.is_empty(), quality, "quality"),
+            (self.plan.line, line_name.as_ref()),
+            (self.plan.quality, quality),
         ]
-        .map(|(show, label, menu)| {
-            show.then(|| {
+        .map(|(intent, label)| {
+            intent.map(|menu| {
                 (
                     label,
                     menu,
@@ -1703,7 +1909,7 @@ impl Stage<'_> {
                 )
             })
         });
-        let dm = ui.settings["showDanmaku"] == true;
+        let dm = self.plan.comments.is_some();
         let slider = if touch { 0. } else { 68. };
         let volume = volume_width(d, slider);
         let left_w = d + step + if tiny { 0. } else { gap + 4. + label_w };
@@ -1738,33 +1944,31 @@ impl Stage<'_> {
             }
             for (label, menu, width) in switches.into_iter().flatten() {
                 let bounds = [right, cy - text_h / 2., width, text_h];
-                ui.scene.live_anchors[usize::from(menu == "quality")] = Some(bounds);
+                ui.scene.live_anchors[usize::from(menu == Intent::Quality)] = Some(bounds);
                 capsule(ui, bounds, alpha(BASE, 0.62), 0.14);
                 center(ui, bounds, (label, size, 500, INK));
-                ui.hit(right, cy - text_h / 2., width, text_h, more(menu));
+                ui.hit(right, cy - text_h / 2., width, text_h, menu.action());
                 right += width + gap;
             }
-            let fs = if self.fullscreen {
-                "exit-fullscreen"
-            } else {
-                "fullscreen"
-            };
+            let fs = &self.plan.fullscreen.icon;
             button(
                 ui,
                 [right, row, d, d],
                 fs,
                 16.8,
                 INK,
-                run("player.fullscreen"),
+                self.plan.fullscreen.intent.action(),
             );
         });
     }
 
     fn auto_next(&self, ui: &mut Ui<'_>, reduced: bool) {
         let p = self.props;
-        let live = p["autoNextTarget"]["title"]
-            .as_str()
-            .zip(p["autoNextSeconds"].as_u64().filter(|&s| s > 0))
+        let live = self
+            .plan
+            .confirm
+            .and_then(|_| p["autoNextTarget"]["title"].as_str())
+            .zip(p["autoNextSeconds"].as_u64())
             .map(|(t, s)| (t.to_owned(), s));
         let active = live.is_some();
         let (keep, fade) = overlay_fade(ui, "player.overlay.autoNext", active, reduced);
@@ -1804,8 +2008,8 @@ impl Stage<'_> {
             );
             let mut left = sx + width - 11.4 - cancel - 8. - play;
             for (label, bw, action, primary) in [
-                ("立即播放", play, "player.confirmAutoNext", true),
-                ("取消", cancel, "player.cancelAutoNext", false),
+                ("立即播放", play, self.plan.confirm, true),
+                ("取消", cancel, self.plan.cancel, false),
             ] {
                 let bounds = [left, sy + 9., bw, 34.];
                 capsule(
@@ -1824,7 +2028,7 @@ impl Stage<'_> {
                     (label, 12., 500, if primary { BASE } else { INK }),
                 );
                 if active {
-                    ui.hit(left, sy + 9., bw, 34., run(action));
+                    ui.hit(left, sy + 9., bw, 34., self::action(action));
                 }
                 left += bw + 8.;
             }
@@ -1875,12 +2079,12 @@ impl Stage<'_> {
     fn hud(&self, ui: &mut Ui<'_>, reduced: bool) {
         let [x, y, w, h] = self.rect;
         let p = self.props;
-        let boost = p["boostActive"] == true && !self.status.live;
+        let boost = self.plan.boost;
         let toast = p["hudToast"].as_str().unwrap_or("");
         let cx = x + w / 2.;
         let live_notice = self
-            .status
-            .live
+            .plan
+            .notice
             .then(|| {
                 p["autoSwitchNotice"]
                     .as_str()
@@ -1914,7 +2118,7 @@ impl Stage<'_> {
 
         let safe = p["safeTop"].as_f64().unwrap_or(0.) as f32;
         let top_center = move |[x, y, w, _]: Bounds| (x + w * 0.5, y.max(safe));
-        let show_boost = boost && !self.status.live;
+        let show_boost = boost;
         let (boost_keep, boost_fade) =
             overlay_fade(ui, "player.overlay.boost", show_boost, reduced);
         if boost_keep {
@@ -1955,7 +2159,7 @@ impl Stage<'_> {
             });
         }
 
-        let show_toast = !self.status.live && !boost && !toast.is_empty();
+        let show_toast = self.plan.toast;
         let (toast_keep, toast_fade) =
             overlay_fade(ui, "player.overlay.toast", show_toast, reduced);
         let toast_text = if show_toast {
@@ -1984,8 +2188,7 @@ impl Stage<'_> {
             });
         }
 
-        let gesture_live =
-            (!boost && p["gestureHud"]["mode"].is_string()).then(|| &p["gestureHud"]);
+        let gesture_live = self.plan.gesture.then(|| &p["gestureHud"]);
         let (gesture_keep, gesture_fade) = overlay_fade(
             ui,
             "player.overlay.gesture",
@@ -2179,9 +2382,74 @@ fn volume_width(d: f32, slider: f32) -> f32 {
     d + 5.6 + if slider > 0. { slider + 4. } else { 0. }
 }
 
-fn sleep_active(p: &Value) -> bool {
-    p["sleepMode"].as_str().is_some_and(|s| s != "off")
-        || p["sleepLabel"].as_str().is_some_and(|s| !s.is_empty())
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Tone {
+    Filled,
+    Muted,
+    Normal,
+}
+
+#[derive(Deserialize)]
+struct MiniButton {
+    icon: String,
+    intent: Option<Intent>,
+    tone: Tone,
+}
+
+#[derive(Deserialize)]
+struct MiniPlan {
+    buttons: Vec<MiniButton>,
+    restore: Intent,
+    error: bool,
+    animate: bool,
+    extra: Option<String>,
+}
+
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct MiniInput {
+    r#type: &'static str,
+    mobile: bool,
+    dormant: bool,
+    paused: bool,
+    ended: bool,
+    loading: bool,
+    error: bool,
+    reduced: bool,
+    can_next: bool,
+    queue: bool,
+    sleep_mode: bool,
+    sleep_label: bool,
+    fading: bool,
+}
+
+fn mini_plan(
+    program: &Program,
+    viewport: f32,
+    status: &Status,
+    p: &Value,
+    queue: bool,
+    reduced: bool,
+) -> Rc<MiniPlan> {
+    thread_local! {static PLAN:Projection<MiniInput,MiniPlan>=const {Projection::new()};}
+    let key = MiniInput {
+        r#type: "mini",
+        mobile: viewport <= crate::chrome::NARROW,
+        dormant: p["dormant"] == true,
+        paused: status.paused,
+        ended: status.ended,
+        loading: status.loading,
+        error: status.error.as_ref().is_some_and(|s| !s.is_empty()),
+        reduced,
+        can_next: p["canNext"] == true,
+        queue,
+        sleep_mode: p["sleepMode"].as_str().is_some_and(|m| m != "off"),
+        sleep_label: nonempty(&p["sleepLabel"]),
+        fading: p["sleepFading"] == true,
+    };
+    PLAN.with(|plan| plan.get(program, key))
+        .expect("mini controls")
 }
 
 // The parent places this outer border box above its current navigation bar.
@@ -2195,15 +2463,13 @@ struct MiniLayout {
     cover_w: f32,
     cover_h: f32,
     compact: bool,
-    show_next: bool,
-    show_sleep: bool,
-    show_queue: bool,
+    count: usize,
     button: f32,
     button_gap: f32,
 }
 
 impl MiniLayout {
-    fn new(viewport: f32, height: f32, touch: bool, _dormant: bool, show_queue: bool) -> Self {
+    fn new(viewport: f32, height: f32, touch: bool, count: usize) -> Self {
         let mobile = viewport <= crate::chrome::NARROW;
         let cover = (height / 2. + 8.).clamp(36., 44.);
         Self {
@@ -2215,20 +2481,14 @@ impl MiniLayout {
             cover_w: if mobile { cover } else { 60. },
             cover_h: if mobile { cover } else { 36. },
             compact: mobile,
-            show_next: !mobile,
-            show_sleep: !mobile,
-            show_queue,
+            count,
             button: if mobile || touch { 44. } else { 36. },
             button_gap: if mobile { 0. } else { 4. },
         }
     }
 
     fn controls_width(&self) -> f32 {
-        let count = 2
-            + usize::from(self.show_next)
-            + usize::from(self.show_sleep)
-            + usize::from(self.show_queue);
-        count as f32 * (self.button + self.button_gap) - self.button_gap
+        self.count as f32 * (self.button + self.button_gap) - self.button_gap
     }
 }
 
@@ -2241,13 +2501,8 @@ pub(crate) struct MiniSnapshot {
     author: String,
     dormant: bool,
     coarse: bool,
-    sleeping: bool,
-    sleep_label: String,
-    error: bool,
-    can_next: bool,
-    show_queue: bool,
-    toggle: &'static str,
-    animate: bool,
+    plan: Rc<MiniPlan>,
+    extra: String,
     reduced: bool,
     progress: Rc<progress::MiniProgress>,
 }
@@ -2263,7 +2518,7 @@ impl MiniSnapshot {
     ) -> Self {
         let p = &ui.route.params["playerUi"];
         let dormant = p["dormant"] == true;
-        let sleeping = !dormant && sleep_active(p);
+
         let reduced = p["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
         let progress = previous
             .filter(|bar| {
@@ -2277,12 +2532,22 @@ impl MiniSnapshot {
                 || Rc::new(progress::MiniProgress::new(status)),
                 |bar| bar.progress.clone(),
             );
-        let sleep_label = if sleeping && p["sleepFading"] == true {
-            "即将暂停"
-        } else if sleeping {
-            p["sleepLabel"].as_str().unwrap_or("")
+        let plan = mini_plan(
+            &ui.scene.script.program(),
+            ui.w,
+            status,
+            p,
+            ui.settings["enablePlayQueue"] == true,
+            reduced,
+        );
+        let label = plan
+            .extra
+            .as_deref()
+            .unwrap_or_else(|| p["sleepLabel"].as_str().unwrap_or(""));
+        let extra = if label.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("· {label}")
         };
         Self {
             rect,
@@ -2291,13 +2556,8 @@ impl MiniSnapshot {
             author: p["authorName"].as_str().unwrap_or("").to_owned(),
             dormant,
             coarse: coarse(p),
-            sleeping,
-            sleep_label: sleep_label.to_owned(),
-            error: !dormant && status.error.as_ref().is_some_and(|s| !s.is_empty()),
-            can_next: p["canNext"] == true,
-            show_queue: ui.settings["enablePlayQueue"] == true,
-            toggle: toggle_icon(status),
-            animate: status.loading && !reduced,
+            plan,
+            extra,
             reduced,
             progress,
         }
@@ -2318,7 +2578,7 @@ pub(crate) fn mini(
     let title = data.title.as_str();
     let cover = data.cover.as_str();
     let dormant = data.dormant;
-    let l = MiniLayout::new(ui.w, h, data.coarse, dormant, data.show_queue);
+    let l = MiniLayout::new(ui.w, h, data.coarse, data.plan.buttons.len());
     let palette = ui.p;
     let surface = if palette.dark {
         Color::new(0xff272932)
@@ -2331,7 +2591,7 @@ pub(crate) fn mini(
     ui.hit(x, y, w, h, Action::None);
 
     let width = (w - 2. * l.radius).max(1.);
-    let animate = data.animate;
+    let animate = data.plan.animate;
     let mut base = Paint::default();
     base.set_color(palette.line);
     let mut played = Paint::default();
@@ -2432,16 +2692,8 @@ pub(crate) fn mini(
     let meta_left = cover_x + l.cover_w + if l.compact { 8. } else { 12. };
     let meta_w = main_left + main_w - meta_left - if l.compact { 2.4 } else { 6.4 };
     let author = data.author.as_str();
-    let sleeping = data.sleeping;
-    let sleep_label = data.sleep_label.as_str();
-    let extra = if dormant {
-        "· 上次队列".to_owned()
-    } else if !sleep_label.is_empty() {
-        format!("· {sleep_label}")
-    } else {
-        String::new()
-    };
-    let error = data.error;
+    let extra = data.extra.as_str();
+    let error = data.plan.error;
     // Always reserve the two-line baseline so the title never jumps 9 dp when
     // authorName arrives asynchronously.
     let sub_h: f32 = 18.;
@@ -2465,7 +2717,7 @@ pub(crate) fn mini(
         let extra_w = if extra.is_empty() {
             0.
         } else {
-            ui.measure(&extra, 12., false) + extra_gap
+            ui.measure(extra, 12., false) + extra_gap
         };
         let author_w = (meta_w - extra_w - if error { 10.4 } else { 0. })
             .max(0.)
@@ -2492,7 +2744,7 @@ pub(crate) fn mini(
                     (extra_w - extra_gap).min((meta_w - author_w - extra_gap).max(0.)),
                     sub_h,
                 ],
-                &[(&extra, 12., 400, tint)],
+                &[(extra, 12., 400, tint)],
                 TextAlign::Left,
             );
         }
@@ -2514,31 +2766,19 @@ pub(crate) fn mini(
         cy - main_h / 2.,
         main_w,
         main_h,
-        Action::Go(Route::root("player")),
+        data.plan.restore.action(),
     );
 
     let d = l.button;
     let mut bx = controls_left;
-    let can_next = data.can_next;
-    for (present, symbol, action) in [
-        (true, data.toggle, "player.toggle"),
-        (l.show_next, "next", "player.next"),
-        (l.show_sleep, "history", "player.sleep"),
-        (l.show_queue, "queue", "player.queue"),
-        (true, "close", "player.close"),
-    ] {
-        if !present {
-            continue;
-        }
+    for control in &data.plan.buttons {
         let bounds = [bx, cy - d / 2., d, d];
-        if action == "player.toggle" || action == "player.sleep" && sleeping {
+        if control.tone == Tone::Filled {
             capsule(ui, bounds, palette.soft, 0.);
         }
-        let disabled =
-            (action == "player.next" && !can_next) || (action == "player.sleep" && dormant);
-        let color = if disabled {
+        let color = if control.intent.is_none() {
             alpha(palette.ink, 0.42)
-        } else if action == "player.sleep" && !sleeping {
+        } else if control.tone == Tone::Muted {
             palette.muted
         } else {
             palette.ink
@@ -2546,10 +2786,10 @@ pub(crate) fn mini(
         button(
             ui,
             bounds,
-            symbol,
+            &control.icon,
             17.6,
             color,
-            if disabled { Action::None } else { run(action) },
+            action(control.intent),
         );
         bx += d + l.button_gap;
     }
@@ -2620,27 +2860,44 @@ mod tests {
 
     #[test]
     fn mini_bar_visibility_and_touch_targets() {
+        let program = crate::script::Script::new().unwrap().program();
+        let status = Status {
+            paused: false,
+            ended: false,
+            ..Status::default()
+        };
+        let icons = |w, queue| {
+            mini_plan(&program, w, &status, &Value::Null, queue, false)
+                .buttons
+                .iter()
+                .map(|b| b.icon.clone())
+                .collect::<Vec<_>>()
+        };
+        let layout = |w, h, touch, queue| MiniLayout::new(w, h, touch, icons(w, queue).len());
         for (viewport, h) in [(320., 56.), (390., 72.), (750., 64.)] {
-            let m = MiniLayout::new(viewport, h, true, false, true);
+            let m = layout(viewport, h, true, true);
             close(m.radius, h / 2.);
             close(m.cover_w, m.cover_h);
             close(m.button, 44.);
             close(m.controls_width(), 132.);
-            assert!(!m.show_next && !m.show_sleep && m.show_queue);
-            let no_queue = MiniLayout::new(viewport, h, true, false, false);
+            assert_eq!(icons(viewport, true), ["pause", "queue", "close"]);
+            let no_queue = layout(viewport, h, true, false);
             close(no_queue.controls_width(), 88.);
-            assert!(!no_queue.show_queue);
+            assert_eq!(icons(viewport, false), ["pause", "close"]);
         }
-        let tablet = MiniLayout::new(1138., 64., true, false, true);
-        assert!(tablet.show_next && tablet.show_sleep);
+        let tablet = layout(1138., 64., true, true);
+        assert_eq!(
+            icons(1138., true),
+            ["pause", "next", "history", "queue", "close"]
+        );
         close(tablet.button, 44.);
-        let desktop = MiniLayout::new(1280., 64., false, false, true);
+        let desktop = layout(1280., 64., false, true);
         close(desktop.controls_width(), 196.);
         close(
             48. + 1184. - desktop.border - desktop.pad_right - desktop.controls_width(),
             1023.,
         );
-        let desktop_no_queue = MiniLayout::new(1280., 64., false, false, false);
+        let desktop_no_queue = layout(1280., 64., false, false);
         close(desktop_no_queue.controls_width(), 156.);
     }
 

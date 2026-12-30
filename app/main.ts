@@ -1,3 +1,9 @@
+import { platformEvent } from './application/platform';
+import { controlsEvent } from './player/controls';
+import { watchEvent } from './player/watch';
+import { drawerEvent } from './player/drawer';
+import { composerEvent } from './social/composer';
+import { socialControls } from './social/controls';
 import { documentsEvent } from './features/documents';
 import { tileMenuEvent } from './features/tileMenu';
 import { preferenceControls as preferences } from './features/preferences';
@@ -353,6 +359,12 @@ let app: ReturnType<typeof mount> | undefined;
 export const bridge = {
   ...createEvents(takePort()),
   keyboard: keyboardEvent,
+  platform: platformEvent,
+  controls: controlsEvent,
+  watch: watchEvent,
+  drawer: drawerEvent,
+  composer: composerEvent,
+  social_controls: socialControls,
   resume: resumePrompt,
   command: commandEvent,
   composition: compose,
