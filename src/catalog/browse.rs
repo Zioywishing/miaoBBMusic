@@ -7,19 +7,24 @@ use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
 use reqwest::Url;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::de::DeserializeOwned;
+#[cfg(test)]
 use std::rc::Rc;
 
-// One cache entry per widget survives Scene::clear. A failed projection can
-// retry on the next load transition without polling QuickJS during animation.
+// Exercise each standalone projection without mounting the entire root.
+#[cfg(test)]
 pub(crate) struct DiscoveryCache<T>(Option<(Value, bool, Result<Rc<T>>)>);
 
+#[cfg(test)]
 impl<T> Default for DiscoveryCache<T> {
     fn default() -> Self {
         Self(None)
     }
 }
 
+#[cfg(test)]
 impl<T: DeserializeOwned> DiscoveryCache<T> {
     pub(crate) fn get(&mut self, program: &Program, input: Value, loading: bool) -> Result<Rc<T>> {
         if let Some((key, was_loading, result)) = &self.0
