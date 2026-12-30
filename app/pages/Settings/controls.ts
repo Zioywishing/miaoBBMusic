@@ -1,3 +1,4 @@
+import { livePreferences as live } from '../../features/playback/quality';
 import { logoutPrompt } from '../../features/account/logout';
 import { resolvePreferences as preferences } from '../../stores/settings/resolve';
 import type { Fields } from '../../utils/scalars';
@@ -30,15 +31,6 @@ const audio = [
   ['flac', 'Hi-Res 无损'],
   ['high', '高品质'],
   ['standard', '标准'],
-] as const;
-const live = [
-  [0, '自动'],
-  [80, '流畅'],
-  [150, '高清'],
-  [250, '超清'],
-  [400, '蓝光'],
-  [10000, '原画'],
-  [20000, '4K'],
 ] as const;
 const controls = { ...content, ...playback };
 

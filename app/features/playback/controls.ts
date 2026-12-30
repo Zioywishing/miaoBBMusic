@@ -1,5 +1,6 @@
-// Only discrete state crosses this boundary. Media clocks, labels from the host,
-// timeline samples, and the original menu actions stay with their native owners.
+import { quality } from './quality';
+
+// Clocks, custom stream labels and untrusted media titles stay on the host.
 export type Visibility = {
   type: 'visibility';
   visible: boolean;
@@ -48,6 +49,7 @@ export type Stage = {
   lines: number;
   line: number;
   qualities: boolean;
+  currentQuality: number;
 };
 
 export type Mini = {
@@ -91,7 +93,7 @@ function stage(s: Stage) {
     settings: 'settings',
     expand: pip || (!s.live && s.pipSupported) ? 'pip' : null,
     sleep: s.sleepLabel ? 'sleep' : null,
-    compactSleep: s.endOfTrack,
+    compactSleep: s.endOfTrack && s.sleepLabel ? '终' : null,
     loop: s.loopA ? 'loop' : null,
     clearLoop: s.loopA ? 'clearLoop' : null,
     errorOnly: s.live && s.error,
@@ -99,13 +101,21 @@ function stage(s: Stage) {
     retry: 'retry',
     retryLabel: s.live ? '刷新流' : '重试',
     alternate: line ? (s.line + 1) % s.lines : null,
+    alternatePrefix: '切换至',
+    exitLabel: '退出全屏',
+    boostLabel: '2.0× 快进中',
+    speedLabel: '倍速',
     spinner: !s.error && s.loading,
     notice: s.live && s.notice,
     toast: !s.live && !boost && s.toast,
     gesture: !boost && s.gesture,
     autoNext: standard,
-    confirm: auto ? 'confirmAutoNext' : null,
-    cancel: auto ? 'cancelAutoNext' : null,
+    countdown: auto,
+    upcoming: '即将播放：',
+    countdownButtons: [
+      { label: '立即播放', intent: 'confirmAutoNext', primary: true },
+      { label: '取消', intent: 'cancelAutoNext', primary: false },
+    ],
     play: transport(s),
     next: pip && s.canNext ? 'next' : null,
     volume: { icon: s.muted ? 'muted' : 'volume', intent: 'volume' },
@@ -122,8 +132,9 @@ function stage(s: Stage) {
     comments: !pip && s.comments ? 'danmaku' : null,
     commentIcon: enabled || s.live ? 'comment' : 'comment-off',
     commentAlpha: enabled ? 1 : s.live ? 0.52 : 0.58,
-    line: line ? 'line' : null,
-    quality: s.live && s.qualities ? 'quality' : null,
+    liveLabel: '直播中',
+    qualityLabel: quality(s.currentQuality, true),
+    liveMenus: [...(line ? ['line'] : []), ...(s.live && s.qualities ? ['quality'] : [])],
   };
 }
 

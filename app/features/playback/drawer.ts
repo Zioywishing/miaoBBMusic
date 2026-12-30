@@ -1,3 +1,4 @@
+import { quality, audio } from './quality';
 import { queuePanel, practice, type QueuePanelFacts, type PracticeFacts } from './queuePanel';
 import { presets } from '../../stores/player/danmaku';
 import type { DanmakuStyle } from '../../contracts/danmaku';
@@ -170,42 +171,6 @@ function route(e: Extract<DrawerEvent, { type: 'route' }>) {
     back: section === 'hub' || !e.fromHub ? null : section === 'extension' ? 'plugins' : '',
     popup,
   };
-}
-const videoLabels: Record<number, string> = {
-  0: '默认',
-  6: '240P',
-  16: '360P',
-  32: '480P',
-  64: '720P',
-  74: '720P 60帧',
-  80: '1080P',
-  112: '1080P 高码率',
-  116: '1080P 60帧',
-  120: '4K',
-  125: 'HDR',
-  126: '杜比视界',
-  127: '8K',
-};
-const liveLabels: Record<number, string> = {
-  0: '原画',
-  10000: '原画',
-  400: '蓝光',
-  250: '超清',
-  150: '高清',
-  80: '流畅',
-};
-const audioLabels: Record<number, string> = {
-  0: '默认',
-  30216: '标准 · 64K AAC',
-  30232: '清晰 · 132K AAC',
-  30280: '高品质 · 192K AAC',
-  30251: 'Hi-Res 无损 · FLAC',
-};
-function quality(q: number, live: boolean) {
-  return live ? (liveLabels[q] ?? '默认') : (videoLabels[q] ?? `画质 ${q}`);
-}
-function audio(q: number) {
-  return audioLabels[q] ?? `音轨 ${q}`;
 }
 const rates = [0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5, 2];
 const ratios = [

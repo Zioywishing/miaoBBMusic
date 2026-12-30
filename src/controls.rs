@@ -166,6 +166,7 @@ struct StageInput {
     lines: u32,
     line: u32,
     qualities: bool,
+    current_quality: u32,
 }
 
 #[derive(Deserialize)]
@@ -182,7 +183,7 @@ struct StagePlan {
     settings: Intent,
     expand: Option<Intent>,
     sleep: Option<Intent>,
-    compact_sleep: bool,
+    compact_sleep: Option<String>,
     r#loop: Option<Intent>,
     clear_loop: Option<Intent>,
     error_only: bool,
@@ -190,13 +191,18 @@ struct StagePlan {
     retry: Intent,
     retry_label: String,
     alternate: Option<usize>,
+    alternate_prefix: String,
+    exit_label: String,
+    boost_label: String,
+    speed_label: String,
     spinner: bool,
     notice: bool,
     toast: bool,
     gesture: bool,
     auto_next: bool,
-    confirm: Option<Intent>,
-    cancel: Option<Intent>,
+    countdown: bool,
+    upcoming: String,
+    countdown_buttons: [CountdownButton; 2],
     play: Control,
     next: Option<Intent>,
     volume: Control,
@@ -210,8 +216,23 @@ struct StagePlan {
     comments: Option<Intent>,
     comment_icon: String,
     comment_alpha: f32,
-    line: Option<Intent>,
-    quality: Option<Intent>,
+    live_label: String,
+    quality_label: String,
+    live_menus: Vec<LiveMenu>,
+}
+
+#[derive(Deserialize)]
+struct CountdownButton {
+    label: String,
+    intent: Intent,
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LiveMenu {
+    Line,
+    Quality,
 }
 
 fn nonempty(v: &Value) -> bool {
@@ -263,6 +284,7 @@ fn stage_plan(
         lines: s.lines.len().try_into()?,
         line: s.line.try_into()?,
         qualities: !s.qualities.is_empty(),
+        current_quality: if s.live { s.quality } else { 0 },
     };
     PLAN.with(|plan| plan.get(&ui.scene.script.program(), key))
 }
@@ -1059,8 +1081,8 @@ impl Stage<'_> {
         let area = row(self.rect);
         let compact = area.width() <= 480.;
         let pip = pip && area.width() > 496.;
-        let live_sleep = if compact && self.plan.compact_sleep && self.plan.sleep.is_some() {
-            "终"
+        let live_sleep = if compact {
+            self.plan.compact_sleep.as_deref().unwrap_or(raw_sleep)
         } else {
             raw_sleep
         };
@@ -1347,7 +1369,7 @@ impl Stage<'_> {
                     self.plan.fullscreen.intent.action(),
                 );
                 let rate = if (s.speed - 1.).abs() < 0.001 {
-                    "倍速".to_string()
+                    self.plan.speed_label.clone()
                 } else {
                     format!("{}×", s.speed)
                 };
@@ -1716,7 +1738,11 @@ impl Stage<'_> {
         let alternate = self.plan.alternate.is_some();
         let (primary, action) = match self.plan.alternate {
             Some(index) => (
-                format!("切换至{}", live_line(&s.lines, index)),
+                format!(
+                    "{}{}",
+                    self.plan.alternate_prefix,
+                    live_line(&s.lines, index)
+                ),
                 Action::Run("player.line", json!(index)),
             ),
             None => (self.plan.retry_label.clone(), self.plan.retry.action()),
@@ -1775,7 +1801,7 @@ impl Stage<'_> {
         } else {
             40.
         };
-        let bw = 54. + ui.measure("退出全屏", 13., false);
+        let bw = 54. + ui.measure(&self.plan.exit_label, 13., false);
         let sx = x + (self.props["safeLeft"].as_f64().unwrap_or(0.) as f32).max(12.);
         let sy = y.max(safe_top) + 12.;
         let bounds = [sx, sy, bw, d];
@@ -1791,7 +1817,7 @@ impl Stage<'_> {
         center(
             ui,
             [sx + 37.8, sy, bw - 54., d],
-            ("退出全屏", 13., 500, INK),
+            (&self.plan.exit_label, 13., 500, INK),
         );
         ui.hit(sx, sy, bw, d, action(self.plan.exit));
     }
@@ -1823,7 +1849,7 @@ impl Stage<'_> {
             move |[x, y, w, h]| Rect::from_xywh(x, y + h - height.min(h), w, height.min(h)),
             |ui| shade(ui, self.rect, height, self.radius, Edge::Live),
         );
-        let label_w = 34. + ui.measure("直播中", 12., false);
+        let label_w = 34. + ui.measure(&self.plan.live_label, 12., false);
         self.motion.follow(
             ui,
             |[x, y, _, h]| (x, y + h),
@@ -1874,7 +1900,7 @@ impl Stage<'_> {
                     center(
                         ui,
                         [label_x + 23., cy - 13., label_w - 34., 26.],
-                        ("直播中", 12., 550, INK),
+                        (&self.plan.live_label, 12., 550, INK),
                     );
                 }
             },
@@ -1883,7 +1909,7 @@ impl Stage<'_> {
             .as_str()
             .map(str::trim)
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| live_quality(s.quality));
+            .unwrap_or(&self.plan.quality_label);
         let line_name = live_line(&s.lines, s.line);
         let pad_x = if tiny {
             8.
@@ -1896,30 +1922,29 @@ impl Stage<'_> {
         };
         let text_h = if touch { 36. } else { 28. };
         let size = if tiny { 11.52 } else { 12. };
-        let switches = [
-            (self.plan.line, line_name.as_ref()),
-            (self.plan.quality, quality),
-        ]
-        .map(|(intent, label)| {
-            intent.map(|menu| {
+        let switches = self
+            .plan
+            .live_menus
+            .iter()
+            .map(|menu| {
+                let (intent, label) = match menu {
+                    LiveMenu::Line => (Intent::Line, line_name.as_ref()),
+                    LiveMenu::Quality => (Intent::Quality, quality),
+                };
                 (
                     label,
-                    menu,
+                    intent,
                     ui.measure(label, size, false) + 2. * pad_x + 2.,
                 )
             })
-        });
+            .collect::<Vec<_>>();
         let dm = self.plan.comments.is_some();
         let slider = if touch { 0. } else { 68. };
         let volume = volume_width(d, slider);
         let left_w = d + step + if tiny { 0. } else { gap + 4. + label_w };
         let right_w = volume
             + step
-            + switches
-                .iter()
-                .flatten()
-                .map(|(_, _, bw)| bw + gap)
-                .sum::<f32>()
+            + switches.iter().map(|(_, _, bw)| bw + gap).sum::<f32>()
             + if dm { step } else { 0. };
         let group_gap = if tiny {
             2.
@@ -1942,7 +1967,7 @@ impl Stage<'_> {
                 self.comments_button(ui, [right, row, d, d], 16.8);
                 right += step;
             }
-            for (label, menu, width) in switches.into_iter().flatten() {
+            for (label, menu, width) in switches {
                 let bounds = [right, cy - text_h / 2., width, text_h];
                 ui.scene.live_anchors[usize::from(menu == Intent::Quality)] = Some(bounds);
                 capsule(ui, bounds, alpha(BASE, 0.62), 0.14);
@@ -1966,8 +1991,9 @@ impl Stage<'_> {
         let p = self.props;
         let live = self
             .plan
-            .confirm
-            .and_then(|_| p["autoNextTarget"]["title"].as_str())
+            .countdown
+            .then(|| p["autoNextTarget"]["title"].as_str())
+            .flatten()
             .zip(p["autoNextSeconds"].as_u64())
             .map(|(t, s)| (t.to_owned(), s));
         let active = live.is_some();
@@ -1985,10 +2011,12 @@ impl Stage<'_> {
             return;
         };
         let [x, y, w, h] = self.rect;
-        let text = format!("即将播放：{title} ({seconds}s)");
-        let play = ui.measure("立即播放", 12., false) + 27.6;
-        let cancel = ui.measure("取消", 12., false) + 27.6;
-        let fixed = 42.8 + play + cancel;
+        let text = format!("{}{title} ({seconds}s)", self.plan.upcoming);
+        let buttons = self.plan.countdown_buttons.each_ref().map(|button| {
+            let width = ui.measure(&button.label, 12., false) + 27.6;
+            (button.label.as_str(), width, button.intent, button.primary)
+        });
+        let fixed = 42.8 + buttons[0].1 + buttons[1].1;
         let width = (fixed + ui.measure(&text, 13., false)).min(w - 36.);
         if width < fixed {
             return;
@@ -2006,11 +2034,8 @@ impl Stage<'_> {
                 &[(&text, 13., 400, INK)],
                 TextAlign::Left,
             );
-            let mut left = sx + width - 11.4 - cancel - 8. - play;
-            for (label, bw, action, primary) in [
-                ("立即播放", play, self.plan.confirm, true),
-                ("取消", cancel, self.plan.cancel, false),
-            ] {
+            let mut left = sx + width - 11.4 - buttons[1].1 - 8. - buttons[0].1;
+            for (label, bw, action, primary) in buttons {
                 let bounds = [left, sy + 9., bw, 34.];
                 capsule(
                     ui,
@@ -2028,7 +2053,7 @@ impl Stage<'_> {
                     (label, 12., 500, if primary { BASE } else { INK }),
                 );
                 if active {
-                    ui.hit(left, sy + 9., bw, 34., self::action(action));
+                    ui.hit(left, sy + 9., bw, 34., action.action());
                 }
                 left += bw + 8.;
             }
@@ -2124,7 +2149,7 @@ impl Stage<'_> {
         if boost_keep {
             let shift = self.motion.shift(ui.engine, top_center);
             layer(ui, shift, boost_fade, false, |ui| {
-                let label = "2.0× 快进中";
+                let label = self.plan.boost_label.as_str();
                 let top = y.max(safe) + 13.6;
                 let inset = 14.6;
                 let extra = ui.measure("▸▸", 13., true) + 5.6;
@@ -2364,17 +2389,6 @@ pub(crate) fn live_line(lines: &[String], index: usize) -> Cow<'_, str> {
         Some("" | "线路") => format!("线路 {}", index + 1).into(),
         Some(label) => label.into(),
         None => "—".into(),
-    }
-}
-
-pub(crate) fn live_quality(qn: u32) -> &'static str {
-    match qn {
-        10_000 | 0 => "原画",
-        400 => "蓝光",
-        250 => "超清",
-        150 => "高清",
-        80 => "流畅",
-        _ => "默认",
     }
 }
 
