@@ -740,6 +740,31 @@ impl SourceAdapter for FixtureSource {
         })
     }
 
+    async fn detail_with_options(
+        &self,
+        video_id: &str,
+        include_relation: bool,
+    ) -> Result<VideoDetail, SourceError> {
+        let mut detail = self.detail(video_id).await?;
+        if !include_relation && detail.pgc.is_none() {
+            detail.relation = None;
+        }
+        Ok(detail)
+    }
+
+    async fn video_relation(
+        &self,
+        video_id: &str,
+        _author_id: Option<&str>,
+    ) -> Result<VideoRelation, SourceError> {
+        Ok(self
+            .detail(video_id)
+            .await
+            .ok()
+            .and_then(|detail| detail.relation)
+            .unwrap_or_default())
+    }
+
     async fn playable(
         &self,
         _video_id: &str,

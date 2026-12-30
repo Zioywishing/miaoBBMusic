@@ -619,6 +619,7 @@ impl NativeHost {
             "downloads.clearAll" => self.downloads_clear_all().await,
             "downloads.setQuota" => self.downloads_set_quota(&payload),
             "video.getDetail" => self.detail(&payload).await,
+            "video.relation" => self.video_relation(&payload).await,
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
             "video.chapters" => self.video_chapters(&payload).await,
@@ -4154,7 +4155,11 @@ impl NativeHost {
 
     async fn detail(&self, payload: &Value) -> Result<Value, HostError> {
         let video_id = string_field(payload, "videoId")?;
-        match self.source.detail(video_id).await {
+        let defer_relation = payload
+            .get("deferRelation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.source.detail_with_options(video_id, !defer_relation).await {
             Ok(detail) => {
                 let dto = self.video_detail_dto(&detail)?;
                 self.remember_detail(video_id, detail);
@@ -4216,6 +4221,45 @@ impl NativeHost {
                 Err(err.into())
             }
         }
+    }
+
+    async fn video_relation(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or(HostError::InvalidPayload)?;
+        let mut author_id = optional_string_or_u64(payload, "authorId")
+            .or_else(|| optional_string_or_u64(payload, "upMid"));
+        if author_id.is_none() {
+            let state = self.state.lock().expect("state lock poisoned");
+            if let Some(detail) = state.videos.get(video_id) {
+                author_id = detail
+                    .author_id
+                    .clone()
+                    .or_else(|| detail.summary.author_id.clone());
+            }
+        }
+        let relation = self
+            .source
+            .video_relation(video_id, author_id.as_deref())
+            .await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if let Some(detail) = state.videos.get_mut(video_id) {
+                detail.relation = Some(relation.clone());
+            }
+        }
+        Ok(json!({
+            "relation": {
+                "liked": relation.liked,
+                "coined": relation.coined,
+                "favorited": relation.favorited,
+                "following": relation.following,
+            }
+        }))
     }
 
     fn video_summary_dto(&self, video: &VideoSummary) -> Result<Value, HostError> {
@@ -4514,14 +4558,38 @@ impl NativeHost {
             }
         }
 
+        let primary_urls: Vec<String> = if let Some(first) = planned.first() {
+            planned
+                .iter()
+                .filter(|item| {
+                    !item.is_compat
+                        && item.stream_kind == first.stream_kind
+                        && item.codec == first.codec
+                })
+                .map(|item| item.url.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut lines: Vec<Value> = Vec::new();
         let mut all_proxied: Vec<String> = Vec::new();
         let mut line_registrations: Vec<(String, String)> = Vec::new();
         for (idx, item) in planned.into_iter().enumerate() {
             let is_hls = item.stream_kind.starts_with("hls");
             let proxied = if is_hls {
+                if idx == 0 && primary_urls.len() > 1 {
+                    self.gateway
+                        .register_live_hls(&primary_urls)
+                        .map_err(|e| HostError::Media(e.to_string()))?
+                } else {
+                    self.gateway
+                        .register_live_hls(&[item.url])
+                        .map_err(|e| HostError::Media(e.to_string()))?
+                }
+            } else if idx == 0 && primary_urls.len() > 1 {
                 self.gateway
-                    .register_live_hls(&[item.url])
+                    .register_remote_with_fallbacks(&primary_urls, "video/x-flv", None)
                     .map_err(|e| HostError::Media(e.to_string()))?
             } else {
                 self.gateway

@@ -648,7 +648,7 @@ impl App {
                 .abort_handle(),
         );
     }
-    fn fetch_chapters(&mut self) {
+    pub(super) fn fetch_chapters(&mut self) {
         let extra = &self.screen.page.extra;
         if extra["detail"].is_null() || self.settings["showVideoChapters"] != true {
             return;
@@ -747,10 +747,18 @@ impl App {
                                     "tags",
                                     "tagsError",
                                     "supplemented",
+                                    "relationLoaded",
+                                    "_relationDirty",
                                 ] {
                                     if !old[key].is_null() {
                                         page.extra[key] = old[key].clone();
                                     }
+                                }
+                                if old["detail"]["relation"].is_object()
+                                    && !page.extra["detail"]["relation"].is_object()
+                                {
+                                    page.extra["detail"]["relation"] =
+                                        old["detail"]["relation"].clone();
                                 }
                                 if !part_changed {
                                     for key in ["chapters", "chaptersError"] {
@@ -817,7 +825,32 @@ impl App {
                                 && self.screen.route.params["roomId"].as_u64().is_some()
                                 && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
                             {
-                                self.start_media(engine, card.action.clone())
+                                let card_action = card.action.clone();
+                                let card_title = card.title.clone();
+                                let card_cover = card.cover.clone();
+                                let room_id = num(&self.screen.page.extra["room"]["roomId"]);
+                                let short_id = num(&self.screen.page.extra["room"]["shortId"]);
+                                let same_live = matches!(
+                                    &self.media.current,
+                                    Some(Action::Live { room_id: cur, .. })
+                                        if *cur == room_id || (short_id > 0 && *cur == short_id)
+                                );
+                                if matches!(card_action, Action::Live { .. }) {
+                                    if same_live {
+                                        self.media.title = card_title;
+                                        self.media.cover = card_cover;
+                                        self.media.current = Some(card_action);
+                                        if let Some(route) = &mut self.media.route
+                                            && room_id > 0
+                                        {
+                                            route.params["roomId"] = json!(room_id);
+                                        }
+                                    } else {
+                                        self.start_media(engine, card_action);
+                                    }
+                                } else if same_live {
+                                    self.stop_media();
+                                }
                             }
                         }
                     }
@@ -1205,6 +1238,7 @@ impl App {
                                     page.extra["detail"]["relation"]["watchLater"] =
                                         json!(in_later);
                                     page.extra["watchLater"] = json!(in_later);
+                                    page.extra["_relationDirty"] = json!(true);
                                 } else if method == "watchLater.remove"
                                     && self.screen.route.name == "later"
                                     && let Some((_, payload)) = prev.as_ref()
@@ -1630,6 +1664,20 @@ impl App {
             self.cancel_requests();
             self.retry = None;
             self.invalidate();
+        }
+        if self.screen.route.name == "live"
+            && let Some(room_id) = self.screen.route.params["roomId"]
+                .as_u64()
+                .filter(|&id| id > 0)
+        {
+            let early = Action::Live {
+                room_id,
+                title: String::new(),
+                cover: String::new(),
+            };
+            if !self.media.same(&early) {
+                self.start_media(engine, early);
+            }
         }
     }
     pub(super) fn back(&mut self, engine: &mut UiEngine) -> bool {
@@ -3443,6 +3491,7 @@ fn patch_page_follow(page: &mut Page, mid: &str, following: bool) -> bool {
     if page.extra["detail"].is_object() && matches_mid(&page.extra["detail"]["authorId"]) {
         if page.extra["detail"]["relation"]["following"] != json!(following) {
             page.extra["detail"]["relation"]["following"] = json!(following);
+            page.extra["_relationDirty"] = json!(true);
             changed = true;
         }
     }
@@ -3823,6 +3872,7 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
     if !detail.is_object() {
         return;
     }
+    let mut touched_relation = false;
     match method {
         "video.interact" => match s(&payload["action"]) {
             "like" | "unlike" => {
@@ -3831,6 +3881,7 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
                     detail["relation"]["liked"] = json!(liked);
                     bump_u64(&mut detail["stats"]["like"], liked);
                 }
+                touched_relation = true;
             }
             "coin" => {
                 let add = num(&payload["multiply"]).max(1);
@@ -3842,6 +3893,7 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
                     detail["relation"]["liked"] = json!(true);
                     bump_u64(&mut detail["stats"]["like"], true);
                 }
+                touched_relation = true;
             }
             "triple" => {
                 if detail["relation"]["liked"] != true {
@@ -3858,6 +3910,7 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
                     bump_u64(&mut detail["stats"]["favorite"], true);
                 }
                 page.extra["favorite"] = json!(true);
+                touched_relation = true;
             }
             "follow" | "unfollow" => {
                 let following = s(&payload["action"]) == "follow";
@@ -3865,6 +3918,7 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
                     || num(&detail["authorId"]) == num(&payload["targetMid"])
                 {
                     detail["relation"]["following"] = json!(following);
+                    touched_relation = true;
                 }
             }
             _ => {}
@@ -3881,5 +3935,8 @@ fn patch_detail_mutation(page: &mut Page, method: &str, payload: &Value) {
             detail["pgc"]["followStatus"] = payload["status"].clone();
         }
         _ => {}
+    }
+    if touched_relation {
+        page.extra["_relationDirty"] = json!(true);
     }
 }

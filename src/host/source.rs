@@ -10,7 +10,7 @@ use miaobb_native_core::domain::catalog::{
     SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
-    VideoAiSummary, VideoCloudProgress, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
+    VideoAiSummary, VideoCloudProgress, VideoDetail, VideoRelation, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
@@ -180,6 +180,21 @@ pub trait SourceAdapter: Send + Sync {
     async fn current_user(&self) -> Result<Option<SourceUser>, SourceError>;
     async fn search(&self, query: &str, page: u32) -> Result<SearchPage, SourceError>;
     async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError>;
+    async fn detail_with_options(
+        &self,
+        video_id: &str,
+        include_relation: bool,
+    ) -> Result<VideoDetail, SourceError> {
+        let _ = include_relation;
+        self.detail(video_id).await
+    }
+    async fn video_relation(
+        &self,
+        _video_id: &str,
+        _author_id: Option<&str>,
+    ) -> Result<VideoRelation, SourceError> {
+        Ok(VideoRelation::default())
+    }
     async fn playable(
         &self,
         video_id: &str,
@@ -1158,14 +1173,32 @@ impl SourceAdapter for BilibiliSource {
     }
 
     async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError> {
+        self.detail_with_options(video_id, true).await
+    }
+
+    async fn detail_with_options(
+        &self,
+        video_id: &str,
+        include_relation: bool,
+    ) -> Result<VideoDetail, SourceError> {
         let signer = self.client.get_wbi_signer().await?;
         let mut detail = self.client.get_video_detail(video_id, &signer).await?;
-        let relation = self
-            .client
-            .video_relation(&detail.summary.bvid, detail.author_id.as_deref())
-            .await;
-        detail.relation = Some(relation);
+        if include_relation && detail.relation.is_none() {
+            let relation = self
+                .client
+                .video_relation(&detail.summary.bvid, detail.author_id.as_deref())
+                .await;
+            detail.relation = Some(relation);
+        }
         Ok(detail)
+    }
+
+    async fn video_relation(
+        &self,
+        video_id: &str,
+        author_id: Option<&str>,
+    ) -> Result<VideoRelation, SourceError> {
+        Ok(self.client.video_relation(video_id, author_id).await)
     }
 
     async fn playable(

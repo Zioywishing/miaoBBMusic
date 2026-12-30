@@ -247,6 +247,8 @@ pub struct Playback {
     pending: Option<gateway::Pending>,
     payload: Value,
     source: Option<gateway::Source>,
+    pending_cloud_resume: Option<crate::catalog::CloudResumeResolved>,
+    user_seeked: bool,
     failed_lines: usize,
     network_retries: u8,
 }
@@ -268,9 +270,15 @@ impl Playback {
             pending: None,
             payload: Value::Null,
             source: None,
+            pending_cloud_resume: None,
+            user_seeked: false,
             failed_lines: 0,
             network_retries: 0,
         }
+    }
+
+    pub fn take_cloud_resume(&mut self) -> Option<crate::catalog::CloudResumeResolved> {
+        self.pending_cloud_resume.take()
     }
 
     pub fn set_wakeup(&mut self, wake: WakeupHub) {
@@ -410,6 +418,8 @@ impl Playback {
     pub fn stop(&mut self) {
         self.close();
         self.payload = Value::Null;
+        self.pending_cloud_resume = None;
+        self.user_seeked = false;
         self.listen_only = false;
         self.flac_retry = false;
         self.network_retries = 0;
@@ -506,6 +516,7 @@ impl Playback {
         let end = self.status.duration_ms;
         let target = position_ms.min(if end == 0 { i64::MAX as u64 } else { end });
         // An explicit seek, including zero while resolve is in flight, outranks history.
+        self.user_seeked = true;
         self.payload["startMs"] = json!(target);
         self.status.position_ms = target;
         if self.status.ended {
@@ -707,7 +718,19 @@ impl Playback {
                             poll: timing.sent.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                         });
                     }
-                    if !self.status.live && self.payload["startMs"].is_null() {
+                    if let Some(cloud_resume) = source.cloud_resume.clone() {
+                        if let Some(obj) = self.payload.as_object_mut() {
+                            obj.remove("cloudResume");
+                        }
+                        if !self.status.live && !self.user_seeked {
+                            self.status.position_ms = cloud_resume.start_ms;
+                            self.payload["startMs"] = json!(cloud_resume.start_ms);
+                            if cloud_resume.part_changed && !cloud_resume.part_id.is_empty() {
+                                self.payload["partId"] = json!(cloud_resume.part_id);
+                            }
+                        }
+                        self.pending_cloud_resume = Some(cloud_resume);
+                    } else if !self.status.live && self.payload["startMs"].is_null() {
                         self.status.position_ms = source.resume_ms.unwrap_or_default();
                         self.payload["startMs"] = json!(self.status.position_ms);
                     }
@@ -839,6 +862,7 @@ mod gateway {
     pub(super) struct Source {
         pub info: Value,
         pub resume_ms: Option<u64>,
+        pub cloud_resume: Option<crate::catalog::CloudResumeResolved>,
         pub startup: Option<Startup>,
         progress: mpsc::UnboundedSender<Progress>,
         last: Option<(Instant, u64, bool)>,
@@ -970,13 +994,28 @@ mod gateway {
         };
         let resolving = started.map(|_| Instant::now());
         let elapsed = |at: Option<Instant>| at.map_or(0, |t| t.elapsed().as_nanos() as i64);
+        let mut resolve_payload = payload.clone();
         let stream = async {
-            let result = tokio::select! {
-                biased;
-                _ = reply.closed() => None,
-                result = timeout(Duration::from_secs(45), host.dispatch(method, payload.clone())) => Some(result),
-            };
-            (result, elapsed(resolving))
+            let result: Option<(Result<Value, String>, Option<crate::catalog::CloudResumeResolved>)> =
+                if live {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => None,
+                        result = timeout(Duration::from_secs(45), host.dispatch(method, resolve_payload.clone())) => {
+                            let mapped = result
+                                .map_err(|_| "播放地址请求超时，请重试".to_owned())
+                                .and_then(|res| res.map_err(|e| e.to_string()));
+                            Some((mapped, None))
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => None,
+                        result = crate::catalog::resolve_media_with_cloud_resume(host, &mut resolve_payload) => Some(result),
+                    }
+                };
+            (result, elapsed(resolving), resolve_payload)
         };
         let history = async {
             if !restore {
@@ -986,17 +1025,16 @@ mod gateway {
             let position = resume(host, &payload).await;
             (position, elapsed(reading))
         };
-        let ((result, resolve_ns), (resume_ms, history_ns)) = tokio::join!(biased; stream, history);
-        let Some(result) = result else { return };
+        let ((result, resolve_ns, resolved_payload), (resume_ms, history_ns)) =
+            tokio::join!(biased; stream, history);
+        let Some((result, cloud_resume)) = result else {
+            return;
+        };
+        payload = resolved_payload;
         let info = match result {
-            Ok(Ok(info)) => info,
-            Ok(Err(error)) => {
-                let _ = reply.send(Err(error.to_string()));
-                wake.wake();
-                return;
-            }
-            Err(_) => {
-                let _ = reply.send(Err("播放地址请求超时，请重试".into()));
+            Ok(info) => info,
+            Err(error) => {
+                let _ = reply.send(Err(error));
                 wake.wake();
                 return;
             }
@@ -1010,6 +1048,7 @@ mod gateway {
         let _ = reply.send(Ok(Source {
             info,
             resume_ms,
+            cloud_resume,
             startup: queued
                 .zip(started)
                 .zip(resolving)
