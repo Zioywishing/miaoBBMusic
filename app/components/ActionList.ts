@@ -13,6 +13,7 @@ type ListProps = {
   font: number;
   weight?: number;
   leading?: number;
+  outlined?: boolean;
   labelY: number;
   left: number;
   right: number;
@@ -52,6 +53,29 @@ export function ActionList(scope: Scope, props: ListProps) {
             op: 'shape',
             paint: { color: hexColor4f(props.dark() ? '#16171c' : '#fff'), antiAlias: true },
           },
+          ...(props.outlined
+            ? [
+                {
+                  op: 'shape' as const,
+                  geometry: {
+                    kind: 'RRect' as const,
+                    rect: {
+                      x: 0.5,
+                      y: 0.5,
+                      width: Math.max(0, width() - 1),
+                      height: Math.max(0, height() - 1),
+                    },
+                    radius: 19.5,
+                  },
+                  paint: {
+                    style: 'Stroke' as const,
+                    strokeWidth: 1,
+                    color: hexColor4f(props.dark() ? '#ffffff12' : '#0f172a12'),
+                    antiAlias: true,
+                  },
+                },
+              ]
+            : []),
         ],
       }),
     },

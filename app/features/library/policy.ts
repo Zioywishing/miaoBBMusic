@@ -1,5 +1,5 @@
 import { mailbox } from '../../stores/inbox';
-import { uint, text, maxU64, type Fields } from '../../utils/scalars';
+import { uint, text, type Fields } from '../../utils/scalars';
 // IDs, timestamps and counts arrive as decimal strings. Cursors and media
 // metadata stay in the native result and are referenced by field or index.
 export function query(p: Fields) {
@@ -134,13 +134,6 @@ export function local(
         (name === 'history' && from.tab !== 'cloud' && to.tab !== 'cloud')),
     reset: false,
   };
-}
-
-export function nextPage(p: Fields, more: boolean, changed: boolean, kind: string) {
-  if (!more) return null;
-  if (kind === 'cursor' || kind === 'history') return changed ? 'cursor' : null;
-  const page = uint(p.page) || 1n;
-  return page === maxU64 ? null : String(page + 1n);
 }
 
 export function daySelection(days: readonly Fields[], date: unknown) {

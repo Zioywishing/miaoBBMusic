@@ -52,7 +52,10 @@ function SettingsTree(tree: WidgetTree) {
   });
 }
 
-export function Settings(p: PageInput, s: Snapshot) {
+export function Settings(
+  p: Pick<PageInput, 'w' | 'params' | 'forceDark' | 'preferenceValues' | 'settings' | 'loading'>,
+  s: Pick<Snapshot, 'account'>,
+) {
   const group = preferenceRows(p.params);
   const values = p.preferenceValues ?? p.settings ?? {};
   const settings = p.forceDark ? { ...values, themeMode: 'dark' } : values;

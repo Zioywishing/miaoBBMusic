@@ -122,7 +122,7 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
         let quota=data["quotaBytes"].as_u64().filter(|v|*v>0).unwrap_or(2*GB);
         json!({"known":data["items"].is_array(),"count":items.len(),"done":done.unwrap_or_else(||items.iter().filter(|i|i["status"]=="completed").count() as u64),"usage":used as f64/quota as f64})
     });
-    json!({"downloads":downloads,"login":gate_required(page),"grid":page.blocks.iter().any(|b|matches!(b,Block::Grid(_))),
+    json!({"downloads":downloads,"login":gate_required(page),"records":list(&page.extra["items"]).len(),
  "missing":page.extra.is_null(),"folderId":n(&ui.route.params["folderId"]).to_string(),
  "organize":n(&ui.route.params["srcFolderId"])>0})
 }
@@ -4313,11 +4313,27 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MessageMode {
+    Items,
+    Skeleton,
+    Empty,
+}
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct MessageGate {
+    title: Option<String>,
+    hint: String,
+    label: String,
+    dest: crate::bindings::view::Destination,
+}
+
+#[derive(Debug, serde::Deserialize)]
 pub(crate) struct Mailbox {
     tabs: Vec<MessageTab>,
     empty: String,
     system: bool,
-    notice: Option<String>,
+    mode: MessageMode,
+    footer: String,
 }
 #[derive(Debug, serde::Deserialize)]
 struct MessageTab {
@@ -4714,83 +4730,78 @@ pub(crate) fn messages_content(
     messages_body(ui, Strip { x, y, w }.limit(976.), page, view) + 16.
 }
 
-fn message_gate(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+pub(crate) fn message_gate(ui: &mut Ui<'_>, view: &MessageGate, x: f32, y: f32, w: f32) -> f32 {
+    let b = Strip { x, y, w }.limit(976.);
     let ctl = control(ui);
-    let desktop = ui.w > crate::chrome::NARROW;
+    let desktop = view.title.is_some();
     let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
     let h = (ui.h * 0.5).max(body + 64.);
     let mut at = b.down((h - body) * 0.5);
     at.icon(ui, "messages", 32., 32., ui.p.muted);
     at.y += 45.6;
-    if desktop {
-        at.label(ui, "消息中心", 31.2, 20.8, true, ui.p.ink);
+    if let Some(title) = &view.title {
+        at.label(ui, title, 31.2, 20.8, true, ui.p.ink);
         at.y += 44.8;
     }
-    at.label(
-        ui,
-        "登录后查看 B 站回复、@ 与点赞通知",
-        20.64,
-        13.76,
-        false,
-        ui.p.muted,
-    );
-    let login = groups(page)
-        .flatten()
-        .find(|b| matches!(&b.action, Action::Go(r) if r.name == "login"));
+    at.label(ui, &view.hint, 20.64, 13.76, false, ui.p.muted);
     pill(
         ui,
         at.down(34.24).limit(76.),
         ctl,
-        "去登录",
+        &view.label,
         true,
-        login.map_or_else(|| Action::Go(Route::root("login")), |b| b.action.clone()),
+        Action::Go(Route::root(view.dest.0)),
     );
     h
 }
 
-fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &Mailbox) -> f32 {
-    let mut top = 0.;
+pub(crate) fn message_notice(ui: &mut Ui<'_>, message: &str, x: f32, y: f32, w: f32) -> f32 {
+    let mut height = 0.;
+    crate::tabs::route_body(ui, "messages", |ui| {
+        let box_ = Strip { x, y, w }.limit(976.);
+        let b = box_;
+        let copy = box_.at(
+            dp(13.8) + 15. + dp(7.2),
+            0.,
+            box_.w - dp(13.8) - 15. - dp(7.2) - dp(10.4) - 28. - dp(11.4),
+        );
+        let text = paragraph(
+            ui,
+            message,
+            copy.w,
+            13.,
+            1.45,
+            Weight::NORMAL,
+            ui.p.muted,
+            None,
+            false,
+        );
+        let h = text.height().max(28.) + 2. * dp(9.8);
+        box_.fill(ui, h, 10., ui.p.soft);
+        box_.edge(ui, h, 10., ui.p.line);
+        box_.at(dp(13.8), 0., 15.)
+            .icon(ui, "info", h, 15., ui.p.tertiary);
+        copy.down((h - text.height()) * 0.5).draw(ui, &text);
+        icon_action(
+            ui,
+            box_.at(b.w - dp(11.4) - 28., (h - 28.) * 0.5, 28.),
+            28.,
+            "close",
+            15.,
+            param("messageNotice", ""),
+        );
+        height = h + 16.;
+    });
+    height
+}
+
+fn messages_body(ui: &mut Ui<'_>, list_box: Strip, page: &Page, view: &Mailbox) -> f32 {
     let mut body_h = 0.;
     crate::tabs::route_body(ui, "messages", |ui| {
-        if let Some(message) = view.notice.as_deref() {
-            let box_ = b.down(top);
-            let copy = box_.at(
-                dp(13.8) + 15. + dp(7.2),
-                0.,
-                box_.w - dp(13.8) - 15. - dp(7.2) - dp(10.4) - 28. - dp(11.4),
-            );
-            let text = paragraph(
-                ui,
-                message,
-                copy.w,
-                13.,
-                1.45,
-                Weight::NORMAL,
-                ui.p.muted,
-                None,
-                false,
-            );
-            let h = text.height().max(28.) + 2. * dp(9.8);
-            box_.fill(ui, h, 10., ui.p.soft);
-            box_.edge(ui, h, 10., ui.p.line);
-            box_.at(dp(13.8), 0., 15.)
-                .icon(ui, "info", h, 15., ui.p.tertiary);
-            copy.down((h - text.height()) * 0.5).draw(ui, &text);
-            icon_action(
-                ui,
-                box_.at(b.w - dp(11.4) - 28., (h - 28.) * 0.5, 28.),
-                28.,
-                "close",
-                15.,
-                param("messageNotice", ""),
-            );
-            top += h + 16.;
-        }
-        let list_box = b.down(top);
         let mobile = ui.w <= 600.;
         let items = list(&page.extra["items"]);
-        if items.is_empty() {
-            if ui.loading {
+        if !matches!(view.mode, MessageMode::Items) {
+            if matches!(view.mode, MessageMode::Skeleton) {
                 let pad = dp(if ui.w <= 400. {
                     13.6
                 } else if mobile {
@@ -4850,9 +4861,9 @@ fn messages_body(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &Mailbox) -> f32 
             msg.draw(ui, at);
             at.y += msg.h;
         }
-        body_h = h + 1. + footer(ui, list_box.down(h + 1.), page, "已浏览全部消息", 20., 12.);
+        body_h = h + 1. + footer(ui, list_box.down(h + 1.), page, &view.footer, 20., 12.);
     });
-    top + body_h
+    body_h
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -4974,6 +4985,8 @@ fn download_header(
     page: &Page,
     loading: bool,
     clear_text: &str,
+    prompt: Option<&str>,
+    sizes: &[u32],
     limit: &str,
     warning_text: Option<&str>,
 ) -> f32 {
@@ -5024,19 +5037,22 @@ fn download_header(
         bytes(quota)
     };
     let summary = format!("已用 {} / {quota_text}", bytes(used));
-    let controls = groups(page)
-        .find(|btns| {
-            btns.iter()
-                .any(|b| matches!(b.action, Action::Run("downloads.setQuota", _)))
-        })
-        .unwrap_or_default();
-    let clear=controls.iter().find(|b|matches!(&b.action,Action::Confirm(_,inner) if matches!(inner.as_ref(),Action::Run("downloads.clearAll",_))));
+    let clear = prompt.map(|message| {
+        Action::Confirm(
+            message.to_owned(),
+            Box::new(Action::Run("downloads.clearAll", json!({}))),
+        )
+    });
     let quota_label = format!("{limit}{quota_text}");
-    let mut presets: Vec<_> = controls
+    let mut presets: Vec<_> = sizes
         .iter()
-        .filter(|b| matches!(b.action, Action::Run("downloads.setQuota", _)))
-        .map(|btn| {
-            Button::new(format!("{limit}{}", btn.label), btn.action.clone()).active(btn.active)
+        .map(|&size| {
+            let bytes = u64::from(size) * GB;
+            Button::new(
+                format!("{limit}{size} GB"),
+                Action::Run("downloads.setQuota", json!({"quotaBytes":bytes})),
+            )
+            .active(bytes == quota)
         })
         .collect();
     if !presets.iter().any(|btn| btn.active) {
@@ -5086,7 +5102,7 @@ fn download_header(
             ui.p.danger.with_a(if ui.p.dark { 33 } else { 23 }),
         );
         at.label(ui, clear_text, ctl, 13., false, ui.p.danger);
-        at.hit(ui, ctl, clear.action.clone());
+        at.hit(ui, ctl, clear);
     }
     let track = inner.down(top + dp(13.6));
     track.fill(ui, 6., 3., ui.p.soft);
@@ -5194,38 +5210,39 @@ fn download_tabs(
             ui, btn, ph, "play", 13.6, play_text, font, count_gap, ui.p.ink,
         );
         let all = list(&page.extra["items"]);
-        let completed_items: Vec<_> = all
-            .iter()
-            .filter(|item| item["_library"]["operation"] == "play")
-            .collect();
-
-        let completed_rows: Vec<_> = completed_items
-            .iter()
-            .map(|i| crate::library::download_row(i))
-            .collect();
-        let completed_videos: Vec<_> = completed_rows
-            .iter()
-            .filter_map(Row::from_block)
-            .zip(completed_items)
-            .map(|(row, item)| Video { row, item })
-            .collect();
-        let queue: Vec<_> = completed_videos
-            .iter()
-            .map(|entry| {
-                let mut item = entry.queue();
-                if s(&item["partId"]).is_empty() {
-                    item["partId"] = json!(format!("{}-part-1", s(&item["videoId"])));
-                }
-                item
-            })
-            .collect();
+        let queue:Vec<_>=all.iter().filter(|item|item["_library"]["operation"]=="play").map(|item|{
+            let video=video_id(item);
+            let part=s(&item["partId"]);
+            json!({"videoId":video,"partId":if part.is_empty(){format!("{video}-part-1")}else{part.to_owned()},
+                "title":task_title(item),"authorName":first(item,&["authorName","creator"]),
+                "authorId":item["authorId"],"coverId":cover(item),"durationMs":n(&item["durationMs"])})
+        }).collect();
         btn.hit(ui, ph, queue_action(true, &queue));
     }
     total_h
 }
 
+fn task_title(item: &Value) -> String {
+    let title = s(&item["title"]);
+    let part = s(&item["partTitle"]);
+    if part.is_empty() || title.contains(part) {
+        title.into()
+    } else if title.is_empty() {
+        part.into()
+    } else {
+        format!("{title} · {part}")
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TaskActions {
+    retry: String,
+    cancel: String,
+    remove: String,
+}
 struct Download<'a> {
-    entry: Video<'a>,
+    item: &'a Value,
+    labels: &'a TaskActions,
     title: Paragraph,
     meta: Paragraph,
     progress: f32,
@@ -5242,7 +5259,7 @@ struct Download<'a> {
 }
 
 impl<'a> Download<'a> {
-    fn layout(ui: &mut Ui<'_>, b: Strip, entry: Video<'a>) -> Self {
+    fn layout(ui: &mut Ui<'_>, b: Strip, item: &'a Value, labels: &'a TaskActions) -> Self {
         let small = ui.w <= 420.;
         let mobile = ui.w <= 600.;
         let ctl = if mobile { 44. } else { 36. };
@@ -5252,10 +5269,10 @@ impl<'a> Download<'a> {
         let dx = dp(if small { 10.4 } else { 14.4 });
         let cw = if small { 72. } else { 104. };
         let ch = dp(cw * VIDEO_RATIO);
-        let error = entry.item["status"] == "failed";
-        let track = !error && entry.item["status"] != "completed";
+        let error = item["_library"]["operation"] == "retry";
+        let track = !error && item["_library"]["operation"] != "play";
         let aw = if error {
-            ctl + gap + 24. + 17.6 + 4. + ui.measure("重试", 12., false)
+            ctl + gap + 24. + 17.6 + 4. + ui.measure(&labels.retry, 12., false)
         } else if track {
             ctl * 2. + gap
         } else {
@@ -5265,10 +5282,10 @@ impl<'a> Download<'a> {
         let status_w = area.w - aw - dx - if small { 0. } else { cw + dx };
         let title = paragraph(
             ui,
-            if s(&entry.item["title"]).is_empty() {
-                entry.row.title
+            if s(&item["title"]).is_empty() {
+                s(&item["partTitle"])
             } else {
-                s(&entry.item["title"])
+                s(&item["title"])
             },
             title_w,
             14.,
@@ -5278,7 +5295,7 @@ impl<'a> Download<'a> {
             Some(2),
             false,
         );
-        let (text, progress) = download_meta(entry.item);
+        let (text, progress) = download_meta(item);
         let meta = paragraph(
             ui,
             &text,
@@ -5315,7 +5332,8 @@ impl<'a> Download<'a> {
             )
         };
         Self {
-            entry,
+            item,
+            labels,
             title,
             meta,
             progress,
@@ -5338,8 +5356,43 @@ impl<'a> Download<'a> {
                 .at(16., 0., self.area.w - 16.)
                 .fill(ui, 1., 0., ui.p.line);
         }
-        let row = self.entry.row;
-        let completed = self.entry.item["status"] == "completed";
+        let item = self.item;
+        let op = s(&item["_library"]["operation"]);
+        let completed = op == "play";
+        let title = task_title(item);
+        let open = if completed {
+            Action::Play {
+                video_id: video_id(item).into(),
+                part_id: s(&item["partId"]).into(),
+                title: title.clone(),
+                cover: cover(item).into(),
+                start_ms: 0,
+            }
+        } else {
+            Action::Go(Route::new(
+                "detail",
+                json!({"videoId":video_id(item),"partId":item["partId"]}),
+            ))
+        };
+        let card = Card {
+            title,
+            cover: cover(item).into(),
+            action: open.clone(),
+            meta: String::new(),
+            badge: String::new(),
+        };
+        let command = |name| Action::Run(name, json!({"id":item["id"]}));
+        let remove = match s(&item["_library"]["remove"]) {
+            "delete" => Action::Confirm(
+                self.labels.remove.clone(),
+                Box::new(command("downloads.remove")),
+            ),
+            "cancel" => Action::Confirm(
+                self.labels.cancel.clone(),
+                Box::new(command("downloads.cancel")),
+            ),
+            _ => Action::None,
+        };
         let right = self.actions.right(self.ctl);
         let play_w = (right.x - self.area.x - 8.).max(0.);
         let hovered_play = completed && ui.hovered(self.area.x, self.area.y, play_w, self.h);
@@ -5354,7 +5407,7 @@ impl<'a> Download<'a> {
         let ch = dp(self.thumb.w * VIDEO_RATIO);
         let r = if ui.w <= 420. { 8. } else { 10. };
         self.thumb.fill(ui, ch, r, ui.p.soft);
-        ui.cover(&row.card(), self.thumb.x, self.thumb.y, self.thumb.w, ch, r);
+        ui.cover(&card, self.thumb.x, self.thumb.y, self.thumb.w, ch, r);
         if completed {
             let badge = if hovered_play { 26. } else { 22. };
             let bx = self.thumb.x + (self.thumb.w - badge) * 0.5;
@@ -5389,44 +5442,42 @@ impl<'a> Download<'a> {
             }
         }
         if completed {
-            self.area
-                .at(0., 0., play_w)
-                .hit(ui, self.h, row.open.clone());
-            icon_action(
-                ui,
-                right,
-                self.ctl,
-                "trash",
-                16.,
-                action(row.buttons, "删除"),
-            );
+            self.area.at(0., 0., play_w).hit(ui, self.h, open);
+            icon_action(ui, right, self.ctl, "trash", 16., remove);
         } else {
             let left = self
                 .actions
                 .at(0., 0., self.actions.w - self.ctl - self.gap);
             if self.error {
                 left.fill(ui, self.ctl, self.ctl * 0.5, ui.p.soft);
-                icon_label(ui, left, self.ctl, "retry", 17.6, "重试", 12., 4., ui.p.ink);
-                left.hit(ui, self.ctl, action(row.buttons, "重试"));
+                icon_label(
+                    ui,
+                    left,
+                    self.ctl,
+                    "retry",
+                    17.6,
+                    &self.labels.retry,
+                    12.,
+                    4.,
+                    ui.p.ink,
+                );
+                left.hit(ui, self.ctl, command("downloads.resume"));
             } else {
-                let paused = self.entry.item["status"] == "paused";
+                let paused = op == "resume";
                 icon_action(
                     ui,
                     left,
                     self.ctl,
                     if paused { "play" } else { "pause" },
                     16.,
-                    action(row.buttons, if paused { "继续" } else { "暂停" }),
+                    match op {
+                        "resume" => command("downloads.resume"),
+                        "pause" | "queued" => command("downloads.pause"),
+                        _ => Action::None,
+                    },
                 );
             }
-            icon_action(
-                ui,
-                right,
-                self.ctl,
-                "close",
-                16.,
-                action(row.buttons, "取消"),
-            );
+            icon_action(ui, right, self.ctl, "close", 16., remove);
         }
     }
 }
@@ -5497,8 +5548,12 @@ fn download_window(
     loading: bool,
     message: &str,
     hint: &str,
+    labels: &TaskActions,
 ) -> f32 {
-    let entries = activity_entries(page);
+    let entries: Vec<_> = list(&page.extra["items"])
+        .iter()
+        .filter(|item| item["_library"]["visible"] == true)
+        .collect();
     let mut list_h = 0.;
     crate::tabs::route_body(ui, "downloads.tab", |ui| {
         if loading {
@@ -5510,7 +5565,7 @@ fn download_window(
             let layouts: Vec<_> = entries
                 .into_iter()
                 .map(|entry| {
-                    let layout = Download::layout(ui, list_box.inset(1., h), entry);
+                    let layout = Download::layout(ui, list_box.inset(1., h), entry, labels);
                     h += layout.h;
                     layout
                 })
@@ -5566,6 +5621,8 @@ enum List {
     StorageSummary {
         loading: bool,
         clear: String,
+        prompt: Option<String>,
+        presets: Vec<u32>,
         limit: String,
         warning: Option<String>,
     },
@@ -5575,11 +5632,12 @@ enum List {
         play: Option<String>,
     },
     TaskList {
+        #[serde(flatten)]
+        labels: TaskActions,
         loading: bool,
         empty: String,
         hint: String,
     },
-    MessageGate,
 }
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -5606,7 +5664,8 @@ impl ShelfData {
             && page.extra["_library"]["count"]
                 .as_u64()
                 .is_some_and(|count| count != list(&page.extra["items"]).len() as u64);
-        let restored = if (page.blocks.is_empty() || changed)
+        let restored = if ((page.blocks.is_empty() && !page.extra["_library"]["count"].is_number())
+            || changed)
             && !ui.loading
             && (page.extra["items"].is_array() || page.extra["days"].is_array())
         {
@@ -5685,22 +5744,34 @@ impl ShelfData {
                 List::History => history(ui, b, page),
                 List::WatchLater => later(ui, b, page),
                 List::StorageSummary {
+                    prompt,
+                    presets,
                     loading,
                     clear,
                     limit,
                     warning,
-                } => download_header(ui, b, page, *loading, clear, limit, warning.as_deref()),
+                } => download_header(
+                    ui,
+                    b,
+                    page,
+                    *loading,
+                    clear,
+                    prompt.as_deref(),
+                    presets,
+                    limit,
+                    warning.as_deref(),
+                ),
                 List::TaskTabs {
                     loading,
                     tabs,
                     play,
                 } => download_tabs(ui, b, page, tabs, play.as_deref(), *loading),
                 List::TaskList {
+                    labels,
                     loading,
                     empty,
                     hint,
-                } => download_window(ui, b, page, *loading, empty, hint),
-                List::MessageGate => message_gate(ui, b, page),
+                } => download_window(ui, b, page, *loading, empty, hint, labels),
             }
         };
         if let Some(motion) = style.motion {
@@ -5713,7 +5784,7 @@ impl ShelfData {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{Days, NaiveDate};
 
@@ -6013,6 +6084,29 @@ mod tests {
         assert_eq!(play_count(10000, true), "1万播放");
     }
 
+    pub(crate) fn mounted_downloads(page: &Page) -> Vec<Action> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let (_, _, scene) = mount_library(
+                        800.,
+                        1500.,
+                        &Route::root("downloads"),
+                        page,
+                        &json!({"status":"authenticated"}),
+                        false,
+                    );
+                    scene
+                        .order
+                        .iter()
+                        .filter_map(|node| scene.actions.get(node).cloned())
+                        .collect()
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
     fn mount_library(
         w: f32,
         h: f32,
@@ -6082,13 +6176,12 @@ mod tests {
             height += match row {
                 Row::Shelf(style) => shelf.draw(&mut ui, page, &style, 16., height, width),
                 Row::Inbox(view) => {
-                    let dy = messages_header(&mut ui, &view, 16., height, width) + plan.spacing;
-                    dy + messages_content(&mut ui, page, &view, 16., height + dy, width)
+                    messages_header(&mut ui, &view, 16., 0., width);
+                    messages_content(&mut ui, page, &view, 16., height, width)
                 }
+                Row::MessageGate(view) => message_gate(&mut ui, &view, 16., height, width),
+                Row::MessageNotice { text } => message_notice(&mut ui, &text, 16., height, width),
                 Row::Gap { height } => height,
-                Row::Blocks => page.blocks.iter().fold(0., |top, block| {
-                    top + ui.block(block, 16., height + top, width)
-                }),
                 _ => panic!("unexpected library widget"),
             }
         }

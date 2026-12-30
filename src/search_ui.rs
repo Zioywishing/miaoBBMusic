@@ -734,55 +734,48 @@ impl Field {
         let query = s(&ui.route.params["query"]);
         let mut bottom = y;
         let (left, width) = (self.left, self.width);
-        crate::controls::layer(
-            ui,
-            Some(ui.scene.search_body_shift),
-            Some(ui.scene.search_body_alpha),
-            true,
-            |ui| match widget {
-                Widget::SearchBar { .. } => unreachable!(),
-                Widget::Direct { link, spacing } => {
-                    if let Some(preview) = jump(ui.draft) {
-                        bottom += *spacing;
-                        bottom +=
-                            quick_jump(ui, &preview, link.then_some(page), left, bottom, width);
+        match widget {
+            Widget::SearchBar { .. } => unreachable!(),
+            Widget::Direct { link, spacing } => {
+                if let Some(preview) = jump(ui.draft) {
+                    bottom += *spacing;
+                    bottom += quick_jump(ui, &preview, link.then_some(page), left, bottom, width);
+                }
+            }
+            Widget::LinkRows => {
+                for block in &page.blocks {
+                    if matches!(block, Block::Row { .. } | Block::Buttons(_)) {
+                        bottom += ui.block(block, left, bottom, width);
                     }
                 }
-                Widget::LinkRows => {
-                    for block in &page.blocks {
-                        if matches!(block, Block::Row { .. } | Block::Buttons(_)) {
-                            bottom += ui.block(block, left, bottom, width);
-                        }
-                    }
-                }
-                Widget::SearchFailures => bottom += failures(ui, page, left, y, width),
-                Widget::SearchTabs { before, after } => {
-                    bottom += before + tabs(ui, query, view, x, y + before, w) + after
-                }
-                Widget::SearchFilters => crate::tabs::route_body(ui, "search", |ui| {
-                    crate::components::disclosure(ui, "search.filters", view.open, |ui| {
-                        bottom += filter_panel(ui, query, view, view.reset.is_some(), x, y, w)
-                            + layout_px(GAP);
-                    });
-                }),
-                Widget::SearchResults => crate::tabs::route_body(ui, "search", |ui| {
-                    bottom += results(ui, page, query, view, x, y, w);
-                }),
-                Widget::SearchSuggestions {
-                    offset,
-                    minimum,
-                    maximum,
-                    margin,
-                } => {
-                    let top = self.end + offset;
-                    let maximum = (ui.h - top - margin).clamp(*minimum, *maximum);
-                    bottom = bottom.max(suggestions(ui, view, left, top, width, maximum));
-                }
-                Widget::SearchHistory { .. } | Widget::Trending { .. } => {
-                    bottom += discovery_item(ui, page, left, y, width, Some(view), widget)
-                }
-            },
-        );
+            }
+            Widget::SearchFailures => bottom += failures(ui, page, left, y, width),
+            Widget::SearchTabs { before, after } => {
+                bottom += before + tabs(ui, query, view, x, y + before, w) + after
+            }
+            Widget::SearchFilters => crate::tabs::route_body(ui, "search", |ui| {
+                crate::components::disclosure(ui, "search.filters", view.open, |ui| {
+                    bottom += filter_panel(ui, query, view, view.reset.is_some(), x, y, w)
+                        + layout_px(GAP);
+                });
+            }),
+            Widget::SearchResults => crate::tabs::route_body(ui, "search", |ui| {
+                bottom += results(ui, page, query, view, x, y, w);
+            }),
+            Widget::SearchSuggestions {
+                offset,
+                minimum,
+                maximum,
+                margin,
+            } => {
+                let top = self.end + offset;
+                let maximum = (ui.h - top - margin).clamp(*minimum, *maximum);
+                bottom = bottom.max(suggestions(ui, view, left, top, width, maximum));
+            }
+            Widget::SearchHistory { .. } | Widget::Trending { .. } => {
+                bottom += discovery_item(ui, page, left, y, width, Some(view), widget)
+            }
+        }
         bottom - y
     }
 }

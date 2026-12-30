@@ -2,6 +2,7 @@ import { numberKey, routes, text, type Dest, type Route } from './routes';
 
 type Shared = {
   profile: boolean;
+  folder?: boolean;
   areas: boolean;
   issues: boolean;
   folders: boolean;
@@ -36,8 +37,12 @@ export function load(e: Load) {
   const { name, params: p } = route;
   const a = e.shared;
   const patch: Patch = {};
-  const reuse: ('profile' | 'areas' | 'issues' | 'unread')[] = [];
+  const reuse: ('profile' | 'folder' | 'areas' | 'issues' | 'unread')[] = [];
   if (name === 'space' && (e.reuse || e.stale) && a.profile) reuse.push('profile');
+  if (name === 'collection') {
+    if (a.profile) reuse.push('profile');
+    if (a.folder) reuse.push('folder');
+  }
   if (e.reuse) {
     if (name === 'live' && p.roomId == null && p.tab !== 'followed' && a.areas) reuse.push('areas');
     if (name === 'ranking' && p.board === 'weekly' && a.issues) reuse.push('issues');

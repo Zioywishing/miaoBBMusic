@@ -11,6 +11,7 @@ export interface WidgetTree {
   items: Accessor<readonly { key: string; kind: string; row: Row }[]>;
   widget: (key: string) => LimChild;
   named: (kind: string) => LimChild;
+  transition: (...children: LimChild[]) => LimChild;
   group: (...children: LimChild[]) => LimChild;
   outlet: (key: string) => LimChild;
   lane: (key: string, geometry: Accessor<Box>, children: LimChild) => LimChild;
@@ -71,11 +72,13 @@ export type List =
   | { kind: 'folderPicker'; cloud: boolean }
   | { kind: 'cloudFolders'; external: boolean }
   | { kind: 'subscriptions'; timeline: boolean }
-  | { kind: 'localFolders' | 'watchLater' | 'history' | 'messageGate' }
+  | { kind: 'localFolders' | 'watchLater' | 'history' }
   | {
       kind: 'storageSummary';
       loading: boolean;
       clear: string;
+      prompt: string | null;
+      presets: number[];
       limit: string;
       warning: string | null;
     }
@@ -85,7 +88,15 @@ export type List =
       tabs: { id: string; label: string; active: boolean }[];
       play: string | null;
     }
-  | { kind: 'taskList'; loading: boolean; empty: string; hint: string };
+  | {
+      kind: 'taskList';
+      loading: boolean;
+      empty: string;
+      hint: string;
+      retry: string;
+      cancel: string;
+      remove: string;
+    };
 export type ShelfRow = {
   kind: 'shelf';
   widget: List;
@@ -222,6 +233,16 @@ export interface Snapshot {
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
   stage?: { bottom?: number; hero: boolean; detail: boolean; blocks: number };
   community?: {
+    profile?: {
+      owner: boolean;
+      keyword: boolean;
+      denied: boolean;
+      profileError: boolean;
+      feedError: boolean;
+      videos: number;
+      folders: number;
+      total: string;
+    };
     upStrip: boolean;
     known: boolean;
     prompt: boolean;
@@ -238,7 +259,7 @@ export interface Snapshot {
     downloads?: { count: number; done: number; known: boolean; usage: number };
     folderId: string;
     organize: boolean;
-    grid: boolean;
+    records: number;
     missing: boolean;
     login: boolean;
   };
@@ -282,7 +303,15 @@ export type Row =
         section?: string;
       }[];
     }
-  | { kind: 'settingControls'; keys: string[] }
+  | {
+      kind: 'settingControls';
+      keys: string[];
+      controls: readonly {
+        title: string;
+        hint: string;
+        control: { kind: 'backup' | 'cache' | 'select' | 'toggle' };
+      }[];
+    }
   | ShelfRow
   | PlayerPart
   | DiscussionPart
@@ -301,16 +330,40 @@ export type Row =
       rowHeight: number;
       links: (LoginForm['links'][number] & { id: string })[];
     }
-  | { kind: 'accountLogout'; width: number; height: number; label: string; disabled: boolean }
+  | {
+      kind: 'accountLogout';
+      prompt: string;
+      width: number;
+      height: number;
+      label: string;
+      disabled: boolean;
+    }
   | { kind: 'qrCard'; width: number; inset: number; top: number; bottom: number; parts: QrPart[] }
   | { kind: 'packageSection'; part: import('./package').PackagePart; width: number }
   | { kind: 'extensions'; width: number }
+  | { kind: 'messageGate'; title: string | null; hint: string; label: string; dest: 'login' }
+  | { kind: 'messageNotice'; text: string }
   | {
       kind: 'inbox';
       tabs: { id: string; label: string; dot: boolean; active: boolean }[];
       empty: string;
       system: boolean;
-      notice: string | null;
+      mode: 'items' | 'skeleton' | 'empty';
+      footer: string;
+    }
+  | { kind: 'profileNotice'; field: 'profile' | 'feed'; title: string; retry: string }
+  | { kind: 'profileLogin' }
+  | { kind: 'profileOrder'; placeholder: string; label: string }
+  | { kind: 'profilePrivacy'; title: string; hint: string }
+  | { kind: 'profilePosts'; empty: string }
+  | { kind: 'profileFolders'; favorites: boolean; empty: string; pending: boolean; footer: string }
+  | {
+      kind: 'profileClips';
+      order: boolean;
+      placeholders: number;
+      empty: string;
+      footer: string;
+      gap: number;
     }
   | { kind: 'rankingSummary' }
   | { kind: 'tileGrid' }
@@ -318,9 +371,8 @@ export type Row =
   | {
       kind:
         | 'activity'
-        | 'blocks'
         | 'profileHeader'
-        | 'profileFeed'
+        | 'profileTabs'
         | 'collectionVideos'
         | 'relations'
         | 'feedGate'
@@ -357,7 +409,7 @@ export type SearchWidget =
   | { kind: 'direct'; link: boolean; spacing: number }
   | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkRows' };
 export type Plan = {
-  [template]?: PageTemplate;
+  [template]: PageTemplate;
   title?: string;
   catalog?: CatalogPart[];
   surface: 'scroll' | 'stage' | 'stream' | 'discussion';
@@ -367,4 +419,7 @@ export type Plan = {
   headerHeight?: number;
   rows: Row[];
 };
-export const scroll = (...rows: Row[]): Plan => ({ surface: 'scroll', rows });
+export const scroll = (...rows: Row[]): Pick<Plan, 'rows' | 'surface'> => ({
+  surface: 'scroll',
+  rows,
+});

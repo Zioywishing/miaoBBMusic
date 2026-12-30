@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, ensure};
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
 use lim_text_rquickjs::TextAdapterStore;
-use lim_ui_core::{NodeId, UiEngine, ViewportId};
+use lim_ui_core::{NodeId, Slot, UiEngine, ViewportId, skia_safe::Matrix};
 use serde_json::Value;
 use std::{
     any::Any,
@@ -128,6 +128,7 @@ pub struct Script {
     pub(crate) port: crate::bindings::Port,
     clock: Instant,
     animating: bool,
+    content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
 }
 
 impl Script {
@@ -173,6 +174,7 @@ impl Script {
             port,
             clock,
             animating: false,
+            content_motion: None,
         })
     }
 
@@ -221,8 +223,13 @@ impl Script {
         }
     }
 
-    /// Called once after the old widget trees have been detached. No host
-    /// handles cross JSON, including for lists and outgoing page pictures.
+    /// The scene drives these two slots on the compositor clock. Expose them
+    /// as typed engine handles only while mounting the translated content.
+    pub(crate) fn bind_content_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
+        self.content_motion = Some((matrix, alpha));
+    }
+
+    /// Update the committed tree without serializing any engine handles.
     pub(crate) fn present(
         &self,
         engine: &mut UiEngine,
@@ -232,9 +239,21 @@ impl Script {
         let handle = self.vm.engine();
         let data = serde_json::to_vec(input)?;
         self.call(engine, |ctx, app| {
+            let motion = if let Some((matrix, alpha)) = self
+                .content_motion
+                .filter(|_| input["snapshot"]["search"].is_object())
+            {
+                use lim_rquickjs::TypedSlot;
+                let slots = Object::new(ctx.clone())?;
+                slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
+                slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
+                Some(slots)
+            } else {
+                None
+            };
             let output: Object = app
                 .get::<_, Function>("present")?
-                .call((ctx.json_parse(data)?,))?;
+                .call((ctx.json_parse(data)?, motion))?;
             let read = |value| {
                 handle
                     .extract_node_id(&value)

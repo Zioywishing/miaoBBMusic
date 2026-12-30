@@ -18,7 +18,7 @@ function PackageBody(tree: WidgetTree) {
   );
 }
 export function Plugin({ params }: PageInput, s: Snapshot) {
-  if (!params?.extension) return scroll();
+  if (!params?.extension) return { ...scroll(), [template]: PackageBody };
   const parts = packageSections(s.extension ?? { present: false, loading: true }, false);
   return {
     ...scroll(

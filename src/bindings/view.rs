@@ -129,6 +129,10 @@ pub(crate) enum Row {
     Search {
         widget: crate::search_ui::Widget,
     },
+    MessageGate(crate::library_ui::MessageGate),
+    MessageNotice {
+        text: String,
+    },
     Inbox(crate::library_ui::Mailbox),
     Shelf(crate::library_ui::Shelf),
     SettingsAccount {
@@ -169,7 +173,37 @@ pub(crate) enum Row {
     },
     Activity,
     ProfileHeader,
-    ProfileFeed,
+    ProfileTabs,
+    ProfileNotice {
+        field: crate::social_ui::NoticeField,
+        title: String,
+        retry: String,
+    },
+    ProfileLogin,
+    ProfileOrder {
+        placeholder: String,
+        label: String,
+    },
+    ProfilePrivacy {
+        title: String,
+        hint: String,
+    },
+    ProfilePosts {
+        empty: String,
+    },
+    ProfileFolders {
+        favorites: bool,
+        empty: String,
+        pending: bool,
+        footer: String,
+    },
+    ProfileClips {
+        order: bool,
+        placeholders: usize,
+        empty: String,
+        footer: String,
+        gap: f32,
+    },
     CollectionVideos,
     Relations,
     FeedGate,
@@ -254,7 +288,6 @@ pub(crate) enum Row {
         rect: [f32; 4],
         pad: f32,
     },
-    Blocks,
 }
 #[derive(Deserialize, Debug)]
 pub(crate) struct Link {

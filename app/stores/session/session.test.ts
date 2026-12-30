@@ -106,3 +106,35 @@ test('overlapping nested preferences project independently and failed changes ne
   expect(failed.settings.danmaku).toEqual({ enabled: false, opacity: 0.5, size: 20 });
   expect(original.danmaku.enabled).toBe(true);
 });
+
+test('category commits share the page and track write barrier, with failure and account cancellation', () => {
+  const { send, settings } = setup();
+  const old = send({ op: 'begin' });
+  send({
+    op: 'stage',
+    origin: { kind: 'page', generation: 3, ticket: 7 },
+    patch: { themeMode: 'dark' },
+  });
+  const page = send({ op: 'next' });
+  const music = send({ op: 'category', category: 'music' });
+  send({ op: 'stage', origin: { kind: 'tracks' }, patch: { subtitlePreferredLan: 'en' } });
+  expect(send({ op: 'next' })).toBeNull();
+  expect(settings.values.lastFeedCategory).toBeUndefined();
+  const dark = { ...original, themeMode: 'dark' };
+  send({ op: 'finish', id: page.id, settings: dark });
+  expect(send({ op: 'next' })).toEqual({ id: music, patch: { lastFeedCategory: 'music' } });
+  expect(send({ op: 'finish', id: music, settings: null }).origin.kind).toBe('feed');
+  expect(settings.values).toEqual({ ...dark, subtitlePreferredLan: 'en' });
+  expect(
+    send({ op: 'snapshot', auth: alice, stamp: old, settings: original }).settings.themeMode,
+  ).toBe('dark');
+  const track = send({ op: 'next' });
+  send({ op: 'finish', id: track.id, settings: { ...dark, subtitlePreferredLan: 'en' } });
+  const late = send({ op: 'category', category: 'rank_game' });
+  expect(send({ op: 'next' }).id).toEqual(late);
+  send({ op: 'login', auth: bob, settings: original });
+  expect(
+    send({ op: 'finish', id: late, settings: { ...original, lastFeedCategory: 'rank_game' } }),
+  ).toEqual({ stale: true });
+  expect(settings.values).toEqual(original);
+});

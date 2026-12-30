@@ -1,3 +1,4 @@
+import { logoutPrompt } from '../../features/account/logout';
 import { For } from '@lim/signals-runtime';
 import { ActionList } from '../../components/ActionList';
 import { login } from './controls';
@@ -28,7 +29,8 @@ function LoginContents(tree: WidgetTree) {
           font: 15,
           weight: 450,
           leading: 1.5,
-          labelY: 16.75,
+          labelY: 15.75,
+          outlined: true,
           left: 48,
           right: 34,
           register: (handle) => tree.position(scope, 'accountLinks', handle),
@@ -83,7 +85,14 @@ export function Login(p: PageInput, s: Snapshot) {
           links: form.links.map((link) => ({ ...link, id: 'login.' + link.dest })),
         },
         { kind: 'gap', height: compact ? 20 : 24 },
-        { kind: 'accountLogout', width, height, label: '退出登录', disabled: data.pending },
+        {
+          kind: 'accountLogout',
+          prompt: logoutPrompt,
+          width,
+          height,
+          label: '退出登录',
+          disabled: data.pending,
+        },
         { kind: 'gap', height: 24 },
       ),
       [template]: LoginContents,

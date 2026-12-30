@@ -1,6 +1,5 @@
-import { appearance, controlRows } from './controls';
 import { resolvePreferences } from '../../stores/settings/resolve';
-import { content, playback, shortcuts, sections as titles } from './definitions';
+import { content, playback } from './definitions';
 import { type Fields, text } from '../../utils/scalars';
 
 export type PreferencesEvent =
@@ -37,62 +36,9 @@ export function preferenceReads(section: string | null, tab: string | null) {
   return { sections, queries, fields: [...fields] };
 }
 
-// Native command lookup and the visible controls consume the same options and
-// absolute patches. The library keeps the account generation and file prompts.
-export function preferences(
-  sections: string[],
-  settings: Fields,
-  status: string,
-  missing: string[],
-) {
-  const resolved = resolvePreferences(sections, settings, status, missing);
-  type Entry = {
-    title: string;
-    hint: string;
-    control: ReturnType<typeof controlRows>[number]['control'];
-  };
-  const controls: Record<string, Entry[]> = {};
-  const rows = (keys: string[]) => controlRows(keys, settings, null, false, resolved);
-  for (const section of sections) {
-    switch (section) {
-      case 'general':
-      case 'appearance': {
-        const plan = appearance(settings, resolved);
-        controls[section] = [
-          {
-            title: titles.appearance,
-            hint: '',
-            control: {
-              kind: 'select',
-              label: titles.appearance,
-              items: plan.themes.map(({ label, active, patch }) => ({ label, active, patch })),
-            },
-          },
-          ...(section === 'appearance' ? plan.rows : []),
-        ];
-        break;
-      }
-      case 'content':
-        controls.content = [...appearance(settings, resolved).rows, ...rows(Object.keys(content))];
-        break;
-      case 'playback':
-        controls.playback = rows(Object.keys(playback));
-        break;
-      case 'backup':
-      case 'storage':
-        controls[section] = rows(['backup']);
-        break;
-    }
-  }
-  const keys =
-    sections.includes('general') || sections.includes('shortcuts')
-      ? shortcuts.flatMap(([, items]) => items.map(([key, action]) => key + '    ' + action))
-      : [];
-  return { ...resolved, controls, shortcuts: keys };
-}
-
+export { resolvePreferences as preferences };
 export function sectionEvent(e: PreferencesEvent) {
   return e.op === 'preferenceReads'
     ? preferenceReads(e.section, e.tab)
-    : preferences(e.sections, e.settings, e.status, e.missing);
+    : resolvePreferences(e.sections, e.settings, e.status, e.missing);
 }

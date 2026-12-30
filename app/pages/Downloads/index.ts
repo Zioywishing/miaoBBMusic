@@ -25,7 +25,6 @@ function StorageAndTasks(tree: WidgetTree) {
         tree.named('taskList'),
         tree.widget('downloads/gap/3'),
       ),
-    fallback: () => tree.named('blocks'),
   });
 }
 const tabs = [
@@ -47,7 +46,7 @@ export function taskControls(tab: unknown, count: number, done: number, queue: b
   };
 }
 export function Downloads(p: PageInput, s: Snapshot) {
-  if (access(p, s).fallback) return { ...scroll({ kind: 'blocks' }), [template]: StorageAndTasks };
+  if (access(p, s).fallback) return { ...scroll(), [template]: StorageAndTasks };
   const f = s.library?.downloads;
   const loading = p.loading && !f?.known;
   const { tabs, play, empty } = taskControls(
@@ -71,6 +70,8 @@ export function Downloads(p: PageInput, s: Snapshot) {
         kind: 'storageSummary',
         loading,
         clear: '清空全部',
+        prompt: f?.count ? '清空全部下载任务及离线文件？' : null,
+        presets: [1, 2, 5, 10, 20],
         limit: '上限 ',
         warning: (f?.usage ?? 0) >= 0.9 ? '缓存空间接近上限' : null,
       }),
@@ -79,6 +80,9 @@ export function Downloads(p: PageInput, s: Snapshot) {
       gap(18.390625),
       part({
         kind: 'taskList',
+        retry: '重试',
+        remove: '删除此分集的离线文件？',
+        cancel: '取消任务并移除已下载的部分？',
         loading,
         empty,
         hint: '可在视频播放页「···」菜单中选择「缓存到本地」',

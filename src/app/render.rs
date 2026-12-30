@@ -307,9 +307,12 @@ fn mount_content(
                     Row::TileGrid => feed.cells(ui, page, x, y, w),
                     Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
                     Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
+                    Row::MessageGate(view) => crate::library_ui::message_gate(ui, view, x, y, w),
+                    Row::MessageNotice { text } => {
+                        crate::library_ui::message_notice(ui, text, x, y, w)
+                    }
                     Row::Inbox(view) => {
-                        let dy = fixed_messages + plan.spacing;
-                        dy + crate::library_ui::messages_content(ui, page, view, x, y + dy, w)
+                        crate::library_ui::messages_content(ui, page, view, x, y, w)
                     }
                     Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
                     Row::Extensions { width } => {
@@ -352,7 +355,6 @@ fn mount_content(
                             crate::settings_ui::preference_group(
                                 Some((keys, plan)),
                                 ui,
-                                page,
                                 controls,
                                 x,
                                 y,
@@ -361,7 +363,7 @@ fn mount_content(
                         }
                     }
                     Row::AppearanceChooser { choices } => {
-                        crate::settings_ui::appearance(ui, page, choices, x, y, w)
+                        crate::settings_ui::appearance(ui, choices, x, y, w)
                     }
                     Row::KeyboardHelp { shortcuts } => {
                         crate::settings_ui::shortcuts(ui, shortcuts, x, y, w, true)
@@ -410,7 +412,44 @@ fn mount_content(
                         dy + social_ui::following_content(ui, page, x, y + dy, w)
                     }
                     Row::ProfileHeader => social_ui::profile_header(ui, page, area),
-                    Row::ProfileFeed => social_ui::profile_feed(ui, page, area),
+                    Row::ProfileTabs => social_ui::profile_tabs(ui, area),
+                    Row::ProfileNotice {
+                        field,
+                        title,
+                        retry,
+                    } => social_ui::profile_notice(ui, page, area, *field, title, retry),
+                    Row::ProfileLogin => social_ui::profile_login(ui, area),
+                    Row::ProfileOrder { placeholder, label } => {
+                        social_ui::profile_order(ui, area, placeholder, label)
+                    }
+                    Row::ProfilePrivacy { title, hint } => {
+                        social_ui::profile_privacy(ui, area, title, hint)
+                    }
+                    Row::ProfilePosts { empty } => social_ui::profile_posts(ui, page, area, empty),
+                    Row::ProfileFolders {
+                        favorites,
+                        empty,
+                        pending,
+                        footer,
+                    } => social_ui::profile_folders(
+                        ui, page, area, *favorites, empty, *pending, footer,
+                    ),
+                    Row::ProfileClips {
+                        order,
+                        placeholders,
+                        empty,
+                        footer,
+                        gap,
+                    } => social_ui::profile_clips(
+                        ui,
+                        page,
+                        area,
+                        *order,
+                        *placeholders,
+                        empty,
+                        footer,
+                        *gap,
+                    ),
                     Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
                     Row::Relations => social_ui::relations(ui, page, area),
                     Row::Errors => social_ui::error_blocks(ui, page, area),
@@ -432,13 +471,6 @@ fn mount_content(
                         height
                     }
                     Row::Lightbox => social_ui::lightbox(ui, area),
-                    Row::Blocks => {
-                        let mut top = y;
-                        for block in &page.blocks {
-                            top += ui.block(block, x, top, w)
-                        }
-                        top - y
-                    }
                     _ => {
                         ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
                         0.

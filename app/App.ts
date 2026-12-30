@@ -1,3 +1,4 @@
+import { pagination } from './composables/pagination';
 import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
 import { sectionEvent } from './pages/Settings/sections';
@@ -384,7 +385,10 @@ export const bridge = {
   resume: resumePrompt,
   command: commandEvent,
   composition: compose,
-  present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchInput }) {
+  present(
+    input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchInput },
+    motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
+  ) {
     if (!app) throw new Error('Missing application mount');
     const { video, ...address } = input;
     const model = video && selectors.presentation();
@@ -415,23 +419,27 @@ export const bridge = {
       thread: media.discussion.thread,
       compose: media.discussion.compose,
     };
-    const page = app.present({
-      ...address,
-      reading,
-      inbox:
-        address.route === 'messages'
-          ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
-          : undefined,
-      searchOpen: selectors.searchOpen(),
-      preferenceValues:
-        address.route === 'settings' || address.route === 'downloads'
-          ? selectors.preferenceValues()
-          : undefined,
-    });
+    const page = app.present(
+      {
+        ...address,
+        reading,
+        inbox:
+          address.route === 'messages'
+            ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
+            : undefined,
+        searchOpen: selectors.searchOpen(),
+        preferenceValues:
+          address.route === 'settings' || address.route === 'downloads'
+            ? selectors.preferenceValues()
+            : undefined,
+      },
+      motion,
+    );
     return { ...page, media };
   },
   login: loginEvent,
   preference_page: sectionEvent,
+  pagination,
   preferences,
   tile_menu: tileMenuEvent,
   discovery: discoveryEvent,

@@ -77,14 +77,7 @@ export function listSummary(
     };
   }
   if (kind === 'downloads') {
-    const tab = p.tab === 'completed' || p.tab === 'active' ? p.tab : 'all';
-    return {
-      tab,
-      refresh: running ? 1500 : null,
-      clearAll: count > 0,
-      quotaGiB: [1, 2, 5, 10, 20],
-      empty: count ? '这个分类下还没有任务' : '可在视频详情页下载音频或视频。',
-    };
+    return { refresh: running ? 1500 : null };
   }
   return { empty: query(p) ? '没有匹配的观看记录' : '还没有观看记录' };
 }

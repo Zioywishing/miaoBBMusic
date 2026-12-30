@@ -139,96 +139,37 @@ pub(super) async fn change(
         .ok_or_else(|| "登录结果无效".to_owned())
 }
 
-pub(super) fn account_row(auth: &Value, generation: u64, signed: bool) -> Block {
-    let user = &auth["user"];
-    if !signed {
-        return row(
-            "登录 B 站",
-            "同步收藏、稍后再看和云端历史",
-            "",
-            go("login", Value::Null),
-            vec![],
-        );
-    }
-    let action = if number(&user["id"]) > 0 {
-        go("space", json!({"mid": number(&user["id"])}))
-    } else {
-        Action::None
-    };
-    row(
-        s(&user["name"]),
-        format!("UID {}", s(&user["id"])),
-        s(&user["avatarResourceId"]),
-        action,
-        vec![Button::new(
-            "退出登录",
-            confirm(
-                "确定要退出当前账号吗？",
-                "auth.logout",
-                json!({"loginGeneration":generation.to_string()}),
-            ),
-        )],
-    )
-}
-
-fn signed_in(auth: &Value, generation: u64) -> Page {
-    let mut p = page("我的账号");
-    p.extra = json!({"auth":auth});
-    p.blocks.push(account_row(auth, generation, true));
-    p.blocks.push(Block::Buttons(vec![
-        Button::new("我的收藏", go("favorites", Value::Null)),
-        Button::new("云端历史", go("history", json!({"tab":"cloud"}))),
-        Button::new("稍后再看", go("later", Value::Null)),
-        Button::new("我的消息", go("messages", Value::Null)),
-    ]));
-    p
-}
-
 pub(super) async fn load(host: &Host, ctl: &Controller) -> Result<Page> {
     let login = login(host);
     let mut session = login.lock().await;
     let mut auth = snapshot(host).await?["auth"].take();
     let plan = resolve(host, ctl, &mut session, "load", &Value::Null, &mut auth).await?;
     let status = s(&plan["view"]);
+    let mut p = Page::default();
+    p.account.generation = Some(session.generation);
     if status == "signed" {
-        let mut page = signed_in(&auth, session.generation);
+        p.extra = json!({"auth":auth});
         if plan["completed"] == true {
-            page.extra["qrCompleted"] = json!(true);
+            p.extra["qrCompleted"] = json!(true);
         }
-        return Ok(page);
+        return Ok(p);
     }
-    let mut p = page("登录");
     p.extra = json!({"auth":{"status":status,"user":null}});
-    p.blocks
-        .push(Block::Text("使用哔哩哔哩 App 扫码登录".into()));
-    let action = match status {
+    match status {
         "waiting" => {
             let LoginStatus::Waiting(ticket) = &session.ticket else {
                 return Err("二维码状态已变化，请重试。".into());
             };
             p.extra["expiresAtMs"] = json!(ticket.expires);
-            p.blocks.push(Block::Qr(ticket.image.clone()));
+            p.account.qr = Some(ticket.image.clone());
             p.refresh_ms = plan["refresh"].as_u64();
-            "auth.pollQrLogin"
         }
-        "anonymous" | "expired" => "auth.startQrLogin",
+        "anonymous" | "expired" => {}
         _ => return Err("登录状态无效".into()),
-    };
+    }
     if let Some(error) = plan["error"].as_str() {
         p.extra["error"] = json!(error);
-        p.blocks.push(Block::Text(error.to_owned()));
     }
-    p.blocks.push(Block::Buttons(vec![
-        Button::new(
-            s(&plan["label"]),
-            Action::Run(
-                action,
-                json!({"loginGeneration":session.generation.to_string()}),
-            ),
-        )
-        .active(status != "waiting"),
-        Button::new("稍后登录", replace("search", Value::Null)),
-    ]));
     Ok(p)
 }
 

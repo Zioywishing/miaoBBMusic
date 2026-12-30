@@ -983,19 +983,6 @@ impl Ui<'_> {
             Block::Section(s) => self.text(s, x, y + 6., w, 16., true, p.ink, 2) + 18.,
             Block::Text(s) => self.text(s, x, y, w, 14., false, p.secondary, 0) + 14.,
             Block::Buttons(btns) => self.buttons(btns, x, y, w) + 14.,
-            Block::Qr(url) => {
-                let d = w.min(168.);
-                self.image_view(ImageSpec::new(
-                    url,
-                    ImageRole::Qr,
-                    x + (w - d) / 2.,
-                    y,
-                    d,
-                    d,
-                    0.,
-                ));
-                d
-            }
             Block::Empty(s) => {
                 self.center(s, x, y, w, 108., 14., false, p.muted);
                 116.

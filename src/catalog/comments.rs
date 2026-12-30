@@ -109,7 +109,7 @@ pub(super) async fn list(
     host: &Host,
     route: &Route,
     query: CommentQuery,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
 ) -> Result<Page> {
     let p = &route.params;
     let root = num(&p["root"]);
@@ -183,7 +183,7 @@ pub(super) async fn list(
             .push(Block::Empty(format!("暂无可显示的{title}")));
     }
     if controls.pager {
-        pager(&mut out, route, &data);
+        pager(&mut out, route, &data, owner).await?;
     } else if controls.next {
         let params = merge(
             p,

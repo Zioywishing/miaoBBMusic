@@ -45,7 +45,7 @@ pub(super) async fn load(
     host: &Host,
     route: &Route,
     mode: Mode,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
 ) -> Result<Page> {
     let p = &route.params;
     let mid = num(&p["mid"]);
@@ -94,7 +94,7 @@ pub(super) async fn load(
         if out.blocks.is_empty() {
             out.blocks.push(Block::Empty("这个分组还没有成员".into()));
         }
-        pager(&mut out, route, &context);
+        pager(&mut out, route, &context, owner).await?;
     } else {
         out.blocks.push(Block::Buttons(vec![create_button()]));
         for (tag, row) in tags.iter().zip(&view.rows) {

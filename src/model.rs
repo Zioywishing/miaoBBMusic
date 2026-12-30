@@ -75,8 +75,24 @@ impl Default for ProjectionId {
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
+// Native login resources stay off the VM boundary. They are bound to the
+// generation that supplied them, including after a cached screen is restored.
+#[derive(Clone, Default)]
+pub(crate) struct AccountResources {
+    pub generation: Option<u64>,
+    pub qr: Option<String>,
+}
+impl std::fmt::Debug for AccountResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountResources")
+            .field("generation", &self.generation)
+            .field("has_image", &self.qr.is_some())
+            .finish()
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct Page {
+    pub(crate) account: AccountResources,
     pub(crate) projection: ProjectionId,
     pub title: String,
     pub blocks: Vec<Block>,
@@ -98,7 +114,6 @@ pub enum Block {
         buttons: Vec<Button>,
     },
     Hero(Card), // large 16:9 image, play icon for Action::Play/Live
-    Qr(String), // raw URL
     Empty(String),
 }
 #[derive(Clone, Debug, PartialEq)]

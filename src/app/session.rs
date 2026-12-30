@@ -16,6 +16,7 @@ struct Work {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Origin {
     Tracks,
+    Feed,
     Queue,
     Page { generation: u64, ticket: u64 },
 }
@@ -40,7 +41,11 @@ pub(crate) struct Policy {
     pub restore: bool,
 }
 
+type Receipt = tokio::sync::oneshot::Sender<crate::model::Result<()>>;
 pub(crate) struct Writer {
+    // Request completion handles only. Ordering and the durable preference
+    // value are owned by Settings, including writes from other surfaces.
+    receipts: std::cell::RefCell<std::collections::HashMap<u64, Receipt>>,
     program: Program,
     runtime: Handle,
     host: Host,
@@ -52,6 +57,7 @@ impl Writer {
     pub fn new(program: Program, runtime: Handle, host: Host, wake: WakeupHub) -> Rc<Self> {
         let (tx, rx) = mpsc::channel();
         Rc::new(Self {
+            receipts: Default::default(),
             program,
             runtime,
             host,
@@ -59,6 +65,21 @@ impl Writer {
             tx,
             rx,
         })
+    }
+    pub(crate) fn category(
+        &self,
+        category: String,
+    ) -> crate::model::Result<tokio::sync::oneshot::Receiver<crate::model::Result<()>>> {
+        let id: u64 = self
+            .program
+            .session(&json!({"op":"category","category":category}))
+            .map_err(|e| e.to_string())?;
+        self.pump()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut receipts = self.receipts.borrow_mut();
+        receipts.retain(|_, tx| !tx.is_closed());
+        receipts.insert(id, tx);
+        Ok(rx)
     }
     pub fn pump(&self) -> crate::model::Result<()> {
         let work: Option<Work> = self
@@ -80,8 +101,19 @@ impl Writer {
         let (id, result) = self.rx.try_recv().ok()?;
         let reply = self
             .program
-            .session(&json!({"op":"finish","id":id,"settings":result.as_ref().ok()}))
+            .session::<Projection>(&json!({"op":"finish","id":id,"settings":result.as_ref().ok()}))
             .map_err(|e| e.to_string());
+        if let Some(tx) = self.receipts.borrow_mut().remove(&id) {
+            let committed = result.is_ok()
+                && reply
+                    .as_ref()
+                    .is_ok_and(|plan| !plan.stale && matches!(plan.origin, Some(Origin::Feed)));
+            let _ = tx.send(if committed {
+                Ok(())
+            } else {
+                Err("无法保存首页分类，请重试".into())
+            });
+        }
         Some(reply.and_then(|plan| {
             self.pump()?;
             Ok((plan, result.err()))
@@ -139,6 +171,7 @@ impl App {
         }
         if plan.changed {
             self.reported_rejection = None;
+            self.settings_io.receipts.borrow_mut().clear();
             // Discard previously rendered content as well as its cache key. A
             // delayed login, menu, or text input must not outlive the owner.
             self.pointer_cancel(engine);
@@ -252,7 +285,7 @@ impl App {
                         Event::Mutated(generation, ticket, "settings.update", result),
                     );
                 }
-                None => {}
+                Some(Origin::Feed) | None => {}
             }
             self.invalidate();
         }

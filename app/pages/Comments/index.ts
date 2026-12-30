@@ -1,3 +1,7 @@
+import { template, type WidgetTree } from '../../contracts/sections';
+function CommentsPanel(tree: WidgetTree) {
+  return tree.group(tree.named('discussionRail'), tree.named('discussionBar'));
+}
 import type { PageInput, Plan } from '../../contracts/sections';
 export function Comments(p: PageInput): Plan {
   const f = p.snapshot?.frame;
@@ -7,6 +11,7 @@ export function Comments(p: PageInput): Plan {
     rail = Math.min(w, 780);
   const y = top + 52;
   return {
+    [template]: CommentsPanel,
     surface: 'discussion',
     rows: [
       {

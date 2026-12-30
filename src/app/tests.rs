@@ -3043,12 +3043,11 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
     );
     assert!(!b.app.fetching);
     assert_eq!(
-        b.app
-            .screen
-            .page
-            .blocks
+        b.app.screen.page.extra["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|blk| matches!(blk, Block::Row { .. }))
+            .filter(|item| item["_library"]["visible"] == true)
             .count(),
         1
     );
@@ -5098,7 +5097,7 @@ fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
         page.extra = json!({"auth":auth});
         page.blocks.clear();
         if qr {
-            page.blocks.push(Block::Qr("http://127.0.0.1/qr".into()));
+            page.account.qr = Some("http://127.0.0.1/qr".into());
         }
         b.app.invalidate();
         b.draw();
@@ -5236,4 +5235,92 @@ fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
             tab
         );
     }
+}
+
+#[test]
+fn space_errors_mount_independently_and_expire_on_private_content() {
+    use crate::bindings::view::Row;
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app.cancel_requests();
+    b.app.screen = Screen::new(Route::new("space", json!({"mid":"10001","tab":"videos"})));
+    assert!(b.app.page_event("select", false));
+    b.app.screen.stale = false;
+    let show = |b: &mut Bench, data: Value| {
+        b.app.screen.edit().extra = data;
+        b.app.invalidate();
+        b.draw();
+        b.app.scene.composition.peek().unwrap().children.clone()
+    };
+    let old = show(
+        &mut b,
+        json!({"profileError":"error in any language","feedError":"profile"}),
+    );
+    assert_eq!(
+        b.app
+            .scene
+            .composition
+            .peek()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|r| matches!(r, Row::ProfileNotice { .. }))
+            .count(),
+        2
+    );
+    let hidden = show(&mut b, json!({"privacyHidden":true}));
+    assert!(matches!(
+        b.app.scene.composition.peek().unwrap().rows.last(),
+        Some(Row::ProfilePrivacy { .. })
+    ));
+    assert_eq!(hidden[..3], [old[0], old[2], old[3]]);
+    assert!(!b.engine.contains_node(old[1]) && !b.engine.contains_node(old[4]));
+    let fresh = show(&mut b, json!({"items":[]}));
+    assert_eq!(fresh[..3], hidden[..3]);
+    assert!(!b.engine.contains_node(hidden[3]));
+    assert!(matches!(
+        b.app.scene.composition.peek().unwrap().rows.last(),
+        Some(Row::ProfileClips { .. })
+    ));
+}
+
+#[test]
+fn category_failure_prevents_the_home_request_and_retry_can_commit() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.settled();
+    b.app
+        .navigate(&mut b.engine, Route::root("settings"), false);
+    b.settled();
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Run("settings.update", json!({"showHomeCategories":true})),
+    );
+    b.settled();
+    assert_eq!(b.app.settings["showHomeCategories"], true);
+    let before = b.app.settings["lastFeedCategory"].clone();
+    let db = rusqlite::Connection::open(b.dir.path().join("user-data.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_category BEFORE INSERT ON app_state WHEN NEW.state_key='settings' BEGIN SELECT RAISE(ABORT,'fixture: read only'); END;").unwrap();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("home", json!({"category":"music"})),
+        false,
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while b.app.fetching {
+        assert!(Instant::now() < until);
+        if b.tick() {
+            b.draw();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(b.app.settings["lastFeedCategory"], before);
+    assert_eq!(b.app.error.as_deref(), Some("无法保存首页分类，请重试"));
+    assert_ne!(b.app.screen.page.extra["category"], "music");
+    db.execute_batch("DROP TRIGGER fail_category").unwrap();
+    b.app.load(false);
+    b.settled();
+    assert_eq!(b.app.settings["lastFeedCategory"], "music");
+    assert_eq!(b.app.screen.page.extra["category"], "music");
 }

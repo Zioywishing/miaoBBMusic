@@ -1,21 +1,23 @@
 import { batch, computed, flushAll, Show, signal, type Scope } from '@lim/signals-runtime';
-import type { NodeHandle } from '@lim/ui-core';
+import type { NodeHandle, SlotHandle } from '@lim/ui-core';
 import { NativePart, VirtualList } from '../components/VirtualList';
 import { RetryCard } from '../components/RetryCard';
 import { colors } from '../theme/layout';
 import { IconButton } from '../components/IconButton';
-import { For, LimNode, fixed } from '@lim/signals-runtime';
+import { LimNode, fixed } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import { screen } from '../theme/layout';
 import { template, type WidgetTree } from '../contracts/sections';
 import { compose } from '../router/pages';
 import type { ShellState } from './Shell';
 
+type Motion = { matrix: SlotHandle<'matrix'>; alpha: SlotHandle<'scalar'> };
 type Address = ShellState & { viewportHeight: number; failed: boolean; generation: string };
 
 // A committed section owns exactly one empty attachment. Never cache a VM
 // handle beyond its scope or reuse another screen's native binding.
 export function MainLayout(scope: Scope, dark: () => boolean) {
+  let entrance: Motion | null | undefined;
   const address = signal<Address | null>(null);
   const plan = computed(() => {
     const value = address();
@@ -27,11 +29,13 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
     const seen = new Map<string, number>();
     return (plan()?.rows ?? []).map((row) => {
       const type =
-        row.kind === 'packageSection'
-          ? 'plugin.' + row.part.kind
-          : row.kind === 'search' || row.kind === 'shelf'
-            ? row.widget.kind
-            : row.kind;
+        row.kind === 'profileNotice'
+          ? 'notice.' + row.field
+          : row.kind === 'packageSection'
+            ? 'plugin.' + row.part.kind
+            : row.kind === 'search' || row.kind === 'shelf'
+              ? row.widget.kind
+              : row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };
@@ -103,6 +107,17 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
         items: rows,
         widget: part,
         named: (kind) => part(address()!.route + '/' + kind + '/0'),
+        transition: (...children) =>
+          LimNode(
+            {
+              style: fixed(screen),
+              visual: fixed({
+                hit: HitMode.PassThroughSelf,
+                ...(entrance && { transform: entrance.matrix, layer: { opacity: entrance.alpha } }),
+              }),
+            },
+            ...children,
+          ),
         group: (...children) =>
           LimNode(
             { style: fixed(screen), visual: fixed({ hit: HitMode.PassThroughSelf }) },
@@ -137,10 +152,11 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
           );
         },
       };
-      const render = plan()?.[template];
-      return render
-        ? render(tree)
-        : For({ each: rows, key: (value) => value.key, children: (_s, item) => part(item().key) });
+      return Show({
+        when: () => plan()?.[template],
+        keyed: true,
+        children: (owner, render) => render()({ ...tree, scope: owner }),
+      });
     },
   });
   const body = VirtualList(scope, {
@@ -174,7 +190,8 @@ export function MainLayout(scope: Scope, dark: () => boolean) {
     Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
     part('foreground'),
   ];
-  function present(input: Address) {
+  function present(input: Address, motion?: Motion | null) {
+    entrance = motion;
     batch(() => address(input));
     flushAll();
     const view = plan();

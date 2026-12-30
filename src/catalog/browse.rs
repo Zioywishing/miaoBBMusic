@@ -46,7 +46,24 @@ impl<T: DeserializeOwned> DiscoveryCache<T> {
 }
 
 // Plans are owned by the request. No JS value or callable crosses into Tokio.
-pub(crate) struct LoadPlan(Plan);
+#[derive(Default)]
+pub(crate) struct ReadResources {
+    pub profile: Value,
+    pub folder: Value,
+    pub issues: Value,
+    pub areas: Value,
+}
+pub(crate) struct LoadPlan(Plan, ReadResources);
+impl LoadPlan {
+    pub(crate) fn submit(mut self, writer: &crate::app::session::Writer) -> Result<Self> {
+        if let Plan::Feed(feed) = &mut self.0
+            && let Some(category) = feed.save.take()
+        {
+            feed.receipt = Some(writer.category(category)?);
+        }
+        Ok(self)
+    }
+}
 enum Plan {
     Other,
     Feed(FeedPlan),
@@ -65,6 +82,8 @@ pub(crate) struct FeedPlan {
     method: FeedMethod,
     payload: Value,
     save: Option<String>,
+    #[serde(skip)]
+    receipt: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
     pub(crate) show: bool,
     pub(crate) empty: String,
     tabs: Vec<Tab>,
@@ -157,6 +176,9 @@ pub(crate) fn token(value: &Value) -> &str {
 }
 
 pub(crate) fn feed_input(route: &Route, settings: &Value) -> Value {
+    feed_facts(route, settings, false)
+}
+fn feed_facts(route: &Route, settings: &Value, cached: bool) -> Value {
     let p = &route.params;
     let index = |v: &Value| u32::try_from(num(v)).ok();
     if route.name == "ranking" {
@@ -164,7 +186,7 @@ pub(crate) fn feed_input(route: &Route, settings: &Value) -> Value {
             "type":"feed", "ranking":true, "page":index(&p["page"]),
             "board":token(&p["board"]), "queue":yes(&settings["enablePlayQueue"]),
             "weeklyNumber":index(p.get("weeklyNumber").unwrap_or(&p["weekly_number"])),
-            "cached":p["_weeklyIssues"].is_array(), "skipIssues":yes(&p["_skipWeeklyIssues"]),
+            "cached":cached, "skipIssues":yes(&p["_skipWeeklyIssues"]),
         })
     } else {
         json!({
@@ -175,11 +197,16 @@ pub(crate) fn feed_input(route: &Route, settings: &Value) -> Value {
     }
 }
 
-pub(crate) fn plan(program: &Program, route: &Route, settings: &Value) -> Result<LoadPlan> {
+pub(crate) fn plan(
+    program: &Program,
+    route: &Route,
+    settings: &Value,
+    resources: ReadResources,
+) -> Result<LoadPlan> {
     let plan = match route.name {
         "home" | "ranking" => Plan::Feed(
             program
-                .feed(&feed_input(route, settings))
+                .feed(&feed_facts(route, settings, resources.issues.is_array()))
                 .map_err(|_| "无法生成内容列表，请重试")?,
         ),
         "search" => {
@@ -208,7 +235,9 @@ pub(crate) fn plan(program: &Program, route: &Route, settings: &Value) -> Result
             )
         }
         "following" => Plan::Following(social::feed_plan(program, route)?),
-        "space" | "collection" => Plan::Space(social::space_plan(program, route)?),
+        "space" | "collection" => {
+            Plan::Space(social::space_plan(program, route, &resources.profile)?)
+        }
         "groups" => Plan::Groups(groups::plan(program, route)?),
         "comments" => Plan::Comments(comment_query(program, route, &Value::Null)?),
         "live" => {
@@ -217,33 +246,36 @@ pub(crate) fn plan(program: &Program, route: &Route, settings: &Value) -> Result
                 program
                     .social(&json!({
                         "type":"liveList","room":num(&p["roomId"])>0,"tab":token(&p["tab"]),
-                        "cached":p["_areas"].is_array(),"skip":yes(&p["_skipAreas"]),
+                        "cached":resources.areas.is_array(),"skip":yes(&p["_skipAreas"]),
                     }))
                     .map_err(|_| "直播请求生成失败，请重试")?,
             )
         }
         _ => Plan::Other,
     };
-    Ok(LoadPlan(plan))
+    Ok(LoadPlan(plan, resources))
 }
 
 pub(super) async fn load(
     host: &Host,
     route: &Route,
     plan: LoadPlan,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
 ) -> Result<Page> {
+    let resources = plan.1;
     match (route.name, plan.0) {
-        ("home" | "ranking", Plan::Feed(plan)) => feed(host, route, plan).await,
-        ("search", Plan::Search(plan)) => search(host, route, plan).await,
+        ("home" | "ranking", Plan::Feed(plan)) => {
+            feed(host, route, plan, owner, resources.issues).await
+        }
+        ("search", Plan::Search(plan)) => search(host, route, plan, owner).await,
         ("following", Plan::Following(plan)) => social::following(host, route, plan, owner).await,
         ("space" | "collection", Plan::Space(plan)) => {
-            social::space(host, route, plan, owner).await
+            social::space(host, route, plan, owner, resources).await
         }
         ("groups", Plan::Groups(mode)) => groups::load(host, route, mode, owner).await,
         ("comments", Plan::Comments(query)) => comments::list(host, route, query, owner).await,
         ("dynamic", Plan::Other) => social::article(host, route, owner).await,
-        ("live", Plan::Live(plan)) => live(host, route, plan, owner).await,
+        ("live", Plan::Live(plan)) => live(host, route, plan, owner, resources.areas).await,
         _ => Err("页面与请求不匹配，请重试".into()),
     }
 }
@@ -296,7 +328,13 @@ impl Picker {
     }
 }
 
-async fn feed(host: &Host, route: &Route, plan: FeedPlan) -> Result<Page> {
+async fn feed(
+    host: &Host,
+    route: &Route,
+    mut plan: FeedPlan,
+    owner: &impl CatalogOwner,
+    cached_issues: Value,
+) -> Result<Page> {
     let mut out = page(&plan.title);
     out.blocks.push(Block::Buttons(plan.buttons(route.name)));
     let method = match plan.method {
@@ -306,19 +344,16 @@ async fn feed(host: &Host, route: &Route, plan: FeedPlan) -> Result<Page> {
         }
         FeedMethod::Ranking => "feed.ranking",
     };
-    if let Some(category) = plan.save {
-        call(
-            host,
-            "settings.update",
-            json!({"lastFeedCategory":category}),
-        )
-        .await
-        .map_err(|_| "无法保存首页分类，请重试")?;
+    if plan.save.is_some() {
+        return Err("首页分类尚未提交".into());
+    }
+    if let Some(receipt) = plan.receipt.take() {
+        receipt.await.map_err(|_| "首页分类请求已取消")??;
     }
     let resolved = Route::new(route.name, merge(&route.params, plan.payload.clone()));
     let issues = async {
         match plan.picker.as_ref().map(|p| &p.source) {
-            Some(IssueSource::Cached) => Ok(route.params["_weeklyIssues"].clone()),
+            Some(IssueSource::Cached) => Ok(cached_issues),
             Some(IssueSource::Fetch) => call(host, "feed.weeklyIssues", json!({}))
                 .await
                 .map(|mut list| list["items"].take()),
@@ -352,21 +387,25 @@ async fn feed(host: &Host, route: &Route, plan: FeedPlan) -> Result<Page> {
     blocked
         .map_err(|_| "无法读取屏蔽规则，请重试")?
         .clips(&mut out, &data);
-    discovery_pager(&mut out, &resolved, &data);
+    discovery_pager(&mut out, &resolved, &data, owner).await?;
     if let Some(next) = &mut out.next
         && out.extra["weeklyIssues"].is_array()
     {
         // Appending keeps the existing picker. Do not carry its full list
         // through every page request, or fetch it a second time.
         if let Some(params) = next.params.as_object_mut() {
-            params.remove("_weeklyIssues");
             params.insert("_skipWeeklyIssues".into(), json!(true));
         }
     }
     Ok(out)
 }
 
-async fn search(host: &Host, route: &Route, plan: SearchPlan) -> Result<Page> {
+async fn search(
+    host: &Host,
+    route: &Route,
+    plan: SearchPlan,
+    owner: &impl CatalogOwner,
+) -> Result<Page> {
     let p = &route.params;
     let q = s(&p["query"]);
     let mut out = page(if q.is_empty() {
@@ -511,15 +550,21 @@ async fn search(host: &Host, route: &Route, plan: SearchPlan) -> Result<Page> {
             ),
         }
     }
-    discovery_pager(&mut out, route, &data);
+    discovery_pager(&mut out, route, &data, owner).await?;
     Ok(out)
 }
 
-fn discovery_pager(out: &mut Page, route: &Route, data: &Value) {
-    pager(out, route, data);
+async fn discovery_pager(
+    out: &mut Page,
+    route: &Route,
+    data: &Value,
+    owner: &impl CatalogOwner,
+) -> Result<()> {
+    pager(out, route, data, owner).await?;
     if out.next.is_some() {
         out.blocks.retain(|block| !matches!(block, Block::Empty(_)));
     }
+    Ok(())
 }
 
 async fn discovery(host: &Host, route: &Route, out: &mut Page, options: IdleOptions) {
@@ -799,7 +844,8 @@ async fn live(
     host: &Host,
     route: &Route,
     plan: LivePlan,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
+    cached_areas: Value,
 ) -> Result<Page> {
     let p = &route.params;
     let room_id = num(&p["roomId"]);
@@ -853,7 +899,7 @@ async fn live(
         Blocklist::read(host),
         async {
             match plan.areas {
-                AreaSource::Reuse => Ok(json!({"items":p["_areas"]})),
+                AreaSource::Reuse => Ok(json!({"items":cached_areas})),
                 AreaSource::Skip => Ok(Value::Null),
                 AreaSource::Fetch => call(host, "live.areas", json!({})).await,
             }
@@ -891,7 +937,7 @@ async fn live(
     }
     rooms(&mut out, &data);
     out.extra["items"] = data["items"].take();
-    pager(&mut out, route, &data);
+    pager(&mut out, route, &data, owner).await?;
     Ok(out)
 }
 

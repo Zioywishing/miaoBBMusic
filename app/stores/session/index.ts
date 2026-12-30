@@ -9,6 +9,7 @@ type Event =
   | { op: 'version' }
   | { op: 'rejected' | 'dismiss'; revision: string | null }
   | { op: 'next' }
+  | { op: 'category'; category: string }
   | {
       op: 'boot' | 'login' | 'logout' | 'snapshot' | 'page';
       stamp?: Stamp;
@@ -47,6 +48,8 @@ export function createSession(settings: Settings, onReset?: () => void) {
         rejected = e.revision;
         if (e.op === 'dismiss') dismissed = e.revision;
         return state();
+      case 'category':
+        return settings.stage({ kind: 'feed' }, { lastFeedCategory: e.category });
       case 'stage':
         settings.stage(e.origin, e.patch);
         return state();

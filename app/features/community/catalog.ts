@@ -13,6 +13,9 @@ const spaceTabs = [
   ['followings', '关注'],
   ['followers', '粉丝'],
 ] as const;
+export function spaceTab(value: unknown) {
+  return spaceTabs.find(([id]) => id === value)?.[0] ?? 'videos';
+}
 const orders = [
   ['pubdate', '最新发布'],
   ['click', '最多播放'],
@@ -50,7 +53,14 @@ export type CatalogEvent =
       rows: Post[];
     }
   | { type: 'space'; tab: string; mid: string; profile: string; skip: boolean; collection: boolean }
-  | { type: 'profile'; mid: string; profile: string }
+  | {
+      type: 'profile';
+      mid: string;
+      profile: string;
+      source: string;
+      target: string;
+      sourceMid: string;
+    }
   | {
       type: 'spaceResult';
       tab: string;
@@ -144,9 +154,15 @@ export function catalogEvent(e: CatalogEvent) {
       return { selected, refill, next };
     }
     case 'profile':
-      return reusable(e.mid, e.profile);
+      return {
+        header:
+          e.source === 'space' &&
+          (e.target === 'space' || e.target === 'collection') &&
+          reusable(e.mid, e.profile),
+        folder: e.source === 'space' && e.target === 'collection' && reusable(e.mid, e.sourceMid),
+      };
     case 'space': {
-      const tab = spaceTabs.find(([id]) => id === e.tab)?.[0] ?? 'videos';
+      const tab = spaceTab(e.tab);
       return {
         tab: e.collection ? 'collection' : tab,
         tabs: spaceTabs,

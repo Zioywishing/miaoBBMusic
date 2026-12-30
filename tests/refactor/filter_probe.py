@@ -158,7 +158,11 @@ def run():
         anchor="if (automatic && this.playing && this.playing.videoId !== target.videoId)"
         change(dest,"app/stores/queue/index.ts",anchor,anchor.replace("automatic &&","automatic && !p.enabled &&"))
         subprocess.run(["bun","run","typecheck"],cwd=dest,check=True)
-        env={**os.environ,"CARGO_TARGET_DIR":str(ROOT/"target")}
+        # An isolated probe can wait for another checkout behind Cargo's
+        # target lock. Distinguish the probe bundle from that checkout even
+        # when its edited sources have older timestamps than the lock holder.
+        env={**os.environ,"CARGO_TARGET_DIR":str(ROOT/"target"),
+             "LIM_GIT_SHA":"filter-probe-"+dest.name}
         result=subprocess.run(["cargo","+1.95.0","test","--locked","--features","fixtures","--lib","--","contract_probe","--nocapture","--test-threads=1"],
                               cwd=dest,env=env,text=True,stdout=subprocess.PIPE)
         print(result.stdout)

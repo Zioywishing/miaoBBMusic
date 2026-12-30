@@ -27,7 +27,10 @@ export function searchFacts(state: PageInput): SearchFacts {
     }
   );
 }
-function searchSections(view: ReturnType<typeof visibleSearch>, phone: boolean): Plan {
+function searchSections(
+  view: ReturnType<typeof visibleSearch>,
+  phone: boolean,
+): Omit<Plan, typeof template> {
   const rows: SearchWidget[] = [searchMetrics(view.idle)];
   if (view.preview) rows.push({ kind: 'direct', link: view.linkPage, spacing: 12 });
   if (!view.idle) rows.push(...resultParts());
@@ -52,13 +55,15 @@ function SearchContents(tree: WidgetTree) {
   const view = model.visible;
   return [
     SearchBar(tree),
-    Show({ when: () => view().preview, children: () => tree.named('direct') }),
-    Show({ when: () => !model.idle(), children: () => SearchResults(tree) }),
-    Show({ when: () => view().fallback, children: () => tree.named('linkRows') }),
-    Show({ when: () => view().discovery, children: () => tree.named('searchFailures') }),
-    SearchHistory(tree, model.showHistory, () => view().hot),
-    SearchSuggestions(tree, model.showSuggestions),
-    tree.named('gap'),
+    tree.transition(
+      Show({ when: () => view().preview, children: () => tree.named('direct') }),
+      Show({ when: () => !model.idle(), children: () => SearchResults(tree) }),
+      Show({ when: () => view().fallback, children: () => tree.named('linkRows') }),
+      Show({ when: () => view().discovery, children: () => tree.named('searchFailures') }),
+      SearchHistory(tree, model.showHistory, () => view().hot),
+      SearchSuggestions(tree, model.showSuggestions),
+      tree.named('gap'),
+    ),
   ];
 }
 export function Search(state: PageInput) {

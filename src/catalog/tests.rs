@@ -18,6 +18,9 @@ async fn fixture() -> (tempfile::TempDir, Host) {
 // Exercise the production bundle on the test owner before crossing the
 // asynchronous boundary. Fixtures mutate their settings between requests.
 async fn load(host: &Host, route: &Route) -> Result<Page> {
+    cached_load(host, route, ReadResources::default()).await
+}
+async fn cached_load(host: &Host, route: &Route, resources: ReadResources) -> Result<Page> {
     if route.name == "detail" {
         let data = fetch_detail(host, route).await?;
         let mut page = data.present(&crate::script::Script::new().unwrap().program())?;
@@ -33,8 +36,23 @@ async fn load(host: &Host, route: &Route) -> Result<Page> {
         Value::Null
     };
     let program = crate::script::Script::new().unwrap().program();
-    let request = plan(&program, route, &settings);
-    super::load(host, route, request, &program).await
+    let writer = crate::app::session::Writer::new(
+        program.clone(),
+        tokio::runtime::Handle::current(),
+        host.clone(),
+        crate::wakeup::WakeupHub::new(),
+    );
+    let request = plan(&program, route, &settings, resources).and_then(|p| p.submit(&writer));
+    tokio::time::timeout(std::time::Duration::from_secs(10),async {
+        let pending=super::load(host,route,request,&program);
+        tokio::pin!(pending);
+        loop{
+            tokio::select! {
+                page=&mut pending=>return page,
+                _=tokio::time::sleep(std::time::Duration::from_millis(1))=>{ if let Some(reply)=writer.poll(){reply?;} }
+            }
+        }
+    }).await.expect("catalog receipt timed out")
 }
 
 async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Result<Value> {
@@ -152,9 +170,12 @@ async fn rankings_expose_all_issues_and_retry_failures() {
         .iter()
         .find(|item| num(&item["number"]) == 370)
         .unwrap();
-    cached.params["_weeklyIssues"] = json!([selected]);
+    let resources = ReadResources {
+        issues: json!([selected]),
+        ..Default::default()
+    };
     cached.params["_skipWeeklyIssues"] = json!(true);
-    let retained = load(&host, &cached).await.unwrap();
+    let retained = cached_load(&host, &cached, resources).await.unwrap();
     assert_eq!(retained.extra["weeklyIssues"], json!([selected]));
     assert_eq!(retained.extra["weeklyName"], target.params["weeklyName"]);
     assert_eq!(
@@ -236,13 +257,13 @@ async fn discovery_plan_leaves_the_owner_before_io_and_reports_failures() {
         json!([])
     );
     let settings = json!({"showSearchHistory":false,"showSearchDiscovery":true});
-    let request = plan(&program, &search, &settings);
+    let request = plan(&program, &search, &settings, Default::default());
     let page = super::load(&host, &search, request, &program)
         .await
         .unwrap();
     assert_eq!(cards(&page).len(), 6);
     let idle = Route::root("search");
-    let request = plan(&program, &idle, &settings);
+    let request = plan(&program, &idle, &settings, Default::default());
     let hot = super::load(&host, &idle, request, &program).await.unwrap();
     assert_eq!(hot.extra["history"], json!([]));
     assert_eq!(items(&hot.extra["hot"]).len(), 2);
@@ -955,9 +976,14 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
     let (_dir, host) = fixture().await;
     let owner = crate::script::Script::new().unwrap().program();
     let draw = Route::new("following", json!({"feedType":"draw","hostMid":"10001"}));
-    let feed = super::load(&host, &draw, plan(&owner, &draw, &Value::Null), &owner)
-        .await
-        .unwrap();
+    let feed = super::load(
+        &host,
+        &draw,
+        plan(&owner, &draw, &Value::Null, Default::default()),
+        &owner,
+    )
+    .await
+    .unwrap();
     let kinds: Vec<_> = items(&feed.extra["dynamics"])
         .iter()
         .map(|v| s(&v["kind"]))
@@ -968,13 +994,21 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
     let mut relation = Route::new(
         "space",
         json!({
-            "mid":"10001","tab":"followings","_profile":{"mid":10001,"name":"缓存资料"}
+            "mid":"10001","tab":"followings","_profile":{"mid":10001,"name":"伪造的路由资料"}
         }),
     );
     let first = super::load(
         &host,
         &relation,
-        plan(&owner, &relation, &Value::Null),
+        plan(
+            &owner,
+            &relation,
+            &Value::Null,
+            ReadResources {
+                profile: json!({"mid":10001,"name":"缓存资料"}),
+                ..Default::default()
+            },
+        ),
         &owner,
     )
     .await
@@ -984,7 +1018,15 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
     let other = super::load(
         &host,
         &relation,
-        plan(&owner, &relation, &Value::Null),
+        plan(
+            &owner,
+            &relation,
+            &Value::Null,
+            ReadResources {
+                profile: json!({"mid":10001,"name":"缓存资料"}),
+                ..Default::default()
+            },
+        ),
         &owner,
     )
     .await
@@ -1006,9 +1048,14 @@ async fn social_album_comments_keep_identity_and_never_replace_article_mutations
             "commentOffset":"/private/opaque-token","url":"https://private.invalid",
         }),
     );
-    let mut page = super::load(&host, &route, plan(&owner, &route, &Value::Null), &owner)
-        .await
-        .unwrap();
+    let mut page = super::load(
+        &host,
+        &route,
+        plan(&owner, &route, &Value::Null, Default::default()),
+        &owner,
+    )
+    .await
+    .unwrap();
     let projection = discussion_input(&route, &page.extra);
     assert!(!projection.to_string().contains("private"));
     assert_eq!(projection["oid"], "9876543210123456789");

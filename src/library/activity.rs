@@ -192,7 +192,10 @@ pub(super) fn present(vm: &Program, params: &Value, plan: &Value, mut data: Valu
         json!({"op":"summary","kind":kind,"p":controller::params(params),"count":items.len(),"done":done,"running":running}),
     )?;
     let mut p = match kind {
-        "downloads" => downloads(&data, &summary, done),
+        "downloads" => Page {
+            refresh_ms: summary["refresh"].as_u64(),
+            ..Page::default()
+        },
         "later" => later(&data, &summary, done),
         _ => history(vm, params, plan, &data, &summary)?,
     };
@@ -592,6 +595,7 @@ pub(super) async fn messages(
     params: &Value,
     account: Value,
     plan: &Value,
+    ctl: &Controller,
 ) -> Result<Page> {
     let mut p = page("消息");
     let kind = s(&plan["active"]);
@@ -641,185 +645,18 @@ pub(super) async fn messages(
         p.blocks.push(Block::Empty("暂无消息".into()));
     }
     p.blocks.extend(items.iter().map(message_row));
-    if data["hasMore"] == true
-        && (data["cursorId"] != params["cursorId"] || data["cursorTime"] != params["cursorTime"])
-    {
-        more_page(
-            &mut p,
-            "更早的消息",
+    let next:Option<String>=ctl.decide(json!({"op":"next","kind":"messages","p":{},"more":data["hasMore"]==true,
+        "changed":data["cursorId"]!=params["cursorId"] || data["cursorTime"]!=params["cursorTime"]})).await?;
+    if next.as_deref() == Some("cursor") {
+        p.next = Some(Route::new(
             "messages",
             json!({"tab":kind,"cursorId":data["cursorId"],"cursorTime":data["cursorTime"]}),
-        );
+        ));
     }
     p.extra = data;
     p.extra["unread"] = counts;
     p.extra["inboxUser"] = account["auth"]["user"]["id"].clone();
     Ok(p)
-}
-
-pub(crate) fn download_row(item: &Value) -> Block {
-    let status = s(&item["_library"]["operation"]);
-    let title = s(&item["title"]);
-    let part = s(&item["partTitle"]);
-    let title = if !part.is_empty() && !title.contains(part) {
-        strings(&[title, part])
-    } else {
-        title.into()
-    };
-    let id = json!({"id":item["id"]});
-    let done = status == "play";
-    let used = number(&item["downloadedBytes"]);
-    let total = number(&item["totalBytes"]);
-    let mut controls = vec![];
-    let detail = match status {
-        "play" => bytes(total.max(used)),
-        "resume" | "retry" => {
-            let failed = status == "retry";
-            controls.push(Button::new(
-                if failed { "重试" } else { "继续" },
-                Action::Run("downloads.resume", id.clone()),
-            ));
-            if failed {
-                "下载失败".into()
-            } else {
-                format!("已暂停 · {}", bytes(used))
-            }
-        }
-        _ => {
-            controls.push(Button::new(
-                "暂停",
-                Action::Run("downloads.pause", id.clone()),
-            ));
-            if status == "queued" {
-                "排队中".into()
-            } else {
-                let speed = number(&item["speedBytesPerSec"]);
-                let mut progress = bytes(used);
-                if total != 0 {
-                    progress = format!(
-                        "{}% · {progress} / {}",
-                        used.saturating_mul(100).saturating_div(total).min(100),
-                        bytes(total)
-                    );
-                }
-                if speed > 0 {
-                    progress.push_str(&format!(" · {}/s", bytes(speed)));
-                }
-                progress
-            }
-        }
-    };
-    controls.push(if item["_library"]["remove"] == "delete" {
-        Button::new(
-            "删除",
-            confirm("删除此分集的离线文件？", "downloads.remove", id),
-        )
-    } else {
-        Button::new(
-            "取消",
-            confirm("取消任务并移除已下载的部分？", "downloads.cancel", id),
-        )
-    });
-    let quality = if item["mode"] == "audio" {
-        "仅音频"
-    } else {
-        match number(&item["quality"]) {
-            120 => "4K",
-            116 => "1080P 60帧",
-            112 => "1080P+",
-            80 => "1080P",
-            64 => "720P",
-            32 => "480P",
-            16 => "360P",
-            _ => "视频",
-        }
-    };
-    let action = if done {
-        Action::Play {
-            video_id: video_id(item).into(),
-            part_id: s(&item["partId"]).into(),
-            title: title.clone(),
-            cover: cover(item).into(),
-            start_ms: 0,
-        }
-    } else {
-        go(
-            "detail",
-            json!({"videoId":video_id(item),"partId":item["partId"]}),
-        )
-    };
-    row(
-        title,
-        strings(&[s(&item["creator"]), quality, &detail]),
-        cover(item),
-        action,
-        controls,
-    )
-}
-
-fn downloads(data: &Value, summary: &Value, done: usize) -> Page {
-    let mut p = page("离线下载");
-    let all = list(&data["items"]);
-    let tab_name = s(&summary["tab"]);
-    let quota = number(&data["quotaBytes"]);
-    let total = number(&data["totalBytes"]);
-    p.blocks.push(Block::Section(format!(
-        "已用 {} / {}",
-        bytes(total),
-        bytes(quota)
-    )));
-    let mut options: Vec<Button> = list(&summary["quotaGiB"])
-        .iter()
-        .map(|gb| {
-            let limit = number(gb) * 1024_u64.pow(3);
-            Button::new(
-                format!("{gb} GB"),
-                Action::Run("downloads.setQuota", json!({"quotaBytes":limit})),
-            )
-            .active(limit == quota)
-        })
-        .collect();
-    if summary["clearAll"] == true {
-        options.push(Button::new(
-            "清空下载",
-            confirm(
-                "清空全部下载任务及离线文件？",
-                "downloads.clearAll",
-                json!({}),
-            ),
-        ));
-    }
-    p.blocks.push(Block::Buttons(options));
-    if total >= quota && quota > 0 {
-        p.blocks.push(Block::Text(
-            "离线空间已满，请删除部分下载或提高上限。".into(),
-        ));
-    }
-    p.blocks.push(Block::Buttons(vec![
-        tab("全部", "downloads", Value::Null, tab_name == "all"),
-        tab(
-            &format!("已完成 {done}"),
-            "downloads",
-            json!({"tab":"completed"}),
-            tab_name == "completed",
-        ),
-        tab(
-            &format!("未完成 {}", all.len() - done),
-            "downloads",
-            json!({"tab":"active"}),
-            tab_name == "active",
-        ),
-    ]));
-    p.refresh_ms = summary["refresh"].as_u64();
-    let mut shown = 0;
-    for item in all.iter().filter(|i| i["_library"]["visible"] == true) {
-        p.blocks.push(download_row(item));
-        shown += 1;
-    }
-    if shown == 0 {
-        p.blocks.push(Block::Empty(s(&summary["empty"]).into()));
-    }
-    p
 }
 
 #[cfg(test)]

@@ -8,21 +8,34 @@ use std::collections::HashSet;
 mod browse;
 #[cfg(test)]
 pub(crate) use browse::DiscoveryCache;
-pub(crate) use browse::{FeedPlan, LoadPlan, feed_input, plan, token};
+pub(crate) use browse::{FeedPlan, LoadPlan, ReadResources, feed_input, plan, token};
 mod comments;
 pub(crate) use comments::{CommentQuery, comment_query, discussion_input, id as social_id};
 use serde::{Deserialize, de::DeserializeOwned};
 
 /// Every page has at most one outstanding decision. Dropping an aborted
 /// request also closes its response channel before the VM is entered.
-pub(crate) trait SocialOwner {
-    async fn decide<T: DeserializeOwned + Send>(&self, input: Value) -> Result<T>;
+pub(crate) trait CatalogOwner {
+    async fn ask<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&crate::bindings::Program) -> Result<T> + Send + 'static,
+    ) -> Result<T>;
+    async fn decide<T: DeserializeOwned + Send + 'static>(&self, input: Value) -> Result<T> {
+        self.ask(move |vm| {
+            vm.social(&input)
+                .map_err(|_| "社交页面加载失败，请重试".to_owned())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
-impl SocialOwner for crate::bindings::Program {
-    async fn decide<T: DeserializeOwned + Send>(&self, input: Value) -> Result<T> {
-        self.social(&input).map_err(|e| e.to_string())
+impl CatalogOwner for crate::bindings::Program {
+    async fn ask<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&crate::bindings::Program) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        f(self)
     }
 }
 
@@ -111,7 +124,7 @@ pub(crate) async fn load(
     host: &Host,
     route: &Route,
     plan: Result<LoadPlan>,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
 ) -> Result<Page> {
     let plan = plan?;
     match route.name {
@@ -282,33 +295,31 @@ fn tabs(route: &Route, key: &str, options: &[(&str, &str)]) -> Block {
     )
 }
 
-fn pager(page: &mut Page, route: &Route, data: &Value) {
-    let n = num(&route.params["page"]).max(1);
-    let mut buttons = Vec::new();
-    if n > 1 {
-        buttons.push(Button::new(
-            "上一页",
-            replace(route, json!({"page":n-1,"cursor":null})),
-        ));
-    }
-    if yes(&data["hasMore"]) || !s(&data["nextCursor"]).is_empty() {
-        let mut next = json!({"page": n.saturating_add(1)});
-        if !s(&data["nextCursor"]).is_empty() {
+// Keep the cursor opaque. The application chooses whether to advance and
+// returns a decimal index. No paging controls are fabricated for the list.
+async fn pager(
+    page: &mut Page,
+    route: &Route,
+    data: &Value,
+    owner: &impl CatalogOwner,
+) -> Result<()> {
+    let cursor = !s(&data["nextCursor"]).is_empty();
+    let event = json!({"kind":"catalog","p":{"page":num(&route.params["page"]).to_string()},
+        "more":yes(&data["hasMore"]),"cursor":cursor,"changed":data["nextCursor"]!=route.params["cursor"]});
+    let number: Option<String> = owner
+        .ask(move |vm| {
+            vm.pagination(&event)
+                .map_err(|_| "无法确认分页状态".to_owned())
+        })
+        .await?;
+    if let Some(number) = number {
+        let mut next = json!({"page":number.parse::<u64>().map_err(|_|"无效页码")?});
+        if cursor {
             next["cursor"] = data["nextCursor"].clone();
         }
-        let target = Route::new(route.name, merge(&route.params, next));
-        page.next = Some(target.clone());
-        buttons.push(Button::new("下一页", Action::Replace(target)));
+        page.next = Some(Route::new(route.name, merge(&route.params, next)));
     }
-    if !buttons.is_empty() {
-        if n > 1 {
-            buttons.insert(
-                0,
-                Button::new(format!("第 {n} 页"), Action::None).active(true),
-            );
-        }
-        page.blocks.push(Block::Buttons(buttons));
-    }
+    Ok(())
 }
 
 fn unavailable(page: &mut Page, what: &str, error: String) {

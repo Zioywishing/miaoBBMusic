@@ -1,7 +1,7 @@
 //! Account and preferences inside the shell's PageFrame.
 //! Dimensions here include borders. The caller owns the scroll offset and page padding.
 use crate::bindings::view::Destination;
-use crate::model::{Action, Block, Button, Page, Route};
+use crate::model::{Action, Button, Page, Route};
 use crate::ui::{Palette, Ui};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -86,20 +86,6 @@ fn method(action: &Action) -> Option<&'static str> {
         Action::Input { submit, .. } | Action::Confirm(_, submit) => method(submit),
         _ => None,
     }
-}
-
-fn buttons(page: &Page) -> impl Iterator<Item = &Button> {
-    page.blocks.iter().flat_map(|block| match block {
-        Block::Buttons(items) | Block::Row { buttons: items, .. } => items.as_slice(),
-        _ => &[],
-    })
-}
-
-// Take the entire action from the library, including its prompt or confirmation.
-fn command(page: &Page, name: &str) -> Option<Action> {
-    buttons(page)
-        .find(|b| method(&b.action) == Some(name))
-        .map(|b| b.action.clone())
 }
 
 fn hit(ui: &mut Ui<'_>, r: Rect, action: Action) {
@@ -410,15 +396,11 @@ fn text_field(ui: &mut Ui<'_>, r: Rect, value: &str, placeholder: &str, size: f3
     hit(ui, r, action);
 }
 
-// LoginPageView.vue. An expired ticket can remain in the previous page
-// snapshot while the host dispatches its replacement.
-fn login_qr(page: &Page) -> Option<&Block> {
-    if page.extra["auth"]["status"] == "expired" {
-        return None;
-    }
-    page.blocks
-        .iter()
-        .find(|b| matches!(b, Block::Qr(url) if !url.is_empty()))
+// The image capability stays local to the ticket. Replacing a ticket or
+// changing its observed status invalidates the previous image immediately.
+fn login_qr(page: &Page) -> Option<&str> {
+    let image = page.account.qr.as_deref()?;
+    (page.extra["auth"]["status"] == "waiting" && !image.is_empty()).then_some(image)
 }
 
 #[derive(Deserialize, Debug)]
@@ -437,6 +419,7 @@ pub(crate) struct Badge {
 }
 #[derive(Deserialize, Debug)]
 pub(crate) struct Logout {
+    prompt: String,
     width: f32,
     height: f32,
     label: String,
@@ -505,13 +488,18 @@ fn controller_error(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     unavailable_retry(ui, "控件加载失败，请重试。", x, y, w, true)
 }
 
-fn logout_action(page: &Page) -> Action {
-    command(page, "auth.logout").unwrap_or_else(|| {
-        Action::Confirm(
-            "确定要退出当前账号吗？".into(),
-            Box::new(Action::Run("auth.logout", json!({}))),
-        )
-    })
+fn login_action(page: &Page, method: &'static str) -> Action {
+    let payload = page
+        .account
+        .generation
+        .map_or_else(|| json!({}), |n| json!({"loginGeneration":n.to_string()}));
+    Action::Run(method, payload)
+}
+fn logout_action(page: &Page, prompt: &str) -> Action {
+    Action::Confirm(
+        prompt.to_owned(),
+        Box::new(login_action(page, "auth.logout")),
+    )
 }
 
 pub(crate) fn account_badge(
@@ -689,7 +677,7 @@ pub(crate) fn account_logout(
         TextRole::Button,
     );
     if !disabled {
-        hit(ui, logout_r, logout_action(page));
+        hit(ui, logout_r, logout_action(page, &plan.prompt));
     }
     plan.height
 }
@@ -806,7 +794,16 @@ pub(crate) fn qr_card(
                     ),
                     QrImage::Resource => {
                         if let Some(qr) = login_qr(page) {
-                            ui.block(qr, frame.left + 13., frame.top + 13., side);
+                            let d = side.min(168.);
+                            ui.image_view(crate::image_view::ImageSpec::new(
+                                qr,
+                                crate::image_view::ImageRole::Qr,
+                                frame.left + 13. + (side - d) / 2.,
+                                frame.top + 13.,
+                                d,
+                                d,
+                                0.,
+                            ));
                         }
                     }
                     QrImage::Placeholder => qr_icon(ui, center - 44., frame.center_y() - 44.),
@@ -842,7 +839,7 @@ pub(crate) fn qr_card(
                     label,
                     area(center - width * 0.5, y, *width, *height),
                     tone,
-                    command(page, name).unwrap_or_else(|| Action::Run(name, json!({}))),
+                    login_action(page, name),
                     *busy,
                 );
             }
@@ -914,6 +911,7 @@ pub(crate) enum Control {
     },
     Backup(BackupButtons),
     Cache {
+        prompt: String,
         value: Option<String>,
         retry: Option<String>,
         label: String,
@@ -949,6 +947,7 @@ pub(crate) struct Link {
 }
 #[derive(Deserialize, Debug)]
 pub(crate) struct Hub {
+    prompt: String,
     signed: bool,
     name: String,
     tip: String,
@@ -1033,11 +1032,11 @@ fn select(ui: &mut Ui<'_>, r: Rect, items: &[OptionItem], label: &str) {
 
 fn cache_control(
     ui: &mut Ui<'_>,
-    page: &Page,
     r: Rect,
     value: Option<&str>,
     retry: Option<&str>,
     label: &str,
+    prompt: &str,
 ) {
     let bw = 52.0 + 2.0 * (1.0 + rem(0.9));
     let right = r.right - bw - 8.0;
@@ -1063,9 +1062,14 @@ fn cache_control(
     } else {
         ui.rect(right - 72.0, r.center_y() - 6.8, 72.0, 13.6, 6.0, ui.p.soft);
     }
-    let action = command(page, "cache.clear")
-        .filter(|_| value.is_some())
-        .unwrap_or(Action::None);
+    let action = if value.is_some() {
+        Action::Confirm(
+            prompt.to_owned(),
+            Box::new(Action::Run("cache.clear", json!({}))),
+        )
+    } else {
+        Action::None
+    };
     button(
         ui,
         label,
@@ -1075,12 +1079,10 @@ fn cache_control(
     );
 }
 
-fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect, buttons: &BackupButtons) {
+fn backup_control(ui: &mut Ui<'_>, r: Rect, buttons: &BackupButtons) {
     let [import_r, _, export_r] = crate::components::row(r, [None, Some(8.0), None]);
-    let import_action =
-        command(page, "library.importJson").unwrap_or_else(|| buttons.import().action);
-    let export_action =
-        command(page, "library.exportJson").unwrap_or_else(|| buttons.export().action);
+    let import_action = buttons.import().action;
+    let export_action = buttons.export().action;
     button(
         ui,
         &buttons.import_label,
@@ -1102,7 +1104,6 @@ fn backup_control(ui: &mut Ui<'_>, page: &Page, r: Rect, buttons: &BackupButtons
 fn setting_rows(
     mount: Option<(&[String], &crate::bindings::view::Mounted)>,
     ui: &mut Ui<'_>,
-    page: &Page,
     rows: &[Setting],
     x: f32,
     y: f32,
@@ -1222,11 +1223,12 @@ fn setting_rows(
                 }
             }
             Control::Cache {
+                prompt,
                 value,
                 retry,
                 label,
-            } => cache_control(ui, page, rect, value.as_deref(), retry.as_deref(), label),
-            Control::Backup(buttons) => backup_control(ui, page, rect, buttons),
+            } => cache_control(ui, rect, value.as_deref(), retry.as_deref(), label, prompt),
+            Control::Backup(buttons) => backup_control(ui, rect, buttons),
             Control::Select { items, label } => select(ui, rect, items, label),
         }
     }
@@ -1236,26 +1238,18 @@ fn setting_rows(
 pub(crate) fn preference_group(
     mount: Option<(&[String], &crate::bindings::view::Mounted)>,
     ui: &mut Ui<'_>,
-    page: &Page,
     rows: &[Setting],
     x: f32,
     y: f32,
     w: f32,
 ) -> f32 {
-    let h = setting_rows(mount, ui, page, rows, x + 1., y + 1., w - 2., false) + 2.;
+    let h = setting_rows(mount, ui, rows, x + 1., y + 1., w - 2., false) + 2.;
     card(ui, area(x, y, w, h));
-    setting_rows(mount, ui, page, rows, x + 1., y + 1., w - 2., true);
+    setting_rows(mount, ui, rows, x + 1., y + 1., w - 2., true);
     h
 }
 
-pub(crate) fn appearance(
-    ui: &mut Ui<'_>,
-    page: &Page,
-    plan: &Appearance,
-    x: f32,
-    y: f32,
-    w: f32,
-) -> f32 {
+pub(crate) fn appearance(ui: &mut Ui<'_>, plan: &Appearance, x: f32, y: f32, w: f32) -> f32 {
     let cw = (w - 24.) / 3.;
     let ch = (cw * 1.26).clamp(108., 172.);
     let p = ui.p;
@@ -1310,7 +1304,7 @@ pub(crate) fn appearance(
     let mut top = y + ch + 60.;
     ui.text(&plan.title, x, top, w, 16., true, p.ink, 1);
     top += 36.;
-    top += preference_group(None, ui, page, &plan.rows, x, top, w);
+    top += preference_group(None, ui, &plan.rows, x, top, w);
     top - y
 }
 
@@ -1427,7 +1421,7 @@ pub(crate) fn account_card(ui: &mut Ui<'_>, page: &Page, hub: &Hub, x: f32, y: f
                 bh,
             ),
             Tone::Normal,
-            logout_action(page),
+            logout_action(page, &hub.prompt),
         );
     } else {
         ui.icon(
@@ -1791,6 +1785,7 @@ struct Diagnostic {
     check: String,
     busy: String,
     copy: String,
+    summary: Option<String>,
     note: String,
     rows: [(String, String); 4],
 }
@@ -1817,6 +1812,7 @@ fn diagnostic_input(settings: &Value, data: &Value) -> Value {
     json!({"type":"diagnostics","app":s(&data["appName"]),"fallback":miaobb_native_host::app_name(false),
         "version":s(&data["appVersion"]),"platform":s(&data["platform"]),
         "build":{"version":s(&build["version"]),"commit":s(&build["commit"]),"channel":s(&build["channel"]),"android":build["isAndroid"]==true},
+        "archive":{"arch":s(&data["arch"]),"plugins":list(&data["plugins"]).len(),"cache":crate::library::bytes(data["storageBytes"].as_u64().unwrap_or_default())},
         "checking":settings["updateChecking"]==true,"plugins":plugins,"counts":counts,
         "cache":byte_label(data["storageBytes"].as_u64().unwrap_or_default())})
 }
@@ -2017,7 +2013,8 @@ pub(crate) fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, 
     h += rem(0.85);
     // Both desktop and Android now expose a native clipboard. Only offer
     // the command when the library has supplied the sanitized text.
-    if let Some(action) = command(page, "ui.copy") {
+    if let Some(summary) = &plan.summary {
+        let action = Action::Run("ui.copy", json!({"text":summary}));
         let bh = pill_h(ui);
         if draw {
             let label = &plan.copy;
@@ -2602,7 +2599,7 @@ pub(crate) fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2759,28 +2756,22 @@ mod tests {
             "",
             Action::Run("library.importJson", json!({"path":"$input"})),
         );
-        let page = Page {
-            blocks: vec![
-                Block::Buttons(vec![Button::new("卸载", uninstall.clone())]),
-                Block::Row {
-                    title: "备份".into(),
-                    meta: String::new(),
-                    image: String::new(),
-                    action: Action::None,
-                    buttons: vec![Button::new("导入", import.clone())],
-                },
-            ],
-            ..Page::default()
-        };
-        assert_eq!(command(&page, "extension.remove"), Some(uninstall));
-        assert_eq!(command(&page, "library.importJson"), Some(import));
-        assert_eq!(command(&page, "cache.clear"), None);
+        let actions = vec![
+            Action::Menu(vec![Button::new("卸载", uninstall.clone())]),
+            import.clone(),
+        ];
+        assert_eq!(command(&actions, "extension.remove"), Some(uninstall));
+        assert_eq!(command(&actions, "library.importJson"), Some(import));
+        assert_eq!(command(&actions, "cache.clear"), None);
     }
 
     #[test]
     fn stale_qr_blocks_are_ignored_when_login_expires() {
         let mut page = Page {
-            blocks: vec![Block::Qr("qr1".into())],
+            account: crate::model::AccountResources {
+                qr: Some("qr1".into()),
+                generation: Some(42),
+            },
             extra: json!({"auth":{"status":"waiting"}}),
             ..Page::default()
         };
@@ -2788,7 +2779,7 @@ mod tests {
         page.extra["auth"]["status"] = json!("expired");
         assert!(login_qr(&page).is_none());
         page.extra["auth"]["status"] = json!("waiting");
-        page.blocks = vec![Block::Qr(String::new())];
+        page.account.qr = Some(String::new());
         assert!(login_qr(&page).is_none());
     }
 
@@ -2871,6 +2862,43 @@ mod tests {
         }
     }
 
+    pub(crate) fn command(actions: &[Action], name: &str) -> Option<Action> {
+        actions.iter().find_map(|action| match action {
+            Action::Menu(items) => items
+                .iter()
+                .find(|item| method(&item.action) == Some(name))
+                .map(|item| item.action.clone()),
+            _ if method(action) == Some(name) => Some(action.clone()),
+            _ => None,
+        })
+    }
+
+    // Capture the real hit map. The fixture worker must own and drop its
+    // engine outside the caller's Tokio context.
+    pub(crate) fn mounted_actions(page: &Page, route: Route) -> Vec<Action> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let (_, _, scene) = mount_settings(
+                        800.,
+                        2400.,
+                        &route,
+                        page,
+                        &page.extra["auth"],
+                        &page.extra["settings"],
+                        false,
+                    );
+                    scene
+                        .order
+                        .iter()
+                        .filter_map(|node| scene.actions.get(node).cloned())
+                        .collect()
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
     fn mount_settings(
         w: f32,
         h: f32,
@@ -2930,10 +2958,10 @@ mod tests {
             height += match row {
                 Row::Gap { height } => height,
                 Row::SettingControls { controls, .. } => {
-                    preference_group(None, &mut ui, page, &controls, 16., height, w - 32.)
+                    preference_group(None, &mut ui, &controls, 16., height, w - 32.)
                 }
                 Row::AppearanceChooser { choices } => {
-                    appearance(&mut ui, page, &choices, 16., height, w - 32.)
+                    appearance(&mut ui, &choices, 16., height, w - 32.)
                 }
                 Row::KeyboardHelp { shortcuts: groups } => {
                     shortcuts(&mut ui, &groups, 16., height, w - 32., true)
@@ -3003,7 +3031,10 @@ mod tests {
         // Unauthenticated users still see the QR login flow.
         let guest = json!({"status":"anonymous"});
         let qr_page = Page {
-            blocks: vec![Block::Qr("http://127.0.0.1/qr".into())],
+            account: crate::model::AccountResources {
+                qr: Some("http://127.0.0.1/qr".into()),
+                generation: Some(1),
+            },
             extra: json!({"auth":{"status":"waiting"}}),
             ..Page::default()
         };

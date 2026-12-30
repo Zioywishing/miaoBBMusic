@@ -1,9 +1,9 @@
+import { pagination } from '../../composables/pagination';
 import { completion, type Completion } from './completion';
 import type { Fields } from '../../utils/scalars';
 import {
   request,
   local,
-  nextPage,
   daySelection,
   episode,
   folderPolicy,
@@ -71,7 +71,7 @@ export function createLibrary(favorites: FavoriteDrafts) {
       case 'local':
         return local(e.name, e.from, e.to, e.items, e.days, e.tree);
       case 'next':
-        return nextPage(e.p, e.more, e.changed, e.kind);
+        return pagination(e);
       case 'days':
         return daySelection(e.days, e.date);
       case 'episodes':

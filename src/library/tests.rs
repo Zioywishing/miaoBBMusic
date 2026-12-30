@@ -50,6 +50,42 @@ fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
     })
 }
 
+use crate::library_ui::tests::mounted_downloads;
+use crate::settings_ui::tests::{command, mounted_actions};
+fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
+    mounted_actions(page, Route::new("settings", json!({"section":section})))
+}
+fn login_hit(page: &Page, method: &str) -> Action {
+    let hits = mounted_actions(page, Route::root("login"));
+    let action = command(&hits, method).unwrap_or_else(|| panic!("missing active {method}"));
+    let run = match &action {
+        Action::Confirm(_, a) => a.as_ref(),
+        _ => &action,
+    };
+    let Action::Run(_, payload) = run else {
+        panic!("unexpected account hit")
+    };
+    assert_eq!(
+        payload["loginGeneration"],
+        page.account.generation.unwrap().to_string()
+    );
+    action
+}
+fn setting_hit(page: &Page, section: &str, key: &str, value: Value, label: Option<&str>) -> Action {
+    let hits = setting_hits(page, section);
+    let matches = |action: &Action| matches!(action,Action::Run("settings.update",patch) if patch[key]==value);
+    hits.into_iter()
+        .find_map(|action| match action {
+            Action::Menu(items) => items
+                .into_iter()
+                .find(|item| Some(item.label.as_str()) == label && matches(&item.action))
+                .map(|item| item.action),
+            other if label.is_none() && matches(&other) => Some(other),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {section}/{key}={value}"))
+}
+
 async fn execute(host: &Host, action: &Action) {
     let Action::Run(method, payload) = action else {
         panic!("Unexpected action {action:?}")
@@ -66,14 +102,9 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     }
     let waiting = view(&host, "login", Value::Null).await;
     assert_eq!(waiting.refresh_ms, Some(2000));
-    let image = waiting
-        .blocks
-        .iter()
-        .find_map(|block| match block {
-            Block::Qr(url) => Some(url),
-            _ => None,
-        })
-        .unwrap();
+    assert!(waiting.blocks.is_empty());
+    let image = waiting.account.qr.as_ref().unwrap();
+    assert!(!format!("{waiting:?}").contains(image));
     assert!(image.starts_with("http://127.0.0.1:"));
     let svg = reqwest::get(image).await.unwrap().text().await.unwrap();
     assert!(svg.contains("<svg"));
@@ -84,14 +115,14 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
         "anonymous"
     );
     assert!(matches!(
-        button(&waiting, "刷新状态"),
+        &login_hit(&waiting, "auth.pollQrLogin"),
         Action::Run("auth.pollQrLogin", _)
     ));
     account::set_deadlines(&host, true).await;
     let expired = view(&host, "login", Value::Null).await;
     assert_eq!(expired.refresh_ms, None);
     assert_eq!(expired.extra["auth"]["status"], "expired");
-    execute(&host, button(&expired, "重新获取二维码")).await;
+    execute(&host, &login_hit(&expired, "auth.startQrLogin")).await;
     assert!(
         matches!(button(&view(&other,"later",Value::Null).await,"扫码登录"), Action::Go(r) if r.name == "login")
     );
@@ -101,8 +132,24 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     assert_eq!(account.extra["qrCompleted"], true);
     let revisit = view(&host, "login", Value::Null).await;
     assert!(revisit.extra["qrCompleted"].is_null());
-    assert!(rows(&account).any(|(name, _)| name == "喵春"));
-    assert!(matches!(button(&account, "退出登录"), Action::Confirm(..)));
+    assert_eq!(account.extra["auth"]["user"]["name"], "喵春");
+    // The desktop fixture deliberately has a non-numeric account id. No
+    // space capability may be issued from that id, or by parsing its prefix.
+    let mut profile = account.clone();
+    profile.extra["auth"]["user"]["id"] = json!("fixture-user");
+    assert!(
+        !mounted_actions(&profile, Route::root("login"))
+            .iter()
+            .any(|a| matches!(a,Action::Go(r) if r.name=="space"))
+    );
+    profile.extra["auth"]["user"]["id"] = json!(u64::MAX.to_string());
+    assert!(mounted_actions(&profile, Route::root("login")).iter().any(
+        |a| matches!(a,Action::Go(r) if r.name=="space" && r.params["mid"].as_u64()==Some(u64::MAX))
+    ));
+    assert!(matches!(
+        &login_hit(&account, "auth.logout"),
+        Action::Confirm(..)
+    ));
     assert_eq!(
         snapshot(&other).await.unwrap()["auth"]["status"],
         "anonymous"
@@ -274,9 +321,23 @@ async fn message_links_preserve_root_and_full_width_dynamic_id() {
 async fn settings_and_quota_write_through_native_host() {
     let (_dir, host) = fixture().await;
     let p = view(&host, "settings", Value::Null).await;
-    execute(&host, button(&p, "深色")).await;
+    execute(
+        &host,
+        &setting_hit(&p, "appearance", "themeMode", json!("dark"), None),
+    )
+    .await;
     let playback = view(&host, "settings", json!({"tab":"playback"})).await;
-    execute(&host, button(&playback, "720P")).await;
+    execute(
+        &host,
+        &setting_hit(
+            &playback,
+            "playback",
+            "preferredVideoQualityWifi",
+            json!("720p"),
+            Some("720P"),
+        ),
+    )
+    .await;
     let settings = snapshot(&host).await.unwrap();
     assert_eq!(settings["settings"]["preferredVideoQualityWifi"], "720p");
     assert_eq!(
@@ -287,19 +348,39 @@ async fn settings_and_quota_write_through_native_host() {
     assert_eq!(settings["settings"]["themeMode"], "dark");
     assert_eq!(settings["settings"]["followSystem"], false);
     let downloads = view(&host, "downloads", Value::Null).await;
-    execute(&host, button(&downloads, "5 GB")).await;
+    let hits = mounted_downloads(&downloads);
+    let quota = hits
+        .iter()
+        .find_map(|a| match a {
+            Action::Menu(items) => items.iter().find(|b| b.label == "上限 5 GB"),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(&quota.action,Action::Run("downloads.setQuota",p) if p["quotaBytes"]==5_u64*1024_u64.pow(3))
+    );
+    execute(&host, &quota.action).await;
     assert_eq!(
         call(&host, "downloads.list", json!({})).await.unwrap()["quotaBytes"],
         5_u64 * 1024_u64.pow(3)
     );
     for tab in ["content", "blocklist", "storage", "diagnostics"] {
-        assert!(
-            view(&host, "settings", json!({"tab":tab}))
-                .await
-                .blocks
-                .len()
-                > 1
-        );
+        let loaded = view(&host, "settings", json!({"tab":tab})).await;
+        assert!(loaded.blocks.is_empty());
+        let hits = mounted_actions(&loaded, Route::new("settings", json!({"tab":tab})));
+        if tab == "storage" {
+            assert_eq!(hits.len(), 1);
+            assert!(loaded.extra["storage"]["mediaCacheBytes"].is_number());
+            assert!(loaded.extra["downloads"]["items"].is_array());
+            assert!(
+                matches!(command(&hits,"cache.clear"),Some(Action::Confirm(prompt,_)) if prompt=="清理临时媒体缓存？已下载的离线文件将保留。")
+            );
+        } else {
+            assert!(
+                hits.len() > 1,
+                "{tab} missing interactive controls: {hits:?}"
+            );
+        }
     }
     for tab in ["pgc", "timeline"] {
         assert!(
@@ -399,7 +480,9 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
     assert!(diag.extra["diagnostics"]["counts"].is_object());
     assert!(diag.extra["storage"].is_null());
     assert!(diag.extra["blocklist"].is_null());
-    let Action::Run("ui.copy", data) = button(&diag, "复制诊断摘要") else {
+    let Action::Run("ui.copy", data) =
+        &command(&setting_hits(&diag, "diagnostics"), "ui.copy").unwrap()
+    else {
         panic!()
     };
     let summary = s(&data["text"]);
@@ -411,14 +494,41 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
         ("液态玻璃 · 性能", "liquidPerformance"),
         ("液态玻璃 · 质量", "liquid"),
     ] {
-        execute(&host, button(&settings, label)).await;
+        execute(
+            &host,
+            &setting_hit(
+                &settings,
+                "appearance",
+                "glassMode",
+                json!(key),
+                Some(label),
+            ),
+        )
+        .await;
         assert_eq!(snapshot(&host).await.unwrap()["settings"]["glassMode"], key);
     }
-    execute(&host, button(&settings, "半透明底色")).await;
-    let (_, toggle) = rows(&settings)
-        .find(|(name, _)| *name == "首页分类栏")
-        .unwrap();
-    execute(&host, toggle).await;
+    execute(
+        &host,
+        &setting_hit(
+            &settings,
+            "appearance",
+            "glassMode",
+            json!("tint"),
+            Some("半透明底色"),
+        ),
+    )
+    .await;
+    execute(
+        &host,
+        &setting_hit(
+            &settings,
+            "content",
+            "showHomeCategories",
+            json!(true),
+            None,
+        ),
+    )
+    .await;
     let after = snapshot(&host).await.unwrap();
     assert_eq!(after["settings"]["showHomeCategories"], true);
     assert_eq!(after["settings"]["glassMode"], "tint");
@@ -478,8 +588,14 @@ async fn preferences_load_queries_only_section_relevant_rpcs() {
     }
     // Backup section still exposes import/export commands without querying storage usage.
     let backup = view(&host, "settings", json!({"section": "backup"})).await;
-    assert!(matches!(button(&backup, "导出备份"), Action::Input { .. }));
-    assert!(matches!(button(&backup, "导入备份"), Action::Input { .. }));
+    assert!(matches!(
+        command(&setting_hits(&backup, "backup"), "library.exportJson").unwrap(),
+        Action::Input { .. }
+    ));
+    assert!(matches!(
+        command(&setting_hits(&backup, "backup"), "library.importJson").unwrap(),
+        Action::Input { .. }
+    ));
     // Blocklist section fetches only snapshot + blocklist.
     let bl = view(&host, "settings", json!({"section": "blocklist"})).await;
     assert!(bl.extra["blocklist"]["keywords"].is_array());
@@ -563,12 +679,13 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
     .await
     .unwrap();
     assert_eq!(completed.refresh_ms, None);
-    assert!(
-        matches!(rows(&completed).next().unwrap().1,Action::Play{video_id,part_id,..} if video_id=="BV1FIXTURE002" && part_id=="1002")
-    );
-    let Action::Confirm(_, remove) = button(&completed, "删除") else {
+    assert!(completed.blocks.is_empty());
+    let hits = mounted_downloads(&completed);
+    assert!(hits.iter().any(|action|matches!(action,Action::Play{video_id,part_id,..} if video_id=="BV1FIXTURE002" && part_id=="1002")));
+    let Action::Confirm(prompt, remove) = &command(&hits, "downloads.remove").unwrap() else {
         panic!()
     };
+    assert_eq!(prompt, "删除此分集的离线文件？");
     execute(&host, remove).await;
     assert!(list(&view(&host, "downloads", Value::Null).await.extra["items"]).is_empty());
 }
@@ -641,12 +758,12 @@ async fn cloud_default_folder_can_change_intro_and_privacy_only() {
 async fn replacing_ticket_invalidates_pending_manual_poll_and_old_logout() {
     let (_dir, host) = fixture().await;
     let account = view(&host, "login", Value::Null).await;
-    let Action::Confirm(_, old_logout) = button(&account, "退出登录") else {
+    let Action::Confirm(_, old_logout) = &login_hit(&account, "auth.logout") else {
         panic!("missing logout")
     };
     execute(&host, old_logout).await;
     let waiting = view(&host, "login", Value::Null).await;
-    let Action::Run(method, data) = button(&waiting, "刷新状态") else {
+    let Action::Run(method, data) = &login_hit(&waiting, "auth.pollQrLogin") else {
         panic!("missing poll")
     };
     run(&host, "auth.startQrLogin", json!({})).await.unwrap();

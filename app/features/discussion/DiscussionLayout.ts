@@ -1,3 +1,32 @@
+import { Show } from '@lim/signals-runtime';
+import { template, type WidgetTree } from '../../contracts/sections';
+
+function DiscussionLayout(tree: WidgetTree) {
+  return Show({
+    when: () => !compact(tree.state().w),
+    children: () =>
+      tree.group(
+        tree.group(tree.named('articleBody'), tree.named('discussionBar')),
+        tree.named('discussionRail'),
+      ),
+    fallback: () =>
+      tree.group(
+        Show({
+          when: () => tree.state().snapshot?.community?.thread === true,
+          children: () => tree.named('mobileThread'),
+          fallback: () =>
+            tree.group(
+              tree.named('mobileFlow'),
+              Show({
+                when: () => tree.items().some((row) => row.kind === 'replyBar'),
+                children: () => tree.named('replyBar'),
+              }),
+            ),
+        }),
+        tree.named('discussionBar'),
+      ),
+  });
+}
 import type { DiscussionPart } from '../../contracts/sections';
 import type { PageInput, Row, Plan } from '../../contracts/sections';
 import { compact, railWidth, railPadding, margin } from '../../theme/metrics';
@@ -47,5 +76,5 @@ export function articleLayout(p: PageInput, title: string): Plan {
     }
     rows.push(bar(w));
   }
-  return { surface: 'discussion', rows };
+  return { surface: 'discussion', rows, [template]: DiscussionLayout };
 }

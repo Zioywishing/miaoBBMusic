@@ -8,6 +8,8 @@ use lim_rquickjs::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
+mod reply;
+pub(crate) use reply::{Controller, Decision};
 mod tasks;
 pub(crate) mod view;
 pub(crate) mod routes {
@@ -52,6 +54,7 @@ impl Program {
         tile_menu,
         login,
         preference_page,
+        pagination,
         preferences,
         tracks,
         downloads,

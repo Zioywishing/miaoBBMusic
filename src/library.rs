@@ -7,15 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bindings::Program;
 mod controller;
+use crate::bindings::Controller;
 use controller::{BATCH, decide, project};
-pub(crate) use controller::{Controller, Decision};
 mod account;
 mod activity;
 mod favorites;
 mod picker;
 mod preferences;
 mod selection;
-pub(crate) use activity::download_row;
 pub(crate) use favorites::cloud_edit_buttons;
 pub(crate) use picker::Picker;
 #[cfg(test)]
@@ -54,7 +53,7 @@ pub(crate) async fn load(host: &Host, route: &Route, ctl: &Controller) -> Result
             ]));
             Ok(p)
         }
-        "messages" => activity::messages(host, params, core, &plan["inbox"]).await,
+        "messages" => activity::messages(host, params, core, &plan["inbox"], ctl).await,
         "local" | "folders" | "timeline" | "followed" => {
             favorites::load(host, params, ctl, plan, core).await
         }
@@ -232,7 +231,7 @@ fn clock(ms: u64) -> String {
     }
 }
 
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const K: u64 = 1024;
     let (scale, unit) = if n >= K.pow(3) {
         (K.pow(3), "GB")
@@ -297,18 +296,10 @@ fn next_page(
             for key in keys {
                 route[key] = data[key].clone();
             }
-            more_page(page, "更早的记录", name, route);
         } else {
             route["page"] = json!(value.parse::<u64>().map_err(|_| "无效页码")?);
-            more_page(page, "下一页", name, route);
         }
+        page.next = Some(Route::new(name, route));
     }
     Ok(())
-}
-
-fn more_page(page: &mut Page, label: &str, name: &'static str, params: Value) {
-    let route = Route::new(name, params);
-    page.next = Some(route.clone());
-    page.blocks
-        .push(Block::Buttons(vec![Button::new(label, Action::Go(route))]));
 }

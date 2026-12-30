@@ -226,6 +226,7 @@ pub(super) enum Inbox {
 #[serde(rename_all = "camelCase")]
 pub(super) enum Reference {
     Profile,
+    Folder,
     Areas,
     Issues,
     Unread,
@@ -271,7 +272,10 @@ pub(super) struct Reconnect {
 }
 
 impl App {
-    pub(super) fn load_request(&self, reuse: bool) -> Result<(Route, Load)> {
+    pub(super) fn load_request(
+        &self,
+        reuse: bool,
+    ) -> Result<(Route, Load, catalog::ReadResources)> {
         let projected = self.screen.projection();
         let from = &projected;
         let media = self.media.route.as_ref();
@@ -289,7 +293,7 @@ impl App {
             "op":"load","to":identity(from),"media":media.map(identity),"reuse":reuse,
             "stale":self.screen.stale,"categories":self.settings["showHomeCategories"]==true,
             "snapshot":self.need_snapshot,"counts":self.inbox.counts.is_object(),
-            "shared":{"profile":data["profile"].is_object(),"areas":data["areas"].is_array(),
+            "shared":{"profile":data["profile"].is_object(),"folder":data["folder"].is_object(),"areas":data["areas"].is_array(),
             "issues":data["weeklyIssues"].is_array(),"folders":folders.is_some(),"collected":collected,
             "unread":data["unread"].is_object(),"supplemented":data["supplemented"]==true}
         }))?;
@@ -300,19 +304,20 @@ impl App {
                 .ok_or_else(|| anyhow::anyhow!("播放会话已结束"))?
                 .clone(),
         };
+        let mut resources = catalog::ReadResources::default();
         for binding in &plan.reuse {
-            let (target, key) = match binding {
-                Reference::Profile => ("_profile", "profile"),
-                Reference::Areas => ("_areas", "areas"),
-                Reference::Issues => ("_weeklyIssues", "weeklyIssues"),
-                Reference::Unread => ("unread", "unread"),
-            };
-            route.params[target] = data[key].clone();
+            match binding {
+                Reference::Profile => resources.profile = data["profile"].clone(),
+                Reference::Folder => resources.folder = data["folder"].clone(),
+                Reference::Areas => resources.areas = data["areas"].clone(),
+                Reference::Issues => resources.issues = data["weeklyIssues"].clone(),
+                Reference::Unread => route.params["unread"] = data["unread"].clone(),
+            }
         }
         if plan.patch.as_object().is_some_and(|v| !v.is_empty()) {
             merge(&mut route.params, plan.patch.clone());
         }
-        Ok((route, plan))
+        Ok((route, plan, resources))
     }
 }
 

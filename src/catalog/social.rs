@@ -7,7 +7,7 @@ struct Creators {
     items: Vec<usize>,
 }
 
-pub(crate) async fn following_portal(host: &Host, owner: &impl SocialOwner) -> Result<Value> {
+pub(crate) async fn following_portal(host: &Host, owner: &impl CatalogOwner) -> Result<Value> {
     let (portal, blocked) = tokio::join!(
         call(host, "following.portal", json!({})),
         Blocklist::read(host)
@@ -121,7 +121,7 @@ pub(super) async fn following(
     host: &Host,
     route: &Route,
     plan: Feed,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
 ) -> Result<Page> {
     let mut out = page("关注动态");
     let p = &route.params;
@@ -322,7 +322,7 @@ struct Article {
     blocks: Vec<String>,
 }
 
-pub(super) async fn article(host: &Host, route: &Route, owner: &impl SocialOwner) -> Result<Page> {
+pub(super) async fn article(host: &Host, route: &Route, owner: &impl CatalogOwner) -> Result<Page> {
     let (data, core) = tokio::join!(
         call(host, "dynamic.detail", route.params.clone()),
         call(host, "app.getCoreSnapshot", json!({})),
@@ -462,12 +462,12 @@ struct SpaceResult {
     next: bool,
 }
 
-pub(super) fn space_plan(program: &Program, route: &Route) -> Result<Space> {
+pub(super) fn space_plan(program: &Program, route: &Route, profile: &Value) -> Result<Space> {
     let p = &route.params;
     program
         .social(
             &json!({"type":"space","tab":token(&p["tab"]),"mid":comments::id(&p["mid"]),
-        "profile":comments::id(&p["_profile"]["mid"]),"skip":yes(&p["_skipProfile"]),
+        "profile":comments::id(&profile["mid"]),"skip":yes(&p["_skipProfile"]),
         "collection":route.name=="collection"}),
         )
         .map_err(|_| "空间分类加载失败，请重试".into())
@@ -477,7 +477,8 @@ pub(super) async fn space(
     host: &Host,
     route: &Route,
     plan: Space,
-    owner: &impl SocialOwner,
+    owner: &impl CatalogOwner,
+    resources: ReadResources,
 ) -> Result<Page> {
     let p = &route.params;
     let mid = num(&p["mid"]);
@@ -491,10 +492,10 @@ pub(super) async fn space(
         );
         let data = data?;
         let mut out = page(s(&data["title"]).if_empty("合集"));
-        let profile = (plan.profile == Profile::Reuse).then_some(&p["_profile"]);
-        out.extra = json!({"total":data["total"],"profile":profile,"folder":p["_folder"]});
+        let profile = (plan.profile == Profile::Reuse).then_some(&resources.profile);
+        out.extra = json!({"total":data["total"],"profile":profile,"folder":resources.folder});
         blocked?.clips(&mut out, &data);
-        pager(&mut out, route, &data);
+        pager(&mut out, route, &data, owner).await?;
         return Ok(out);
     }
     let tab = plan.tab.as_str();
@@ -513,7 +514,7 @@ pub(super) async fn space(
     let (profile, data, blocked, core) = tokio::join!(
         async {
             match plan.profile {
-                Profile::Reuse => Ok(p["_profile"].clone()),
+                Profile::Reuse => Ok(resources.profile),
                 Profile::Skip => Ok(Value::Null),
                 Profile::Fetch => call(host, "space.profile", json!({"mid":mid})).await,
             }
@@ -578,7 +579,7 @@ pub(super) async fn space(
             }
         }
         Ok(_) => {}
-        Err(error) => unavailable(&mut out, "个人资料", error),
+        Err(error) => out.extra["profileError"] = Value::String(error),
     }
     out.blocks.push(Block::Buttons(
         plan.tabs
@@ -614,7 +615,7 @@ pub(super) async fn space(
     }
     let mut data = match data {
         Err(error) => {
-            unavailable(&mut out, "空间内容", error);
+            out.extra["feedError"] = Value::String(error);
             return Ok(out);
         }
         Ok(data) => data,
@@ -687,7 +688,7 @@ pub(super) async fn space(
             .push(Block::Text("受隐私设置限制，只能查看部分内容。".into()));
     }
     if view.pager {
-        pager(&mut out, route, &data);
+        pager(&mut out, route, &data, owner).await?;
     }
     Ok(out)
 }

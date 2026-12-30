@@ -185,10 +185,25 @@ struct AllUsers {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RelationCopy {
+    label: String,
+    placeholder: String,
+    hint: String,
+    hidden: String,
+    empty: String,
+    empty_query: String,
+    limited: String,
+    end: String,
+    profile_error: String,
+    feed_error: String,
+    retry: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Controls {
     login: Link,
 
-    space_login: bool,
+    relation_copy: RelationCopy,
     feed_title: String,
     feed_hint: String,
     live_hint: String,
@@ -207,7 +222,6 @@ struct Controls {
     post: PostControls,
     stream: bool,
     feed_tabs: [Tab; 3],
-    space_tab: String,
     space_tabs: Vec<Tab>,
     orders: Vec<Tab>,
     relation_tabs: [Tab; 2],
@@ -2527,7 +2541,7 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
 }
 
 // SpacePageView keeps the profile and primary tab strip in place when a
-// collection is opened. Carry the small profile and folder DTOs in that route.
+// collection is opened. The owner validates the prior projection before reuse.
 fn is_self(ui: &Ui<'_>) -> bool {
     let mid = n(&ui.route.params["mid"]);
     mid != 0 && n(&ui.auth["user"]["id"]) == mid
@@ -2839,23 +2853,18 @@ fn profile(ui: &mut Ui<'_>, plan: &Controls, page: &Page, a: Area, v: &Value) ->
     }
     h
 }
-fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &Controls) -> f32 {
+pub(crate) fn profile_header(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else { return 0. };
     let mut h = 0.;
-    let data = if page.extra["profile"].is_object() {
-        &page.extra["profile"]
-    } else {
-        &ui.route.params["_profile"]
-    };
-    let ph = profile(ui, plan, page, a.down(h), data);
+    let data = &page.extra["profile"];
+    let ph = profile(ui, &plan, page, a.down(h), data);
     if ph > 0. {
         h += ph + 20.;
     }
-    for block in &page.blocks {
-        if matches!(block,Block::Row{title,action:Action::Refresh,..} if title=="个人资料加载失败")
-        {
-            h += ui.block(block, a.x, a.y + h, a.w);
-        }
-    }
+    h
+}
+pub(crate) fn profile_tabs(ui: &mut Ui<'_>, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else { return 0. };
     let items: Vec<_> = plan
         .space_tabs
         .iter()
@@ -2869,26 +2878,14 @@ fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &Controls) -> f32 {
         })
         .collect();
     let tab_h = if touch(ui) { 44. } else { 36. };
-    h + pill_strip_buttons(ui, a.down(h), "space.tabs", tab_h, 13., &items) + 20.
+    pill_strip_buttons(ui, a, "space.tabs", tab_h, 13., &items) + 20.
 }
-fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool) -> f32 {
+fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool, hint: &str, label: &str) -> f32 {
     let p = ui.p;
     let coarse = touch(ui);
     let h = if coarse { 44. } else { 38. };
     let radius = if relation { 10. } else { h * 0.5 };
     let keyword = s(&ui.route.params["keyword"]);
-    let hint = if relation {
-        "搜索已关注的 UP 主…"
-    } else if is_self(ui) {
-        "搜索我的投稿"
-    } else {
-        "搜索 TA 的投稿"
-    };
-    let label = if relation {
-        "搜索关注"
-    } else {
-        "搜索投稿"
-    };
     a.fill(ui, h, radius, p.soft);
     a.edge(ui, h, radius, p.line);
     ui.icon(
@@ -2937,21 +2934,7 @@ fn search_field(ui: &mut Ui<'_>, a: Area, relation: bool) -> f32 {
     }
     h
 }
-fn hidden(page: &Page) -> bool {
-    page.extra["privacyHidden"] == true
-        || page
-            .blocks
-            .iter()
-            .any(|b| matches!(b,Block::Empty(t) if t.contains("没有公开")))
-}
-fn privacy(ui: &mut Ui<'_>, a: Area, tab: &str) -> f32 {
-    let (label, hint) = match tab {
-        "favorites" => ("该 UP 主未公开收藏夹", "该用户已隐藏收藏夹，受隐私设置保护"),
-        "likes" => ("该用户已隐藏最近点赞的视频", "受对方空间隐私设置保护"),
-        "coins" => ("该用户已隐藏最近投币的视频", "受对方空间隐私设置保护"),
-        "followings" => ("该用户已隐藏关注列表", "受对方空间隐私设置保护"),
-        _ => ("该用户已隐藏粉丝列表", "受对方空间隐私设置保护"),
-    };
+fn privacy(ui: &mut Ui<'_>, a: Area, label: &str, hint: &str) -> f32 {
     let b = a.down(24.).limit(384.);
     b.panel(ui, 144., 16.);
     glyph(ui, "lock", b.x + b.w / 2. - 11., b.y + 33., 22., ui.p.muted);
@@ -2967,22 +2950,21 @@ fn space_end(ui: &mut Ui<'_>, a: Area, label: &str, gap: f32) -> f32 {
         .center(ui, label, 18., 12., false, ui.p.muted);
     offset + 26.
 }
-fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
+fn folders(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    fav: bool,
+    message: &str,
+    pending: bool,
+    footer: &str,
+) -> f32 {
     let items = list(&page.extra["items"]);
     if items.is_empty() {
-        if ui.loading {
+        if pending {
             return folder_skeleton(ui, a, 4);
         }
-        return empty(
-            ui,
-            a,
-            match (fav, is_self(ui)) {
-                (true, true) => "暂无公开收藏夹",
-                (true, false) => "该 UP 主暂无公开收藏夹",
-                (false, true) => "暂无合集或视频列表",
-                _ => "该 UP 主暂无合集或视频列表",
-            },
-        );
+        return empty(ui, a, message);
     }
     let p = ui.p;
     let mobile = ui.w <= MOBILE;
@@ -3055,7 +3037,7 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
             } else {
                 go(
                     "collection",
-                    json!({"id":folder["id"],"kind":folder["kind"],"mid":ui.route.params["mid"],"_profile":page.extra["profile"],"_folder":folder}),
+                    json!({"id":folder["id"],"kind":folder["kind"],"mid":ui.route.params["mid"]}),
                 )
             };
             b.hit(ui, height, action);
@@ -3064,106 +3046,152 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
         h += row_h + if mobile { 16. } else { 24. };
     }
     h -= if mobile { 16. } else { 24. };
-    if page.next.is_none() {
-        h += space_end(
-            ui,
-            a.down(h),
-            &format!(
-                "共 {} 个{}",
-                items.len(),
-                if fav { "公开收藏夹" } else { "合集" }
-            ),
-            if fav { 16. } else { 18. },
-        );
+    if !footer.is_empty() {
+        h += space_end(ui, a.down(h), footer, if fav { 16. } else { 18. });
     }
     h + 16.
 }
-pub(crate) fn profile_header(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let Some(plan) = controls(ui) else {
-        return 0.;
-    };
-    space_head(ui, page, a, &plan)
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum NoticeField {
+    Profile,
+    Feed,
 }
-pub(crate) fn profile_feed(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let Some(plan) = controls(ui) else {
+
+fn notice(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    field: NoticeField,
+    title: &str,
+    retry: &str,
+) -> f32 {
+    let key = match field {
+        NoticeField::Profile => "profileError",
+        NoticeField::Feed => "feedError",
+    };
+    let Some(message) = page.extra[key].as_str() else {
         return 0.;
     };
-    let tab = plan.space_tab.as_str();
+    ui.block(
+        &Block::Row {
+            title: title.into(),
+            meta: message.to_owned(),
+            image: String::new(),
+            action: Action::Refresh,
+            buttons: vec![Button::new(retry, Action::Refresh)],
+        },
+        a.x,
+        a.y,
+        a.w,
+    )
+}
+fn tab_content(ui: &mut Ui<'_>, draw: impl FnOnce(&mut Ui<'_>) -> f32) -> f32 {
     let mut h = 0.;
-    crate::tabs::route_body(ui, "space.tabs", |ui| {
-        if !plan.orders.is_empty() {
-            let mobile = ui.w <= MOBILE;
-            let orders: Vec<_> = plan
-                .orders
-                .iter()
-                .map(|tab| {
-                    Button::new(tab.label.as_str(), filter(ui.route, tab.params.clone()))
-                        .active(tab.active)
-                })
-                .collect();
-            let th = if touch(ui) { 44. } else { 36. };
-            pill_strip_buttons(
-                ui,
-                a.at(
-                    0.,
-                    h,
-                    if mobile {
-                        a.w
-                    } else {
-                        (a.w - 292.).max(257.25)
-                    },
-                ),
-                "space.order",
-                th,
-                13.,
-                &orders,
-            );
-            if mobile {
-                h += th + 9.59375;
-                h += search_field(ui, a.down(h), false);
-            } else {
-                let fh = if touch(ui) { 44. } else { 38. };
-                search_field(ui, a.at(a.w - 280., h + (th - fh) / 2., 280.), false);
-                h += th.max(fh);
-            }
-            h += 18.;
-        }
-        if let Some(b) = page.blocks.iter().find(
-            |b| matches!(b,Block::Row{title,action:Action::Refresh,..} if title!="个人资料加载失败"),
-        ) {
-            h += ui.block(b, a.x, a.y + h, a.w);
-            if plan.space_login {
-                a.down(h)
-                    .limit(76.)
-                    .action(ui, &plan.login.label, 44., true, plan.login());
-                h += 56.;
-            }
-            return;
-        }
-        if hidden(page) {
-            h += privacy(ui, a.down(h), tab);
-            return;
-        }
-        if tab == "dynamics" {
-            let entries = posts(page, "items");
-            h += stream(
-                ui,
-                page,
-                a.down(h),
-                &entries,
-                if is_self(ui) {
-                    "暂无公开动态"
+    crate::tabs::route_body(ui, "space.tabs", |ui| h = draw(ui));
+    h
+}
+pub(crate) fn profile_notice(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    field: NoticeField,
+    title: &str,
+    retry: &str,
+) -> f32 {
+    let draw = |ui: &mut Ui<'_>| notice(ui, page, a, field, title, retry);
+    match field {
+        NoticeField::Profile => draw(ui),
+        NoticeField::Feed => tab_content(ui, draw),
+    }
+}
+pub(crate) fn profile_login(ui: &mut Ui<'_>, a: Area) -> f32 {
+    let Some(plan) = controls(ui) else { return 0. };
+    tab_content(ui, |ui| {
+        a.limit(76.)
+            .action(ui, &plan.login.label, 44., true, plan.login());
+        56.
+    })
+}
+pub(crate) fn profile_order(ui: &mut Ui<'_>, a: Area, placeholder: &str, label: &str) -> f32 {
+    let Some(plan) = controls(ui) else { return 0. };
+    tab_content(ui, |ui| {
+        let mut h = 0.;
+        let mobile = ui.w <= MOBILE;
+        let orders: Vec<_> = plan
+            .orders
+            .iter()
+            .map(|tab| {
+                Button::new(tab.label.as_str(), filter(ui.route, tab.params.clone()))
+                    .active(tab.active)
+            })
+            .collect();
+        let th = if touch(ui) { 44. } else { 36. };
+        pill_strip_buttons(
+            ui,
+            a.at(
+                0.,
+                h,
+                if mobile {
+                    a.w
                 } else {
-                    "该 UP 主暂无公开动态"
+                    (a.w - 292.).max(257.25)
                 },
+            ),
+            "space.order",
+            th,
+            13.,
+            &orders,
+        );
+        if mobile {
+            h += th + 9.59375;
+            h += search_field(ui, a.down(h), false, placeholder, label);
+        } else {
+            let fh = if touch(ui) { 44. } else { 38. };
+            search_field(
+                ui,
+                a.at(a.w - 280., h + (th - fh) / 2., 280.),
+                false,
+                placeholder,
+                label,
             );
-            return;
+            h += th.max(fh);
         }
-        if matches!(tab, "collections" | "favorites") {
-            h += folders(ui, page, a.down(h), tab == "favorites");
-            return;
-        }
-        let draw_videos = |ui: &mut Ui<'_>, h: &mut f32| {
+
+        h + 18.
+    })
+}
+pub(crate) fn profile_privacy(ui: &mut Ui<'_>, a: Area, title: &str, hint: &str) -> f32 {
+    tab_content(ui, |ui| privacy(ui, a, title, hint))
+}
+pub(crate) fn profile_posts(ui: &mut Ui<'_>, page: &Page, a: Area, message: &str) -> f32 {
+    tab_content(ui, |ui| stream(ui, page, a, &posts(page, "items"), message))
+}
+pub(crate) fn profile_folders(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    favorites: bool,
+    message: &str,
+    pending: bool,
+    footer: &str,
+) -> f32 {
+    tab_content(ui, |ui| {
+        folders(ui, page, a, favorites, message, pending, footer)
+    })
+}
+pub(crate) fn profile_clips(
+    ui: &mut Ui<'_>,
+    page: &Page,
+    a: Area,
+    order: bool,
+    placeholders: usize,
+    message: &str,
+    footer: &str,
+    gap: f32,
+) -> f32 {
+    tab_content(ui, |ui| {
+        let draw = |ui: &mut Ui<'_>| {
             let clips: Vec<_> = cards(page).cloned().collect();
             let row_gap = if ui.w <= crate::chrome::NARROW {
                 20.
@@ -3171,61 +3199,33 @@ pub(crate) fn profile_feed(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 24.
             };
             if clips.is_empty() {
-                if ui.loading {
-                    *h += (crate::tiles::placeholders(
-                        ui,
-                        a.x,
-                        a.y + *h,
-                        a.w,
-                        if tab == "videos" { 8 } else { 6 },
-                    ) - row_gap)
-                        .max(0.)
-                        + 18.;
-                    return;
-                }
-                let msg = match (tab, is_self(ui)) {
-                    ("coins", true) => "你近期还没有投币记录",
-                    ("likes", true) => "你近期还没有点赞记录",
-                    ("coins", false) => "暂无公开的最近投币视频",
-                    ("likes", false) => "暂无公开的最近点赞视频",
-                    _ if !s(&ui.route.params["keyword"]).is_empty() => "没有找到匹配的投稿",
-                    (_, true) => "暂无公开投稿",
-                    _ => "该 UP 主暂无公开投稿",
+                return if placeholders > 0 {
+                    (crate::tiles::placeholders(ui, a.x, a.y, a.w, placeholders) - row_gap).max(0.)
+                        + 18.
+                } else {
+                    empty(ui, a, message)
                 };
-                *h += empty(ui, a.down(*h), msg);
-                return;
             }
-            *h += (crate::tiles::grid(ui, &clips, a.x, a.y + *h, a.w) - row_gap).max(0.);
-            if page.next.is_none() {
-                let total = n(&page.extra["total"]).max(clips.len() as u64);
-                let label = match tab {
-                    "coins" => format!("共 {total} 个最近投币视频"),
-                    "likes" => format!("共 {total} 个最近点赞视频"),
-                    _ => format!("共 {total} 条投稿"),
-                };
-                *h += space_end(
-                    ui,
-                    a.down(*h),
-                    &label,
-                    if tab == "videos" { 18. } else { 8.5 },
-                );
+            let mut h = (crate::tiles::grid(ui, &clips, a.x, a.y, a.w) - row_gap).max(0.);
+            if !footer.is_empty() {
+                h += space_end(ui, a.down(h), footer, gap);
             }
-            *h += 18.;
+            h + 18.
         };
-        if tab == "videos" {
-            crate::tabs::route_body(ui, "space.order", |ui| draw_videos(ui, &mut h));
-        } else {
-            draw_videos(ui, &mut h);
+        if !order {
+            return draw(ui);
         }
-    });
-    h
+        let mut h = 0.;
+        crate::tabs::route_body(ui, "space.order", |ui| h = draw(ui));
+        h
+    })
 }
 
 pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let Some(plan) = controls(ui) else {
         return 0.;
     };
-    let tab = plan.space_tab.as_str();
+    let copy = &plan.relation_copy;
     let following = plan.relation_search;
     let profile = &page.extra["profile"];
     let p = ui.p;
@@ -3259,7 +3259,7 @@ pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     );
     if following {
         h += 10.;
-        h += search_field(ui, a.down(h), true);
+        h += search_field(ui, a.down(h), true, &copy.placeholder, &copy.label);
         if let Some(label) = plan.manage.as_deref() {
             let size = 44.;
             h += 10.;
@@ -3290,8 +3290,24 @@ pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     h += 17.;
     crate::tabs::route_body(ui, "space.relations", |ui| {
         h += error_blocks(ui, page, a.down(h));
-        if hidden(page) {
-            h += privacy(ui, a.down(h), tab);
+        h += notice(
+            ui,
+            page,
+            a.down(h),
+            NoticeField::Profile,
+            &copy.profile_error,
+            &copy.retry,
+        );
+        h += notice(
+            ui,
+            page,
+            a.down(h),
+            NoticeField::Feed,
+            &copy.feed_error,
+            &copy.retry,
+        );
+        if page.extra["privacyHidden"] == true {
+            h += privacy(ui, a.down(h), &copy.hidden, &copy.hint);
             return;
         }
         let tiny = ui.w <= 420.;
@@ -3311,11 +3327,9 @@ pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 }
                 let keyword = s(&ui.route.params["keyword"]);
                 let msg = if !keyword.is_empty() {
-                    format!("未找到名称含“{keyword}”的已关注 UP 主")
-                } else if following {
-                    "暂无关注".into()
+                    copy.empty_query.replace("{keyword}", keyword)
                 } else {
-                    "暂无粉丝".into()
+                    copy.empty.clone()
                 };
                 h += empty(ui, a.down(h), &msg);
                 return;
@@ -3411,19 +3425,11 @@ pub(crate) fn relations(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
                 a.down(h - 1.).fill(ui, 1., 0., p.line);
             }
         }
-        let limited = page.extra["limitedByPrivacy"] == true
-            || page
-                .blocks
-                .iter()
-                .any(|b| matches!(b,Block::Text(t) if t.starts_with("受隐私设置限制")));
+        let limited = page.extra["limitedByPrivacy"] == true;
         if limited || page.next.is_none() {
             a.down(h + 15.4).center(
                 ui,
-                if limited {
-                    "受 B 站隐私限制，仅可查看前 5 页"
-                } else {
-                    "已经到底了"
-                },
+                if limited { &copy.limited } else { &copy.end },
                 17.4,
                 12.,
                 false,
@@ -3464,11 +3470,7 @@ pub(crate) fn collection_videos(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         .line(ui, "返回合集列表", bh, 13.12, false, p.muted);
     back.hit(ui, bh, Action::Back);
     h += bh + 16.;
-    let folder = if page.extra["folder"].is_object() {
-        &page.extra["folder"]
-    } else {
-        &ui.route.params["_folder"]
-    };
+    let folder = &page.extra["folder"];
     let episodes: Vec<_> = cards(page).collect();
     let total = n(&page.extra["total"])
         .max(n(&folder["total"]))
@@ -4777,7 +4779,17 @@ pub(crate) fn facts(ui: &Ui<'_>, page: &Page) -> Value {
     }
     let room = &page.extra["room"];
     let msg = s(&page.extra["commentsError"]);
-    json!({"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
+    let profile=(ui.route.name=="space").then(||{
+        let videos=page.blocks.iter().map(|block|match block{Block::Grid(v)=>v.len(),_=>0}).sum::<usize>();
+        json!({
+            "owner":is_self(ui),"keyword":!s(&ui.route.params["keyword"]).is_empty(),
+            "denied":page.extra["privacyHidden"]==true,
+            "profileError":page.extra["profileError"].is_string(),"feedError":page.extra["feedError"].is_string(),
+            "videos":videos,"folders":list(&page.extra["items"]).len(),
+            "total":n(&page.extra["total"]).max(videos as u64).to_string()
+        })
+    });
+    json!({"profile":profile,"upStrip":ui.following.is_some(),"known":ui.auth["status"].is_string(),
    "prompt":ui.route.name=="following"&&buttons(page).any(|b|matches!(&b.action,Action::Go(r) if r.name=="login")),
    "hasRoom":room.is_object(),"online":n(&room["liveStatus"])==1,
    "controls":ui.route.params["playerUi"]["danmakuEnabled"].is_boolean(),

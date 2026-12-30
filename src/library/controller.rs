@@ -1,39 +1,7 @@
-//! Workers submit one continuation at a time. Dropping either end releases
-//! the other, including when the runtime shuts down with events still queued.
 use super::*;
+use crate::bindings::Controller;
 use serde::de::DeserializeOwned;
-use tokio::sync::oneshot;
-
-type Continuation = Box<dyn FnOnce(&Program) + Send>;
-
-pub(crate) struct Decision(Continuation);
-impl Decision {
-    pub(crate) fn resolve(self, program: &Program) {
-        (self.0)(program)
-    }
-}
-
-pub(crate) struct Controller(Box<dyn Fn(Decision) -> bool + Send + Sync>);
 impl Controller {
-    pub(crate) fn new(send: impl Fn(Decision) -> bool + Send + Sync + 'static) -> Self {
-        Self(Box::new(send))
-    }
-
-    pub(super) async fn owner<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Program) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (reply, result) = oneshot::channel();
-        if !(self.0)(Decision(Box::new(move |program| {
-            if !reply.is_closed() {
-                let _ = reply.send(f(program));
-            }
-        }))) {
-            return Err("媒体库已关闭".into());
-        }
-        result.await.map_err(|_| "媒体库请求已取消".to_owned())?
-    }
-
     pub(super) async fn login<T: DeserializeOwned + Send + 'static>(
         &self,
         event: Value,

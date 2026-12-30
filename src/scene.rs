@@ -444,6 +444,10 @@ impl Scene {
         engine.set_viewport_round_pixels(viewport, false)?;
         let mut fonts = sk::textlayout::FontCollection::new();
         fonts.set_default_font_manager(sk::FontMgr::new(), None);
+        let search_body_shift = engine.create_slot(sk::Matrix::new_identity());
+        let search_body_alpha = engine.create_slot(1.);
+        let mut script = Script::new_at(clock_origin)?;
+        script.bind_content_motion(search_body_shift, search_body_alpha);
         Ok(Self {
             viewport,
             tab_line: crate::tabs::RouteLine::new(engine),
@@ -464,11 +468,11 @@ impl Scene {
             search_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_body_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_body_shift,
             search_bg_alpha: engine.create_slot(1.),
             search_chrome_alpha: engine.create_slot(1.),
             search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_body_alpha: engine.create_slot(1.),
+            search_body_alpha,
             search_rect: None,
 
             composition: Default::default(),
@@ -512,7 +516,7 @@ impl Scene {
             show_field: false,
             root,
             card_menus: Default::default(),
-            script: Script::new_at(clock_origin)?,
+            script,
             fonts,
             static_widgets: HashMap::new(),
             layers: HashMap::new(),

@@ -16,16 +16,16 @@
 
 | 路由与入口 | TS 结构和写入者 | 原生控件与资源 | 检查入口 |
 |---|---|---|---|
-| home · Home | Feed、分类、TileGrid、结尾。查询地址归 Router | 横向栏、网格窗口、封面 | catalog、tiles、home-refresh |
+| home · Home | Feed、分类、TileGrid、结尾。查询地址归 Router，持久化分类归 Settings | 横向栏、网格窗口、封面 | catalog、tiles、home-refresh |
 | ranking · Ranking | Feed、榜单、周次摘要和播放入口。榜单与期号随地址 | 胶囊、期号测量、网格 | tiles、catalog |
-| search · Search | SearchBar、SearchFilters、SearchHistory、SearchSuggestions、SearchResults。页面持有开合，建议按编辑版本取消 | 热词测量、水平窗口、IME 和焦点 | receipts.test、filter_probe、search-ime |
+| search · Search | SearchBar、SearchFilters、SearchHistory、SearchSuggestions、SearchResults。页面持有开合，建议按编辑版本取消。SearchContents 在搜索栏下共用入场层 | 热词测量、水平窗口、IME 和焦点 | receipts.test、filter_probe、search-ime |
 | following · Following | 访客门、吸顶关注栏、动态流。关注账号与帖子展开分开管理 | 吸顶位移、图文流 | following、community |
-| messages · Messages | Inbox 维护账号未读、系统回执。栏目、红点、空态和消息提示按页面派生 | 吸顶栏和长列表排版 | receipts.test、messages_reply_jump、failed_receipt |
+| messages · Messages | Inbox 维护账号未读、系统回执。MessageCenter 分别挂载登录门、消息提示、栏目、骨架与内容 | 吸顶栏和长列表排版 | receipts.test、messages_reply_jump、failed_receipt |
 | me · Me | 身份卡、快捷 ActionList、最近观看、设置 ActionList | 头像、矢量图标、最近观看网格 | me_opens_a_settings_section |
 | detail · VideoDetail | PlayerLayout、信息、选集、评论、字幕和推荐。视频身份改变销毁详情面板 | 舞台、折叠和长列表测量 | watch_tabs_share_collapse、filter_probe |
 | player · Player | 复用 PlayerLayout。播放意图、轨道、队列独立于页面 | 播放帧、全屏、画中画、系统音频焦点 | native_stage_play、watch、lifecycle |
 | live · Live | 分区、关注、访客门或房间舞台与聊天。房间控制按房间失效 | 房间连接、弹幕增量、视频 | live_chat、android_fixture_live |
-| space · Space | 资料与作品或关系抽屉。简介与展开按用户归属 | 资料测量、关系窗口 | catalog、community |
+| space · Space | 资料、资料异常、页签、排序、隐私、投稿、动态、收藏夹与关系抽屉。简介与展开按用户归属 | 资料测量、关系窗口 | space_errors_mount_independently、catalog、community |
 | groups · Groups | 错误区、分组、成员或指派。选择按目标用户与组归属 | 列表和原生编辑文档 | catalog、community |
 | collection · Collection | 资料、合集视频、简介展开 | 封面和网格 | catalog、collection |
 | dynamic · Dynamic | DiscussionLayout、图文、侧栏或移动讨论、回复栏 | 图文排版、评论窗口 | community、discussion |
@@ -41,9 +41,11 @@
 | plugins · Plugins | Packages、导入或预览、标题、错误、列表与空态和抽屉共用 Catalog | 包、签名、版本、隔离会话 | plugins.test、extensions、prism |
 | plugin · Plugin | PackageBody 和抽屉共用 packageSections 选择面板、参数、任务、模型、警告和管理操作。无安装项时使用目录 | 独立面板、模型、原生任务和处理器 | Detail.test、extension_panel、check-mbx |
 
+个人空间的资料与合集对象、直播分类及榜单期号列表作为只读资源随请求传递。目标身份决定是否借用资料。地址中同名的资料对象不能替换已验证的资料。页面只收到需要的布尔值、条数和十进制总数。原生按资料错误与列表错误的独立标识绑定重试，不匹配本地化文案。
+
 ## 写入、失效与副作用
 
-- [createOwners](../app/createOwners.ts) 只连接会话、领域所有者与销毁操作。Session 使用账号代次和读取序号筛掉旧页、二维码和快照。Settings 保留已确认值与按序暂存的写入。失败时重新在已确认值上应用其余补丁。不可逆的停播只读取确认后的策略。`src/app/session.rs` 串行执行持久化。测试包括账号 ABA、嵌套偏好、跨入口并发和 SQLite 拒写后继续播放。
+- [createOwners](../app/createOwners.ts) 只连接会话、领域所有者与销毁操作。Session 使用账号代次和读取序号筛掉旧页、二维码和快照。Settings 保留已确认值与按序暂存的写入。失败时重新在已确认值上应用其余补丁。不可逆的停播只读取确认后的策略。`src/app/session.rs` 串行执行持久化。测试包括账号 ABA、嵌套偏好、跨入口并发和 SQLite 拒写后继续播放。首页的分类请求只在对应写入成功后启动，见 `category_failure_prevents_the_home_request_and_retry_can_commit`。
 - CurrentRoute 记录地址、加载与追加进度。PageScopes 保存页面实例。取消后拒绝动作，最多保留 32 个栈句柄。控件动作使用显式意图，页面投影和媒体抽屉投影分开。原生仍缓存可读展示值，处理命中代次、条目键和回包路由。页面关闭不结束媒体会话。
 - Commands 与键盘策略产生命令，通知和对话框按票据决定父抽屉恢复和撤销有效期。Writes 记录待提交操作及乐观字段，失败只撤销本次写入。原生执行事务、任务、滚动或平台回执。账户替换清理旧草稿、通知、读取、写入、下载批次和插件确认。
 - [Dialog](../app/components/Dialog.ts) 用 Show 区分每次确认和输入，For 组装按钮，LimText 显示标签。通知所有者在命令阶段只更新票据，等引擎释放旧挂载后再随画面批次发布。矩阵与透明度槽归常驻弹层，宿主在原生时钟上采样。标题可含私有内容，留在原生子树。见 `dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press`。

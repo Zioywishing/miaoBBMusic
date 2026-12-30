@@ -60,12 +60,28 @@ impl App {
         }
     }
 
-    pub(super) fn reuse_profile(&mut self, target: &Route) -> bool {
-        self.social(
-            json!({"type":"profile","mid":catalog::social_id(&target.params["mid"]),
-            "profile":catalog::social_id(&self.screen.page.extra["profile"]["mid"])}),
-        )
-        .unwrap_or(false)
+    pub(super) fn inherit_profile(&mut self, target: &mut Screen) {
+        #[derive(serde::Deserialize)]
+        struct Carry {
+            header: bool,
+            folder: bool,
+        }
+        let Some(carry):Option<Carry>=self.social(json!({"type":"profile","source":self.screen.route.name,"target":target.route.name,
+            "sourceMid":catalog::social_id(&self.screen.route.params["mid"]),"mid":catalog::social_id(&target.route.params["mid"]),
+            "profile":catalog::social_id(&self.screen.page.extra["profile"]["mid"])}))else{return};
+        let data = &self.screen.page.extra;
+        if carry.header {
+            target.edit().extra["profile"] = data["profile"].clone();
+        }
+        if carry.folder
+            && let Some(folder) = data["items"].as_array().and_then(|rows| {
+                rows.iter().find(|v| {
+                    v["id"] == target.route.params["id"] && v["kind"] == target.route.params["kind"]
+                })
+            })
+        {
+            target.edit().extra["folder"] = folder.clone();
+        }
     }
 
     fn current_feed(&self) -> Value {

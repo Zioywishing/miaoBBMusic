@@ -1,3 +1,27 @@
+import { Show } from '@lim/signals-runtime';
+import { template, type WidgetTree } from '../../contracts/sections';
+
+function Channel(tree: WidgetTree) {
+  const has = (kind: string) => tree.items().some((item) => item.kind === kind);
+  return Show({
+    when: () => tree.plan().surface === 'stream',
+    children: () => tree.group(tree.named('roomStage'), tree.named('roomChat')),
+    fallback: () =>
+      tree.group(
+        tree.named('liveTabs'),
+        tree.named('gap'),
+        Show({
+          when: () => has('liveGate'),
+          children: () => tree.named('liveGate'),
+          fallback: () =>
+            tree.group(
+              Show({ when: () => has('liveAreas'), children: () => tree.named('liveAreas') }),
+              tree.named('liveRooms'),
+            ),
+        }),
+      ),
+  });
+}
 import { disclosures } from '../../features/community/disclosure';
 import {
   scroll,
@@ -14,6 +38,7 @@ export function Live(p: PageInput, s: Snapshot): Plan {
     const { box, wide, side } = splitPlayer(p, true);
     const online = data?.online === true;
     return {
+      [template]: Channel,
       surface: 'stream',
       rows: [
         {
@@ -37,7 +62,7 @@ export function Live(p: PageInput, s: Snapshot): Plan {
     if (!followed) rows.push({ kind: 'liveAreas' });
     rows.push({ kind: 'liveRooms' });
   }
-  return scroll(...rows);
+  return { ...scroll(...rows), [template]: Channel };
 }
 export function model({ params }: import('../../router/routes').Route) {
   return numberKey(params.roomId) !== '0' ? disclosures('chatBottom', 'description') : undefined;

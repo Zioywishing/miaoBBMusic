@@ -1,3 +1,29 @@
+import { Show } from '@lim/signals-runtime';
+import { template, type WidgetTree } from '../../contracts/sections';
+
+function ShelfContents(tree: WidgetTree) {
+  return Show({
+    when: () =>
+      tree.items().length
+        ? tree.items()[0]!.kind === 'libraryTabs'
+          ? 'tabs'
+          : 'organize'
+        : undefined,
+    keyed: true,
+    children: (_, mode) => {
+      const header = mode() === 'tabs';
+      return tree.group(
+        header ? tree.group(tree.named('libraryTabs'), tree.named('gap')) : null,
+        Show({
+          when: () => tree.items()[header ? 2 : 0]?.key,
+          keyed: true,
+          children: (_, key) => tree.widget(key()),
+        }),
+        tree.widget(tree.items()[tree.items().length - 1]!.key),
+      );
+    },
+  });
+}
 import type { Tab, List } from '../../contracts/sections';
 import { scroll, type Row, type PageInput, type Snapshot } from '../../contracts/sections';
 import { request } from './policy';
@@ -9,14 +35,14 @@ export function access(p: PageInput, s: Snapshot) {
     s.authenticated ? 'authenticated' : 'guest',
   ).access;
   return {
-    fallback: source?.grid || (!p.loading && source?.missing && !source.login),
+    fallback: !p.loading && source?.missing && !source.login,
     gate: source?.login === true || policy?.gate === true,
     external: policy?.external === true,
   };
 }
 export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
   const { fallback, gate } = access(p, s);
-  if (fallback) return scroll({ kind: 'blocks' });
+  if (fallback) return { ...scroll(), [template]: ShelfContents };
   const history = p.route === 'history';
   const draft = !!p.params?.pick;
   const organize = s.library?.organize === true;
@@ -67,5 +93,5 @@ export function shelf(p: PageInput, s: Snapshot, body: List, width: number) {
     { ...props, widget: body, motion: organize ? undefined : key },
     { kind: 'gap', height: 20 },
   );
-  return scroll(...rows);
+  return { ...scroll(...rows), [template]: ShelfContents };
 }

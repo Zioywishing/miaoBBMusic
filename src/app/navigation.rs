@@ -89,11 +89,7 @@ impl Modal {
     }
 }
 pub(super) enum Event {
-    Social(
-        Value,
-        tokio::sync::oneshot::Sender<crate::model::Result<Value>>,
-    ),
-    Library(library::Decision),
+    Decision(crate::bindings::Decision),
     Downloads(crate::download_batch::Decision),
     Loaded(u64, crate::model::Result<Page>, bool),
     Detail(u64, Box<catalog::DetailEvent>),
@@ -122,22 +118,17 @@ pub(super) fn download_controller(send: &UiSender) -> crate::download_batch::Con
     crate::download_batch::Controller::new(move |decision| tx.send(Event::Downloads(decision)))
 }
 
-fn library_controller(send: &UiSender) -> library::Controller {
+fn request_controller(send: &UiSender) -> crate::bindings::Controller {
     let tx = send.clone();
-    library::Controller::new(move |decision| tx.send(Event::Library(decision)))
+    crate::bindings::Controller::new(move |decision| tx.send(Event::Decision(decision)))
 }
 
-impl catalog::SocialOwner for UiSender {
-    async fn decide<T: serde::de::DeserializeOwned + Send>(
+impl catalog::CatalogOwner for UiSender {
+    async fn ask<T: Send + 'static>(
         &self,
-        input: Value,
+        f: impl FnOnce(&crate::bindings::Program) -> crate::model::Result<T> + Send + 'static,
     ) -> crate::model::Result<T> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if !self.send(Event::Social(input, tx)) {
-            return Err("页面已退出".into());
-        }
-        let result = rx.await.map_err(|_| "社交请求已取消")??;
-        serde_json::from_value(result).map_err(|_| "社交页面数据无效，请重试".into())
+        request_controller(self).owner(f).await
     }
 }
 
@@ -149,7 +140,7 @@ async fn fetch(
 ) -> crate::model::Result<Page> {
     let (library, plan) = plan;
     if library {
-        library::load(host, route, &library_controller(send)).await
+        library::load(host, route, &request_controller(send)).await
     } else {
         catalog::load(host, route, plan, send).await
     }
@@ -200,11 +191,8 @@ fn append_page(page: &mut Page, mut more: Page) {
             }
         }
     }
-    let pager = |block: &Block| matches!(block,Block::Buttons(v) if v.iter().any(|b|b.label=="下一页"||b.label=="上一页"));
-    page.blocks.retain(|b| !pager(b));
     for b in more.blocks {
-        if pager(&b)
-            || matches!(&b, Block::Row { .. })
+        if matches!(&b, Block::Row { .. })
             || matches!(&b,Block::Buttons(v) if v.iter().any(|b|matches!(b.action,Action::Run("dynamic.like",_))))
             || !merged && matches!(b, Block::Grid(_) | Block::Text(_) | Block::Hero(_))
         {
@@ -221,7 +209,7 @@ impl App {
         use router::{Inbox, Source};
         let request = self.load_request(reuse_shared);
         self.cancel_requests();
-        let (route, options) = match request {
+        let (route, options, resources) = match request {
             Ok(request) => request,
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -264,7 +252,8 @@ impl App {
         let detail = matches!(options.source, Source::Detail);
         let plan = (
             matches!(options.source, Source::Library),
-            catalog::plan(&program, &route, &self.settings),
+            catalog::plan(&program, &route, &self.settings, resources)
+                .and_then(|p| p.submit(&self.settings_io)),
         );
         self.request = Some(
             self.runtime
@@ -303,7 +292,11 @@ impl App {
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
         let program = self.scene.script.program();
         let plan = match program.navigation::<bool>(&json!({"op":"source","name":route.name})) {
-            Ok(library) => (library, catalog::plan(&program, &route, &self.settings)),
+            Ok(library) => (
+                library,
+                catalog::plan(&program, &route, &self.settings, Default::default())
+                    .and_then(|p| p.submit(&self.settings_io)),
+            ),
             Err(e) => (false, Err(e.to_string())),
         };
         self.request = Some(
@@ -424,18 +417,7 @@ impl App {
     pub(super) fn receive(&mut self, engine: &mut UiEngine, event: Event) {
         match event {
             Event::Downloads(decision) => decision.resolve(&self.scene.script.program()),
-            Event::Library(decision) => decision.resolve(&self.scene.script.program()),
-            Event::Social(input, response) => {
-                if !response.is_closed() {
-                    let result = self
-                        .scene
-                        .script
-                        .program()
-                        .social(&input)
-                        .map_err(|_| "社交页面加载失败，请重试".to_owned());
-                    let _ = response.send(result);
-                }
-            }
+            Event::Decision(decision) => decision.resolve(&self.scene.script.program()),
             Event::Detail(id, event) if id == self.generation => match *event {
                 catalog::DetailEvent::Fetched(result) => {
                     let page = result.and_then(|data| data.present(&self.scene.script.program()));
@@ -1090,12 +1072,8 @@ impl App {
         }
         self.return_page = None;
         let mut new = Screen::new(route);
-        if new.route.name == "space"
-            && self.screen.route.name == "space"
-            && self.reuse_profile(&new.route)
-        {
-            let profile = self.screen.page.extra["profile"].clone();
-            Rc::make_mut(&mut new.page).extra["profile"] = profile;
+        if matches!(new.route.name, "space" | "collection") {
+            self.inherit_profile(&mut new);
         }
         if let Some(saved) = choice.id.and_then(|id| self.retained_pages.get(&id)) {
             new.page = saved.page.clone();
@@ -1621,7 +1599,7 @@ impl App {
                     None => Err("缺少直播弹幕请求".into()),
                 },
                 Service::Library => {
-                    library::run(&host, key, payload, &library_controller(&send)).await
+                    library::run(&host, key, payload, &request_controller(&send)).await
                 }
                 Service::Catalog => catalog::run(&host, key, payload).await,
             };

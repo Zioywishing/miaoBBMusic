@@ -1,3 +1,4 @@
+import { logoutPrompt } from '../../features/account/logout';
 import { resolvePreferences as preferences } from '../../stores/settings/resolve';
 import type { Fields } from '../../utils/scalars';
 import { numberKey } from '../../router/routes';
@@ -89,6 +90,7 @@ export function controlRows(
           value: cache,
           retry: cache === null && !loading ? '重新读取' : null,
           label: '清理缓存',
+          prompt: '清理临时媒体缓存？已下载的离线文件将保留。',
         },
       };
     if (!Object.prototype.hasOwnProperty.call(controls, key))
@@ -176,6 +178,7 @@ export function hub(e: Hub) {
     tip: signed ? 'UID ' + e.uid : '登录后同步账号数据',
     account: 'login',
     logout: '退出',
+    prompt: logoutPrompt,
     groups: [
       [link('appearance', theme), link('content'), link('shortcuts')],
       [
@@ -204,6 +207,7 @@ type Diagnostic = {
   plugins: { name: string; version: string; enabled: boolean }[];
   counts: string[];
   cache: string;
+  archive?: { arch: string; plugins: number; cache: string };
 };
 function diagnostics(e: Diagnostic) {
   const app = e.app.trim();
@@ -235,6 +239,17 @@ function diagnostics(e: Diagnostic) {
     check: '检查更新',
     busy: '检查中…',
     copy: '复制诊断摘要',
+    summary: e.archive
+      ? [
+          e.app + ' v' + e.version + ' · ' + e.platform + ' · ' + e.archive.arch,
+          '已安装插件 ' + e.archive.plugins + ' 个',
+          ['收藏夹', '视频', '历史', '书签', '本地字幕']
+            .map((label, i) => label + ' ' + e.counts[i === 4 ? 5 : i])
+            .join(' · ') +
+            ' · 缓存 ' +
+            e.archive.cache,
+        ].join('\n')
+      : null,
     note: '仅包含版本与本地统计，不含账号、Cookie 或私密路径',
     rows: [
       ['应用版本', version],

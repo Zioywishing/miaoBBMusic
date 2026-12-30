@@ -2,7 +2,7 @@ import { signal, computed, batch } from '@lim/signals-runtime';
 import { mode, type Fields, type Mode } from '../../types/preferences';
 
 export type Origin =
-  | { kind: 'queue' | 'tracks' }
+  | { kind: 'queue' | 'tracks' | 'feed' }
   | { kind: 'page'; generation: number; ticket: number };
 type Intent = { id: number; origin: Origin; patch: Fields };
 export type QueuePrefs = {
@@ -83,7 +83,11 @@ export class Settings {
     return this.writes();
   }
   private readonly projected = computed(() =>
-    this.pending.reduce<Fields>((v, r) => apply(v, r.patch), { ...this.confirmed }),
+    // The requested category is already in the address. Only offer a saved
+    // category as a future home default after its transaction succeeds.
+    this.pending.reduce<Fields>((v, r) => (r.origin.kind === 'feed' ? v : apply(v, r.patch)), {
+      ...this.confirmed,
+    }),
   );
   readonly theme = computed(() => {
     const value = this.projected();
