@@ -346,10 +346,25 @@ impl Shortcuts {
                 && app.w >= 960.
                 && !crate::projections::drawer::is_live_selector(status.live, sec)
         });
+        let queue_row = if app.active_drawer.as_deref() == Some("queue") {
+            let reading = app.queue.reading();
+            if reading.items.is_empty() {
+                None
+            } else {
+                let candidate = app
+                    .selected_queue_row
+                    .or(reading.selected)
+                    .unwrap_or(0)
+                    .min(reading.items.len().saturating_sub(1));
+                Some(candidate)
+            }
+        } else {
+            None
+        };
         let event = json!({
             "op":"press","binding":binding,"repeat":repeat,"palette":is_palette,
-            "menuCount":menu_count,"focus":app.focus.map(|_| 0usize),"queueRow":Value::Null,"overlay":overlay,
-            "split":split_drawer,
+            "menuCount":menu_count,"focus":app.focus.map(|_| 0usize),"queueRow":queue_row,"overlay":overlay,
+            "split":split_drawer,"locked":app.media.locked,
             "held":self.right_held,"boosting":self.restore_speed.is_some(),"canBack":app.can_back(),
             "canNext":app.queue.can_next(),"canPrev":app.queue.can_prev(),
             "showDanmaku":app.settings["showDanmaku"]==true,"showSubtitles":app.settings["showSubtitles"]==true,
@@ -399,16 +414,61 @@ impl Shortcuts {
             Effect::ClosePalette => {
                 return app.dismiss_ts_overlay(engine, false);
             }
-            Effect::Execute(_) | Effect::Focus(_) | Effect::Move { .. } => {
+            Effect::Execute(_) => {
                 return false;
             }
+            Effect::Focus(row) => {
+                if app.active_drawer.as_deref() == Some("queue") {
+                    let count = app.queue.reading().items.len();
+                    if row < count {
+                        app.selected_queue_row = Some(row);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            Effect::Move { to, .. } => {
+                if app.active_drawer.as_deref() != Some("queue") {
+                    return false;
+                }
+                let to_idx = to as usize;
+                let action = {
+                    let reading = app.queue.reading();
+                    let Some(from) = queue_row else {
+                        return false;
+                    };
+                    if from >= reading.items.len()
+                        || to_idx >= reading.items.len()
+                        || from == to_idx
+                    {
+                        return false;
+                    }
+                    let row = &reading.items[from];
+                    Action::Run(
+                        "queue.move",
+                        json!({
+                            "index": from,
+                            "to": to_idx,
+                            "videoId": row.video_id,
+                            "partId": row.part_id,
+                        }),
+                    )
+                };
+                app.selected_queue_row = Some(to_idx);
+                app.dispatch(engine, action);
+            }
             Effect::Scroll {
+                lane,
                 pixels,
                 pages,
                 edge,
-                ..
             } => {
-                if let Some(sid) = app.primary_ts_scroll_id(engine) {
+                let target_sid = if lane == "drawer" {
+                    app.scene.script.drawer_scroll_id()
+                } else {
+                    app.primary_ts_scroll_id(engine)
+                };
+                if let Some(sid) = target_sid {
                     let changed = {
                         let mut store = app.scene.script.scroll_store().borrow_mut();
                         if let Some(binding) = store.get(sid) {

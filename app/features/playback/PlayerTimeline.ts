@@ -152,9 +152,13 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
 
   const unbindTimeline = (): void => {
     if (timelineBindingId === null) return;
-    const id = timelineBindingId;
+    const surface = hostStageSurface();
+    if (surface === null) {
+      timelineBindingId = null;
+      return;
+    }
+    surface.unbindTimeline(timelineBindingId);
     timelineBindingId = null;
-    hostStageSurface()?.unbindTimeline(id);
   };
 
   scope.onCleanup(unbindTimeline);

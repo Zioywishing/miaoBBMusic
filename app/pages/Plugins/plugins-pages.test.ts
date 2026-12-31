@@ -2491,6 +2491,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         value: 0.25,
         mount: 'm-1',
         paramIndex: 0,
+        revision: 1,
       },
       {
         kind: 'extensionAction',
@@ -2500,6 +2501,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         value: 0.75,
         mount: 'm-1',
         paramIndex: 0,
+        revision: 1,
       },
       {
         kind: 'extensionAction',
@@ -2509,6 +2511,8 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         value: 1,
         mount: 'm-1',
         paramIndex: 0,
+        revision: 1,
+        dragContinue: true,
       },
       {
         kind: 'extensionAction',
@@ -2518,6 +2522,8 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         value: 0,
         mount: 'm-1',
         paramIndex: 0,
+        revision: 1,
+        dragContinue: true,
       },
     ]);
     intents.length = 0;
@@ -2943,7 +2949,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     harness.interactions.dispatchDrag(sliderNode, 100, 16, DragPhase.Move);
 
     expect(forwardedHits).toEqual([[0, 'mount-42', 7]]);
-    expect(forwardedSliders).toEqual([[1, 0.5, 'mount-42', 3]]);
+    expect(forwardedSliders).toEqual([[1, 0.5, 'mount-42', 3, 7, false]]);
 
     activeApp.unmount();
     activeApp = null;

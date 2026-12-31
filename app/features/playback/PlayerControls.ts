@@ -769,13 +769,27 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                     ),
                 }),
                 Show({
-                  when: () => props.stage().sleepLabel.length > 0,
+                  when: () => {
+                    const st = props.stage();
+                    return (
+                      (st.sleepRemainingMinutes != null && st.sleepRemainingMinutes > 0) ||
+                      (st.sleepLabel?.trim().length ?? 0) > 0 ||
+                      st.sleepEndOfTrack
+                    );
+                  },
                   children: (ss) =>
                     chip(
                       ss,
                       () => {
                         const st = props.stage();
-                        return props.width() <= 480 && st.sleepEndOfTrack ? '终' : st.sleepLabel;
+                        if (props.width() <= 480 && st.sleepEndOfTrack) return '终';
+                        if (st.sleepRemainingMinutes != null && st.sleepRemainingMinutes > 0) {
+                          return `${Math.ceil(st.sleepRemainingMinutes)}m`;
+                        }
+                        if (st.sleepLabel !== undefined && st.sleepLabel.trim().length > 0) {
+                          return st.sleepLabel;
+                        }
+                        return st.sleepEndOfTrack ? '播完本集' : '';
                       },
                       (a) => props.onOpenDrawer('sleep', a),
                       { icon: 'clock', a11yLabel: fixed('定时关闭') },

@@ -67,6 +67,7 @@ export interface EpisodesTabProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
 const NEVER_DISABLED: Accessor<boolean> = () => false;
@@ -374,7 +375,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
   const isPgc = computed(() => proj()?.detail?.isPgc === true);
 
   const segmentItems = computed<readonly TabItem<EpisodeListTabId>[]>(() =>
-    (episodesState()?.availableLists ?? []).map((id) => ({
+    props.store.availableEpisodeLists().map((id) => ({
       id,
       label: id === 'season' ? (isPgc() ? '选集' : '合集') : LIST_LABELS[id],
     })),
@@ -403,7 +404,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
     const eps = episodesState();
     if (eps === null) return 56;
     let h = HIT_TARGET_MIN + SPACING.sm + 8;
-    if (eps.availableLists.length > 1) h += HIT_TARGET_MIN + SPACING.sm;
+    if (props.store.availableEpisodeLists().length > 1) h += HIT_TARGET_MIN + SPACING.sm;
     if (activeList() === 'season' && eps.seasons.length > 1) h += HIT_TARGET_MIN + SPACING.xs;
     return h;
   });
@@ -624,6 +625,11 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           gap: 4,
           viewportHeight: listViewportHeight,
           padding: listPadding,
+          initialOffset: props.store.getTabScrollOffset('queue:parts'),
+          onScrollOffsetChange: (y) => {
+            props.store.setTabScrollOffset('queue:parts', y);
+            props.onScrollOffsetChange?.(y);
+          },
           renderItem: (rowScope, itemAcc) =>
             SimpleTrackRow(rowScope, {
               height: 48,
@@ -662,6 +668,11 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               gap: 4,
               viewportHeight: listViewportHeight,
               padding: listPadding,
+              initialOffset: props.store.getTabScrollOffset('queue:season'),
+              onScrollOffsetChange: (y) => {
+                props.store.setTabScrollOffset('queue:season', y);
+                props.onScrollOffsetChange?.(y);
+              },
               renderItem: (rowScope, itemAcc, idxAcc) =>
                 SimpleTrackRow(rowScope, {
                   height: 52,
@@ -693,6 +704,11 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           gap: 4,
           viewportHeight: listViewportHeight,
           padding: listPadding,
+          initialOffset: props.store.getTabScrollOffset('queue:chapters'),
+          onScrollOffsetChange: (y) => {
+            props.store.setTabScrollOffset('queue:chapters', y);
+            props.onScrollOffsetChange?.(y);
+          },
           renderItem: (rowScope, itemAcc) =>
             SimpleTrackRow(rowScope, {
               height: 48,
@@ -734,6 +750,11 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               gap: 4,
               viewportHeight: listViewportHeight,
               padding: listPadding,
+              initialOffset: props.store.getTabScrollOffset('queue:queue'),
+              onScrollOffsetChange: (y) => {
+                props.store.setTabScrollOffset('queue:queue', y);
+                props.onScrollOffsetChange?.(y);
+              },
               renderItem: (rowScope, itemAcc) =>
                 QueueRow(rowScope, {
                   item: itemAcc,

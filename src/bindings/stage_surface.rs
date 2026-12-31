@@ -159,8 +159,6 @@ impl StageAspect {
 
 #[derive(Clone, Debug, PartialEq)]
 struct DanmakuSignature {
-    base_w: u32,
-    base_h: u32,
     danmaku_size: u32,
     danmaku: Vec<(String, u32, u32, u32)>,
     overlays: Vec<JsonValue>,
@@ -170,7 +168,6 @@ struct DanmakuSignature {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SubtitleSignature {
-    base_w: u32,
     cue: String,
 }
 
@@ -189,11 +186,14 @@ struct StageBinding {
     subtitle_matrix_slot: Slot<sk::Matrix>,
     bars_alpha_slot: Slot<f32>,
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
+    brightness_state: Rc<RefCell<f32>>,
     color_rev: f32,
     danmaku_draw: CachedPictureDraw,
     subtitle_draw: CachedPictureDraw,
     danmaku_sig: Option<DanmakuSignature>,
+    danmaku_canvas: [f32; 2],
     subtitle_sig: Option<SubtitleSignature>,
+    subtitle_base_w: f32,
     subtitle_text_h: f32,
     resting_rect: [f32; 4],
     resting_radius: f32,
@@ -339,6 +339,7 @@ struct TimelineBinding {
 pub(crate) struct StageSyncInput<'a> {
     pub fonts: &'a FontCollection,
     pub settings: &'a JsonValue,
+    pub stage_active: bool,
     pub video_ready: bool,
     pub live: bool,
     pub paused: bool,
@@ -349,6 +350,7 @@ pub(crate) struct StageSyncInput<'a> {
     pub poster: Option<&'a sk::Image>,
     pub aspect: &'a str,
     pub mirror: bool,
+    pub brightness: f32,
     pub color_matrix: Option<[f32; 20]>,
     pub flight_rect: Option<[f32; 4]>,
     pub flight_radius: Option<f32>,
@@ -367,6 +369,8 @@ pub(crate) struct StageSurfaceStore {
     next_id: u32,
     picture_records: usize,
     scrub_override_ms: Option<u64>,
+    cached_danmaku: Option<(DanmakuSignature, [f32; 2], Option<sk::Picture>)>,
+    cached_subtitle: Option<(SubtitleSignature, f32, f32, Option<sk::Picture>)>,
 }
 
 impl StageSurfaceStore {
@@ -408,6 +412,12 @@ impl StageSurfaceStore {
         self.stages.clear();
         self.timelines.clear();
         self.scrub_override_ms = None;
+        self.clear_media_caches();
+    }
+
+    pub(crate) fn clear_media_caches(&mut self) {
+        self.cached_danmaku = None;
+        self.cached_subtitle = None;
     }
 
     pub(crate) fn set_scrub_override(&mut self, ms: Option<u64>) {
@@ -494,17 +504,38 @@ impl StageSurfaceStore {
                 dirty = true;
             }
 
-            // 1) Color matrix update (only bumps reactive paint slot when changed).
+            let effective_active = input.stage_active && binding.active;
+            let effective_brightness = if effective_active && input.brightness.is_finite() {
+                input.brightness.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            // 1) Color matrix & brightness dim overlay update (bumps reactive paint slot only when changed).
             let color_changed = {
                 let mut cur = binding.color_matrix_state.borrow_mut();
-                if *cur != input.color_matrix {
-                    *cur = input.color_matrix;
+                let next_cm = if effective_active {
+                    input.color_matrix
+                } else {
+                    None
+                };
+                if *cur != next_cm {
+                    *cur = next_cm;
                     true
                 } else {
                     false
                 }
             };
-            if color_changed {
+            let brightness_changed = {
+                let mut cur = binding.brightness_state.borrow_mut();
+                if (*cur - effective_brightness).abs() > 1e-4 {
+                    *cur = effective_brightness;
+                    true
+                } else {
+                    false
+                }
+            };
+            if color_changed || brightness_changed {
                 binding.color_rev += 1.0;
                 engine.set_slot(binding.color_rev_slot, binding.color_rev)?;
                 dirty = true;
@@ -512,7 +543,7 @@ impl StageSurfaceStore {
 
             // 2) Video / Poster frame slot (ZERO PictureRecorder!).
             let effective_audio_only = input.audio_only || binding.audio_only;
-            let active_image = if effective_audio_only {
+            let active_image = if !effective_active || effective_audio_only {
                 None
             } else if input.video_ready && input.frame.is_some() {
                 input.frame
@@ -560,149 +591,186 @@ impl StageSurfaceStore {
             }
 
             // 3) Decoupled danmaku / live-chat / controller overlays layer.
-            // Base canvas dimensions stay pinned to resting_rect during flight so paused
-            // fullscreen transitions re-use the cached sk::Picture via transform slot ONLY (0 re-record!).
+            // Store-level cache preserves vector sk::Picture across fullscreen Show remounts
+            // so fullscreen enter / flight / settle / exit incur strictly +0 PictureRecorder!
             let base_w = binding.resting_rect[2].max(1.0);
             let base_h = binding.resting_rect[3].max(1.0);
-            let scale_x = sw / base_w;
-            let scale_y = sh / base_h;
-            let overlay_matrix = sk::Matrix::new_all(scale_x, 0.0, sx, 0.0, scale_y, sy, 0.0, 0.0, 1.0);
-            if binding.last_danmaku_matrix != overlay_matrix {
-                binding.last_danmaku_matrix = overlay_matrix;
-                engine.set_slot(binding.danmaku_matrix_slot, overlay_matrix)?;
-                dirty = true;
-            }
 
             if engine.contains_node(binding.danmaku_node) {
-                let live_moving = input.live
-                    && !input.paused
-                    && input.show_live_danmaku
-                    && input.live_chat.is_enabled();
-                let danmaku_rows = if input.live {
-                    Vec::new()
-                } else {
-                    input.tracks.danmaku(input.position_ms)
-                };
-                let has_danmaku_content = !danmaku_rows.is_empty()
-                    || !input.controller_overlays.is_empty()
-                    || (input.live && input.show_live_danmaku && input.live_chat.is_enabled());
-                let sig = (!live_moving).then(|| DanmakuSignature {
-                    base_w: base_w.to_bits(),
-                    base_h: base_h.to_bits(),
-                    danmaku_size: input.tracks.danmaku_font_size().to_bits(),
-                    danmaku: danmaku_rows
-                        .iter()
-                        .map(|(text, x, y, argb)| (text.clone(), x.to_bits(), y.to_bits(), *argb))
-                        .collect(),
-                    overlays: input.controller_overlays.clone(),
-                    live_paused_overlay: input.live
-                        && input.show_live_danmaku
-                        && input.live_chat.is_enabled(),
-                    reduced: input.reduced,
-                });
-                let need_record = match (&sig, &binding.danmaku_sig) {
-                    (Some(next), Some(prev)) if next == prev => false,
-                    _ => true,
-                };
-                if need_record {
-                    if !has_danmaku_content {
+                if !effective_active {
+                    if binding.danmaku_sig.is_some() {
                         binding.danmaku_draw.set(None);
+                        binding.danmaku_sig = None;
+                        engine.invalidate_node_visual(binding.danmaku_node, false)?;
+                        dirty = true;
+                    }
+                } else {
+                    let live_moving = input.live
+                        && !input.paused
+                        && input.show_live_danmaku
+                        && input.live_chat.is_enabled();
+                    let danmaku_rows = if input.live {
+                        Vec::new()
                     } else {
-                        let mut recorder = sk::PictureRecorder::new();
-                        let c = recorder.begin_recording(Rect::from_wh(base_w, base_h), false);
-                        if input.live && input.show_live_danmaku {
-                            input.live_chat.paint(
-                                c,
-                                input.fonts,
-                                base_w,
-                                base_h,
-                                input.settings,
-                                input.paused,
-                                input.reduced,
-                            );
-                        }
-                        for (text, x, y, argb) in &danmaku_rows {
-                            let mut para = stage_paragraph(
-                                input.fonts,
-                                text,
-                                input.tracks.danmaku_font_size(),
-                                true,
-                                Color::from(*argb),
-                                1,
-                                false,
-                            );
-                            para.layout(16384.0);
-                            let at = (
-                                *x * base_w - para.longest_line() * 0.5,
-                                *y * base_h - para.height() * 0.5,
-                            );
-                            para.paint(c, at);
-                        }
-                        for overlay in &input.controller_overlays {
-                            let text = overlay["text"].as_str().unwrap_or_default();
-                            if text.is_empty() {
-                                continue;
+                        input.tracks.danmaku(input.position_ms)
+                    };
+                    let has_danmaku_content = !danmaku_rows.is_empty()
+                        || !input.controller_overlays.is_empty()
+                        || (input.live && input.show_live_danmaku && input.live_chat.is_enabled());
+                    let sig = (!live_moving).then(|| DanmakuSignature {
+                        danmaku_size: input.tracks.danmaku_font_size().to_bits(),
+                        danmaku: danmaku_rows
+                            .iter()
+                            .map(|(text, x, y, argb)| (text.clone(), x.to_bits(), y.to_bits(), *argb))
+                            .collect(),
+                        overlays: input.controller_overlays.clone(),
+                        live_paused_overlay: input.live
+                            && input.show_live_danmaku
+                            && input.live_chat.is_enabled(),
+                        reduced: input.reduced,
+                    });
+                    let need_update = match (&sig, &binding.danmaku_sig) {
+                        (Some(next), Some(prev)) if next == prev => false,
+                        _ => true,
+                    };
+                    if need_update {
+                        if !has_danmaku_content {
+                            binding.danmaku_draw.set(None);
+                            binding.danmaku_canvas = [base_w, base_h];
+                            if let Some(s) = sig.clone() {
+                                self.cached_danmaku = Some((s, [base_w, base_h], None));
                             }
-                            let color = overlay["color"].as_u64().unwrap_or(0xffffffff) as u32;
-                            let at = |key: &str, default: f32| {
-                                overlay[key]
-                                    .as_f64()
-                                    .map(|f| f as f32)
-                                    .unwrap_or(default)
-                                    .clamp(0.0, 1.0)
-                            };
-                            let width = (base_w * 0.92).ceil();
-                            let mut para = stage_paragraph(
-                                input.fonts,
-                                text,
-                                (base_w / 45.0).clamp(14.0, 24.0),
-                                true,
-                                Color::from(color),
-                                3,
-                                true,
-                            );
-                            para.layout(width);
-                            let height = para.height();
-                            let size = (para.longest_line() + 14.0).min(base_w);
-                            let ox = (at("x", 0.5) * base_w)
-                                .clamp(size * 0.5, (base_w - size * 0.5).max(size * 0.5));
-                            let oy = (at("y", 0.72) * base_h - height * 0.5)
-                                .clamp(0.0, (base_h - height).max(0.0));
-                            if overlay["kind"] != "danmaku" {
-                                c.draw_round_rect(
-                                    Rect::from_xywh(ox - size * 0.5, oy - 2.0, size, height + 4.0),
-                                    4.0,
-                                    4.0,
-                                    &fill_paint(Color::from(0x99000000)),
+                        } else if let Some(s) = &sig
+                            && let Some((cached_sig, cached_dim, cached_pic)) = &self.cached_danmaku
+                            && cached_sig == s
+                        {
+                            binding.danmaku_draw.set(cached_pic.clone());
+                            binding.danmaku_canvas = *cached_dim;
+                        } else {
+                            let mut recorder = sk::PictureRecorder::new();
+                            let c = recorder.begin_recording(Rect::from_wh(base_w, base_h), false);
+                            if input.live && input.show_live_danmaku {
+                                input.live_chat.paint(
+                                    c,
+                                    input.fonts,
+                                    base_w,
+                                    base_h,
+                                    input.settings,
+                                    input.paused,
+                                    input.reduced,
                                 );
                             }
-                            para.paint(c, (ox - width * 0.5, oy));
+                            for (text, x, y, argb) in &danmaku_rows {
+                                let mut para = stage_paragraph(
+                                    input.fonts,
+                                    text,
+                                    input.tracks.danmaku_font_size(),
+                                    true,
+                                    Color::from(*argb),
+                                    1,
+                                    false,
+                                );
+                                para.layout(16384.0);
+                                let at = (
+                                    *x * base_w - para.longest_line() * 0.5,
+                                    *y * base_h - para.height() * 0.5,
+                                );
+                                para.paint(c, at);
+                            }
+                            for overlay in &input.controller_overlays {
+                                let text = overlay["text"].as_str().unwrap_or_default();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let color = overlay["color"].as_u64().unwrap_or(0xffffffff) as u32;
+                                let at = |key: &str, default: f32| {
+                                    overlay[key]
+                                        .as_f64()
+                                        .map(|f| f as f32)
+                                        .unwrap_or(default)
+                                        .clamp(0.0, 1.0)
+                                };
+                                let width = (base_w * 0.92).ceil();
+                                let mut para = stage_paragraph(
+                                    input.fonts,
+                                    text,
+                                    (base_w / 45.0).clamp(14.0, 24.0),
+                                    true,
+                                    Color::from(color),
+                                    3,
+                                    true,
+                                );
+                                para.layout(width);
+                                let height = para.height();
+                                let size = (para.longest_line() + 14.0).min(base_w);
+                                let ox = (at("x", 0.5) * base_w)
+                                    .clamp(size * 0.5, (base_w - size * 0.5).max(size * 0.5));
+                                let oy = (at("y", 0.72) * base_h - height * 0.5)
+                                    .clamp(0.0, (base_h - height).max(0.0));
+                                if overlay["kind"] != "danmaku" {
+                                    c.draw_round_rect(
+                                        Rect::from_xywh(ox - size * 0.5, oy - 2.0, size, height + 4.0),
+                                        4.0,
+                                        4.0,
+                                        &fill_paint(Color::from(0x99000000)),
+                                    );
+                                }
+                                para.paint(c, (ox - width * 0.5, oy));
+                            }
+                            let pic = recorder.finish_recording_as_picture(None);
+                            binding.danmaku_draw.set(pic.clone());
+                            binding.danmaku_canvas = [base_w, base_h];
+                            self.picture_records += 1;
+                            if let Some(s) = sig.clone() {
+                                self.cached_danmaku = Some((s, [base_w, base_h], pic));
+                            }
                         }
-                        binding.danmaku_draw.set(recorder.finish_recording_as_picture(None));
-                        self.picture_records += 1;
+                        binding.danmaku_sig = sig;
+                        engine.invalidate_node_visual(binding.danmaku_node, false)?;
+                        dirty = true;
                     }
-                    binding.danmaku_sig = sig;
-                    engine.invalidate_node_visual(binding.danmaku_node, false)?;
+                }
+                let [rec_w, rec_h] = [
+                    binding.danmaku_canvas[0].max(1.0),
+                    binding.danmaku_canvas[1].max(1.0),
+                ];
+                let overlay_matrix =
+                    sk::Matrix::new_all(sw / rec_w, 0.0, sx, 0.0, sh / rec_h, sy, 0.0, 0.0, 1.0);
+                if binding.last_danmaku_matrix != overlay_matrix {
+                    binding.last_danmaku_matrix = overlay_matrix;
+                    engine.set_slot(binding.danmaku_matrix_slot, overlay_matrix)?;
                     dirty = true;
                 }
             }
 
-            // 4) Decoupled subtitle cue layer: picture depends ONLY on (cue, base_w);
-            // vertical lift with bars_alpha and fullscreen translation move strictly via Matrix slot!
+            // 4) Decoupled subtitle cue layer: store-level vector SkPicture cache survives
+            // fullscreen Show remounts with +0 PictureRecorder; scale/position via Matrix slot!
             if engine.contains_node(binding.subtitle_node) {
+                let effective_cue = if effective_active {
+                    subtitle_cue.clone()
+                } else {
+                    String::new()
+                };
                 let next_sub_sig = SubtitleSignature {
-                    base_w: base_w.to_bits(),
-                    cue: subtitle_cue.clone(),
+                    cue: effective_cue.clone(),
                 };
                 if binding.subtitle_sig.as_ref() != Some(&next_sub_sig) {
-                    if subtitle_cue.is_empty() {
+                    if effective_cue.is_empty() {
                         binding.subtitle_draw.set(None);
+                        binding.subtitle_base_w = base_w;
                         binding.subtitle_text_h = 0.0;
+                    } else if let Some((cached_sig, cached_w, cached_h, cached_pic)) =
+                        &self.cached_subtitle
+                        && cached_sig == &next_sub_sig
+                    {
+                        binding.subtitle_draw.set(cached_pic.clone());
+                        binding.subtitle_base_w = *cached_w;
+                        binding.subtitle_text_h = *cached_h;
                     } else {
                         let width = base_w * 0.91;
                         let mut para = stage_paragraph(
                             input.fonts,
-                            &subtitle_cue,
+                            &effective_cue,
                             (base_w / 43.0).clamp(15.0, 26.0),
                             true,
                             Color::WHITE,
@@ -724,9 +792,12 @@ impl StageSurfaceStore {
                             &fill_paint(Color::from(0xa8000000)),
                         );
                         para.paint(c, ((base_w - width) * 0.5, 0.0));
-                        binding.subtitle_draw.set(recorder.finish_recording_as_picture(None));
+                        let pic = recorder.finish_recording_as_picture(None);
+                        binding.subtitle_draw.set(pic.clone());
+                        binding.subtitle_base_w = base_w;
                         binding.subtitle_text_h = text_h;
                         self.picture_records += 1;
+                        self.cached_subtitle = Some((next_sub_sig.clone(), base_w, text_h, pic));
                     }
                     binding.subtitle_sig = Some(next_sub_sig);
                     engine.invalidate_node_visual(binding.subtitle_node, false)?;
@@ -738,12 +809,18 @@ impl StageSurfaceStore {
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
+                let rec_sub_w = binding.subtitle_base_w.max(1.0);
+                let sub_scale = (sw / rec_sub_w).clamp(0.65, 1.6);
+                let scaled_w = rec_sub_w * sub_scale;
+                let scaled_h = binding.subtitle_text_h * sub_scale;
                 let low = sh * 0.06;
                 let high = (sh * 0.22).clamp(42.0, 90.0);
                 let lift = low + (high - low) * bars_alpha;
-                let sub_y = sy + (sh - binding.subtitle_text_h - lift).max(0.0);
-                let sub_x = sx + (sw - base_w) * 0.5;
-                let sub_matrix = sk::Matrix::translate((sub_x, sub_y));
+                let sub_y = sy + (sh - scaled_h - lift).max(0.0);
+                let sub_x = sx + (sw - scaled_w) * 0.5;
+                let sub_matrix = sk::Matrix::new_all(
+                    sub_scale, 0.0, sub_x, 0.0, sub_scale, sub_y, 0.0, 0.0, 1.0,
+                );
                 if binding.last_subtitle_matrix != sub_matrix {
                     binding.last_subtitle_matrix = sub_matrix;
                     engine.set_slot(binding.subtitle_matrix_slot, sub_matrix)?;
@@ -1027,6 +1104,7 @@ fn configure_stage_nodes(
     danmaku_matrix_slot: Slot<sk::Matrix>,
     subtitle_matrix_slot: Slot<sk::Matrix>,
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
+    brightness_state: Rc<RefCell<f32>>,
     danmaku_draw: CachedPictureDraw,
     subtitle_draw: CachedPictureDraw,
 ) -> std::result::Result<(), lim_ui_core::EngineError> {
@@ -1049,6 +1127,16 @@ fn configure_stage_nodes(
             underlay: vec![DrawOp::Shape {
                 geometry: None,
                 paint: Reactive::Static(fill_paint(Color::BLACK)),
+                bounds: BoundsPolicy::Auto,
+            }],
+            overlay: vec![DrawOp::Shape {
+                geometry: None,
+                paint: Reactive::dynamic([color_rev_slot.into()], move |ctx| {
+                    let _ = ctx.read(color_rev_slot)?;
+                    let b = (*brightness_state.borrow()).clamp(0.0, 1.0);
+                    let dim_a = (((1.0 - b) * 0.78).clamp(0.0, 0.78) * 255.0).round() as u8;
+                    Ok(fill_paint(Color::from_argb(dim_a, 0, 0, 0)))
+                }),
                 bounds: BoundsPolicy::Auto,
             }],
             ..VisualSpec::default()
@@ -1205,6 +1293,7 @@ pub(crate) fn install<'js>(
 
                     let spec = parse_stage_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let color_matrix_state = Rc::new(RefCell::new(None));
+                    let brightness_state = Rc::new(RefCell::new(1.0f32));
                     let danmaku_draw = CachedPictureDraw::default();
                     let subtitle_draw = CachedPictureDraw::default();
 
@@ -1228,6 +1317,7 @@ pub(crate) fn install<'js>(
                                 danmaku_matrix_slot,
                                 subtitle_matrix_slot,
                                 Rc::clone(&color_matrix_state),
+                                Rc::clone(&brightness_state),
                                 danmaku_draw.clone(),
                                 subtitle_draw.clone(),
                             )
@@ -1254,11 +1344,14 @@ pub(crate) fn install<'js>(
                             subtitle_matrix_slot,
                             bars_alpha_slot,
                             color_matrix_state,
+                            brightness_state,
                             color_rev: 0.0,
                             danmaku_draw,
                             subtitle_draw,
                             danmaku_sig: None,
+                            danmaku_canvas: [spec.rect[2].max(1.0), spec.rect[3].max(1.0)],
                             subtitle_sig: None,
+                            subtitle_base_w: spec.rect[2].max(1.0),
                             subtitle_text_h: 0.0,
                             resting_rect: spec.rect,
                             resting_radius: spec.radius,

@@ -43,6 +43,7 @@ export interface VirtualListProps<T> {
   readonly itemHeight?: number | ((item: T, index: number) => number) | undefined;
   readonly viewportHeight: Accessor<number>;
   readonly primary?: boolean | undefined;
+  readonly drawer?: boolean | undefined;
   readonly width?: Prop<number | '100%' | undefined> | undefined;
   readonly gap?: MaybeProp<number | undefined> | undefined;
   readonly overscan?: number | undefined;
@@ -604,6 +605,7 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
       width: props.width ?? fixed('100%'),
       height: props.viewportHeight,
       ...(props.primary !== undefined ? { primary: props.primary } : {}),
+      ...(props.drawer !== undefined ? { drawer: props.drawer } : {}),
       ...(props.initialOffset !== undefined ? { initialOffset: [0, initialY] as const } : {}),
       ...(contentStyleProp !== undefined ? { contentStyle: contentStyleProp } : {}),
       ...(props.style !== undefined ? { style: props.style } : {}),

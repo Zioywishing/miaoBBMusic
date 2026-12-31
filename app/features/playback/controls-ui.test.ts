@@ -697,4 +697,109 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     flushDeferredDisposals();
     h.assertZeroLeaks();
   });
+
+  test('w5fix_b04_double_tap_hud_auto_clears after transient display window', () => {
+    const h = setupHarness();
+    const stageSig = signal(baseStage({ durationMs: 120_000, controlsVisible: false }));
+    const controls = createPlayerControlsStore();
+    controls.sync(stageSig());
+    const width = signal(900);
+    const height = signal(500);
+    const actions: PlayerActionIntent[] = [];
+    let gestureNode: NodeHandle | null = null;
+
+    const app = mountLimApp(
+      (scope) =>
+        GestureOverlay(scope, {
+          stage: stageSig,
+          controls,
+          width,
+          height,
+          interactions: h.interactions.registry,
+          onMountGestureNode: (n) => {
+            gestureNode = n;
+          },
+          onAction: (intent) => actions.push(intent),
+        }),
+      { viewport: 0, root: h.root },
+    );
+
+    expect(gestureNode).not.toBeNull();
+    h.interactions.bridge.dispatchNodeClick(gestureNode!, ptr(100, 2.0));
+    h.interactions.bridge.dispatchNodeClick(gestureNode!, ptr(104, 2.15));
+    flushAll();
+    expect(controls.gestureHud()).toEqual({ mode: 'doubleTapSeek', deltaMs: -10_000 });
+
+    // Advance native motion timers past HUD auto-hide window (~650 ms): HUD must clear automatically.
+    stepMockTweens(1.0);
+    flushAll();
+    expect(controls.gestureHud()).toBeNull();
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('w5fix_a03_stage_and_timeline_unbind_retains_handle_for_retry_on_throw', () => {
+    const h = setupHarness();
+    const gAny = globalThis as unknown as {
+      __lim_stage_surface?: {
+        unbindStage(id: number): void;
+        unbindTimeline(id: number): void;
+      };
+    };
+    const origStageUnbind = gAny.__lim_stage_surface!.unbindStage;
+    const origTimelineUnbind = gAny.__lim_stage_surface!.unbindTimeline;
+    let stageUnbindAttempts = 0;
+    let timelineUnbindAttempts = 0;
+    gAny.__lim_stage_surface!.unbindStage = (id: number) => {
+      stageUnbindAttempts += 1;
+      if (stageUnbindAttempts === 1) throw new Error('transient stage unbind error');
+      origStageUnbind(id);
+    };
+    gAny.__lim_stage_surface!.unbindTimeline = (id: number) => {
+      timelineUnbindAttempts += 1;
+      if (timelineUnbindAttempts === 1) throw new Error('transient timeline unbind error');
+      origTimelineUnbind(id);
+    };
+
+    const stageSig = signal(baseStage({ controlsVisible: true }));
+    const controls = createPlayerControlsStore();
+    controls.sync(stageSig());
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(true);
+    const width = signal(960);
+    const height = signal(540);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          onAction: () => {},
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+    expect(h.stageBinds.size).toBe(1);
+    expect(h.timelineBinds.size).toBe(1);
+
+    // First unmount attempt encounters transient throw inside scope.onCleanup;
+    // onResourceDispose(Reactive) retries unbind cleanly because handle wasn't cleared prematurely!
+    try {
+      app.unmount();
+    } catch {
+      // ignore first-pass throw from onCleanup
+    }
+    flushDeferredDisposals();
+    expect(stageUnbindAttempts).toBeGreaterThanOrEqual(2);
+    expect(timelineUnbindAttempts).toBeGreaterThanOrEqual(2);
+    expect(h.stageBinds.size).toBe(0);
+    expect(h.timelineBinds.size).toBe(0);
+  });
 });

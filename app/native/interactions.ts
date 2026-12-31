@@ -78,6 +78,7 @@ export interface ShellMotionState {
   readonly tsOverlayClosing: boolean;
   readonly drawerOpen: boolean;
   readonly drawerSplit: boolean;
+  readonly drawerScrollId?: number | null | undefined;
 }
 
 export interface TsResourceStats {

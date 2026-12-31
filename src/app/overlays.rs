@@ -80,6 +80,17 @@ pub(super) fn retry_confirm_payload(retry: Option<&(u64, Action, String, bool)>)
     })
 }
 
+pub(super) fn pending_input_payload(pending: Option<&(u64, String, String, Action)>) -> Value {
+    let Some((seq, label, initial, _)) = pending else {
+        return Value::Null;
+    };
+    json!({
+        "seq": seq,
+        "label": label,
+        "initial": initial,
+    })
+}
+
 impl App {
     pub(super) fn has_active_modal(&self) -> bool {
         self.updater_modal.is_some() || self.scene.script.ts_overlay_open()
@@ -97,7 +108,10 @@ impl App {
         self.active_drawer = None;
         self.drawer_from_hub = false;
         self.drawer_anchor = None;
+        self.extensions.drawer_id.clear();
+        self.selected_queue_row = None;
         self.retry_confirm = None;
+        self.pending_input = None;
         self.pending_ts_overlay_dismiss = self.scene.script.ts_overlay_open();
         self.notice = None;
         self.toast = None;
@@ -182,6 +196,8 @@ impl App {
         if self.active_drawer.take().is_some() {
             self.drawer_from_hub = false;
             self.drawer_anchor = None;
+            self.extensions.drawer_id.clear();
+            self.selected_queue_row = None;
             let _ = self.overlay::<Value>(json!({
                 "op": "close",
                 "animate": false,

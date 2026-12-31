@@ -994,4 +994,376 @@ describe('VideoDetail & Player mounted view integration', () => {
     app = null;
     harness.assertZeroLeaks();
   });
+
+  test('w5fix_b09_wide_independent_scroll_and_narrow_collapsible_header', () => {
+    // 1. Wide layout (1280x800): stage must stay fixed outside the info ScrollView so scrolling
+    //    WatchInfoHeader never scrolls the video stage off-screen.
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const wideScrollNodes: NodeHandle[] = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        if (cfg?.node) wideScrollNodes.push(cfg.node);
+        return origScroll.create(slot, cfg);
+      },
+    };
+    let boundClipNode: NodeHandle | null = null;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(nodes: { clipNode: NodeHandle }) {
+        boundClipNode = nodes.clipNode;
+        return { id: 1 };
+      },
+      updateStage() {},
+      unbindStage() {},
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    try {
+      const addr = signal<WatchPageAddress>(makeAddress(sampleWatch(), 1280, 800));
+      app = mountLimApp(
+        (scope) =>
+          mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          }).node,
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+      expect(boundClipNode).not.toBeNull();
+      // Walk ancestors of stage clipNode: it must NOT be a descendant of any ScrollView node!
+      const isDescendant = (parent: NodeHandle, target: NodeHandle): boolean => {
+        const children = harness!.mock.core.engine.children(parent);
+        for (const ch of children) {
+          if (ch === target || isDescendant(ch, target)) return true;
+        }
+        return false;
+      };
+      const stageInsideScroll = wideScrollNodes.some((sn) => isDescendant(sn, boundClipNode!));
+      expect(stageInsideScroll).toBe(false);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+    }
+
+    // 2. Narrow layout (390x844): scrolling the active reading tab must collapse the header
+    //    above the sticky tab bar (header height shrinks toward 0).
+    harness.cleanup();
+    harness = setupHarness(390, 844);
+    const scrollOffsets = new Map<number, readonly [number, number]>();
+    const origScroll2 = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll2,
+      scrollTo(id, off) {
+        scrollOffsets.set(id, off);
+      },
+      offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    };
+    const narrowAddr = signal<WatchPageAddress>(makeAddress(sampleWatch(), 390, 844));
+    app = mountLimApp(
+      (scope) =>
+        mountVideoDetailPage(scope, {
+          address: narrowAddr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const primaryId = getPrimaryScrollId();
+    expect(primaryId).not.toBeNull();
+    // Initially info header container (containing title / author) has positive collapse height.
+    // Simulate scrolling reading tab down by 240 dp via native scroll event dispatch.
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+    const snapshotStyles = (): string =>
+      JSON.stringify(
+        Array.from(harness!.mock.setStyleCalls.keys()).map((n) => harness!.mock.getNodeStyle(n)),
+      );
+    const beforeStyles = snapshotStyles();
+    dispatchScrollStateEvents([
+      {
+        id: primaryId!,
+        offset: [0, 240],
+        targetOffset: [0, 240],
+        viewport: [390, 500],
+        content: [390, 1800],
+        maxOffset: [0, 1300],
+        reason: 'drag',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    const afterStyles = snapshotStyles();
+    // Collapse progress must shrink the header container height when reading tab scrolls.
+    expect(afterStyles).not.toBe(beforeStyles);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b10_reading_tab_preserves_scroll_offset_per_video', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const createdInitialOffsets: Array<readonly [number, number]> = [];
+    const scrollToCalls: Array<readonly [number, number]> = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        createdInitialOffsets.push(cfg?.initialOffset ?? [0, 0]);
+        return origScroll.create(slot, cfg);
+      },
+      scrollTo(_id, off) {
+        scrollToCalls.push(off);
+      },
+    };
+
+    const manyRelated = Array.from({ length: 24 }, (_, idx) => ({
+      index: idx,
+      videoId: `BV1REL000${String(idx).padStart(3, '0')}`,
+      aid: 100 + idx,
+      title: `Related Clip ${idx}`,
+      authorName: 'Peer Channel',
+      authorMid: '30003',
+      coverAsset: 'm:6',
+      durationMs: 150_000,
+      viewCount: 9800,
+      pubdateMs: 1_700_000_000_000,
+      isFollowed: false,
+      inWatchLater: false,
+      isAuthorBlocked: false,
+    }));
+
+    const proj = sampleWatch({
+      activeTab: 'related',
+      related: { loading: false, failed: false, items: manyRelated },
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(proj, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const relScrollId = getPrimaryScrollId();
+    expect(relScrollId).not.toBeNull();
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+    dispatchScrollStateEvents([
+      {
+        id: relScrollId!,
+        offset: [0, 320],
+        targetOffset: [0, 320],
+        viewport: [416, 700],
+        content: [416, 2400],
+        maxOffset: [0, 1700],
+        reason: 'wheel',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+
+    // Switch away to queue and back to related: scroll offset 320 must be restored.
+    watch.selectTab('queue');
+    flushAll();
+    const beforeReturnCreateCount = createdInitialOffsets.length;
+    const beforeReturnScrollCount = scrollToCalls.length;
+    watch.selectTab('related');
+    flushAll();
+
+    const restoredByCreate = createdInitialOffsets
+      .slice(beforeReturnCreateCount)
+      .some((o) => Math.abs(o[1] - 320) < 1);
+    const restoredByScrollTo = scrollToCalls
+      .slice(beforeReturnScrollCount)
+      .some((o) => Math.abs(o[1] - 320) < 1);
+    expect(restoredByCreate || restoredByScrollTo).toBe(true);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b11_leaving_video_silently_clears_comment_draft', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const projA = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_A' },
+      discussion: sampleDiscussion({ targetKey: 'video:BV1VIDEO_A' }),
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(projA, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    discussion.setDraft('video:BV1VIDEO_A', 'unsent top draft');
+    discussion.setDraft('video:BV1VIDEO_A:r:9001', 'unsent reply draft');
+    expect(discussion.getDraft('video:BV1VIDEO_A')).toBe('unsent top draft');
+
+    // Switching to another video must silently clear the previous video's drafts.
+    const projB = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_B' },
+      discussion: sampleDiscussion({ targetKey: 'video:BV1VIDEO_B' }),
+    });
+    const addrB = makeAddress(projB, 1280, 800);
+    addr(addrB);
+    mountedRef!.sync(addrB);
+    flushAll();
+
+    expect(discussion.getDraft('video:BV1VIDEO_A')).toBe('');
+    expect(discussion.getDraft('video:BV1VIDEO_A:r:9001')).toBe('');
+
+    // Leaving VideoDetail (unmount) must also silently clear current video's draft.
+    discussion.setDraft('video:BV1VIDEO_B', 'leaving page draft');
+    app.unmount();
+    app = null;
+    expect(discussion.getDraft('video:BV1VIDEO_B')).toBe('');
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b12_fullscreen_split_drawer_shrinks_stage_width', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let lastStageWidth = 0;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+        return { id: 1 };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+      },
+      unbindStage() {},
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    try {
+      const splitFs = sampleWatch({
+        fullscreen: true,
+        stage: { ...sampleStage(), fullscreen: true, drawerOpen: true, drawerSplit: true },
+      });
+      const addr = signal<WatchPageAddress>(makeAddress(splitFs, 1280, 800));
+      app = mountLimApp(
+        (scope) =>
+          mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          }).node,
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+      // Fullscreen split drawer occupies 360dp on the right; stage must shrink to 1280 - 360 = 920dp.
+      expect(lastStageWidth).toBe(920);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
 });

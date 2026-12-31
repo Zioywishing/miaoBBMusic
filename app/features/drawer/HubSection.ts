@@ -504,6 +504,9 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
             if (p.sleepFading) return '音量渐弱中';
             if (p.sleepMode === 'end-of-track') return '播完当前停止';
             if (p.sleepMode === 'end-of-queue') return '播完队列停止';
+            if (p.sleepRemainingMinutes != null && p.sleepRemainingMinutes > 0) {
+              return `${Math.ceil(p.sleepRemainingMinutes)} 分钟`;
+            }
             return p.sleepLabel || '关闭';
           },
           palette,

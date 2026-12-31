@@ -202,6 +202,8 @@ pub(crate) enum ExtensionActionOp {
         value: f32,
         mount: Option<String>,
         param_index: Option<usize>,
+        revision: Option<u64>,
+        drag_continue: bool,
     },
 }
 
@@ -829,6 +831,7 @@ pub(crate) enum DrawerActionOp {
     SelectSeason { season_id: String },
     SelectSectionIndex { section_index: usize },
     SeekChapter { ms: u64 },
+    SelectQueueRow { index: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -905,7 +908,12 @@ pub(crate) enum UiIntent {
     DrawerAction(DrawerActionOp),
     LiveAction(LiveActionOp),
     PaletteAction(PaletteActionOp),
-    RetryMutation { seq: u64 },
+    RetryMutation { seq: u64, cancel: bool },
+    SubmitHostInput {
+        seq: u64,
+        value: Option<String>,
+        cancel: bool,
+    },
     ActionBannerTrigger { ticket: u64 },
     ActionBannerDismiss,
 }
@@ -943,6 +951,11 @@ impl UiIntentStore {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_for_test(&mut self, intent: UiIntent) {
+        self.pending.push(intent);
     }
 
     fn push(&mut self, intent: UiIntent) -> Result<(), String> {
@@ -2157,6 +2170,8 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                     "value",
                     "mount",
                     "paramIndex",
+                    "revision",
+                    "dragContinue",
                 ],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
@@ -2164,12 +2179,16 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             let value = req_unit_f32(obj, "value")?;
             let mount = opt_nonempty_unicode_str(obj, "mount", 64)?;
             let param_index = opt_usize(obj, "paramIndex", 256)?;
+            let revision = opt_u64(obj, "revision", MAX_JS_SAFE_INTEGER)?;
+            let drag_continue = opt_bool(obj, "dragContinue")?.unwrap_or(false);
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::PanelSlider {
                 id,
                 hit_index,
                 value,
                 mount,
                 param_index,
+                revision,
+                drag_continue,
             }))
         }
         other => Err(format!("InvalidIntent: unsupported extensionAction op '{other}'").into()),
@@ -2313,10 +2332,24 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, ParseError> {
         "liveAction" => parse_live_action(obj),
         "paletteAction" => parse_palette_action(obj),
         "retryMutation" => {
-            check_allowed_keys(obj, "retryMutation", &["kind", "seq"])?;
+            check_allowed_keys(obj, "retryMutation", &["kind", "seq", "cancel"])?;
             let val: JsValue<'_> = obj.get("seq").map_err(|e| format!("JsError: {e}"))?;
             let seq = parse_nonneg_u64(&val, "seq", MAX_JS_SAFE_INTEGER)?;
-            Ok(UiIntent::RetryMutation { seq })
+            let cancel = opt_bool(obj, "cancel")?.unwrap_or(false);
+            Ok(UiIntent::RetryMutation { seq, cancel })
+        }
+        "submitHostInput" => {
+            check_allowed_keys(obj, "submitHostInput", &["kind", "seq", "value", "cancel"])?;
+            let val: JsValue<'_> = obj.get("seq").map_err(|e| format!("JsError: {e}"))?;
+            let seq = parse_nonneg_u64(&val, "seq", MAX_JS_SAFE_INTEGER)?;
+            let cancel = opt_bool(obj, "cancel")?.unwrap_or(false);
+            let value = if cancel {
+                None
+            } else {
+                let raw: JsValue<'_> = obj.get("value").map_err(|e| format!("JsError: {e}"))?;
+                Some(req_user_text_val(&raw, "value", MAX_QUERY_TEXT_CHARS)?)
+            };
+            Ok(UiIntent::SubmitHostInput { seq, value, cancel })
         }
         "actionBannerTrigger" => {
             check_allowed_keys(obj, "actionBannerTrigger", &["kind", "ticket"])?;
@@ -4511,6 +4544,17 @@ fn parse_drawer_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             let ms = req_nonneg_u64(obj, "ms", MAX_JS_SAFE_INTEGER)?;
             Ok(UiIntent::DrawerAction(DrawerActionOp::SeekChapter { ms }))
         }
+        "selectQueueRow" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.selectQueueRow",
+                &["kind", "op", "index"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectQueueRow {
+                index,
+            }))
+        }
         other => Err(format!("InvalidIntent: unsupported drawerAction op '{other}'").into()),
     }
 }
@@ -4665,6 +4709,22 @@ fn parse_palette_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             } else {
                 parse_param_scalar(&param_val, "param")?
             };
+            if command == "settings.update" {
+                let valid = param.as_object().is_some_and(|map| {
+                    map.len() == 1
+                        && map
+                            .get("themeMode")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|m| matches!(m, "system" | "light" | "dark"))
+                });
+                if !valid {
+                    return Err(
+                        "InvalidParams: palette settings.update only permits { themeMode: system|light|dark }"
+                            .to_string()
+                            .into(),
+                    );
+                }
+            }
             Ok(UiIntent::PaletteAction(PaletteActionOp::ExecuteCommand {
                 command,
                 param,
@@ -4879,6 +4939,8 @@ mod tests {
                     value: 0.75,
                     mount: None,
                     param_index: None,
+                    revision: None,
+                    drag_continue: false,
                 }),
             ]
         );
@@ -4902,6 +4964,18 @@ mod tests {
             (
                 "__lim_ui_intents.emit({ kind: 'play', videoId: 'BV1' })",
                 "InvalidIntent",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'paletteAction', op: 'executeCommand', command: 'settings.update', param: { enablePlayQueue: false } })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'paletteAction', op: 'executeCommand', command: 'settings.update', param: { themeMode: 'neon' } })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'paletteAction', op: 'executeCommand', command: 'settings.update', param: { themeMode: 'dark', extra: true } })",
+                "InvalidParams",
             ),
             (
                 "__lim_ui_intents.emit({ kind: 'go', route: 'unknown_route' })",

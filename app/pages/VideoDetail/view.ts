@@ -11,13 +11,15 @@
  *   `416 dp` for `w >= 1280`) hosting `WatchReadingTabs` with active `primaryScroll`.
  */
 
-import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import { ClipScope, HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
 import {
   LimNode,
   Show,
   computed,
   fixed,
+  signal,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -69,6 +71,7 @@ export interface WatchLayoutInput {
   readonly safeBottom: number;
   readonly fullscreen: boolean;
   readonly pip: boolean;
+  readonly drawerSplit?: boolean | undefined;
 }
 
 export interface WatchLayoutMetrics {
@@ -193,6 +196,9 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   safeLeft: 0,
 });
 
+const SPLIT_DRAWER_WIDTH = 360;
+const SPLIT_DRAWER_MIN_VIEWPORT = 960;
+
 /** Pure three-breakpoint responsive layout calculator for `VideoDetail` / `Player`. */
 export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics {
   const width = Math.max(1, sanitizeNonNegative(input.width, 1));
@@ -201,6 +207,11 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
   const safeBottom = sanitizeNonNegative(input.safeBottom);
 
   if (input.fullscreen || input.pip) {
+    const splitReserve =
+      input.drawerSplit === true && !input.pip && width >= SPLIT_DRAWER_MIN_VIEWPORT
+        ? SPLIT_DRAWER_WIDTH
+        : 0;
+    const stageWidth = Math.max(240, width - splitReserve);
     return {
       mode: 'fullscreen',
       wide: width > NARROW_BREAKPOINT,
@@ -209,8 +220,8 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
       safeBottom,
       stageTopInset: 0,
       railWidth: 0,
-      mainWidth: width,
-      stageWidth: width,
+      mainWidth: stageWidth,
+      stageWidth,
       stageHeight: viewportHeight,
       stageRadius: 0,
       readingWidth: 0,
@@ -397,6 +408,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       safeBottom: props.safeBottom(),
       fullscreen: p?.fullscreen === true,
       pip: p?.pip === true,
+      drawerSplit: p?.stage.drawerSplit === true,
     });
   });
 
@@ -406,15 +418,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
   const narrow = computed(() => !layout().wide);
   const isFullscreen = computed(() => layout().mode === 'fullscreen');
 
-  const blockingError = computed<WatchErrorState | null>(() => {
-    const p = proj();
-    if (p === null || p.loading || p.detail !== null) return null;
-    if (p.errorState !== null) return p.errorState;
-    const lf = props.watchStore.loadFailure();
-    return lf !== null && lf.phase === 'initial'
-      ? { kind: 'network', retryable: lf.retryable }
-      : null;
-  });
+  const blockingError = computed<WatchErrorState | null>(() => props.watchStore.errorState());
 
   const refreshFailure = computed<LoadFailure | null>(() => {
     const f = props.watchStore.loadFailure();
@@ -434,7 +438,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       mediaKey: () => props.watchStore.projection()?.detail?.videoId ?? '',
       onBack: () => props.watchStore.back(),
       onOpenDrawer: (section) => props.watchStore.openDrawer(section),
-      onRetry: () => props.watchStore.retryDetail(),
+      onRetry: () => emitUiIntent({ kind: 'playerAction', op: 'retry' }),
       onAuthorClick: () => {
         const mid = untrack(proj)?.detail?.authorMid ?? '';
         if (mid.length > 0) props.watchStore.openAuthor(mid);
@@ -518,14 +522,31 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       }),
     );
 
-  const narrowInfoHeight = computed(() =>
+  const narrowInfoBaseHeight = computed(() =>
     Math.max(
       120,
       Math.floor(layout().readingHeight * (props.watchStore.infoExpanded() ? 0.46 : 0.36)),
     ),
   );
+  const narrowCollapseScrollY = signal(0);
+  watch(
+    scope,
+    () => props.watchStore.projection()?.detail?.videoId ?? '',
+    () => {
+      narrowCollapseScrollY(0);
+    },
+  );
+  const narrowCollapsedHeaderHeight = computed(() => {
+    const maxH = narrowInfoBaseHeight();
+    const offset = Math.max(0, Math.min(maxH, narrowCollapseScrollY()));
+    return Math.max(0, Math.round(maxH - offset));
+  });
   const narrowTabsHeight = computed(() =>
-    Math.max(160, layout().readingHeight - narrowInfoHeight()),
+    Math.max(160, layout().readingHeight - narrowCollapsedHeaderHeight()),
+  );
+  const narrowReadingTopRadius = computed(() => (narrowCollapsedHeaderHeight() > 1 ? 12 : 0));
+  const wideInfoScrollHeight = computed(() =>
+    Math.max(120, layout().availableHeight - layout().stageHeight - SPACING.md),
   );
 
   return LimNode(
@@ -604,39 +625,87 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
                         }),
                       ),
                   }),
-                  ScrollView(
-                    narrowScope,
+                  LimNode(
                     {
-                      axes: 'vertical',
-                      primary: false,
-                      width: fixed('100%'),
-                      height: narrowInfoHeight,
+                      style: computed<TaffyStyle>(() => ({
+                        display: t.Display.Flex,
+                        flexDirection: t.FlexDirection.Column,
+                        flexShrink: 0,
+                        size: {
+                          width: t.Dimension.percent(1),
+                          height: t.Dimension.length(narrowCollapsedHeaderHeight()),
+                        },
+                      })),
+                      visual: fixed({
+                        clip: ClipScope.Children,
+                        hit: HitMode.PassThroughSelf,
+                      }),
                     },
-                    WatchInfoHeader(narrowScope, {
+                    ScrollView(
+                      narrowScope,
+                      {
+                        axes: 'vertical',
+                        primary: false,
+                        width: fixed('100%'),
+                        height: narrowInfoBaseHeight,
+                      },
+                      WatchInfoHeader(narrowScope, {
+                        store: props.watchStore,
+                        overlay: props.overlayStore,
+                        width: () => layout().readingWidth,
+                        paddingX: () => layout().infoPadding,
+                        palette,
+                        reduced: props.reduced,
+                        interactions: props.interactions,
+                      }),
+                    ),
+                  ),
+                  Show({
+                    when: () => narrowCollapsedHeaderHeight() > 0,
+                    children: (divScope) => Divider(divScope, { palette }),
+                  }),
+                  LimNode(
+                    {
+                      style: computed<TaffyStyle>(() => ({
+                        display: t.Display.Flex,
+                        flexDirection: t.FlexDirection.Column,
+                        flexShrink: 0,
+                        size: {
+                          width: t.Dimension.percent(1),
+                          height: t.Dimension.length(narrowTabsHeight()),
+                        },
+                      })),
+                      visual: () => {
+                        const r = narrowReadingTopRadius();
+                        return {
+                          ...(r > 0
+                            ? {
+                                shape: { kind: 'SelfRRect' as const, radius: r },
+                                clip: ClipScope.Children,
+                              }
+                            : {}),
+                          hit: HitMode.PassThroughSelf,
+                        };
+                      },
+                    },
+                    WatchReadingTabs(narrowScope, {
                       store: props.watchStore,
+                      discussionStore: props.discussionStore,
                       overlay: props.overlayStore,
                       width: () => layout().readingWidth,
+                      height: narrowTabsHeight,
                       paddingX: () => layout().infoPadding,
+                      narrow,
+                      coarse: props.coarse,
+                      primary: true,
                       palette,
                       reduced: props.reduced,
                       interactions: props.interactions,
+                      onScrollOffsetChange: (y) => {
+                        narrowCollapseScrollY(Math.max(0, y));
+                      },
                     }),
                   ),
-                  Divider(narrowScope, { palette }),
-                  WatchReadingTabs(narrowScope, {
-                    store: props.watchStore,
-                    discussionStore: props.discussionStore,
-                    overlay: props.overlayStore,
-                    width: () => layout().readingWidth,
-                    height: narrowTabsHeight,
-                    paddingX: () => layout().infoPadding,
-                    narrow,
-                    coarse: props.coarse,
-                    primary: true,
-                    palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                  }),
                 ),
               children: (wideScope) =>
                 Row(
@@ -647,18 +716,19 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
                     padding: () => ({ top: layout().safeTop, bottom: layout().safeBottom }),
                     visual: fixed({ hit: HitMode.PassThroughSelf }),
                   },
-                  ScrollView(
+                  Column(
                     wideScope,
                     {
-                      axes: 'vertical',
-                      primary: false,
                       width: () => layout().mainWidth,
                       height: () => layout().availableHeight,
+                      shrink: 0,
+                      visual: fixed({ hit: HitMode.PassThroughSelf }),
                     },
                     Column(
                       wideScope,
                       {
                         width: '100%',
+                        shrink: 0,
                         padding: () => ({
                           top: SPACING.md,
                           left: layout().infoPadding,
@@ -683,15 +753,24 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
                       }),
                       renderStage(wideScope),
                     ),
-                    WatchInfoHeader(wideScope, {
-                      store: props.watchStore,
-                      overlay: props.overlayStore,
-                      width: () => layout().mainWidth,
-                      paddingX: () => layout().infoPadding,
-                      palette,
-                      reduced: props.reduced,
-                      interactions: props.interactions,
-                    }),
+                    ScrollView(
+                      wideScope,
+                      {
+                        axes: 'vertical',
+                        primary: false,
+                        width: () => layout().mainWidth,
+                        height: wideInfoScrollHeight,
+                      },
+                      WatchInfoHeader(wideScope, {
+                        store: props.watchStore,
+                        overlay: props.overlayStore,
+                        width: () => layout().mainWidth,
+                        paddingX: () => layout().infoPadding,
+                        palette,
+                        reduced: props.reduced,
+                        interactions: props.interactions,
+                      }),
+                    ),
                   ),
                   LimNode({
                     style: () => ({
@@ -747,7 +826,31 @@ export function mountVideoDetailPage(
   scope: Scope,
   ctx: VideoDetailPageContext,
 ): MountedVideoDetailPage {
-  syncAllWatchStores(untrack(ctx.address), ctx.stores);
+  let activeDiscussionTargetKey = '';
+  const syncAndTrackDrafts = (address: WatchPageAddress): void => {
+    const proj = toWatchProjection(address);
+    const nextTargetKey = proj.discussion?.targetKey?.trim() ?? '';
+    if (
+      activeDiscussionTargetKey.length > 0 &&
+      nextTargetKey.length > 0 &&
+      nextTargetKey !== activeDiscussionTargetKey
+    ) {
+      ctx.stores.discussion.clearDraftsForTarget(activeDiscussionTargetKey);
+    }
+    if (nextTargetKey.length > 0) {
+      activeDiscussionTargetKey = nextTargetKey;
+    }
+    syncAllWatchStores(address, ctx.stores);
+  };
+
+  scope.onCleanup(() => {
+    if (activeDiscussionTargetKey.length > 0) {
+      ctx.stores.discussion.clearDraftsForTarget(activeDiscussionTargetKey);
+      activeDiscussionTargetKey = '';
+    }
+  });
+
+  syncAndTrackDrafts(untrack(ctx.address));
 
   const node = VideoDetailView(scope, {
     width: () => ctx.address().w,
@@ -768,7 +871,7 @@ export function mountVideoDetailPage(
   return {
     node,
     sync(address: WatchPageAddress) {
-      syncAllWatchStores(address, ctx.stores);
+      syncAndTrackDrafts(address);
     },
   };
 }

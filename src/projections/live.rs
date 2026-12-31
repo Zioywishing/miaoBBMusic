@@ -280,7 +280,15 @@ pub(crate) fn live_projection(
 }
 
 /// Resolves a closed-enum `LiveActionOp` against authoritative host state.
-pub(crate) fn resolve_live_action(op: &LiveActionOp, route: &Route, page: &Page, auth: &Value, status: &Status) -> LiveHostCommand {
+pub(crate) fn resolve_live_action(
+    op: &LiveActionOp,
+    route: &Route,
+    page: &Page,
+    auth: &Value,
+    status: &Status,
+    locked: bool,
+) -> LiveHostCommand {
+    let in_live_stage = route.name == "live" && is_room_mode(route, page) && status.live && !locked;
     match op {
         LiveActionOp::SelectTab { tab } => match *tab {
             "popular" => LiveHostCommand::Action(Action::Replace(patch_directory_route(route, &[("tab", json!("popular"))]))),
@@ -335,12 +343,19 @@ pub(crate) fn resolve_live_action(op: &LiveActionOp, route: &Route, page: &Page,
             if room_id == 0 || count == 0 || count > MAX_LIVE_DANMAKU_CHARS { return LiveHostCommand::None; }
             LiveHostCommand::SendDanmaku { room_id, msg: trimmed.to_owned() }
         }
-        LiveActionOp::SelectQuality { quality } if *quality > 0 && status.qualities.contains(quality) => {
+        LiveActionOp::SelectQuality { quality }
+            if in_live_stage && *quality > 0 && status.qualities.contains(quality) =>
+        {
             LiveHostCommand::SelectQuality(*quality)
         }
-        LiveActionOp::SelectLine { index } if *index < status.lines.len() => LiveHostCommand::SelectLine(*index),
-        LiveActionOp::SelectQuality { .. } | LiveActionOp::SelectLine { .. } => LiveHostCommand::None,
-        LiveActionOp::ToggleDanmaku => LiveHostCommand::ToggleDanmaku,
+        LiveActionOp::SelectLine { index } if in_live_stage && *index < status.lines.len() => {
+            LiveHostCommand::SelectLine(*index)
+        }
+        LiveActionOp::SelectQuality { .. } | LiveActionOp::SelectLine { .. } => {
+            LiveHostCommand::None
+        }
+        LiveActionOp::ToggleDanmaku if in_live_stage => LiveHostCommand::ToggleDanmaku,
+        LiveActionOp::ToggleDanmaku => LiveHostCommand::None,
         LiveActionOp::Refresh => LiveHostCommand::Action(Action::Refresh),
         LiveActionOp::LoadMore => LiveHostCommand::Action(Action::Run("ui.append", Value::Null)),
         LiveActionOp::GoLogin => LiveHostCommand::Action(Action::Go(Route::root("login"))),
@@ -453,20 +468,20 @@ mod tests {
         let auth = authed(50001);
         let status = Status::default();
 
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectTab { tab: "followed" }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectTab { tab: "followed" }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Replace(Route::new("live", json!({ "tab": "followed" })))));
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectTab { tab: "bad" }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "0".into(), area_id: "0".into() }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectTab { tab: "bad" }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "0".into(), area_id: "0".into() }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Replace(Route::new("live", json!({ "tab": "popular" })))));
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "2".into(), area_id: "107".into() }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "2".into(), area_id: "107".into() }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Replace(Route::new("live", json!({ "tab": "popular", "parentAreaId": 2, "areaId": 107 })))));
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "99".into(), area_id: "0".into() }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "2".into(), area_id: "999".into() }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::OpenRoom { room_id: 0 }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::OpenRoom { room_id: 7734200 }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "99".into(), area_id: "0".into() }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectArea { parent_area_id: "2".into(), area_id: "999".into() }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::OpenRoom { room_id: 0 }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::OpenRoom { room_id: 7734200 }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Go(Route::new("live", json!({ "roomId": 7734200 })))));
-        assert_eq!(resolve_live_action(&LiveActionOp::OpenAuthor { mid: "abc".into() }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::OpenAuthor { mid: "42001".into() }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::OpenAuthor { mid: "abc".into() }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::OpenAuthor { mid: "42001".into() }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Go(Route::new("space", json!({ "mid": 42001 })))));
     }
 
@@ -475,27 +490,29 @@ mod tests {
         let route = Route::new("live", json!({ "roomId": 7734200 }));
         let page = room_page();
         let auth = authed(50001);
-        let status = Status { qualities: vec![10000, 400], lines: vec!["A".into(), "B".into()], ..Status::default() };
+        let status = Status { live: true, qualities: vec![10000, 400], lines: vec!["A".into(), "B".into()], ..Status::default() };
 
-        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "42001".into(), follow: true }, &route, &page, &guest(), &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "99999".into(), follow: true }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "42001".into(), follow: false }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "42001".into(), follow: true }, &route, &page, &guest(), &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "99999".into(), follow: true }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::FollowAnchor { mid: "42001".into(), follow: false }, &route, &page, &auth, &status, false),
             LiveHostCommand::Action(Action::Run("video.interact", json!({ "targetMid": 42001, "action": "unfollow" }))));
 
-        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "hi".into() }, &route, &page, &guest(), &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "hi".into() }, &Route::root("live"), &dir_page(), &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "   ".into() }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "a".repeat(41) }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "a".repeat(40) }, &route, &page, &auth, &status),
+        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "hi".into() }, &route, &page, &guest(), &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "hi".into() }, &Route::root("live"), &dir_page(), &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "   ".into() }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "a".repeat(41) }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SendDanmaku { msg: "a".repeat(40) }, &route, &page, &auth, &status, false),
             LiveHostCommand::SendDanmaku { room_id: 7734200, msg: "a".repeat(40) });
 
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectQuality { quality: 400 }, &route, &page, &auth, &status), LiveHostCommand::SelectQuality(400));
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectQuality { quality: 999 }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectLine { index: 1 }, &route, &page, &auth, &status), LiveHostCommand::SelectLine(1));
-        assert_eq!(resolve_live_action(&LiveActionOp::SelectLine { index: 2 }, &route, &page, &auth, &status), LiveHostCommand::None);
-        assert_eq!(resolve_live_action(&LiveActionOp::ToggleDanmaku, &route, &page, &auth, &status), LiveHostCommand::ToggleDanmaku);
-        assert_eq!(resolve_live_action(&LiveActionOp::Refresh, &route, &page, &auth, &status), LiveHostCommand::Action(Action::Refresh));
-        assert_eq!(resolve_live_action(&LiveActionOp::LoadMore, &route, &page, &auth, &status), LiveHostCommand::Action(Action::Run("ui.append", Value::Null)));
-        assert_eq!(resolve_live_action(&LiveActionOp::GoLogin, &route, &page, &auth, &status), LiveHostCommand::Action(Action::Go(Route::root("login"))));
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectQuality { quality: 400 }, &route, &page, &auth, &status, false), LiveHostCommand::SelectQuality(400));
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectQuality { quality: 400 }, &route, &page, &auth, &status, true), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectQuality { quality: 999 }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectLine { index: 1 }, &route, &page, &auth, &status, false), LiveHostCommand::SelectLine(1));
+        assert_eq!(resolve_live_action(&LiveActionOp::SelectLine { index: 2 }, &route, &page, &auth, &status, false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::ToggleDanmaku, &route, &page, &auth, &status, false), LiveHostCommand::ToggleDanmaku);
+        assert_eq!(resolve_live_action(&LiveActionOp::ToggleDanmaku, &Route::root("detail"), &page, &auth, &Status::default(), false), LiveHostCommand::None);
+        assert_eq!(resolve_live_action(&LiveActionOp::Refresh, &route, &page, &auth, &status, false), LiveHostCommand::Action(Action::Refresh));
+        assert_eq!(resolve_live_action(&LiveActionOp::LoadMore, &route, &page, &auth, &status, false), LiveHostCommand::Action(Action::Run("ui.append", Value::Null)));
+        assert_eq!(resolve_live_action(&LiveActionOp::GoLogin, &route, &page, &auth, &status, false), LiveHostCommand::Action(Action::Go(Route::root("login"))));
     }
 }

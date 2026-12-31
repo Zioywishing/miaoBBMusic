@@ -34,6 +34,7 @@ pub(crate) enum PlayerHostCommand {
 /// Input facts required to project `PlayerStageProjection` without cloning whole pages.
 pub(crate) struct PlayerStageInput<'a> {
     pub active: bool,
+    pub is_live_route: bool,
     pub status: &'a Status,
     pub title: &'a str,
     pub poster_url: &'a str,
@@ -57,7 +58,7 @@ pub(crate) struct PlayerStageInput<'a> {
     pub danmaku_enabled: bool,
     pub show_subtitles: bool,
     pub subtitles_enabled: bool,
-    pub sleep_label: &'a str,
+    pub sleep_remaining_minutes: Option<u64>,
     pub sleep_end_of_track: bool,
     pub loop_a: Option<u64>,
     pub loop_b: Option<u64>,
@@ -157,32 +158,52 @@ pub(crate) fn player_stage_projection(
     media_images: &mut MediaImageStore,
 ) -> Value {
     let status = input.status;
+    let active = input.active;
+    let is_live = (active && status.live) || input.is_live_route;
     let poster_asset = media_images.register_asset(input.poster_url);
-    let scrub_thumb_asset = media_images.register_asset(input.scrub_thumb_url);
+    let scrub_thumb_asset = if active {
+        media_images.register_asset(input.scrub_thumb_url)
+    } else {
+        String::new()
+    };
 
-    let duration_ms = status.duration_ms;
+    let duration_ms = if active { status.duration_ms } else { 0 };
     let clamp_dur = |ms: u64| if duration_ms > 0 { ms.min(duration_ms) } else { ms };
-    let position_ms = clamp_dur(status.position_ms);
-    let buffered_ms = clamp_dur(
-        super::num(&status.stream_info["bufferedMs"])
-            .max(super::num(&status.stream_info["buffered_ms"])),
-    );
-    let scrub_ms = input.scrub_ms.map(clamp_dur);
+    let position_ms = if active { clamp_dur(status.position_ms) } else { 0 };
+    let buffered_ms = if active {
+        clamp_dur(
+            super::num(&status.stream_info["bufferedMs"])
+                .max(super::num(&status.stream_info["buffered_ms"])),
+        )
+    } else {
+        0
+    };
+    let scrub_ms = if active { input.scrub_ms.map(clamp_dur) } else { None };
 
-    let volume = if status.volume.is_finite() { status.volume.clamp(0.0, 1.0) } else { 1.0 };
-    let speed = if status.speed.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(&status.speed) {
+    let volume = if active && status.volume.is_finite() {
+        status.volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let speed = if active && status.speed.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(&status.speed) {
         status.speed
     } else {
         1.0
     };
-    let source_audio_only = status.stream_info["audioOnly"] == true;
-    let audio_focus = status.stream_info["audioFocus"]
-        .as_bool()
-        .unwrap_or(status.audio_only && !source_audio_only);
-    let error = status.error.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let source_audio_only = active && status.stream_info["audioOnly"] == true;
+    let audio_only = active && status.audio_only;
+    let audio_focus = active
+        && status.stream_info["audioFocus"]
+            .as_bool()
+            .unwrap_or(status.audio_only && !source_audio_only);
+    let error = if active {
+        status.error.as_deref().map(str::trim).filter(|m| !m.is_empty())
+    } else {
+        None
+    };
 
-    let live_quality = if status.live { status.quality } else { 0 };
-    let live_quality_label = if status.live {
+    let live_quality = if active && is_live { status.quality } else { 0 };
+    let live_quality_label = if active && is_live {
         let direct = super::first(&status.stream_info, &["liveQualityLabel", "qualityLabel"]);
         if !direct.is_empty() {
             direct.to_owned()
@@ -198,16 +219,20 @@ pub(crate) fn player_stage_projection(
     } else {
         String::new()
     };
-    let live_line_index = if status.lines.is_empty() {
+    let live_line_index = if !active || status.lines.is_empty() {
         0
     } else {
         status.line.min(status.lines.len().saturating_sub(1))
     };
-    let auto_next = input
-        .auto_next_seconds
-        .filter(|&secs| secs > 0 && !status.live && !input.auto_next_title.trim().is_empty())
-        .map(|seconds| json!({ "title": input.auto_next_title.trim(), "seconds": seconds }))
-        .unwrap_or(Value::Null);
+    let auto_next = if active {
+        input
+            .auto_next_seconds
+            .filter(|&secs| secs > 0 && !is_live && !input.auto_next_title.trim().is_empty())
+            .map(|seconds| json!({ "title": input.auto_next_title.trim(), "seconds": seconds }))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let live_notice = input
         .live_notice
         .filter(|(text, _)| !text.trim().is_empty())
@@ -216,57 +241,57 @@ pub(crate) fn player_stage_projection(
     let [safe_top, safe_right, safe_bottom, safe_left] = input.safe;
 
     let mut out = Map::new();
-    out.insert("active".into(), json!(input.active));
-    out.insert("live".into(), json!(status.live));
-    out.insert("videoReady".into(), json!(status.video_ready));
-    out.insert("paused".into(), json!(status.paused));
-    out.insert("ended".into(), json!(status.ended));
-    out.insert("loading".into(), json!(status.loading));
+    out.insert("active".into(), json!(active));
+    out.insert("live".into(), json!(is_live));
+    out.insert("videoReady".into(), json!(active && status.video_ready));
+    out.insert("paused".into(), json!(!active || status.paused));
+    out.insert("ended".into(), json!(active && status.ended));
+    out.insert("loading".into(), json!(active && status.loading));
     out.insert("error".into(), json!(error));
-    out.insert("audioOnly".into(), json!(status.audio_only));
+    out.insert("audioOnly".into(), json!(audio_only));
     out.insert("audioFocus".into(), json!(audio_focus));
-    out.insert("fullscreen".into(), json!(input.fullscreen));
-    out.insert("pip".into(), json!(input.pip));
-    out.insert("pipSupported".into(), json!(input.pip_supported && !status.live));
-    out.insert("locked".into(), json!(input.fullscreen && !input.pip && input.locked));
-    out.insert("controlsVisible".into(), json!(input.controls_visible));
+    out.insert("fullscreen".into(), json!(active && input.fullscreen));
+    out.insert("pip".into(), json!(active && input.pip));
+    out.insert("pipSupported".into(), json!(input.pip_supported && !is_live));
+    out.insert("locked".into(), json!(active && input.fullscreen && !input.pip && input.locked));
+    out.insert("controlsVisible".into(), json!(if active { input.controls_visible } else { true }));
     out.insert("drawerOpen".into(), json!(input.drawer_open));
     out.insert("drawerSplit".into(), json!(input.drawer_split));
-    out.insert("boostActive".into(), json!(!status.live && input.boost_active));
-    out.insert("gesturesEnabled".into(), json!(input.gestures_enabled));
+    out.insert("boostActive".into(), json!(active && !is_live && input.boost_active));
+    out.insert("gesturesEnabled".into(), json!(active && input.gestures_enabled));
     out.insert("title".into(), json!(input.title.trim()));
     out.insert("posterAsset".into(), json!(poster_asset));
     out.insert("aspectRatio".into(), json!(sanitize_aspect_ratio(input.aspect_ratio)));
-    out.insert("mirrorHorizontal".into(), json!(input.mirror_horizontal));
+    out.insert("mirrorHorizontal".into(), json!(active && input.mirror_horizontal));
     out.insert("positionMs".into(), json!(position_ms));
     out.insert("durationMs".into(), json!(duration_ms));
     out.insert("bufferedMs".into(), json!(buffered_ms));
     out.insert("scrubMs".into(), json!(scrub_ms));
     out.insert("scrubThumbAsset".into(), json!(scrub_thumb_asset));
-    out.insert("scrubChapterTitle".into(), json!(input.scrub_chapter_title.trim()));
+    out.insert("scrubChapterTitle".into(), json!(if active { input.scrub_chapter_title.trim() } else { "" }));
     out.insert("speed".into(), json!(speed));
     out.insert("volume".into(), json!(volume));
     out.insert("muted".into(), json!(volume <= 0.0));
-    out.insert("canNext".into(), json!(input.can_next));
-    out.insert("canPrev".into(), json!(input.can_prev));
+    out.insert("canNext".into(), json!(active && input.can_next));
+    out.insert("canPrev".into(), json!(active && input.can_prev));
     out.insert("showDanmaku".into(), json!(input.show_danmaku));
     out.insert("danmakuEnabled".into(), json!(input.danmaku_enabled));
     out.insert("showSubtitles".into(), json!(input.show_subtitles));
     out.insert("subtitlesEnabled".into(), json!(input.subtitles_enabled));
-    out.insert("sleepLabel".into(), json!(input.sleep_label.trim()));
-    out.insert("sleepEndOfTrack".into(), json!(input.sleep_end_of_track));
-    out.insert("loopA".into(), json!(input.loop_a));
-    out.insert("loopB".into(), json!(input.loop_b));
-    out.insert("loopCount".into(), json!(input.loop_count));
+    out.insert("sleepRemainingMinutes".into(), json!(if active { input.sleep_remaining_minutes } else { None }));
+    out.insert("sleepEndOfTrack".into(), json!(active && input.sleep_end_of_track));
+    out.insert("loopA".into(), json!(if active { input.loop_a } else { None }));
+    out.insert("loopB".into(), json!(if active { input.loop_b } else { None }));
+    out.insert("loopCount".into(), json!(if active { input.loop_count } else { 0 }));
     out.insert("chapters".into(), Value::Array(project_chapters(input.chapters)));
-    out.insert("gestureHud".into(), project_gesture_hud(input.gesture_hud));
+    out.insert("gestureHud".into(), if active { project_gesture_hud(input.gesture_hud) } else { Value::Null });
     out.insert("autoNext".into(), auto_next);
     out.insert("liveOnline".into(), json!(input.live_online));
     out.insert("liveQuality".into(), json!(live_quality));
     out.insert("liveQualityLabel".into(), json!(live_quality_label));
-    out.insert("liveQualities".into(), Value::Array(project_live_qualities(status)));
+    out.insert("liveQualities".into(), Value::Array(if active && is_live { project_live_qualities(status) } else { Vec::new() }));
     out.insert("liveLineIndex".into(), json!(live_line_index));
-    out.insert("liveLines".into(), json!(status.lines));
+    out.insert("liveLines".into(), json!(if active && is_live { status.lines.as_slice() } else { &[] }));
     out.insert("liveNotice".into(), live_notice);
     out.insert("coarse".into(), json!(input.coarse));
     out.insert("reduced".into(), json!(input.reduced));
@@ -277,36 +302,36 @@ pub(crate) fn player_stage_projection(
     Value::Object(out)
 }
 
-/// Validates a `PlayerActionOp` against authoritative playback & window state.
+/// Validates a `PlayerActionOp` against authoritative playback & stage context.
 pub(crate) fn resolve_player_action(
     op: &PlayerActionOp,
     status: &Status,
-    playing: bool,
+    stage_active: bool,
     fullscreen: bool,
     pip: bool,
     locked: bool,
 ) -> PlayerHostCommand {
     let run = |cmd: &'static str, val: Value| PlayerHostCommand::Action(Action::Run(cmd, val));
     match op {
-        PlayerActionOp::ToggleLock if fullscreen && !pip => run("player.lock", Value::Null),
+        PlayerActionOp::ToggleLock if stage_active && fullscreen && !pip => {
+            run("player.lock", Value::Null)
+        }
         PlayerActionOp::ToggleLock => PlayerHostCommand::None,
-        PlayerActionOp::SetControlsVisible { visible } => {
+        PlayerActionOp::SetControlsVisible { visible } if stage_active => {
             PlayerHostCommand::SetControlsVisible(*visible)
         }
         PlayerActionOp::ScrubPreview { ms: None } => PlayerHostCommand::ScrubPreview(None),
-        _ if locked => PlayerHostCommand::None,
+        _ if locked || !stage_active => PlayerHostCommand::None,
         PlayerActionOp::Toggle => run("player.toggle", Value::Null),
-        PlayerActionOp::Seek { ms } if playing && !status.live && status.duration_ms > 0 => {
+        PlayerActionOp::Seek { ms } if !status.live && status.duration_ms > 0 => {
             run("player.seek", json!((*ms).min(status.duration_ms)))
         }
         PlayerActionOp::SeekRelative { delta_ms }
-            if playing && !status.live && status.duration_ms > 0 && *delta_ms != 0 =>
+            if !status.live && status.duration_ms > 0 && *delta_ms != 0 =>
         {
             PlayerHostCommand::SeekRelative((*delta_ms).clamp(-MAX_SEEK_RELATIVE_MS, MAX_SEEK_RELATIVE_MS))
         }
-        PlayerActionOp::ScrubPreview { ms: Some(ms) }
-            if playing && !status.live && status.duration_ms > 0 =>
-        {
+        PlayerActionOp::ScrubPreview { ms: Some(ms) } if !status.live && status.duration_ms > 0 => {
             PlayerHostCommand::ScrubPreview(Some((*ms).min(status.duration_ms)))
         }
         PlayerActionOp::SetVolume { volume } if volume.is_finite() => {
@@ -314,32 +339,30 @@ pub(crate) fn resolve_player_action(
         }
         PlayerActionOp::ToggleMute => run("player.volume", Value::Null),
         PlayerActionOp::SetSpeed { speed }
-            if playing && !status.live && speed.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(speed) =>
+            if !status.live && speed.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(speed) =>
         {
             run("player.speed", json!(*speed))
         }
-        PlayerActionOp::SetQuality { quality } if playing && status.qualities.contains(quality) => {
+        PlayerActionOp::SetQuality { quality } if status.qualities.contains(quality) => {
             run("player.quality", json!(*quality))
         }
         PlayerActionOp::SetAudioQuality { quality }
-            if playing && !status.live && status.audio_qualities.contains(quality) =>
+            if !status.live && status.audio_qualities.contains(quality) =>
         {
             run("player.audioQuality", json!(*quality))
         }
-        PlayerActionOp::SetLine { index } if playing && status.live && *index < status.lines.len() => {
+        PlayerActionOp::SetLine { index } if status.live && *index < status.lines.len() => {
             run("player.line", json!(*index))
         }
         PlayerActionOp::ToggleFullscreen => run("player.fullscreen", Value::Null),
-        PlayerActionOp::TogglePip if playing && !status.live => run("player.pip", Value::Null),
-        PlayerActionOp::ToggleDanmaku if playing => run("player.danmaku", Value::Null),
-        PlayerActionOp::ToggleSubtitles if playing && !status.live => {
-            run("player.subtitles", Value::Null)
-        }
-        PlayerActionOp::Screenshot if playing && !pip && !status.audio_only => {
+        PlayerActionOp::TogglePip if !status.live => run("player.pip", Value::Null),
+        PlayerActionOp::ToggleDanmaku => run("player.danmaku", Value::Null),
+        PlayerActionOp::ToggleSubtitles if !status.live => run("player.subtitles", Value::Null),
+        PlayerActionOp::Screenshot if !pip && !status.audio_only => {
             run("player.screenshot", Value::Null)
         }
         PlayerActionOp::SetAudioFocus { enabled }
-            if playing && (*enabled || status.stream_info["audioOnly"] != true) =>
+            if *enabled || status.stream_info["audioOnly"] != true =>
         {
             run("player.audioFocus", json!(*enabled))
         }
@@ -412,6 +435,7 @@ mod tests {
         });
         let input = PlayerStageInput {
             active: true,
+            is_live_route: false,
             status: &status,
             title: "  Acoustic Session  ",
             poster_url: "http://127.0.0.1:8080/media/poster-1",
@@ -435,7 +459,7 @@ mod tests {
             danmaku_enabled: true,
             show_subtitles: true,
             subtitles_enabled: false,
-            sleep_label: "15m",
+            sleep_remaining_minutes: Some(15),
             sleep_end_of_track: false,
             loop_a: Some(10_000),
             loop_b: Some(30_000),
@@ -487,6 +511,7 @@ mod tests {
         status.line = 99;
         let input = PlayerStageInput {
             active: true,
+            is_live_route: true,
             status: &status,
             title: "Live Room",
             poster_url: "",
@@ -510,7 +535,7 @@ mod tests {
             danmaku_enabled: true,
             show_subtitles: false,
             subtitles_enabled: false,
-            sleep_label: "",
+            sleep_remaining_minutes: None,
             sleep_end_of_track: false,
             loop_a: None,
             loop_b: None,

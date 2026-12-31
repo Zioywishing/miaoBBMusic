@@ -11,7 +11,11 @@ import { ClipScope, HitMode, SlotKind, taffy } from '@lim/ui-core';
 import type { NodeHandle, TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
 import { LimNode, computed, createSlot, fixed, readProp } from '@lim/signals-runtime';
 import type { LimChild, NodeAttachment, Prop, Scope } from '@lim/signals-runtime';
-import { createScrollController, registerPrimaryScroll } from '../native/scroll';
+import {
+  createScrollController,
+  registerDrawerScroll,
+  registerPrimaryScroll,
+} from '../native/scroll';
 import type { ScrollControllerHandle, ScrollStateEvent } from '../native/scroll';
 import { isReactiveAccessor, mergeTaffyStyle, toTaffyDim } from './Flex';
 
@@ -21,6 +25,7 @@ export interface ScrollViewProps {
   readonly height?: Prop<number | '100%' | undefined> | undefined;
   readonly initialOffset?: readonly [number, number] | undefined;
   readonly primary?: boolean | undefined;
+  readonly drawer?: boolean | undefined;
   readonly onScrollStateChange?: ((event: ScrollStateEvent) => void) | undefined;
   readonly scrollEventThreshold?: number | undefined;
   readonly contentStyle?: Prop<TaffyStyle | undefined> | undefined;
@@ -115,6 +120,8 @@ export function ScrollView(
 
     const unregisterPrimary =
       props.primary === true && ctrl.id !== null ? registerPrimaryScroll(ctrl.id) : null;
+    const unregisterDrawer =
+      props.drawer === true && ctrl.id !== null ? registerDrawerScroll(ctrl.id) : null;
     const unsubscribeState =
       props.onScrollStateChange !== undefined
         ? ctrl.subscribe(props.onScrollStateChange, props.scrollEventThreshold)
@@ -124,6 +131,7 @@ export function ScrollView(
 
     return () => {
       unsubscribeState?.();
+      unregisterDrawer?.();
       unregisterPrimary?.();
       ctrl.destroy();
     };

@@ -173,19 +173,22 @@ export interface WatchProjection {
   readonly pip: boolean;
   readonly coarse: boolean;
   readonly loadFailure: LoadFailure | null;
-  readonly errorState: WatchErrorState | null;
+  readonly failureReason?: string | null | undefined;
+  readonly hasFocusComment?: boolean | undefined;
+  readonly errorState?: WatchErrorState | null | undefined;
   readonly stage: PlayerStageProjection;
   readonly detail: WatchDetailInfo | null;
-  readonly activeTab: WatchTabId;
+  readonly activeTab?: WatchTabId | undefined;
   readonly selectedTab?: string | undefined;
-  readonly availableTabs: readonly WatchTabId[];
+  readonly availableTabs?: readonly WatchTabId[] | undefined;
   readonly resumePrompt: WatchResumePromptProjection | null;
   readonly aiSummary: WatchAiSummaryProjection;
   readonly discussion: DiscussionProjection | null;
   readonly tracks: TracksPanelProjection | null;
   readonly episodes: {
-    readonly activeList: EpisodeListTabId;
-    readonly availableLists: readonly EpisodeListTabId[];
+    readonly activeList?: EpisodeListTabId | undefined;
+    readonly availableLists?: readonly EpisodeListTabId[] | undefined;
+    readonly requestedList?: string | undefined;
     readonly queueEnabled: boolean;
     readonly playMode: 'order' | 'single' | 'shuffle';
     readonly autoNext: boolean;

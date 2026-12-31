@@ -298,11 +298,18 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
     const p = projection();
     return p.loopA !== null && p.loopB !== null && p.loopB > p.loopA;
   });
+  const resolvedSleepText = computed(() => {
+    const p = projection();
+    if (p.sleepRemainingMinutes != null && p.sleepRemainingMinutes > 0) {
+      return `${Math.ceil(p.sleepRemainingMinutes)} 分钟`;
+    }
+    return p.sleepLabel?.trim() ?? '';
+  });
   const sleepActive = computed(() => {
     const p = projection();
     return (
       p.sleepFading ||
-      p.sleepLabel.trim().length > 0 ||
+      resolvedSleepText().length > 0 ||
       (p.sleepMode.length > 0 && p.sleepMode !== 'off')
     );
   });
@@ -311,11 +318,16 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
     if (p.sleepFading) return '音量渐弱中，即将自动暂停…';
     if (p.sleepMode === 'end-of-track') return '当前视频播完后自动停止';
     if (p.sleepMode === 'end-of-queue') return '当前队列播完后自动停止';
-    return p.sleepLabel.trim().length > 0 ? `将在 ${p.sleepLabel} 后渐弱暂停` : '';
+    const txt = resolvedSleepText();
+    return txt.length > 0 ? `将在 ${txt} 后渐弱暂停` : '';
   });
   const activePresetMinutes = computed<number | null>(() => {
     if (!sleepActive()) return 0;
-    const match = /^(\d+)/.exec(projection().sleepLabel.trim());
+    const p = projection();
+    if (p.sleepRemainingMinutes != null && p.sleepRemainingMinutes > 0) {
+      return Math.ceil(p.sleepRemainingMinutes);
+    }
+    const match = /^(\d+)/.exec(resolvedSleepText());
     return match ? Number(match[1]) : null;
   });
 

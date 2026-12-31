@@ -20,6 +20,7 @@ type Press = {
   queueRow: number | null;
   overlay: 'drawer' | 'queue' | 'menu' | 'other' | null;
   split: boolean;
+  locked?: boolean;
   held: boolean;
   boosting: boolean;
   canBack: boolean;
@@ -241,6 +242,7 @@ function press(e: Press) {
     }
   }
   if (e.editing || e.palette) return key ? { effect: b } : null;
+  if (e.locked && e.stage) return null;
   if (chord && 'MoveQueue' in chord) {
     if ((e.overlay && e.overlay !== 'queue') || e.queueRow === null) return null;
     const to = e.queueRow + chord.MoveQueue;
@@ -280,6 +282,23 @@ function press(e: Press) {
         return scroll(0, 0.8);
       default:
         return null;
+    }
+  }
+  if (e.overlay === 'drawer' || e.overlay === 'queue') {
+    const scroll = (pixels: number, pages: number, edge: number | null = null) => ({
+      effect: { Scroll: { lane: 'drawer', pixels, pages, edge } },
+    });
+    switch (key) {
+      case 'Home':
+        return scroll(0, 0, 0);
+      case 'End':
+        return scroll(0, 0, 1);
+      case 'PageUp':
+        return scroll(0, -0.8);
+      case 'PageDown':
+        return scroll(0, 0.8);
+      default:
+        break;
     }
   }
   if (b === 'Palette') return { effect: 'Palette', release: true };

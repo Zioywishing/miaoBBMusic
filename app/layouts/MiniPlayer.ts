@@ -87,6 +87,7 @@ export interface MiniPlayerHandle {
   readonly active: () => boolean;
   readonly visible: () => boolean;
   readonly miniMatrixSlot: SlotHandle<'matrix'>;
+  readonly miniProgressSlot: SlotHandle<'matrix'>;
 }
 
 type FadePhase = 'hidden' | 'entering' | 'shown' | 'exiting';
@@ -261,6 +262,10 @@ function buildMiniSnapshot(
   reduced: boolean,
 ): MiniDisplaySnapshot {
   const mobile = viewportWidth <= NARROW_BREAKPOINT;
+  const formattedSleepLabel =
+    mini.sleepRemainingMinutes != null && mini.sleepRemainingMinutes > 0
+      ? `${Math.ceil(mini.sleepRemainingMinutes)} 分钟`
+      : (mini.sleepLabel?.trim() ?? '');
   const plan = controlsEvent({
     type: 'mini',
     mobile,
@@ -273,11 +278,11 @@ function buildMiniSnapshot(
     canNext: mini.canNext,
     queue: mini.queue,
     sleepMode: mini.sleepMode,
-    sleepLabel: mini.sleepLabel.trim().length > 0,
+    sleepLabel: formattedSleepLabel.length > 0,
     fading: mini.sleepFading,
   });
 
-  const rawLabel = plan.extra ?? mini.sleepLabel;
+  const rawLabel = plan.extra ?? formattedSleepLabel;
   const extra = rawLabel.length > 0 ? `· ${rawLabel}` : '';
 
   const buttons: MiniControlItem[] = plan.buttons.map((btn, idx) => ({
@@ -1285,5 +1290,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     active,
     visible: () => untrack(displaySnapshotSig) !== null,
     miniMatrixSlot: miniMatrixRef.handle,
+    miniProgressSlot: progressMatrixRef.handle,
   };
 }

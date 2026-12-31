@@ -246,6 +246,7 @@ function DrawerPanelBody(
       scope,
       {
         axes: 'vertical',
+        drawer: true,
         width: panelWidth,
         height: scrollHeight,
         contentStyle: fixed({

@@ -831,4 +831,191 @@ describe('Live room & real-time chat panel', () => {
     h.clickNode(loginBtn[0]!);
     expect(intents).toContainEqual({ kind: 'liveAction', op: 'goLogin' });
   });
+
+  test('w5fix_b12_live_fullscreen_split_drawer_shrinks_stage_width', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const controls = createPlayerControlsStore();
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+
+    let lastStageWidth = 0;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+        return { id: 1 };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+      },
+      unbindStage() {},
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    try {
+      store.sync(
+        makeProjection({
+          mode: 'room',
+          fullscreen: true,
+          room: makeRoomDetail({ isLive: true }),
+          stage: {
+            active: true,
+            live: true,
+            videoReady: true,
+            paused: false,
+            ended: false,
+            loading: false,
+            error: null,
+            audioOnly: false,
+            audioFocus: false,
+            fullscreen: true,
+            pip: false,
+            pipSupported: false,
+            locked: false,
+            controlsVisible: true,
+            drawerOpen: true,
+            drawerSplit: true,
+            boostActive: false,
+            gesturesEnabled: true,
+            title: 'Live',
+            posterAsset: '',
+            aspectRatio: 'fit',
+            mirrorHorizontal: false,
+            positionMs: 0,
+            durationMs: 0,
+            bufferedMs: 0,
+            scrubMs: null,
+            scrubThumbAsset: '',
+            scrubChapterTitle: '',
+            speed: 1,
+            volume: 1,
+            muted: false,
+            canNext: false,
+            canPrev: false,
+            showDanmaku: true,
+            danmakuEnabled: true,
+            showSubtitles: false,
+            subtitlesEnabled: false,
+            sleepLabel: '',
+            sleepEndOfTrack: false,
+            loopA: null,
+            loopB: null,
+            loopCount: 0,
+            chapters: [],
+            gestureHud: null,
+            autoNext: null,
+            liveOnline: true,
+            liveQuality: 10000,
+            liveQualityLabel: '原画',
+            liveQualities: [],
+            liveLineIndex: 0,
+            liveLines: [],
+            liveNotice: null,
+            coarse: false,
+            reduced: true,
+            safeTop: 0,
+            safeRight: 0,
+            safeBottom: 0,
+            safeLeft: 0,
+          },
+        }),
+      );
+      activeApp = mountLimApp(
+        (scope) =>
+          LiveView(scope, {
+            width: () => 1280,
+            height: () => 800,
+            viewportHeight: () => 800,
+            frame: () => makeFrame(1280, 800),
+            safeTop: () => 0,
+            safeRight: () => 0,
+            safeBottom: () => 0,
+            safeLeft: () => 0,
+            dark: () => false,
+            reduced: () => true,
+            interactions: h.interactions,
+            store,
+            controls,
+            overlay,
+          }),
+        { viewport: 1, root: h.root },
+      );
+      flushAll();
+      expect(lastStageWidth).toBe(920);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+    }
+  });
+
+  test('w5fix_b19_live_chat_trim_at_200_cap_preserves_reading_anchor', () => {
+    const h = setupHarness(416, 700);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const initial200 = Array.from({ length: 200 }, (_, i) => makeMessage(i + 1));
+    const room = makeRoomDetail({ messages: initial200 });
+    store.sync(makeProjection({ mode: 'room', room }));
+
+    let chatCtrl: VirtualListController | null = null;
+    activeApp = mountLimApp(
+      (scope) =>
+        LiveChatPanel(scope, {
+          room: () => store.room() ?? room,
+          width: () => 416,
+          height: () => 700,
+          safeBottom: () => 0,
+          primaryScroll: true,
+          palette: () => LIGHT_PALETTE,
+          interactions: h.interactions,
+          reduced: () => true,
+          store,
+          overlay,
+          onListController: (ctrl) => {
+            chatCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+    expect(chatCtrl).not.toBeNull();
+
+    // User scrolls up to read earlier messages around offset 600 (autoScroll becomes false).
+    chatCtrl!.scrollToOffset(600, false);
+    chatCtrl!.syncScrollOffset(600);
+    flushAll();
+    expect(store.autoScroll()).toBe(false);
+
+    // 5 new messages arrive at the 200-cap, evicting dm-1..dm-5 from the head.
+    const shifted200 = Array.from({ length: 200 }, (_, i) => makeMessage(i + 6));
+    store.sync(
+      makeProjection({
+        mode: 'room',
+        room: makeRoomDetail({ messages: shifted200 }),
+      }),
+    );
+    flushAll();
+
+    // Scroll offset must be compensated downward by evicted head height so the reading anchor stays pinned.
+    const sid = Array.from(h.activeScrolls)[0]!;
+    const compensatedY = g.__lim_scroll!.offset(sid)[1];
+    expect(compensatedY).toBeLessThan(600);
+    expect(compensatedY).toBeGreaterThan(200);
+  });
 });

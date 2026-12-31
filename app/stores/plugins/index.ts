@@ -790,7 +790,14 @@ export interface PluginDetailStore {
   triggerControllerJob(): void;
   runControllerCommand(actionKey: string): void;
   panelHit(hitIndex: number, mount: string, revision: number): void;
-  panelSlider(hitIndex: number, value: number, mount?: string, paramIndex?: number): void;
+  panelSlider(
+    hitIndex: number,
+    value: number,
+    mount?: string,
+    paramIndex?: number,
+    revision?: number,
+    dragContinue?: boolean,
+  ): void;
   setPreset(presetIndex: number, presetLabel?: string): void;
   setParam(index: number, normalizedValue: number, paramId?: string): void;
   runTask(taskId: string): void;
@@ -1075,7 +1082,14 @@ export function createPluginDetailStore(
     });
   }
 
-  function panelSlider(hitIndex: number, value: number, mount?: string, paramIndex?: number): void {
+  function panelSlider(
+    hitIndex: number,
+    value: number,
+    mount?: string,
+    paramIndex?: number,
+    revision?: number,
+    dragContinue?: boolean,
+  ): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
     const panel = cur.panel;
@@ -1086,6 +1100,9 @@ export function createPluginDetailStore(
       rawParamIndex !== undefined && Number.isFinite(rawParamIndex) && rawParamIndex >= 0
         ? Math.floor(rawParamIndex)
         : undefined;
+    const rawRev = revision !== undefined ? revision : panel?.revision;
+    const resolvedRevision =
+      rawRev !== undefined && Number.isSafeInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
     emitIntent({
       kind: 'extensionAction',
       op: 'panelSlider',
@@ -1094,6 +1111,8 @@ export function createPluginDetailStore(
       value: clampUnit(value),
       ...(resolvedMount !== undefined ? { mount: resolvedMount } : {}),
       ...(resolvedParamIndex !== undefined ? { paramIndex: resolvedParamIndex } : {}),
+      ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
+      ...(dragContinue === true ? { dragContinue: true } : {}),
     });
   }
 

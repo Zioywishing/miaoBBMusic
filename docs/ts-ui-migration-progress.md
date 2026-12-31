@@ -625,6 +625,67 @@
 
 ---
 
+## Wave 5 终轮独立双审定向收口（基于 `11a3e6c`，28 项闭合 + 5 项理性跳过）
+
+> 对应终轮独立只读双审（GPT-6.3-Astra Max，`1b1153e7`）结论的单轮定向收口。全部 **19 项类别 2 缺陷**均严格执行「先写最小失败复现测试确认红测 → 直击根因最小修复 → 转绿验证」闭环。
+
+### 1. 类别 1 · 规范级直修（9/9 闭合）
+- **`A01`（Rust 零展示策略 / 中文 / Tab 过滤）**：移除 [src/app/media.rs](../src/app/media.rs) 中文 `"分钟"` 与 [src/app/render.rs](../src/app/render.rs) `sleep_label_ascii()`，改为下发数值 `sleepRemainingMinutes` 由 TS [MiniPlayer.ts](../app/layouts/MiniPlayer.ts) / [PlayerControls.ts](../app/features/playback/PlayerControls.ts) 格式化；移除 [src/projections/drawer.rs](../src/projections/drawer.rs) 音画质标签拼装与默认队列 Tab 策略；移除 [src/projections/watch.rs](../src/projections/watch.rs) 错误分类与阅读/选集 Tab 过滤，全部收归 [app/stores/watch/index.ts](../app/stores/watch/index.ts) 与 [app/stores/drawer/index.ts](../app/stores/drawer/index.ts)。
+- **`A02`（抽屉长列表虚拟化）**：[SubtitlesSection.ts](../app/features/drawer/SubtitlesSection.ts)、[QueueSection.ts](../app/features/drawer/QueueSection.ts)、[DownloadSection.ts](../app/features/drawer/DownloadSection.ts) 均切换至 [VirtualList.ts](../app/components/VirtualList.ts)（同步覆盖 `VideoDetail/readingTabs.ts` 与 `PlayerDrawerHost.ts`）。
+- **`A03`（StageSurface / Timeline 销毁失败可重试）**：[PlayerStageView.ts](../app/features/playback/PlayerStageView.ts) 与 [PlayerTimeline.ts](../app/features/playback/PlayerTimeline.ts) 仅在宿主 `unbindStage`/`unbindTimeline` 成功后置空句柄，并新增 `w5fix_a03` 重试单测。
+- **`A04`（A1 全屏转场全周期零 `PictureRecorder` 重录）**：[src/bindings/stage_surface.rs](../src/bindings/stage_surface.rs) 在 `StageSurfaceStore` 级缓存最近一次 `(DanmakuSignature, sk::Picture)` 与 `(SubtitleSignature, sk::Picture)`（`stop_media` / 切视频时清理），全屏 `Show` 重绑直接复用矢量 `SkPicture`；强化 `w5_a1_fullscreen_transition_records_zero_pictures` 同时断言 `5_250ms` 有效弹幕与有效本地歌词均非空、且进/退全屏**触发前**快照基线全程 `+0` 次重录。
+- **`A05`（播放域权威上下文守卫）**：`LiveActionOp`（画质/线路/弹幕切换）强制校验 `live` 房间 + `status.live` + `!locked`；`PlayerActionOp` 播控/Seek 校验 `in_stage()`；`DrawerActionOp::QueueClear` / `WatchActionOp::ClearQueue` 统一校验队列启用且非空。
+- **`A06`（本地歌词写操作版本绑定）**：[SubtitlesSection.ts](../app/features/drawer/SubtitlesSection.ts) 打开编辑/重命名/删除弹窗时捕获 `baseVersion`；[src/projections/drawer.rs](../src/projections/drawer.rs) 对既有本地歌词写操作严格要求 `req_version == current_version`（补 `w5fix_a06_local_lyrics_mutation_requires_matching_version`）。
+- **`A07`（Palette `settings.update` 权限收窄）**：[src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs) 严格限制命令面板 `settings.update` 仅允许单键 `{"themeMode": "system" | "light" | "dark"}`（补单测）。
+- **`A08`（Confirm 取消立即作废宿主确认凭据）**：[app/App.ts](../app/App.ts) `openConfirm` 补 `onCancel` 派发 `retryMutation { seq, cancel: true }`，[src/app/input.rs](../src/app/input.rs) 匹配后立即 `retry_confirm.take()`（补 `w5fix_a08_confirm_cancel_invalidates_host_ticket`）。
+- **`A09`（ExtensionPanel 滑块 `(mount, revision)` 租约校验）**：[ExtensionPanelSurface.ts](../app/features/plugins/ExtensionPanelSurface.ts) 滑块点击/拖动携带 `(mount, revision, dragContinue)`；[src/extensions.rs](../src/extensions.rs) 取消静默补填 `mount`，点击/起拖强校验 `revision == session.revision`，同次连续拖动允许 `revision <= session.revision`。
+
+### 2. 类别 2 · 正常路径缺陷（19/19 先红后绿闭合）
+- **播放核心与手势（6 项）**：
+  - `B01`（视频 A→B→返回 A 舞台不串台）：`w5fix_b01_inactive_stage_does_not_project_or_control_background_video`（红→绿）
+  - `B02`（播放错误层重试重启流 `player.retry`）：`w5fix_b02_stage_error_retry_restarts_playback_stream`（红→绿）
+  - `B03`（左半屏纵滑亮度实时原生调暗层，零重录）：`w5fix_b03_brightness_dims_rendered_stage_pixels`（红→绿）
+  - `B04`（双击快进/退 HUD 自动清理）：`w5fix_b04_double_tap_hud_auto_clears`（红→绿）
+  - `B05`（桌面全屏锁屏阻断快捷键穿透）：`w5fix_b05_locked_fullscreen_blocks_desktop_shortcuts`（红→绿）
+  - `B08`（自动连播倒计时字段对齐渲染）：`w5fix_b08_auto_next_countdown_renders_on_stage`（红→绿）
+- **VideoDetail 阅读区与评论（3 项）**：
+  - `B09`（宽屏视频与信息区独立滚动 + 窄屏标题随阅读收起吸顶且上方圆角归零）：`w5fix_b09_wide_independent_scroll_and_narrow_collapsible_header`（红→绿）
+  - `B10`（阅读 Tab 切换按视频隔离保留/恢复滚位）：`w5fix_b10_reading_tab_preserves_scroll_offset_per_video`（红→绿）
+  - `B11`（离开或切换视频静默清理该视频评论草稿）：`w5fix_b11_leaving_video_silently_clears_comment_draft`（红→绿）
+- **抽屉、插件、下载与歌词 SAF（6 项）**：
+  - `B12`（全屏 split 抽屉避让 360dp，不遮挡右端控件）：`w5fix_b12_fullscreen_split_drawer_shrinks_stage_width` & `w5fix_b12_live_fullscreen_split_drawer_shrinks_stage_width`（红→绿）
+  - `B13`（抽屉键盘滚动路由至 `drawer` 滚动栈 + `Alt+↑/↓` 队列重排）：`w5fix_b13_drawer_keyboard_scroll_and_alt_move_queue`（红→绿）
+  - `B14`（打开插件抽屉同步写/清 `extensions.drawer_id`）：`w5fix_b14_open_extension_drawer_sets_drawer_id_and_clears_on_close`（红→绿）
+  - `B15`（插件链移动与场景保存传入真实 `extensions.active_nodes()`）：`w5fix_b15_plugin_scene_save_uses_real_active_nodes`（红→绿）
+  - `B16`（冷启动直开下载抽屉同步宿主下载快照至单例 `DownloadsDomain`）：`w5fix_b16_cold_start_download_drawer_syncs_downloads_snapshot`（红→绿）
+  - `B17`（歌词文件导入/导出走宿主 `Action::Input` / `pick_document` / Android SAF）：`w5fix_b17_lyric_file_import_triggers_host_document_picker`（红→绿）
+- **Live 直播（2 项）**：
+  - `B18`（未开播直播间保持 `stage.live = true` 不退化为点播）：`w5fix_b18_offline_live_room_stays_in_live_stage_mode`（红→绿）
+  - `B19`（200 条上限顶部裁剪时按移除高度补偿 `VirtualList` 锚点）：`w5fix_b19_live_chat_trim_at_200_cap_preserves_reading_anchor`（红→绿）
+- **向前复查回归（2 项）**：
+  - `B20`（桌面 `PickResult::Input` 经序列票据 `pendingInput` 投影至纯 TS 输入框恢复备份/M3U8/歌词路径输入）：`w5fix_b20_desktop_pick_document_opens_host_input_and_submits`（红→绿）
+  - `B21`（静止页迷你播放器进度条经 `sync_slots()` 原生 `Matrix` Slot 平滑推进，零 JS 重入、零 Taffy 重排、`idle-tick = 0.00ms`）：`w5fix_b21_mini_player_progress_advances_on_static_page_with_zero_js_reentry`（红→绿）
+
+### 3. 明确理性跳过项（5 项，零改动）
+- `C01`（保留 `colorRevSlot` 命名）、`C02`（不强行预初始化 `lazySingleton`）、`C03`（不机械清扫 `self.editor` 字面量）；
+- `B06`（`scrubThumbUrl` videoshot 缩略图）与 `B07`（`bufferedMs` 底层 libmpv/ExoPlayer 缓冲上报）：经核查 `0.4.0` 基线 `6d8dfca` 从未接入该两项，属新功能而非 0.4.1 迁移回归，跳过以防范围蔓延。
+
+### 4. 收口全量实测验收摘要
+- **禁区与红线审计**：`lim/`、`src/core/`、`src/host/`、`tests/host_driver.rs` **0 diff**；`src/projections/{watch,player,drawer,live}.rs` 生产代码 **0 中文 / 0 转义中文**；`src/app/media.rs` 0 定时展示文案拼接。
+- **`just check-lim`**：**0 警告、0 失败**。
+- **`just check`**：**0 警告、0 失败**（`oxfmt` 411 文件、`tsc --noEmit` 0 errors、`oxlint` 414 文件 0 warnings / 0 errors、`bun test ./app` **591 pass / 0 fail / 19,980+ assertions**、`cargo +1.95.0 test --locked --workspace --features fixtures` **470 lib（含全部 15 项 `w5fix_*` + 强化 `w5_a1`）+ 12/12 `tests/host_driver.rs` + 全工作区 crate**、`ownership.py --check`、Python `unittest`、`extensions/tests/mbx/run.sh` 全绿）。
+- **`python3 -B tests/refactor/filter_probe.py`**：**3/3 PASS**。
+- **全量 34-case `tests/compare.py`（`artifacts/ts-ui-w5-fix/compare/`，不入 Git）**：**100/100 截图 0 错误**完成；目检 `1280x800/detail.png`、`390x844/detail.png` 与 `1280x800/live.png` 布局、独立滚动区与窄屏折叠结构正常。
+- **Release `examples/transition --first-cover`（`LC_ALL=C.UTF-8`，9/9 PASS）**：`1280x800` 暖态 `stage_ms = 31.34–33.13 ms`、`draw_p50 = 10.16–11.51 ms`、`completed_320ms = 15–17`；`2560x1600` 暖态 `stage_ms = 56.48–56.84 ms`；`780x1688` 暖态 `stage_ms = 35.18–35.46 ms`。
+- **Release `tests/refactor/paired.py --pairs 10`（`LC_ALL=C.UTF-8`，对比 `0.4.0` 基线，33 项指标）**：
+  - 全三分辨率 **`idle-tick p50 / p95 = 0.000 ms`**（确认 `B21` 零空闲轮询回归）；
+  - `1280x800`：`settings-scroll p95 = 0.859 ms`（**-24.3%**）、`theme-rebuild p50/p95 = 1.898 / 2.060 ms`（**-9.0% / -8.1%**）；
+  - `2560x1600`：`settings-scroll p95 = 4.046 ms`（**-22.7%**）、`theme-rebuild p50/p95 = 5.874 / 6.160 ms`（**-19.4% / -18.5%**）；
+  - `390x844`：`settings-scroll p95 = 0.003 ms`（**-99.2%**）、`home-settled = 225.27 ms`（+0.4%，与基线持平）。
+- **Android Debug APK（`just apk debug`）**：`BUILD SUCCESSFUL`，产出 `shells/android/app/build/outputs/apk/debug/app-debug.apk`（**148 MB**，0 编译警告）。
+
+---
+
 ## 踩坑备忘（每波必读，避免重复踩坑）
 
 1. **Taffy 0.16 包含块**：含 `Position.Absolute` 角标/浮层的容器必须显式写 `position: t.Position.Relative`，否则绝对定位子节点会逃逸到祖先容器。

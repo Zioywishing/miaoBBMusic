@@ -33,7 +33,8 @@ export interface MiniPlayerProjection {
   readonly canPrev: boolean;
   readonly queue: boolean;
   readonly sleepMode: boolean;
-  readonly sleepLabel: string;
+  readonly sleepLabel?: string | undefined;
+  readonly sleepRemainingMinutes?: number | null | undefined;
   readonly sleepFading: boolean;
   readonly positionMs: number;
   readonly durationMs: number;
@@ -289,6 +290,7 @@ function sameMini(a: MiniPlayerProjection | null, b: MiniPlayerProjection | null
     a.queue === b.queue &&
     a.sleepMode === b.sleepMode &&
     a.sleepLabel === b.sleepLabel &&
+    a.sleepRemainingMinutes === b.sleepRemainingMinutes &&
     a.sleepFading === b.sleepFading &&
     a.positionMs === b.positionMs &&
     a.durationMs === b.durationMs &&

@@ -122,29 +122,6 @@ fn is_current_episode(ep: &Value, detail: &Value, extra: &Value) -> bool {
         .any(|vid| !vid.is_empty() && (ep_key == vid || s(&ep["videoId"]) == vid))
 }
 
-fn classify_error_state(failure: Option<&str>) -> Option<(&'static str, bool)> {
-    let raw = failure?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let upper = raw.to_ascii_uppercase();
-    if upper.contains("PLAYBACK_CHEESE_UNSUPPORTED") || upper.contains("CHEESE") || upper.contains("CLASSROOM") {
-        return Some(("classroom", false));
-    }
-    if upper.contains("PLAYBACK_REGION_RESTRICTED")
-        || upper.contains("GEO_BLOCKED")
-        || upper.contains("REGION")
-        || upper.contains("-10403")
-        || upper.contains("AREA_LIMIT")
-    {
-        return Some(("region", false));
-    }
-    if upper.contains("PLAYBACK_VIP_OR_CHARGING_REQUIRED") || upper.contains("CHARGING_REQUIRED") || upper.contains("VIP") {
-        return Some(("vip", false));
-    }
-    Some(("network", true))
-}
-
 fn page_load_failure(page: &Page, loading: bool) -> Value {
     if loading {
         return Value::Null;
@@ -152,8 +129,7 @@ fn page_load_failure(page: &Page, loading: bool) -> Value {
     let Some(msg) = page.failure.as_deref().map(str::trim).filter(|m| !m.is_empty()) else {
         return Value::Null;
     };
-    let retryable = classify_error_state(Some(msg)).is_none_or(|(_, r)| r);
-    json!({ "phase": "initial", "message": msg, "retryable": retryable })
+    json!({ "phase": "initial", "message": msg, "retryable": true })
 }
 
 fn lookup_card_fact<'a>(card_facts: Option<&'a Value>, video_id: &str) -> Option<&'a Value> {
@@ -484,25 +460,10 @@ fn project_episodes(
         }))
         .collect();
 
-    let mut available_lists: Vec<&'static str> = Vec::new();
-    if !chapters.is_empty() { available_lists.push("chapters"); }
-    if total_season_eps > 0 || seasons.len() > 1 { available_lists.push("season"); }
-    if parts.len() > 1 { available_lists.push("parts"); }
-    if queue_enabled && !queue_items.is_empty() { available_lists.push("queue"); }
-
     let wanted = s(&route.params["watchQueue"]);
-    let active_list = available_lists
-        .iter()
-        .copied()
-        .find(|&l| l == wanted)
-        .or_else(|| available_lists.iter().copied().find(|&l| l == "season"))
-        .or_else(|| available_lists.iter().copied().find(|&l| l == "parts"))
-        .or_else(|| available_lists.first().copied())
-        .unwrap_or("parts");
     let play_mode = match reading.mode { "single" => "single", "shuffle" => "shuffle", _ => "order" };
     let payload = json!({
-        "activeList": active_list,
-        "availableLists": available_lists,
+        "requestedList": wanted,
         "queueEnabled": queue_enabled,
         "playMode": play_mode,
         "autoNext": reading.auto.unwrap_or_else(|| settings["autoPlayNext"] != false),
@@ -516,7 +477,12 @@ fn project_episodes(
         "chapters": chapters,
         "queueItems": queue_items,
     });
-    (payload, !available_lists.is_empty())
+    let has_lists = !chapters.is_empty()
+        || total_season_eps > 0
+        || seasons.len() > 1
+        || parts.len() > 1
+        || (queue_enabled && !queue_items.is_empty());
+    (payload, has_lists)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,33 +519,21 @@ fn watch_projection_with_queue(
         settings["showSubtitles"] != false,
         settings["showVideoChapters"] == true,
     );
-    let error_state = if !has_detail && !effective_loading {
-        classify_error_state(page.failure.as_deref())
-            .map_or(Value::Null, |(kind, retryable)| json!({ "kind": kind, "retryable": retryable }))
-    } else {
-        Value::Null
-    };
-    let (episodes_json, has_episode_lists) = project_episodes(
+    let (episodes_json, _has_episode_lists) = project_episodes(
         route, page, detail, settings, queue_enabled, reading, show_chapters, media_images,
     );
-    let mut available_tabs: Vec<&'static str> = Vec::new();
     let has_focus = route.params["watchFocusDismissed"] != true
         && (num(&route.params["focusRpid"]) > 0 || num(&route.params["focusRootRpid"]) > 0);
-    if !is_offline && (show_comments || has_focus) { available_tabs.push("comments"); }
-    if has_episode_lists { available_tabs.push("queue"); }
-    if !is_offline && show_related { available_tabs.push("related"); }
-    if show_subtitles { available_tabs.push("subtitles"); }
     let raw_wanted_tab = first(&route.params, &["watchSide", "watchMobile", "watchTab"]);
     let wanted_tab = match raw_wanted_tab {
         "browse" => "related",
         other => other,
     };
-    let active_tab = available_tabs
-        .iter()
-        .copied()
-        .find(|&t| t == wanted_tab)
-        .or_else(|| available_tabs.first().copied())
-        .unwrap_or("comments");
+    let failure_reason = if !has_detail && !effective_loading {
+        page.failure.as_deref().map(str::trim).filter(|m| !m.is_empty())
+    } else {
+        None
+    };
     let raw_related = list(&page.extra["related"]);
     let related_failed = !s(&page.extra["relatedError"]).is_empty();
     let related_items: Vec<Value> = raw_related
@@ -618,12 +572,11 @@ fn watch_projection_with_queue(
         "pip": pip,
         "coarse": coarse,
         "loadFailure": page_load_failure(page, effective_loading),
-        "errorState": error_state,
+        "failureReason": failure_reason,
+        "hasFocusComment": has_focus,
         "stage": stage_json,
         "detail": project_detail(page, detail, auth, card_facts, media_images),
-        "activeTab": active_tab,
         "selectedTab": wanted_tab,
-        "availableTabs": available_tabs,
         "resumePrompt": if has_detail {
             project_resume_prompt(route, page, detail, list(&detail["parts"]), settings, authenticated, attached, now_epoch_ms())
         } else { Value::Null },
@@ -1081,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn pgc_projection_and_error_classification_work() {
+    fn pgc_projection_emits_raw_facts_without_rust_policy_filtering() {
         let mut media = MediaImageStore::new();
         let route = Route::new("player", json!({ "videoId": "ep2001" }));
         let proj = watch_projection_with_queue(
@@ -1090,24 +1043,18 @@ mod tests {
         );
         assert_eq!(proj["route"], "player");
         assert_eq!(proj["detail"]["isPgc"], true);
-        assert_eq!(proj["episodes"]["activeList"], "season");
         assert_eq!(proj["episodes"]["episodes"][0]["id"], "ep2001");
-        assert!(!proj["availableTabs"].as_array().unwrap().contains(&json!("subtitles")));
-        for (msg, kind, retry) in [
-            ("PLAYBACK_CHEESE_UNSUPPORTED", "classroom", false),
-            ("PLAYBACK_REGION_RESTRICTED (-10403)", "region", false),
-            ("PLAYBACK_VIP_OR_CHARGING_REQUIRED", "vip", false),
-            ("connection reset", "network", true),
-        ] {
-            let mut failed = Page::default();
-            failed.failure = Some(msg.into());
-            let ep = watch_projection_with_queue(
-                &route, &failed, &auth_guest(), &json!({}), json!({}), None, None, false, ReadingQueue::default(),
-                None, false, false, false, false, false, false, 0, 0.0, 0, &mut media,
-            );
-            assert_eq!(ep["errorState"]["kind"], kind);
-            assert_eq!(ep["errorState"]["retryable"], retry);
-        }
+        assert_eq!(proj["showSubtitles"], false);
+        assert!(proj.get("errorState").is_none());
+        assert!(proj.get("availableTabs").is_none());
+        assert!(proj["episodes"].get("activeList").is_none());
+        let mut failed = Page::default();
+        failed.failure = Some("PLAYBACK_REGION_RESTRICTED (-10403)".into());
+        let ep = watch_projection_with_queue(
+            &route, &failed, &auth_guest(), &json!({}), json!({}), None, None, false, ReadingQueue::default(),
+            None, false, false, false, false, false, false, 0, 0.0, 0, &mut media,
+        );
+        assert_eq!(ep["failureReason"], "PLAYBACK_REGION_RESTRICTED (-10403)");
     }
 
     #[test]

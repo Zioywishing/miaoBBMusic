@@ -111,11 +111,16 @@ impl Media {
     }
     pub fn ui(&self, queue: &Queue, tracks: &Tracks, coarse: bool) -> Value {
         let mut v = queue.player_ui();
+        let sleep_remaining_minutes = self.timer.map(|end| {
+            end.saturating_duration_since(crate::motion::now())
+                .as_secs()
+                .div_ceil(60)
+        });
         merge(
             &mut v,
             json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,"screenLocked":self.locked,
           "coarsePointer":coarse,"danmakuEnabled":tracks.danmaku_enabled(),"subtitleActive":tracks.subtitles_enabled(),
-          "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(crate::motion::now()).as_secs().div_ceil(60)))}),
+          "sleepRemainingMinutes":sleep_remaining_minutes}),
         );
         v
     }
@@ -203,6 +208,13 @@ impl App {
         };
         let same = plan.same;
         let stage = self.in_stage();
+        if !same {
+            self.scene
+                .script
+                .stage_surface()
+                .borrow_mut()
+                .clear_media_caches();
+        }
         self.close_drawer();
         self.close_modal(true);
         let route = match &a {
@@ -318,6 +330,11 @@ impl App {
         let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
         self.tray_view = Value::Null;
         self.player.stop();
+        self.scene
+            .script
+            .stage_surface()
+            .borrow_mut()
+            .clear_media_caches();
         self.finish_extension_update();
         self.tracks.clear();
         let _ = self.queue.handle("queue.close", Value::Null, 0);
@@ -896,8 +913,9 @@ impl App {
         let (host, tx) = (self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             let owner = super::navigation::download_controller(&tx);
-            let result = crate::download_batch::candidates(&host, input, &owner).await;
-            let _ = tx.send(Event::DownloadOptions(job, result));
+            let (snapshot, result) =
+                crate::download_batch::candidates_with_snapshot(&host, input, &owner).await;
+            let _ = tx.send(Event::DownloadOptions(job, result, snapshot));
         });
     }
 }

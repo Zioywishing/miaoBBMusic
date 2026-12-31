@@ -278,18 +278,12 @@ impl App {
         }
     }
 
-    fn sleep_label_ascii(&self) -> String {
-        self.media
-            .timer
-            .map(|end| {
-                format!(
-                    "{}m",
-                    end.saturating_duration_since(crate::motion::now())
-                        .as_secs()
-                        .div_ceil(60)
-                )
-            })
-            .unwrap_or_default()
+    fn sleep_remaining_minutes(&self) -> Option<u64> {
+        self.media.timer.map(|end| {
+            end.saturating_duration_since(crate::motion::now())
+                .as_secs()
+                .div_ceil(60)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,7 +327,7 @@ impl App {
         let drawer_split = self.active_drawer.as_deref().is_some_and(|sec| {
             full && w >= 960. && !crate::projections::drawer::is_live_selector(self.player.status.live, sec)
         });
-        let sleep_label = self.sleep_label_ascii();
+        let sleep_remaining_minutes = self.sleep_remaining_minutes();
         let chapters_from_tracks: Vec<Value> = self
             .tracks
             .chapters_list()
@@ -347,9 +341,8 @@ impl App {
                 .as_array()
                 .map_or(&[][..], Vec::as_slice)
         };
-        let auto_next = &player_ui["autoNext"];
-        let auto_next_title = s(&auto_next["title"]);
-        let auto_next_seconds = auto_next["seconds"].as_u64().filter(|&v| v > 0);
+        let auto_next_title = s(&player_ui["autoNextTarget"]["title"]);
+        let auto_next_seconds = player_ui["autoNextSeconds"].as_u64().filter(|&v| v > 0);
         let live_online = if is_live_route {
             room["liveStatus"].as_u64().unwrap_or(0) == 1 || room["isLive"] == true
         } else {
@@ -357,6 +350,7 @@ impl App {
         };
         let input = crate::projections::player::PlayerStageInput {
             active: in_stage,
+            is_live_route,
             status: &self.player.status,
             title,
             poster_url,
@@ -364,7 +358,7 @@ impl App {
             mirror_horizontal: self.tray_view["mirrorHorizontal"] == true,
             fullscreen: self.fullscreen(),
             pip: self.pip,
-            pip_supported: self.platform.supports_pip() && !self.player.status.live,
+            pip_supported: self.platform.supports_pip() && !self.player.status.live && !is_live_route,
             locked: self.media.locked,
             controls_visible: self.media.visible || self.keep_video_controls(),
             drawer_open: self.active_drawer.is_some(),
@@ -377,14 +371,14 @@ impl App {
             can_next: self.queue.can_next(),
             can_prev: self.queue.can_prev(),
             show_danmaku: self.scene.preferences.comments,
-            danmaku_enabled: if self.player.status.live {
+            danmaku_enabled: if self.player.status.live || is_live_route {
                 self.live_chat.is_enabled()
             } else {
                 self.tracks.danmaku_enabled()
             },
             show_subtitles: self.scene.preferences.subtitles,
             subtitles_enabled: self.tracks.subtitles_enabled(),
-            sleep_label: &sleep_label,
+            sleep_remaining_minutes,
             sleep_end_of_track: self.media.stop_at.as_deref() == Some("end-of-track"),
             loop_a: player_ui["loopA"].as_u64(),
             loop_b: player_ui["loopB"].as_u64(),
@@ -588,6 +582,7 @@ impl App {
             .and_then(overlays::update_modal_payload);
         let action_banner_payload = overlays::action_banner_payload(self.notice.as_ref());
         let retry_confirm_payload = overlays::retry_confirm_payload(self.retry_confirm.as_ref());
+        let pending_input_payload = overlays::pending_input_payload(self.pending_input.as_ref());
 
         let dark_resolved = {
             let mode = settings["themeMode"]
@@ -638,7 +633,7 @@ impl App {
                 } else {
                     None
                 };
-            let sleep_label = self.sleep_label_ascii();
+            let sleep_remaining_minutes = self.sleep_remaining_minutes();
             let sleep_mode = self
                 .media
                 .stop_at
@@ -671,7 +666,7 @@ impl App {
                     coarse: self.coarse,
                     aspect_ratio: s(&self.tray_view["aspectRatio"]),
                     mirror_horizontal: self.tray_view["mirrorHorizontal"] == true,
-                    sleep_label: &sleep_label,
+                    sleep_remaining_minutes,
                     sleep_mode,
                     sleep_fading: route.params["playerUi"]["sleepFading"] == true,
                     downloads_state: &self.media.downloads,
@@ -771,7 +766,7 @@ impl App {
                 "canPrev": self.queue.can_prev(),
                 "queue": self.scene.preferences.queue,
                 "sleepMode": player_ui["sleepMode"].as_str().is_some_and(|m| m != "off"),
-                "sleepLabel": s(&player_ui["sleepLabel"]),
+                "sleepRemainingMinutes": player_ui["sleepRemainingMinutes"],
                 "sleepFading": player_ui["sleepFading"] == true,
                 "positionMs": pos_ms,
                 "durationMs": dur_ms,
@@ -904,7 +899,27 @@ impl App {
             "updateModal": update_modal_payload,
             "actionBanner": action_banner_payload,
             "retryConfirm": retry_confirm_payload,
+            "pendingInput": pending_input_payload,
             "drawerData": drawer_data,
+            "drawerDownloadsData": if route.name != "downloads" && self.active_drawer.as_deref() == Some("download") {
+                self.downloads_snapshot.as_ref().map(|snap| {
+                    let mut synth = Page::default();
+                    synth.extra = snap.clone();
+                    let mut store = self.scene.script.media_images().borrow_mut();
+                    store.begin_lease_scope("drawer");
+                    let p = crate::projections::downloads::downloads_projection(
+                        &Route::root("downloads"),
+                        &synth,
+                        false,
+                        self.coarse,
+                        &mut store,
+                    );
+                    store.end_lease_scope();
+                    p
+                })
+            } else {
+                None
+            },
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
             "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
@@ -1078,6 +1093,9 @@ impl App {
                 )
             });
             let downloads_data = (route.name == "downloads").then(|| {
+                if page.extra["items"].is_array() || page.extra["quotaBytes"].is_u64() {
+                    self.downloads_snapshot = Some(page.extra.clone());
+                }
                 let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::downloads::downloads_projection(
                     &route,
@@ -1981,6 +1999,7 @@ impl App {
             );
             self.rebuild = false;
             self.scan = true;
+            self.last_mini_progress_ratio = -1.0;
             self.scene.script.refresh_shell_motion_state(engine);
         }
         self.retained = Some((bg, dark, top));
@@ -2021,6 +2040,7 @@ impl App {
         self.media.stage = resting;
         self.media.rect = flight.map(|f| f.rect).or(resting);
 
+        let stage_active = self.in_stage();
         let status = &self.player.status;
         let pos = status.position_ms;
         let buffered_ms = status.stream_info["bufferedMs"]
@@ -2035,6 +2055,7 @@ impl App {
             StageSyncInput {
                 fonts: &self.scene.fonts,
                 settings: &self.settings,
+                stage_active,
                 video_ready: status.video_ready,
                 live: status.live,
                 paused: status.paused,
@@ -2045,6 +2066,7 @@ impl App {
                 poster: self.media.poster.as_ref(),
                 aspect: s(&self.tray_view["aspectRatio"]),
                 mirror: self.tray_view["mirrorHorizontal"] == true,
+                brightness: self.media.brightness,
                 color_matrix: self.media.color_matrix,
                 flight_rect: flight.map(|f| f.rect),
                 flight_radius: flight.map(|f| f.radius),
@@ -2054,7 +2076,9 @@ impl App {
                 show_live_danmaku: self.scene.preferences.comments,
             },
         )?;
-        store.sync_timeline(engine, pos, status.duration_ms, buffered_ms)?;
+        if stage_active {
+            store.sync_timeline(engine, pos, status.duration_ms, buffered_ms)?;
+        }
         Ok(())
     }
 
@@ -2247,6 +2271,22 @@ impl App {
         }
         if self.pending_external_video.is_none() {
             self.sync_stage_surface(engine)?;
+        }
+        if self.scene.script.mini_visible()
+            && self.media.playing()
+            && !self.in_stage()
+            && let Some(slot) = self.scene.script.mini_progress_slot()
+        {
+            let dur = self.player.status.duration_ms;
+            let ratio = if dur > 0 {
+                (self.player.status.position_ms as f64 / dur as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            if (self.last_mini_progress_ratio - ratio).abs() > 1e-5 {
+                self.last_mini_progress_ratio = ratio;
+                engine.set_slot(slot, sk::Matrix::scale((ratio.max(0.0001), 1.0)))?;
+            }
         }
         let is_composite = self
             .animation

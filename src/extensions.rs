@@ -1053,11 +1053,15 @@ impl Extensions {
                 value,
                 mount,
                 param_index,
+                revision,
+                drag_continue,
             } => self.resolve_panel_slider_checked(
                 id,
                 *hit_index,
                 mount.as_deref(),
                 *param_index,
+                *revision,
+                *drag_continue,
                 *value,
             ),
         }
@@ -1114,18 +1118,28 @@ impl Extensions {
         action
     }
 
-    /// Resolves a continuous panel slider drag update against the active
-    /// sandboxed session. Checks `mount` (and `param_index` when provided) so
-    /// switching or remounting rejects stale drags while `revision` bumps from
-    /// parameter feedback never interrupt an ongoing drag.
+    /// Resolves a continuous panel slider click/drag update against the active
+    /// sandboxed session. Always requires an authoritative matching `mount`
+    /// (never backfilled when absent). Click and drag-start require exact
+    /// `revision == session.revision`; ongoing drag continuation permits
+    /// `revision <= session.revision` so parameter feedback bumps do not drop a live drag.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_panel_slider_checked(
         &self,
         id: &str,
         hit_index: usize,
         mount: Option<&str>,
         param_index: Option<usize>,
+        revision: Option<u64>,
+        drag_continue: bool,
         value: f32,
     ) -> Action {
+        let Some(expected_mount) = mount.filter(|m| !m.is_empty()) else {
+            return Action::None;
+        };
+        let Some(expected_rev) = revision else {
+            return Action::None;
+        };
         let Some(item) = find(&self.state, id) else {
             return Action::None;
         };
@@ -1139,9 +1153,15 @@ impl Extensions {
         if !same(item, &session.key) {
             return Action::None;
         }
-        if let Some(expected_mount) = mount
-            && expected_mount != session.mount
-        {
+        if expected_mount != session.mount {
+            return Action::None;
+        }
+        let rev_ok = if drag_continue {
+            expected_rev <= session.revision
+        } else {
+            expected_rev == session.revision
+        };
+        if !rev_ok {
             return Action::None;
         }
         let Some(frame) = session.frame.as_ref() else {
@@ -1569,21 +1589,61 @@ mod tests {
             Action::Run("extension.run", arg) if arg["task"] == "runB" && arg["mount"] == "1"
         ));
 
-        // Continuous slider drag started on rev1 (hit_index=0, param_index=Some(0)) keeps working
-        // smoothly across rev1 -> rev2 even after hit_index shifted to 1!
+        // A09: missing mount or missing/stale revision on click/drag-start is rejected;
+        // continuous drag started on rev1 (drag_continue=true) keeps working across rev1 -> rev2!
+        assert_eq!(
+            ext.resolve_panel_slider_checked("plugin.a", 0, None, Some(0), Some(2), false, 0.75),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                0,
+                Some(&mount1),
+                Some(0),
+                Some(1),
+                false,
+                0.75
+            ),
+            Action::None
+        );
         assert!(matches!(
-            ext.resolve_panel_slider_checked("plugin.a", 0, Some(&mount1), Some(0), 0.75),
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                0,
+                Some(&mount1),
+                Some(0),
+                Some(1),
+                true,
+                0.75
+            ),
             Action::Run("extension.set", arg)
                 if arg["index"] == 0 && arg["value"] == 0.75 && arg["mount"] == "1"
         ));
         assert!(matches!(
-            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(0), 0.9),
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                1,
+                Some(&mount1),
+                Some(0),
+                Some(2),
+                false,
+                0.9
+            ),
             Action::Run("extension.set", arg)
                 if arg["index"] == 0 && arg["mount"] == "1"
         ));
         // Undeclared slider param_index is rejected.
         assert_eq!(
-            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(1), 0.5),
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                1,
+                Some(&mount1),
+                Some(1),
+                Some(2),
+                false,
+                0.5
+            ),
             Action::None
         );
 
@@ -1593,11 +1653,27 @@ mod tests {
         let d3 = ext.detail_projection("plugin.a", 320.0, 1.0, false, false, &mut panel_host);
         assert_eq!(d3["item"]["panel"]["mount"], "2");
         assert_eq!(
-            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(0), 0.3),
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                1,
+                Some(&mount1),
+                Some(0),
+                Some(1),
+                true,
+                0.3
+            ),
             Action::None
         );
         assert!(matches!(
-            ext.resolve_panel_slider_checked("plugin.a", 1, Some("2"), Some(0), 0.3),
+            ext.resolve_panel_slider_checked(
+                "plugin.a",
+                1,
+                Some("2"),
+                Some(0),
+                Some(1),
+                false,
+                0.3
+            ),
             Action::Run("extension.set", arg) if arg["index"] == 0 && arg["mount"] == "2"
         ));
 
@@ -1645,6 +1721,8 @@ mod tests {
                 value: 0.65,
                 mount: Some("2".into()),
                 param_index: Some(0),
+                revision: Some(1),
+                drag_continue: false,
             }),
             Action::Run("extension.set", arg) if arg["index"] == 0 && arg["mount"] == "2"
         ));

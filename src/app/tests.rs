@@ -8958,29 +8958,73 @@ fn w5_a1_fullscreen_transition_records_zero_pictures() {
 
     let mut frame_surf = surfaces::raster_n32_premul((320, 180)).unwrap();
     frame_surf.canvas().clear(sk::Color::from_rgb(0x18, 0x36, 0x55));
+    // Seed real active danmaku + active subtitle tracks so A1 is proved with non-empty overlays!
+    b.app.tracks.open("BV1FIXTURE001", "1000");
+    b.settled();
+    b.app
+        .tracks
+        .handle("tracks.danmaku", json!({"enabled": true}))
+        .unwrap();
+    b.app
+        .tracks
+        .handle("tracks.subtitles", json!({"enabled": true}))
+        .unwrap();
+    b.settled();
+    b.app
+        .tracks
+        .handle(
+            "tracks.lyrics",
+            json!({
+                "videoId": "BV1FIXTURE001",
+                "partId": "1000",
+                "op": "paste",
+                "input": "[00:01.00]Active A1 Lyric Cue\n[00:25.00]Second Line",
+                "version": null
+            }),
+        )
+        .unwrap();
+    b.settled();
     b.app.media.current = Some(Action::Play {
         video_id: "BV1FIXTURE001".into(),
         part_id: "1000".into(),
         title: "A1 Zero Record".into(),
         cover: String::new(),
-        start_ms: 10_000,
+        start_ms: 5_250,
     });
     b.app.media.frame = Some(frame_surf.image_snapshot());
     b.app.player.status.video_ready = true;
     b.app.player.status.paused = true;
     b.app.player.status.duration_ms = 120_000;
-    b.app.player.status.position_ms = 10_000;
+    b.app.player.status.position_ms = 5_250;
     b.app.media.visible = true;
     b.app.invalidate();
     b.settled();
+    // Ensure tracks finished loading & BOTH danmaku + subtitle cues are active at 5_250 ms.
+    let _ = b.app.tracks.handle("tracks.primary", json!({"track": "lyrics"}));
+    b.app.invalidate();
+    b.settled();
+    assert!(
+        !b.app.tracks.danmaku(5_250).is_empty(),
+        "A04: danmaku must be active at 5_250ms before fullscreen test"
+    );
+    assert!(
+        !b.app.tracks.subtitle(5_250).is_empty(),
+        "A04: subtitle cue must be active at 5_250ms before fullscreen test"
+    );
     assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
 
-    // 1. Fullscreen-IN (320 ms): 0 PictureRecorder recordings and 0 intermediate JS update() calls.
+    // 1. Fullscreen-IN (320 ms): snapshot BEFORE set_fullscreen(true) -> +0 PictureRecorder
+    //    across first frame, intermediate frames, AND settled frame!
+    let pic_before_in = b.app.scene.script.stage_surface().borrow().picture_record_count();
     let start = b.app.last_tick + Duration::from_millis(16);
     let _f0 = crate::motion::Frame::at(start);
     b.app.set_fullscreen(true);
     b.draw_at(start);
-    let pic_after_in_start = b.app.scene.script.stage_surface().borrow().picture_record_count();
+    assert_eq!(
+        b.app.scene.script.stage_surface().borrow().picture_record_count(),
+        pic_before_in,
+        "A04: fullscreen-in first frame must record +0 SkPictures (even with active subtitle & danmaku)"
+    );
     let updates_after_in_start = b.app.scene.script.update_calls();
     for step in 1..=19 {
         let t = start + Duration::from_millis(step * 16);
@@ -8999,13 +9043,8 @@ fn w5_a1_fullscreen_transition_records_zero_pictures() {
     }
     assert_eq!(
         b.app.scene.script.stage_surface().borrow().picture_record_count(),
-        pic_after_in_start,
-        "A1: paused fullscreen-in flight must record 0 new SkPictures"
-    );
-    assert_eq!(
-        b.app.scene.script.update_calls(),
-        updates_after_in_start,
-        "A1: paused fullscreen-in intermediate frames must perform 0 JS update() calls"
+        pic_before_in,
+        "A04: paused fullscreen-in flight must record 0 new SkPictures"
     );
 
     // Settle fullscreen endpoint.
@@ -9014,29 +9053,43 @@ fn w5_a1_fullscreen_transition_records_zero_pictures() {
     b.app.tick_frame(&mut b.engine, settle_in);
     b.draw_at(settle_in);
     assert!(b.app.fullscreen());
+    assert_eq!(
+        b.app.scene.script.stage_surface().borrow().picture_record_count(),
+        pic_before_in,
+        "A04: settled fullscreen-in frame must still record +0 SkPictures"
+    );
 
-    // 2. Fullscreen-OUT (320 ms): 0 PictureRecorder recordings and 0 intermediate JS update() calls.
+    // 2. Fullscreen-OUT (320 ms): snapshot BEFORE set_fullscreen(false) -> +0 across full lifecycle!
+    let pic_before_out = b.app.scene.script.stage_surface().borrow().picture_record_count();
     let out_start = settle_in + Duration::from_millis(32);
     let _fo = crate::motion::Frame::at(out_start);
     b.app.set_fullscreen(false);
     b.draw_at(out_start);
-    let pic_after_out_start = b.app.scene.script.stage_surface().borrow().picture_record_count();
+    assert_eq!(
+        b.app.scene.script.stage_surface().borrow().picture_record_count(),
+        pic_before_out,
+        "A04: fullscreen-out first frame must record +0 SkPictures"
+    );
     let updates_after_out_start = b.app.scene.script.update_calls();
     for step in 1..=19 {
         let t = out_start + Duration::from_millis(step * 16);
         let _f = crate::motion::Frame::at(t);
         b.app.tick_frame(&mut b.engine, t);
         b.draw_at(t);
+        assert_eq!(
+            b.app.scene.script.update_calls(),
+            updates_after_out_start,
+            "A1: paused fullscreen-out intermediate step={step} must perform 0 JS update() calls"
+        );
     }
+    let settle_out = out_start + Duration::from_millis(400);
+    let _fso = crate::motion::Frame::at(settle_out);
+    b.app.tick_frame(&mut b.engine, settle_out);
+    b.draw_at(settle_out);
     assert_eq!(
         b.app.scene.script.stage_surface().borrow().picture_record_count(),
-        pic_after_out_start,
-        "A1: paused fullscreen-out flight must record 0 new SkPictures"
-    );
-    assert_eq!(
-        b.app.scene.script.update_calls(),
-        updates_after_out_start,
-        "A1: paused fullscreen-out intermediate frames must perform 0 JS update() calls"
+        pic_before_out,
+        "A04: paused fullscreen-out full lifecycle must record +0 SkPictures"
     );
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
@@ -9333,4 +9386,835 @@ fn w5_live_directory_room_chat_and_command_palette_ime_arbitration() {
     assert_eq!(b.app.screen.route.name, "detail");
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w5fix_b01_inactive_stage_does_not_project_or_control_background_video() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    // User views detail page for video A while background playback is video B.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.stop_media();
+
+    let mut green_surf = surfaces::raster_n32_premul((320, 180)).unwrap();
+    green_surf.canvas().clear(sk::Color::from_rgb(0x00, 0xff, 0x00));
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE002".into(),
+        part_id: "2000".into(),
+        title: "Background Video B".into(),
+        cover: String::new(),
+        start_ms: 30_000,
+    });
+    b.app.media.frame = Some(green_surf.image_snapshot());
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 30_000;
+    b.app.player.status.speed = 1.0;
+    b.app.invalidate();
+    b.draw();
+    assert!(!b.app.in_stage(), "video A page must not match background video B");
+
+    // 1. Pixels inside video A's stage center must NOT render video B's bright green frame!
+    let pixels = b.host.read_presented_rgba().unwrap();
+    let sample_x = 320usize;
+    let sample_y = 200usize;
+    let idx = (sample_y * 1280 + sample_x) * 4;
+    let (r, g, bl) = (pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+    assert!(
+        !(g > 200 && r < 40 && bl < 40),
+        "B01: inactive stage for video A must not paint background video B's frame (got rgb={r},{g},{bl})"
+    );
+
+    // 2. Stage playerAction intent dispatched while !in_stage() must NOT mutate background video B!
+    b.app.scene.script.push_ui_intent_for_test(
+        crate::bindings::ui_intents::UiIntent::PlayerAction(
+            crate::bindings::ui_intents::PlayerActionOp::SetSpeed { speed: 1.5 },
+        ),
+    );
+    b.app.flush_ts_intents(&mut b.engine);
+    assert!(
+        (b.app.player.status.speed - 1.0).abs() < 1e-4,
+        "B01: stage control on video A must not mutate background video B speed (got {})",
+        b.app.player.status.speed
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b02_stage_error_retry_restarts_playback_stream() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    // Seed an active playback request that failed with a stream error.
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Stream Error Video".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.error = Some("stream failed".into());
+    b.app.player.status.paused = true;
+    b.app.invalidate();
+    b.draw();
+
+    // Tap the stage error overlay's "重试" button.
+    let (_, retry_rect) = find_ts_clickable_by_label(&mut b, "重试")
+        .expect("stage error overlay must render '重试' button");
+    let gen_before = b.app.generation;
+    b.tap(retry_rect.center_x(), retry_rect.center_y());
+    // Must invoke player.retry (NOT reload the detail page!).
+    assert_eq!(
+        b.app.generation, gen_before,
+        "B02: stage error '重试' must restart playback via player.retry rather than reloading detail page"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b03_brightness_dims_rendered_stage_pixels() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.stop_media();
+
+    let mut white_surf = surfaces::raster_n32_premul((320, 180)).unwrap();
+    white_surf.canvas().clear(sk::Color::WHITE);
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Brightness Test".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.media.frame = Some(white_surf.image_snapshot());
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.set_fullscreen(true);
+    b.app.media.visible = false;
+    b.app.media.brightness = 1.0;
+    b.app.invalidate();
+    b.draw();
+
+    let idx = (400 * 1280 + 640) * 4;
+    let bright_r = b.host.read_presented_rgba().unwrap()[idx];
+    assert!(bright_r > 230, "baseline brightness=1.0 must render white frame (got {bright_r})");
+
+    b.app.media.brightness = 0.0;
+    b.app.dirty = true;
+    b.draw();
+    let dim_r = b.host.read_presented_rgba().unwrap()[idx];
+    assert!(
+        dim_r < 100,
+        "B03: brightness=0.0 must dim stage pixels by ~78% (expected <100, got {dim_r})"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b05_locked_fullscreen_blocks_desktop_shortcuts() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Lock Shortcuts".into(),
+        cover: String::new(),
+        start_ms: 30_000,
+    });
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 30_000;
+    b.app.player.status.volume = 0.5;
+    b.app.set_fullscreen(true);
+    b.app.media.locked = true;
+    b.app.invalidate();
+    b.draw();
+
+    let mut keys = crate::app::shortcuts::Shortcuts::default();
+    let _ = keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Key(Key::Up),
+        false,
+    );
+    let _ = keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Key(Key::Space),
+        false,
+    );
+    let _ = keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Key(Key::Escape),
+        false,
+    );
+    assert!(
+        (b.app.player.status.volume - 0.5).abs() < 1e-4,
+        "B05: locked fullscreen must block volume shortcut (got {})",
+        b.app.player.status.volume
+    );
+    assert!(
+        b.app.fullscreen(),
+        "B05: locked fullscreen must block Escape fullscreen exit"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b08_auto_next_countdown_renders_on_stage() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.runtime.block_on(async {
+        call(
+            &b.app.host,
+            "settings.update",
+            json!({"enablePlayQueue": true, "autoPlayNext": true}),
+        )
+        .await
+        .unwrap();
+    });
+    b.app.queue.handle("queue.refresh", json!({}), 0).unwrap();
+    b.settled();
+    b.app.queue.enqueue(
+        vec![
+            json!({"videoId":"BV1FIXTURE001","partId":"1000","title":"Track 1","authorName":"A","duration":120}),
+            json!({"videoId":"BV1FIXTURE002","partId":"2000","title":"Track 2","authorName":"B","duration":180}),
+        ],
+        true,
+    );
+    let _ = b.app.queue.take_action();
+    let _ = b.app.queue.handle(
+        "queue.play",
+        json!({"index":0,"videoId":"BV1FIXTURE001","partId":"1000"}),
+        0,
+    );
+    let _ = b.app.queue.take_action();
+    let play1 = Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Track 1".into(),
+        cover: String::new(),
+        start_ms: 0,
+    };
+    b.app.queue.begin(&play1);
+    b.app.media.current = Some(play1);
+    b.app.player.status.video_ready = true;
+    b.app.player.status.ended = true;
+    b.app.player.status.paused = true;
+    let _ = b.app.queue.end_edge(false);
+    let ui = b.app.queue.player_ui();
+    assert!(
+        ui["autoNextSeconds"].as_u64().unwrap_or(0) > 0,
+        "queue must enter autoNext countdown after end_edge: {ui}"
+    );
+    b.app.invalidate();
+    b.draw();
+
+    assert!(
+        find_ts_clickable_by_label(&mut b, "立即播放").is_some(),
+        "B08: stage must render autoNext countdown card with '立即播放' action"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b13_drawer_keyboard_scroll_and_alt_move_queue() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    let items: Vec<Value> = (0..18)
+        .map(|i| {
+            json!({
+                "videoId": format!("BV1QUEUE{i:05}"),
+                "partId": format!("{}", 1000 + i),
+                "title": format!("Queue Item {i}"),
+                "authorName": "Author",
+                "duration": 120,
+            })
+        })
+        .collect();
+    b.app.runtime.block_on(async {
+        call(
+            &b.app.host,
+            "settings.update",
+            json!({"enablePlayQueue": true}),
+        )
+        .await
+        .unwrap();
+    });
+    b.app.queue.handle("queue.refresh", json!({}), 0).unwrap();
+    b.settled();
+    b.app.queue.enqueue(items, true);
+    let _ = b.app.queue.take_action();
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Queue Drawer Test".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.set_fullscreen(true);
+    b.app.media_action(&mut b.engine, "player.more", json!("queue"));
+    b.draw();
+
+    // 1. PageDown in queue drawer must scroll the drawer list, not fail or scroll hidden page.
+    let mut keys = crate::app::shortcuts::Shortcuts::default();
+    let collect_offsets = |b: &Bench| -> Vec<f32> {
+        let store = b.app.scene.script.scroll_store().borrow();
+        (1..=128u32)
+            .filter_map(|id| store.offset(id).ok().map(|o| o[1]))
+            .collect()
+    };
+    let before_offsets = collect_offsets(&b);
+    let _ = keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Key(Key::PageDown),
+        false,
+    );
+    b.draw();
+    let after_offsets = collect_offsets(&b);
+    assert!(
+        after_offsets.iter().any(|&y| y > 0.0) && after_offsets != before_offsets,
+        "B13: PageDown in open drawer must scroll drawer ScrollView (before={before_offsets:?}, after={after_offsets:?})"
+    );
+
+    // 2. Alt+Down (MoveQueue(1)) in queue drawer must reorder the active queue item.
+    let first_before = b.app.queue.extra()["items"][0]["videoId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let moved = keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::MoveQueue(1),
+        false,
+    );
+    let first_after = b.app.queue.extra()["items"][0]["videoId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        moved && first_after != first_before,
+        "B13: MoveQueue(1) must reorder queue row (moved={moved}, before={first_before}, after={first_after})"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b14_open_extension_drawer_sets_drawer_id_and_clears_on_close() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.scene.script.push_ui_intent_for_test(
+        crate::bindings::ui_intents::UiIntent::DrawerAction(
+            crate::bindings::ui_intents::DrawerActionOp::OpenExtension {
+                id: "demo.eq".into(),
+            },
+        ),
+    );
+    b.app.flush_ts_intents(&mut b.engine);
+    assert_eq!(
+        b.app.extensions.drawer_id, "demo.eq",
+        "B14: OpenExtension must write self.extensions.drawer_id so sync_plugin_surface mounts the session"
+    );
+    b.app.close_drawer();
+    assert!(
+        b.app.extensions.drawer_id.is_empty(),
+        "B14: closing drawer must clear self.extensions.drawer_id"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b15_plugin_scene_save_uses_real_active_nodes() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.media_action(&mut b.engine, "player.more", json!("plugins"));
+    b.draw();
+    // Populate real active extension nodes AFTER opening plugins drawer (so mock list doesn't wipe them),
+    // while self.media.scenes remains empty.
+    b.app.extensions.update(json!({
+        "items": [
+            {"id": "demo.eq", "name": "EQ", "revision": "r1", "enabled": true, "order": 0, "effect": {"node": "eq"}, "parameters": [], "values": []},
+            {"id": "demo.reverb", "name": "Reverb", "revision": "r1", "enabled": true, "order": 1, "effect": {"node": "reverb"}, "parameters": [], "values": []}
+        ]
+    }));
+    b.app.extensions.project_scene();
+    assert_eq!(b.app.extensions.active_nodes().len(), 2);
+    assert!(b.app.media.scenes.as_array().is_none_or(Vec::is_empty));
+    // 1. PluginMove resolves against real extensions.active_nodes() (not empty media.scenes).
+    let move_cmd = crate::projections::drawer::resolve_drawer_action(
+        &crate::bindings::ui_intents::DrawerActionOp::PluginMove {
+            id: "demo.eq".into(),
+            delta: 1,
+        },
+        &b.app.screen.projection(),
+        &b.app.screen.page,
+        &b.app.player.status,
+        &b.app.tracks,
+        &b.app.queue,
+        &b.app.media.downloads,
+        b.app.extensions.active_nodes(),
+        &b.app.media.scenes,
+    );
+    assert_eq!(
+        move_cmd,
+        crate::projections::drawer::DrawerHostCommand::Action(Action::Run(
+            "player.pluginMove",
+            json!({"from": 0, "to": 1})
+        )),
+        "B15: PluginMove must resolve from real extensions.active_nodes()"
+    );
+    // 2. SceneSave through App::flush_ts_intents uses real extensions.active_nodes() and persists!
+    b.app.scene.script.push_ui_intent_for_test(
+        crate::bindings::ui_intents::UiIntent::DrawerAction(
+            crate::bindings::ui_intents::DrawerActionOp::SceneSave {
+                name: "Studio Mix".into(),
+            },
+        ),
+    );
+    b.app.flush_ts_intents(&mut b.engine);
+    let wait_until = Instant::now() + Duration::from_secs(5);
+    while b.app.media.scenes["items"]
+        .as_array()
+        .is_none_or(|items| !items.iter().any(|sc| sc["name"] == "Studio Mix"))
+        && Instant::now() < wait_until
+    {
+        if b.tick() {
+            b.draw();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        b.app.media.scenes["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|sc| sc["name"] == "Studio Mix")),
+        "B15: SceneSave must persist active_nodes scene into host (got {})",
+        b.app.media.scenes
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b16_cold_start_download_drawer_syncs_downloads_snapshot() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    // Seed an existing download record in the host DB WITHOUT ever visiting /downloads!
+    b.app.runtime.block_on(async {
+        call(
+            &b.app.host,
+            "downloads.start",
+            json!({
+                "videoId": "BV1FIXTURE001",
+                "partId": "1000",
+                "title": "Offline Cold Start Test",
+                "partTitle": "P1",
+                "mode": "audio",
+                "quality": 30280
+            }),
+        )
+        .await
+        .unwrap();
+    });
+
+    // Navigate directly to detail and open the download drawer (never visiting /downloads).
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.media_action(&mut b.engine, "player.more", json!("download"));
+    let wait_until = Instant::now() + Duration::from_secs(5);
+    while b.app.downloads_snapshot.is_none() && Instant::now() < wait_until {
+        if b.tick() {
+            b.draw();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    b.settled();
+    // Singleton DownloadsDomain must be synced with the host snapshot without visiting /downloads!
+    let snap = b
+        .app
+        .downloads_snapshot
+        .as_ref()
+        .expect("B16: opening download drawer must populate app.downloads_snapshot");
+    let items = snap["items"]
+        .as_array()
+        .expect("B16: downloads_snapshot must include items array");
+    assert!(
+        items
+            .iter()
+            .any(|it| it["videoId"] == "BV1FIXTURE001" && it["partId"] == "1000"),
+        "B16: cold-start download drawer snapshot must contain seeded offline download record (got {snap})"
+    );
+    assert!(
+        b.app.media.downloads["downloadCandidates"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| {
+                r["videoId"] == "BV1FIXTURE001"
+                    && r["status"].as_str().unwrap_or("none") != "none"
+            })),
+        "B16: cold-start download candidates must reflect existing offline download status (got {})",
+        b.app.media.downloads
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b17_lyric_file_import_triggers_host_document_picker() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    let cmd = crate::projections::drawer::resolve_drawer_action(
+        &crate::bindings::ui_intents::DrawerActionOp::TracksLyricOp {
+            op: "file".into(),
+            input: None,
+            version: None,
+            line: None,
+        },
+        &b.app.screen.projection(),
+        &b.app.screen.page,
+        &b.app.player.status,
+        &b.app.tracks,
+        &b.app.queue,
+        &b.app.media.downloads,
+        &[],
+        &b.app.media.scenes,
+    );
+    assert!(
+        matches!(
+            cmd,
+            crate::projections::drawer::DrawerHostCommand::Action(Action::Input { .. })
+        ),
+        "B17: tracksLyricOp 'file' without input must emit Action::Input to route through pick_document/SAF (got {cmd:?})"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b18_offline_live_room_stays_in_live_stage_mode() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("live", json!({"roomId": 7734200})),
+        true,
+    );
+    b.settled();
+
+    // Simulate offline room where playback stopped (status.live == false) and liveStatus == 0.
+    b.app.stop_media();
+    b.app.screen.edit().extra["room"]["liveStatus"] = json!(0);
+    b.app.screen.edit().extra["room"]["isLive"] = json!(false);
+    b.app.invalidate();
+    b.draw();
+
+    assert!(
+        find_ts_clickable_by_label(&mut b, "前往主播空间").is_some(),
+        "B18: offline live room must keep stage.live=true and render offline live stage ('前往主播空间')"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b20_desktop_pick_document_opens_host_input_and_submits() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Input {
+            label: "导出备份路径".into(),
+            initial: "backup.json".into(),
+            submit: Box::new(Action::Run(
+                "settings.exportBackup",
+                json!({"path": "$input"}),
+            )),
+        },
+    );
+    b.draw();
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Input),
+        "B20: desktop Action::Input must open pure-TS input modal via pendingInput projection"
+    );
+    assert!(b.app.wants_text(), "B20: pendingInput modal must focus TextInput");
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_b21_mini_player_progress_advances_on_static_page_with_zero_js_reentry() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    // Stay on Home (static page) while audio plays in background -> MiniPlayer visible.
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Mini Progress Track".into(),
+        cover: String::new(),
+        start_ms: 10_000,
+    });
+    b.app.media.title = "Mini Progress Track".into();
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.duration_ms = 100_000;
+    b.app.player.status.position_ms = 10_000;
+    b.app.invalidate();
+    b.settled();
+    assert!(b.app.scene.script.mini_visible(), "MiniPlayer must be visible on Home");
+
+    let before_rgba = b.host.read_presented_rgba().unwrap();
+    let updates0 = b.app.scene.script.update_calls();
+    let stats0 = b.engine.viewport_stats(VP).unwrap();
+
+    // Advance playback position from 10% -> 85% while staying on static Home page.
+    let mut clock = b.app.last_tick;
+    for tick in 1..=10 {
+        clock += Duration::from_millis(50);
+        b.app.player.status.position_ms = 10_000 + tick * 7_500;
+        b.app.dirty = true;
+        b.draw_at(clock);
+    }
+
+    let after_rgba = b.host.read_presented_rgba().unwrap();
+    let stats1 = b.engine.viewport_stats(VP).unwrap();
+    assert!(
+        before_rgba != after_rgba,
+        "B21: MiniPlayer progress bar pixels must visually advance on static page when position_ms progresses"
+    );
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates0,
+        "B21: MiniPlayer progress advancement must incur 0 QuickJS update() calls"
+    );
+    assert_eq!(
+        stats1.total_layout_passes, stats0.total_layout_passes,
+        "B21: MiniPlayer progress advancement must incur 0 Taffy layout passes"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_a06_local_lyrics_mutation_requires_matching_version() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.tracks.open("BV1FIXTURE001", "1000");
+    b.settled();
+    b.app
+        .tracks
+        .handle("tracks.subtitles", json!({"enabled": true}))
+        .unwrap();
+    b.settled();
+    b.app
+        .tracks
+        .handle(
+            "tracks.lyrics",
+            json!({
+                "videoId": "BV1FIXTURE001",
+                "partId": "1000",
+                "op": "paste",
+                "input": "[00:05.00]Line One",
+                "version": null
+            }),
+        )
+        .unwrap();
+    b.settled();
+    let cur_ver = b.app.tracks.projection_json()["localLyrics"]["version"].as_u64();
+    assert!(cur_ver.is_some(), "local lyrics must carry authoritative version");
+
+    // Missing version when local lyrics exist -> rejected!
+    assert_eq!(
+        crate::projections::drawer::resolve_drawer_action(
+            &crate::bindings::ui_intents::DrawerActionOp::TracksLyricOp {
+                op: "rename",
+                line: None,
+                input: Some("New Name".into()),
+                version: None,
+            },
+            &b.app.screen.projection(),
+            &b.app.screen.page,
+            &b.app.player.status,
+            &b.app.tracks,
+            &b.app.queue,
+            &b.app.media.downloads,
+            &[],
+            &b.app.media.scenes,
+        ),
+        crate::projections::drawer::DrawerHostCommand::None
+    );
+
+    // Mismatched version -> rejected!
+    assert_eq!(
+        crate::projections::drawer::resolve_drawer_action(
+            &crate::bindings::ui_intents::DrawerActionOp::TracksLyricOp {
+                op: "rename",
+                line: None,
+                input: Some("New Name".into()),
+                version: Some(cur_ver.unwrap().wrapping_add(99)),
+            },
+            &b.app.screen.projection(),
+            &b.app.screen.page,
+            &b.app.player.status,
+            &b.app.tracks,
+            &b.app.queue,
+            &b.app.media.downloads,
+            &[],
+            &b.app.media.scenes,
+        ),
+        crate::projections::drawer::DrawerHostCommand::None
+    );
+
+    // Exact matching version -> accepted!
+    assert!(matches!(
+        crate::projections::drawer::resolve_drawer_action(
+            &crate::bindings::ui_intents::DrawerActionOp::TracksLyricOp {
+                op: "rename",
+                line: None,
+                input: Some("New Name".into()),
+                version: cur_ver,
+            },
+            &b.app.screen.projection(),
+            &b.app.screen.page,
+            &b.app.player.status,
+            &b.app.tracks,
+            &b.app.queue,
+            &b.app.media.downloads,
+            &[],
+            &b.app.media.scenes,
+        ),
+        crate::projections::drawer::DrawerHostCommand::Action(Action::Run("tracks.lyrics", _))
+    ));
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn w5fix_a08_confirm_cancel_invalidates_host_ticket() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm("Confirm test".into(), Box::new(Action::Refresh)),
+    );
+    let seq = b.app.retry_confirm.as_ref().expect("retry_confirm ticket set").0;
+
+    // Cancel consumes and invalidates ticket immediately without running Refresh.
+    let gen_before = b.app.generation;
+    b.app.scene.script.push_ui_intent_for_test(
+        crate::bindings::ui_intents::UiIntent::RetryMutation { seq, cancel: true },
+    );
+    b.app.flush_ts_intents(&mut b.engine);
+    assert!(b.app.retry_confirm.is_none(), "A08: cancel must clear retry_confirm ticket");
+    assert_eq!(b.app.generation, gen_before, "A08: cancel must not execute confirmed action");
+
+    // Replaying confirm with the invalidated seq is a no-op.
+    b.app.scene.script.push_ui_intent_for_test(
+        crate::bindings::ui_intents::UiIntent::RetryMutation { seq, cancel: false },
+    );
+    b.app.flush_ts_intents(&mut b.engine);
+    assert_eq!(b.app.generation, gen_before);
+    b.app.teardown(&mut b.engine);
 }

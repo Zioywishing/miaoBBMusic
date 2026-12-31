@@ -71,6 +71,7 @@ export interface DrawerStore {
   readonly danmakuMode: Accessor<1 | 4 | 5>;
   readonly danmakuColor: Accessor<string>;
   readonly queueSearchQuery: Accessor<string>;
+  readonly availableQueueTabs: Accessor<readonly EpisodeListTabId[]>;
   readonly queueTab: Accessor<EpisodeListTabId>;
   readonly queueReorderMode: Accessor<boolean>;
   readonly subtitleSearchQuery: Accessor<string>;
@@ -136,6 +137,7 @@ export interface DrawerStore {
   queuePlay(index: number, videoId: string, partId: string): void;
   queueRemove(index: number, videoId: string, partId: string): void;
   queueMove(index: number, to: number, videoId: string, partId: string): void;
+  selectQueueRow(index: number): void;
   selectPart(partId: string): void;
   selectEpisode(episodeId: string): void;
   selectSeason(seasonId: string): void;
@@ -177,6 +179,8 @@ export interface DrawerStore {
     value: number,
     mount?: string,
     paramIndex?: number,
+    revision?: number,
+    dragContinue?: boolean,
   ): void;
   extensionModelOp(
     id: string,
@@ -242,12 +246,30 @@ export function createDrawerStore(
     return eligibleCount > 0 && selectedPartIds().length === eligibleCount;
   });
 
+  const availableQueueTabs = computed<readonly EpisodeListTabId[]>(() => {
+    const p = projectionSig();
+    if (p === null) return ['queue'];
+    if (p.queue.availableTabs !== undefined) return p.queue.availableTabs;
+    const tabs: EpisodeListTabId[] = [];
+    if (p.queue.chapters.length > 0) tabs.push('chapters');
+    if (p.queue.episodes.length > 0 || p.queue.seasons.length > 1) tabs.push('season');
+    if (p.queue.parts.length > 1) tabs.push('parts');
+    if (p.queue.enabled) tabs.push('queue');
+    return tabs.length > 0 ? tabs : ['queue'];
+  });
+
   const queueTab = computed<EpisodeListTabId>(() => {
     const p = projectionSig();
+    const avail = availableQueueTabs();
     const override = localQueueTabSig();
-    if (override !== null && (p === null || p.queue.availableTabs.includes(override)))
-      return override;
-    return p?.queue.activeTab ?? 'queue';
+    if (override !== null && avail.includes(override)) return override;
+    if (p === null) return 'queue';
+    const req = (p.queue.requestedTab ?? p.queue.activeTab ?? '').trim() as EpisodeListTabId;
+    if (req.length > 0 && avail.includes(req)) return req;
+    if (p.queue.enabled && p.queue.items.length > 0 && p.queue.currentIndex >= 0) return 'queue';
+    if (avail.includes('season')) return 'season';
+    if (avail.includes('parts')) return 'parts';
+    return avail[0] ?? 'queue';
   });
 
   function reconcileDownloadSelection(next: PlayerDrawerProjection | null): void {
@@ -384,6 +406,7 @@ export function createDrawerStore(
     danmakuMode: danmakuModeSig,
     danmakuColor: danmakuColorSig,
     queueSearchQuery: queueSearchQuerySig,
+    availableQueueTabs,
     queueTab,
     queueReorderMode: queueReorderModeSig,
     subtitleSearchQuery: subtitleSearchQuerySig,
@@ -494,6 +517,11 @@ export function createDrawerStore(
       emit({ kind: 'drawerAction', op: 'queueRemove', index, videoId, partId }),
     queueMove: (index, to, videoId, partId) =>
       emit({ kind: 'drawerAction', op: 'queueMove', index, to, videoId, partId }),
+    selectQueueRow: (index) => {
+      if (Number.isInteger(index) && index >= 0) {
+        emit({ kind: 'drawerAction', op: 'selectQueueRow', index });
+      }
+    },
     selectPart: (partId) => emit({ kind: 'drawerAction', op: 'selectPart', partId }),
     selectEpisode: (episodeId) => emit({ kind: 'drawerAction', op: 'selectEpisode', episodeId }),
     selectSeason: (seasonId) => emit({ kind: 'drawerAction', op: 'selectSeason', seasonId }),
@@ -576,7 +604,7 @@ export function createDrawerStore(
         return;
       emit({ kind: 'extensionAction', op: 'panelHit', id, hitIndex, mount: m, revision });
     },
-    extensionPanelSlider: (id, hitIndex, value, mount, paramIndex) => {
+    extensionPanelSlider: (id, hitIndex, value, mount, paramIndex, revision, dragContinue) => {
       if (id.length === 0 || !Number.isFinite(value)) return;
       emit({
         kind: 'extensionAction',
@@ -586,6 +614,10 @@ export function createDrawerStore(
         value: Math.max(0, Math.min(1, value)),
         ...(mount !== undefined && mount.length > 0 ? { mount } : {}),
         ...(paramIndex !== undefined ? { paramIndex } : {}),
+        ...(revision !== undefined && Number.isSafeInteger(revision) && revision >= 0
+          ? { revision }
+          : {}),
+        ...(dragContinue === true ? { dragContinue: true } : {}),
       });
     },
     extensionModelOp: (id, op, model) => {

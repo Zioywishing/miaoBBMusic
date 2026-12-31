@@ -46,6 +46,7 @@ pub(crate) enum DrawerHostCommand {
     SelectEpisode(String),
     SelectSeason(String),
     SelectSectionIndex(usize),
+    SelectQueueRow(usize),
     None,
 }
 
@@ -76,7 +77,7 @@ pub(crate) struct DrawerProjectionInput<'a> {
     pub coarse: bool,
     pub aspect_ratio: &'a str,
     pub mirror_horizontal: bool,
-    pub sleep_label: &'a str,
+    pub sleep_remaining_minutes: Option<u64>,
     pub sleep_mode: &'a str,
     pub sleep_fading: bool,
     pub downloads_state: &'a Value,
@@ -213,23 +214,6 @@ fn scene_matches_active(scene: &Value, active: &[Value]) -> bool {
     !active.is_empty()
         && active.len() == nodes.len()
         && nodes.iter().zip(active).all(|(n, cur)| normalized_scene_node(n).as_ref() == Some(cur))
-}
-
-fn ascii_video_quality_label(q: u32, live: bool) -> &'static str {
-    if live {
-        return "";
-    }
-    match q {
-        127 => "8K", 126 => "Dolby", 125 => "HDR", 120 => "4K", 116 => "1080P60",
-        112 => "1080P+", 80 => "1080P", 74 => "720P60", 64 => "720P",
-        32 => "480P", 16 => "360P", 6 => "240P", _ => "",
-    }
-}
-
-fn ascii_audio_quality_label(q: u32) -> &'static str {
-    match q {
-        30251 => "Hi-Res FLAC", 30280 => "192K AAC", 30232 => "132K AAC", 30216 => "64K AAC", _ => "",
-    }
 }
 
 fn detail_value<'a>(route: &'a Route, page: &'a Page) -> &'a Value {
@@ -418,18 +402,7 @@ pub(crate) fn drawer_projection(
         }
     };
 
-    let mut avail_tabs: Vec<&'static str> = Vec::new();
-    if !chapters.is_empty() { avail_tabs.push("chapters"); }
-    if !episodes.is_empty() || seasons.len() > 1 { avail_tabs.push("season"); }
-    if parts.len() > 1 { avail_tabs.push("parts"); }
-    if q_enabled { avail_tabs.push("queue"); }
     let req_tab = s(&input.route.params["drawerQueueTab"]);
-    let active_tab = avail_tabs.iter().copied().find(|&t| t == req_tab).unwrap_or_else(|| {
-        if q_enabled && !q_items.is_empty() && cur_idx >= 0 { "queue" }
-        else if avail_tabs.contains(&"season") { "season" }
-        else if avail_tabs.contains(&"parts") { "parts" }
-        else { avail_tabs.first().copied().unwrap_or("queue") }
-    });
 
     let dl_error = [&input.downloads_state["downloadError"], &input.downloads_state["downloadCandidatesError"], &input.downloads_state["error"]]
         .into_iter().map(s).find(|v| !v.is_empty()).map(sanitize_text).unwrap_or_default();
@@ -461,8 +434,30 @@ pub(crate) fn drawer_projection(
 
     let vol = if input.status.volume.is_finite() { input.status.volume.clamp(0.0, 1.0) } else { 1.0 };
     let spd = if input.status.speed.is_finite() && input.status.speed > 0.0 { input.status.speed } else { 1.0 };
-    let v_quals: Vec<Value> = input.status.qualities.iter().map(|&q| json!({ "id": q, "label": ascii_video_quality_label(q, live) })).collect();
-    let a_quals: Vec<Value> = input.status.audio_qualities.iter().map(|&q| json!({ "id": q, "label": ascii_audio_quality_label(q) })).collect();
+    let live_quality_labels = input.status.stream_info["qualityLabels"].as_object();
+    let v_quals: Vec<Value> = input
+        .status
+        .qualities
+        .iter()
+        .map(|&q| {
+            let live_label = if live {
+                live_quality_labels
+                    .and_then(|m| m.get(&q.to_string()))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+            } else {
+                ""
+            };
+            json!({ "id": q, "label": live_label })
+        })
+        .collect();
+    let a_quals: Vec<Value> = input
+        .status
+        .audio_qualities
+        .iter()
+        .map(|&q| json!({ "id": q, "label": "" }))
+        .collect();
 
     let media_info = json!({
         "offline": offline, "live": live, "audioOnly": audio_only, "audioFocus": audio_focus,
@@ -478,7 +473,7 @@ pub(crate) fn drawer_projection(
         "error": qp.error.as_ref().map(|(e, _)| sanitize_text(e)).unwrap_or_default(),
         "playMode": match s(&qx["playMode"]) { "single" => "single", "shuffle" => "shuffle", _ => "order" },
         "autoNext": qx["autoNext"].as_bool().unwrap_or_else(|| input.settings["autoPlayNext"].as_bool().unwrap_or(true)),
-        "activeTab": active_tab, "availableTabs": avail_tabs, "currentIndex": cur_idx,
+        "requestedTab": req_tab, "currentIndex": cur_idx,
         "items": q_items, "parts": parts, "episodes": episodes, "seasons": seasons,
         "sections": sections, "selectedSectionIndex": sel_sec, "chapters": chapters,
     });
@@ -532,7 +527,7 @@ pub(crate) fn drawer_projection(
     out.insert("audioFocus".into(), json!(audio_focus));
     out.insert("showDanmaku".into(), json!(input.settings["showDanmaku"].as_bool().unwrap_or(true)));
     out.insert("showSubtitles".into(), json!(input.settings["showSubtitles"].as_bool().unwrap_or(true)));
-    out.insert("sleepLabel".into(), json!(input.sleep_label));
+    out.insert("sleepRemainingMinutes".into(), json!(input.sleep_remaining_minutes));
     out.insert("sleepMode".into(), json!(input.sleep_mode));
     out.insert("sleepFading".into(), json!(input.sleep_fading));
     out.insert("loopA".into(), json!(p_ui.get("loopA").unwrap_or(&qx["loopA"]).as_u64()));
@@ -555,8 +550,9 @@ fn is_hex_color(raw: &str) -> bool {
     b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
 }
 
-fn raw_active_nodes<'a>(route: &'a Route, scenes: &'a Value) -> &'a [Value] {
-    if route.params["playerUi"]["activeNodes"].is_array() { list(&route.params["playerUi"]["activeNodes"]) }
+fn effective_active_nodes<'a>(active_nodes: &'a [Value], route: &'a Route, scenes: &'a Value) -> &'a [Value] {
+    if !active_nodes.is_empty() { active_nodes }
+    else if route.params["playerUi"]["activeNodes"].is_array() { list(&route.params["playerUi"]["activeNodes"]) }
     else { list(&scenes["activeNodes"]) }
 }
 
@@ -587,6 +583,7 @@ pub(crate) fn resolve_drawer_action(
     tracks: &Tracks,
     queue: &Queue,
     downloads_state: &Value,
+    active_nodes: &[Value],
     scenes_state: &Value,
 ) -> DrawerHostCommand {
     let qp = queue.panel();
@@ -660,18 +657,45 @@ pub(crate) fn resolve_drawer_action(
             let tj = tracks.projection_json();
             let has_local = tj["localLyrics"].is_object();
             let stored_ver = tj["localLyrics"]["version"].as_u64();
-            if let (Some(req), Some(cur)) = (*version, stored_ver) && req != cur { return DrawerHostCommand::None; }
+            // A06: strict version binding whenever local lyrics exist; never backfill missing version.
+            if *lop != "export" {
+                match (has_local, stored_ver, *version) {
+                    (true, Some(cur), Some(req)) if req == cur => {}
+                    (true, Some(_), _) => return DrawerHostCommand::None,
+                    (false, _, Some(_)) => return DrawerHostCommand::None,
+                    _ => {}
+                }
+            }
             if matches!(*lop, "rename" | "remove") && !has_local { return DrawerHostCommand::None; }
             if matches!(*lop, "line" | "translation" | "clearTranslation" | "time")
                 && (!has_local || line.is_none_or(|i| i >= list(&tj["cues"]).len()))
             {
                 return DrawerHostCommand::None;
             }
+            if *lop == "export" && list(&tj["cues"]).is_empty() {
+                return DrawerHostCommand::None;
+            }
             let (vid, pid) = (current_video_id(route, page, qx), current_part_id(route, page, qx));
             if vid.is_empty() && tj["hasVideo"] != true { return DrawerHostCommand::None; }
             let wire_op = if *lop == "clearTranslation" { "translation" } else { *lop };
-            let mut payload = json!({ "videoId": vid, "partId": pid, "op": wire_op, "version": stored_ver.map(Value::from).unwrap_or(Value::Null) });
+            let mut payload = json!({
+                "videoId": vid,
+                "partId": pid,
+                "op": wire_op,
+                "version": version.map(Value::from).unwrap_or(Value::Null),
+            });
             if let Some(idx) = *line { payload["line"] = json!(idx); }
+            // B17: file import / export without pre-supplied path must emit Action::Input so Android
+            // invokes native SAF pick_document and desktop invokes host pendingInput modal.
+            if matches!(*lop, "file" | "export") && input.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                payload["input"] = json!("$input");
+                let label = if *lop == "file" { "lyric.import" } else { "lyric.export" };
+                return DrawerHostCommand::Action(Action::Input {
+                    label: label.to_owned(),
+                    initial: String::new(),
+                    submit: Box::new(Action::Run("tracks.lyrics", payload)),
+                });
+            }
             if *lop == "clearTranslation" { payload["input"] = json!(""); }
             else if let Some(text) = input { payload["input"] = json!(text); }
             DrawerHostCommand::Action(Action::Run("tracks.lyrics", payload))
@@ -720,7 +744,7 @@ pub(crate) fn resolve_drawer_action(
         }
         DrawerActionOp::SceneSave { name } => {
             let trimmed = name.trim();
-            let nodes: Vec<Value> = raw_active_nodes(route, scenes_state).iter().filter_map(normalized_scene_node).collect();
+            let nodes: Vec<Value> = effective_active_nodes(active_nodes, route, scenes_state).iter().filter_map(normalized_scene_node).collect();
             if trimmed.is_empty() || trimmed.chars().count() > MAX_SCENE_NAME_CHARS || nodes.is_empty() || nodes.len() > MAX_SCENE_NODES {
                 DrawerHostCommand::None
             } else {
@@ -734,7 +758,7 @@ pub(crate) fn resolve_drawer_action(
             DrawerHostCommand::Action(Action::Run("audioScenes.remove", json!({ "id": id })))
         }
         DrawerActionOp::SceneOverwrite { id } => {
-            let nodes: Vec<Value> = raw_active_nodes(route, scenes_state).iter().filter_map(normalized_scene_node).collect();
+            let nodes: Vec<Value> = effective_active_nodes(active_nodes, route, scenes_state).iter().filter_map(normalized_scene_node).collect();
             let Some(sc) = list(&scenes_state["items"]).iter().find(|sc| decimal_id(&sc["id"]) == *id) else { return DrawerHostCommand::None; };
             if nodes.is_empty() || nodes.len() > MAX_SCENE_NODES { DrawerHostCommand::None }
             else { DrawerHostCommand::Action(Action::Run("audioScenes.save", json!({ "id": id, "name": s(&sc["name"]), "nodes": nodes }))) }
@@ -755,7 +779,7 @@ pub(crate) fn resolve_drawer_action(
         }
         DrawerActionOp::PluginBypass { enabled } => DrawerHostCommand::Action(Action::Run("player.pluginBypass", json!(enabled))),
         DrawerActionOp::PluginMove { id, delta } if *delta == -1 || *delta == 1 => {
-            let nodes = raw_active_nodes(route, scenes_state);
+            let nodes = effective_active_nodes(active_nodes, route, scenes_state);
             let Some(from) = nodes.iter().position(|n| first(n, &["id", "pluginId", "instanceId"]) == id.as_str()) else { return DrawerHostCommand::None; };
             let Some(to) = from.checked_add_signed(*delta as isize).filter(|&to| to < nodes.len()) else { return DrawerHostCommand::None; };
             DrawerHostCommand::Action(Action::Run("player.pluginMove", json!({ "from": from, "to": to })))
@@ -774,7 +798,12 @@ pub(crate) fn resolve_drawer_action(
         {
             DrawerHostCommand::Action(Action::Run("queue.move", json!({ "index": index, "to": to, "videoId": vid, "partId": pid })))
         }
-        DrawerActionOp::QueueClear => DrawerHostCommand::Action(Action::Run("queue.clear", json!({}))),
+        DrawerActionOp::QueueClear if qx["enabled"] == true && !list(&qx["items"]).is_empty() => {
+            DrawerHostCommand::Action(Action::Run("queue.clear", json!({})))
+        }
+        DrawerActionOp::SelectQueueRow { index } if *index < list(&qx["items"]).len() => {
+            DrawerHostCommand::SelectQueueRow(*index)
+        }
         DrawerActionOp::QueueCycleMode => DrawerHostCommand::Action(Action::Run("queue.mode", json!({}))),
         DrawerActionOp::QueueToggleAutoNext { enabled } => DrawerHostCommand::Action(Action::Run("queue.autoNext", json!({ "enabled": enabled }))),
         DrawerActionOp::EnqueueAllEpisodes => {
@@ -869,7 +898,7 @@ mod tests {
                 settings: &settings, status: st, tracks: &tracks, queue: &queue, fullscreen: full,
                 viewport_w: vw, viewport_h: 720.0, stage_rect: [0.0, 0.0, 800.0, 450.0],
                 anchor_rect: Some([700.0, 400.0, 80.0, 36.0]), pending: false, coarse: false,
-                aspect_ratio: "16:9", mirror_horizontal: true, sleep_label: "30m", sleep_mode: "timer",
+                aspect_ratio: "16:9", mirror_horizontal: true, sleep_remaining_minutes: Some(30), sleep_mode: "timer",
                 sleep_fading: false, downloads_state: &downloads, download_pending: false,
                 scenes_state: &scenes, active_nodes: &active_nodes, active_plugin_names: &names,
                 plugins_bypassed: false, external_effect: false, active_plugin_count: 1,
@@ -906,7 +935,7 @@ mod tests {
         let mut status = Status { live: true, duration_ms: 60_000, qualities: vec![80, 64], ..Status::default() };
         let downloads = json!({ "downloadCandidates": [{ "key": "BV1TEST0001::101", "videoId": "BV1TEST0001", "partId": "101", "status": "none", "options": { "video": { "status": "none", "enabled": true }, "audio": { "status": "none", "enabled": true } } }] });
         let scenes = json!({ "items": [{ "id": "sc1", "name": "Warm", "nodes": [{ "pluginId": "p1", "nodeId": "eq" }] }] });
-        let call = |op: DrawerActionOp, st: &Status| resolve_drawer_action(&op, &route, &page, st, &tracks, &queue, &downloads, &scenes);
+        let call = |op: DrawerActionOp, st: &Status| resolve_drawer_action(&op, &route, &page, st, &tracks, &queue, &downloads, &[], &scenes);
 
         assert_eq!(call(DrawerActionOp::SelectSection { section: "download".into() }, &status), DrawerHostCommand::None);
         assert_eq!(call(DrawerActionOp::SelectSection { section: "line".into() }, &status), DrawerHostCommand::SelectSection("line".into()));

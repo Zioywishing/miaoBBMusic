@@ -26,6 +26,7 @@ import {
   Switch,
   Text,
   TextInput,
+  VirtualList,
   type IconName,
   type TabItem,
 } from '../../components';
@@ -214,7 +215,7 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
   const tabItems = computed<readonly TabItem<EpisodeListTabId>[]>(() => {
     const data = q();
     const out: TabItem<EpisodeListTabId>[] = [];
-    for (const tab of data.availableTabs) {
+    for (const tab of drawer.availableQueueTabs()) {
       if (tab === 'chapters') out.push({ id: 'chapters', label: `章节 (${data.chapters.length})` });
       else if (tab === 'season')
         out.push({ id: 'season', label: `选集 (${data.episodes.length})` });
@@ -395,10 +396,17 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 }),
             }),
           ),
-          For({
-            each: filteredEpisodes,
-            key: (ep) => ep.id,
-            children: (rs, ep, idx) =>
+          VirtualList(s, {
+            items: filteredEpisodes,
+            keyOf: (ep) => ep.id,
+            fixedItemHeight: 48,
+            gap: 4,
+            overscan: 4,
+            drawer: true,
+            viewportHeight: computed(() =>
+              Math.min(380, Math.max(96, filteredEpisodes().length * 52)),
+            ),
+            renderItem: (rs, ep, idx) =>
               SelectableRow(rs, {
                 prefix: () => String(idx() + 1).padStart(2, '0'),
                 title: () => ep().longTitle || ep().title,
@@ -437,10 +445,17 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 }),
               ),
           }),
-          For({
-            each: filteredParts,
-            key: (part) => part.id,
-            children: (rs, part) =>
+          VirtualList(s, {
+            items: filteredParts,
+            keyOf: (part) => part.id,
+            fixedItemHeight: 48,
+            gap: 4,
+            overscan: 4,
+            drawer: true,
+            viewportHeight: computed(() =>
+              Math.min(380, Math.max(96, filteredParts().length * 52)),
+            ),
+            renderItem: (rs, part) =>
               SelectableRow(rs, {
                 prefix: () => `P${part().pageNumber}`,
                 title: () => part().title || `分 P ${part().pageNumber}`,
@@ -459,10 +474,17 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
         Column(
           s,
           { width: contentWidth, gap: 4, shrink: 0 },
-          For({
-            each: filteredChapters,
-            key: (ch) => ch.id,
-            children: (rs, ch) =>
+          VirtualList(s, {
+            items: filteredChapters,
+            keyOf: (ch) => ch.id,
+            fixedItemHeight: 48,
+            gap: 4,
+            overscan: 4,
+            drawer: true,
+            viewportHeight: computed(() =>
+              Math.min(380, Math.max(96, filteredChapters().length * 52)),
+            ),
+            renderItem: (rs, ch) =>
               SelectableRow(rs, {
                 prefix: () => formatDurationMs(ch().fromMs),
                 title: () => ch().title,
@@ -536,82 +558,84 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
           Show({
             when: () => q().items.length > 0,
             children: (ls) =>
-              Column(
-                ls,
-                { width: contentWidth, gap: 4, shrink: 0 },
-                For({
-                  each: () => q().items,
-                  key: (item) => `${item.videoId}::${item.partId}::${item.index}`,
-                  children: (rs, item: Accessor<WatchQueueItem>) =>
-                    SelectableRow(rs, {
-                      title: () => item().title || item().videoId,
-                      subtitle: () =>
-                        `${item().authorName || '未知 UP'} · ${formatDurationMs(item().durationMs)}`,
-                      active: () => item().current,
-                      palette,
-                      interactions,
-                      onClick: () => {
-                        const it = item();
-                        drawer.queuePlay(it.index, it.videoId, it.partId);
-                      },
-                      trailingSlot: Show({
-                        when: drawer.queueReorderMode,
-                        children: (ms) =>
-                          Row(
-                            ms,
-                            { shrink: 0 },
-                            IconActionButton(ms, {
-                              icon: fixed('up'),
-                              size: fixed(HIT_TARGET_MIN),
-                              iconSize: fixed(16),
-                              tone: fixed('ghost'),
-                              label: fixed('上移'),
-                              disabled: () => item().index <= 0,
-                              palette,
-                              reduced,
-                              interactions,
-                              onClick: () => {
-                                const it = item();
-                                if (it.index > 0)
-                                  drawer.queueMove(it.index, it.index - 1, it.videoId, it.partId);
-                              },
-                            }),
-                            IconActionButton(ms, {
-                              icon: fixed('down'),
-                              size: fixed(HIT_TARGET_MIN),
-                              iconSize: fixed(16),
-                              tone: fixed('ghost'),
-                              label: fixed('下移'),
-                              disabled: () => item().index + 1 >= q().items.length,
-                              palette,
-                              reduced,
-                              interactions,
-                              onClick: () => {
-                                const it = item();
-                                if (it.index + 1 < q().items.length)
-                                  drawer.queueMove(it.index, it.index + 1, it.videoId, it.partId);
-                              },
-                            }),
-                          ),
-                        fallback: (rms) =>
-                          IconActionButton(rms, {
-                            icon: fixed('trash'),
+              VirtualList<WatchQueueItem>(ls, {
+                items: () => q().items,
+                keyOf: (item) => `${item.videoId}::${item.partId}::${item.index}`,
+                fixedItemHeight: 56,
+                gap: 4,
+                overscan: 4,
+                drawer: true,
+                viewportHeight: computed(() => Math.min(380, Math.max(112, q().items.length * 60))),
+                renderItem: (rs, item: Accessor<WatchQueueItem>) =>
+                  SelectableRow(rs, {
+                    title: () => item().title || item().videoId,
+                    subtitle: () =>
+                      `${item().authorName || '未知 UP'} · ${formatDurationMs(item().durationMs)}`,
+                    active: () => item().current,
+                    palette,
+                    interactions,
+                    onClick: () => {
+                      const it = item();
+                      drawer.selectQueueRow(it.index);
+                      drawer.queuePlay(it.index, it.videoId, it.partId);
+                    },
+                    trailingSlot: Show({
+                      when: drawer.queueReorderMode,
+                      children: (ms) =>
+                        Row(
+                          ms,
+                          { shrink: 0 },
+                          IconActionButton(ms, {
+                            icon: fixed('up'),
                             size: fixed(HIT_TARGET_MIN),
                             iconSize: fixed(16),
                             tone: fixed('ghost'),
-                            label: fixed('从队列移除'),
+                            label: fixed('上移'),
+                            disabled: () => item().index <= 0,
                             palette,
                             reduced,
                             interactions,
                             onClick: () => {
                               const it = item();
-                              drawer.queueRemove(it.index, it.videoId, it.partId);
+                              if (it.index > 0)
+                                drawer.queueMove(it.index, it.index - 1, it.videoId, it.partId);
                             },
                           }),
-                      }),
+                          IconActionButton(ms, {
+                            icon: fixed('down'),
+                            size: fixed(HIT_TARGET_MIN),
+                            iconSize: fixed(16),
+                            tone: fixed('ghost'),
+                            label: fixed('下移'),
+                            disabled: () => item().index + 1 >= q().items.length,
+                            palette,
+                            reduced,
+                            interactions,
+                            onClick: () => {
+                              const it = item();
+                              if (it.index + 1 < q().items.length)
+                                drawer.queueMove(it.index, it.index + 1, it.videoId, it.partId);
+                            },
+                          }),
+                        ),
+                      fallback: (rms) =>
+                        IconActionButton(rms, {
+                          icon: fixed('trash'),
+                          size: fixed(HIT_TARGET_MIN),
+                          iconSize: fixed(16),
+                          tone: fixed('ghost'),
+                          label: fixed('从队列移除'),
+                          palette,
+                          reduced,
+                          interactions,
+                          onClick: () => {
+                            const it = item();
+                            drawer.queueRemove(it.index, it.videoId, it.partId);
+                          },
+                        }),
                     }),
-                }),
-              ),
+                  }),
+              }),
             fallback: (ems) =>
               Card(
                 ems,

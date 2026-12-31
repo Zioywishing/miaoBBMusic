@@ -16,6 +16,7 @@ import {
 } from '../../contracts/loadFailure';
 import type {
   EpisodeListTabId,
+  WatchErrorState,
   WatchProjection,
   WatchQueueItem,
   WatchRelatedItem,
@@ -45,8 +46,10 @@ export interface WatchStoreDeps {
 export interface WatchStore {
   readonly projection: Accessor<WatchProjection | null>;
   readonly loadFailure: Accessor<LoadFailure | null>;
+  readonly errorState: Accessor<WatchErrorState | null>;
   readonly availableTabs: Accessor<readonly WatchTabId[]>;
   readonly activeTab: Accessor<WatchTabId>;
+  readonly availableEpisodeLists: Accessor<readonly EpisodeListTabId[]>;
   readonly activeEpisodeList: Accessor<EpisodeListTabId>;
   readonly infoExpanded: Accessor<boolean>;
   readonly descriptionExpanded: Accessor<boolean>;
@@ -61,6 +64,8 @@ export interface WatchStore {
 
   sync(next: WatchProjection | null | undefined, externalFailure?: LoadFailure | null): void;
   reset(): void;
+  getTabScrollOffset(key: string): number;
+  setTabScrollOffset(key: string, offsetY: number): void;
   toggleInfoExpanded(): void;
   toggleDescriptionExpanded(): void;
   toggleAiSummaryExpanded(): void;
@@ -132,13 +137,74 @@ function isDecimalId(raw: string): boolean {
   return true;
 }
 
+export function classifyWatchErrorState(
+  failureReason: string | null | undefined,
+): WatchErrorState | null {
+  const raw = failureReason?.trim() ?? '';
+  if (raw.length === 0) return null;
+  const upper = raw.toUpperCase();
+  if (
+    upper.includes('PLAYBACK_CHEESE_UNSUPPORTED') ||
+    upper.includes('CHEESE') ||
+    upper.includes('CLASSROOM')
+  ) {
+    return { kind: 'classroom', retryable: false };
+  }
+  if (
+    upper.includes('PLAYBACK_REGION_RESTRICTED') ||
+    upper.includes('GEO_BLOCKED') ||
+    upper.includes('REGION') ||
+    upper.includes('-10403') ||
+    upper.includes('AREA_LIMIT')
+  ) {
+    return { kind: 'region', retryable: false };
+  }
+  if (
+    upper.includes('PLAYBACK_VIP_OR_CHARGING_REQUIRED') ||
+    upper.includes('CHARGING_REQUIRED') ||
+    upper.includes('VIP')
+  ) {
+    return { kind: 'vip', retryable: false };
+  }
+  return { kind: 'network', retryable: true };
+}
+
+function resolveEpisodeLists(proj: WatchProjection): {
+  readonly lists: readonly EpisodeListTabId[];
+  readonly active: EpisodeListTabId;
+} {
+  const eps = proj.episodes;
+  let lists: EpisodeListTabId[];
+  if (eps.availableLists !== undefined) {
+    lists = [...eps.availableLists];
+  } else {
+    lists = [];
+    if (eps.chapters.length > 0) lists.push('chapters');
+    if (eps.episodes.length > 0 || eps.seasons.length > 1) lists.push('season');
+    if (eps.parts.length > 1) lists.push('parts');
+    if (eps.queueEnabled && eps.queueItems.length > 0) lists.push('queue');
+  }
+  const wanted = (eps.requestedList ?? eps.activeList ?? '').trim() as EpisodeListTabId;
+  const active = lists.includes(wanted)
+    ? wanted
+    : lists.includes('season')
+      ? 'season'
+      : lists.includes('parts')
+        ? 'parts'
+        : (lists[0] ?? 'parts');
+  return { lists, active };
+}
+
 function resolveWatchTabs(proj: WatchProjection): {
   readonly tabs: readonly WatchTabId[];
   readonly active: WatchTabId;
 } {
   const detail = proj.detail;
   const eps = proj.episodes;
-  const selected = proj.selectedTab !== undefined ? proj.selectedTab : proj.activeTab;
+  const epLists = resolveEpisodeLists(proj);
+  const selected = proj.selectedTab !== undefined ? proj.selectedTab : (proj.activeTab ?? '');
+  const isOffline = detail?.isOffline === true;
+  const hasFocus = proj.hasFocusComment === true;
   const plan = watchEvent({
     now: '0',
     discussion: false,
@@ -158,7 +224,7 @@ function resolveWatchTabs(proj: WatchProjection): {
       video: detail?.videoId ?? '',
       aid: detail && detail.aid > 0 ? String(detail.aid) : '',
       detail: detail !== null,
-      focus: '',
+      focus: hasFocus ? '1' : '',
       focusRoot: '',
       standalone: false,
       thread: '',
@@ -172,7 +238,7 @@ function resolveWatchTabs(proj: WatchProjection): {
       interact: detail?.canInteract !== false,
     },
     signed: proj.authenticated,
-    offline: detail?.isOffline === true,
+    offline: isOffline,
     hero: 'play',
     loading: proj.loading,
     hasContent: detail !== null,
@@ -219,7 +285,7 @@ function resolveWatchTabs(proj: WatchProjection): {
       current: eps.currentQueueIndex >= 0 ? eps.currentQueueIndex : null,
       items: eps.queueItems.length,
       index: '',
-      selected: eps.activeList,
+      selected: epLists.active,
       mode: eps.playMode,
       enabled: eps.queueEnabled,
       editing: false,
@@ -241,7 +307,13 @@ function resolveWatchTabs(proj: WatchProjection): {
     thread: false,
     error: { classroom: false, region: false, vip: false },
   });
-  const allowed = new Set<WatchTabId>(proj.availableTabs);
+  const derivedAvailable: WatchTabId[] = [];
+  if (!isOffline && (proj.showComments || hasFocus)) derivedAvailable.push('comments');
+  if (epLists.lists.length > 0) derivedAvailable.push('queue');
+  if (!isOffline && proj.showRelated) derivedAvailable.push('related');
+  if (proj.showSubtitles) derivedAvailable.push('subtitles');
+  const allowedList: readonly WatchTabId[] = proj.availableTabs ?? derivedAvailable;
+  const allowed = new Set<WatchTabId>(allowedList);
   const ordered: WatchTabId[] = [];
   for (const tab of plan.tabs) {
     const id = tab.id as WatchTabId;
@@ -249,7 +321,7 @@ function resolveWatchTabs(proj: WatchProjection): {
       ordered.push(id);
     }
   }
-  for (const id of proj.availableTabs) {
+  for (const id of allowedList) {
     if (!ordered.includes(id)) ordered.push(id);
   }
   const tabs: readonly WatchTabId[] = ordered.length > 0 ? ordered : ['comments'];
@@ -282,7 +354,28 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   const episodeFilterQuerySig = signal('');
   const queueReorderingSig = signal(false);
   const resumeDismissedLocalSig = signal(false);
+  const tabScrollOffsets = new Map<string, number>();
   let lastVideoKey = '';
+
+  const errorState = computed<WatchErrorState | null>(() => {
+    const proj = projectionSig();
+    if (proj === null || proj.loading || proj.detail !== null) return null;
+    if (proj.errorState != null) return proj.errorState;
+    const reason = proj.failureReason ?? loadFailureSig()?.message;
+    return classifyWatchErrorState(reason);
+  });
+
+  const resolvedEpisodeLists = computed(() => {
+    const proj = projectionSig();
+    if (proj === null) {
+      return { lists: [] as readonly EpisodeListTabId[], active: 'parts' as EpisodeListTabId };
+    }
+    return resolveEpisodeLists(proj);
+  });
+
+  const availableEpisodeLists = computed<readonly EpisodeListTabId[]>(
+    () => resolvedEpisodeLists().lists,
+  );
 
   const resolvedTabs = computed(() => {
     const proj = projectionSig();
@@ -302,14 +395,10 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   });
 
   const activeEpisodeList = computed<EpisodeListTabId>(() => {
-    const proj = projectionSig();
-    if (proj === null) return 'parts';
-    const eps = proj.episodes;
+    const { lists, active } = resolvedEpisodeLists();
     const local = localEpisodeListSig();
-    if (local !== null && eps.availableLists.includes(local)) return local;
-    return eps.availableLists.includes(eps.activeList)
-      ? eps.activeList
-      : (eps.availableLists[0] ?? 'parts');
+    if (local !== null && lists.includes(local)) return local;
+    return active;
   });
 
   const clearPerVideoUiState = (): void => {
@@ -323,6 +412,7 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     episodeFilterQuerySig('');
     queueReorderingSig(false);
     resumeDismissedLocalSig(false);
+    tabScrollOffsets.clear();
   };
 
   const requireAuthDetail = (): WatchProjection | null => {
@@ -348,8 +438,10 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   return {
     projection: () => projectionSig(),
     loadFailure: () => loadFailureSig(),
+    errorState,
     availableTabs,
     activeTab,
+    availableEpisodeLists,
     activeEpisodeList,
     infoExpanded: () => infoExpandedSig(),
     descriptionExpanded: () => descriptionExpandedSig(),
@@ -362,9 +454,26 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     queueReordering: () => queueReorderingSig(),
     resumeDismissedLocal: () => resumeDismissedLocalSig(),
 
+    getTabScrollOffset(key: string): number {
+      return tabScrollOffsets.get(key) ?? 0;
+    },
+    setTabScrollOffset(key: string, offsetY: number): void {
+      if (key.length === 0 || !Number.isFinite(offsetY)) return;
+      tabScrollOffsets.set(key, Math.max(0, offsetY));
+    },
+
     sync(next, externalFailure) {
       const resolved = next ?? null;
-      const nextFailure = normalizeLoadFailure(externalFailure ?? resolved?.loadFailure ?? null);
+      const rawFailure = normalizeLoadFailure(externalFailure ?? resolved?.loadFailure ?? null);
+      const classified =
+        resolved !== null && !resolved.loading && resolved.detail === null
+          ? (resolved.errorState ??
+            classifyWatchErrorState(resolved.failureReason ?? rawFailure?.message))
+          : null;
+      const nextFailure =
+        rawFailure !== null && classified !== null && rawFailure.retryable !== classified.retryable
+          ? { ...rawFailure, retryable: classified.retryable }
+          : rawFailure;
       const nextKey =
         resolved?.detail != null ? `${resolved.detail.videoId}:${resolved.detail.partId}` : '';
       setFeedMenuAuthenticated(resolved?.authenticated === true);
@@ -374,8 +483,10 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
           lastVideoKey = nextKey;
           clearPerVideoUiState();
         } else if (resolved !== null) {
-          if (localWatchTabSig() === resolved.activeTab) localWatchTabSig(null);
-          if (localEpisodeListSig() === resolved.episodes.activeList) localEpisodeListSig(null);
+          const resolvedTab = resolved.selectedTab ?? resolved.activeTab;
+          if (localWatchTabSig() === resolvedTab) localWatchTabSig(null);
+          const resolvedList = resolved.episodes.requestedList ?? resolved.episodes.activeList;
+          if (localEpisodeListSig() === resolvedList) localEpisodeListSig(null);
           if (resolved.resumePrompt === null && resumeDismissedLocalSig()) {
             resumeDismissedLocalSig(false);
           }
@@ -432,14 +543,12 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     restartFromZero: () => emit({ kind: 'watchAction', op: 'restartFromZero' }),
 
     selectTab(tab) {
-      const proj = untrack(projectionSig);
-      if (proj !== null && !proj.availableTabs.includes(tab)) return;
+      if (!untrack(availableTabs).includes(tab)) return;
       localWatchTabSig(tab);
       emit({ kind: 'watchAction', op: 'selectTab', tab });
     },
     selectEpisodeListTab(tab) {
-      const proj = untrack(projectionSig);
-      if (proj !== null && !proj.episodes.availableLists.includes(tab)) return;
+      if (!untrack(availableEpisodeLists).includes(tab)) return;
       batch(() => {
         localEpisodeListSig(tab);
         episodeFilterQuerySig('');

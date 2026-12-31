@@ -632,7 +632,7 @@ impl App {
                     match crate::projections::player::resolve_player_action(
                         &op,
                         &self.player.status,
-                        self.media.playing(),
+                        self.in_stage(),
                         self.fullscreen(),
                         self.pip,
                         self.media.locked,
@@ -684,6 +684,7 @@ impl App {
                         &self.tracks,
                         &self.queue,
                         &self.media.downloads,
+                        self.extensions.active_nodes(),
                         &self.media.scenes,
                     ) {
                         DrawerHostCommand::Action(act) => act,
@@ -694,6 +695,9 @@ impl App {
                         DrawerHostCommand::SelectSection(sec) => {
                             let from_hub =
                                 self.active_drawer.as_deref() == Some("hub") && sec != "hub";
+                            if sec != "extension" {
+                                self.extensions.drawer_id.clear();
+                            }
                             if sec == "download" {
                                 self.download_options();
                             }
@@ -724,6 +728,7 @@ impl App {
                             Action::None
                         }
                         DrawerHostCommand::OpenExtension(id) => {
+                            self.extensions.drawer_id = id.clone();
                             self.set_tray_param("extensionId", json!(id));
                             self.open_drawer("extension", true, None);
                             self.extensions_changed();
@@ -786,6 +791,10 @@ impl App {
                             self.invalidate();
                             Action::None
                         }
+                        DrawerHostCommand::SelectQueueRow(idx) => {
+                            self.selected_queue_row = Some(idx);
+                            Action::None
+                        }
                         DrawerHostCommand::None => Action::None,
                     }
                 }
@@ -797,6 +806,7 @@ impl App {
                         &self.screen.page,
                         &self.auth,
                         &self.player.status,
+                        self.media.locked,
                     ) {
                         LiveHostCommand::Action(act) => act,
                         LiveHostCommand::SelectQuality(q) => Action::Run("player.quality", json!(q)),
@@ -846,11 +856,44 @@ impl App {
                         }
                     }
                 }
-                UiIntent::RetryMutation { seq } => {
+                UiIntent::RetryMutation { seq, cancel } => {
                     if self.retry_confirm.as_ref().is_some_and(|(s, ..)| *s == seq)
                         && let Some((_, act, ..)) = self.retry_confirm.take()
                     {
-                        self.dispatch(engine, act);
+                        self.invalidate();
+                        if !cancel {
+                            self.dispatch(engine, act);
+                        }
+                    }
+                    continue;
+                }
+                UiIntent::SubmitHostInput { seq, value, cancel } => {
+                    if self.pending_input.as_ref().is_some_and(|(s, ..)| *s == seq)
+                        && let Some((_, _, _, mut act)) = self.pending_input.take()
+                    {
+                        self.invalidate();
+                        if !cancel && let Some(input_text) = value {
+                            fn substitute_input(val: &mut Value, text: &str) {
+                                match val {
+                                    Value::String(s) if s == "$input" => *s = text.to_owned(),
+                                    Value::Array(items) => {
+                                        for item in items {
+                                            substitute_input(item, text);
+                                        }
+                                    }
+                                    Value::Object(map) => {
+                                        for v in map.values_mut() {
+                                            substitute_input(v, text);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Action::Run(_, ref mut payload) = act {
+                                substitute_input(payload, &input_text);
+                            }
+                            self.dispatch(engine, act);
+                        }
                     }
                     continue;
                 }

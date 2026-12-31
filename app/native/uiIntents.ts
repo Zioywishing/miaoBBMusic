@@ -207,6 +207,8 @@ export type ExtensionActionIntent =
       readonly value: number;
       readonly mount?: string | undefined;
       readonly paramIndex?: number | undefined;
+      readonly revision?: number | undefined;
+      readonly dragContinue?: boolean | undefined;
     };
 
 export type AnchorBoxTuple = readonly [x: number, y: number, width: number, height: number];
@@ -953,7 +955,8 @@ export type DrawerActionIntent =
       readonly op: 'selectSectionIndex';
       readonly sectionIndex: number;
     }
-  | { readonly kind: 'drawerAction'; readonly op: 'seekChapter'; readonly ms: number };
+  | { readonly kind: 'drawerAction'; readonly op: 'seekChapter'; readonly ms: number }
+  | { readonly kind: 'drawerAction'; readonly op: 'selectQueueRow'; readonly index: number };
 
 export type LiveActionIntent =
   | { readonly kind: 'liveAction'; readonly op: 'selectTab'; readonly tab: 'popular' | 'followed' }
@@ -1054,7 +1057,17 @@ export type UiIntent =
   | DrawerActionIntent
   | LiveActionIntent
   | PaletteActionIntent
-  | { readonly kind: 'retryMutation'; readonly seq: number }
+  | {
+      readonly kind: 'retryMutation';
+      readonly seq: number;
+      readonly cancel?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'submitHostInput';
+      readonly seq: number;
+      readonly value?: string | undefined;
+      readonly cancel?: boolean | undefined;
+    }
   | { readonly kind: 'actionBannerTrigger'; readonly ticket: number }
   | { readonly kind: 'actionBannerDismiss' };
 

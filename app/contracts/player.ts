@@ -59,7 +59,8 @@ export interface PlayerStageProjection {
   readonly danmakuEnabled: boolean;
   readonly showSubtitles: boolean;
   readonly subtitlesEnabled: boolean;
-  readonly sleepLabel: string;
+  readonly sleepLabel?: string | undefined;
+  readonly sleepRemainingMinutes?: number | null | undefined;
   readonly sleepEndOfTrack: boolean;
   readonly loopA: number | null;
   readonly loopB: number | null;
@@ -112,4 +113,10 @@ export interface RetryConfirmProjection {
   readonly seq: number;
   readonly message: string;
   readonly kind?: 'retry' | 'confirm' | undefined;
+}
+
+export interface PendingHostInputProjection {
+  readonly seq: number;
+  readonly label: string;
+  readonly initial: string;
 }

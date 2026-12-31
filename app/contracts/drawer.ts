@@ -121,7 +121,8 @@ export interface PlayerDrawerProjection {
   readonly audioFocus: boolean;
   readonly showDanmaku: boolean;
   readonly showSubtitles: boolean;
-  readonly sleepLabel: string;
+  readonly sleepLabel?: string | undefined;
+  readonly sleepRemainingMinutes?: number | null | undefined;
   readonly sleepMode: string;
   readonly sleepFading: boolean;
   readonly loopA: number | null;
@@ -141,8 +142,9 @@ export interface PlayerDrawerProjection {
     readonly error: string;
     readonly playMode: 'order' | 'single' | 'shuffle';
     readonly autoNext: boolean;
-    readonly activeTab: EpisodeListTabId;
-    readonly availableTabs: readonly EpisodeListTabId[];
+    readonly activeTab?: EpisodeListTabId | undefined;
+    readonly availableTabs?: readonly EpisodeListTabId[] | undefined;
+    readonly requestedTab?: string | undefined;
     readonly currentIndex: number;
     readonly items: readonly WatchQueueItem[];
     readonly parts: readonly WatchPartItem[];

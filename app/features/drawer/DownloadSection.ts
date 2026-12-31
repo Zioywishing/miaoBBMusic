@@ -28,6 +28,7 @@ import {
   Row,
   SegmentedControl,
   Text,
+  VirtualList,
   type TabItem,
 } from '../../components';
 import type { DownloadCandidateItem, PlayerDrawerProjection } from '../../contracts/drawer';
@@ -394,11 +395,18 @@ export function DownloadSection(scope: Scope, props: DownloadSectionProps): LimC
             },
             Show({
               when: () => dl().candidates.length > 0,
-              children: (_rowsScope) =>
-                For({
-                  each: () => dl().candidates,
-                  key: (c) => c.id,
-                  children: (rowScope, cand) =>
+              children: (rowsScope) =>
+                VirtualList<DownloadCandidateItem>(rowsScope, {
+                  items: () => dl().candidates,
+                  keyOf: (c) => c.id,
+                  fixedItemHeight: 54,
+                  gap: 4,
+                  overscan: 4,
+                  drawer: true,
+                  viewportHeight: computed(() =>
+                    Math.min(340, Math.max(108, dl().candidates.length * 58)),
+                  ),
+                  renderItem: (rowScope, cand) =>
                     CandidateRow(rowScope, {
                       item: cand,
                       liveStatus: () => resolveEffectiveStatus(cand()),

@@ -324,8 +324,8 @@ export function PluginControlsSection(scope: Scope, props: PluginControlsSection
               interactive: controlsReady,
               interactions: props.interactions,
               onHit: (hitIndex, mount, revision) => props.store.panelHit(hitIndex, mount, revision),
-              onSlider: (hitIndex, value, mount, paramIndex) =>
-                props.store.panelSlider(hitIndex, value, mount, paramIndex),
+              onSlider: (hitIndex, value, mount, paramIndex, revision, dragContinue) =>
+                props.store.panelSlider(hitIndex, value, mount, paramIndex, revision, dragContinue),
             }),
           fallback: () =>
             Show({

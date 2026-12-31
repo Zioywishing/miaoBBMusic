@@ -65,6 +65,7 @@ export interface CommentListPanelProps {
   readonly showComposerBar?: boolean | undefined;
   readonly pageHeader?: ((scope: Scope) => LimChild) | undefined;
   readonly onListController?: ((ctrl: VirtualListController) => void) | undefined;
+  readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
 const EMPTY_COMMENTS: readonly CommentItemProjection[] = Object.freeze([]);
@@ -724,6 +725,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
       onController: props.onListController,
       onScrollOffsetChange: (y) => {
         props.store.setMainListScrollY(y);
+        props.onScrollOffsetChange?.(y);
       },
       onEndReached: () => props.store.loadMore(),
       header: (hdrScope) =>

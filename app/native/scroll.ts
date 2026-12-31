@@ -294,6 +294,11 @@ export function registerPrimaryScroll(id: number): () => void {
 }
 
 function unregisterPrimaryScrollById(id: number): void {
+  for (let i = drawerScrollStack.length - 1; i >= 0; i--) {
+    if (drawerScrollStack[i]!.id === id) {
+      drawerScrollStack.splice(i, 1);
+    }
+  }
   const prev = getPrimaryScrollId();
   let changed = false;
   for (let i = primaryScrollStack.length - 1; i >= 0; i--) {
@@ -309,9 +314,32 @@ function unregisterPrimaryScrollById(id: number): void {
   }
 }
 
+const drawerScrollStack: Array<{ readonly token: symbol; readonly id: number }> = [];
+
+export function getDrawerScrollId(): number | null {
+  return drawerScrollStack.length > 0 ? drawerScrollStack[drawerScrollStack.length - 1]!.id : null;
+}
+
+export function registerDrawerScroll(id: number): () => void {
+  const token = Symbol('drawer-scroll');
+  drawerScrollStack.push({ token, id });
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    const idx = drawerScrollStack.findIndex((entry) => entry.token === token);
+    if (idx !== -1) drawerScrollStack.splice(idx, 1);
+  };
+}
+
+export function clearDrawerScrolls(): void {
+  drawerScrollStack.length = 0;
+}
+
 export function clearPrimaryScrolls(): void {
   const prev = getPrimaryScrollId();
   primaryScrollStack.length = 0;
+  drawerScrollStack.length = 0;
   if (prev !== null) {
     primaryScrollReporter?.(null);
   }

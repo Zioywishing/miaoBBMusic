@@ -7,10 +7,11 @@
  * tap-to-flash-lock-button directly in TS without `setTimeout` or frame-by-frame polling.
  */
 
-import { HitMode, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
+import { HitMode, SlotKind, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
 import {
   LimNode,
   computed,
+  createSlot,
   fixed,
   untrack,
   type Accessor,
@@ -18,7 +19,8 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { useInteractive, type InteractionRegistry, type PointerDetail } from '@lim/signals-widgets';
-import type { PlayerStageProjection } from '../../contracts/player';
+import type { GestureHudProjection, PlayerStageProjection } from '../../contracts/player';
+import { createScalarTweenController } from '../../native/motion';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
 
@@ -37,6 +39,7 @@ export interface GestureOverlayProps {
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DOUBLE_TAP_MAX_DIST_DP = 56;
 const DOUBLE_TAP_SEEK_MS = 10_000;
+const DOUBLE_TAP_HUD_DURATION_SECS = 0.65;
 
 export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChild {
   const t = taffy();
@@ -46,6 +49,39 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
   let preTapVisible = true;
   let localBoosting = false;
   let speedBeforeBoost = 1;
+  let hudGen = 0;
+
+  const hudTimerSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const hudTimerTween = createScalarTweenController(scope, hudTimerSlot.handle, {
+    initial: 0,
+    curve: 'linear',
+    durationSecs: DOUBLE_TAP_HUD_DURATION_SECS,
+  });
+
+  const clearTransientHud = (): void => {
+    hudGen += 1;
+    hudTimerTween.snap(0);
+    props.controls.setGestureHud(null);
+  };
+
+  const showTransientHud = (hud: GestureHudProjection): void => {
+    const token = ++hudGen;
+    props.controls.setGestureHud(hud);
+    hudTimerTween.start(
+      1,
+      {
+        from: 0,
+        durationSecs: DOUBLE_TAP_HUD_DURATION_SECS,
+        curve: 'linear',
+        reducedMotion: false,
+      },
+      () => {
+        if (hudGen === token && !scope.disposed) {
+          props.controls.setGestureHud(null);
+        }
+      },
+    );
+  };
 
   const readNowMs = (pointer?: PointerDetail | null): number => {
     if (props.nowMs !== undefined) return props.nowMs();
@@ -66,6 +102,7 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
 
   scope.onCleanup(() => {
     endBoostIfActive();
+    clearTransientHud();
   });
 
   const interactive = useInteractive(scope, props.interactions, {
@@ -127,7 +164,7 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
         });
 
         if (!st.live && st.durationMs > 0 && localX < w * 0.33) {
-          props.controls.setGestureHud({
+          showTransientHud({
             mode: 'doubleTapSeek',
             deltaMs: -DOUBLE_TAP_SEEK_MS,
           });
@@ -137,7 +174,7 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
             deltaMs: -DOUBLE_TAP_SEEK_MS,
           });
         } else if (!st.live && st.durationMs > 0 && localX > w * 0.67) {
-          props.controls.setGestureHud({
+          showTransientHud({
             mode: 'doubleTapSeek',
             deltaMs: DOUBLE_TAP_SEEK_MS,
           });
@@ -147,7 +184,7 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
             deltaMs: DOUBLE_TAP_SEEK_MS,
           });
         } else {
-          props.controls.setGestureHud({ mode: 'doubleTapToggle' });
+          showTransientHud({ mode: 'doubleTapToggle' });
           props.onAction({ kind: 'playerAction', op: 'toggle' });
         }
         return;
@@ -213,6 +250,7 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
     },
     onUnmountNode: () => {
       endBoostIfActive();
+      clearTransientHud();
       props.onUnmountGestureNode?.();
     },
   });

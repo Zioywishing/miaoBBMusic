@@ -213,9 +213,13 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
 
   const unbindStage = (): void => {
     if (stageBindingId === null) return;
-    const id = stageBindingId;
+    const surface = hostStageSurface();
+    if (surface === null) {
+      stageBindingId = null;
+      return;
+    }
+    surface.unbindStage(stageBindingId);
     stageBindingId = null;
-    hostStageSurface()?.unbindStage(id);
   };
   scope.onCleanup(unbindStage);
   scope.onResourceDispose(NativeResourcePhase.Reactive, unbindStage);
@@ -781,7 +785,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               palette: props.palette,
               interactions: props.interactions,
               reduced: props.reduced,
-              onClick: handleRetry,
+              onClick: () => dispatchAction({ kind: 'playerAction', op: 'retry' }),
             }),
             Show({
               when: () => props.stage().live && props.stage().liveLines.length > 1,

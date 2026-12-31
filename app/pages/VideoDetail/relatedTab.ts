@@ -52,6 +52,7 @@ export interface RelatedTabProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
 const RELATED_HEADER_HEIGHT = HIT_TARGET_MIN + 8;
@@ -179,6 +180,11 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
                   gap: SPACING.md,
                   overscan: 3,
                   viewportHeight: listHeight,
+                  initialOffset: props.store.getTabScrollOffset('related'),
+                  onScrollOffsetChange: (y) => {
+                    props.store.setTabScrollOffset('related', y);
+                    props.onScrollOffsetChange?.(y);
+                  },
                   padding: () => ({
                     left: props.paddingX(),
                     right: props.paddingX(),

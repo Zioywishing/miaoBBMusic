@@ -72,6 +72,7 @@ export interface DiscussionStore {
   getDraft(targetKey: string): string;
   setDraft(targetKey: string, text: string): void;
   clearDraft(targetKey: string): void;
+  clearDraftsForTarget(baseTargetKey: string): void;
   setActiveComposerTarget(target: ComposerTarget | null): void;
   setComposerGridOpen(open: boolean): void;
   recordRecentEmote(text: string): void;
@@ -108,6 +109,22 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
   function clearDraft(targetKey: string): void {
     if (targetKey.length === 0) return;
     if (drafts.delete(targetKey)) {
+      bumpDraftVersion();
+    }
+  }
+
+  function clearDraftsForTarget(baseTargetKey: string): void {
+    const base = baseTargetKey.trim();
+    if (base.length === 0) return;
+    const prefix = `${base}:`;
+    let removed = false;
+    for (const key of Array.from(drafts.keys())) {
+      if (key === base || key.startsWith(prefix)) {
+        drafts.delete(key);
+        removed = true;
+      }
+    }
+    if (removed) {
       bumpDraftVersion();
     }
   }
@@ -266,6 +283,7 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
       bumpDraftVersion();
     },
     clearDraft,
+    clearDraftsForTarget,
     setActiveComposerTarget(target) {
       activeComposerTarget(target);
     },

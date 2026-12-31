@@ -61,11 +61,15 @@ export interface LiveRoomLayout {
   readonly chatHeight: number;
 }
 
+const LIVE_SPLIT_DRAWER_WIDTH = 360;
+const LIVE_SPLIT_MIN_VIEWPORT = 960;
+
 export function computeLiveRoomLayout(
   width: number,
   height: number,
   safeTop: number,
   fullscreen: boolean,
+  drawerSplit = false,
 ): LiveRoomLayout {
   const safeW = Math.max(1, sanitizeNonNegative(width, 1));
   const safeH = Math.max(1, sanitizeNonNegative(height, 1));
@@ -73,11 +77,13 @@ export function computeLiveRoomLayout(
   const wide = safeW > NARROW_BREAKPOINT;
 
   if (fullscreen) {
+    const splitReserve =
+      drawerSplit && safeW >= LIVE_SPLIT_MIN_VIEWPORT ? LIVE_SPLIT_DRAWER_WIDTH : 0;
     return {
       mode: 'fullscreen',
       wide,
       safeTopFill: 0,
-      stageWidth: safeW,
+      stageWidth: Math.max(240, safeW - splitReserve),
       stageHeight: safeH,
       chatWidth: 0,
       chatHeight: 0,
@@ -254,7 +260,13 @@ function renderRoomSkeleton(
 export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
   const t = taffy();
   const layout = computed(() =>
-    computeLiveRoomLayout(props.width(), props.height(), props.safeTop(), props.store.fullscreen()),
+    computeLiveRoomLayout(
+      props.width(),
+      props.height(),
+      props.safeTop(),
+      props.store.fullscreen(),
+      props.store.stage()?.drawerSplit === true,
+    ),
   );
   const stageWidth = computed(() => layout().stageWidth);
   const stageHeight = computed(() => layout().stageHeight);

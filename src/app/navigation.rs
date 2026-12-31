@@ -51,7 +51,7 @@ pub(super) enum Event {
     Mutated(u64, u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, u64, &'static str, crate::model::Result<Value>),
     TileFacts(u64, Value, Value),
-    DownloadOptions(u64, crate::model::Result<Value>),
+    DownloadOptions(u64, crate::model::Result<Value>, Option<Value>),
     Snapshot(u64, Value, Value),
     Replies(u64, bool, crate::model::Result<Value>),
     Emotes(u64, crate::model::Result<Value>),
@@ -664,7 +664,10 @@ impl App {
                 self.tile_menu_facts = Some((id, state));
                 self.invalidate();
             }
-            Event::DownloadOptions(job, result) => {
+            Event::DownloadOptions(job, result, snapshot) => {
+                if let Some(snap) = snapshot {
+                    self.downloads_snapshot = Some(snap);
+                }
                 let event =
                     json!({"op":"received","id":job,"page":self.generation,"ok":result.is_ok()});
                 if !self
@@ -674,6 +677,9 @@ impl App {
                     .downloads::<bool>(&event)
                     .unwrap_or(false)
                 {
+                    if self.active_drawer.as_deref() == Some("download") {
+                        self.invalidate();
+                    }
                     return;
                 }
                 self.media.downloads = match result {
@@ -1654,8 +1660,19 @@ impl App {
                 self.retry_confirm = Some((self.retry_confirm_seq, *next, message, true));
                 self.invalidate();
             }
-            Action::Input { submit, .. } => {
-                let _ = self.pick_document(engine, &submit);
+            Action::Input {
+                label,
+                initial,
+                submit,
+            } => {
+                if matches!(
+                    self.pick_document(engine, &submit),
+                    documents::PickResult::Input
+                ) {
+                    self.pending_input_seq = self.pending_input_seq.wrapping_add(1).max(1);
+                    self.pending_input = Some((self.pending_input_seq, label, initial, *submit));
+                    self.invalidate();
+                }
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(engine, a),
             Action::Run(key, v) => self.run_command(engine, key, v),

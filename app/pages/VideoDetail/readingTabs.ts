@@ -56,6 +56,7 @@ export interface WatchReadingTabsProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
 const TAB_LABELS: Readonly<Record<WatchTabId, string>> = {
@@ -182,6 +183,10 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
                 embedded: false,
                 primary: props.primary,
                 showComposerBar: true,
+                onScrollOffsetChange: (y) => {
+                  props.store.setTabScrollOffset('comments', y);
+                  props.onScrollOffsetChange?.(y);
+                },
               }),
             children: (threadScope) =>
               CommentThreadPanel(threadScope, {
@@ -211,6 +216,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
             palette: props.palette,
             reduced: props.reduced,
             interactions: props.interactions,
+            onScrollOffsetChange: props.onScrollOffsetChange,
           }),
       }),
       // 3. Related recommendations tab
@@ -228,6 +234,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
             palette: props.palette,
             reduced: props.reduced,
             interactions: props.interactions,
+            onScrollOffsetChange: props.onScrollOffsetChange,
           }),
       }),
       // 4. Subtitles tab: 100% reuses SubtitlesSection
@@ -241,6 +248,11 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
               primary: props.primary,
               width: fixed('100%'),
               height: contentHeight,
+              initialOffset: [0, props.store.getTabScrollOffset('subtitles')],
+              onScrollStateChange: (ev) => {
+                props.store.setTabScrollOffset('subtitles', ev.offset[1]);
+                props.onScrollOffsetChange?.(ev.offset[1]);
+              },
             },
             SubtitlesSection(subScope, {
               tracks: () => proj()?.tracks ?? null,

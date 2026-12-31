@@ -751,6 +751,7 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
             &live,
             &json!({"status": "guest"}),
             &crate::playback::Status::default(),
+            false,
         )
     else {
         panic!("missing live open room action")
@@ -1282,6 +1283,7 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
             &live,
             &json!({"status": "guest"}),
             &crate::playback::Status::default(),
+            false,
         )
     else {
         panic!("missing 我的关注 action")

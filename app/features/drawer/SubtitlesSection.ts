@@ -29,6 +29,7 @@ import {
   Switch,
   Text,
   TextInput,
+  VirtualList,
 } from '../../components';
 import type { TrackCueLineItem, TracksPanelProjection } from '../../contracts/drawer';
 import { UI_INTENT_LIMITS, emitUiIntent } from '../../native/uiIntents';
@@ -291,51 +292,56 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
   const currentVersion = (): number | undefined => untrack(tracks)?.localLyrics?.version;
 
   const openImportPrompt = (op: 'paste' | 'file'): void => {
-    const ask = (): void =>
+    const baseVersion = currentVersion();
+    const run = (): void => {
+      if (op === 'file') {
+        // B17: dispatch directly to host so Android triggers SAF pick_document and desktop opens pendingInput.
+        emitLyricOp('file', { version: baseVersion });
+        return;
+      }
       overlay.openInput({
-        title: op === 'paste' ? '粘贴导入歌词' : '文件导入歌词',
-        label:
-          op === 'paste'
-            ? '粘贴 LRC 或 SRT 文本（支持 \\n 换行）'
-            : '输入 UTF-8 .lrc / .srt / .txt 文件路径',
-        placeholder: op === 'paste' ? '[00:01.00] 歌词内容' : '/path/to/lyrics.lrc',
+        title: '粘贴导入歌词',
+        label: '粘贴 LRC 或 SRT 文本（支持 \\n 换行）',
+        placeholder: '[00:01.00] 歌词内容',
         maxLength: UI_INTENT_LIMITS.lyricInput,
-        onSubmit: (value) => emitLyricOp(op, { input: value, version: currentVersion() }),
+        onSubmit: (value) => emitLyricOp('paste', { input: value, version: baseVersion }),
       });
+    };
     if (untrack(tracks)?.localLyrics !== null) {
       overlay.openConfirm({
         title: '替换本地歌词',
         message: '导入成功后将替换当前分 P 已保存的本地歌词和译文，继续吗？',
-        onConfirm: ask,
+        onConfirm: run,
       });
-    } else ask();
+    } else run();
   };
 
-  const openExportPrompt = (): void =>
-    overlay.openInput({
-      title: '导出 LRC',
-      label: '输入目标 .lrc 文件路径（包含当前偏移与双语译文）',
-      placeholder: '/path/to/export.lrc',
-      maxLength: UI_INTENT_LIMITS.lyricInput,
-      onSubmit: (value) => emitLyricOp('export', { input: value, version: currentVersion() }),
-    });
+  const openExportPrompt = (): void => {
+    const baseVersion = currentVersion();
+    // B17: route export directly through host pick_document / SAF (desktop falls back to pendingInput).
+    emitLyricOp('export', { version: baseVersion });
+  };
 
-  const openRenamePrompt = (): void =>
+  const openRenamePrompt = (): void => {
+    const baseVersion = currentVersion();
     overlay.openInput({
       title: '重命名本地歌词',
       label: '输入新的本地歌词名称',
       initialValue: untrack(tracks)?.localLyrics?.label ?? '',
       maxLength: 64,
-      onSubmit: (value) => emitLyricOp('rename', { input: value, version: currentVersion() }),
+      onSubmit: (value) => emitLyricOp('rename', { input: value, version: baseVersion }),
     });
+  };
 
-  const openRemoveConfirm = (): void =>
+  const openRemoveConfirm = (): void => {
+    const baseVersion = currentVersion();
     overlay.openConfirm({
       title: '移除本地歌词',
       message: '移除当前分 P 保存的本地歌词和译文？原文件会保留。',
       danger: true,
-      onConfirm: () => emitLyricOp('remove', { version: currentVersion() }),
+      onConfirm: () => emitLyricOp('remove', { version: baseVersion }),
     });
+  };
 
   return Show({
     when: tracks,
@@ -922,65 +928,84 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
               }),
               Show({
                 when: () => filteredCues().length > 0,
-                children: (cs) =>
-                  Column(
-                    cs,
-                    { width: '100%', gap: 4, shrink: 0 },
-                    For({
-                      each: filteredCues,
-                      key: (cue) => cue.index,
-                      children: (rs, cue) =>
-                        CueRow(rs, {
-                          cue,
-                          active: () => activeCueIndex() === cue().index,
-                          editable: canEditLines,
-                          palette,
-                          interactions,
-                          reduced,
-                          onSeek: seekTo,
-                          onEditLine: (c) =>
-                            overlay.openInput({
-                              title: '编辑本句歌词',
-                              label: `第 ${c.index + 1} 句`,
-                              initialValue: c.text,
-                              maxLength: 512,
-                              onSubmit: (val) =>
-                                emitLyricOp('line', {
-                                  line: c.index,
-                                  input: val,
-                                  version: currentVersion(),
-                                }),
-                            }),
-                          onEditTranslation: (c) =>
-                            overlay.openInput({
-                              title: '编辑本句译文',
-                              label: '留空提交将清除本句译文',
-                              initialValue: c.localTranslation || c.secondaryText,
-                              maxLength: 512,
-                              onSubmit: (val) => {
-                                const trimmed = val.trim();
-                                emitLyricOp(
-                                  trimmed.length === 0 ? 'clearTranslation' : 'translation',
-                                  { line: c.index, input: trimmed, version: currentVersion() },
-                                );
-                              },
-                            }),
-                          onEditTime: (c) =>
-                            overlay.openInput({
-                              title: '校准时间码',
-                              label: '格式：HH:MM:SS,mmm --> HH:MM:SS,mmm',
-                              initialValue: `${formatSrtStamp(c.fromMs)} --> ${formatSrtStamp(c.toMs)}`,
-                              maxLength: 64,
-                              onSubmit: (val) =>
-                                emitLyricOp('time', {
-                                  line: c.index,
-                                  input: val,
-                                  version: currentVersion(),
-                                }),
-                            }),
-                        }),
-                    }),
-                  ),
+                children: (cs) => {
+                  const cueListHeight = computed(() =>
+                    Math.min(
+                      360,
+                      Math.max(120, filteredCues().length * (canEditLines() ? 92 : 60)),
+                    ),
+                  );
+                  return VirtualList(cs, {
+                    items: filteredCues,
+                    keyOf: (cue) => cue.index,
+                    itemHeightOf: (cue) =>
+                      untrack(canEditLines)
+                        ? 88
+                        : cue.secondaryText.length > 0 || cue.localTranslation.length > 0
+                          ? 68
+                          : 48,
+                    gap: 4,
+                    overscan: 4,
+                    viewportHeight: cueListHeight,
+                    drawer: props.embedded !== true,
+                    renderItem: (rs, cue) =>
+                      CueRow(rs, {
+                        cue,
+                        active: () => activeCueIndex() === cue().index,
+                        editable: canEditLines,
+                        palette,
+                        interactions,
+                        reduced,
+                        onSeek: seekTo,
+                        onEditLine: (c) => {
+                          const baseVersion = currentVersion();
+                          overlay.openInput({
+                            title: '编辑本句歌词',
+                            label: `第 ${c.index + 1} 句`,
+                            initialValue: c.text,
+                            maxLength: 512,
+                            onSubmit: (val) =>
+                              emitLyricOp('line', {
+                                line: c.index,
+                                input: val,
+                                version: baseVersion,
+                              }),
+                          });
+                        },
+                        onEditTranslation: (c) => {
+                          const baseVersion = currentVersion();
+                          overlay.openInput({
+                            title: '编辑本句译文',
+                            label: '留空提交将清除本句译文',
+                            initialValue: c.localTranslation || c.secondaryText,
+                            maxLength: 512,
+                            onSubmit: (val) => {
+                              const trimmed = val.trim();
+                              emitLyricOp(
+                                trimmed.length === 0 ? 'clearTranslation' : 'translation',
+                                { line: c.index, input: trimmed, version: baseVersion },
+                              );
+                            },
+                          });
+                        },
+                        onEditTime: (c) => {
+                          const baseVersion = currentVersion();
+                          overlay.openInput({
+                            title: '校准时间码',
+                            label: '格式：HH:MM:SS,mmm --> HH:MM:SS,mmm',
+                            initialValue: `${formatSrtStamp(c.fromMs)} --> ${formatSrtStamp(c.toMs)}`,
+                            maxLength: 64,
+                            onSubmit: (val) =>
+                              emitLyricOp('time', {
+                                line: c.index,
+                                input: val,
+                                version: baseVersion,
+                              }),
+                          });
+                        },
+                      }),
+                  });
+                },
                 fallback: (_ns) =>
                   Show({
                     when: () => searchQuery().trim().length > 0,

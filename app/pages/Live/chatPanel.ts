@@ -322,6 +322,10 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
 
   let listCtrl: VirtualListController | null = null;
   let programmaticScrolling = false;
+  let prevMsgIds: string[] = untrack(messages).map((m) => m.id);
+  let prevMsgHeights: number[] = untrack(messages).map(
+    (m) => estimateChatMessageHeight(m, untrack(listInnerWidth)) + 6,
+  );
 
   const computeMaxScrollY = (): number => {
     if (listCtrl === null) return 0;
@@ -351,10 +355,45 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
     scope,
     () => {
       const list = messages();
-      return `${list.length}:${list.length > 0 ? (list[list.length - 1]?.id ?? '') : ''}`;
+      const firstId = list.length > 0 ? (list[0]?.id ?? '') : '';
+      const lastId = list.length > 0 ? (list[list.length - 1]?.id ?? '') : '';
+      return `${list.length}:${firstId}:${lastId}`;
     },
     () => {
-      if (untrack(props.store.autoScroll)) scrollListToBottom(false);
+      const list = untrack(messages);
+      const nextIds = list.map((m) => m.id);
+      const innerW = untrack(listInnerWidth);
+      const nextHeights = list.map((m) => estimateChatMessageHeight(m, innerW) + 6);
+
+      if (untrack(props.store.autoScroll)) {
+        scrollListToBottom(false);
+      } else if (listCtrl !== null && prevMsgIds.length > 0 && nextIds.length > 0) {
+        // B19: when head items are trimmed at the 200-message ring cap while reading history,
+        // shift scroll offset upward by the exact evicted head height so the reading anchor stays pinned.
+        const newHeadId = nextIds[0]!;
+        if (newHeadId.length > 0 && newHeadId !== prevMsgIds[0]) {
+          const evictedCount = prevMsgIds.indexOf(newHeadId);
+          if (evictedCount > 0) {
+            let evictedHeight = 0;
+            for (let i = 0; i < evictedCount; i++) {
+              evictedHeight += prevMsgHeights[i] ?? 0;
+            }
+            if (evictedHeight > 0) {
+              const curY = untrack(listCtrl.offsetY);
+              const nextY = Math.max(0, curY - evictedHeight);
+              programmaticScrolling = true;
+              try {
+                listCtrl.scrollToOffset(nextY, false);
+              } finally {
+                programmaticScrolling = false;
+              }
+            }
+          }
+        }
+      }
+
+      prevMsgIds = nextIds;
+      prevMsgHeights = nextHeights;
     },
   );
 

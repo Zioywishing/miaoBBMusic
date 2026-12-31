@@ -21,8 +21,10 @@ export interface ShellState extends PageInput {
   chrome?: ChromeShellPayload | null;
   updateModal?: import('./UpdateModal').UpdateModalState | null;
   drawerData?: import('../contracts/drawer').PlayerDrawerProjection | null;
+  drawerDownloadsData?: import('../contracts/downloads').DownloadsProjection | null;
   actionBanner?: import('../contracts/player').ActionBannerProjection | null;
   retryConfirm?: import('../contracts/player').RetryConfirmProjection | null;
+  pendingInput?: import('../contracts/player').PendingHostInputProjection | null;
   commandPalette?: import('../contracts/player').CommandPaletteHostFacts | null;
 
   /** The host can composite the two static pages at device resolution. */

@@ -85,6 +85,7 @@ struct ShellMotionSnapshot {
     ts_overlay_root: Option<NodeId>,
     drawer_open: bool,
     drawer_split: bool,
+    drawer_scroll_id: Option<u32>,
 }
 
 impl ShellMotionSnapshot {
@@ -124,6 +125,7 @@ impl ShellMotionSnapshot {
             ts_overlay_root,
             drawer_open: obj.get("drawerOpen").unwrap_or(false),
             drawer_split: obj.get("drawerSplit").unwrap_or(false),
+            drawer_scroll_id: obj.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
         })
     }
 }
@@ -283,6 +285,7 @@ pub struct Script {
     nav_shift_slot: Option<Slot<Matrix>>,
     mini_shift_slot: Option<Slot<Matrix>>,
     mini_matrix_slot: Option<Slot<Matrix>>,
+    mini_progress_slot: Option<Slot<Matrix>>,
     update_active: bool,
     update_closing: bool,
     ts_overlay_open: bool,
@@ -292,6 +295,7 @@ pub struct Script {
     ts_overlay_root: Option<NodeId>,
     drawer_open: bool,
     drawer_split: bool,
+    drawer_scroll_id: Option<u32>,
     action_banner_active: bool,
     action_banner_closing: bool,
     page_transition_slots: Option<PageTransitionSlots>,
@@ -491,6 +495,7 @@ impl Script {
             nav_shift_slot: None,
             mini_shift_slot: None,
             mini_matrix_slot: None,
+            mini_progress_slot: None,
             update_active: false,
             update_closing: false,
             ts_overlay_open: false,
@@ -500,6 +505,7 @@ impl Script {
             ts_overlay_root: None,
             drawer_open: false,
             drawer_split: false,
+            drawer_scroll_id: None,
             action_banner_active: false,
             action_banner_closing: false,
             page_transition_slots: None,
@@ -590,6 +596,7 @@ impl Script {
         };
         self.drawer_open = snap.drawer_open;
         self.drawer_split = snap.drawer_split;
+        self.drawer_scroll_id = snap.drawer_scroll_id;
     }
 
     pub(crate) fn open_command_palette(
@@ -939,6 +946,10 @@ impl Script {
         self.mini_matrix_slot
     }
 
+    pub(crate) fn mini_progress_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_progress_slot
+    }
+
     pub(crate) fn overlay_active(&self) -> bool {
         self.update_active || self.ts_overlay_active || self.action_banner_active
     }
@@ -955,6 +966,10 @@ impl Script {
 
     pub(crate) fn drawer_split(&self) -> bool {
         self.drawer_split
+    }
+
+    pub(crate) fn drawer_scroll_id(&self) -> Option<u32> {
+        self.drawer_scroll_id
     }
 
     #[cfg(test)]
@@ -1000,6 +1015,11 @@ impl Script {
 
     pub(crate) fn take_ui_intents(&self) -> Vec<crate::bindings::ui_intents::UiIntent> {
         self.ui_intents.borrow_mut().take_all()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_ui_intent_for_test(&self, intent: crate::bindings::ui_intents::UiIntent) {
+        self.ui_intents.borrow_mut().push_for_test(intent);
     }
 
     pub(crate) fn dispatch_scroll_events(
@@ -1193,6 +1213,7 @@ impl Script {
             nav_shift_slot: Slot<Matrix>,
             mini_shift_slot: Slot<Matrix>,
             mini_matrix_slot: Slot<Matrix>,
+            mini_progress_slot: Option<Slot<Matrix>>,
             update_active: bool,
             update_closing: bool,
             ts_overlay_open: bool,
@@ -1202,6 +1223,7 @@ impl Script {
             ts_overlay_root: Option<NodeId>,
             drawer_open: bool,
             drawer_split: bool,
+            drawer_scroll_id: Option<u32>,
             action_banner_active: bool,
             action_banner_closing: bool,
             page_transition_slots: PageTransitionSlots,
@@ -1242,6 +1264,12 @@ impl Script {
             let mini_matrix_slot = handle
                 .extract_slot_matrix(&result.get("miniMatrixSlot")?)
                 .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_progress_slot = result
+                .get::<_, Option<rquickjs::Value>>("miniProgressSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_matrix(&v).ok());
             let page_transition_slots = {
                 let p_obj: Object = result.get("pageTransitionSlots")?;
                 PageTransitionSlots {
@@ -1322,6 +1350,7 @@ impl Script {
                 nav_shift_slot,
                 mini_shift_slot,
                 mini_matrix_slot,
+                mini_progress_slot,
                 update_active: result.get("updateActive")?,
                 update_closing: result.get("updateClosing")?,
                 ts_overlay_open: result.get("tsOverlayOpen").unwrap_or(false),
@@ -1340,6 +1369,7 @@ impl Script {
                     .and_then(|v| handle.extract_node_id(&v).ok()),
                 drawer_open: result.get("drawerOpen").unwrap_or(false),
                 drawer_split: result.get("drawerSplit").unwrap_or(false),
+                drawer_scroll_id: result.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
                 action_banner_active: result.get("actionBannerActive").unwrap_or(false),
                 action_banner_closing: result.get("actionBannerClosing").unwrap_or(false),
                 page_transition_slots,
@@ -1360,6 +1390,7 @@ impl Script {
         self.nav_shift_slot = Some(sync.nav_shift_slot);
         self.mini_shift_slot = Some(sync.mini_shift_slot);
         self.mini_matrix_slot = Some(sync.mini_matrix_slot);
+        self.mini_progress_slot = sync.mini_progress_slot;
         self.update_active = sync.update_active;
         self.update_closing = sync.update_closing;
         self.ts_overlay_open = sync.ts_overlay_open;
@@ -1373,6 +1404,7 @@ impl Script {
         };
         self.drawer_open = sync.drawer_open;
         self.drawer_split = sync.drawer_split;
+        self.drawer_scroll_id = sync.drawer_scroll_id;
         self.action_banner_active = sync.action_banner_active;
         self.action_banner_closing = sync.action_banner_closing;
         self.page_transition_slots = Some(sync.page_transition_slots);
@@ -1409,6 +1441,7 @@ impl Script {
         self.nav_shift_slot = None;
         self.mini_shift_slot = None;
         self.mini_matrix_slot = None;
+        self.mini_progress_slot = None;
         self.update_active = false;
         self.update_closing = false;
         self.ts_overlay_open = false;
@@ -1418,6 +1451,7 @@ impl Script {
         self.ts_overlay_root = None;
         self.drawer_open = false;
         self.drawer_split = false;
+        self.drawer_scroll_id = None;
         self.action_banner_active = false;
         self.action_banner_closing = false;
         self.page_transition_slots = None;

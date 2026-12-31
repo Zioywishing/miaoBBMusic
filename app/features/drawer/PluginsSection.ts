@@ -299,10 +299,18 @@ function ExtensionDetailBody(
                         drawer.extensionPanelHit(cur.id, hitIndex, mount, revision);
                       }
                     },
-                    onSlider: (hitIndex, value, mount, paramIndex) => {
+                    onSlider: (hitIndex, value, mount, paramIndex, revision, dragContinue) => {
                       const cur = item();
                       if (cur.panel?.mount === mount) {
-                        drawer.extensionPanelSlider(cur.id, hitIndex, value, mount, paramIndex);
+                        drawer.extensionPanelSlider(
+                          cur.id,
+                          hitIndex,
+                          value,
+                          mount,
+                          paramIndex,
+                          revision,
+                          dragContinue,
+                        );
                       }
                     },
                   }),

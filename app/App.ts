@@ -25,6 +25,7 @@ import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
 import { resolvePalette } from './theme/tokens';
 import { createAppInteractions } from './native/interactions';
+import { getDrawerScrollId } from './native/scroll';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
@@ -130,6 +131,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
   const actionBannerState = signal<ActionBannerProjection | null>(initial.actionBanner ?? null);
   let lastRetryConfirmSeq = 0;
+  let lastPendingInputSeq = 0;
 
   let banner!: ReturnType<typeof SessionBanner>;
   let activityBar!: ReturnType<typeof ActivityBar>;
@@ -270,6 +272,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         tsOverlayClosing: tsOverlay.isClosing(),
         drawerOpen: drawerProj?.open === true,
         drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+        drawerScrollId: getDrawerScrollId(),
       };
     };
     interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key));
@@ -466,6 +469,10 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       selectors.stores.drawer.sync(state.drawerData ?? null);
     }
 
+    if (state.drawerDownloadsData != null) {
+      selectors.stores.downloads.sync(state.drawerDownloadsData);
+    }
+
     const retry = state.retryConfirm ?? null;
     if (retry !== null && retry.seq > lastRetryConfirmSeq) {
       lastRetryConfirmSeq = retry.seq;
@@ -477,6 +484,40 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         cancelLabel: '取消',
         onConfirm: () => {
           emitUiIntent({ kind: 'retryMutation', seq });
+        },
+        onCancel: () => {
+          emitUiIntent({ kind: 'retryMutation', seq, cancel: true });
+        },
+      });
+    }
+
+    const hostInput = state.pendingInput ?? null;
+    if (hostInput !== null && hostInput.seq > lastPendingInputSeq) {
+      lastPendingInputSeq = hostInput.seq;
+      const seq = hostInput.seq;
+      const labelMap: Record<string, { readonly title: string; readonly label: string }> = {
+        'lyric.import': {
+          title: '导入本地歌词文件',
+          label: '请输入本地 .lrc / .txt 歌词文件路径',
+        },
+        'lyric.export': {
+          title: '导出 LRC 歌词文件',
+          label: '请输入导出的 .lrc 文件保存路径',
+        },
+      };
+      const mapped = labelMap[hostInput.label];
+      selectors.stores.overlay.openInput({
+        title: mapped?.title ?? (hostInput.label || '输入路径'),
+        label: mapped?.label ?? hostInput.label,
+        initialValue: hostInput.initial,
+        placeholder: mapped !== undefined ? '/path/to/lyrics.lrc' : '请输入文件路径…',
+        confirmLabel: '确认',
+        cancelLabel: '取消',
+        onSubmit: (value) => {
+          emitUiIntent({ kind: 'submitHostInput', seq, value });
+        },
+        onCancel: () => {
+          emitUiIntent({ kind: 'submitHostInput', seq, cancel: true });
         },
       });
     }
@@ -535,6 +576,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       navShiftSlot: navigationBar.navShiftSlot,
       miniShiftSlot: navigationBar.miniShiftSlot,
       miniMatrixSlot: miniPlayer.miniMatrixSlot,
+      miniProgressSlot: miniPlayer.miniProgressSlot,
       miniVisible: miniPlayer.visible(),
       updateActive: updateModal.active(),
       updateClosing: updateModal.isClosing(),
@@ -545,6 +587,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       tsOverlayRoot: tsOverlay.modalRoot(),
       drawerOpen: drawerProj?.open === true,
       drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+      drawerScrollId: getDrawerScrollId(),
       actionBannerActive: actionBanner.active(),
       actionBannerClosing: actionBanner.isClosing(),
       toastActive: toastLayer.active(),

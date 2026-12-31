@@ -65,7 +65,14 @@ export interface ExtensionPanelSurfaceProps {
   readonly interactive: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
   readonly onHit: (hitIndex: number, mount: string, revision: number) => void;
-  readonly onSlider: (hitIndex: number, value: number, mount: string, paramIndex?: number) => void;
+  readonly onSlider: (
+    hitIndex: number,
+    value: number,
+    mount: string,
+    paramIndex?: number,
+    revision?: number,
+    dragContinue?: boolean,
+  ) => void;
 }
 
 const BOUNDS_EPSILON = 0.01;
@@ -288,20 +295,55 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
           });
 
           if (hitKind === 'slider') {
-            const emitFromLocalX = (localX: number | undefined): void => {
+            let dragLease: { readonly mount: string; readonly revision: number } | null = null;
+            const emitFromLocalX = (
+              localX: number | undefined,
+              lease: { readonly mount: string; readonly revision: number },
+              dragContinue: boolean,
+            ): void => {
               if (localX === undefined || !Number.isFinite(localX)) return;
+              if (
+                lease.mount.length === 0 ||
+                !Number.isSafeInteger(lease.revision) ||
+                lease.revision < 0
+              ) {
+                return;
+              }
               const cur = untrack(hit);
               const ratio = computePanelSliderRatio(localX, cur.rect[2]);
-              props.onSlider(cur.hitIndex, ratio, untrack(mountVal), cur.paramIndex);
+              props.onSlider(
+                cur.hitIndex,
+                ratio,
+                lease.mount,
+                cur.paramIndex,
+                lease.revision,
+                dragContinue,
+              );
             };
+            const readCurrentLease = (): { readonly mount: string; readonly revision: number } => ({
+              mount: untrack(mountVal).trim(),
+              revision: untrack(() => readProp(props.revision)),
+            });
 
             const sliderInteractive = useInteractive(hitScope, props.interactions, {
               onClick: (_handle, pointer) => {
-                emitFromLocalX(pointer?.localPos?.[0]);
+                emitFromLocalX(pointer?.localPos?.[0], readCurrentLease(), false);
               },
               onDragEvent: (ev) => {
-                if (ev.phase === DragPhase.Cancel) return;
-                emitFromLocalX(ev.pointer.localPos?.[0]);
+                if (ev.phase === DragPhase.Cancel) {
+                  dragLease = null;
+                  return;
+                }
+                if (ev.phase === DragPhase.Down || dragLease === null) {
+                  dragLease = readCurrentLease();
+                  emitFromLocalX(ev.pointer.localPos?.[0], dragLease, false);
+                  return;
+                }
+                const activeLease = dragLease;
+                if (ev.phase === DragPhase.Up) {
+                  dragLease = null;
+                }
+                emitFromLocalX(ev.pointer.localPos?.[0], activeLease, true);
               },
               dragAxis: 'horizontal',
               trackPress: true,
