@@ -66,9 +66,9 @@ function makeFrame(width: number, height: number): PageFrame {
 }
 
 const SAMPLE_TAGS: readonly FollowGroupItem[] = [
-  { tagId: '-10', name: '特别关注', count: 2, tip: '动态优先提醒', editable: false },
-  { tagId: '0', name: '默认分组', count: 12, tip: '', editable: false },
-  { tagId: '101', name: '音乐精选', count: 5, tip: '常听歌单', editable: true },
+  { tagId: '-10', name: '特别关注', count: 2, tip: '动态优先提醒' },
+  { tagId: '0', name: '默认分组', count: 12, tip: '' },
+  { tagId: '101', name: '音乐精选', count: 5, tip: '常听歌单' },
 ];
 
 const SAMPLE_MEMBERS: readonly SpaceRelationUser[] = [

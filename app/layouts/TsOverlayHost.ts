@@ -37,6 +37,8 @@ export interface TsOverlayHostProps {
   readonly store: TsOverlayStore;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
+  readonly imeHeight?: Accessor<number> | undefined;
+  readonly lastImeHeight?: Accessor<number> | undefined;
   readonly safeArea: Accessor<{
     readonly top: number;
     readonly right: number;
@@ -370,19 +372,47 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     },
   });
 
+  const imeHeight = computed(() => Math.max(0, props.imeHeight?.() ?? 0));
+  const rememberedImeHeight = signal(0);
+  watch(scope, imeHeight, (h) => {
+    if (h > 0) rememberedImeHeight(h);
+  });
+  const effectiveLastImeHeight = computed(() =>
+    Math.max(props.lastImeHeight?.() ?? 0, rememberedImeHeight(), imeHeight()),
+  );
+  const composerWide = computed(() => props.width() > 750);
+  const composerDialogWidth = computed(() => (props.width() >= 1280 ? 532 : 492));
+  const composerLayoutContext = {
+    wide: composerWide,
+    width: props.width,
+    imeHeight,
+    lastImeHeight: effectiveLastImeHeight,
+    safeBottom: computed(() => Math.max(0, props.safeArea().bottom)),
+  };
+
   const composerSheet = ModalSheet(scope, {
     open: composerOpen,
-    variant: () => 'bottom-sheet',
+    variant: () => (composerWide() ? 'dialog' : 'bottom-sheet'),
     presentationKey: () => frozenComposer()?.id ?? 0,
-    sheetWidth: () => {
-      const w = props.width();
-      const maxW = frozenComposer()?.maxWidth ?? 640;
-      return w <= 680 ? w : Math.min(w - 32, maxW);
-    },
+    sheetWidth: () => (composerWide() ? composerDialogWidth() : props.width()),
     sheetHeight: () => {
       const h = props.height();
-      const maxH = frozenComposer()?.maxHeight ?? 520;
-      return Math.min(h * 0.86, maxH);
+      const wide = composerWide();
+      const grid = frozenComposer()?.isEmoteGridOpen?.() === true;
+      const baseMax = frozenComposer()?.maxHeight ?? 540;
+      if (!wide) {
+        const extraGrid = grid ? Math.max(168, effectiveLastImeHeight()) : 0;
+        const desired = grid ? 240 + extraGrid : 250;
+        return Math.min(
+          Math.max(200, h - (grid ? 0 : imeHeight())),
+          Math.max(desired, baseMax * 0.5),
+        );
+      }
+      return Math.min(h * 0.86, baseMax);
+    },
+    bottomInset: () => {
+      if (composerWide()) return 0;
+      return frozenComposer()?.isEmoteGridOpen?.() === true ? 0 : imeHeight();
     },
     viewportWidth: props.width,
     viewportHeight: props.height,
@@ -399,9 +429,13 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
         when: () => frozenComposer(),
         children: (innerScope, specAcc) =>
           untrack(() =>
-            specAcc().render(innerScope, () => {
-              props.store.dismiss(false);
-            }),
+            specAcc().render(
+              innerScope,
+              () => {
+                props.store.dismiss(false);
+              },
+              composerLayoutContext,
+            ),
           ),
       }),
   });

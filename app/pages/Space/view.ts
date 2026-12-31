@@ -9,7 +9,6 @@
  */
 
 import {
-  For,
   LimNode,
   Show,
   batch,
@@ -36,16 +35,22 @@ import {
   Tabs,
   Text,
   VirtualGrid,
+  VirtualList,
   createTabContentFade,
   type TabItem,
   type VirtualGridController,
+  type VirtualListController,
 } from '../../components';
+import type { DynamicPostProjection } from '../../contracts/community';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { FeedCardProjection } from '../../contracts/feed';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { SpaceOrder, SpaceProjection, SpaceTab } from '../../contracts/space';
-import { DynamicPostCard } from '../../features/community/DynamicPostCard';
+import {
+  DynamicPostCard,
+  estimateDynamicPostCardHeight,
+} from '../../features/community/DynamicPostCard';
 import { ProfileHeaderCard } from '../../features/community/ProfileHeaderCard';
 import { SpaceRelationsPanel } from '../../features/community/SpaceRelationsPanel';
 import type { DomainStores } from '../../stores/domains';
@@ -317,8 +322,25 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
   );
 
   let gridCtrl: VirtualGridController | null = null;
+  let dynamicsListCtrl: VirtualListController | null = null;
+  const EMPTY_DYNAMICS: readonly DynamicPostProjection[] = Object.freeze([]);
+  const spaceDynamics = computed<readonly DynamicPostProjection[]>(() => {
+    const cur = props.store.data();
+    if (
+      initialFailure() !== null ||
+      cur === null ||
+      cur.privacyHidden ||
+      cur.feedError !== null ||
+      cur.tab !== 'dynamics'
+    ) {
+      return EMPTY_DYNAMICS;
+    }
+    return cur.dynamics;
+  });
+
   watch(scope, activeTab, () => {
     gridCtrl?.scrollToOffset(0, false);
+    dynamicsListCtrl?.scrollToOffset(0, false);
   });
 
   const rootStyle = computed<TaffyStyle>(() => ({
@@ -410,529 +432,634 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
             asSheet: false,
           }),
         ),
-      fallback: (mainScope) =>
-        VirtualGrid<FeedCardProjection>(mainScope, {
-          items: gridVideos,
-          keyOf: (card) =>
-            card.mediaKey.length > 0
-              ? `${activeTab()}:${card.mediaKey}:${card.index}`
-              : `vid:${card.index}`,
-          columns: () => clipMetrics().columns,
-          columnGap: () => clipMetrics().columnGap,
-          rowGap: () => clipMetrics().rowGap,
-          rowHeight: () => clipMetrics().rowHeight,
-          overscanRows: 1,
-          primary: true,
-          width: props.width,
-          viewportHeight: props.viewportHeight,
-          padding: gridPadding,
-          onController: (ctrl) => {
-            gridCtrl = ctrl;
-            props.onGridController?.(ctrl);
-          },
-          onEndReached: () => {
-            const cur = untrack(props.store.data);
-            if (cur === null || !cur.hasMore || cur.loading || cur.appending) return;
-            if (untrack(appendFailure) !== null) return;
-            props.store.loadMore();
-          },
-          onScrollOffsetChange: (y) => {
-            const cur = untrack(props.store.data);
-            if (
-              cur === null ||
-              isVideoTab(cur.tab) ||
-              !cur.hasMore ||
-              cur.loading ||
-              cur.appending
-            ) {
-              return;
-            }
-            if (untrack(appendFailure) !== null) return;
-            const st = gridCtrl?.nativeController()?.state();
-            if (st !== undefined && st.content[1] > 0 && st.maxOffset[1] - y <= 420) {
-              props.store.loadMore();
-            }
-          },
-          header: (headerScope) =>
-            Column(
-              headerScope,
-              {
-                width: contentWidth,
-                gap: SPACING.lg,
-                padding: { bottom: SPACING.lg },
-                shrink: 0,
-                visual: fixed({ hit: HitMode.PassThroughSelf }),
+      fallback: (_mainScope) => {
+        const renderSpaceHeader = (headerScope: Scope): LimChild =>
+          Column(
+            headerScope,
+            {
+              width: contentWidth,
+              gap: SPACING.lg,
+              padding: { bottom: SPACING.lg },
+              shrink: 0,
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
+            },
+            ProfileHeaderCard(headerScope, {
+              profile: () => props.store.data()?.profile ?? null,
+              loading: () => props.store.data()?.loading === true,
+              isSelf: () => props.store.data()?.isSelf === true,
+              authenticated: () => props.store.data()?.authenticated === true,
+              pending: () => props.store.data()?.pending === true,
+              profileBlocked: () => props.store.data()?.profileBlocked ?? null,
+              narrow: isNarrow,
+              coarse: props.coarse,
+              palette,
+              reduced: props.reduced,
+              interactions: props.interactions,
+              onOpenRelations: (tab) => props.store.openRelations(tab, false),
+              onToggleFollow: (mid, following, name) =>
+                props.store.toggleFollow(mid, following, name),
+              onOpenGroups: (mid) => props.store.openGroups(mid),
+              onToggleBlock: (mid, blocked, name) => props.store.toggleBlock(mid, blocked, name),
+            }),
+            Show({
+              when: () => {
+                const err = props.store.data()?.profileError;
+                return err !== null && err !== undefined && err.length > 0 ? err : null;
               },
-              ProfileHeaderCard(headerScope, {
-                profile: () => props.store.data()?.profile ?? null,
-                loading: () => props.store.data()?.loading === true,
-                isSelf: () => props.store.data()?.isSelf === true,
-                authenticated: () => props.store.data()?.authenticated === true,
-                pending: () => props.store.data()?.pending === true,
-                profileBlocked: () => props.store.data()?.profileBlocked ?? null,
-                narrow: isNarrow,
-                coarse: props.coarse,
-                palette,
-                reduced: props.reduced,
-                interactions: props.interactions,
-                onOpenRelations: (tab) => props.store.openRelations(tab, false),
-                onToggleFollow: (mid, following, name) =>
-                  props.store.toggleFollow(mid, following, name),
-                onOpenGroups: (mid) => props.store.openGroups(mid),
-                onToggleBlock: (mid, blocked, name) => props.store.toggleBlock(mid, blocked, name),
-              }),
-              Show({
-                when: () => {
-                  const err = props.store.data()?.profileError;
-                  return err !== null && err !== undefined && err.length > 0 ? err : null;
-                },
-                children: (errScope, msg) =>
-                  LocalErrorNotice(errScope, {
-                    title: '个人资料加载失败',
-                    message: msg,
-                    onRetry: () => props.store.retryProfile(),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                  }),
-              }),
-              Show({
-                when: refreshFailure,
-                children: (refScope) =>
-                  RetryState(refScope, {
-                    failure: refreshFailure,
-                    onRetry: () => props.store.retry('refresh'),
-                    busy: () => props.store.data()?.loading === true,
-                    width: contentWidth,
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    pressInScroll: true,
-                  }),
-              }),
-              Column(
-                headerScope,
-                { width: contentWidth, shrink: 0, visual: fixed({ hit: HitMode.PassThroughSelf }) },
-                Tabs<MainSpaceTab>(headerScope, {
-                  items: () => SPACE_MAIN_TABS,
-                  activeId: activeMainTab,
-                  onSelect: (tab) => props.store.selectTab(tab),
-                  variant: 'underline',
-                  height: HIT_TARGET_MIN,
-                  width: contentWidth,
+              children: (errScope, msg) =>
+                LocalErrorNotice(errScope, {
+                  title: '个人资料加载失败',
+                  message: msg,
+                  onRetry: () => props.store.retryProfile(),
                   palette,
                   interactions: props.interactions,
                   reduced: props.reduced,
                 }),
-                Divider(headerScope, { palette }),
-              ),
-              Show({
-                when: () => activeMainTab() === 'videos',
-                children: (filterScope) =>
-                  SpaceVideosFilterBar(filterScope, {
-                    order: () => props.store.data()?.order ?? 'pubdate',
-                    keyword: () => props.store.data()?.keyword ?? '',
-                    isSelf: () => props.store.data()?.isSelf === true,
-                    mobile: isNarrow,
+            }),
+            Show({
+              when: refreshFailure,
+              children: (refScope) =>
+                RetryState(refScope, {
+                  failure: refreshFailure,
+                  onRetry: () => props.store.retry('refresh'),
+                  busy: () => props.store.data()?.loading === true,
+                  width: contentWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+            }),
+            Column(
+              headerScope,
+              { width: contentWidth, shrink: 0, visual: fixed({ hit: HitMode.PassThroughSelf }) },
+              Tabs<MainSpaceTab>(headerScope, {
+                items: () => SPACE_MAIN_TABS,
+                activeId: activeMainTab,
+                onSelect: (tab) => props.store.selectTab(tab),
+                variant: 'underline',
+                height: HIT_TARGET_MIN,
+                width: contentWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+              }),
+              Divider(headerScope, { palette }),
+            ),
+            Show({
+              when: () => activeMainTab() === 'videos',
+              children: (filterScope) =>
+                SpaceVideosFilterBar(filterScope, {
+                  order: () => props.store.data()?.order ?? 'pubdate',
+                  keyword: () => props.store.data()?.keyword ?? '',
+                  isSelf: () => props.store.data()?.isSelf === true,
+                  mobile: isNarrow,
+                  coarse: props.coarse,
+                  palette,
+                  reduced: props.reduced,
+                  interactions: props.interactions,
+                  onSelectOrder: (order) => props.store.setOrder(order),
+                  onSubmitKeyword: (kw) => props.store.setKeyword(kw),
+                }),
+            }),
+            Show({
+              when: () => {
+                const err = props.store.data()?.feedError;
+                return err !== null && err !== undefined && err.length > 0 ? err : null;
+              },
+              children: (feedErrScope, msg) =>
+                LocalErrorNotice(feedErrScope, {
+                  title: '空间内容加载失败',
+                  message: msg,
+                  onRetry: () => props.store.retryFeed(),
+                  showLogin: () => props.store.data()?.authenticated === false,
+                  onGoLogin: () => props.store.goLogin(),
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                }),
+            }),
+          );
+
+        return Show({
+          when: () => activeTab() === 'dynamics',
+          children: (dynTabScope) =>
+            VirtualList<DynamicPostProjection>(dynTabScope, {
+              items: spaceDynamics,
+              keyOf: (post, idx) => (post.id.length > 0 ? post.id : `dyn:${idx}`),
+              itemHeightOf: (post) => estimateDynamicPostCardHeight(post, untrack(isNarrow)),
+              primary: true,
+              width: props.width,
+              viewportHeight: props.viewportHeight,
+              padding: gridPadding,
+              gap: SPACING.md,
+              overscan: 3,
+              onController: (ctrl) => {
+                dynamicsListCtrl = ctrl;
+              },
+              onEndReached: () => {
+                const cur = untrack(props.store.data);
+                if (cur === null || !cur.hasMore || cur.loading || cur.appending) return;
+                if (untrack(appendFailure) !== null) return;
+                props.store.loadMore();
+              },
+              header: renderSpaceHeader,
+              renderItem: (cardScope, postAcc) =>
+                DynamicPostCard(cardScope, {
+                  post: postAcc,
+                  narrow: isNarrow,
+                  coarse: props.coarse,
+                  palette,
+                  reduced: props.reduced,
+                  interactions: props.interactions,
+                  callbacks: dynamicCallbacks,
+                }),
+              footer: (dynFooterScope) =>
+                Column(
+                  dynFooterScope,
+                  {
+                    width: contentWidth,
+                    gap: SPACING.md,
+                    shrink: 0,
+                    visual: fixed({ hit: HitMode.PassThroughSelf }),
+                  },
+                  Show({
+                    when: initialFailure,
+                    children: (retryScope) =>
+                      RetryState(retryScope, {
+                        failure: initialFailure,
+                        onRetry: () => props.store.retry('initial'),
+                        busy: () => props.store.data()?.loading === true,
+                        width: contentWidth,
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        pressInScroll: true,
+                      }),
+                  }),
+                  Show({
+                    when: () =>
+                      initialFailure() === null && props.store.data()?.privacyHidden === true,
+                    children: (privScope) => {
+                      const copy = computed(() => privacyCopyForTab(activeTab()));
+                      return Column(
+                        privScope,
+                        { width: contentWidth, align: 'center', padding: { top: 24, bottom: 24 } },
+                        Card(
+                          privScope,
+                          {
+                            palette,
+                            radius: RADIUS.card,
+                            outlined: true,
+                            padding: { top: 28, bottom: 28, left: 20, right: 20 },
+                            style: fixed({
+                              alignItems: t.AlignItems.Center,
+                              gap: { height: t.LengthPercentage.length(8) },
+                              size: { width: t.Dimension.percent(1) },
+                              maxSize: { width: t.Dimension.length(384) },
+                            }),
+                          },
+                          Icon(privScope, {
+                            name: fixed('lock'),
+                            size: fixed(24),
+                            color: () => color4f(palette().muted),
+                          }),
+                          Text(privScope, {
+                            text: () => copy().title,
+                            fontSize: fixed(TYPOGRAPHY.label),
+                            fontWeight: fixed(600),
+                            color: () => color4f(palette().ink),
+                            align: fixed('center'),
+                          }),
+                          Text(privScope, {
+                            text: () => copy().hint,
+                            fontSize: fixed(TYPOGRAPHY.caption),
+                            color: () => color4f(palette().muted),
+                            align: fixed('center'),
+                          }),
+                        ),
+                      );
+                    },
+                  }),
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        cur !== null &&
+                        !cur.privacyHidden &&
+                        cur.feedError === null &&
+                        cur.dynamics.length === 0 &&
+                        cur.loading
+                      );
+                    },
+                    children: (skelScope) => DynamicsSkeleton(skelScope, palette),
+                  }),
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        cur !== null &&
+                        !cur.privacyHidden &&
+                        cur.feedError === null &&
+                        cur.dynamics.length === 0 &&
+                        !cur.loading
+                      );
+                    },
+                    children: (emptyScope) =>
+                      EmptyState(emptyScope, {
+                        icon: fixed('file-text'),
+                        title: () =>
+                          props.store.data()?.isSelf === true
+                            ? '暂无公开动态'
+                            : '该 UP 主暂无公开动态',
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                      }),
+                  }),
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        appendFailure() === null &&
+                        cur !== null &&
+                        !cur.privacyHidden &&
+                        cur.dynamics.length > 0 &&
+                        !cur.hasMore
+                      );
+                    },
+                    children: (endScope) =>
+                      Row(
+                        endScope,
+                        {
+                          width: contentWidth,
+                          align: 'center',
+                          justify: 'center',
+                          padding: { top: 12, bottom: 8 },
+                          shrink: 0,
+                          visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                        },
+                        Text(endScope, {
+                          text: fixed('已浏览全部内容'),
+                          fontSize: fixed(TYPOGRAPHY.micro),
+                          fontWeight: fixed(400),
+                          color: () => color4f(palette().muted),
+                          align: fixed('center'),
+                        }),
+                      ),
+                  }),
+                  Show({
+                    when: appendFailure,
+                    children: (appScope) =>
+                      RetryState(appScope, {
+                        failure: appendFailure,
+                        onRetry: () => props.store.retry('append'),
+                        busy: () => props.store.data()?.appending === true,
+                        width: contentWidth,
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        pressInScroll: true,
+                      }),
+                  }),
+                ),
+            }),
+          fallback: (gridScope) =>
+            VirtualGrid<FeedCardProjection>(gridScope, {
+              items: gridVideos,
+              keyOf: (card) =>
+                card.mediaKey.length > 0
+                  ? `${activeTab()}:${card.mediaKey}:${card.index}`
+                  : `vid:${card.index}`,
+              columns: () => clipMetrics().columns,
+              columnGap: () => clipMetrics().columnGap,
+              rowGap: () => clipMetrics().rowGap,
+              rowHeight: () => clipMetrics().rowHeight,
+              overscanRows: 1,
+              primary: true,
+              width: props.width,
+              viewportHeight: props.viewportHeight,
+              padding: gridPadding,
+              onController: (ctrl) => {
+                gridCtrl = ctrl;
+                props.onGridController?.(ctrl);
+              },
+              onEndReached: () => {
+                const cur = untrack(props.store.data);
+                if (cur === null || !cur.hasMore || cur.loading || cur.appending) return;
+                if (untrack(appendFailure) !== null) return;
+                props.store.loadMore();
+              },
+              onScrollOffsetChange: (y) => {
+                const cur = untrack(props.store.data);
+                if (
+                  cur === null ||
+                  isVideoTab(cur.tab) ||
+                  !cur.hasMore ||
+                  cur.loading ||
+                  cur.appending
+                ) {
+                  return;
+                }
+                if (untrack(appendFailure) !== null) return;
+                const st = gridCtrl?.nativeController()?.state();
+                if (st !== undefined && st.content[1] > 0 && st.maxOffset[1] - y <= 420) {
+                  props.store.loadMore();
+                }
+              },
+              header: renderSpaceHeader,
+              renderItem: (itemScope, cardAcc) =>
+                LimNode(
+                  {
+                    style: computed<TaffyStyle>(() => ({
+                      display: t.Display.Flex,
+                      flexShrink: 0,
+                      size: {
+                        width: t.Dimension.length(clipMetrics().cardWidth),
+                        height: t.Dimension.length(clipMetrics().rowHeight),
+                      },
+                    })),
+                    visual: () => ({
+                      hit: HitMode.PassThroughSelf,
+                      ...(contentFadeSlot.active()
+                        ? { layer: { opacity: contentFadeSlot.handle } }
+                        : {}),
+                    }),
+                  },
+                  SpaceClipCardItem(itemScope, {
+                    card: cardAcc,
+                    tab: activeTab,
+                    metrics: clipMetrics,
                     coarse: props.coarse,
                     palette,
                     reduced: props.reduced,
                     interactions: props.interactions,
-                    onSelectOrder: (order) => props.store.setOrder(order),
-                    onSubmitKeyword: (kw) => props.store.setKeyword(kw),
+                    onOpenVideo: (idx) => props.store.openVideo(idx),
+                    onOpenAuthor: (mid) => props.store.openAuthor(mid),
+                    onOpenCardMenu: (card, anchor) => props.store.openCardMenu(card, anchor),
                   }),
-              }),
-              Show({
-                when: () => {
-                  const err = props.store.data()?.feedError;
-                  return err !== null && err !== undefined && err.length > 0 ? err : null;
-                },
-                children: (feedErrScope, msg) =>
-                  LocalErrorNotice(feedErrScope, {
-                    title: '空间内容加载失败',
-                    message: msg,
-                    onRetry: () => props.store.retryFeed(),
-                    showLogin: () => props.store.data()?.authenticated === false,
-                    onGoLogin: () => props.store.goLogin(),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                  }),
-              }),
-            ),
-          renderItem: (itemScope, cardAcc) =>
-            LimNode(
-              {
-                style: computed<TaffyStyle>(() => ({
-                  display: t.Display.Flex,
-                  flexShrink: 0,
-                  size: {
-                    width: t.Dimension.length(clipMetrics().cardWidth),
-                    height: t.Dimension.length(clipMetrics().rowHeight),
+                ),
+              footer: (_footerScope) =>
+                LimNode(
+                  {
+                    style: computed<TaffyStyle>(() => ({
+                      display: t.Display.Flex,
+                      flexDirection: t.FlexDirection.Column,
+                      flexShrink: 0,
+                      gap: { height: t.LengthPercentage.length(SPACING.lg) },
+                      size: { width: t.Dimension.length(contentWidth()) },
+                    })),
+                    visual: () => ({
+                      hit: HitMode.PassThroughSelf,
+                      ...(contentFadeSlot.active()
+                        ? { layer: { opacity: contentFadeSlot.handle } }
+                        : {}),
+                    }),
                   },
-                })),
-                visual: () => ({
-                  hit: HitMode.PassThroughSelf,
-                  ...(contentFadeSlot.active()
-                    ? { layer: { opacity: contentFadeSlot.handle } }
-                    : {}),
-                }),
-              },
-              SpaceClipCardItem(itemScope, {
-                card: cardAcc,
-                tab: activeTab,
-                metrics: clipMetrics,
-                coarse: props.coarse,
-                palette,
-                reduced: props.reduced,
-                interactions: props.interactions,
-                onOpenVideo: (idx) => props.store.openVideo(idx),
-                onOpenAuthor: (mid) => props.store.openAuthor(mid),
-                onOpenCardMenu: (card, anchor) => props.store.openCardMenu(card, anchor),
-              }),
-            ),
-          footer: (_footerScope) =>
-            LimNode(
-              {
-                style: computed<TaffyStyle>(() => ({
-                  display: t.Display.Flex,
-                  flexDirection: t.FlexDirection.Column,
-                  flexShrink: 0,
-                  gap: { height: t.LengthPercentage.length(SPACING.lg) },
-                  size: { width: t.Dimension.length(contentWidth()) },
-                })),
-                visual: () => ({
-                  hit: HitMode.PassThroughSelf,
-                  ...(contentFadeSlot.active()
-                    ? { layer: { opacity: contentFadeSlot.handle } }
-                    : {}),
-                }),
-              },
-              Show({
-                when: initialFailure,
-                children: (retryScope) =>
-                  RetryState(retryScope, {
-                    failure: initialFailure,
-                    onRetry: () => props.store.retry('initial'),
-                    busy: () => props.store.data()?.loading === true,
-                    width: contentWidth,
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    pressInScroll: true,
-                  }),
-              }),
-              Show({
-                when: () => initialFailure() === null && props.store.data()?.privacyHidden === true,
-                children: (privScope) => {
-                  const copy = computed(() => privacyCopyForTab(activeTab()));
-                  return Column(
-                    privScope,
-                    { width: contentWidth, align: 'center', padding: { top: 24, bottom: 24 } },
-                    Card(
-                      privScope,
-                      {
+                  Show({
+                    when: initialFailure,
+                    children: (retryScope) =>
+                      RetryState(retryScope, {
+                        failure: initialFailure,
+                        onRetry: () => props.store.retry('initial'),
+                        busy: () => props.store.data()?.loading === true,
+                        width: contentWidth,
                         palette,
-                        radius: RADIUS.card,
-                        outlined: true,
-                        padding: { top: 28, bottom: 28, left: 20, right: 20 },
-                        style: fixed({
-                          alignItems: t.AlignItems.Center,
-                          gap: { height: t.LengthPercentage.length(8) },
-                          size: { width: t.Dimension.percent(1) },
-                          maxSize: { width: t.Dimension.length(384) },
-                        }),
-                      },
-                      Icon(privScope, {
-                        name: fixed('lock'),
-                        size: fixed(24),
-                        color: () => color4f(palette().muted),
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        pressInScroll: true,
                       }),
-                      Text(privScope, {
-                        text: () => copy().title,
-                        fontSize: fixed(TYPOGRAPHY.label),
-                        fontWeight: fixed(600),
-                        color: () => color4f(palette().secondary),
-                        align: fixed('center'),
-                      }),
-                      Text(privScope, {
-                        text: () => copy().hint,
-                        fontSize: fixed(TYPOGRAPHY.micro),
-                        fontWeight: fixed(400),
-                        color: () => color4f(palette().muted),
-                        align: fixed('center'),
-                      }),
-                    ),
-                  );
-                },
-              }),
-              // Video tabs (videos / coins / likes) skeleton, empty, and end caption
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  return (
-                    initialFailure() === null &&
-                    cur !== null &&
-                    isVideoTab(cur.tab) &&
-                    !cur.privacyHidden &&
-                    cur.feedError === null &&
-                    cur.videos.length === 0 &&
-                    cur.loading
-                  );
-                },
-                children: (skelScope) =>
-                  SpaceClipSkeletonGrid(skelScope, {
-                    metrics: clipMetrics,
-                    contentWidth,
-                    palette,
-                    count: activeTab() === 'videos' ? 8 : 6,
                   }),
-              }),
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  return (
-                    initialFailure() === null &&
-                    cur !== null &&
-                    isVideoTab(cur.tab) &&
-                    !cur.privacyHidden &&
-                    cur.feedError === null &&
-                    cur.videos.length === 0 &&
-                    !cur.loading
-                  );
-                },
-                children: (emptyScope) =>
-                  EmptyState(emptyScope, {
-                    icon: fixed('film'),
-                    title: () => {
-                      const cur = props.store.data();
-                      return spaceClipEmptyText(
-                        cur?.tab ?? 'videos',
-                        cur?.isSelf === true,
-                        cur?.keyword ?? '',
-                      );
-                    },
-                    actionLabel: () => {
-                      const kw = props.store.data()?.keyword.trim() ?? '';
-                      return kw.length > 0 ? '清空筛选' : undefined;
-                    },
-                    onAction: () => props.store.setKeyword(''),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                  }),
-              }),
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  if (
-                    initialFailure() !== null ||
-                    appendFailure() !== null ||
-                    cur === null ||
-                    !isVideoTab(cur.tab)
-                  ) {
-                    return null;
-                  }
-                  const text = spaceClipFooterText(
-                    cur.tab,
-                    cur.total,
-                    cur.videos.length,
-                    cur.hasMore,
-                    cur.appending,
-                  );
-                  return text.length > 0 ? text : null;
-                },
-                children: (endScope, textAcc) =>
-                  Row(
-                    endScope,
-                    {
-                      width: contentWidth,
-                      align: 'center',
-                      justify: 'center',
-                      padding: { top: 20, bottom: 8 },
-                      shrink: 0,
-                      visual: fixed({ hit: HitMode.IgnoreSubtree }),
-                    },
-                    Text(endScope, {
-                      text: textAcc,
-                      fontSize: fixed(TYPOGRAPHY.micro),
-                      fontWeight: fixed(400),
-                      color: () => color4f(palette().muted),
-                      align: fixed('center'),
-                      maxLines: fixed(1),
-                    }),
-                  ),
-              }),
-              // Folders tabs (collections / favorites)
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  return (
-                    initialFailure() === null &&
-                    cur !== null &&
-                    !cur.privacyHidden &&
-                    cur.feedError === null &&
-                    (cur.tab === 'collections' || cur.tab === 'favorites')
-                  );
-                },
-                children: (foldersScope) =>
-                  SpaceFoldersSection(foldersScope, {
-                    folders: () => props.store.data()?.folders ?? [],
-                    isFavorites: () => props.store.data()?.tab === 'favorites',
-                    isSelf: () => props.store.data()?.isSelf === true,
-                    loading: () => props.store.data()?.loading === true,
-                    appending: () => props.store.data()?.appending === true,
-                    hasMore: () => props.store.data()?.hasMore === true,
-                    viewportWidth: props.width,
-                    contentWidth,
-                    palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                    onOpenFolder: (idx) => props.store.openFolder(idx),
-                  }),
-              }),
-              // Dynamics tab
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  return (
-                    initialFailure() === null &&
-                    cur !== null &&
-                    !cur.privacyHidden &&
-                    cur.feedError === null &&
-                    cur.tab === 'dynamics'
-                  );
-                },
-                children: (dynScope) =>
-                  Column(
-                    dynScope,
-                    {
-                      width: contentWidth,
-                      gap: SPACING.md,
-                      shrink: 0,
-                      visual: fixed({ hit: HitMode.PassThroughSelf }),
-                    },
-                    Show({
-                      when: () => {
-                        const cur = props.store.data();
-                        return cur !== null && cur.dynamics.length === 0 && cur.loading;
-                      },
-                      children: (skelScope) => DynamicsSkeleton(skelScope, palette),
-                    }),
-                    Show({
-                      when: () => {
-                        const cur = props.store.data();
-                        return cur !== null && cur.dynamics.length === 0 && !cur.loading;
-                      },
-                      children: (emptyScope) =>
-                        EmptyState(emptyScope, {
-                          icon: fixed('file-text'),
-                          title: () =>
-                            props.store.data()?.isSelf === true
-                              ? '暂无公开动态'
-                              : '该 UP 主暂无公开动态',
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                        }),
-                    }),
-                    For({
-                      each: () =>
-                        (props.store.data()?.dynamics ?? []).map((post, idx) => ({ post, idx })),
-                      key: (entry) =>
-                        entry.post.id.length > 0 ? entry.post.id : `dyn:${entry.idx}`,
-                      children: (cardScope, entryAcc) =>
-                        DynamicPostCard(cardScope, {
-                          post: () => entryAcc().post,
-                          narrow: isNarrow,
-                          coarse: props.coarse,
-                          palette,
-                          reduced: props.reduced,
-                          interactions: props.interactions,
-                          callbacks: dynamicCallbacks,
-                        }),
-                    }),
-                    Show({
-                      when: () => {
-                        const cur = props.store.data();
-                        return cur !== null && cur.dynamics.length > 0 && !cur.hasMore;
-                      },
-                      children: (endScope) =>
-                        Row(
-                          endScope,
+                  Show({
+                    when: () =>
+                      initialFailure() === null && props.store.data()?.privacyHidden === true,
+                    children: (privScope) => {
+                      const copy = computed(() => privacyCopyForTab(activeTab()));
+                      return Column(
+                        privScope,
+                        { width: contentWidth, align: 'center', padding: { top: 24, bottom: 24 } },
+                        Card(
+                          privScope,
                           {
-                            width: contentWidth,
-                            align: 'center',
-                            justify: 'center',
-                            padding: { top: 12, bottom: 8 },
-                            shrink: 0,
-                            visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                            palette,
+                            radius: RADIUS.card,
+                            outlined: true,
+                            padding: { top: 28, bottom: 28, left: 20, right: 20 },
+                            style: fixed({
+                              alignItems: t.AlignItems.Center,
+                              gap: { height: t.LengthPercentage.length(8) },
+                              size: { width: t.Dimension.percent(1) },
+                              maxSize: { width: t.Dimension.length(384) },
+                            }),
                           },
-                          Text(endScope, {
-                            text: fixed('已浏览全部内容'),
+                          Icon(privScope, {
+                            name: fixed('lock'),
+                            size: fixed(24),
+                            color: () => color4f(palette().muted),
+                          }),
+                          Text(privScope, {
+                            text: () => copy().title,
+                            fontSize: fixed(TYPOGRAPHY.label),
+                            fontWeight: fixed(600),
+                            color: () => color4f(palette().secondary),
+                            align: fixed('center'),
+                          }),
+                          Text(privScope, {
+                            text: () => copy().hint,
                             fontSize: fixed(TYPOGRAPHY.micro),
                             fontWeight: fixed(400),
                             color: () => color4f(palette().muted),
                             align: fixed('center'),
                           }),
                         ),
-                    }),
-                  ),
-              }),
-              // Non-video tab manual load-more affordance when more pages exist
-              Show({
-                when: () => {
-                  const cur = props.store.data();
-                  return (
-                    initialFailure() === null &&
-                    appendFailure() === null &&
-                    cur !== null &&
-                    !isVideoTab(cur.tab) &&
-                    !cur.privacyHidden &&
-                    cur.hasMore &&
-                    !cur.loading &&
-                    (cur.folders.length > 0 || cur.dynamics.length > 0)
-                  );
-                },
-                children: (moreScope) =>
-                  Row(
-                    moreScope,
-                    {
-                      width: contentWidth,
-                      align: 'center',
-                      justify: 'center',
-                      padding: { top: 8 },
+                      );
                     },
-                    Button(moreScope, {
-                      variant: 'secondary',
-                      label: () =>
-                        props.store.data()?.appending === true ? '正在加载…' : '加载更多',
-                      minHitHeight: HIT_TARGET_MIN,
-                      disabled: () => props.store.data()?.appending === true,
-                      palette,
-                      interactions: props.interactions,
-                      reduced: props.reduced,
-                      pressInScroll: true,
-                      onClick: () => props.store.loadMore(),
-                    }),
-                  ),
-              }),
-              Show({
-                when: appendFailure,
-                children: (appScope) =>
-                  RetryState(appScope, {
-                    failure: appendFailure,
-                    onRetry: () => props.store.retry('append'),
-                    busy: () => props.store.data()?.appending === true,
-                    width: contentWidth,
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    pressInScroll: true,
                   }),
-              }),
-            ),
-        }),
+                  // Video tabs (videos / coins / likes) skeleton, empty, and end caption
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        cur !== null &&
+                        isVideoTab(cur.tab) &&
+                        !cur.privacyHidden &&
+                        cur.feedError === null &&
+                        cur.videos.length === 0 &&
+                        cur.loading
+                      );
+                    },
+                    children: (skelScope) =>
+                      SpaceClipSkeletonGrid(skelScope, {
+                        metrics: clipMetrics,
+                        contentWidth,
+                        palette,
+                        count: activeTab() === 'videos' ? 8 : 6,
+                      }),
+                  }),
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        cur !== null &&
+                        isVideoTab(cur.tab) &&
+                        !cur.privacyHidden &&
+                        cur.feedError === null &&
+                        cur.videos.length === 0 &&
+                        !cur.loading
+                      );
+                    },
+                    children: (emptyScope) =>
+                      EmptyState(emptyScope, {
+                        icon: fixed('film'),
+                        title: () => {
+                          const cur = props.store.data();
+                          return spaceClipEmptyText(
+                            cur?.tab ?? 'videos',
+                            cur?.isSelf === true,
+                            cur?.keyword ?? '',
+                          );
+                        },
+                        actionLabel: () => {
+                          const kw = props.store.data()?.keyword.trim() ?? '';
+                          return kw.length > 0 ? '清空筛选' : undefined;
+                        },
+                        onAction: () => props.store.setKeyword(''),
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                      }),
+                  }),
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      if (
+                        initialFailure() !== null ||
+                        appendFailure() !== null ||
+                        cur === null ||
+                        !isVideoTab(cur.tab)
+                      ) {
+                        return null;
+                      }
+                      const text = spaceClipFooterText(
+                        cur.tab,
+                        cur.total,
+                        cur.videos.length,
+                        cur.hasMore,
+                        cur.appending,
+                      );
+                      return text.length > 0 ? text : null;
+                    },
+                    children: (endScope, textAcc) =>
+                      Row(
+                        endScope,
+                        {
+                          width: contentWidth,
+                          align: 'center',
+                          justify: 'center',
+                          padding: { top: 20, bottom: 8 },
+                          shrink: 0,
+                          visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                        },
+                        Text(endScope, {
+                          text: textAcc,
+                          fontSize: fixed(TYPOGRAPHY.micro),
+                          fontWeight: fixed(400),
+                          color: () => color4f(palette().muted),
+                          align: fixed('center'),
+                          maxLines: fixed(1),
+                        }),
+                      ),
+                  }),
+                  // Folders tabs (collections / favorites)
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        cur !== null &&
+                        !cur.privacyHidden &&
+                        cur.feedError === null &&
+                        (cur.tab === 'collections' || cur.tab === 'favorites')
+                      );
+                    },
+                    children: (foldersScope) =>
+                      SpaceFoldersSection(foldersScope, {
+                        folders: () => props.store.data()?.folders ?? [],
+                        isFavorites: () => props.store.data()?.tab === 'favorites',
+                        isSelf: () => props.store.data()?.isSelf === true,
+                        loading: () => props.store.data()?.loading === true,
+                        appending: () => props.store.data()?.appending === true,
+                        hasMore: () => props.store.data()?.hasMore === true,
+                        viewportWidth: props.width,
+                        contentWidth,
+                        palette,
+                        reduced: props.reduced,
+                        interactions: props.interactions,
+                        onOpenFolder: (idx) => props.store.openFolder(idx),
+                      }),
+                  }),
+                  // Non-video tab manual load-more affordance when more pages exist
+                  Show({
+                    when: () => {
+                      const cur = props.store.data();
+                      return (
+                        initialFailure() === null &&
+                        appendFailure() === null &&
+                        cur !== null &&
+                        !isVideoTab(cur.tab) &&
+                        cur.tab !== 'dynamics' &&
+                        !cur.privacyHidden &&
+                        cur.hasMore &&
+                        !cur.loading &&
+                        cur.folders.length > 0
+                      );
+                    },
+                    children: (moreScope) =>
+                      Row(
+                        moreScope,
+                        {
+                          width: contentWidth,
+                          align: 'center',
+                          justify: 'center',
+                          padding: { top: 8 },
+                        },
+                        Button(moreScope, {
+                          variant: 'secondary',
+                          label: () =>
+                            props.store.data()?.appending === true ? '正在加载…' : '加载更多',
+                          minHitHeight: HIT_TARGET_MIN,
+                          disabled: () => props.store.data()?.appending === true,
+                          palette,
+                          interactions: props.interactions,
+                          reduced: props.reduced,
+                          pressInScroll: true,
+                          onClick: () => props.store.loadMore(),
+                        }),
+                      ),
+                  }),
+                  Show({
+                    when: appendFailure,
+                    children: (appScope) =>
+                      RetryState(appScope, {
+                        failure: appendFailure,
+                        onRetry: () => props.store.retry('append'),
+                        busy: () => props.store.data()?.appending === true,
+                        width: contentWidth,
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        pressInScroll: true,
+                      }),
+                  }),
+                ),
+            }),
+        });
+      },
     }),
   );
 }

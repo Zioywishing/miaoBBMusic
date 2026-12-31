@@ -70,6 +70,14 @@ export interface EmoteCatalogProjection {
   readonly error: boolean;
 }
 
+export interface AutoReplyTargetProjection {
+  readonly seq: number;
+  readonly rootRpid: string;
+  readonly parentRpid: string;
+  readonly replyToName: string;
+  readonly quote: string;
+}
+
 export interface DiscussionProjection {
   readonly frame: PageFrame;
   readonly targetKey: string;
@@ -91,5 +99,6 @@ export interface DiscussionProjection {
   readonly emotes: EmoteCatalogProjection;
   readonly postStatus: 'idle' | 'sending' | 'sent' | 'failed';
   readonly postSeq: number;
+  readonly autoReply?: AutoReplyTargetProjection | null | undefined;
   readonly issues: readonly LoadIssue[];
 }

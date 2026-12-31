@@ -4,11 +4,11 @@
  * `src/bindings/gallery_surface.rs`) to pure-TS `ImageViewerPanel`.
  *
  * All slots are created inside the caller's `Scope` so `signals-runtime`
- * guarantees `removeNode -> unbind -> destroyPicture -> destroySlot` disposal
- * ordering with zero `SlotInUse` or `PictureInUse` errors.
+ * guarantees `removeNode -> unbind -> destroySlot` disposal ordering with
+ * zero `SlotInUse` errors and zero `PictureRecorder` allocations.
  */
 
-import type { NodeHandle, ReactivePictureHandle, SlotHandle, SlotKind } from '@lim/ui-core';
+import type { NodeHandle, SlotHandle, SlotKind } from '@lim/ui-core';
 
 export interface GallerySlideSpec {
   readonly assetKey: string;
@@ -20,6 +20,7 @@ export interface GallerySurfaceSlots {
   readonly poseSlot: SlotHandle<SlotKind.Vec4>;
   readonly alphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly loadedSlot: SlotHandle<SlotKind.Scalar>;
+  readonly cfgSlot: SlotHandle<SlotKind.Scalar>;
   readonly imageSlots: readonly [
     SlotHandle<SlotKind.Image>,
     SlotHandle<SlotKind.Image>,
@@ -29,6 +30,11 @@ export interface GallerySurfaceSlots {
     SlotHandle<SlotKind.Scalar>,
     SlotHandle<SlotKind.Scalar>,
     SlotHandle<SlotKind.Scalar>,
+  ];
+  readonly transformSlots: readonly [
+    SlotHandle<SlotKind.Matrix>,
+    SlotHandle<SlotKind.Matrix>,
+    SlotHandle<SlotKind.Matrix>,
   ];
 }
 
@@ -41,12 +47,13 @@ export interface GallerySurfaceBindSpec {
 
 export interface GallerySurfaceBindResult {
   readonly id: number;
-  readonly picture: ReactivePictureHandle;
 }
 
 export interface LimGallerySurfaceGlobal {
   bind(
     node: NodeHandle,
+    slideNodes: readonly [NodeHandle, NodeHandle, NodeHandle],
+    clipNode: NodeHandle,
     slots: GallerySurfaceSlots,
     spec: GallerySurfaceBindSpec,
   ): GallerySurfaceBindResult;

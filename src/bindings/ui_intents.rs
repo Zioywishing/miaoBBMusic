@@ -63,9 +63,15 @@ pub(crate) enum LoginActionOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MessageActionOp {
-    Body { index: usize },
-    Actor { index: usize },
-    Cover { index: usize },
+    Body {
+        index: usize,
+    },
+    Actor {
+        index: usize,
+    },
+    Cover {
+        index: usize,
+    },
     Control {
         item_id: String,
         control_index: usize,
@@ -112,17 +118,43 @@ pub(crate) enum ExtensionActionOp {
     Install,
     Defer,
     Discard,
-    Enable { id: String },
-    Disable { id: String },
-    ModelCancel { id: String },
-    Remove { id: String },
-    Rollback { id: String },
-    Reload { id: String },
-    Cancel { id: String },
-    ModelSelect { id: String, model: String },
-    ModelRemove { id: String, model: String },
-    ModelImport { id: String, model: String },
-    Move { id: String, delta: i32 },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    ModelCancel {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Rollback {
+        id: String,
+    },
+    Reload {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    ModelSelect {
+        id: String,
+        model: String,
+    },
+    ModelRemove {
+        id: String,
+        model: String,
+    },
+    ModelImport {
+        id: String,
+        model: String,
+    },
+    Move {
+        id: String,
+        delta: i32,
+    },
     SetParam {
         id: String,
         param_id: String,
@@ -132,10 +164,22 @@ pub(crate) enum ExtensionActionOp {
         id: String,
         preset_label: String,
     },
-    RunTask { id: String, task_id: String },
-    ControllerAction { id: String, action_key: String },
-    ControllerJob { id: String, cancel: bool },
-    GraphPreset { id: String, preset: String },
+    RunTask {
+        id: String,
+        task_id: String,
+    },
+    ControllerAction {
+        id: String,
+        action_key: String,
+    },
+    ControllerJob {
+        id: String,
+        cancel: bool,
+    },
+    GraphPreset {
+        id: String,
+        preset: String,
+    },
     GraphOp {
         id: String,
         graph_op: ExtensionGraphOpKind,
@@ -169,12 +213,23 @@ pub(crate) enum CardMenuOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FeedActionOp {
-    OpenVideo { index: usize },
-    OpenAuthor { mid: String },
+    OpenVideo {
+        index: usize,
+    },
+    OpenAuthor {
+        mid: String,
+    },
     CardMenu(CardMenuOp),
-    SelectCategory { category: String },
-    SelectBoard { board: String },
-    SelectWeeklyIssue { weekly_number: u32, weekly_name: String },
+    SelectCategory {
+        category: String,
+    },
+    SelectBoard {
+        board: String,
+    },
+    SelectWeeklyIssue {
+        weekly_number: u32,
+        weekly_name: String,
+    },
     PlayChart,
     LoadMore,
     Refresh,
@@ -183,20 +238,44 @@ pub(crate) enum FeedActionOp {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SearchActionOp {
     Cancel,
-    SyncQueryForSuggest { query: String },
-    Submit { query: String, accept_suggestion: bool },
-    SelectTab { tab: &'static str },
-    ApplyFilter { key: &'static str, value: JsonValue },
+    SyncQueryForSuggest {
+        query: String,
+    },
+    Submit {
+        query: String,
+        accept_suggestion: bool,
+    },
+    SelectTab {
+        tab: &'static str,
+    },
+    ApplyFilter {
+        key: &'static str,
+        value: JsonValue,
+    },
     ResetFilters,
-    SelectKeyword { keyword: String },
-    RemoveHistory { keyword: String },
+    SelectKeyword {
+        keyword: String,
+    },
+    RemoveHistory {
+        keyword: String,
+    },
     ClearHistory,
-    OpenDirectJump { query: String },
+    OpenDirectJump {
+        query: String,
+    },
     SearchAsKeyword,
-    OpenResult { index: usize },
-    OpenResultAuthor { mid: String },
+    OpenResult {
+        index: usize,
+    },
+    OpenResultAuthor {
+        mid: String,
+    },
     CardMenu(CardMenuOp),
-    ToggleFollowUser { index: usize, mid: String, follow: bool },
+    ToggleFollowUser {
+        index: usize,
+        mid: String,
+        follow: bool,
+    },
     LoadMore,
 }
 
@@ -398,6 +477,7 @@ pub(crate) enum DynamicCardOp {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FollowingActionOp {
     SelectCreator { host_mid: String },
+    OpenRelations,
     SelectFeedType { feed_type: &'static str },
     OpenVideo { index: usize },
     OpenAuthor { mid: String },
@@ -1021,7 +1101,9 @@ fn req_token_str(obj: &Object<'_>, field: &str, max_bytes: usize) -> Result<Stri
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(format!("InvalidParams: '{field}' contains invalid characters"));
+        return Err(format!(
+            "InvalidParams: '{field}' contains invalid characters"
+        ));
     }
     Ok(text)
 }
@@ -1042,9 +1124,7 @@ fn parse_opt_id_list(
         ));
     };
     if arr.len() > max_len {
-        return Err(format!(
-            "InvalidParams: '{field}' length exceeds {max_len}"
-        ));
+        return Err(format!("InvalidParams: '{field}' length exceeds {max_len}"));
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr.iter::<JsValue<'_>>() {
@@ -1255,9 +1335,8 @@ fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 .map_err(|e| format!("JsError: {e}"))?;
             let weekly_number =
                 parse_nonneg_u64(&num_val, "weeklyNumber", u64::from(u32::MAX))? as u32;
-            let name_val: JsValue<'_> = obj
-                .get("weeklyName")
-                .map_err(|e| format!("JsError: {e}"))?;
+            let name_val: JsValue<'_> =
+                obj.get("weeklyName").map_err(|e| format!("JsError: {e}"))?;
             let weekly_name = req_user_text_val(&name_val, "weeklyName", MAX_QUERY_TEXT_CHARS)?;
             Ok(UiIntent::FeedAction(FeedActionOp::SelectWeeklyIssue {
                 weekly_number,
@@ -1399,11 +1478,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             Ok(UiIntent::SearchAction(SearchActionOp::OpenResult { index }))
         }
         "openResultAuthor" => {
-            check_allowed_keys(
-                obj,
-                "searchAction.openResultAuthor",
-                &["kind", "op", "mid"],
-            )?;
+            check_allowed_keys(obj, "searchAction.openResultAuthor", &["kind", "op", "mid"])?;
             let mid = parse_decimal_mid(obj)?;
             Ok(UiIntent::SearchAction(SearchActionOp::OpenResultAuthor {
                 mid,
@@ -1464,9 +1539,9 @@ fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                     .to_string()
                     .into());
             }
-            Ok(UiIntent::SettingsAction(SettingsActionOp::CopyDiagnostics {
-                text,
-            }))
+            Ok(UiIntent::SettingsAction(
+                SettingsActionOp::CopyDiagnostics { text },
+            ))
         }
         "addBlockUp" => {
             check_allowed_keys(obj, "settingsAction.addBlockUp", &["kind", "op", "mid"])?;
@@ -1516,7 +1591,9 @@ fn parse_login_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         "startQr" => Ok(UiIntent::LoginAction(LoginActionOp::StartQr)),
         "pollQr" => Ok(UiIntent::LoginAction(LoginActionOp::PollQr)),
         "logout" => Ok(UiIntent::LoginAction(LoginActionOp::Logout)),
-        other => Err(format!("InvalidIntent: unsupported loginAction op '{other}'")),
+        other => Err(format!(
+            "InvalidIntent: unsupported loginAction op '{other}'"
+        )),
     }
 }
 
@@ -1551,7 +1628,9 @@ fn parse_message_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 control_index,
             }))
         }
-        other => Err(format!("InvalidIntent: unsupported messageAction op '{other}'")),
+        other => Err(format!(
+            "InvalidIntent: unsupported messageAction op '{other}'"
+        )),
     }
 }
 
@@ -1618,7 +1697,9 @@ fn parse_download_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 ids,
             }))
         }
-        other => Err(format!("InvalidIntent: unsupported downloadAction op '{other}'")),
+        other => Err(format!(
+            "InvalidIntent: unsupported downloadAction op '{other}'"
+        )),
     }
 }
 
@@ -1815,7 +1896,15 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             check_allowed_keys(
                 obj,
                 "extensionAction.panelSlider",
-                &["kind", "op", "id", "hitIndex", "value", "mount", "paramIndex"],
+                &[
+                    "kind",
+                    "op",
+                    "id",
+                    "hitIndex",
+                    "value",
+                    "mount",
+                    "paramIndex",
+                ],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let hit_index = req_usize(obj, "hitIndex", 64)?;
@@ -1923,7 +2012,9 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, ParseError> {
             };
             let cmd_str = cmd_js.to_string().map_err(|e| format!("JsError: {e}"))?;
             let Some(whitelisted) = allowed_command(&cmd_str) else {
-                return Err(format!("InvalidCommand: command '{cmd_str}' is not whitelisted").into());
+                return Err(
+                    format!("InvalidCommand: command '{cmd_str}' is not whitelisted").into(),
+                );
             };
             Ok(UiIntent::Action(Action::Run(whitelisted, JsonValue::Null)))
         }
@@ -2391,9 +2482,7 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 "pgc" => "pgc",
                 "live" => "live",
                 other => {
-                    return Err(
-                        format!("InvalidParams: invalid history business '{other}'").into(),
-                    );
+                    return Err(format!("InvalidParams: invalid history business '{other}'").into());
                 }
             };
             Ok(UiIntent::HistoryAction(HistoryActionOp::SelectBusiness {
@@ -2519,7 +2608,11 @@ fn parse_signed_tag_id_val(val: &JsValue<'_>, field: &str) -> Result<i64, String
         return Ok(i64::from(i));
     }
     if let Some(f) = val.as_float() {
-        if !f.is_finite() || f.fract() != 0.0 || f < -(MAX_JS_SAFE_INTEGER as f64) || f > (MAX_JS_SAFE_INTEGER as f64) {
+        if !f.is_finite()
+            || f.fract() != 0.0
+            || f < -(MAX_JS_SAFE_INTEGER as f64)
+            || f > (MAX_JS_SAFE_INTEGER as f64)
+        {
             return Err(format!("InvalidParams: '{field}' must be a valid integer"));
         }
         return Ok(f as i64);
@@ -2534,7 +2627,9 @@ fn parse_signed_tag_id_val(val: &JsValue<'_>, field: &str) -> Result<i64, String
             .parse::<i64>()
             .map_err(|_| format!("InvalidParams: '{field}' must be an integer string"));
     }
-    Err(format!("TypeMismatch: '{field}' must be an integer or string"))
+    Err(format!(
+        "TypeMismatch: '{field}' must be an integer or string"
+    ))
 }
 
 fn parse_signed_tag_id(obj: &Object<'_>, field: &str) -> Result<i64, String> {
@@ -2664,9 +2759,11 @@ fn parse_following_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                     .to_string()
                     .into());
             }
-            Ok(UiIntent::FollowingAction(FollowingActionOp::SelectCreator {
-                host_mid: trimmed.to_owned(),
-            }))
+            Ok(UiIntent::FollowingAction(
+                FollowingActionOp::SelectCreator {
+                    host_mid: trimmed.to_owned(),
+                },
+            ))
         }
         "selectFeedType" => {
             check_allowed_keys(
@@ -2701,9 +2798,10 @@ fn parse_following_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 mid,
             }))
         }
-        "loadMore" | "refresh" | "goLogin" => {
+        "openRelations" | "loadMore" | "refresh" | "goLogin" => {
             check_allowed_keys(obj, "followingAction.unit", &["kind", "op"])?;
             let action = match op.as_str() {
+                "openRelations" => FollowingActionOp::OpenRelations,
                 "loadMore" => FollowingActionOp::LoadMore,
                 "refresh" => FollowingActionOp::Refresh,
                 "goLogin" => FollowingActionOp::GoLogin,
@@ -2948,10 +3046,9 @@ fn parse_groups_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 return Err("TypeMismatch: 'tagIds' must be an array".to_string().into());
             };
             if arr.len() > MAX_TAG_ASSIGN_IDS {
-                return Err(format!(
-                    "InvalidParams: 'tagIds' length exceeds {MAX_TAG_ASSIGN_IDS}"
-                )
-                .into());
+                return Err(
+                    format!("InvalidParams: 'tagIds' length exceeds {MAX_TAG_ASSIGN_IDS}").into(),
+                );
             }
             let mut tag_ids = Vec::with_capacity(arr.len());
             for item in arr.iter::<JsValue<'_>>() {
@@ -3365,8 +3462,14 @@ mod tests {
                 UiIntent::Action(Action::Run("ui.append", JsonValue::Null)),
                 UiIntent::Action(Action::Run("player.toggle", JsonValue::Null)),
                 UiIntent::Action(Action::Run("ui.menu.select", json!(3))),
-                UiIntent::Action(Action::Run("settings.update", json!({ "themeMode": "dark" }))),
-                UiIntent::Action(Action::Run("settings.update", json!({ "showDanmaku": true }))),
+                UiIntent::Action(Action::Run(
+                    "settings.update",
+                    json!({ "themeMode": "dark" })
+                )),
+                UiIntent::Action(Action::Run(
+                    "settings.update",
+                    json!({ "showDanmaku": true })
+                )),
                 UiIntent::Action(Action::Run(
                     "settings.update",
                     json!({ "preferredLiveQuality": 20000 })

@@ -502,4 +502,71 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     activeApp = null;
     assertZeroLeaks(h);
   });
+
+  test('w4fix_b10: collection view restores host initialScrollY on VirtualList', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+      return { ok: true as const };
+    };
+    const overlay = createTsOverlayStore(emit);
+    const store = createCollectionStore({ emitIntent: emit, overlay, queueVisible: () => false });
+
+    const episodes = Array.from({ length: 24 }, (_, i) => makeEpisode(i));
+    const proj: CollectionProjection = {
+      ...makeProjection({ episodes }),
+      frame: { ...makeFrame(1024, 768), initialScrollY: 220 } as PageFrame,
+    };
+    const addr = signal<CollectionPageAddress>({
+      route: 'collection',
+      w: 1024,
+      h: 768,
+      viewportHeight: 768,
+      top: 24,
+      bottom: 0,
+      mini: 0,
+      dpr: 2,
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      failed: false,
+      generation: 'g1',
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '10001',
+        frame: proj.frame,
+        collectionData: proj,
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountCollectionPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: h.interactions,
+          stores: { collection: store },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const scrollId = getPrimaryScrollId();
+    expect(scrollId).not.toBeNull();
+    expect(g.__lim_scroll?.offset(scrollId!)[1]).toBe(220);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(h);
+  });
 });

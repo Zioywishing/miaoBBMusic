@@ -41,7 +41,7 @@ import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFail
 import type { LoadIssue, PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { ScrollControllerHandle } from '../../native/scroll';
-import type { DiscussionStore } from '../../stores/discussion';
+import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
 import type { DynamicDetailStore } from '../../stores/dynamic';
 import type { TsOverlayStore } from '../../stores/overlay';
@@ -904,13 +904,13 @@ function renderNarrowComposerBar(
       props.store.goLogin();
       return;
     }
-    const targetKey =
+    const base =
       untrack(props.discussionStore.data)?.targetKey || untrack(props.store.data)?.id || 'dynamic';
     openCommentComposer({
       overlay: props.overlay,
       store: props.discussionStore,
       target: {
-        targetKey,
+        targetKey: canonicalCommentDraftKey(base),
         ...(initialGrid ? { initialGrid: true } : {}),
       },
       palette,
@@ -1062,6 +1062,31 @@ export function DynamicDetailView(scope: Scope, props: DynamicDetailViewProps): 
   });
 
   const discussionClosed = computed(() => props.discussionStore.data()?.closed === true);
+
+  const tryOpenAutoReply = (): void => {
+    const ar = props.discussionStore.consumeAutoReply();
+    if (ar === null) return;
+    const base =
+      untrack(props.discussionStore.data)?.targetKey || untrack(props.store.data)?.id || 'dynamic';
+    openCommentComposer({
+      overlay: props.overlay,
+      store: props.discussionStore,
+      target: {
+        targetKey: canonicalCommentDraftKey(base, ar.rootRpid, ar.parentRpid),
+        ...(ar.rootRpid.length > 0 ? { rootRpid: ar.rootRpid } : {}),
+        ...(ar.parentRpid.length > 0 ? { parentRpid: ar.parentRpid } : {}),
+        ...(ar.replyToName.length > 0 ? { replyToName: ar.replyToName } : {}),
+        ...(ar.quote.length > 0 ? { quote: ar.quote } : {}),
+      },
+      palette,
+      reduced: props.reduced,
+      coarse: props.coarse,
+      interactions: props.interactions,
+    });
+  };
+
+  watch(scope, () => props.discussionStore.data()?.autoReply?.seq ?? 0, tryOpenAutoReply);
+  tryOpenAutoReply();
 
   let activeBodyScroll: ScrollControllerHandle | null = null;
   const registerBodyScroll = (ctrl: ScrollControllerHandle): void => {
@@ -1309,76 +1334,66 @@ export function DynamicDetailView(scope: Scope, props: DynamicDetailViewProps): 
               minHeight: 0,
               visual: fixed({ hit: HitMode.PassThroughSelf }),
             },
-            ScrollView(
-              flowScope,
-              {
-                axes: 'vertical',
-                primary: true,
-                width: props.width,
-                style: fixed({
-                  flexGrow: 1,
-                  minSize: { height: t.Dimension.length(0) },
-                }),
-                onScrollController: registerBodyScroll,
+            CommentListPanel(flowScope, {
+              store: props.discussionStore,
+              overlay: props.overlay,
+              width: props.width,
+              height: () => {
+                const topBar = Math.max(0, props.frame().top) + DYNAMIC_TOP_BAR_HEIGHT;
+                const composerBar = discussionClosed()
+                  ? Math.max(0, props.frame().bottom)
+                  : DYNAMIC_COMPOSER_BAR_HEIGHT + Math.max(0, props.frame().bottom);
+                return Math.max(120, props.viewportHeight() - topBar - composerBar);
               },
-              LimNode(
-                {
-                  style: () => {
-                    const pad = edgeMargin(props.width());
-                    return {
-                      display: t.Display.Flex,
-                      flexDirection: t.FlexDirection.Column,
-                      padding: {
-                        top: t.LengthPercentage.length(12),
-                        bottom: t.LengthPercentage.length(16),
-                        left: t.LengthPercentage.length(pad),
-                        right: t.LengthPercentage.length(pad),
+              narrow: () => true,
+              coarse: props.coarse,
+              palette,
+              reduced: props.reduced,
+              interactions: props.interactions,
+              embedded: false,
+              primary: true,
+              showComposerBar: false,
+              onListController: (ctrl) => {
+                const native = ctrl.nativeController();
+                if (native !== null) {
+                  registerBodyScroll(native);
+                }
+              },
+              pageHeader: (hdrScope) =>
+                Column(
+                  hdrScope,
+                  { width: '100%', visual: fixed({ hit: HitMode.PassThroughSelf }) },
+                  LimNode(
+                    {
+                      style: () => {
+                        const pad = edgeMargin(props.width());
+                        return {
+                          display: t.Display.Flex,
+                          flexDirection: t.FlexDirection.Column,
+                          padding: {
+                            top: t.LengthPercentage.length(12),
+                            bottom: t.LengthPercentage.length(16),
+                            left: t.LengthPercentage.length(pad),
+                            right: t.LengthPercentage.length(pad),
+                          },
+                          size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                        };
                       },
-                      size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-                    };
-                  },
-                  visual: () => ({
-                    hit: HitMode.PassThroughSelf,
-                    underlay: [
-                      { op: 'shape', paint: { color: color4f(palette().bg), antiAlias: false } },
-                    ],
-                  }),
-                },
-                renderBodySection(flowScope, props, palette, bodyContentWidth, narrow),
-              ),
-              Divider(flowScope, { palette }),
-              LimNode(
-                {
-                  style: fixed({
-                    display: t.Display.Flex,
-                    flexDirection: t.FlexDirection.Column,
-                    padding: { bottom: t.LengthPercentage.length(SPACING.lg) },
-                    size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-                  }),
-                  visual: () => ({
-                    hit: HitMode.PassThroughSelf,
-                    underlay: [
-                      {
-                        op: 'shape',
-                        paint: { color: color4f(palette().surface), antiAlias: false },
-                      },
-                    ],
-                  }),
-                },
-                CommentListPanel(flowScope, {
-                  store: props.discussionStore,
-                  overlay: props.overlay,
-                  width: props.width,
-                  narrow: () => true,
-                  coarse: props.coarse,
-                  palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  embedded: true,
-                  showComposerBar: false,
-                }),
-              ),
-            ),
+                      visual: () => ({
+                        hit: HitMode.PassThroughSelf,
+                        underlay: [
+                          {
+                            op: 'shape',
+                            paint: { color: color4f(palette().bg), antiAlias: false },
+                          },
+                        ],
+                      }),
+                    },
+                    renderBodySection(hdrScope, props, palette, bodyContentWidth, narrow),
+                  ),
+                  Divider(hdrScope, { palette }),
+                ),
+            }),
             Show({
               when: () => !discussionClosed(),
               children: (barScope) => renderNarrowComposerBar(barScope, props, palette),

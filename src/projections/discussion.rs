@@ -42,6 +42,7 @@ pub(crate) struct DiscussionSnapshotInput<'a> {
     pub(crate) emotes_error: bool,
     pub(crate) post_status: &'static str, // "idle" | "sending" | "sent" | "failed"
     pub(crate) post_seq: u64,
+    pub(crate) auto_reply: Option<&'a crate::app::TsAutoReply>,
 }
 
 impl Default for DiscussionSnapshotInput<'_> {
@@ -63,6 +64,7 @@ impl Default for DiscussionSnapshotInput<'_> {
             emotes_error: false,
             post_status: "idle",
             post_seq: 0,
+            auto_reply: None,
         }
     }
 }
@@ -71,6 +73,9 @@ impl Default for DiscussionSnapshotInput<'_> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DiscussionHostCommand {
     Action(Action),
+    SetSort {
+        order: &'static str,
+    },
     OpenThread {
         root_rpid: u64,
         highlight_rpid: Option<u64>,
@@ -411,7 +416,7 @@ fn project_focused(
     if effective_root == 0 {
         return Value::Null;
     }
-    let found = find_comment_by_rpid(page, None, &[], effective_root);
+    let found = find_comment_by_rpid(page, None, None, &[], effective_root);
     let root = found.and_then(|item| project_comment_item(item, user_id, media_images));
     json!({
         "key": format!("{}:{}:{}", route.name, effective_root, focus_target),
@@ -428,6 +433,7 @@ fn project_focused(
 /// comments, focused comment, and active thread state.
 pub(crate) fn find_comment_by_rpid<'a>(
     page: &'a Page,
+    focused: Option<&'a crate::app::FocusedComment>,
     thread_root: Option<&'a Value>,
     thread_items: &'a [Value],
     rpid: u64,
@@ -444,11 +450,24 @@ pub(crate) fn find_comment_by_rpid<'a>(
             return Some(item);
         }
     }
-    let focused = &page.extra["focused"];
-    if focused["root"].is_object() && num(&focused["root"]["rpid"]) == rpid {
-        return Some(&focused["root"]);
+    if let Some(f) = focused {
+        if let Some(root) = f.root.as_ref()
+            && root.is_object()
+            && num(&root["rpid"]) == rpid
+        {
+            return Some(root);
+        }
+        for item in &f.replies {
+            if num(&item["rpid"]) == rpid {
+                return Some(item);
+            }
+        }
     }
-    for item in list(&focused["replies"]) {
+    let focused_extra = &page.extra["focused"];
+    if focused_extra["root"].is_object() && num(&focused_extra["root"]["rpid"]) == rpid {
+        return Some(&focused_extra["root"]);
+    }
+    for item in list(&focused_extra["replies"]) {
         if num(&item["rpid"]) == rpid {
             return Some(item);
         }
@@ -560,7 +579,7 @@ pub(crate) fn discussion_projection(
         Some(root_rpid) => {
             let root_val = input
                 .thread_root
-                .or_else(|| find_comment_by_rpid(page, None, &[], root_rpid));
+                .or_else(|| find_comment_by_rpid(page, input.focused, None, &[], root_rpid));
             let projected_root =
                 root_val.and_then(|v| project_comment_item(v, user_id, media_images));
             let projected_items: Vec<Value> = input
@@ -603,6 +622,16 @@ pub(crate) fn discussion_projection(
         route.name.to_owned()
     };
 
+    let auto_reply = input.auto_reply.map_or(Value::Null, |ar| {
+        json!({
+            "seq": ar.seq,
+            "rootRpid": if ar.root_rpid > 0 { ar.root_rpid.to_string() } else { String::new() },
+            "parentRpid": if ar.parent_rpid > 0 { ar.parent_rpid.to_string() } else { String::new() },
+            "replyToName": ar.name,
+            "quote": ar.quote,
+        })
+    });
+
     json!({
         "frame": {
             "x": 0.0,
@@ -631,6 +660,7 @@ pub(crate) fn discussion_projection(
         "emotes": emotes,
         "postStatus": post_status,
         "postSeq": input.post_seq,
+        "autoReply": auto_reply,
         "issues": project_issues(page),
         "coarse": coarse,
         "initialScrollY": initial_scroll_y.max(0.0),
@@ -646,6 +676,7 @@ pub(crate) fn resolve_discussion_action(
     route: &Route,
     page: &Page,
     auth: &Value,
+    focused: Option<&crate::app::FocusedComment>,
     thread_root: Option<&Value>,
     thread_items: &[Value],
 ) -> DiscussionHostCommand {
@@ -666,10 +697,7 @@ pub(crate) fn resolve_discussion_action(
                 }
                 DiscussionHostCommand::Action(Action::Replace(Route::new("comments", next)))
             } else {
-                DiscussionHostCommand::Action(Action::Run(
-                    "ui.control",
-                    json!({ "kind": "sortComments", "order": order }),
-                ))
+                DiscussionHostCommand::SetSort { order }
             }
         }
         DiscussionActionOp::OpenAuthor { mid } => {
@@ -689,8 +717,9 @@ pub(crate) fn resolve_discussion_action(
             if *root_rpid == 0 {
                 return DiscussionHostCommand::None;
             }
-            let exists = find_comment_by_rpid(page, thread_root, thread_items, *root_rpid)
+            let exists = find_comment_by_rpid(page, focused, thread_root, thread_items, *root_rpid)
                 .is_some()
+                || focused.is_some_and(|f| f.root_rpid == *root_rpid)
                 || num(&page.extra["focused"]["rootRpid"]) == *root_rpid
                 || num(&route.params["focusRootRpid"]) == *root_rpid
                 || num(&route.params["focusRpid"]) == *root_rpid;
@@ -705,7 +734,7 @@ pub(crate) fn resolve_discussion_action(
         }
         DiscussionActionOp::CloseThread => DiscussionHostCommand::CloseThread,
         DiscussionActionOp::ToggleLike { rpid, liked } => {
-            if find_comment_by_rpid(page, thread_root, thread_items, *rpid).is_none() {
+            if find_comment_by_rpid(page, focused, thread_root, thread_items, *rpid).is_none() {
                 return DiscussionHostCommand::None;
             }
             if !is_authenticated(auth) {
@@ -723,7 +752,8 @@ pub(crate) fn resolve_discussion_action(
             if user_id == 0 {
                 return DiscussionHostCommand::None;
             }
-            let Some(item) = find_comment_by_rpid(page, thread_root, thread_items, *rpid) else {
+            let Some(item) = find_comment_by_rpid(page, focused, thread_root, thread_items, *rpid)
+            else {
                 return DiscussionHostCommand::None;
             };
             if num(&item["memberMid"]) != user_id {
@@ -736,7 +766,8 @@ pub(crate) fn resolve_discussion_action(
             DiscussionHostCommand::Action(Action::Run("comments.delete", target))
         }
         DiscussionActionOp::CopyComment { rpid } => {
-            let Some(item) = find_comment_by_rpid(page, thread_root, thread_items, *rpid) else {
+            let Some(item) = find_comment_by_rpid(page, focused, thread_root, thread_items, *rpid)
+            else {
                 return DiscussionHostCommand::None;
             };
             let text = item["message"].as_str().unwrap_or_default();
@@ -746,7 +777,8 @@ pub(crate) fn resolve_discussion_action(
             DiscussionHostCommand::Action(Action::Run("ui.copy", json!({ "text": text })))
         }
         DiscussionActionOp::OpenPicture { rpid, index } => {
-            let Some(item) = find_comment_by_rpid(page, thread_root, thread_items, *rpid) else {
+            let Some(item) = find_comment_by_rpid(page, focused, thread_root, thread_items, *rpid)
+            else {
                 return DiscussionHostCommand::None;
             };
             let pics = comment_pictures_for_route(item);
@@ -758,7 +790,8 @@ pub(crate) fn resolve_discussion_action(
             }
         }
         DiscussionActionOp::OpenRichLink { rpid, url_index } => {
-            let Some(item) = find_comment_by_rpid(page, thread_root, thread_items, *rpid) else {
+            let Some(item) = find_comment_by_rpid(page, focused, thread_root, thread_items, *rpid)
+            else {
                 return DiscussionHostCommand::None;
             };
             let msg = item["message"].as_str().unwrap_or_default();
@@ -789,6 +822,29 @@ pub(crate) fn resolve_discussion_action(
                 return DiscussionHostCommand::None;
             };
             let effective_root = (*root_rpid).or(*parent_rpid);
+            if let Some(root) = effective_root {
+                let Some(root_item) =
+                    find_comment_by_rpid(page, focused, thread_root, thread_items, root)
+                else {
+                    return DiscussionHostCommand::None;
+                };
+                if let Some(parent) = *parent_rpid
+                    && parent != root
+                {
+                    let in_thread = thread_root.is_some_and(|r| num(&r["rpid"]) == root)
+                        && thread_items.iter().any(|item| num(&item["rpid"]) == parent);
+                    let in_focused = focused.is_some_and(|f| {
+                        f.root_rpid == root
+                            && f.replies.iter().any(|item| num(&item["rpid"]) == parent)
+                    });
+                    let in_preview = list(&root_item["repliesPreview"])
+                        .iter()
+                        .any(|item| num(&item["rpid"]) == parent);
+                    if !in_thread && !in_focused && !in_preview {
+                        return DiscussionHostCommand::None;
+                    }
+                }
+            }
             DiscussionHostCommand::PostComment {
                 target,
                 message: trimmed.to_owned(),
@@ -962,6 +1018,7 @@ mod tests {
             emotes_error: false,
             post_status: "sent",
             post_seq: 7,
+            auto_reply: None,
         };
 
         let mut media = MediaImageStore::new();
@@ -1013,6 +1070,7 @@ mod tests {
                 &page,
                 &auth,
                 None,
+                None,
                 &thread_items,
             ),
             DiscussionHostCommand::None
@@ -1025,6 +1083,7 @@ mod tests {
                 &route,
                 &page,
                 &auth,
+                None,
                 None,
                 &thread_items,
             ),
@@ -1041,6 +1100,7 @@ mod tests {
                 &route,
                 &page,
                 &auth,
+                None,
                 None,
                 &thread_items,
             ),
@@ -1061,6 +1121,7 @@ mod tests {
                 &page,
                 &guest,
                 None,
+                None,
                 &[],
             ),
             DiscussionHostCommand::Action(Action::Go(Route::root("login")))
@@ -1075,6 +1136,7 @@ mod tests {
                 &page,
                 &auth,
                 None,
+                None,
                 &[],
             ),
             DiscussionHostCommand::None
@@ -1088,6 +1150,7 @@ mod tests {
                 &route,
                 &page,
                 &auth,
+                None,
                 None,
                 &[],
             ),
@@ -1104,6 +1167,7 @@ mod tests {
                 &route,
                 &page,
                 &auth,
+                None,
                 None,
                 &[],
             ),
@@ -1124,6 +1188,7 @@ mod tests {
                 &page,
                 &auth,
                 None,
+                None,
                 &[],
             ),
             DiscussionHostCommand::Action(Action::Run(
@@ -1140,6 +1205,7 @@ mod tests {
                 &route,
                 &page,
                 &auth,
+                None,
                 None,
                 &[],
             ),
@@ -1158,6 +1224,7 @@ mod tests {
             &route,
             &page,
             &auth,
+            None,
             None,
             &[],
         ) {
@@ -1184,6 +1251,7 @@ mod tests {
                 &page,
                 &auth,
                 None,
+                None,
                 &[],
             ),
             DiscussionHostCommand::PostComment {
@@ -1191,6 +1259,62 @@ mod tests {
                 message: "great video".into(),
                 root_rpid: Some(101),
                 parent_rpid: Some(101),
+            }
+        );
+
+        // A06: Forged root_rpid or cross-thread parent_rpid MUST be rejected.
+        assert_eq!(
+            resolve_discussion_action(
+                &DiscussionActionOp::PostComment {
+                    message: "forged root".into(),
+                    root_rpid: Some(999_999),
+                    parent_rpid: Some(999_999),
+                },
+                &route,
+                &page,
+                &auth,
+                None,
+                None,
+                &[],
+            ),
+            DiscussionHostCommand::None
+        );
+        assert_eq!(
+            resolve_discussion_action(
+                &DiscussionActionOp::PostComment {
+                    message: "forged parent not in thread".into(),
+                    root_rpid: Some(101),
+                    parent_rpid: Some(501),
+                },
+                &route,
+                &page,
+                &auth,
+                None,
+                None,
+                &[],
+            ),
+            DiscussionHostCommand::None
+        );
+        let thread_root_101 = sample_comment(101, 1002, "root 101");
+        assert_eq!(
+            resolve_discussion_action(
+                &DiscussionActionOp::PostComment {
+                    message: "valid nested reply".into(),
+                    root_rpid: Some(101),
+                    parent_rpid: Some(501),
+                },
+                &route,
+                &page,
+                &auth,
+                None,
+                Some(&thread_root_101),
+                &thread_items,
+            ),
+            DiscussionHostCommand::PostComment {
+                target: json!({ "oidStr": "987654321", "replyType": 17 }),
+                message: "valid nested reply".into(),
+                root_rpid: Some(101),
+                parent_rpid: Some(501),
             }
         );
     }

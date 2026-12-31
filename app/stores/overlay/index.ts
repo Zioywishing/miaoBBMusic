@@ -54,8 +54,17 @@ export interface TsOverlayInputRequest {
   readonly onCancel?: (() => void) | undefined;
 }
 
+export interface ComposerLayoutContext {
+  readonly wide: Accessor<boolean>;
+  readonly width: Accessor<number>;
+  readonly imeHeight: Accessor<number>;
+  readonly lastImeHeight: Accessor<number>;
+  readonly safeBottom: Accessor<number>;
+}
+
 export interface TsOverlayComposerRequest {
-  readonly render: (scope: Scope, close: () => void) => LimChild;
+  readonly render: (scope: Scope, close: () => void, layout?: ComposerLayoutContext) => LimChild;
+  readonly isEmoteGridOpen?: Accessor<boolean> | undefined;
   readonly maxWidth?: number | undefined;
   readonly maxHeight?: number | undefined;
   readonly onDismiss?: (() => void) | undefined;
@@ -101,7 +110,12 @@ export type ActiveTsOverlay =
   | {
       readonly id: number;
       readonly kind: 'composer';
-      readonly render: (scope: Scope, close: () => void) => LimChild;
+      readonly render: (
+        scope: Scope,
+        close: () => void,
+        layout?: ComposerLayoutContext,
+      ) => LimChild;
+      readonly isEmoteGridOpen?: Accessor<boolean> | undefined;
       readonly maxWidth: number;
       readonly maxHeight: number;
       readonly onDismiss?: (() => void) | undefined;
@@ -244,6 +258,7 @@ export function createTsOverlayStore(
       id,
       kind: 'composer',
       render: req.render,
+      ...(req.isEmoteGridOpen !== undefined ? { isEmoteGridOpen: req.isEmoteGridOpen } : {}),
       maxWidth: req.maxWidth ?? 640,
       maxHeight: req.maxHeight ?? 520,
       onDismiss: req.onDismiss,

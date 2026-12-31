@@ -261,8 +261,9 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
   }
 
   return opts.overlay.openComposer({
-    maxWidth: 640,
-    maxHeight: 540,
+    maxWidth: 532,
+    maxHeight: 580,
+    isEmoteGridOpen: gridOpen,
     onDismiss: () => {
       if (!closingFromSent) {
         opts.store.setDraft(draftKey, untrack(draftText));
@@ -272,8 +273,17 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
         opts.store.setComposerGridOpen(false);
       });
     },
-    render: (scope: Scope, close: () => void): LimChild => {
+    render: (scope: Scope, close: () => void, layout): LimChild => {
       const t = taffy();
+      const isWide = computed(() => layout?.wide() ?? false);
+      const dialogWidth = computed(() => {
+        const w = layout?.width() ?? 0;
+        return w >= 1280 ? 532 : 492;
+      });
+      const emoteGridHeight = computed(() => {
+        if (isWide()) return 220;
+        return Math.max(168, layout?.lastImeHeight() ?? 0);
+      });
 
       const isSending = computed(() => opts.store.data()?.postStatus === 'sending');
       const charCount = computed(() => countUnicodeChars(draftText()));
@@ -451,25 +461,37 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
 
       return LimNode(
         {
-          style: fixed<TaffyStyle>({
-            display: t.Display.Flex,
-            flexDirection: t.FlexDirection.Column,
-            size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-            padding: {
-              top: t.LengthPercentage.length(SPACING.md),
-              right: t.LengthPercentage.length(SPACING.lg),
-              bottom: t.LengthPercentage.length(SPACING.lg),
-              left: t.LengthPercentage.length(SPACING.lg),
-            },
-            gap: { height: t.LengthPercentage.length(SPACING.sm) },
-          }),
-          visual: (): VisualSpec => ({
-            hit: HitMode.SelfOnly,
-            shape: { kind: 'SelfRRect', radius: RADIUS.card },
-            underlay: [
-              { op: 'shape', paint: { color: color4f(opts.palette().surface), antiAlias: true } },
-            ],
-          }),
+          style: (): TaffyStyle => {
+            const wide = isWide();
+            const safeBottom = wide ? 0 : (layout?.safeBottom() ?? 0);
+            const padX = wide ? 24 : SPACING.lg;
+            return {
+              display: t.Display.Flex,
+              flexDirection: t.FlexDirection.Column,
+              size: {
+                width: wide ? t.Dimension.length(dialogWidth()) : t.Dimension.percent(1),
+                height: t.Dimension.auto(),
+              },
+              padding: {
+                top: t.LengthPercentage.length(wide ? 18 : SPACING.md),
+                right: t.LengthPercentage.length(padX),
+                bottom: t.LengthPercentage.length(wide ? 20 : SPACING.md + safeBottom),
+                left: t.LengthPercentage.length(padX),
+              },
+              gap: { height: t.LengthPercentage.length(SPACING.sm) },
+            };
+          },
+          visual: (): VisualSpec => {
+            const wide = isWide();
+            const radius = wide ? 28 : RADIUS.card;
+            return {
+              hit: HitMode.SelfOnly,
+              shape: { kind: 'SelfRRect', radius },
+              underlay: [
+                { op: 'shape', paint: { color: color4f(opts.palette().surface), antiAlias: true } },
+              ],
+            };
+          },
           attach: composerA11y.attach,
         },
         // Header + optional reply target quote bar
@@ -663,7 +685,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                           pickerScope,
                           {
                             axes: 'vertical',
-                            height: fixed(168),
+                            height: emoteGridHeight,
                           },
                           Column(
                             pickerScope,

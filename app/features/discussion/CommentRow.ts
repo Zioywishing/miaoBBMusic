@@ -82,8 +82,16 @@ export function estimateCommentRowHeight(
 ): number {
   const bodyW = Math.max(140, width - 56);
   const charsPerLine = Math.max(12, Math.floor(bodyW / 14.5));
-  const msgLines = Math.max(1, Math.ceil(Math.max(1, item.message.length) / charsPerLine));
-  let h = 16 + 44 + msgLines * 22 + 44;
+  const raw = item.message;
+  const paragraphs = raw.length > 0 ? raw.split(/\r?\n/u) : [''];
+  let msgLines = 0;
+  for (let i = 0; i < paragraphs.length; i++) {
+    const segLen = paragraphs[i]!.length;
+    msgLines += Math.max(1, Math.ceil(Math.max(1, segLen) / charsPerLine));
+  }
+  const hasLargeEmote = item.emotes.some((e) => e.size > 1 && !e.isText);
+  const lineH = hasLargeEmote ? 30 : 22;
+  let h = 16 + 44 + Math.max(1, msgLines) * lineH + 44;
   if (item.pictures.length > 0) {
     const rows = Math.max(1, Math.ceil((item.pictures.length * 100) / Math.max(100, bodyW)));
     h += rows * 92;

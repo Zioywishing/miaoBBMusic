@@ -916,4 +916,329 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
     expect(harness.mock.liveEffectCount()).toBe(0);
     expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
+
+  test('w4fix_b09: closing reply thread restores previous main comment list scroll offset', () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+    const scrollOffsets = new Map<number, readonly [number, number]>();
+    let nextScrollId = 100;
+    g.__lim_scroll = {
+      create(_slot, config) {
+        const id = nextScrollId++;
+        harness.activeScrolls.add(id);
+        scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
+        return id;
+      },
+      setBounds() {},
+      scrollTo(id, offset) {
+        scrollOffsets.set(id, offset);
+        dispatchScrollStateEvents([
+          {
+            id,
+            offset: [offset[0], offset[1]],
+            targetOffset: [offset[0], offset[1]],
+            viewport: [412, 700],
+            content: [412, 2700],
+            maxOffset: [0, 2000],
+            active: false,
+            settled: true,
+            reason: 'jump',
+          },
+        ]);
+      },
+      animateTo(id, target) {
+        scrollOffsets.set(id, target);
+      },
+      cancel() {},
+      offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+      subscribe() {},
+      unsubscribe() {},
+      setEventThreshold() {},
+      destroy(id) {
+        harness.activeScrolls.delete(id);
+        scrollOffsets.delete(id);
+      },
+    };
+
+    const emit = (): UiIntentEmitResult => ({ ok: true });
+    const overlay = createTsOverlayStore(emit);
+    const store = createDiscussionStore({ emitIntent: emit, overlay });
+
+    const items = Array.from({ length: 20 }, (_, i) =>
+      makeComment({ rpid: String(2000 + i), message: `评论条目 #${i}` }),
+    );
+    const baseProj = makeProjection({ items, total: 20 });
+    const addr = signal<CommentsPageAddress>(makeAddress(baseProj));
+    let mountedSync: ((next: CommentsPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountCommentsPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const mainId = getPrimaryScrollId()!;
+    expect(mainId).toBeGreaterThan(0);
+    g.__lim_scroll!.scrollTo(mainId, [0, 300]);
+    flushAll();
+
+    // Enter thread view (unmounts main CommentListPanel VirtualList).
+    const threadProj = makeProjection({
+      items,
+      total: 20,
+      thread: {
+        rootRpid: '2000',
+        root: items[0]!,
+        items: [makeComment({ rpid: '3001', message: '楼中楼回复' })],
+        total: 1,
+        loading: false,
+        hasMore: false,
+        error: null,
+        highlightRpid: '',
+      },
+    });
+    const threadAddr = makeAddress(threadProj);
+    addr(threadAddr);
+    mountedSync!(threadAddr);
+    flushAll();
+
+    // Close thread view -> remounted main VirtualList MUST restore scroll offset 300!
+    const backAddr = makeAddress(baseProj);
+    addr(backAddr);
+    mountedSync!(backAddr);
+    flushAll();
+
+    const restoredMainId = getPrimaryScrollId()!;
+    expect(scrollOffsets.get(restoredMainId)?.[1]).toBe(300);
+
+    activeApp.unmount();
+    activeApp = null;
+  });
+
+  test('w4fix_b11: replying to root comment R shares one canonical draft key across list, thread bar, and thread root', () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+    const emit = (): UiIntentEmitResult => ({ ok: true });
+    const overlay = createTsOverlayStore(emit);
+    const store = createDiscussionStore({ emitIntent: emit, overlay });
+
+    const rootComment = makeComment({ rpid: '5001', memberName: '楼主A', message: '主楼内容' });
+    const baseProj = makeProjection({
+      targetKey: 'dyn:99',
+      items: [rootComment],
+      total: 1,
+      postSeq: 1,
+    });
+    const addr = signal<CommentsPageAddress>(makeAddress(baseProj));
+    let mountedSync: ((next: CommentsPageAddress) => void) | null = null;
+    const { TsOverlayHost } =
+      require('../../layouts/TsOverlayHost') as typeof import('../../layouts/TsOverlayHost');
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountCommentsPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        });
+        mountedSync = mounted.sync;
+        const host = TsOverlayHost(scope, {
+          store: overlay,
+          width: () => 412,
+          height: () => 860,
+          safeArea: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+          coarse: () => false,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+        });
+        return [mounted.node, host.node];
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Reply to root R from main list -> type draft "同一草稿", dismiss without sending.
+    const replyBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '回复',
+    );
+    expect(replyBtns.length).toBeGreaterThanOrEqual(1);
+    expect(harness.interactions.dispatchClick(replyBtns[0]!)).toBeTrue();
+    flushAll();
+    const ctrl1 = harness.focusCalls[harness.focusCalls.length - 1]!.id;
+    g.__lim_text_input!.setText(ctrl1, '同一草稿');
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: ctrl1 });
+    flushAll();
+    overlay.dismiss(true);
+    flushAll();
+
+    // 2. Open thread for root R -> thread bottom bar MUST display draft preview "同一草稿".
+    const threadProj = makeProjection({
+      targetKey: 'dyn:99',
+      items: [rootComment],
+      total: 1,
+      postSeq: 1,
+      thread: {
+        rootRpid: '5001',
+        root: rootComment,
+        items: [],
+        total: 0,
+        loading: false,
+        hasMore: false,
+        error: null,
+        highlightRpid: '',
+      },
+    });
+    const threadAddr = makeAddress(threadProj);
+    addr(threadAddr);
+    mountedSync!(threadAddr);
+    flushAll();
+
+    const barWithDraft = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').includes('同一草稿'),
+    );
+    expect(barWithDraft.length).toBe(1);
+
+    // 3. Tapping reply on root R inside thread MUST open composer prefilled with "同一草稿".
+    const rootReplyBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '回复',
+    );
+    expect(rootReplyBtn.length).toBeGreaterThanOrEqual(1);
+    expect(harness.interactions.dispatchClick(rootReplyBtn[0]!)).toBeTrue();
+    flushAll();
+    const ctrl2 = harness.focusCalls[harness.focusCalls.length - 1]!.id;
+    expect(harness.controllerTexts.get(ctrl2)).toBe('同一草稿');
+
+    activeApp.unmount();
+    activeApp = null;
+  });
+
+  test('w4fix_b13: CommentComposer uses centered dialog on wide screens and tracks imeHeight/lastImeHeight on narrow screens', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+    const emit = (): UiIntentEmitResult => ({ ok: true });
+    const overlay = createTsOverlayStore(emit);
+    const store = createDiscussionStore({ emitIntent: emit, overlay });
+    store.sync(makeProjection());
+
+    const widthSig = signal(1280);
+    const heightSig = signal(800);
+    const imeHeightSig = signal(0);
+    const lastImeHeightSig = signal(0);
+    const { TsOverlayHost } =
+      require('../../layouts/TsOverlayHost') as typeof import('../../layouts/TsOverlayHost');
+    const { openCommentComposer } =
+      require('../../features/discussion/CommentComposer') as typeof import('../../features/discussion/CommentComposer');
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const host = TsOverlayHost(scope, {
+          store: overlay,
+          width: widthSig,
+          height: heightSig,
+          imeHeight: imeHeightSig,
+          lastImeHeight: lastImeHeightSig,
+          safeArea: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+          coarse: () => widthSig() <= 750,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+        });
+        return host.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    openCommentComposer({
+      overlay,
+      store,
+      target: { targetKey: 'b13:wide' },
+      palette: () => resolvePalette(false),
+      reduced: () => true,
+      coarse: () => false,
+      interactions: harness.interactions,
+    });
+    flushAll();
+
+    const collectDims = (): { widths: number[]; heights: number[] } => {
+      const widths: number[] = [];
+      const heights: number[] = [];
+      const visit = (node: NodeHandle): void => {
+        const style = harness.mock.getNodeStyle(node);
+        const wVal = (
+          style?.size?.width as { readonly tag?: string; readonly value?: number } | undefined
+        )?.value;
+        const hVal = (
+          style?.size?.height as { readonly tag?: string; readonly value?: number } | undefined
+        )?.value;
+        if (typeof wVal === 'number') widths.push(wVal);
+        if (typeof hVal === 'number') heights.push(hVal);
+        for (const child of harness.mock.core.engine.children(node)) visit(child);
+      };
+      visit(harness.root);
+      return { widths, heights };
+    };
+
+    // 1. Wide 1280 -> centered 532dp dialog.
+    expect(collectDims().widths).toContain(532);
+
+    // 2. Medium-wide 960 -> centered 492dp dialog.
+    widthSig(960);
+    flushAll();
+    expect(collectDims().widths).toContain(492);
+
+    // 3. Narrow 390x844 with lastImeHeight=310 -> emote grid height matches 310dp (>= 168).
+    overlay.dismiss(true);
+    flushAll();
+    widthSig(390);
+    heightSig(844);
+    imeHeightSig(310);
+    lastImeHeightSig(310);
+    flushAll();
+    openCommentComposer({
+      overlay,
+      store,
+      target: { targetKey: 'b13:narrow', initialGrid: true },
+      palette: () => resolvePalette(false),
+      reduced: () => true,
+      coarse: () => true,
+      interactions: harness.interactions,
+    });
+    flushAll();
+    expect(collectDims().heights).toContain(310);
+
+    activeApp.unmount();
+    activeApp = null;
+  });
+
+  test('w4fix_b14: estimateCommentRowHeight accounts for hard newlines so multi-newline comments stay mounted', () => {
+    const { estimateCommentRowHeight } =
+      require('../../features/discussion/CommentRow') as typeof import('../../features/discussion/CommentRow');
+    const multiLine = makeComment({
+      rpid: '9001',
+      message: Array.from({ length: 12 }, (_, i) => `第${i + 1}行`).join('\n'),
+      pictures: [],
+      upLiked: false,
+      replyCount: 0,
+      repliesPreview: [],
+    });
+    const estimated = estimateCommentRowHeight(multiLine, 380);
+    // 12 hard lines * 22px lineHeight = 264px body alone + 104px chrome >= 360px!
+    expect(estimated).toBeGreaterThanOrEqual(360);
+  });
 });

@@ -41,12 +41,14 @@ function project(method: string, action: string, optimistic: boolean, view: View
       return optimistic ? 'retain' : 'commentLike';
     case 'comments.post':
     case 'comments.delete':
-      return watching || route === 'dynamic' || route === 'comments' ? 'comments' : 'reload';
+      return watching || route === 'dynamic' || route === 'article' || route === 'comments'
+        ? 'comments'
+        : 'reload';
     case 'dynamic.like':
-      return ['following', 'space', 'dynamic'].includes(route) ? 'retain' : 'reload';
+      return ['following', 'space', 'dynamic', 'article'].includes(route) ? 'retain' : 'reload';
     case 'video.interact':
       if (action === 'follow' || action === 'unfollow')
-        return watching || ['space', 'live', 'dynamic', 'search'].includes(route)
+        return watching || ['space', 'live', 'dynamic', 'article', 'search'].includes(route)
           ? 'retain'
           : 'reload';
       if (!detail) return 'reload';

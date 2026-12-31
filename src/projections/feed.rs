@@ -33,9 +33,7 @@ fn duration_ms_from_badge(badge: &str) -> u64 {
 fn publication_ts(item: &Value) -> Option<i64> {
     ["pubdate", "pubTs"].iter().find_map(|key| {
         let v = &item[*key];
-        v.as_i64()
-            .or_else(|| s(v).parse().ok())
-            .filter(|&n| n > 0)
+        v.as_i64().or_else(|| s(v).parse().ok()).filter(|&n| n > 0)
     })
 }
 
@@ -195,14 +193,14 @@ pub(crate) fn resolve_card_menu_op_from_item(
             json!({
                 "videoId": item["videoId"],
                 "bvid": item["bvid"],
-                "aid": aid.or(item_aid),
+                "aid": item_aid.or(*aid),
             }),
         ),
         CardMenuOp::RemoveWatchLater { aid, .. } => Action::Run(
             "watchLater.remove",
             json!({
                 "videoId": item["videoId"],
-                "aid": aid.or(item_aid),
+                "aid": item_aid.or(*aid),
             }),
         ),
         CardMenuOp::BlockAuthor { .. } => {
@@ -335,11 +333,11 @@ pub(crate) fn ranking_projection(
         .map(|(i, card)| project_feed_card(i, card, true, media_images))
         .collect();
     let has_cards = !cards.is_empty();
-    let initial_loading = loading || (!has_cards && !page.has_projection() && page.failure.is_none());
+    let initial_loading =
+        loading || (!has_cards && !page.has_projection() && page.failure.is_none());
     let is_empty = !has_cards && !initial_loading && page.next.is_none();
 
-    let is_weekly =
-        plan.as_ref().is_some_and(|p| p.picker.is_some()) || active_board == "weekly";
+    let is_weekly = plan.as_ref().is_some_and(|p| p.picker.is_some()) || active_board == "weekly";
     let mut weekly_issues = Vec::new();
     let mut weekly_loading = false;
     if let Some(picker) = plan.as_ref().and_then(|p| p.picker.as_ref()) {
@@ -463,7 +461,12 @@ mod tests {
         assert!(proj.get("playLabel").is_none());
         assert!(proj.get("summaryText").is_none());
         let projected_card = &proj["cards"][0];
-        assert!(projected_card["coverAsset"].as_str().unwrap().starts_with("m:"));
+        assert!(
+            projected_card["coverAsset"]
+                .as_str()
+                .unwrap()
+                .starts_with("m:")
+        );
         assert!(!projected_card.to_string().contains("127.0.0.1"));
         assert!(projected_card.get("durationText").is_none());
         assert_eq!(projected_card["durationMs"], 3_901_000);
@@ -496,6 +499,32 @@ mod tests {
                 "watchLater.add",
                 json!({"videoId": "BV123", "bvid": "BV123", "aid": 200}),
             )
+        );
+        // A07: Authoritative item_aid MUST override any spoofed client aid.
+        assert_eq!(
+            resolve_feed_action(
+                &FeedActionOp::CardMenu(crate::bindings::ui_intents::CardMenuOp::AddWatchLater {
+                    video_id: "BV123".into(),
+                    aid: Some(999_999),
+                }),
+                &page,
+            ),
+            Action::Run(
+                "watchLater.add",
+                json!({"videoId": "BV123", "bvid": "BV123", "aid": 200}),
+            )
+        );
+        assert_eq!(
+            resolve_feed_action(
+                &FeedActionOp::CardMenu(
+                    crate::bindings::ui_intents::CardMenuOp::RemoveWatchLater {
+                        video_id: "BV123".into(),
+                        aid: Some(888_888),
+                    }
+                ),
+                &page,
+            ),
+            Action::Run("watchLater.remove", json!({"videoId": "BV123", "aid": 200}),)
         );
         assert_eq!(
             resolve_feed_action(

@@ -228,7 +228,8 @@ export function RichText(scope: Scope, props: RichTextProps): LimChild {
       lineHeight: lineHeightVal,
       fontWeight: () => resolveMaybeProp(props.fontWeight) ?? 400,
       maxLines: maxLinesVal,
-      ellipsis: () => resolveMaybeProp(props.ellipsis) ?? maxLinesVal() !== undefined,
+      ellipsis: () =>
+        maxLinesVal() === undefined ? false : (resolveMaybeProp(props.ellipsis) ?? true),
       color: props.color,
       textAlign: fixed(TextAlign.Left),
       onParagraphReady: (handle) => {

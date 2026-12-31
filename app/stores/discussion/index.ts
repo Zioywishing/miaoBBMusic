@@ -5,12 +5,35 @@
 import { batch, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { MenuItemSpec } from '../../components/Menu';
 import type {
+  AutoReplyTargetProjection,
   CommentItemProjection,
   CommentSort,
   DiscussionProjection,
 } from '../../contracts/discussion';
 import type { AnchorBoxTuple, UiIntent, UiIntentEmitResult } from '../../native/uiIntents';
 import type { TsOverlayStore } from '../overlay';
+
+/**
+ * Computes the single canonical draft key for a comment target so replies to
+ * the same root comment `R` share one draft across the main list, thread bottom
+ * bar, and thread root row, and clear together upon successful post.
+ */
+export function canonicalCommentDraftKey(
+  baseTargetKey: string,
+  rootRpid?: string,
+  parentRpid?: string,
+): string {
+  const base = baseTargetKey.trim() || 'discussion';
+  const root = rootRpid?.trim() ?? '';
+  const parent = parentRpid?.trim() ?? '';
+  if (root.length === 0) {
+    return parent.length > 0 ? `${base}:r:${parent}` : base;
+  }
+  if (parent.length === 0 || parent === root) {
+    return `${base}:r:${root}`;
+  }
+  return `${base}:r:${root}:p:${parent}`;
+}
 
 export interface ComposerTarget {
   readonly targetKey: string;
@@ -30,7 +53,10 @@ export interface DiscussionStore {
   readonly data: Accessor<DiscussionProjection | null>;
   readonly activeComposerTarget: Accessor<ComposerTarget | null>;
   readonly composerGridOpen: Accessor<boolean>;
+  readonly mainListScrollY: Accessor<number>;
   sync(next: DiscussionProjection | null | undefined): void;
+  setMainListScrollY(y: number): void;
+  consumeAutoReply(): AutoReplyTargetProjection | null;
   setSort(sort: CommentSort): void;
   openAuthor(mid: string): void;
   openThread(rootRpid: string, highlightRpid?: string): void;
@@ -66,11 +92,14 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
   const data = signal<DiscussionProjection | null>(null);
   const activeComposerTarget = signal<ComposerTarget | null>(null);
   const composerGridOpen = signal(false);
+  const mainListScrollY = signal(0);
   const draftVersion = signal(0);
   const drafts = new Map<string, string>();
 
   let lastSentSeq = 0;
   let lastSubmittedDraftKey = '';
+  let lastTargetKey = '';
+  let lastHandledAutoReplySeq = 0;
 
   const bumpDraftVersion = (): void => {
     draftVersion(untrack(draftVersion) + 1);
@@ -127,10 +156,15 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
     data,
     activeComposerTarget,
     composerGridOpen,
+    mainListScrollY,
     sync(next) {
       const resolved = next ?? null;
       batch(() => {
         if (resolved !== null) {
+          if (resolved.targetKey !== lastTargetKey) {
+            lastTargetKey = resolved.targetKey;
+            mainListScrollY(0);
+          }
           if (resolved.postStatus === 'sent' && resolved.postSeq > lastSentSeq) {
             lastSentSeq = resolved.postSeq;
             const targetKey =
@@ -147,6 +181,20 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
         }
         data(resolved);
       });
+    },
+    setMainListScrollY(y) {
+      const nextY = Number.isFinite(y) && y > 0 ? y : 0;
+      if (Math.abs(untrack(mainListScrollY) - nextY) >= 0.5) {
+        mainListScrollY(nextY);
+      }
+    },
+    consumeAutoReply() {
+      const ar = untrack(data)?.autoReply ?? null;
+      if (ar === null || ar.seq <= lastHandledAutoReplySeq) {
+        return null;
+      }
+      lastHandledAutoReplySeq = ar.seq;
+      return ar;
     },
     setSort(sort) {
       const cur = untrack(data);
@@ -270,9 +318,12 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
         data(null);
         activeComposerTarget(null);
         composerGridOpen(false);
+        mainListScrollY(0);
         drafts.clear();
         lastSentSeq = 0;
         lastSubmittedDraftKey = '';
+        lastTargetKey = '';
+        lastHandledAutoReplySeq = 0;
         bumpDraftVersion();
       });
     },

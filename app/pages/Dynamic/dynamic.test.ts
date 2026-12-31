@@ -1203,4 +1203,146 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     activeApp = null;
     assertZeroLeaks(harness);
   });
+
+  test('w4fix_b12: DynamicPostCard expand disables ellipsis and RichText clears ellipsis when maxLines is undefined', () => {
+    const harness = setupHarness(720, 800);
+    activeHarness = harness;
+    const recordedSpecs: Array<{
+      readonly text: string;
+      readonly maxLines: number | undefined;
+      readonly ellipsis: string | undefined;
+    }> = [];
+    const origBind = g.__lim_text!.bindParagraph.bind(g.__lim_text!);
+    const origUpdate = g.__lim_text!.updateParagraph.bind(g.__lim_text!);
+    g.__lim_text = {
+      ...g.__lim_text!,
+      bindParagraph(node, spec) {
+        recordedSpecs.push({
+          text: spec.text,
+          maxLines: spec.maxLines,
+          ellipsis: spec.ellipsis,
+        });
+        return origBind(node, spec);
+      },
+      updateParagraph(id, node, spec) {
+        recordedSpecs.push({
+          text: spec.text,
+          maxLines: spec.maxLines,
+          ellipsis: spec.ellipsis,
+        });
+        return origUpdate(id, node, spec);
+      },
+    };
+
+    const longBody = '第一段排练室长文记录\n'.repeat(10);
+    const post = makePostProjection({ text: longBody });
+    const callbacks: DynamicPostCardCallbacks = {
+      onOpenAuthor() {},
+      onOpenCard() {},
+      onOpenVideo() {},
+      onOpenImage() {},
+      onOpenRichLink() {},
+      onOpenVideoLink() {},
+      onOpenAttachment() {},
+      onOpenComments() {},
+      onToggleLike() {},
+      onOpenMenu() {},
+    };
+
+    activeApp = mountLimApp(
+      (scope) =>
+        DynamicPostCard(scope, {
+          post: () => post,
+          narrow: () => false,
+          coarse: () => false,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: harness.interactions,
+          callbacks,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const collapsedBody = recordedSpecs.filter((s) => s.text.includes('第一段排练室长文记录'));
+    expect(collapsedBody.length).toBeGreaterThanOrEqual(1);
+    expect(collapsedBody[collapsedBody.length - 1]!.maxLines).toBe(6);
+
+    // Click "展开全文" -> maxLines becomes undefined AND ellipsis MUST become false!
+    recordedSpecs.length = 0;
+    harness.clickA11yLabel('展开全文');
+    flushAll();
+
+    const expandedBody = recordedSpecs.filter((s) => s.text.includes('第一段排练室长文记录'));
+    expect(expandedBody.length).toBeGreaterThanOrEqual(1);
+    const latest = expandedBody[expandedBody.length - 1]!;
+    expect(latest.maxLines).toBeUndefined();
+    expect(latest.ellipsis).toBeUndefined();
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('w4fix_a02: narrow DynamicDetailView virtualizes comments via VirtualList', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+      return { ok: true as const };
+    };
+    const overlay = createTsOverlayStore(emit);
+    const dynamicStore = createDynamicDetailStore({ emitIntent: emit, overlay });
+    const discussionStore = createDiscussionStore({ emitIntent: emit, overlay });
+
+    const manyComments = Array.from({ length: 40 }, (_, i) => ({
+      rpid: String(7000 + i),
+      memberMid: String(3000 + i),
+      memberName: `评论用户${i}`,
+      memberAvatarAsset: `m:av-${i}`,
+      message: `窄屏动态虚拟列表评论内容第 ${i} 条`,
+      emotes: [],
+      mentions: {},
+      pictures: [],
+      ctime: 1_700_000_000 + i,
+      location: '上海',
+      liked: false,
+      likeCount: i,
+      upLiked: false,
+      pinned: false,
+      replyCount: 0,
+      repliesPreview: [],
+      canDelete: false,
+    }));
+
+    const detail = makeDetailProjection({
+      discussion: makeDiscussion({ items: manyComments, total: 40 }),
+    });
+    const addrSig = signal<DynamicPageAddress>(makePageAddress('dynamic', 390, 844, detail));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountDynamicPage(scope, {
+          address: addrSig,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+          stores: { dynamic: dynamicStore, discussion: discussionStore, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // VirtualList renders only visible window + overscan (strictly fewer than all 40 comment rows!).
+    const replyBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '回复',
+    );
+    expect(replyBtns.length).toBeGreaterThan(0);
+    expect(replyBtns.length).toBeLessThan(20);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
 });

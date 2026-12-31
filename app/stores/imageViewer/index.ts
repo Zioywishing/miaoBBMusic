@@ -2,9 +2,15 @@
  * Application-scoped domain store for the full-screen `Image` lightbox viewer.
  */
 
-import { signal, untrack, type Accessor } from '@lim/signals-runtime';
+import { batch, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { MenuItemSpec } from '../../components/Menu';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import type { TsOverlayStore } from '../overlay';
 
@@ -15,11 +21,16 @@ export interface ImageViewerStoreDeps {
 
 export interface ImageViewerStore {
   readonly data: Accessor<ImageViewerProjection | null>;
-  sync(next: ImageViewerProjection | null | undefined): void;
+  readonly loadFailure: Accessor<LoadFailure | null>;
+  sync(
+    next: ImageViewerProjection | null | undefined,
+    loadFailure?: LoadFailure | null | undefined,
+  ): void;
   step(delta: -1 | 1): void;
   copyLink(): void;
   copyPostLink(): void;
   retryOriginal(): void;
+  retry(phase?: LoadFailurePhase): void;
   close(): void;
   openMoreMenu(anchor?: AnchorBoxTuple): void;
   reset(): void;
@@ -29,6 +40,7 @@ const DEFAULT_ANCHOR: AnchorBoxTuple = [0, 0, 44, 44];
 
 export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerStore {
   const data = signal<ImageViewerProjection | null>(null);
+  const loadFailure = signal<LoadFailure | null>(null);
 
   function step(delta: -1 | 1): void {
     const cur = untrack(data);
@@ -49,6 +61,13 @@ export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerS
 
   function retryOriginal(): void {
     deps.emitIntent({ kind: 'imageViewerAction', op: 'retryOriginal' });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    deps.emitIntent({
+      kind: 'retry',
+      ...(phase !== undefined ? { phase } : {}),
+    });
   }
 
   function close(): void {
@@ -107,17 +126,28 @@ export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerS
 
   return {
     data,
-    sync(next) {
-      data(next ?? null);
+    loadFailure,
+    sync(next, nextFailure) {
+      const normalizedFailure = normalizeLoadFailure(nextFailure);
+      batch(() => {
+        data(next ?? null);
+        if (!sameLoadFailure(untrack(loadFailure), normalizedFailure)) {
+          loadFailure(normalizedFailure);
+        }
+      });
     },
     step,
     copyLink,
     copyPostLink,
     retryOriginal,
+    retry,
     close,
     openMoreMenu,
     reset() {
-      data(null);
+      batch(() => {
+        data(null);
+        loadFailure(null);
+      });
     },
   };
 }

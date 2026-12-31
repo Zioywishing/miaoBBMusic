@@ -46,6 +46,11 @@ export interface GroupsTagListSectionProps {
   readonly interactions: InteractionRegistry;
 }
 
+function isEditableGroupTag(tagId: string): boolean {
+  const n = Number(tagId);
+  return Number.isFinite(n) && n > 0;
+}
+
 function formatGroupMeta(tag: FollowGroupItem): string {
   const countLabel = `${formatCount(tag.count, { trimZero: true })} 人`;
   const tip = tag.tip.trim();
@@ -200,7 +205,7 @@ function GroupTagRow(
             }),
           },
           Icon(scope, {
-            name: () => (props.tag().editable ? 'folder' : 'users'),
+            name: () => (isEditableGroupTag(props.tag().tagId) ? 'folder' : 'users'),
             size: fixed(17),
             color: () => color4f(props.palette().secondary),
           }),
@@ -229,7 +234,7 @@ function GroupTagRow(
         ),
       ),
       Show({
-        when: () => props.tag().editable,
+        when: () => isEditableGroupTag(props.tag().tagId),
         fallback: (chevScope) =>
           Icon(chevScope, {
             name: fixed('chevron'),

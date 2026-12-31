@@ -604,12 +604,15 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
             &comments,
             &json!({"status": "authenticated", "user": {"id": 1}}),
             None,
+            None,
             &[],
         )
     else {
         panic!("expected comments.like action");
     };
-    assert!(matches!(&like, Action::Run("comments.like", v) if v["oidStr"] == "1029384756192837466"));
+    assert!(
+        matches!(&like, Action::Run("comments.like", v) if v["oidStr"] == "1029384756192837466")
+    );
     execute(&host, &like).await;
     let disabled = Route::new("comments", json!({"oidStr":"120002","replyType":17}));
     assert!(
@@ -656,7 +659,9 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
         &article,
         &auth,
     );
-    assert!(matches!(pic_action, Action::Go(r) if r.name == "image" && !s(&r.params["url"]).is_empty()));
+    assert!(
+        matches!(pic_action, Action::Go(r) if r.name == "image" && !s(&r.params["url"]).is_empty())
+    );
     let has_pgc = items(&feed.extra["dynamics"]).iter().any(|d| {
         let id = d["id"]
             .as_str()
@@ -881,9 +886,11 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
     let mut allowed_deletes = Vec::new();
     for tag in items(&initial.extra["groups"]) {
         let tag_id = tag["tagId"].as_i64().unwrap();
-        if let Action::Run("relation.deleteTag", v) =
-            resolve_groups_action(&GroupsActionOp::DeleteGroup { tag_id }, &root_route, &initial)
-        {
+        if let Action::Run("relation.deleteTag", v) = resolve_groups_action(
+            &GroupsActionOp::DeleteGroup { tag_id },
+            &root_route,
+            &initial,
+        ) {
             allowed_deletes.push(v["tagId"].clone());
         }
     }
@@ -909,7 +916,9 @@ async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
         &assign,
         &selected,
     );
-    assert!(matches!(&save, Action::Run("relation.setUserTags", p) if p["tagIds"] == json!([-10]) && p["fid"] == 10001));
+    assert!(
+        matches!(&save, Action::Run("relation.setUserTags", p) if p["tagIds"] == json!([-10]) && p["fid"] == 10001)
+    );
     execute(&host, &save).await;
     let updated = load(&host, &assign).await.unwrap();
     assert_eq!(updated.extra["tagIds"], json!([-10]));

@@ -122,6 +122,15 @@ fn reply_ids(data: &Value) -> Vec<String> {
 use lim_ui_core::UiEngine;
 use std::collections::HashMap;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TsAutoReply {
+    pub seq: u64,
+    pub root_rpid: u64,
+    pub parent_rpid: u64,
+    pub name: String,
+    pub quote: String,
+}
+
 #[derive(Default)]
 pub(crate) struct FocusedComment {
     pub projection: crate::model::ProjectionId,
@@ -222,6 +231,8 @@ pub(crate) struct Discussion {
     pub sending: bool,
     pub ts_post_status: &'static str,
     pub ts_post_seq: u64,
+    pub ts_auto_reply: Option<TsAutoReply>,
+    pub ts_auto_reply_seq: u64,
     pub supplement: u64,
     pub receipt: Option<Value>,
     pub waiting_ime: Option<Instant>,
@@ -256,6 +267,8 @@ impl Discussion {
             sending: false,
             ts_post_status: "idle",
             ts_post_seq: 0,
+            ts_auto_reply: None,
+            ts_auto_reply_seq: 0,
             supplement: 0,
             receipt: None,
             waiting_ime: None,
@@ -332,6 +345,7 @@ impl Discussion {
             emotes_error: self.emotes.error,
             post_status: self.ts_post_status,
             post_seq: self.ts_post_seq,
+            auto_reply: self.ts_auto_reply.as_ref(),
         }
     }
 
@@ -688,7 +702,22 @@ impl App {
             });
         }
         if let Some(target) = composer {
-            self.begin_comment(target)
+            if matches!(self.screen.route.name, "dynamic" | "article" | "comments") {
+                self.discussion.ts_auto_reply_seq =
+                    self.discussion.ts_auto_reply_seq.wrapping_add(1).max(1);
+                let root_rpid = target["payload"]["root"].as_u64().unwrap_or(0);
+                let parent_rpid = target["payload"]["parent"].as_u64().unwrap_or(root_rpid);
+                self.discussion.ts_auto_reply = Some(TsAutoReply {
+                    seq: self.discussion.ts_auto_reply_seq,
+                    root_rpid,
+                    parent_rpid,
+                    name: s(&target["name"]).to_owned(),
+                    quote: s(&target["quote"]).to_owned(),
+                });
+                self.invalidate();
+            } else {
+                self.begin_comment(target)
+            }
         } else {
             self.invalidate()
         }
@@ -890,8 +919,7 @@ impl App {
         }
         e.error = e.packages.is_empty();
         if (self.discussion.composer.is_some() && self.discussion.grid)
-            || self.scene.script.ts_overlay_kind()
-                == Some(crate::script::TsOverlayKind::Composer)
+            || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Composer)
             || matches!(self.screen.route.name, "comments" | "dynamic" | "article")
         {
             self.invalidate()
@@ -1303,13 +1331,10 @@ impl App {
         self.invalidate()
     }
 
-    pub(super) fn ts_open_thread(
-        &mut self,
-        root_rpid: u64,
-        highlight_rpid: Option<u64>,
-    ) {
+    pub(super) fn ts_open_thread(&mut self, root_rpid: u64, highlight_rpid: Option<u64>) {
         let Some(root_item) = crate::projections::discussion::find_comment_by_rpid(
             &self.screen.page,
+            self.discussion.focused.as_ref(),
             self.discussion.thread.as_ref().map(Replies::root),
             self.discussion
                 .thread
@@ -1317,14 +1342,7 @@ impl App {
                 .map_or(&[][..], |t| rows(&t.page)),
             root_rpid,
         )
-        .cloned()
-        .or_else(|| {
-            self.discussion
-                .focused
-                .as_ref()
-                .and_then(|f| f.root.clone())
-                .filter(|r| r["rpid"].as_u64() == Some(root_rpid))
-        }) else {
+        .cloned() else {
             return;
         };
         let mut target = if self.screen.page.extra["comments"]["oidStr"]
@@ -1400,6 +1418,18 @@ impl App {
         self.load_emotes();
     }
 
+    pub(super) fn ts_set_comment_sort(&mut self, order: &'static str) {
+        let current = s(&self.screen.route.params["commentSort"]);
+        let effective = if current.is_empty() { "hot" } else { current };
+        if effective == order {
+            return;
+        }
+        self.patch_route(json!({ "commentSort": order }));
+        self.page_intent(router::PageIntent::ClearCursor);
+        self.refresh_comments();
+        self.invalidate();
+    }
+
     pub(super) fn ts_post_comment(
         &mut self,
         mut target: Value,
@@ -1420,32 +1450,9 @@ impl App {
         if let Some(parent) = parent_rpid.filter(|&v| v > 0) {
             target["parent"] = json!(parent);
         }
-        let final_message = if let (Some(root), Some(parent)) = (root_rpid, parent_rpid)
-            && root > 0
-            && parent > 0
-            && root != parent
-        {
-            let parent_name = crate::projections::discussion::find_comment_by_rpid(
-                &self.screen.page,
-                self.discussion.thread.as_ref().map(Replies::root),
-                self.discussion
-                    .thread
-                    .as_ref()
-                    .map_or(&[][..], |t| rows(&t.page)),
-                parent,
-            )
-            .map(|item| s(&item["memberName"]).to_owned())
-            .filter(|n| !n.is_empty());
-            match parent_name {
-                Some(name) if !trimmed.starts_with(&format!("回复 @{name}")) => {
-                    format!("回复 @{name}：{trimmed}")
-                }
-                _ => trimmed.to_owned(),
-            }
-        } else {
-            trimmed.to_owned()
-        };
-        target["message"] = json!(final_message);
+        // TS `CommentComposer` already formats reply prefixes; do not prepend
+        // Chinese reply prefixes in Rust.
+        target["message"] = json!(trimmed);
         self.discussion.sending = true;
         self.discussion.failed = false;
         self.discussion.ts_post_status = "sending";

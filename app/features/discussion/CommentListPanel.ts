@@ -29,13 +29,14 @@ import {
   Text,
   VirtualList,
   type TabItem,
+  type VirtualListController,
 } from '../../components';
 import type {
   CommentItemProjection,
   CommentSort,
   DiscussionProjection,
 } from '../../contracts/discussion';
-import type { DiscussionStore } from '../../stores/discussion';
+import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { TsOverlayStore } from '../../stores/overlay';
 import {
   HIT_TARGET_MIN,
@@ -62,8 +63,11 @@ export interface CommentListPanelProps {
   readonly primary?: boolean | undefined;
   readonly height?: Accessor<number> | undefined;
   readonly showComposerBar?: boolean | undefined;
+  readonly pageHeader?: ((scope: Scope) => LimChild) | undefined;
+  readonly onListController?: ((ctrl: VirtualListController) => void) | undefined;
 }
 
+const EMPTY_COMMENTS: readonly CommentItemProjection[] = Object.freeze([]);
 const HEADER_HEIGHT = 56;
 const COMPOSER_BAR_HEIGHT = 60;
 const SORT_ITEMS: readonly TabItem<CommentSort>[] = Object.freeze([
@@ -156,10 +160,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
   const focused = computed(() => data()?.focused ?? null);
   const showComposer = computed(() => props.showComposerBar !== false && !closed());
 
-  const mainDraftKey = computed(() => {
-    const key = data()?.targetKey ?? '';
-    return key.length > 0 ? key : 'discussion:main';
-  });
+  const mainDraftKey = computed(() => canonicalCommentDraftKey(data()?.targetKey ?? ''));
 
   const horizontalPad = computed(() => (props.narrow() ? SPACING.lg : SPACING.xxl));
   const innerWidth = computed(() => Math.max(180, props.width() - horizontalPad() * 2));
@@ -208,7 +209,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
       overlay: props.overlay,
       store: props.store,
       target: {
-        targetKey: `${base}:reply:${item.rpid}`,
+        targetKey: canonicalCommentDraftKey(base, item.rpid, item.rpid),
         rootRpid: item.rpid,
         parentRpid: item.rpid,
         replyToName: item.memberName,
@@ -582,137 +583,211 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
             ? f.height
             : 560;
       const footH = showComposer() ? COMPOSER_BAR_HEIGHT : 0;
-      return Math.max(120, base - HEADER_HEIGHT - footH);
+      const headerH = props.pageHeader !== undefined ? 0 : HEADER_HEIGHT;
+      return Math.max(120, base - headerH - footH);
     });
 
-    return Show({
-      when: closed,
-      fallback: (_openScope) =>
-        Show({
-          when: () =>
-            loading() &&
-            regularItems().length === 0 &&
-            pinnedComment() === null &&
-            focused() === null,
-          fallback: (_readyScope) =>
-            Show({
-              when: () => {
-                const err = data()?.commentsError ?? '';
-                return err.length > 0 && regularItems().length === 0 && pinnedComment() === null;
-              },
-              fallback: (listScope) =>
-                embedded
-                  ? Column(
-                      listScope,
-                      {
-                        width: '100%',
-                        padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-                        visual: fixed({ hit: HitMode.PassThroughSelf }),
-                      },
-                      renderListHeaderContent(listScope),
-                      For({
-                        each: regularItems,
-                        key: (item) => item.rpid,
-                        children: (rowScope, itemAcc) => renderRow(rowScope, itemAcc),
-                      }),
-                      renderListFooterContent(listScope),
-                    )
-                  : VirtualList(listScope, {
-                      primary: props.primary ?? true,
-                      items: regularItems,
-                      keyOf: (item) => item.rpid,
-                      itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth)),
-                      viewportHeight: standaloneHeight,
-                      padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-                      onEndReached: () => props.store.loadMore(),
-                      header: renderListHeaderContent,
-                      footer: renderListFooterContent,
-                      renderItem: (rowScope, itemAcc) => renderRow(rowScope, itemAcc),
-                    }),
-              children: (errScope) =>
-                EmptyState(errScope, {
-                  icon: fixed('alert-circle'),
-                  title: fixed('评论加载失败'),
-                  description: () => data()?.commentsError ?? '请稍后重试',
-                  actionLabel: fixed('重试'),
-                  onAction: () => props.store.retryComments(),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
+    const isInitialLoading = computed(
+      () =>
+        loading() && regularItems().length === 0 && pinnedComment() === null && focused() === null,
+    );
+    const hasInitialError = computed(() => {
+      const err = data()?.commentsError ?? '';
+      return err.length > 0 && regularItems().length === 0 && pinnedComment() === null;
+    });
+    const virtualItems = computed<readonly CommentItemProjection[]>(() =>
+      closed() || isInitialLoading() || hasInitialError() ? EMPTY_COMMENTS : regularItems(),
+    );
+
+    const renderStateBlock = (_stateScope: Scope): LimChild =>
+      Show({
+        when: closed,
+        fallback: () =>
+          Show({
+            when: isInitialLoading,
+            fallback: () =>
+              Show({
+                when: hasInitialError,
+                children: (errScope) =>
+                  EmptyState(errScope, {
+                    icon: fixed('alert-circle'),
+                    title: fixed('评论加载失败'),
+                    description: () => data()?.commentsError ?? '请稍后重试',
+                    actionLabel: fixed('重试'),
+                    onAction: () => props.store.retryComments(),
+                    palette: props.palette,
+                    reduced: props.reduced,
+                    interactions: props.interactions,
+                  }),
+              }),
+            children: (skScope) => CommentSkeletonList(skScope, props.palette, 4),
+          }),
+        children: (closedScope) =>
+          Column(
+            closedScope,
+            {
+              width: '100%',
+              padding: { top: SPACING.xl, bottom: SPACING.xl },
+            },
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Column,
+                  alignItems: t.AlignItems.Center,
+                  justifyContent: t.JustifyContent.Center,
+                  gap: { height: t.LengthPercentage.length(SPACING.sm) },
+                  padding: {
+                    top: t.LengthPercentage.length(SPACING.xxl),
+                    bottom: t.LengthPercentage.length(SPACING.xxl),
+                    left: t.LengthPercentage.length(SPACING.lg),
+                    right: t.LengthPercentage.length(SPACING.lg),
+                  },
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
                 }),
-            }),
-          children: (skScope) =>
+                visual: () => {
+                  const p = props.palette();
+                  return {
+                    shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
+                    hit: HitMode.IgnoreSubtree,
+                    underlay: [
+                      { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
+                      {
+                        op: 'shape',
+                        geometry: { kind: 'SelfRRect', radius: RADIUS.thumb, inset: 0.5 },
+                        paint: {
+                          style: 'Stroke',
+                          strokeWidth: 1,
+                          color: color4f(p.line),
+                          antiAlias: true,
+                        },
+                      },
+                    ],
+                  };
+                },
+              },
+              Icon(closedScope, {
+                name: fixed('comment-off'),
+                size: fixed(22),
+                color: () => color4f(props.palette().tertiary),
+              }),
+              Text(closedScope, {
+                text: () => data()?.commentsError || '评论区已关闭',
+                fontSize: fixed(TYPOGRAPHY.label),
+                color: () => color4f(props.palette().muted),
+                align: fixed('center'),
+              }),
+            ),
+          ),
+      });
+
+    if (embedded) {
+      return Column(
+        _bodyScope,
+        {
+          width: '100%',
+          padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
+          visual: fixed({ hit: HitMode.PassThroughSelf }),
+        },
+        renderStateBlock(_bodyScope),
+        Show({
+          when: () => !closed() && !isInitialLoading() && !hasInitialError(),
+          children: (listScope) =>
             Column(
-              skScope,
+              listScope,
+              { width: '100%', visual: fixed({ hit: HitMode.PassThroughSelf }) },
+              renderListHeaderContent(listScope),
+              For({
+                each: regularItems,
+                key: (item) => item.rpid,
+                children: (rowScope, itemAcc) => renderRow(rowScope, itemAcc),
+              }),
+              renderListFooterContent(listScope),
+            ),
+        }),
+      );
+    }
+
+    const savedScrollY = untrack(props.store.mainListScrollY);
+    const hasPageHeader = props.pageHeader !== undefined;
+    return VirtualList(_bodyScope, {
+      primary: props.primary ?? true,
+      items: virtualItems,
+      keyOf: (item) => item.rpid,
+      itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth)),
+      viewportHeight: standaloneHeight,
+      overscan: 5,
+      ...(savedScrollY > 0 ? { initialOffset: savedScrollY } : {}),
+      ...(hasPageHeader
+        ? {}
+        : { padding: () => ({ left: horizontalPad(), right: horizontalPad() }) }),
+      onController: props.onListController,
+      onScrollOffsetChange: (y) => {
+        props.store.setMainListScrollY(y);
+      },
+      onEndReached: () => props.store.loadMore(),
+      header: (hdrScope) =>
+        hasPageHeader
+          ? Column(
+              hdrScope,
+              { width: '100%', visual: fixed({ hit: HitMode.PassThroughSelf }) },
+              props.pageHeader!(hdrScope),
+              renderHeaderBar(hdrScope),
+              Column(
+                hdrScope,
+                {
+                  width: '100%',
+                  padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                renderStateBlock(hdrScope),
+                Show({
+                  when: () => !closed() && !isInitialLoading() && !hasInitialError(),
+                  children: renderListHeaderContent,
+                }),
+              ),
+            )
+          : Column(
+              hdrScope,
+              { width: '100%', visual: fixed({ hit: HitMode.PassThroughSelf }) },
+              renderStateBlock(hdrScope),
+              Show({
+                when: () => !closed() && !isInitialLoading() && !hasInitialError(),
+                children: renderListHeaderContent,
+              }),
+            ),
+      footer: (_ftrScope) =>
+        Show({
+          when: () => !closed() && !isInitialLoading() && !hasInitialError(),
+          children: (innerScope) =>
+            hasPageHeader
+              ? Column(
+                  innerScope,
+                  {
+                    width: '100%',
+                    padding: () => ({
+                      left: horizontalPad(),
+                      right: horizontalPad(),
+                      bottom: SPACING.lg,
+                    }),
+                    visual: fixed({ hit: HitMode.PassThroughSelf }),
+                  },
+                  renderListFooterContent(innerScope),
+                )
+              : renderListFooterContent(innerScope),
+        }),
+      renderItem: (rowScope, itemAcc) =>
+        hasPageHeader
+          ? Column(
+              rowScope,
               {
                 width: '100%',
                 padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
+                visual: fixed({ hit: HitMode.PassThroughSelf }),
               },
-              CommentSkeletonList(skScope, props.palette, 4),
-            ),
-        }),
-      children: (closedScope) =>
-        Column(
-          closedScope,
-          {
-            width: '100%',
-            padding: () => ({
-              top: SPACING.xl,
-              bottom: SPACING.xl,
-              left: horizontalPad(),
-              right: horizontalPad(),
-            }),
-          },
-          LimNode(
-            {
-              style: fixed<TaffyStyle>({
-                display: t.Display.Flex,
-                flexDirection: t.FlexDirection.Column,
-                alignItems: t.AlignItems.Center,
-                justifyContent: t.JustifyContent.Center,
-                gap: { height: t.LengthPercentage.length(SPACING.sm) },
-                padding: {
-                  top: t.LengthPercentage.length(SPACING.xxl),
-                  bottom: t.LengthPercentage.length(SPACING.xxl),
-                  left: t.LengthPercentage.length(SPACING.lg),
-                  right: t.LengthPercentage.length(SPACING.lg),
-                },
-                size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-              }),
-              visual: () => {
-                const p = props.palette();
-                return {
-                  shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
-                  hit: HitMode.IgnoreSubtree,
-                  underlay: [
-                    { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
-                    {
-                      op: 'shape',
-                      geometry: { kind: 'SelfRRect', radius: RADIUS.thumb, inset: 0.5 },
-                      paint: {
-                        style: 'Stroke',
-                        strokeWidth: 1,
-                        color: color4f(p.line),
-                        antiAlias: true,
-                      },
-                    },
-                  ],
-                };
-              },
-            },
-            Icon(closedScope, {
-              name: fixed('comment-off'),
-              size: fixed(22),
-              color: () => color4f(props.palette().tertiary),
-            }),
-            Text(closedScope, {
-              text: () => data()?.commentsError || '评论区已关闭',
-              fontSize: fixed(TYPOGRAPHY.label),
-              color: () => color4f(props.palette().muted),
-              align: fixed('center'),
-            }),
-          ),
-        ),
+              renderRow(rowScope, itemAcc),
+            )
+          : renderRow(rowScope, itemAcc),
     });
   };
 
@@ -857,6 +932,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
     scope,
     {
       width: '100%',
+      ...(props.pageHeader !== undefined ? { grow: 1, minHeight: 0 } : {}),
       visual: () => ({
         hit: HitMode.PassThroughSelf,
         underlay: [
@@ -864,7 +940,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
         ],
       }),
     },
-    renderHeaderBar(scope),
+    ...(props.pageHeader !== undefined ? [] : [renderHeaderBar(scope)]),
     renderBody(scope),
     renderComposerBar(scope),
   );

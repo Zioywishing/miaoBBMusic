@@ -553,29 +553,23 @@ describe('FollowingView & mountFollowingPage', () => {
     expect(getPrimaryScrollId()).not.toBeNull();
     expect(h.activeElastics.size).toBeGreaterThan(0);
 
-    // Clicking live creator in UP strip selects hostMid.
+    // Clicking live creator in UP strip navigates to creator space (openAuthor per UI spec).
     const liveCreatorNodes = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label?.includes('直播主播') === true,
     );
     expect(liveCreatorNodes.length).toBe(1);
     intents.length = 0;
     h.clickNode(liveCreatorNodes[0]!);
-    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectCreator', hostMid: '10001' }]);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
 
-    // Syncing active hostMid='10001' and clicking the same creator toggles back to ''.
-    const filteredAddr: FollowingPageAddress = {
-      ...addressSig(),
-      snapshot: {
-        ...addressSig().snapshot!,
-        followingData: makeProjection({ hostMid: '10001' }),
-      },
-    };
-    addressSig(filteredAddr);
-    mountedPage!.sync(filteredAddr);
-    flushAll();
+    // Clicking "全部关注" opens standalone relations page (openRelations per UI spec).
+    const allCreatorNodes = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
+    );
+    expect(allCreatorNodes.length).toBe(1);
     intents.length = 0;
-    h.clickNode(liveCreatorNodes[0]!);
-    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectCreator', hostMid: '' }]);
+    h.clickNode(allCreatorNodes[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'openRelations' }]);
 
     // Clicking tab '综合动态' emits selectFeedType('all').
     const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '综合动态');
@@ -712,5 +706,77 @@ describe('FollowingView & mountFollowingPage', () => {
     intents.length = 0;
     h.clickNode(loginButtons[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'goLogin' }]);
+  });
+
+  test('w4fix_b06: clicking 全部 opens standalone relations and clicking UP avatar opens space', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+    };
+    const overlay = createTsOverlayStore(emit);
+    const store = createFollowingStore({ emitIntent: emit, overlay, queueVisible: () => false });
+    const addressSig = signal<FollowingPageAddress>({
+      route: 'following',
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 48,
+      bottom: 0,
+      mini: 0,
+      params: { feedType: 'video' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      failed: false,
+      generation: '1',
+      snapshot: {
+        empty: false,
+        hasGrid: true,
+        next: true,
+        pending: false,
+        authenticated: true,
+        userId: '42',
+        frame: makeFrame(1280, 800),
+        followingData: makeProjection(),
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountFollowingPage(scope, {
+          address: addressSig,
+          dark: () => false,
+          reduced: () => true,
+          interactions: h.interactions,
+          stores: { following: store, overlay },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Clicking "全部" must open standalone followings/followers page (NOT selectCreator).
+    const allBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
+    );
+    expect(allBtn.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(allBtn[0]!);
+    expect(intents).toEqual([
+      { kind: 'followingAction', op: 'openRelations' } as unknown as UiIntent,
+    ]);
+
+    // Clicking a live UP avatar must navigate to creator space (openAuthor, NOT selectCreator).
+    const liveCreatorBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').includes('直播主播'),
+    );
+    expect(liveCreatorBtn.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(liveCreatorBtn[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
   });
 });

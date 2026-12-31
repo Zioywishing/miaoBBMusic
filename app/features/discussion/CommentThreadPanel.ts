@@ -26,7 +26,7 @@ import {
   VirtualList,
 } from '../../components';
 import type { CommentItemProjection } from '../../contracts/discussion';
-import type { DiscussionStore } from '../../stores/discussion';
+import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { TsOverlayStore } from '../../stores/overlay';
 import {
   HIT_TARGET_MIN,
@@ -76,14 +76,11 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
     return cur.items.filter((item) => item.rpid !== cur.rootRpid);
   });
 
-  const baseTargetKey = computed(() => {
-    const key = data()?.targetKey ?? '';
-    return key.length > 0 ? key : 'discussion';
-  });
+  const baseTargetKey = computed(() => canonicalCommentDraftKey(data()?.targetKey ?? ''));
 
   const threadDraftKey = computed(() => {
     const rootRpid = thread()?.rootRpid ?? '';
-    return `${baseTargetKey()}:thread:${rootRpid}`;
+    return canonicalCommentDraftKey(baseTargetKey(), rootRpid, rootRpid);
   });
 
   const openThreadComposer = (
@@ -105,10 +102,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
         : curThread.root !== null
           ? quoteForComment(curThread.root)
           : undefined;
-    const key =
-      parentItem !== null
-        ? `${untrack(baseTargetKey)}:thread:${rootRpid}:${parentRpid}`
-        : untrack(threadDraftKey);
+    const key = canonicalCommentDraftKey(untrack(baseTargetKey), rootRpid, parentRpid);
 
     openCommentComposer({
       overlay: props.overlay,
@@ -204,6 +198,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
       keyOf: (item) => item.rpid,
       itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth), true),
       viewportHeight: listViewportHeight,
+      overscan: 5,
       padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
       onEndReached: () => props.store.loadThreadMore(),
       header: (_hdrScope) =>

@@ -302,13 +302,16 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
     const nextRows = rows?.length ? rows : empty;
     list(nextRows);
 
-    // Sync active sheet store projection so button handlers (like openMoreMenu) read fresh state.
+    // Sync isolated sheet slice so drawer state never overwrites the backing Space page's projection/scroll.
     if (props.stores !== undefined) {
       const activeRow =
         nextRows.find((r) => r.phase === 'current' || r.phase === 'enter') ?? nextRows[0];
       if (activeRow?.widget === 'relations' && activeRow.spaceData) {
-        props.stores.space.sync(activeRow.spaceData);
-      } else if (activeRow?.widget === 'lightbox' && activeRow.imageViewerData) {
+        props.stores.space.syncRelationsSheet(activeRow.spaceData);
+      } else {
+        props.stores.space.syncRelationsSheet(null);
+      }
+      if (activeRow?.widget === 'lightbox' && activeRow.imageViewerData) {
         props.stores.imageViewer.sync(activeRow.imageViewerData);
       }
     }

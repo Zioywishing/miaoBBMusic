@@ -113,8 +113,13 @@ impl Animation {
             scene.script.page_transition_slots(),
             scene.script.sheet_slots(),
         ) {
-            self.playback
-                .apply_slots(engine, &self.motion, &page_slots, &sheet_slots, elapsed_ms)?;
+            self.playback.apply_slots(
+                engine,
+                &self.motion,
+                &page_slots,
+                &sheet_slots,
+                elapsed_ms,
+            )?;
         }
         Ok(())
     }
@@ -989,8 +994,7 @@ impl App {
             || {
                 ts_scrollable
                     || (matches!(route.name, "home" | "following")
-                        && (!current.page.cards().is_empty()
-                            || !current.page.activity.is_empty()))
+                        && (!current.page.cards().is_empty() || !current.page.activity.is_empty()))
             },
             |lane| lane.state.max_offset()[1] > 0.,
         );
@@ -1124,7 +1128,8 @@ impl App {
                     &mut store,
                 );
             } else if widget == Some("lightbox") {
-                let mount_info = crate::projections::image_viewer::viewer_mount_info(&projected_route);
+                let mount_info =
+                    crate::projections::image_viewer::viewer_mount_info(&projected_route);
                 let orig_failed = mount_info
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
@@ -1652,7 +1657,11 @@ impl App {
                     &mut store,
                 )
             });
-            ui.scene.script.media_images().borrow_mut().end_lease_scope();
+            ui.scene
+                .script
+                .media_images()
+                .borrow_mut()
+                .end_lease_scope();
             let tile_menu_facts = self
                 .tile_menu_facts
                 .as_ref()
@@ -1862,7 +1871,11 @@ impl App {
                     queue,
                     &plan,
                     bottom + mini_h + reserve + sb,
-                    if drawer && backing.is_some() { None } else { error },
+                    if drawer && backing.is_some() {
+                        None
+                    } else {
+                        error
+                    },
                 )
             };
             ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
@@ -1883,24 +1896,20 @@ impl App {
                 );
                 if let Some(leaving) = &self.leaving_search_overlay {
                     let lr = leaving.rect;
-                    let trailing = Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
-                    let (shift, alpha) = (ui.scene.search_chrome_shift, ui.scene.search_chrome_alpha);
-                    crate::controls::layer(
-                        &mut ui,
-                        Some(shift),
-                        None,
-                        false,
-                        |ui| {
-                            crate::components::glass_icon_button(
-                                ui,
-                                trailing,
-                                "close",
-                                !ui.p.dark,
-                                Some(alpha),
-                                Action::None,
-                            );
-                        },
-                    );
+                    let trailing =
+                        Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
+                    let (shift, alpha) =
+                        (ui.scene.search_chrome_shift, ui.scene.search_chrome_alpha);
+                    crate::controls::layer(&mut ui, Some(shift), None, false, |ui| {
+                        crate::components::glass_icon_button(
+                            ui,
+                            trailing,
+                            "close",
+                            !ui.p.dark,
+                            Some(alpha),
+                            Action::None,
+                        );
+                    });
                 }
             }
             if route.name == "search" {
@@ -2055,10 +2064,12 @@ impl App {
                             })
                         } else {
                             let to_anchor = to.expect("checked non-fallback");
-                            let from_player = self.previous.as_ref().map_or(
-                                reverse && route.name == "player",
-                                |(prev, _)| prev.name == "player",
-                            );
+                            let from_player = self
+                                .previous
+                                .as_ref()
+                                .map_or(reverse && route.name == "player", |(prev, _)| {
+                                    prev.name == "player"
+                                });
                             let to_player = !reverse && route.name == "player";
                             cover_params = Some((
                                 reverse,
@@ -2400,6 +2411,7 @@ impl App {
             }
             self.rebuild = false;
             self.scan = true;
+            self.scene.script.refresh_shell_motion_state(engine);
         }
         self.retained = Some((p, top));
         self.sync_slots(engine, p, top)

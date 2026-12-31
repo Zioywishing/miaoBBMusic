@@ -17,7 +17,7 @@ mod gpu_warmup;
 #[cfg(all(feature = "fixtures", not(target_os = "android")))]
 #[path = "test_driver.rs"]
 pub mod test_driver;
-pub(crate) use discussion::{Discussion, FocusedComment};
+pub(crate) use discussion::{Discussion, FocusedComment, TsAutoReply};
 pub(crate) use following::Following;
 #[cfg(test)]
 pub(crate) use navigation::detail_later_button;
@@ -436,9 +436,9 @@ impl HostApp for MiaoBiliHostApp {
                 EventResult::REDRAW
             }
             HostEvent::A11yAction(request) => app.handle_a11y_action(engine, request),
-            HostEvent::TextMenu(_)
-            | HostEvent::PredictiveBack(_)
-            | HostEvent::CloseRequested => EventResult::IGNORED,
+            HostEvent::TextMenu(_) | HostEvent::PredictiveBack(_) | HostEvent::CloseRequested => {
+                EventResult::IGNORED
+            }
         };
         app.sync_host_outputs(engine);
         Ok(result)
@@ -1561,12 +1561,7 @@ impl App {
             && self.extras.is_none()
             && !self.scene.script.animating()
             && !self.ts_scroll_animating
-            && !self
-                .scene
-                .script
-                .motion_store()
-                .borrow()
-                .wants_next_frame()
+            && !self.scene.script.motion_store().borrow().wants_next_frame()
             && !self.scene.script.media_images().borrow().animating()
             && !self.scene.script.gallery_surface().borrow().animating()
             && self.media.transition.is_none()
@@ -1650,12 +1645,7 @@ impl App {
             || self.overlays.active()
             || self.scene.script.animating()
             || self.ts_scroll_animating
-            || self
-                .scene
-                .script
-                .motion_store()
-                .borrow()
-                .wants_next_frame()
+            || self.scene.script.motion_store().borrow().wants_next_frame()
             || self.scene.script.media_images().borrow().animating()
             || self.scene.script.gallery_surface().borrow().animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
@@ -2018,8 +2008,7 @@ impl App {
         {
             return;
         }
-        let lane_id = if self.screen.route.name == "space"
-            && router::is_drawer(&self.screen.route)
+        let lane_id = if self.screen.route.name == "space" && router::is_drawer(&self.screen.route)
         {
             "space.relations"
         } else {

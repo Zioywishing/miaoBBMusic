@@ -128,6 +128,7 @@ export interface FollowingStore {
   readonly contentTransitionKey: Accessor<string>;
   sync(next: FollowingProjection | null | undefined, loadFailure?: LoadFailure | null): void;
   selectCreator(hostMid: string): void;
+  openRelations(): void;
   selectFeedType(feedType: FollowingFeedType): void;
   openVideo(index: number): void;
   openAuthor(mid: string): void;
@@ -230,6 +231,10 @@ export function createFollowingStore(deps: FollowingStoreDeps): FollowingStore {
     deps.emitIntent({ kind: 'followingAction', op: 'selectCreator', hostMid: trimmed });
   }
 
+  function openRelations(): void {
+    deps.emitIntent({ kind: 'followingAction', op: 'openRelations' });
+  }
+
   function selectFeedType(nextType: FollowingFeedType): void {
     if (untrack(dataSig) !== null && nextType === untrack(feedType)) {
       return;
@@ -250,7 +255,7 @@ export function createFollowingStore(deps: FollowingStoreDeps): FollowingStore {
 
   function openCardMenu(card: FeedCardProjection, anchor?: AnchorBoxTuple): void {
     const videoId = card.mediaKey.trim();
-    if (!card.canOpenMenu || videoId.length === 0) return;
+    if (videoId.length === 0 || card.canOpenMenu === false) return;
     setFeedMenuAuthenticated(untrack(authenticated));
     openFeedCardMenu({
       overlay: deps.overlay,
@@ -475,6 +480,7 @@ export function createFollowingStore(deps: FollowingStoreDeps): FollowingStore {
     contentTransitionKey,
     sync,
     selectCreator,
+    openRelations,
     selectFeedType,
     openVideo,
     openAuthor,

@@ -54,6 +54,7 @@ export interface ModalSheetProps {
   readonly presentationKey?: Accessor<string | number> | undefined;
   readonly sheetWidth?: Accessor<number> | undefined;
   readonly sheetHeight?: Accessor<number> | undefined;
+  readonly bottomInset?: Accessor<number> | undefined;
   readonly viewportWidth: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
@@ -85,6 +86,7 @@ interface FrozenSheetGeometry {
   readonly viewportHeight: number;
   readonly sheetWidth: number;
   readonly sheetHeight: number;
+  readonly bottomInset: number;
   readonly showScrim: boolean;
   readonly embedded: boolean;
 }
@@ -130,8 +132,9 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
     const embedded = props.embedded?.() ?? false;
     const rawSheetW = props.sheetWidth?.() ?? Math.min(viewportWidth * 0.9, 416);
     const rawSheetH = props.sheetHeight?.() ?? viewportHeight * 0.82;
+    const bottomInset = Math.max(0, Math.min(viewportHeight, props.bottomInset?.() ?? 0));
     const sheetWidth = Math.max(0, Math.min(viewportWidth, rawSheetW));
-    const sheetHeight = Math.max(0, Math.min(viewportHeight, rawSheetH));
+    const sheetHeight = Math.max(0, Math.min(Math.max(0, viewportHeight - bottomInset), rawSheetH));
     const showScrim = props.showScrim !== undefined ? props.showScrim() : !embedded;
     return {
       variant,
@@ -139,6 +142,7 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
       viewportHeight,
       sheetWidth,
       sheetHeight,
+      bottomInset,
       showScrim,
       embedded,
     };
@@ -404,7 +408,7 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
       const clipFrameStyle = (): TaffyStyle => {
         const g = frozenGeom();
         if (g.variant === 'bottom-sheet') {
-          const top = Math.max(0, g.viewportHeight - g.sheetHeight);
+          const top = Math.max(0, g.viewportHeight - g.bottomInset - g.sheetHeight);
           return {
             position: t.Position.Absolute,
             inset: {

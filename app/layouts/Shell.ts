@@ -636,6 +636,8 @@ export function createShell(initial: ShellState, _touch: boolean) {
     width: computed(() => state().w),
     height: computed(() => state().h),
     coarse: computed(() => state().coarse === true),
+    imeHeight: computed(() => Math.max(0, Number(state().settings?.imeHeight) || 0)),
+    lastImeHeight: computed(() => Math.max(0, Number(state().settings?.lastImeHeight) || 0)),
     top: computed(() => state().top),
     bottom: computed(() => state().bottom + state().mini),
     toast: computed(() => state().toast?.trim() || false),

@@ -182,14 +182,14 @@ export function WatchLaterQueueToolbar(
                       iconSize: fixed(14),
                       fontSize: () => (props.isSmall() ? TYPOGRAPHY.micro : TYPOGRAPHY.caption),
                       fontWeight: fixed(600),
-                      minHitHeight: 36,
+                      minHitHeight: HIT_TARGET_MIN,
+                      visualHeight: props.toolbarButtonHeight,
                       disabled: () => !props.store.canPlayQueue(),
                       palette: props.palette,
                       interactions: props.interactions,
                       reduced: props.reduced,
                       pressInScroll: true,
                       style: () => ({
-                        size: { height: t.Dimension.length(props.toolbarButtonHeight()) },
                         padding: {
                           left: t.LengthPercentage.length(props.isSmall() ? 10 : 15),
                           right: t.LengthPercentage.length(props.isSmall() ? 10 : 15),
@@ -207,14 +207,14 @@ export function WatchLaterQueueToolbar(
                       fontSize: () => (props.isSmall() ? TYPOGRAPHY.micro : TYPOGRAPHY.caption),
                       fontWeight: fixed(500),
                       color: () => props.palette().secondary,
-                      minHitHeight: 36,
+                      minHitHeight: HIT_TARGET_MIN,
+                      visualHeight: props.toolbarButtonHeight,
                       disabled: () => !props.store.canPlayQueue(),
                       palette: props.palette,
                       interactions: props.interactions,
                       reduced: props.reduced,
                       pressInScroll: true,
                       style: () => ({
-                        size: { height: t.Dimension.length(props.toolbarButtonHeight()) },
                         padding: {
                           left: t.LengthPercentage.length(props.isSmall() ? 8 : 12),
                           right: t.LengthPercentage.length(props.isSmall() ? 8 : 12),

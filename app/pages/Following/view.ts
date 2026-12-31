@@ -516,6 +516,13 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
   let listCtrl: VirtualListController | null = null;
   let lastResetToken = untrack(props.store.scrollResetToken);
 
+  watch(scope, props.store.feedType, (nextType) => {
+    const targetOffset = untrack(props.store.initialScrollY);
+    if (nextType !== 'video') {
+      listCtrl?.scrollToOffset(targetOffset, false);
+    }
+  });
+
   watch(scope, props.store.scrollResetToken, (nextToken) => {
     if (nextToken <= lastResetToken) {
       lastResetToken = nextToken;
@@ -735,11 +742,11 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
                   onAuthorClick: () => props.store.openAuthor(untrack(card).authorId),
                 }
               : {}),
-            ...(cardData.canOpenMenu
+            ...(cardData.mediaKey.trim().length > 0 && cardData.canOpenMenu !== false
               ? {
                   onContextMenu: (anchor: VideoCardAnchorRect) => {
                     const cur = untrack(card);
-                    if (!cur.canOpenMenu) return;
+                    if (cur.mediaKey.trim().length === 0 || cur.canOpenMenu === false) return;
                     props.store.openCardMenu(cur, [
                       anchor.x,
                       anchor.y,
@@ -1024,7 +1031,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
             palette,
             reduced: props.reduced,
             interactions: props.interactions,
-            onSelectCreator: (mid) => props.store.selectCreator(mid),
+            onOpenRelations: () => props.store.openRelations(),
             onOpenAuthor: (mid) => props.store.openAuthor(mid),
             onScrollController: props.onUpStripController,
           }),

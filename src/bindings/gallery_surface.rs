@@ -5,9 +5,11 @@
 //! Security & lifecycle invariants:
 //! - Accepts only opaque `assetKey` strings resolved via `MediaImageStore`.
 //! - All `Slot` handles are owned by the caller's JS `Scope` and destroyed
-//!   strictly after `unbind` and `destroyPicture`.
-//! - Zero per-frame QuickJS re-entry: `Viewer` pose/alpha updates write directly
-//!   into bound `Slot`s on the Rust owner thread.
+//!   strictly after `removeNode` and `unbind`.
+//! - Zero per-frame QuickJS re-entry AND zero `PictureRecorder` re-recording:
+//!   each slide renders directly via native `DrawOp::Image` bound to
+//!   `Slot<Option<sk::Image>>`, `transform: Prop::Slot(Slot<sk::Matrix>)`, and
+//!   alpha-folded `layer.opacity: Prop::Slot(Slot<f32>)`.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +26,8 @@ use lim_rquickjs::{
     rquickjs::{self, Ctx, Exception, Function, Object, Value},
 };
 use lim_ui_core::{
-    Dependency, NodeId, Reactive, ResolveError, Slot, UiEngine,
+    BoundsPolicy, ClipScope, Dependency, DrawOp, HitMode, ImageSource, NodeId, NodeShape, Prop,
+    Reactive, SaveLayerSpec, Slot, UiEngine, VisualSpec,
     skia_safe::{self as sk, RRect, Rect},
 };
 
@@ -36,6 +39,7 @@ use crate::{
 };
 
 const MAX_GALLERY_SLIDES: usize = 256;
+const RELATIVE_OFFSETS: [isize; 3] = [-1, 0, 1];
 
 #[derive(Clone, Debug, Default)]
 struct SlideMeta {
@@ -43,7 +47,7 @@ struct SlideMeta {
     intrinsic: [f32; 2],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct RenderSlideConfig {
     stage: Rect,
     anchor: Option<Rect>,
@@ -53,8 +57,11 @@ struct RenderSlideConfig {
 
 struct SlideLoadState {
     asset_key: String,
+    node: NodeId,
     slot: Slot<Option<sk::Image>>,
     fade_slot: Slot<f32>,
+    transform_slot: Slot<sk::Matrix>,
+    last_matrix: sk::Matrix,
     fade: ImageFade,
     stage: ImageStage,
     loaded_tier: Option<ImageTier>,
@@ -62,11 +69,19 @@ struct SlideLoadState {
 }
 
 impl SlideLoadState {
-    fn new(slot: Slot<Option<sk::Image>>, fade_slot: Slot<f32>) -> Self {
+    fn new(
+        node: NodeId,
+        slot: Slot<Option<sk::Image>>,
+        fade_slot: Slot<f32>,
+        transform_slot: Slot<sk::Matrix>,
+    ) -> Self {
         Self {
             asset_key: String::new(),
+            node,
             slot,
             fade_slot,
+            transform_slot,
+            last_matrix: sk::Matrix::scale((0.0, 0.0)),
             fade: ImageFade::default(),
             stage: ImageStage::Empty,
             loaded_tier: None,
@@ -84,9 +99,12 @@ impl SlideLoadState {
 
 struct GalleryBinding {
     node: NodeId,
+    clip_node: NodeId,
     pose_slot: Slot<[f32; 4]>,
     alpha_slot: Slot<f32>,
     loaded_slot: Slot<f32>,
+    cfg_slot: Slot<f32>,
+    cfg_rev: f32,
     /// `[prev (rel -1), current (rel 0), next (rel +1)]`
     slots: [SlideLoadState; 3],
     slides: Vec<SlideMeta>,
@@ -97,11 +115,81 @@ struct GalleryBinding {
     last_loaded: Cell<bool>,
 }
 
+fn rect_to_unit_matrix(dst: Rect) -> sk::Matrix {
+    if dst.is_empty()
+        || !dst.left.is_finite()
+        || !dst.top.is_finite()
+        || !dst.right.is_finite()
+        || !dst.bottom.is_finite()
+    {
+        return sk::Matrix::scale((0.0, 0.0));
+    }
+    sk::Matrix::new_all(
+        dst.width(),
+        0.0,
+        dst.left,
+        0.0,
+        dst.height(),
+        dst.top,
+        0.0,
+        0.0,
+        1.0,
+    )
+}
+
+impl GalleryBinding {
+    fn sync_slide_transforms(
+        &mut self,
+        engine: &mut UiEngine,
+        pose: [f32; 4],
+        phase: f32,
+    ) -> Result<bool> {
+        let cfg = self.render_cfg.borrow().clone();
+        let mut dirty = false;
+        for (slot_idx, relative) in RELATIVE_OFFSETS.into_iter().enumerate() {
+            let slide = &mut self.slots[slot_idx];
+            if !engine.contains_node(slide.node) {
+                continue;
+            }
+            let matrix = if let Some(intrinsic) = cfg.slides[slot_idx]
+                && let Ok(img_opt) = engine.get_slot(slide.slot)
+                && let Some(img) = img_opt.as_ref()
+            {
+                let frame = Frame {
+                    stage: cfg.stage,
+                    intrinsic,
+                };
+                let (clip, dst, _) = frame.layout(Some(img), pose, phase, relative, cfg.anchor);
+                if clip.is_empty() || dst.is_empty() {
+                    sk::Matrix::scale((0.0, 0.0))
+                } else {
+                    rect_to_unit_matrix(dst)
+                }
+            } else {
+                sk::Matrix::scale((0.0, 0.0))
+            };
+            if slide.last_matrix != matrix {
+                slide.last_matrix = matrix;
+                engine.set_slot(slide.transform_slot, matrix)?;
+                dirty = true;
+            }
+        }
+        Ok(dirty)
+    }
+
+    fn bump_cfg_slot(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.cfg_rev += 1.0;
+        engine.set_slot(self.cfg_slot, self.cfg_rev)?;
+        Ok(())
+    }
+}
+
 /// Owner-thread store of mounted TS gallery surfaces synced with `Scene.viewer`.
 #[derive(Default)]
 pub(crate) struct GallerySurfaceStore {
     bindings: HashMap<u32, GalleryBinding>,
     next_id: u32,
+    picture_records: usize,
 }
 
 impl GallerySurfaceStore {
@@ -120,6 +208,12 @@ impl GallerySurfaceStore {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn picture_record_count(&self) -> usize {
+        self.picture_records
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -151,26 +245,32 @@ impl GallerySurfaceStore {
             .and_then(|opt| opt.clone())
     }
 
-    /// Mirrors `Viewer`'s native pose, alpha, and spatial anchor into all mounted
-    /// gallery surface slots (zero QuickJS re-entry).
+    /// Mirrors `Viewer`'s native pose, alpha, slide transforms, and spatial anchor
+    /// directly into native LIM slots (zero QuickJS re-entry, zero `PictureRecorder`).
     pub(crate) fn sync_viewer(&mut self, engine: &mut UiEngine, viewer: &Viewer) -> Result<bool> {
         if self.bindings.is_empty() {
             return Ok(false);
         }
         let pose = viewer.pose_value();
-        let alpha = viewer.alpha_value();
+        let alpha = viewer.alpha_value().clamp(0.0, 1.0);
         let anchor = viewer.anchor_rect();
         let mut dirty = false;
-        for binding in self.bindings.values() {
+        for binding in self.bindings.values_mut() {
             if !engine.contains_node(binding.node) {
                 continue;
             }
-            {
+            let anchor_changed = {
                 let mut cfg = binding.render_cfg.borrow_mut();
                 if cfg.anchor != anchor {
                     cfg.anchor = anchor;
-                    dirty = true;
+                    true
+                } else {
+                    false
                 }
+            };
+            if anchor_changed {
+                binding.bump_cfg_slot(engine)?;
+                dirty = true;
             }
             if engine.get_slot(binding.pose_slot).ok().copied() != Some(pose) {
                 engine.set_slot(binding.pose_slot, pose)?;
@@ -178,6 +278,9 @@ impl GallerySurfaceStore {
             }
             if engine.get_slot(binding.alpha_slot).ok().copied() != Some(alpha) {
                 engine.set_slot(binding.alpha_slot, alpha)?;
+                dirty = true;
+            }
+            if binding.sync_slide_transforms(engine, pose, alpha)? {
                 dirty = true;
             }
         }
@@ -230,7 +333,7 @@ impl GallerySurfaceStore {
         let active_id = self.bindings.keys().copied().max();
         let mut dirty = false;
         for (&id, binding) in &mut self.bindings {
-            if !engine.contains_node(binding.node) {
+            if !engine.contains_node(binding.node) || !engine.contains_node(binding.clip_node) {
                 continue;
             }
             let is_active = Some(id) == active_id;
@@ -248,15 +351,29 @@ impl GallerySurfaceStore {
             let next_idx = (binding.index + 1 < binding.slides.len()).then_some(binding.index + 1);
             let indices = [prev_idx, cur_idx, next_idx];
 
-            {
+            let mut next_slides = [None, None, None];
+            for (slot_idx, slide_idx) in indices.iter().enumerate() {
+                next_slides[slot_idx] = slide_idx
+                    .and_then(|i| binding.slides.get(i))
+                    .map(|m| m.intrinsic);
+            }
+            let next_cfg = RenderSlideConfig {
+                stage: binding.stage,
+                anchor,
+                slides: next_slides,
+            };
+            let cfg_changed = {
                 let mut cfg = binding.render_cfg.borrow_mut();
-                cfg.stage = binding.stage;
-                cfg.anchor = anchor;
-                for (slot_idx, slide_idx) in indices.iter().enumerate() {
-                    cfg.slides[slot_idx] = slide_idx
-                        .and_then(|i| binding.slides.get(i))
-                        .map(|m| m.intrinsic);
+                if *cfg != next_cfg {
+                    *cfg = next_cfg;
+                    true
+                } else {
+                    false
                 }
+            };
+            if cfg_changed {
+                binding.bump_cfg_slot(engine)?;
+                dirty = true;
             }
 
             // Order center slide first in the fetch queue, then neighbours.
@@ -338,13 +455,16 @@ impl GallerySurfaceStore {
                 dirty = true;
             }
             let pose = viewer.pose_value();
-            let alpha = viewer.alpha_value();
+            let alpha = viewer.alpha_value().clamp(0.0, 1.0);
             if engine.get_slot(binding.pose_slot).ok().copied() != Some(pose) {
                 engine.set_slot(binding.pose_slot, pose)?;
                 dirty = true;
             }
             if engine.get_slot(binding.alpha_slot).ok().copied() != Some(alpha) {
                 engine.set_slot(binding.alpha_slot, alpha)?;
+                dirty = true;
+            }
+            if binding.sync_slide_transforms(engine, pose, alpha)? {
                 dirty = true;
             }
         }
@@ -492,75 +612,82 @@ fn parse_bind_spec(val: &Value<'_>) -> std::result::Result<ParsedBindSpec, Strin
     })
 }
 
-fn build_gallery_picture(
+fn configure_slide_nodes(
+    engine: &mut UiEngine,
+    slide_nodes: [NodeId; 3],
+    clip_node: NodeId,
     pose_slot: Slot<[f32; 4]>,
     alpha_slot: Slot<f32>,
+    cfg_slot: Slot<f32>,
     image_slots: [Slot<Option<sk::Image>>; 3],
     fade_slots: [Slot<f32>; 3],
+    transform_slots: [Slot<sk::Matrix>; 3],
     render_cfg: Rc<RefCell<RenderSlideConfig>>,
-) -> Reactive<sk::Picture> {
-    let deps: [Dependency; 8] = [
+) -> std::result::Result<(), lim_ui_core::EngineError> {
+    let sampling = sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::Linear);
+    for slot_idx in 0..3 {
+        engine.set_visual(
+            slide_nodes[slot_idx],
+            VisualSpec {
+                shape: Reactive::Static(NodeShape::SelfBox),
+                clip: ClipScope::None,
+                hit: HitMode::IgnoreSubtree,
+                transform: Prop::Slot(transform_slots[slot_idx]),
+                transform_bounds: BoundsPolicy::Auto,
+                scroll: None,
+                layer: Some(SaveLayerSpec::alpha_only(Prop::Slot(fade_slots[slot_idx]))),
+                z_index: 0,
+                portal: None,
+                underlay: Vec::new(),
+                content: vec![DrawOp::Image {
+                    image: ImageSource::Slot(image_slots[slot_idx]),
+                    src: None,
+                    dst: Some(Reactive::Static(Rect::from_wh(1.0, 1.0))),
+                    sampling,
+                    paint: None,
+                    bounds: BoundsPolicy::Auto,
+                }],
+                overlay: Vec::new(),
+            },
+        )?;
+    }
+
+    let clip_deps: [Dependency; 4] = [
         pose_slot.into(),
         alpha_slot.into(),
-        image_slots[0].into(),
-        fade_slots[0].into(),
         image_slots[1].into(),
-        fade_slots[1].into(),
-        image_slots[2].into(),
-        fade_slots[2].into(),
+        cfg_slot.into(),
     ];
-    Reactive::dynamic(deps, move |ctx| {
-        let pose = *ctx.read(pose_slot)?;
-        let phase = ctx.read(alpha_slot)?.clamp(0.0, 1.0);
-        let cfg = render_cfg.borrow();
-        let bounds = Rect::from_wh(
-            (cfg.stage.right).max(1.0),
-            (cfg.stage.bottom + cfg.stage.top).max(1.0),
-        );
-        let mut recorder = sk::PictureRecorder::new();
-        let canvas = recorder.begin_recording(bounds, false);
-        let sampling = sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::Linear);
+    engine.set_visual(
+        clip_node,
+        VisualSpec {
+            shape: Reactive::dynamic(clip_deps, move |ctx| {
+                let pose = *ctx.read(pose_slot)?;
+                let phase = ctx.read(alpha_slot)?.clamp(0.0, 1.0);
+                let _ = ctx.read(cfg_slot)?;
+                let cfg = render_cfg.borrow();
+                let Some(intrinsic) = cfg.slides[1] else {
+                    return Ok(NodeShape::SelfBox);
+                };
+                let img = ctx.read(image_slots[1])?;
+                let frame = Frame {
+                    stage: cfg.stage,
+                    intrinsic,
+                };
+                let (clip, _, radius) = frame.layout(img.as_ref(), pose, phase, 0, cfg.anchor);
+                if radius > 0.05 {
+                    Ok(NodeShape::RRect(RRect::new_rect_xy(clip, radius, radius)))
+                } else {
+                    Ok(NodeShape::Rect(clip))
+                }
+            }),
+            clip: ClipScope::Children,
+            hit: HitMode::IgnoreSubtree,
+            ..VisualSpec::default()
+        },
+    )?;
 
-        // Paint neighbours first (rel -1, +1), then center slide (rel 0) on top.
-        for (slot_idx, relative) in [(0usize, -1isize), (2usize, 1isize), (1usize, 0isize)] {
-            let Some(intrinsic) = cfg.slides[slot_idx] else {
-                continue;
-            };
-            let Some(img) = ctx.read(image_slots[slot_idx])?.as_ref() else {
-                continue;
-            };
-            let fade = ctx.read(fade_slots[slot_idx])?.clamp(0.0, 1.0);
-            if fade <= 0.001 {
-                continue;
-            }
-            let frame = Frame {
-                stage: cfg.stage,
-                intrinsic,
-            };
-            let (clip, dst, radius) = frame.layout(Some(img), pose, phase, relative, cfg.anchor);
-            if clip.is_empty() || dst.is_empty() {
-                continue;
-            }
-            let mut paint = sk::Paint::default();
-            paint.set_anti_alias(true);
-            paint.set_alpha_f(fade);
-            canvas.save();
-            if radius > 0.05 {
-                canvas.clip_rrect(
-                    RRect::new_rect_xy(clip, radius, radius),
-                    sk::ClipOp::Intersect,
-                    true,
-                );
-            } else {
-                canvas.clip_rect(clip, sk::ClipOp::Intersect, true);
-            }
-            canvas.draw_image_rect_with_sampling_options(img, None, dst, sampling, &paint);
-            canvas.restore();
-        }
-        recorder
-            .finish_recording_as_picture(None)
-            .ok_or(ResolveError::InvalidSkiaObject("gallery_surface"))
-    })
+    Ok(())
 }
 
 /// Installs global `__lim_gallery_surface` into the QuickJS context.
@@ -571,7 +698,7 @@ pub(crate) fn install<'js>(
 ) -> rquickjs::Result<()> {
     let ns = Object::new(ctx.clone())?;
 
-    // bind(node, slots, spec) -> { id, picture }
+    // bind(node, slideNodes, clipNode, slots, spec) -> { id }
     {
         let eng = engine.clone();
         let st = Rc::clone(&store);
@@ -581,10 +708,37 @@ pub(crate) fn install<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       node_val: Value<'js>,
+                      slide_nodes_val: Value<'js>,
+                      clip_node_val: Value<'js>,
                       slots_val: Value<'js>,
                       spec_val: Value<'js>|
                       -> rquickjs::Result<Object<'js>> {
                     let node = to_js_binding(&ctx, eng.extract_node_id(&node_val))?;
+                    let clip_node = to_js_binding(&ctx, eng.extract_node_id(&clip_node_val))?;
+                    let Some(slide_arr) = slide_nodes_val.as_array() else {
+                        return Err(throw_js(&ctx, "TypeMismatch: expected slideNodes array"));
+                    };
+                    if slide_arr.len() != 3 {
+                        return Err(throw_js(
+                            &ctx,
+                            "InvalidSpec: slideNodes must have length 3",
+                        ));
+                    }
+                    let slide_nodes = [
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_node_id(&slide_arr.get::<Value<'_>>(0)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_node_id(&slide_arr.get::<Value<'_>>(1)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_node_id(&slide_arr.get::<Value<'_>>(2)?),
+                        )?,
+                    ];
+
                     let Some(slots_obj) = slots_val.as_object() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected slots object"));
                     };
@@ -600,6 +754,10 @@ pub(crate) fn install<'js>(
                         &ctx,
                         eng.extract_slot_scalar(&slots_obj.get::<_, Value<'_>>("loadedSlot")?),
                     )?;
+                    let cfg_slot = to_js_binding(
+                        &ctx,
+                        eng.extract_slot_scalar(&slots_obj.get::<_, Value<'_>>("cfgSlot")?),
+                    )?;
                     let img_arr_val: Value<'_> = slots_obj.get("imageSlots")?;
                     let Some(img_arr) = img_arr_val.as_array() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected imageSlots array"));
@@ -608,10 +766,17 @@ pub(crate) fn install<'js>(
                     let Some(fade_arr) = fade_arr_val.as_array() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected fadeSlots array"));
                     };
-                    if img_arr.len() != 3 || fade_arr.len() != 3 {
+                    let xform_arr_val: Value<'_> = slots_obj.get("transformSlots")?;
+                    let Some(xform_arr) = xform_arr_val.as_array() else {
                         return Err(throw_js(
                             &ctx,
-                            "InvalidSpec: imageSlots and fadeSlots must have length 3",
+                            "TypeMismatch: expected transformSlots array",
+                        ));
+                    };
+                    if img_arr.len() != 3 || fade_arr.len() != 3 || xform_arr.len() != 3 {
+                        return Err(throw_js(
+                            &ctx,
+                            "InvalidSpec: imageSlots, fadeSlots, and transformSlots must have length 3",
                         ));
                     }
                     let image_slots = [
@@ -633,6 +798,20 @@ pub(crate) fn install<'js>(
                             eng.extract_slot_scalar(&fade_arr.get::<Value<'_>>(2)?),
                         )?,
                     ];
+                    let transform_slots = [
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&xform_arr.get::<Value<'_>>(0)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&xform_arr.get::<Value<'_>>(1)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&xform_arr.get::<Value<'_>>(2)?),
+                        )?,
+                    ];
                     let parsed = parse_bind_spec(&spec_val).map_err(|m| throw_js(&ctx, m))?;
 
                     let render_cfg = Rc::new(RefCell::new(RenderSlideConfig {
@@ -641,36 +820,58 @@ pub(crate) fn install<'js>(
                         slides: [None, None, None],
                     }));
                     let cfg_clone = Rc::clone(&render_cfg);
-                    let pic_handle = eng.register_reactive_picture(&ctx, move || {
-                        build_gallery_picture(
-                            pose_slot,
-                            alpha_slot,
-                            image_slots,
-                            fade_slots,
-                            Rc::clone(&cfg_clone),
-                        )
-                    })?;
+                    to_js_binding(
+                        &ctx,
+                        eng.with_engine(|engine| {
+                            configure_slide_nodes(
+                                engine,
+                                slide_nodes,
+                                clip_node,
+                                pose_slot,
+                                alpha_slot,
+                                cfg_slot,
+                                image_slots,
+                                fade_slots,
+                                transform_slots,
+                                cfg_clone,
+                            )
+                        }),
+                    )?;
 
-                    let mut guard = match st.try_borrow_mut() {
-                        Ok(g) => g,
-                        Err(_) => {
-                            let _ = eng.unregister_reactive_picture(&pic_handle);
-                            return Err(throw_js(&ctx, "ReentrantBorrow: GallerySurfaceStore"));
-                        }
-                    };
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: GallerySurfaceStore"))?;
                     guard.next_id = guard.next_id.wrapping_add(1).max(1);
                     let id = guard.next_id;
                     guard.bindings.insert(
                         id,
                         GalleryBinding {
                             node,
+                            clip_node,
                             pose_slot,
                             alpha_slot,
                             loaded_slot,
+                            cfg_slot,
+                            cfg_rev: 0.0,
                             slots: [
-                                SlideLoadState::new(image_slots[0], fade_slots[0]),
-                                SlideLoadState::new(image_slots[1], fade_slots[1]),
-                                SlideLoadState::new(image_slots[2], fade_slots[2]),
+                                SlideLoadState::new(
+                                    slide_nodes[0],
+                                    image_slots[0],
+                                    fade_slots[0],
+                                    transform_slots[0],
+                                ),
+                                SlideLoadState::new(
+                                    slide_nodes[1],
+                                    image_slots[1],
+                                    fade_slots[1],
+                                    transform_slots[1],
+                                ),
+                                SlideLoadState::new(
+                                    slide_nodes[2],
+                                    image_slots[2],
+                                    fade_slots[2],
+                                    transform_slots[2],
+                                ),
                             ],
                             slides: parsed.slides,
                             index: parsed.index,
@@ -682,7 +883,6 @@ pub(crate) fn install<'js>(
                     );
                     let out = Object::new(ctx.clone())?;
                     out.set("id", id)?;
-                    out.set("picture", pic_handle)?;
                     Ok(out)
                 },
             )?,

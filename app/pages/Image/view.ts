@@ -7,6 +7,7 @@
 import { computed, untrack, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
+import { normalizeLoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import { ImageViewerPanel } from '../../features/community/ImageViewerPanel';
@@ -100,7 +101,7 @@ export function ImageView(scope: Scope, props: ImageViewProps): LimChild {
 export function mountImagePage(scope: Scope, ctx: ImagePageContext): MountedImagePage {
   const store = ctx.stores.imageViewer;
   const initial = untrack(ctx.address);
-  store.sync(toImageViewerProjection(initial));
+  store.sync(toImageViewerProjection(initial), normalizeLoadFailure(initial.loadFailure));
 
   const node = ImageView(scope, {
     width: () => ctx.address().w,
@@ -116,7 +117,7 @@ export function mountImagePage(scope: Scope, ctx: ImagePageContext): MountedImag
   return {
     node,
     sync(address: ImagePageAddress) {
-      store.sync(toImageViewerProjection(address));
+      store.sync(toImageViewerProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

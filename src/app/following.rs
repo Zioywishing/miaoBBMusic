@@ -127,7 +127,7 @@ impl App {
         self.following.tabs.get(&key).cloned()
     }
 
-    pub(super) fn switch_following(&mut self, target: &Route) -> bool {
+    pub(super) fn switch_following(&mut self, engine: &UiEngine, target: &Route) -> bool {
         if self.screen.route.name != "following" || target.name != "following" {
             return false;
         }
@@ -137,7 +137,10 @@ impl App {
             return true;
         };
         let Some(plan) = plan else { return false };
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
+        let offsets = self
+            .offsets
+            .take()
+            .unwrap_or_else(|| self.collect_page_offsets(engine));
         let rail = offsets.get("following.ups").copied();
         if let Some(key) = plan.save {
             self.following

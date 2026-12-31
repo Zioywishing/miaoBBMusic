@@ -1110,8 +1110,10 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
 
     expect(harness.a11yNodes.get(playBtn)?.disabled).toBeTrue();
     expect(harness.a11yNodes.get(enqueueBtn)?.disabled).toBeTrue();
-    expect(harness.mock.getNodeVisual(playBtn)?.layer?.opacity).toBeLessThan(0.6);
-    expect(harness.mock.getNodeVisual(enqueueBtn)?.layer?.opacity).toBeLessThan(0.6);
+    const playPill = harness.mock.core.engine.children(playBtn)[0] ?? playBtn;
+    const enqueuePill = harness.mock.core.engine.children(enqueueBtn)[0] ?? enqueueBtn;
+    expect(harness.mock.getNodeVisual(playPill)?.layer?.opacity).toBeLessThan(0.6);
+    expect(harness.mock.getNodeVisual(enqueuePill)?.layer?.opacity).toBeLessThan(0.6);
     harness.interactions.dispatchClick(playBtn);
     harness.interactions.dispatchClick(enqueueBtn);
     expect(intents).toEqual([]);
@@ -1885,6 +1887,84 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(
       harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '重试'),
     ).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('w4fix_a08: PlayAll and EnqueueAll enforce >= 44 dp hit height with visualHeight pill', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+    };
+    const overlay = createTsOverlayStore(emit);
+    const store = createWatchLaterStore({
+      emitIntent: emit,
+      overlay,
+      queueVisible: () => true,
+    });
+
+    const proj = makeProjection({
+      loading: false,
+      items: [makeVideoItem({ index: 0, title: '稍后再看测试项' })],
+      totalCount: 1,
+    });
+    const addr = signal<WatchLaterPageAddress>({
+      route: 'later',
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      failed: false,
+      generation: 'w4fix_a08',
+      loadFailure: null,
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '10001',
+        frame: makeFrame(1280, 800),
+        watchLaterData: proj,
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountWatchLaterPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness.interactions,
+          stores: { watchLater: store },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    for (const label of ['播放全部', '加入队列']) {
+      const btn = harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === label)[0];
+      expect(btn).toBeDefined();
+      const minH = (
+        harness.mock.getNodeStyle(btn!)?.minSize?.height as
+          | { readonly tag?: string; readonly value?: number }
+          | undefined
+      )?.value;
+      expect(minH).toBeGreaterThanOrEqual(44);
+    }
 
     activeApp.unmount();
     activeApp = null;

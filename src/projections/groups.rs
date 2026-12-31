@@ -99,7 +99,6 @@ pub(crate) fn groups_projection(
                 "name": s(&tag["name"]),
                 "count": num(&tag["count"]),
                 "tip": s(&tag["tip"]),
-                "editable": id > 0,
             }))
         })
         .collect();
@@ -308,11 +307,11 @@ mod tests {
         let tags = list_proj["tags"].as_array().unwrap();
         assert_eq!(tags.len(), 3);
         assert_eq!(tags[0]["tagId"], "-10");
-        assert_eq!(tags[0]["editable"], false);
+        assert!(tags[0].get("editable").is_none());
         assert_eq!(tags[1]["tagId"], "0");
-        assert_eq!(tags[1]["editable"], false);
+        assert!(tags[1].get("editable").is_none());
         assert_eq!(tags[2]["tagId"], "101");
-        assert_eq!(tags[2]["editable"], true);
+        assert!(tags[2].get("editable").is_none());
 
         // Members mode.
         let mut members_page = Page::default();

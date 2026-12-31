@@ -38,7 +38,7 @@ export interface FeedCardProjection {
   readonly progress: number | null;
   readonly editorialNote: string;
   readonly rank: number | null;
-  readonly canOpenMenu: boolean;
+  readonly canOpenMenu?: boolean | undefined;
 }
 
 export interface WeeklyIssueOption {

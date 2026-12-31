@@ -127,7 +127,6 @@ fn project_dynamic_video_card(
         "progress": progress,
         "editorialNote": "",
         "rank": Value::Null,
-        "canOpenMenu": !media_key.is_empty(),
     })
 }
 
@@ -352,32 +351,27 @@ pub(crate) fn following_projection(
         .map(|f| project_creators(&f.portal, media_images))
         .unwrap_or_default();
 
-    let (videos, dynamics) = if feed_type == "video" {
-        let projected_videos = if page.extra["dynamics"].is_array() {
-            list(&page.extra["dynamics"])
-                .iter()
-                .filter(|entry| entry["video"].is_object())
-                .enumerate()
-                .map(|(i, entry)| project_dynamic_video_card(i, entry, media_images))
-                .collect()
-        } else {
-            page.cards()
-                .iter()
-                .enumerate()
-                .map(|(i, card)| feed::project_feed_card(i, card, false, media_images))
-                .collect()
-        };
-        (projected_videos, Vec::new())
+    let videos: Vec<Value> = if page.extra["dynamics"].is_array() {
+        list(&page.extra["dynamics"])
+            .iter()
+            .filter(|entry| entry["video"].is_object())
+            .enumerate()
+            .map(|(i, entry)| project_dynamic_video_card(i, entry, media_images))
+            .collect()
     } else {
-        let projected_dynamics = list(&page.extra["dynamics"])
+        page.cards()
             .iter()
             .enumerate()
-            .map(|(i, entry)| {
-                community::project_dynamic_post(entry, page.posts.get(i).copied(), media_images)
-            })
-            .collect();
-        (Vec::new(), projected_dynamics)
+            .map(|(i, card)| feed::project_feed_card(i, card, false, media_images))
+            .collect()
     };
+    let dynamics: Vec<Value> = list(&page.extra["dynamics"])
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            community::project_dynamic_post(entry, page.posts.get(i).copied(), media_images)
+        })
+        .collect();
 
     json!({
         "frame": {
@@ -434,6 +428,20 @@ pub(crate) fn resolve_following_action(
             } else {
                 Action::None
             }
+        }
+        FollowingActionOp::OpenRelations => {
+            let self_mid = num(&auth["user"]["id"]);
+            if !is_authenticated(auth) || self_mid == 0 {
+                return Action::Go(Route::root("login"));
+            }
+            Action::Go(Route::new(
+                "space",
+                json!({
+                    "mid": self_mid.to_string(),
+                    "tab": "followings",
+                    "standalone": true,
+                }),
+            ))
         }
         FollowingActionOp::SelectFeedType { feed_type } => {
             if !matches!(*feed_type, "video" | "all" | "draw") {
@@ -617,16 +625,35 @@ mod tests {
         assert_eq!(proj["frame"]["coarse"], true);
         assert_eq!(proj["frame"]["initialScrollY"], 120.0);
         assert_eq!(proj["frame"]["scrollResetToken"], 3);
-        assert_eq!(proj["dynamics"].as_array().unwrap().len(), 0);
+        // A05: Both videos and dynamics are projected; TS selects by feedType.
+        assert_eq!(proj["dynamics"].as_array().unwrap().len(), 2);
         let videos = proj["videos"].as_array().unwrap();
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0]["index"], 0);
         assert_eq!(videos[0]["mediaKey"], "BV1FOLLOW001");
         assert_eq!(videos[0]["aid"], 5501);
         assert_eq!(videos[0]["publishTs"], 1_700_000_000);
-        assert_eq!(videos[0]["canOpenMenu"], true);
+        assert!(videos[0].get("canOpenMenu").is_none());
         assert!(videos[0]["coverAsset"].as_str().unwrap().starts_with("m:"));
         assert!(!proj.to_string().contains("127.0.0.1"));
+
+        // B06: OpenRelations navigates to standalone followings page for authenticated self.
+        assert_eq!(
+            resolve_following_action(&FollowingActionOp::OpenRelations, &route, &page, &auth),
+            Action::Go(Route::new(
+                "space",
+                json!({ "mid": "42", "tab": "followings", "standalone": true })
+            ))
+        );
+        assert_eq!(
+            resolve_following_action(
+                &FollowingActionOp::OpenRelations,
+                &route,
+                &page,
+                &json!({ "status": "guest" })
+            ),
+            Action::Go(Route::root("login"))
+        );
 
         // OpenVideo uses filtered video index 0 (maps to dynamic 9002).
         let open = resolve_following_action(

@@ -54,8 +54,9 @@ export interface FollowingUpStripProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
-  readonly onSelectCreator: (hostMid: string) => void;
-  readonly onOpenAuthor?: ((mid: string) => void) | undefined;
+  readonly onSelectCreator?: ((hostMid: string) => void) | undefined;
+  readonly onOpenRelations: () => void;
+  readonly onOpenAuthor: (mid: string) => void;
   readonly onScrollController?: ((ctrl: ScrollControllerHandle) => void) | undefined;
 }
 
@@ -427,7 +428,7 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
         height,
         palette: props.palette,
         interactions: props.interactions,
-        onPress: () => props.onSelectCreator(''),
+        onPress: () => props.onOpenRelations(),
       }),
       For({
         each: props.creators,
@@ -442,15 +443,9 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
             palette: props.palette,
             interactions: props.interactions,
             onSelect: () => {
-              const mid = untrack(creator).mid;
-              const nextMid = untrack(props.activeHostMid) === mid ? '' : mid;
-              props.onSelectCreator(nextMid);
+              props.onOpenAuthor(untrack(creator).mid);
             },
-            ...(props.onOpenAuthor !== undefined
-              ? {
-                  onOpenAuthor: () => props.onOpenAuthor?.(untrack(creator).mid),
-                }
-              : {}),
+            onOpenAuthor: () => props.onOpenAuthor(untrack(creator).mid),
           }),
       }),
       Show({

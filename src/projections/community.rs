@@ -492,7 +492,11 @@ pub(crate) fn resolve_rich_url_at_index(text: &str, url_index: usize) -> Action 
         if !raw.starts_with('[') && is_ascii_word_byte(left) {
             continue;
         }
-        if raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("http") {
+        if raw
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http"))
+        {
             let cleaned = trim_url_trailing_punctuation(raw);
             let end = start + cleaned.len();
             if bili_video_re.is_match(cleaned) {
@@ -571,4 +575,21 @@ pub(crate) fn copy_dynamic_link_action(dynamic_id: &str) -> Action {
         "ui.copy",
         json!({ "text": format!("https://t.bilibili.com/{id}") }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_rich_url_at_index;
+    use crate::model::Action;
+
+    #[test]
+    fn w4fix_b01_resolve_rich_url_with_chinese_mention_does_not_panic() {
+        let resolved = resolve_rich_url_at_index("@UP主 https://b23.tv/abc", 0);
+        match resolved {
+            Action::Run("ui.openUrl", payload) => {
+                assert_eq!(payload["url"], "https://b23.tv/abc");
+            }
+            other => panic!("expected ui.openUrl action, got {other:?}"),
+        }
+    }
 }

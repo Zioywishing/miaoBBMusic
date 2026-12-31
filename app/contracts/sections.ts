@@ -121,7 +121,12 @@ export interface PageInput {
   route: string;
   snapshot?: Snapshot;
   params: Record<string, unknown> | null;
-  settings: { themeMode?: string; followSystem?: boolean } | null;
+  settings: {
+    themeMode?: string;
+    followSystem?: boolean;
+    imeHeight?: number;
+    lastImeHeight?: number;
+  } | null;
   systemDark: boolean;
   fullscreen: boolean;
   reduced: boolean;

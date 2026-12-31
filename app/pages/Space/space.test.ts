@@ -883,4 +883,47 @@ describe('SpaceRelationsPanel standalone & asSheet primaryScroll stack restorati
     activeApps.pop()!.unmount();
     assertZeroLeaks(h);
   });
+
+  test('w4fix_a02: Space dynamics tab virtualizes long dynamic timelines via VirtualList', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+      return { ok: true as const };
+    };
+    const overlay = createTsOverlayStore(emit);
+    const store = createSpaceStore({ emitIntent: emit, overlay, queueVisible: () => false });
+
+    const manyDynamics = Array.from({ length: 40 }, (_, i) => makeDynamic(i));
+    store.sync(makeProjection({ tab: 'dynamics', dynamics: manyDynamics }), null);
+
+    const app = mountLimApp(
+      (scope) =>
+        SpaceView(scope, {
+          width: () => 1024,
+          height: () => 768,
+          viewportHeight: () => 768,
+          frame: () => makeFrame(1024, 768),
+          coarse: () => false,
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    activeApps.push(app);
+    flushAll();
+
+    // VirtualList only mounts the visible window + overscan (far fewer than all 40 cards!).
+    const likeBtns = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').includes('点赞'),
+    );
+    expect(likeBtns.length).toBeGreaterThan(0);
+    expect(likeBtns.length).toBeLessThan(20);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+  });
 });

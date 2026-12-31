@@ -739,12 +739,9 @@ impl App {
                     && let Some(target) = items.get_mut(index)
                     && matches!(target.action, Action::None)
                 {
-                    *target = detail_later_button(
-                        &self.scene.script.program(),
-                        &item,
-                        Some(&state),
-                    )
-                    .unwrap_or_else(|error| Button::new(error, Action::None));
+                    *target =
+                        detail_later_button(&self.scene.script.program(), &item, Some(&state))
+                            .unwrap_or_else(|error| Button::new(error, Action::None));
                     self.invalidate();
                 }
             }
@@ -1036,7 +1033,7 @@ impl App {
         if let Some(patch) = target.patch {
             merge(&mut route.params, patch)
         }
-        if replace && self.switch_following(&route) {
+        if replace && self.switch_following(engine, &route) {
             return;
         }
         match target.resume.as_deref() {
@@ -1432,10 +1429,7 @@ impl App {
                 _ => LoadFailurePhase::Refresh,
             });
             let retryable = self.retry.is_some()
-                || matches!(
-                    phase,
-                    LoadFailurePhase::Initial | LoadFailurePhase::Refresh
-                );
+                || matches!(phase, LoadFailurePhase::Initial | LoadFailurePhase::Refresh);
             return Some(json!({
                 "phase": phase,
                 "message": message,
@@ -1457,13 +1451,12 @@ impl App {
                 .as_str()
                 .filter(|m| !m.trim().is_empty())
         {
-            let phase = if self.extensions.items().is_empty()
-                && self.extensions.state["scanned"] != true
-            {
-                LoadFailurePhase::Initial
-            } else {
-                LoadFailurePhase::Refresh
-            };
+            let phase =
+                if self.extensions.items().is_empty() && self.extensions.state["scanned"] != true {
+                    LoadFailurePhase::Initial
+                } else {
+                    LoadFailurePhase::Refresh
+                };
             return Some(json!({
                 "phase": phase,
                 "message": message,
@@ -1814,14 +1807,11 @@ impl App {
                     if let Action::Run("ui.detailLater", value) = &button.action {
                         let mut item = value.clone();
                         item["auth"] = self.auth.clone();
-                        *button = match detail_later_button(
-                            &self.scene.script.program(),
-                            &item,
-                            None,
-                        ) {
-                            Ok(pending) => pending,
-                            Err(error) => return self.notify(error),
-                        };
+                        *button =
+                            match detail_later_button(&self.scene.script.program(), &item, None) {
+                                Ok(pending) => pending,
+                                Err(error) => return self.notify(error),
+                            };
                         let (tx, host, id, menu) = (
                             self.tx.clone(),
                             self.host.clone(),

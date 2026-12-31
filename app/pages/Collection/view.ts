@@ -15,6 +15,7 @@ import {
   computed,
   fixed,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -97,6 +98,18 @@ const SKELETON_EPISODES = [0, 1, 2, 3, 4] as const;
 function formatEpisodeDuration(durationMs: number): string {
   if (!Number.isFinite(durationMs) || durationMs <= 0) return '';
   return formatDurationSeconds(Math.floor(durationMs / 1000));
+}
+
+function readFrameInitialScrollY(frame: PageFrame | undefined): number {
+  const raw = (frame as unknown as { readonly initialScrollY?: unknown } | undefined)
+    ?.initialScrollY;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function readFrameResetToken(frame: PageFrame | undefined): number {
+  const raw = (frame as unknown as { readonly scrollResetToken?: unknown } | undefined)
+    ?.scrollResetToken;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
 }
 
 function formatEpisodeIndex(index: number): string {
@@ -419,6 +432,23 @@ export function CollectionView(scope: Scope, props: CollectionViewProps): LimChi
     },
   }));
 
+  let listCtrl: VirtualListController | null = null;
+  let lastResetToken = readFrameResetToken(untrack(props.store.data)?.frame);
+  const initialScrollOffset = readFrameInitialScrollY(untrack(props.store.data)?.frame);
+
+  watch(
+    scope,
+    () => readFrameResetToken(props.store.data()?.frame),
+    (nextToken) => {
+      if (nextToken <= lastResetToken) {
+        lastResetToken = nextToken;
+        return;
+      }
+      lastResetToken = nextToken;
+      listCtrl?.scrollToOffset(0, !untrack(props.reduced));
+    },
+  );
+
   return LimNode(
     {
       style: rootStyle,
@@ -431,9 +461,13 @@ export function CollectionView(scope: Scope, props: CollectionViewProps): LimChi
       primary: true,
       width: props.width,
       viewportHeight: props.viewportHeight,
+      ...(initialScrollOffset > 0 ? { initialOffset: initialScrollOffset } : {}),
       padding: listPadding,
       overscan: 3,
-      onController: props.onListController,
+      onController: (ctrl) => {
+        listCtrl = ctrl;
+        props.onListController?.(ctrl);
+      },
       onEndReached: () => {
         const cur = untrack(props.store.data);
         if (cur === null || !cur.hasMore || cur.loading || cur.appending) return;

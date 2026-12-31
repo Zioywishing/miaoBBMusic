@@ -12,6 +12,7 @@ import {
   computed,
   fixed,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -24,8 +25,9 @@ import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFail
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import { CommentListPanel } from '../../features/discussion/CommentListPanel';
+import { openCommentComposer } from '../../features/discussion/CommentComposer';
 import { CommentThreadPanel } from '../../features/discussion/CommentThreadPanel';
-import type { DiscussionStore } from '../../stores/discussion';
+import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
 import type { TsOverlayStore } from '../../stores/overlay';
 import {
@@ -149,6 +151,30 @@ export function CommentsView(scope: Scope, props: CommentsViewProps): LimChild {
   const narrow = computed(() => props.width() <= NARROW_BREAKPOINT);
   const railWidth = computed(() => Math.max(1, props.frame().width));
   const inThread = computed(() => props.store.data()?.thread !== null);
+
+  const tryOpenAutoReply = (): void => {
+    const ar = props.store.consumeAutoReply();
+    if (ar === null) return;
+    const base = untrack(props.store.data)?.targetKey ?? '';
+    openCommentComposer({
+      overlay: props.overlay,
+      store: props.store,
+      target: {
+        targetKey: canonicalCommentDraftKey(base, ar.rootRpid, ar.parentRpid),
+        ...(ar.rootRpid.length > 0 ? { rootRpid: ar.rootRpid } : {}),
+        ...(ar.parentRpid.length > 0 ? { parentRpid: ar.parentRpid } : {}),
+        ...(ar.replyToName.length > 0 ? { replyToName: ar.replyToName } : {}),
+        ...(ar.quote.length > 0 ? { quote: ar.quote } : {}),
+      },
+      palette,
+      reduced: props.reduced,
+      coarse: props.coarse,
+      interactions: props.interactions,
+    });
+  };
+
+  watch(scope, () => props.store.data()?.autoReply?.seq ?? 0, tryOpenAutoReply);
+  tryOpenAutoReply();
 
   const initialFailure = computed<LoadFailure | null>(() => {
     const f = props.loadFailure();

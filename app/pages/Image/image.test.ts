@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
-import {
-  HitMode,
-  type LimCoreGlobal,
-  type NodeHandle,
-  type ReactivePictureHandle,
-} from '@lim/ui-core';
+import { HitMode, type LimCoreGlobal, type NodeHandle } from '@lim/ui-core';
 import {
   A11yRole,
   InteractionRegistry,
@@ -40,9 +35,10 @@ const g = globalThis as unknown as TestGlobals;
 interface GalleryBindingRecord {
   readonly id: number;
   readonly node: NodeHandle;
+  readonly slideNodes: readonly [NodeHandle, NodeHandle, NodeHandle];
+  readonly clipNode: NodeHandle;
   readonly slots: GallerySurfaceSlots;
   spec: GallerySurfaceBindSpec;
-  readonly picture: ReactivePictureHandle;
 }
 
 interface TestHarness {
@@ -141,11 +137,10 @@ function setupHarness(width = 1024, height = 768): TestHarness {
   };
 
   g.__lim_gallery_surface = {
-    bind(node, slots, spec) {
+    bind(node, slideNodes, clipNode, slots, spec) {
       const id = nextGalleryId++;
-      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
-      activeGalleryBindings.set(id, { id, node, slots, spec, picture });
-      return { id, picture };
+      activeGalleryBindings.set(id, { id, node, slideNodes, clipNode, slots, spec });
+      return { id };
     },
     update(id, spec) {
       const rec = activeGalleryBindings.get(id);
@@ -439,22 +434,63 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     expect(harness.findA11yNodes((s) => s.label === '上一张')).toHaveLength(0);
     expect(harness.findA11yNodes((s) => s.label === '下一张')).toHaveLength(0);
 
-    // 7. Unmount verifies deterministic disposal ordering: unbind -> destroyPicture -> destroySlot
+    // 7. Unmount verifies deterministic disposal ordering: unbind -> destroySlot (0 PictureRecorder)
     harness.disposalLog.length = 0;
     activeApp.unmount();
     activeApp = null;
 
     expect(harness.activeGalleryBindings.size).toBe(0);
     const unbindIdx = harness.disposalLog.indexOf('unbind');
-    const destroyPicIdx = harness.disposalLog.indexOf('destroyPicture');
     const firstDestroySlotIdx = harness.disposalLog.indexOf('destroySlot');
     expect(unbindIdx).toBeGreaterThanOrEqual(0);
-    expect(destroyPicIdx).toBeGreaterThan(unbindIdx);
-    expect(firstDestroySlotIdx).toBeGreaterThan(destroyPicIdx);
+    expect(firstDestroySlotIdx).toBeGreaterThan(unbindIdx);
     expect(harness.mock.liveNodeCount()).toBe(1);
     expect(harness.mock.livePictureCount()).toBe(0);
     expect(harness.mock.liveReactiveCount()).toBe(0);
     expect(harness.mock.liveEffectCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('w4fix_a04: surfaces LoadFailure banner with RetryState and emits retry intent', () => {
+    const harness = setupHarness(1024, 768);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const addr = signal<ImagePageAddress>({
+      ...makeAddress(makeProjection()),
+      loadFailure: { phase: 'initial', message: '图片路由加载失败', retryable: true },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountImagePage(scope, {
+          address: addr,
+          dark: signal(true),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const retryBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    );
+    expect(retryBtns).toHaveLength(1);
+    intents.length = 0;
+    expect(harness.interactions.dispatchClick(retryBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'retry', phase: 'initial' });
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeGalleryBindings.size).toBe(0);
     expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 

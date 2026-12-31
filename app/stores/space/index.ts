@@ -35,9 +35,11 @@ export interface SpaceStoreDeps {
 
 export interface SpaceStore {
   readonly data: Accessor<SpaceProjection | null>;
+  readonly relationsSheetData: Accessor<SpaceProjection | null>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly queueVisible: () => boolean;
   sync(next: SpaceProjection | null | undefined, loadFailure?: LoadFailure | null): void;
+  syncRelationsSheet(next: SpaceProjection | null | undefined): void;
   selectTab(tab: SpaceTab): void;
   setOrder(order: SpaceOrder): void;
   setKeyword(keyword: string): void;
@@ -72,10 +74,12 @@ const DEFAULT_ANCHOR: AnchorBoxTuple = Object.freeze([0, 0, 44, 44]);
 
 export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
   const data = signal<SpaceProjection | null>(null);
+  const relationsSheetData = signal<SpaceProjection | null>(null);
   const loadFailure = signal<LoadFailure | null>(null);
 
   return {
     data,
+    relationsSheetData,
     loadFailure,
     queueVisible: () => deps.queueVisible(),
     sync(next, failure) {
@@ -93,6 +97,13 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
         }
       });
     },
+    syncRelationsSheet(next) {
+      const normalized = next ?? null;
+      relationsSheetData(normalized);
+      if (normalized !== null) {
+        setFeedMenuAuthenticated(normalized.authenticated);
+      }
+    },
     selectTab(tab) {
       deps.emitIntent({ kind: 'spaceAction', op: 'selectTab', tab });
     },
@@ -106,7 +117,7 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
     toggleFollow(mid, following, name) {
       const trimmed = mid.trim();
       if (trimmed.length === 0 || trimmed === '0') return;
-      const cur = untrack(data);
+      const cur = untrack(relationsSheetData) ?? untrack(data);
       if (cur !== null && !cur.authenticated) {
         deps.emitIntent({ kind: 'spaceAction', op: 'goLogin' });
         return;
@@ -304,6 +315,7 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
     reset() {
       batch(() => {
         data(null);
+        relationsSheetData(null);
         loadFailure(null);
       });
     },

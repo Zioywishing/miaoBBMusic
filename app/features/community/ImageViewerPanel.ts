@@ -8,7 +8,7 @@
  */
 
 import { HitMode, SlotKind, skia, taffy } from '@lim/ui-core';
-import type { NodeHandle, ReactivePictureHandle, TaffyStyle, VisualSpec } from '@lim/ui-core';
+import type { NodeHandle, TaffyStyle, VisualSpec } from '@lim/ui-core';
 import {
   LimNode,
   NativeResourcePhase,
@@ -17,10 +17,8 @@ import {
   createRuntimeShader,
   createShaderPaint,
   createSlot,
-  deferDisposePicture,
   fixed,
   shallowArrayEqual,
-  signal,
   untrack,
   watch,
   type Accessor,
@@ -31,14 +29,12 @@ import {
 } from '@lim/signals-runtime';
 import {
   A11yRole,
-  autoBounds,
   envelopeBounds,
-  pictureOp,
   shapeOp,
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
-import { Column, GlassSurface, Icon, Row, Text, type IconName } from '../../components';
+import { Column, GlassSurface, Icon, RetryState, Row, Text, type IconName } from '../../components';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import {
   hostGallerySurface,
@@ -74,8 +70,9 @@ export interface BoundGallerySurface {
   readonly poseSlot: LimSlotRef<SlotKind.Vec4>;
   readonly alphaSlot: LimSlotRef<SlotKind.Scalar>;
   readonly loadedSlot: LimSlotRef<SlotKind.Scalar>;
-  readonly picture: Accessor<ReactivePictureHandle | null>;
-  readonly attach: NodeAttachment;
+  readonly attachCanvas: NodeAttachment;
+  readonly attachClip: NodeAttachment;
+  readonly attachSlide: (index: 0 | 1 | 2) => NodeAttachment;
 }
 
 const LIGHT_INK = '#f2f3f5';
@@ -119,24 +116,32 @@ export function bindGallerySurface(
   const poseSlot = createSlot(scope, SlotKind.Vec4, [1, 0, 0, 0] as const);
   const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
   const loadedSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const cfgSlot = createSlot(scope, SlotKind.Scalar, 0);
   const img0 = createSlot(scope, SlotKind.Image, null);
   const img1 = createSlot(scope, SlotKind.Image, null);
   const img2 = createSlot(scope, SlotKind.Image, null);
   const fade0 = createSlot(scope, SlotKind.Scalar, 1);
   const fade1 = createSlot(scope, SlotKind.Scalar, 1);
   const fade2 = createSlot(scope, SlotKind.Scalar, 1);
+  const zeroMatrix = skia().Matrix.scale(0, 0);
+  const xform0 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
+  const xform1 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
+  const xform2 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
 
   const slots: GallerySurfaceSlots = {
     poseSlot: poseSlot.handle,
     alphaSlot: alphaSlot.handle,
     loadedSlot: loadedSlot.handle,
+    cfgSlot: cfgSlot.handle,
     imageSlots: [img0.handle, img1.handle, img2.handle],
     fadeSlots: [fade0.handle, fade1.handle, fade2.handle],
+    transformSlots: [xform0.handle, xform1.handle, xform2.handle],
   };
 
-  const pictureSig = signal<ReactivePictureHandle | null>(null);
   let bindingId: number | null = null;
-  let boundPicture: ReactivePictureHandle | null = null;
+  let canvasNode: NodeHandle | null = null;
+  let clipNode: NodeHandle | null = null;
+  const slideNodes: [NodeHandle | null, NodeHandle | null, NodeHandle | null] = [null, null, null];
 
   const releaseBinding = (): void => {
     if (bindingId !== null) {
@@ -146,48 +151,66 @@ export function bindGallerySurface(
     }
   };
 
+  const tryBind = (): void => {
+    if (
+      bindingId !== null ||
+      canvasNode === null ||
+      clipNode === null ||
+      slideNodes[0] === null ||
+      slideNodes[1] === null ||
+      slideNodes[2] === null
+    ) {
+      return;
+    }
+    const api = hostGallerySurface();
+    if (api !== null) {
+      const res = api.bind(
+        canvasNode,
+        [slideNodes[0], slideNodes[1], slideNodes[2]],
+        clipNode,
+        slots,
+        untrack(specAccessor),
+      );
+      bindingId = res.id;
+    }
+  };
+
   scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
     releaseBinding();
   });
 
-  scope.onResourceDispose(NativeResourcePhase.Picture, () => {
-    if (boundPicture !== null) {
-      const pic = boundPicture;
-      skia().destroyPicture(pic);
-      boundPicture = null;
-      pictureSig(null);
-    }
-  });
-
-  const attach: NodeAttachment = (node: NodeHandle) => {
-    const api = hostGallerySurface();
-    if (api !== null) {
-      const res = api.bind(node, slots, untrack(specAccessor));
-      bindingId = res.id;
-      boundPicture = res.picture;
-      pictureSig(res.picture);
-    }
-
+  const attachCanvas: NodeAttachment = (node: NodeHandle) => {
+    canvasNode = node;
+    tryBind();
     return () => {
+      canvasNode = null;
       if (!scope.closing && !scope.disposed) {
-        let unbindErr: unknown = undefined;
-        let hasUnbindErr = false;
-        try {
-          releaseBinding();
-        } catch (err) {
-          unbindErr = err;
-          hasUnbindErr = true;
-        }
-        if (boundPicture !== null) {
-          const pic = boundPicture;
-          pictureSig(null);
-          deferDisposePicture(pic);
-          boundPicture = null;
-        }
-        if (hasUnbindErr) {
-          throw unbindErr;
-        }
+        releaseBinding();
       }
+    };
+  };
+
+  const attachClip: NodeAttachment = (node: NodeHandle) => {
+    clipNode = node;
+    tryBind();
+    return () => {
+      clipNode = null;
+      if (!scope.closing && !scope.disposed) {
+        releaseBinding();
+      }
+    };
+  };
+
+  const attachSlide = (index: 0 | 1 | 2): NodeAttachment => {
+    return (node: NodeHandle) => {
+      slideNodes[index] = node;
+      tryBind();
+      return () => {
+        slideNodes[index] = null;
+        if (!scope.closing && !scope.disposed) {
+          releaseBinding();
+        }
+      };
     };
   };
 
@@ -217,8 +240,9 @@ export function bindGallerySurface(
     poseSlot,
     alphaSlot,
     loadedSlot,
-    picture: pictureSig,
-    attach,
+    attachCanvas,
+    attachClip,
+    attachSlide,
   };
 }
 
@@ -403,21 +427,17 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
     },
   }));
 
-  const canvasVisual = (): VisualSpec => {
-    const pic = surface.picture();
-    return {
-      // Explicitly block pointer & scroll wheel penetration to underlying pages.
-      hit: HitMode.SelfOnly,
-      layer: { opacity: surface.alphaSlot.handle },
-      underlay: [
-        {
-          op: 'shape',
-          paint: { color: color4f(BACKDROP_HEX, 0.92), antiAlias: true },
-        },
-      ],
-      ...(pic !== null ? { content: [pictureOp(pic, { bounds: autoBounds() })] } : {}),
-    };
-  };
+  const canvasVisual = fixed<VisualSpec>({
+    // Explicitly block pointer & scroll wheel penetration to underlying pages.
+    hit: HitMode.SelfOnly,
+    layer: { opacity: surface.alphaSlot.handle },
+    underlay: [
+      {
+        op: 'shape',
+        paint: { color: color4f(BACKDROP_HEX, 0.92), antiAlias: true },
+      },
+    ],
+  });
 
   const overlayRootA11y = useInteractive(scope, props.interactions, {
     a11y: {
@@ -427,18 +447,44 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
     },
   });
 
+  const bannerFailure = computed(() => {
+    const f = props.store.loadFailure();
+    return f !== null ? { ...f, phase: 'refresh' as const } : null;
+  });
+
   return LimNode(
     {
       style: fullScreenStyle,
       visual: fixed({ hit: HitMode.PassThroughSelf }),
       attach: overlayRootA11y.attach,
     },
-    // 1. Full-screen dark canvas + native GallerySurface picture (HitMode.SelfOnly blocks underlying pages)
-    LimNode({
-      style: fullScreenStyle,
-      visual: canvasVisual,
-      attach: surface.attach,
-    }),
+    // 1. Full-screen dark canvas + native DrawOp::Image slide nodes (zero PictureRecorder re-recording)
+    LimNode(
+      {
+        style: fullScreenStyle,
+        visual: canvasVisual,
+        attach: surface.attachCanvas,
+      },
+      // Painter order: prev (0), next (2), then clipped curr (1) on top.
+      LimNode({
+        style: fullScreenStyle,
+        attach: surface.attachSlide(0),
+      }),
+      LimNode({
+        style: fullScreenStyle,
+        attach: surface.attachSlide(2),
+      }),
+      LimNode(
+        {
+          style: fullScreenStyle,
+          attach: surface.attachClip,
+        },
+        LimNode({
+          style: fullScreenStyle,
+          attach: surface.attachSlide(1),
+        }),
+      ),
+    ),
     // 2. Centered missing-image fallback or native-slot-gated loading indicator
     Show({
       when: () => count() === 0,
@@ -616,6 +662,18 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
           layer: { opacity: surface.alphaSlot.handle },
         }),
       },
+      Show({
+        when: bannerFailure,
+        children: (bannerScope) =>
+          RetryState(bannerScope, {
+            failure: bannerFailure,
+            onRetry: () => props.store.retry(untrack(props.store.loadFailure)?.phase),
+            width: () => Math.min(420, Math.max(200, props.width() - SPACING.lg * 2)),
+            palette: props.palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+          }),
+      }),
       Show({
         when: originalFailed,
         children: (retryScope) =>

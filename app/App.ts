@@ -253,6 +253,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       store: selectors.stores.overlay,
       width: ui.width,
       height: ui.height,
+      imeHeight: ui.imeHeight,
+      lastImeHeight: ui.lastImeHeight,
       safeArea: computed(() => {
         const [top, right, bottom, left] = chromeStore.safeInsets();
         return { top, right, bottom, left };

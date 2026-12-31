@@ -13,7 +13,6 @@ export interface FollowGroupItem {
   readonly name: string;
   readonly count: number;
   readonly tip: string;
-  readonly editable: boolean;
 }
 
 export interface GroupsProjection {

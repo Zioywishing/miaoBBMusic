@@ -95,9 +95,9 @@ export function delivery(route: Route, initial: boolean, switched: boolean, e: P
     watch,
     play: watch && (initial || changed),
     seek: watch && e.seek,
-    supplement: name === 'dynamic' || (watch && !carry),
+    supplement: name === 'dynamic' || name === 'article' || (watch && !carry),
     chapters: carry && changed,
-    focus: watch || name === 'dynamic' || name === 'comments',
+    focus: watch || name === 'dynamic' || name === 'article' || name === 'comments',
     live: name === 'live' && initial && e.room,
   };
 }

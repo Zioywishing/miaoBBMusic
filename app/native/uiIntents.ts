@@ -515,7 +515,10 @@ export type FollowingActionIntent =
   | { readonly kind: 'followingAction'; readonly op: 'openAuthor'; readonly mid: string }
   | ({ readonly kind: 'followingAction' } & CardMenuActionOp)
   | ({ readonly kind: 'followingAction' } & DynamicCardActionOp)
-  | { readonly kind: 'followingAction'; readonly op: 'loadMore' | 'refresh' | 'goLogin' };
+  | {
+      readonly kind: 'followingAction';
+      readonly op: 'openRelations' | 'loadMore' | 'refresh' | 'goLogin';
+    };
 
 export type SpaceActionIntent =
   | {

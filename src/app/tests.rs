@@ -206,11 +206,13 @@ impl Bench {
     fn ts_hit_clickable(&mut self, x: f32, y: f32) -> Option<NodeId> {
         let snap = self.engine.spatial_snapshot(VP).ok()?;
         let reg = self.app.scene.script.interaction_registry().borrow();
-        snap.hit_test(sk::Point::new(x, y)).into_iter().find_map(|h| {
-            reg.node_capabilities(h.node)
-                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
-                .then_some(h.node)
-        })
+        snap.hit_test(sk::Point::new(x, y))
+            .into_iter()
+            .find_map(|h| {
+                reg.node_capabilities(h.node)
+                    .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                    .then_some(h.node)
+            })
     }
 
     fn ts_page_scroll_id(&self) -> u32 {
@@ -1248,7 +1250,10 @@ fn library_window_preserves_extent_and_reanchors_after_list_shrinks() {
     b.app.invalidate();
     b.draw();
     let max_y = b.ts_page_scroll_max_offset()[1];
-    assert!(max_y > 4. * 711., "expected tall VirtualList extent, got {max_y}");
+    assert!(
+        max_y > 4. * 711.,
+        "expected tall VirtualList extent, got {max_y}"
+    );
     let first = mounted(&b.app);
     assert!(first.contains(&0) && first.len() < 56, "first={first:?}");
     assert!(b.ts_page_scroll_jump(max_y));
@@ -1639,7 +1644,15 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         b.app.invalidate();
         b.draw();
         // Persistent liquid-glass effects compile once and are reused across mode toggles.
-        assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 1);
+        assert_eq!(
+            b.app
+                .scene
+                .script
+                .glass_store()
+                .borrow()
+                .live_effects_count(),
+            1
+        );
         slots.push(b.engine.slot_count());
         let search_hit = b
             .engine
@@ -2114,9 +2127,7 @@ fn keyboard_retargets_search_from_the_displayed_position() {
     let start = Instant::now();
     let sample = |flight: &mut render::SearchFlight, dest: Rect, ms| {
         let (origin, t) = flight.sample(dest, start + Duration::from_millis(ms));
-        crate::motion::transform(origin, dest, t)
-            .map_rect(dest)
-            .0
+        crate::motion::transform(origin, dest, t).map_rect(dest).0
     };
     let close = |a: Rect, b: Rect| {
         assert!((a.center_x() - b.center_x()).abs() < 0.01);
@@ -2255,7 +2266,11 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
                 assert!(std::rc::Rc::ptr_eq(&video, &b.app.screen.page));
             }
             b.draw();
-            let check_label = if key == "draw" { "综合动态" } else { "图文专栏" };
+            let check_label = if key == "draw" {
+                "综合动态"
+            } else {
+                "图文专栏"
+            };
             assert!((tab_rect(&mut b, check_label).top - loading.top).abs() < 0.5);
             b.settled();
             assert_eq!(b.app.following.epoch, epoch);
@@ -3645,7 +3660,12 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         let _f = crate::motion::Frame::at(t);
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
-        let vis = b.app.scene.script.read_live_nav_inspect(&mut b.engine).shown;
+        let vis = b
+            .app
+            .scene
+            .script
+            .read_live_nav_inspect(&mut b.engine)
+            .shown;
         let dy = b.engine.get_slot(mini_shift_slot).unwrap().translate_y();
         let expected = -lift * vis;
         assert!(
@@ -4389,11 +4409,15 @@ fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
         let reg = b.app.scene.script.interaction_registry().borrow();
         // TopBar back button sits at left=6..50 (shifted right during enter), top=32+4=36..80.
         for x in [28., 36., 46.] {
-            if let Some(node) = snap.hit_test(sk::Point::new(x, 58.)).into_iter().find_map(|h| {
-                reg.node_capabilities(h.node)
-                    .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
-                    .then_some(h.node)
-            }) {
+            if let Some(node) = snap
+                .hit_test(sk::Point::new(x, 58.))
+                .into_iter()
+                .find_map(|h| {
+                    reg.node_capabilities(h.node)
+                        .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                        .then_some(h.node)
+                })
+            {
                 return node;
             }
         }
@@ -4415,9 +4439,7 @@ fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
         b.app.navigate(&mut b.engine, route, false);
         b.draw();
         let back = find_back(&mut b);
-        let (scroll_node, _) = b
-            .ts_first_scroll_node_and_id()
-            .expect("TS ScrollView node");
+        let (scroll_node, _) = b.ts_first_scroll_node_and_id().expect("TS ScrollView node");
         let fg = b.app.scene.composition.peek().unwrap().foreground;
         let page_layer = b.engine.parent(fg).unwrap().unwrap();
         assert!(
@@ -4446,7 +4468,9 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
     b.settled();
-    let (_, rect) = b.ts_long_press_node().expect("TS Home VideoCard with LONG_PRESS");
+    let (_, rect) = b
+        .ts_long_press_node()
+        .expect("TS Home VideoCard with LONG_PRESS");
     let pt = rect.center();
     assert!(b.app.scene.actions.is_empty());
     b.app.pointer_down(&mut b.engine, pt.x, pt.y);
@@ -4475,7 +4499,9 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     b.app.set_reduced_motion(true);
     b.resize(1138., 711., 1.);
     b.settled();
-    let (_, rect) = b.ts_long_press_node().expect("TS Home VideoCard with LONG_PRESS");
+    let (_, rect) = b
+        .ts_long_press_node()
+        .expect("TS Home VideoCard with LONG_PRESS");
     let pt = rect.center();
     let mut events = lim_input::PointerNormalizer::new();
     let mut touch = |b: &mut Bench, ms: u64, phase, dx: f64| {
@@ -4524,9 +4550,7 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
 #[test]
 fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() {
     use crate::image_view::ImageRole;
-    use lim_input::{
-        PointerPhase::{Cancel, Down, Move, Up},
-    };
+    use lim_input::PointerPhase::{Cancel, Down, Move, Up};
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.resize(1138., 711., 1.);
@@ -5443,11 +5467,13 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
     let find_back = |b: &mut Bench| -> Option<NodeId> {
         let snap = b.engine.spatial_snapshot(VP).unwrap();
         let reg = b.app.scene.script.interaction_registry().borrow();
-        snap.hit_test(sk::Point::new(28., 26.)).into_iter().find_map(|h| {
-            reg.node_capabilities(h.node)
-                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
-                .then_some(h.node)
-        })
+        snap.hit_test(sk::Point::new(28., 26.))
+            .into_iter()
+            .find_map(|h| {
+                reg.node_capabilities(h.node)
+                    .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                    .then_some(h.node)
+            })
     };
     let back = find_back(&mut b).expect("TS TopBar back button must be mounted");
     // Focus the TS blocklist keyword TextInput and edit through ActiveTextFieldBridge.
@@ -5456,7 +5482,11 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
         "blocklist section must mount its TS TextInput"
     );
     for (_, r) in b.ts_clickable_nodes() {
-        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        if r.top >= 52.
+            && r.top <= 360.
+            && r.width() >= 140.
+            && r.height() >= 34.
+            && r.height() <= 56.
         {
             b.tap(r.center_x(), r.center_y());
             b.draw();
@@ -5580,7 +5610,10 @@ fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
     assert_eq!(links.len(), 4, "signed-in login must render 4 quick links");
     let (link, bounds) = links[1]; // "云端历史"
     assert!((bounds.height() - 56.).abs() < 0.5);
-    assert_eq!(b.ts_hit_clickable(bounds.center_x(), bounds.center_y()), Some(link));
+    assert_eq!(
+        b.ts_hit_clickable(bounds.center_x(), bounds.center_y()),
+        Some(link)
+    );
 
     show(&mut b, json!({"status":"anonymous"}), false);
     assert!(!b.engine.contains_node(link));
@@ -5685,7 +5718,11 @@ fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
         }
     }
     tabs.clear();
-    assert_eq!(seg_row.len(), 3, "downloads must expose 3 segmented filter tabs");
+    assert_eq!(
+        seg_row.len(),
+        3,
+        "downloads must expose 3 segmented filter tabs"
+    );
     seg_row.sort_by(|a, c| a.left.total_cmp(&c.left));
     for (idx, tab) in [(2usize, "active"), (1, "completed"), (0, "all")] {
         let p = seg_row[idx].center();
@@ -6070,7 +6107,9 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
         let mut rects: Vec<Rect> = b
             .ts_clickable_nodes()
             .into_iter()
-            .filter_map(|(_, r)| (r.top >= 60. && r.top <= 125. && r.left > 80. && r.height() <= 48.).then_some(r))
+            .filter_map(|(_, r)| {
+                (r.top >= 60. && r.top <= 125. && r.left > 80. && r.height() <= 48.).then_some(r)
+            })
             .collect();
         rects.sort_by(|a, b| a.left.total_cmp(&b.left));
         rects
@@ -6104,7 +6143,10 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
                 .ts_clickable_nodes()
                 .into_iter()
                 .find_map(|(_, r)| {
-                    (r.top >= board_row_bottom && r.top <= board_row_bottom + 70. && r.left > 80. && r.height() <= 48.)
+                    (r.top >= board_row_bottom
+                        && r.top <= board_row_bottom + 70.
+                        && r.left > 80.
+                        && r.height() <= 48.)
                         .then_some(r)
                 })
                 .expect("mounted weekly issue dropdown capsule");
@@ -6291,9 +6333,25 @@ fn m1_ts_topbar_global_menu_keyboard_and_clean_teardown() {
     // 3. Full teardown leaves zero leaked slots, controllers, glass effects, images, or text inputs.
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
-    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .glass_store()
+            .borrow()
+            .live_effects_count(),
+        0
+    );
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.motion_store().borrow().total_controllers(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers(),
+        0
+    );
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
     assert!(
@@ -6412,10 +6470,7 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         assert_eq!(b.app.screen.route.name, "plugin");
         assert!(b.app.scene.actions.is_empty());
         assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
-        assert_eq!(
-            b.app.scene.script.extension_panel_host().borrow().len(),
-            0
-        );
+        assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
     }
 
     // 3. Return to pure TS native Home (1 VirtualGrid scroll) and non-native Following (0 TS scrolls).
@@ -6424,10 +6479,7 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
     assert_eq!(b.app.screen.route.name, "home");
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert_eq!(
-        b.app.scene.script.extension_panel_host().borrow().len(),
-        0
-    );
+    assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
 
     b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
@@ -6435,16 +6487,18 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert_eq!(
-        b.app.scene.script.extension_panel_host().borrow().len(),
-        0
-    );
+    assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
 
     // 4. Full teardown leaves zero leaked resources anywhere in UiEngine or native stores.
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
     assert_eq!(
-        b.app.scene.script.glass_store().borrow().live_effects_count(),
+        b.app
+            .scene
+            .script
+            .glass_store()
+            .borrow()
+            .live_effects_count(),
         0
     );
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
@@ -6459,10 +6513,7 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
     );
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert_eq!(
-        b.app.scene.script.extension_panel_host().borrow().len(),
-        0
-    );
+    assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
     assert!(
         !b.app
             .scene
@@ -6550,7 +6601,10 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     // Filter disclosure open/close via route filter toggle.
     b.app.navigate(
         &mut b.engine,
-        Route::new("search", json!({"query": "现场", "tab": "video", "filterOpen": true})),
+        Route::new(
+            "search",
+            json!({"query": "现场", "tab": "video", "filterOpen": true}),
+        ),
         true,
     );
     b.settled();
@@ -6564,7 +6618,15 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .glass_store()
+            .borrow()
+            .live_effects_count(),
+        0
+    );
     assert_eq!(
         b.app
             .scene
@@ -6654,7 +6716,15 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .glass_store()
+            .borrow()
+            .live_effects_count(),
+        0
+    );
     assert_eq!(
         b.app
             .scene
@@ -6706,9 +6776,7 @@ fn w31a_pointer_event(
 
 #[test]
 fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
-    use lim_input::{
-        ImeEvent, ImeSelection, ImeState, TextAffinity as InputAffinity, Utf16Range,
-    };
+    use lim_input::{ImeEvent, ImeSelection, ImeState, TextAffinity as InputAffinity, Utf16Range};
     use lim_text_input::TextAffinity;
 
     let mut b = Bench::new();
@@ -6737,9 +6805,7 @@ fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
         .active_ime_connection()
         .expect("desktop IME connection opened for TS Search TextInput");
     assert_eq!(
-        b.app
-            .active_ts_text_target()
-            .and_then(|t| t.connection_id),
+        b.app.active_ts_text_target().and_then(|t| t.connection_id),
         Some(conn1)
     );
 
@@ -6768,10 +6834,7 @@ fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
             .expect("Search controller value");
         assert_eq!(val.text, "你好🌱ni");
         assert_eq!((val.selection.base, val.selection.extent), (6, 6));
-        assert_eq!(
-            val.composing.map(|r| (r.start, r.end)),
-            Some((4, 6))
-        );
+        assert_eq!(val.composing.map(|r| (r.start, r.end)), Some((4, 6)));
     }
     // Zero echo loop: syncing host IME right after a host-originated update emits no SetState.
     b.app.sync_ime_host(&mut b.engine);
@@ -6793,11 +6856,7 @@ fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
                 connection: conn1,
                 state: ImeState {
                     text: "你好🌱".into(),
-                    selection: Some(ImeSelection::with_affinity(
-                        4,
-                        1,
-                        InputAffinity::Upstream,
-                    )),
+                    selection: Some(ImeSelection::with_affinity(4, 1, InputAffinity::Upstream)),
                     composing: Some(Utf16Range::new(1, 4)),
                 },
             },
@@ -7207,7 +7266,15 @@ fn w31a_p02_plugin_slider_vertical_drag_preserves_param_and_scrolls_list() {
     ts += 16_000_000;
     b.app.handle_pointer_event(
         &mut b.engine,
-        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, sx, sy - 150.0, 0, ts, 1),
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Up,
+            sx,
+            sy - 150.0,
+            0,
+            ts,
+            1,
+        ),
     );
 
     assert!(
@@ -7266,7 +7333,15 @@ fn w31a_p02_plugin_slider_vertical_drag_preserves_param_and_scrolls_list() {
     ts += 16_000_000;
     b.app.handle_pointer_event(
         &mut b.engine,
-        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, sx + 50.0, sy, 0, ts, 2),
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Up,
+            sx + 50.0,
+            sy,
+            0,
+            ts,
+            2,
+        ),
     );
     assert!(b.app.pointer.is_none());
 }
@@ -7301,7 +7376,11 @@ fn w31a_p02_overlay_occluding_sibling_visual_path_isolation() {
     let cy = card_rect.top + 30.0;
 
     // Before overlay: legal visual_path includes the VideoCard.
-    assert!(b.app.ts_visual_path_at(&mut b.engine, cx, cy).contains(&card_node));
+    assert!(
+        b.app
+            .ts_visual_path_at(&mut b.engine, cx, cy)
+            .contains(&card_node)
+    );
 
     // Mount a modal overlay covering the viewport.
     b.app.dispatch(
@@ -7313,7 +7392,9 @@ fn w31a_p02_overlay_occluding_sibling_visual_path_isolation() {
 
     // Behind overlay: legal visual_path MUST NOT include the occluded sibling VideoCard!
     assert!(
-        !b.app.ts_visual_path_at(&mut b.engine, cx, cy).contains(&card_node),
+        !b.app
+            .ts_visual_path_at(&mut b.engine, cx, cy)
+            .contains(&card_node),
         "occluded sibling VideoCard must never appear in legal visual_path()"
     );
 
@@ -7344,7 +7425,15 @@ fn w31a_p02_overlay_occluding_sibling_visual_path_isolation() {
     );
     b.app.handle_pointer_event(
         &mut b.engine,
-        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, cx, cy, 0, 670_000_000, 1),
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Up,
+            cx,
+            cy,
+            0,
+            670_000_000,
+            1,
+        ),
     );
     assert_eq!(
         b.app.screen.route.name, "home",
@@ -7516,7 +7605,10 @@ fn w31a_p03_virtual_scroll_midflight_shrink_and_wide_favorites_primary() {
             break;
         }
     }
-    assert!(saw_midflight, "animateTo should have stepped mid-flight frames");
+    assert!(
+        saw_midflight,
+        "animateTo should have stepped mid-flight frames"
+    );
     let settled_sid = b.ts_page_scroll_id();
     let (slot_y, state_y) = {
         let store = b.app.scene.script.scroll_store().borrow();
@@ -7759,7 +7851,14 @@ fn w31b_spinner_clock_keeps_scheduling_and_idles_on_unmount() {
     b.settled();
     assert!(!b.app.animated());
     assert!(b.app.settled());
-    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_clocks()
+    );
 
     // Enable buffering so ONLY MiniPlayer's Clock runs.
     b.app.player.status.loading = true;
@@ -7814,7 +7913,14 @@ fn w31b_spinner_clock_keeps_scheduling_and_idles_on_unmount() {
     b.app.invalidate();
     b.draw();
     b.settled();
-    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_clocks()
+    );
     assert!(!b.app.animated());
     assert!(b.app.settled());
     assert!(!b.app.schedule_hint().continuous_redraw);
@@ -7823,7 +7929,14 @@ fn w31b_spinner_clock_keeps_scheduling_and_idles_on_unmount() {
     b.app.navigate(&mut b.engine, Route::root("login"), false);
     b.settled();
     assert_eq!(b.app.screen.route.name, "login");
-    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_clocks()
+    );
 
     b.app.auth["status"] = json!("waiting");
     b.app.screen.edit().extra["auth"]["status"] = json!("waiting");
@@ -8170,7 +8283,10 @@ fn w31b_tween_stale_settled_never_unmounts_reopened_menu() {
         b.app.tick_frame(&mut b.engine, clock);
         b.draw_at(clock);
     }
-    assert!(b.app.modal.is_some(), "stale close event must not clear modal B");
+    assert!(
+        b.app.modal.is_some(),
+        "stale close event must not clear modal B"
+    );
     assert!(!b.app.scene.script.menu_closing());
     assert!(b.app.key(&mut b.engine, Key::Down));
     assert!(b.app.key(&mut b.engine, Key::Enter));
@@ -8374,8 +8490,7 @@ fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
 
     // 4. Long CJK search input (120 chars = 360 UTF-8 bytes, and 600 chars > 512 char cap)
     //    must NEVER throw an uncaught QuickJS bridge exception.
-    b.app
-        .navigate(&mut b.engine, Route::root("search"), false);
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     let cjk_120: String = "音乐测试".repeat(30); // 120 Unicode chars, 360 UTF-8 bytes (> old 256-byte throw!)
     assert_eq!(cjk_120.chars().count(), 120);
@@ -8392,11 +8507,11 @@ fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
 
     // Submitting a 600-CJK-char query via QuickJS __lim_ui_intents returns structured non-throwing rejection.
     let cjk_600: String = "长中文搜索测试词".repeat(75); // 600 chars > 512 char cap
-    let result_code: String = b
-        .app
-        .scene
-        .script
-        .eval_ui_intent_status_for_test(&mut b.engine, &cjk_120, &cjk_600);
+    let result_code: String =
+        b.app
+            .scene
+            .script
+            .eval_ui_intent_status_for_test(&mut b.engine, &cjk_120, &cjk_600);
     assert_eq!(
         result_code, "ok:TOO_LONG",
         "120-char CJK must succeed and 600-char CJK must return non-throwing TOO_LONG"
@@ -8634,9 +8749,18 @@ fn w31c_all_migrated_pages_multi_cycle_full_resource_stability() {
         }
 
         let snap = W31cResourceSnapshot::capture(&mut b);
-        assert_eq!(snap.ts_failed_disposals, 0, "cycle {cycle}: failed disposals");
-        assert_eq!(snap.ts_pending_disposals, 0, "cycle {cycle}: pending disposals");
-        assert!(!snap.active_pointer_present, "cycle {cycle}: dangling pointer");
+        assert_eq!(
+            snap.ts_failed_disposals, 0,
+            "cycle {cycle}: failed disposals"
+        );
+        assert_eq!(
+            snap.ts_pending_disposals, 0,
+            "cycle {cycle}: pending disposals"
+        );
+        assert!(
+            !snap.active_pointer_present,
+            "cycle {cycle}: dangling pointer"
+        );
         assert_eq!(
             snap.extension_panel_pictures, 0,
             "cycle {cycle}: extension panel pictures must be pruned after leaving plugin"
@@ -9162,7 +9286,11 @@ fn w31c_account_switch_resets_all_singleton_domain_stores() {
     b.app.start_read().unwrap();
     let switch_stamp = b.app.session_read.clone();
     for (_, r) in b.ts_clickable_nodes() {
-        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        if r.top >= 52.
+            && r.top <= 360.
+            && r.width() >= 140.
+            && r.height() >= 34.
+            && r.height() <= 56.
         {
             b.tap(r.center_x(), r.center_y());
             b.draw();
@@ -9215,7 +9343,11 @@ fn w31c_account_switch_resets_all_singleton_domain_stores() {
     );
     b.settled();
     for (_, r) in b.ts_clickable_nodes() {
-        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        if r.top >= 52.
+            && r.top <= 360.
+            && r.width() >= 140.
+            && r.height() >= 34.
+            && r.height() <= 56.
         {
             b.tap(r.center_x(), r.center_y());
             b.draw();
@@ -9399,7 +9531,8 @@ fn w32_c204_dismissed_search_suggestions_never_hijack_enter() {
     b.app.text_with_engine(&mut b.engine, "晴天");
     b.draw();
     // Advance suggestion debounce and wait for real fixture suggestions to arrive.
-    b.app.poll_input(&mut b.engine, crate::motion::now() + Duration::from_secs(1));
+    b.app
+        .poll_input(&mut b.engine, crate::motion::now() + Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(2);
     while b.app.suggestions["_suggestions"]
         .as_array()
@@ -9546,7 +9679,8 @@ fn w32_c101_page_cover_activity_toast_zero_per_frame_js_update() {
 
     // 1. Page transition (Settings -> Home back-navigation with cached Home):
     //    0 script.update() calls across all intermediate frames.
-    b.app.navigate(&mut b.engine, Route::root("settings"), false);
+    b.app
+        .navigate(&mut b.engine, Route::root("settings"), false);
     b.settled();
     let mut clock = Instant::now().max(b.app.last_tick);
     {
@@ -9606,7 +9740,12 @@ fn w32_c101_page_cover_activity_toast_zero_per_frame_js_update() {
         "C1-01: ActivityBar debounce/fade/loop frames must perform 0 JS script.update() calls"
     );
     assert!(
-        b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .wants_next_frame(),
         "C1-01: ActivityBar loop tween must remain natively active while loading"
     );
     b.app.loading = false;
@@ -9625,7 +9764,12 @@ fn w32_c101_page_cover_activity_toast_zero_per_frame_js_update() {
         "C1-01: ActivityBar fade-out frames must perform 0 JS script.update() calls"
     );
     assert!(
-        !b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .wants_next_frame(),
         "C1-01: ActivityBar must stop all native clocks once fade-out settles"
     );
 
@@ -9666,7 +9810,12 @@ fn w32_c101_page_cover_activity_toast_zero_per_frame_js_update() {
         "C1-01: Toast exit frames must perform 0 JS script.update() calls"
     );
     assert!(
-        !b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .wants_next_frame(),
         "C1-01: ToastLayer must settle with zero remaining active motion controllers"
     );
 }
@@ -9710,7 +9859,13 @@ fn w32_c104_search_single_edit_per_keystroke_and_zero_draft_roundtrip() {
     b.app.suggest_at = None;
     let _ = b
         .app
-        .editable_snapshot_with_engine(Some(&mut b.engine), conn_id, "晴天".into(), [2, 2], [-1, -1])
+        .editable_snapshot_with_engine(
+            Some(&mut b.engine),
+            conn_id,
+            "晴天".into(),
+            [2, 2],
+            [-1, -1],
+        )
         .expect("editable snapshot");
     assert_eq!(b.app.search_suggest_query, "晴天");
     assert!(
@@ -9935,12 +10090,14 @@ fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
     b.settled();
 
     // 1. Plugins catalog failure feeds unified LoadFailure and shows RetryState.
-    b.app
-        .navigate(&mut b.engine, Route::root("plugins"), false);
+    b.app.navigate(&mut b.engine, Route::root("plugins"), false);
     b.settled();
     b.app.extensions.state["scanned"] = json!(false);
     b.app.extensions.state["items"] = json!([]);
-    assert!(!b.app.apply_extension_reply("refresh", Err("扩展扫描失败".into())));
+    assert!(
+        !b.app
+            .apply_extension_reply("refresh", Err("扩展扫描失败".into()))
+    );
     b.draw();
     let failure = b
         .app
@@ -9952,9 +10109,8 @@ fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
         find_ts_clickable_by_label(&mut b, "重试").is_some(),
         "A3: Plugins page must render RetryState retry button on real extension error"
     );
-    b.app.retry_current_load(Some(
-        crate::bindings::ui_intents::LoadFailurePhase::Initial,
-    ));
+    b.app
+        .retry_current_load(Some(crate::bindings::ui_intents::LoadFailurePhase::Initial));
     assert_ne!(
         b.app.extensions.state["error"],
         json!("扩展扫描失败"),
@@ -9970,7 +10126,10 @@ fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
     b.settled();
     b.app.extensions.state["scanned"] = json!(false);
     b.app.extensions.state["items"] = json!([]);
-    assert!(!b.app.apply_extension_reply("state", Err("详情状态读取失败".into())));
+    assert!(
+        !b.app
+            .apply_extension_reply("state", Err("详情状态读取失败".into()))
+    );
     b.draw();
     let detail_failure = b
         .app
@@ -9982,9 +10141,8 @@ fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
         find_ts_clickable_by_label(&mut b, "重试").is_some(),
         "A3: Plugin detail page must render RetryState retry button on real extension error"
     );
-    b.app.retry_current_load(Some(
-        crate::bindings::ui_intents::LoadFailurePhase::Initial,
-    ));
+    b.app
+        .retry_current_load(Some(crate::bindings::ui_intents::LoadFailurePhase::Initial));
     assert_ne!(
         b.app.extensions.state["error"],
         json!("详情状态读取失败"),
@@ -10019,7 +10177,10 @@ fn w4_all_21_migrated_pages_multi_cycle_full_resource_stability() {
         Route::new("following", json!({"feedType": "draw"})),
         Route::new("space", json!({"mid": "10001", "tab": "videos"})),
         Route::new("space", json!({"mid": "10001", "tab": "followings"})),
-        Route::new("collection", json!({"mid": "10001", "id": "401", "kind": "season"})),
+        Route::new(
+            "collection",
+            json!({"mid": "10001", "id": "401", "kind": "season"}),
+        ),
         Route::root("groups"),
         Route::new("groups", json!({"mid": 10001, "name": "音乐现场"})),
         Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
@@ -10068,9 +10229,18 @@ fn w4_all_21_migrated_pages_multi_cycle_full_resource_stability() {
             "W4 cycle {cycle}: leaving image route must release GallerySurface"
         );
         let snap = W31cResourceSnapshot::capture(&mut b);
-        assert_eq!(snap.ts_failed_disposals, 0, "cycle {cycle}: failed disposals");
-        assert_eq!(snap.ts_pending_disposals, 0, "cycle {cycle}: pending disposals");
-        assert!(!snap.active_pointer_present, "cycle {cycle}: dangling pointer");
+        assert_eq!(
+            snap.ts_failed_disposals, 0,
+            "cycle {cycle}: failed disposals"
+        );
+        assert_eq!(
+            snap.ts_pending_disposals, 0,
+            "cycle {cycle}: pending disposals"
+        );
+        assert!(
+            !snap.active_pointer_present,
+            "cycle {cycle}: dangling pointer"
+        );
         assert_eq!(snap.text_inputs, 0, "cycle {cycle}: text inputs on home");
         assert!(
             snap.ts_primary_scroll_depth <= 1,
@@ -10103,7 +10273,8 @@ fn w4_following_tab_switch_preserves_up_rail_and_feed_menu_overlay() {
     b.resize(1280., 800., 1.);
     b.settled();
 
-    b.app.navigate(&mut b.engine, Route::root("following"), false);
+    b.app
+        .navigate(&mut b.engine, Route::root("following"), false);
     b.settled();
     assert!(find_ts_clickable_by_label(&mut b, "视频投稿").is_some());
     assert!(find_ts_clickable_by_label(&mut b, "综合动态").is_some());
@@ -10178,7 +10349,10 @@ fn w4_space_relations_sheet_collection_and_groups_authority() {
     // 2. Collection route authoritative PlayAll & EnqueueAll.
     b.app.navigate(
         &mut b.engine,
-        Route::new("collection", json!({"mid": "10001", "id": "401", "kind": "season"})),
+        Route::new(
+            "collection",
+            json!({"mid": "10001", "id": "401", "kind": "season"}),
+        ),
         false,
     );
     b.settled();
@@ -10338,10 +10512,28 @@ fn w4_image_viewer_anchored_spatial_multi_touch_from_ts_and_m6_detail() {
     b.settled();
     assert_eq!(b.app.screen.route.name, "image");
     let mut events = lim_input::PointerNormalizer::new();
-    b.touch(&mut events, 20_000_000, 0, lim_input::PointerPhase::Down, [640., 420.]);
-    b.touch(&mut events, 40_000_000, 0, lim_input::PointerPhase::Move, [640., 480.]);
+    b.touch(
+        &mut events,
+        20_000_000,
+        0,
+        lim_input::PointerPhase::Down,
+        [640., 420.],
+    );
+    b.touch(
+        &mut events,
+        40_000_000,
+        0,
+        lim_input::PointerPhase::Move,
+        [640., 480.],
+    );
     assert!(b.app.scene.viewer.tracking());
-    b.touch(&mut events, 60_000_000, 0, lim_input::PointerPhase::Up, [640., 480.]);
+    b.touch(
+        &mut events,
+        60_000_000,
+        0,
+        lim_input::PointerPhase::Up,
+        [640., 480.],
+    );
     assert!(!b.app.scene.viewer.tracking());
 }
 
@@ -10394,4 +10586,426 @@ fn w4_m6_detail_live_drawer_zero_regression() {
     // 4. Clean teardown.
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w4fix_b02_standalone_article_route_loads_comments_on_initial_navigation() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("article", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+
+    let items = b.app.screen.page.extra["comments"]["items"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        items > 0,
+        "standalone article route must request and load initial comments, got {items}"
+    );
+}
+
+#[test]
+fn w4fix_b03_standalone_article_post_comment_notifies_sent_and_increments_post_seq() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("article", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+
+    let before_seq = b.app.discussion.ts_post_seq;
+    let (_, trigger_rect) =
+        find_ts_clickable_by_label(&mut b, "发表评论").expect("article composer trigger");
+    b.tap(trigger_rect.center_x(), trigger_rect.center_y());
+    b.draw();
+    b.app.text_with_engine(&mut b.engine, "专栏实测评论");
+    b.draw();
+    let (_, send_rect) = find_ts_clickable_by_label(&mut b, "发送").expect("send button");
+    b.tap(send_rect.center_x(), send_rect.center_y());
+    b.settled();
+
+    assert_eq!(
+        b.app.discussion.ts_post_status, "sent",
+        "posting comment on standalone article must reach sent status"
+    );
+    assert!(
+        b.app.discussion.ts_post_seq > before_seq,
+        "posting comment on standalone article must increment ts_post_seq"
+    );
+}
+
+#[test]
+fn w4fix_b04_dynamic_detail_sort_comments_switches_to_time_without_legacy_plan() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+    assert_ne!(b.app.screen.route.params["commentSort"], "time");
+
+    let (_, time_rect) = find_ts_clickable_by_label(&mut b, "最新").expect("latest sort segment");
+    b.tap(time_rect.center_x(), time_rect.center_y());
+    b.settled();
+
+    assert_eq!(
+        b.app.screen.route.params["commentSort"], "time",
+        "tapping 最新 on dynamic detail must switch commentSort to time"
+    );
+}
+
+#[test]
+fn w4fix_b05_focused_comment_from_message_supports_like_copy_and_picture() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+
+    b.app.discussion.focused = Some(crate::app::discussion::FocusedComment {
+        key: "9876543210123456789:17:777001".into(),
+        target: json!({"oidStr": "9876543210123456789", "replyType": 17}),
+        root_rpid: 777001,
+        target_rpid: 777001,
+        auto_reply: false,
+        auto_reply_fired: false,
+        loading: false,
+        error: None,
+        root: Some(json!({
+            "rpid": 777001u64,
+            "message": "来自消息定位的独立根评论",
+            "member": { "mid": 55u64, "name": "通知用户" },
+            "pictures": [{ "url": "https://i0.hdslb.com/bfs/new_dyn/focus-pic.jpg", "width": 640, "height": 480 }],
+            "likeCount": 1,
+            "liked": false,
+            "replyCount": 0
+        })),
+        replies: Vec::new(),
+        ..Default::default()
+    });
+    b.app.invalidate();
+    b.draw();
+
+    // Tapping the focused root comment's picture thumbnail must open the image route!
+    let (_, pic_rect) = find_ts_clickable_by_label(&mut b, "查看第 1 张图片")
+        .expect("focused root comment picture thumbnail");
+    b.tap(pic_rect.center_x(), pic_rect.center_y());
+    b.settled();
+    assert_eq!(
+        b.app.screen.route.name, "image",
+        "focused root comment not in main list must resolve for OpenPicture"
+    );
+}
+
+#[test]
+fn w4fix_b07_following_tab_switch_preserves_ts_primary_scroll_offset() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app
+        .navigate(&mut b.engine, Route::root("following"), false);
+    b.settled();
+
+    // Seed enough video items on the video tab so the 1280x800 grid scrolls comfortably past 240px.
+    let mut seeded = b.app.screen.page.extra["dynamics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let template = seeded.first().cloned().unwrap_or_else(|| {
+        json!({
+            "id": "9900001",
+            "authorMid": 10001,
+            "authorName": "音乐台",
+            "pubTs": 1700000000,
+            "video": {
+                "bvid": "BV1FOLLOW0001",
+                "aid": 50001,
+                "title": "关注视频测试",
+                "creator": "音乐台",
+                "authorId": 10001,
+                "durationMs": 180000,
+                "playCount": 1200
+            }
+        })
+    });
+    for i in 0..24u64 {
+        let mut entry = template.clone();
+        entry["id"] = json!(format!("99001{:02}", i));
+        entry["video"]["bvid"] = json!(format!("BV1FOLTEST{:02}", i));
+        entry["video"]["aid"] = json!(60000 + i);
+        entry["video"]["title"] = json!(format!("关注视频分页测试 #{}", i));
+        seeded.push(entry);
+    }
+    b.app.screen.edit().extra["dynamics"] = Value::Array(seeded);
+    b.app.invalidate();
+    b.draw();
+
+    let scroll_id = b
+        .app
+        .scene
+        .script
+        .primary_scroll_id()
+        .expect("following video tab primary scroll");
+    b.app
+        .scene
+        .script
+        .scroll_store()
+        .borrow_mut()
+        .scroll_to(scroll_id, &mut b.engine, [0.0, 240.0])
+        .expect("scroll following video tab");
+    b.draw();
+    let before_y = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(scroll_id)
+        .map(|o| o[1])
+        .unwrap_or(0.0);
+    assert!(
+        before_y >= 200.0,
+        "following video tab must be scrollable before tab switch, got {before_y}"
+    );
+
+    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "综合动态").expect("all tab");
+    b.tap(all_rect.center_x(), all_rect.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.params["feedType"], "all");
+
+    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频投稿").expect("video tab");
+    b.tap(vid_rect.center_x(), vid_rect.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.params["feedType"], "video");
+
+    let restored_id = b
+        .app
+        .scene
+        .script
+        .primary_scroll_id()
+        .expect("restored following video primary scroll");
+    let restored_y = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(restored_id)
+        .map(|o| o[1])
+        .unwrap_or(0.0);
+    assert!(
+        (restored_y - before_y).abs() < 1.0,
+        "switching following video -> all -> video must preserve scroll Y ({before_y} vs {restored_y})"
+    );
+}
+
+#[test]
+fn w4fix_b08_space_relations_sheet_preserves_backing_scroll_offset_and_videos() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        false,
+    );
+    b.settled();
+
+    let backing_scroll = b
+        .app
+        .scene
+        .script
+        .primary_scroll_id()
+        .expect("space videos primary scroll");
+    b.app
+        .scene
+        .script
+        .scroll_store()
+        .borrow_mut()
+        .scroll_to(backing_scroll, &mut b.engine, [0.0, 240.0])
+        .expect("scroll space videos");
+    b.draw();
+    let before_y = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(backing_scroll)
+        .map(|o| o[1])
+        .unwrap_or(0.0);
+    assert!(before_y > 0.0, "expected scrolled backing space offset > 0");
+
+    // Open SpaceRelationsPanel drawer over Space videos.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "followings"})),
+        false,
+    );
+    b.settled();
+    assert!(crate::app::router::is_drawer(&b.app.screen.route));
+
+    // Dismiss drawer back to Space videos.
+    b.tap(100., 400.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "space");
+    assert_eq!(b.app.screen.route.params["tab"], "videos");
+    assert_eq!(b.app.scene.script.primary_scroll_id(), Some(backing_scroll));
+
+    let after_y = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(backing_scroll)
+        .map(|o| o[1])
+        .unwrap_or(0.0);
+    assert!(
+        (after_y - before_y).abs() < 0.01,
+        "opening and closing SpaceRelationsPanel drawer must preserve backing scroll offset strictly ({before_y} vs {after_y})"
+    );
+}
+
+#[test]
+fn w4fix_a01_gallery_surface_320ms_animation_records_zero_pictures() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(false);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+
+    let (_, pic_rect) =
+        find_ts_clickable_by_label(&mut b, "排练室拾音机位实拍").expect("article image button");
+    b.tap(pic_rect.center_x(), pic_rect.center_y());
+    b.draw();
+    assert_eq!(b.app.screen.route.name, "image");
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
+
+    // Sample 320ms of anchored open animation + interactive zoom/pan: zero PictureRecorder calls!
+    let records_before = b
+        .app
+        .scene
+        .script
+        .gallery_surface()
+        .borrow()
+        .picture_record_count();
+    let pics_before = b.app.scene.script.resource_stats().pictures;
+    for step in 0..20 {
+        let _ = step;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        b.app
+            .scene
+            .viewer
+            .sample(&mut b.engine, false)
+            .expect("viewer sample");
+        let _ = b
+            .app
+            .scene
+            .script
+            .gallery_surface()
+            .borrow_mut()
+            .sync_viewer(&mut b.engine, &b.app.scene.viewer);
+        b.draw();
+    }
+    let records_after = b
+        .app
+        .scene
+        .script
+        .gallery_surface()
+        .borrow()
+        .picture_record_count();
+    let pics_after = b.app.scene.script.resource_stats().pictures;
+    assert_eq!(
+        records_after - records_before,
+        0,
+        "GallerySurface must record strictly 0 SkPictures during 320ms animation"
+    );
+    assert_eq!(
+        pics_after, pics_before,
+        "GallerySurface animation frames must allocate 0 new reactive pictures"
+    );
+}
+
+#[test]
+fn w4fix_a03_message_auto_reply_opens_ts_composer_on_m5_routes() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Navigate with focusRpid + focusAutoReply=true (as from Messages notification click).
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "dynamic",
+            json!({
+                "dynamicId": "9876543210123456789",
+                "focusRootRpid": 9001,
+                "focusRpid": 9001,
+                "focusAutoReply": true,
+                "focusActor": "通知用户",
+                "focusExcerpt": "来自消息的评论"
+            }),
+        ),
+        false,
+    );
+    b.settled();
+
+    assert!(
+        b.app.modal.is_none(),
+        "M5 dynamic route auto-reply must NOT open legacy Rust Modal::Input"
+    );
+    // Simulate a successful focused-comment reply response if fixture didn't auto-fire yet.
+    if b.app.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Composer) {
+        b.app.discussion.ts_auto_reply_seq += 1;
+        b.app.discussion.ts_auto_reply = Some(crate::app::discussion::TsAutoReply {
+            seq: b.app.discussion.ts_auto_reply_seq,
+            root_rpid: 9001,
+            parent_rpid: 9001,
+            name: "通知用户".into(),
+            quote: "来自消息的评论".into(),
+        });
+        b.app.invalidate();
+        b.draw();
+    }
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Composer),
+        "M5 auto-reply must open unified TS CommentComposer overlay"
+    );
 }

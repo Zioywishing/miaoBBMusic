@@ -548,10 +548,15 @@ impl App {
                         &self.screen.route,
                         &self.screen.page,
                         &self.auth,
+                        self.discussion.focused.as_ref(),
                         thread_root,
                         thread_items,
                     ) {
                         DiscussionHostCommand::Action(act) => act,
+                        DiscussionHostCommand::SetSort { order } => {
+                            self.ts_set_comment_sort(order);
+                            Action::None
+                        }
                         DiscussionHostCommand::OpenThread {
                             root_rpid,
                             highlight_rpid,
@@ -611,12 +616,7 @@ impl App {
     }
 
     pub(super) fn flush_ts_scroll_events(&mut self, engine: &mut UiEngine) {
-        let events = self
-            .scene
-            .script
-            .scroll_store()
-            .borrow_mut()
-            .drain_events();
+        let events = self.scene.script.scroll_store().borrow_mut().drain_events();
         if events.is_empty() {
             return;
         }
@@ -861,10 +861,8 @@ impl App {
             let normalized = {
                 let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
                 let mut store = self.scene.script.text_input_store().borrow_mut();
-                let _ = bridge.apply_host_edit_command(
-                    &mut store,
-                    lim_text_input::TextEditAction::SelectAll,
-                );
+                let _ = bridge
+                    .apply_host_edit_command(&mut store, lim_text_input::TextEditAction::SelectAll);
                 let res = bridge
                     .apply_host_edit_command(
                         &mut store,
@@ -897,8 +895,8 @@ impl App {
             return;
         }
         if self.active_ts_text_target().is_some() {
-            if let Err(e) =
-                self.apply_ts_edit_action(engine, lim_text_input::TextEditAction::InsertText(t.into()))
+            if let Err(e) = self
+                .apply_ts_edit_action(engine, lim_text_input::TextEditAction::InsertText(t.into()))
             {
                 self.scene.error = Some(e);
             }
@@ -1186,7 +1184,8 @@ impl App {
                 if let Ok(vis) = engine.visual(node)
                     && matches!(
                         vis.clip,
-                        lim_ui_core::ClipScope::Children | lim_ui_core::ClipScope::ContentAndChildren
+                        lim_ui_core::ClipScope::Children
+                            | lim_ui_core::ClipScope::ContentAndChildren
                     )
                     && let Ok(layout) = engine.layout(node)
                 {
@@ -1302,14 +1301,9 @@ impl App {
                 .copied()
                 .find(|n| u64::from(n.to_taffy()) == request.target_node.0)
                 .or_else(|| {
-                    self.scene
-                        .order
-                        .iter()
-                        .copied()
-                        .find(|n| {
-                            engine.contains_node(*n)
-                                && u64::from(n.to_taffy()) == request.target_node.0
-                        })
+                    self.scene.order.iter().copied().find(|n| {
+                        engine.contains_node(*n) && u64::from(n.to_taffy()) == request.target_node.0
+                    })
                 }),
             None => None,
         };
@@ -1475,15 +1469,13 @@ impl App {
     }
 
     fn query_card_menu_facts(&mut self, video_id: &str) {
-        let Some(mut item) =
-            crate::projections::feed::card_menu_item_payload(&self.screen.page, video_id)
-                .or_else(|| {
-                    crate::projections::following::dynamic_video_card_payload(
-                        &self.screen.page,
-                        video_id,
-                    )
-                })
-        else {
+        let Some(mut item) = crate::projections::feed::card_menu_item_payload(
+            &self.screen.page,
+            video_id,
+        )
+        .or_else(|| {
+            crate::projections::following::dynamic_video_card_payload(&self.screen.page, video_id)
+        }) else {
             return;
         };
         item["auth"] = self.auth.clone();
@@ -1555,15 +1547,10 @@ impl App {
                 return true;
             }
             if ((matches!(self.modal, Some(Modal::Menu(..))) && !self.editor.active)
-                || self.scene.script.ts_overlay_kind()
-                    == Some(crate::script::TsOverlayKind::Menu))
+                || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Menu))
                 && matches!(
                     key,
-                    Key::Left
-                        | Key::Right
-                        | Key::Backspace
-                        | Key::Delete
-                        | Key::SelectAll
+                    Key::Left | Key::Right | Key::Backspace | Key::Delete | Key::SelectAll
                 )
             {
                 return true;
@@ -1656,7 +1643,10 @@ impl App {
                 let nodes = self.focusable_nodes(engine);
                 let n = nodes.len();
                 if n > 0 {
-                    let next_idx = match self.focus.and_then(|cur| nodes.iter().position(|&id| id == cur)) {
+                    let next_idx = match self
+                        .focus
+                        .and_then(|cur| nodes.iter().position(|&id| id == cur))
+                    {
                         Some(idx) => {
                             let delta = if key == Key::Tab { 1 } else { n - 1 };
                             (idx + delta) % n
@@ -3493,10 +3483,8 @@ impl App {
             let text = self
                 .active_input_text()
                 .unwrap_or_else(|| self.search_suggest_query.clone());
-            self.program_event(
-                json!({"type":"due","page":self.generation,"text":text,
-                "focused":self.wants_text() && !self.has_active_modal() && !self.is_composing()}),
-            );
+            self.program_event(json!({"type":"due","page":self.generation,"text":text,
+                "focused":self.wants_text() && !self.has_active_modal() && !self.is_composing()}));
         }
     }
 }

@@ -297,7 +297,8 @@ pub struct Script {
     text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
-    extension_panel_host: Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
+    extension_panel_host:
+        Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
@@ -382,9 +383,8 @@ impl Script {
                     .catch(&ctx)
                     .map_err(|e| anyhow!("set __limEnsureTextFonts: {e}"))?;
                 let primary_scroll_slot = Rc::clone(&primary_scroll_id);
-                let set_primary_scroll = Function::new(
-                    ctx.clone(),
-                    move |val: rquickjs::Value<'_>| {
+                let set_primary_scroll =
+                    Function::new(ctx.clone(), move |val: rquickjs::Value<'_>| {
                         let next = if val.is_null() || val.is_undefined() {
                             None
                         } else if let Some(i) = val.as_int()
@@ -402,10 +402,9 @@ impl Script {
                             None
                         };
                         primary_scroll_slot.set(next);
-                    },
-                )
-                .catch(&ctx)
-                .map_err(|e| anyhow!("create __limSetPrimaryScroll: {e}"))?;
+                    })
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("create __limSetPrimaryScroll: {e}"))?;
                 ctx.globals()
                     .set("__limSetPrimaryScroll", set_primary_scroll)
                     .catch(&ctx)
@@ -622,11 +621,32 @@ impl Script {
     }
 
     pub(crate) fn ts_overlay_kind(&self) -> Option<TsOverlayKind> {
-        self.ts_overlay_open.then_some(self.ts_overlay_kind).flatten()
+        self.ts_overlay_open
+            .then_some(self.ts_overlay_kind)
+            .flatten()
     }
 
     pub(crate) fn ts_overlay_modal_root(&self) -> Option<NodeId> {
-        self.ts_overlay_open.then_some(self.ts_overlay_root).flatten()
+        self.ts_overlay_open
+            .then_some(self.ts_overlay_root)
+            .flatten()
+    }
+
+    /// Re-reads shell/overlay snapshot from QuickJS after `present()` so overlays
+    /// opened synchronously during page sync (e.g. message auto-reply composer)
+    /// are visible to `has_active_modal()` and `ts_overlay_kind()` on the same frame.
+    pub(crate) fn refresh_shell_motion_state(&mut self, engine: &mut UiEngine) {
+        let handle = self.vm.engine();
+        let snap = self
+            .call(engine, |ctx, _| {
+                let bridge: Object<'_> = ctx.globals().get("__lim_interactions")?;
+                Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
+            })
+            .ok()
+            .flatten();
+        if let Some(snap) = snap {
+            self.apply_shell_motion_snapshot(snap);
+        }
     }
 
     pub(crate) fn dismiss_ts_overlay(
@@ -736,8 +756,7 @@ impl Script {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok((false, None));
             };
-            let dispatched =
-                lim_motion_rquickjs::dispatch_settled_in_ctx(ctx, &bridge, &events)?;
+            let dispatched = lim_motion_rquickjs::dispatch_settled_in_ctx(ctx, &bridge, &events)?;
             let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
             Ok((dispatched, shell))
         })?;
@@ -754,8 +773,9 @@ impl Script {
     ) -> Result<bool> {
         let handle = self.vm.engine();
         let (handled, shell) = self.call(engine, |ctx, _| {
-            let handled = lim_a11y_rquickjs::dispatch_resolved_action_in_ctx(ctx, &handle, resolved)
-                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let handled =
+                lim_a11y_rquickjs::dispatch_resolved_action_in_ctx(ctx, &handle, resolved)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
             let shell = if handled {
                 ctx.globals()
                     .get::<_, Object<'_>>("__lim_interactions")

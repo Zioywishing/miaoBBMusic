@@ -100,6 +100,33 @@ export function resolveAccentInk(palette: ThemePalette): Color4f {
   return color4f(palette.dark ? palette.accent : '#bd335d');
 }
 
+/**
+ * Shared height estimator for `DynamicPostCard` items inside `<VirtualList>`.
+ */
+export function estimateDynamicPostCardHeight(
+  post: DynamicPostProjection,
+  narrow: boolean,
+): number {
+  let height = 128;
+  if (post.title.trim().length > 0) height += 28;
+  const textLen = post.text.trim().length;
+  if (textLen > 0) {
+    const lineCount = Math.min(6, Math.max(1, Math.ceil(textLen / (narrow ? 24 : 38))));
+    height += lineCount * 22;
+  }
+  if (post.images.length > 0) {
+    const rows = post.images.length === 1 ? 1 : Math.ceil(Math.min(post.images.length, 9) / 3);
+    height += rows * (narrow ? 112 : 148) + 12;
+  }
+  if (post.attachments.length > 0) {
+    height += post.attachments.length * (narrow ? 176 : 210);
+  }
+  if (post.orig !== null) {
+    height += 136;
+  }
+  return height;
+}
+
 function resolveLiveColor(palette: ThemePalette): string {
   return palette.dark ? '#fb5a7a' : '#dc3545';
 }
@@ -1042,7 +1069,7 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
               fontSize: fixed(14.4),
               lineHeight: fixed(14.4 * 1.62),
               maxLines: () => (expanded() ? undefined : COLLAPSED_MAX_LINES),
-              ellipsis: fixed(true),
+              ellipsis: () => !expanded(),
               color: () => color4f(props.palette().ink),
               linkColor: () => resolveAccentInk(props.palette()),
               videoColor: () => resolveAccentInk(props.palette()),
