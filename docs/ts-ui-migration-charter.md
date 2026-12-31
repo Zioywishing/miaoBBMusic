@@ -117,11 +117,14 @@
 5. **动效与生命周期门禁**：
    - `app/motion-reference.test.ts` 全绿；
    - 真实 LIM 引擎测试覆盖核心点击、按压、滚动、路由进出与 `reducedMotion`，并断言 **Scope 卸载后原生节点、Slot、事件注册完全清零、无过期命中**。
-6. **全量终验加项（仅 M6 结束执行一次）**：全量 `tests/compare.py` + `tests/motion_report.py` + 桌面/Android APK 构建与平板核心路径回归。
+6. **性能验收门禁（沿用 0.4.0 标准，分层执行）**：
+   - **每波必检**：120Hz 滚动/弹簧/透镜/转场全走原生 Slot（零每帧 QuickJS 重入、零逐帧 Taffy 重排）；长列表走视口虚拟化；Scope 卸载零泄漏；
+   - **Wave 3（M3+M4 收口后）与 Wave 5（M6 终验）跑 release 配对基准**：执行 `cargo +1.95.0 build --release --locked --features fixtures --example perf --example transition -j 2`，对标 `6d8dfca`（`refactor/0.4.0`）基线，沿用 `tests/refactor/paired.py` 配对采样标准（**95% 置信区间下界退化超过 `+3%` 即标红阻断**），并验证 `examples/transition` 通过；
+   - **M6 全量终验加项**：全量 `tests/compare.py`（34 用例）+ `tests/motion_report.py` / `tests/android_perf.py` 帧时序 + 桌面/Android APK 构建与平板核心路径回归。
 
 ---
 
-## 五、Paseo 调度与隔离运行机制
+## 五、Paseo 调度、硬件保护与 5 波次高并行机制
 
 - **隔离工作区**：位于 Paseo Worktree（`wks_62b77089b1254056`，分支 `refactor/0.4.1`），与原 `refactor/0.4.0` 工作区完全隔离。
 - **强制经 Paseo MCP 派发子 Agent**：总调度 Agent 必须通过 **Paseo MCP 的 `create_agent`** 派发所有并行子 Agent（禁止使用隐式内置 subagent），确保每个子 Agent 在 Paseo 中独立可见、可追踪、可审计、可独立停止。
@@ -129,5 +132,14 @@
   - `provider`: `"antigravity/gemini-4-neon"`
   - `settings`: `{ "modeId": "full-access", "thinkingOptionId": "xhigh" }`
   - `notifyOnFinish`: `true`
-- **并发防冲突纪律**：在同一 worktree 并行派发多个 Paseo 子 Agent 时，总调度 Agent 必须先明确划分**互不重叠的文件/目录写入边界**（或为高冲突子任务单独建子 worktree 后合并）；共享集成文件（`Cargo.toml`、`Cargo.lock`、`src/script.rs`、`app/layouts/MainLayout.ts`、`src/app/render.rs`）及最终 `just check` / `git commit` 统一由总调度 Agent 收口。
-- **防衰减交接**：M0 结束必须停下回报复盘；进入 M1–M6 后，每棒结束须提交 Git 并更新进度交接文档 `docs/ts-ui-migration-progress.md`，下一棒通过 Paseo 拉起干净上下文的新 Gemini Neon (Extra) 接力执行。
+- **硬件护栏：写并行、编串行（本机 4 核 CPU / 20 GiB 可用内存 / 512 MiB Swap）**：
+  - **严禁并行 Paseo 子 Agent 同时运行 `cargo test` 或 `cargo build`**（避免 4 核 OOM/颠簸）；
+  - 子 Agent 仅负责各自互不重叠文件目录内的 TS/Rust 编码，并运行轻量 `bun run typecheck && bun test <本模块>`；
+  - 统一由每波总调度 Agent 独占 `CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target` 增量缓存、共享集成文件（`Cargo.toml`、`Cargo.lock`、`src/script.rs`、`src/app.rs`、`src/app/render.rs`、`src/app/input.rs`、`src/bindings/view.rs`、`src/bindings/ui_intents.rs`、`app/layouts/MainLayout.ts`、`app/router/pages.ts`、`app/App.ts`、`app/components/index.ts`），集中执行 `cargo test --locked`、`compare.py` 与 `git commit`。
+- **5 波次高并行路线（严守 M1 → M6 提交顺序）**：
+  - **Wave 1**：M1 全局壳层与浮层 + 全局二级公共原语（`Switch`/`Tabs`/`Badge`/`Chip`/`SectionHeader`/`EmptyState`/`Text` 省略号）+ `lim-text-input-rquickjs` & `<TextInput>` + `VirtualGrid`/`VirtualList`/`<VideoCard>`（5 路并行 → 提交 M1）
+  - **Wave 2**：M2 轻页面集群（`Settings`、`Login`、`Messages`、`Downloads`、`Plugins` & `Plugin`，5 路并行 → 提交 M2）
+  - **Wave 3**：M3 发现与搜索（`Home`/`Ranking`/`Search`）+ M4 媒体库（`Favorites`/`History`/`WatchLater`）跨阶段 5 路并行 → 按章程顺序依次收口 **M3 commit**、**M4 commit**，并运行首次 release `examples/perf` 配对基准
+  - **Wave 4**：M5 社区与图文 8 页（`Following`、`Space` & `Collection`、`Groups`、`Dynamic`/`Article`/`Comments`/`Image`，4 路并行 → 提交 M5）
+  - **Wave 5**：M6 播放核心（`VideoDetail`/`Player`、`PlayerControls`、`Drawer`/`TrackPanel`、`Live`，4 路并行）+ 总清场（删除 `WidgetTree`/`Plan.rows`/`src/ui.rs`/`src/components.rs`/`scene.actions`）+ 终验全量 `compare.py` & release `examples/perf` & APK 校验 → 提交 M6
+- **波次换鲜接力**：每一波结束提交 Git 并更新 `docs/ts-ui-migration-progress.md`，由护航协调器复核 6 道门禁后拉起全新干净上下文的下一波总调度接力推进。
