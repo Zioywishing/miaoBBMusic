@@ -197,6 +197,10 @@ impl App {
             self.screen.page = Page::default().into();
             self.screen.offsets = Default::default();
             self.clear_overlays();
+            // Flush pending singleton DomainStore resets & dismiss any open TS overlay
+            // immediately under an active UiEngine lease.
+            let _ = self.scene.script.dismiss_ts_overlay(engine, true);
+            self.pending_ts_overlay_dismiss = false;
             self.reset_account_views();
             self.scene.clear_text();
             crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);

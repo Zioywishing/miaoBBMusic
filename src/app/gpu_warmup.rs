@@ -224,7 +224,7 @@ impl App {
         if self.pointer.is_some()
             || self.hover.is_some()
             || self.reduced
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.toast.is_some()
             || self.notice.is_some()
             || !self.settled()

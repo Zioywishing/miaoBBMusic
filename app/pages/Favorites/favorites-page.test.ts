@@ -29,13 +29,16 @@ import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtim
 import { computeVirtualSyncThreshold, type VirtualListController } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
+  FavoritesCloudFolderCapabilities,
+  FavoritesCloudFolderItemProjection,
   FavoritesCloudProjection,
-  FavoritesFolderItemProjection,
+  FavoritesLocalFolderItemProjection,
   FavoritesLocalProjection,
   FavoritesPgcProjection,
   FavoritesPgcSeasonItem,
   FavoritesPickerProjection,
   FavoritesProjection,
+  FavoritesTimelineDayProjection,
   FavoritesTimelineEpisodeItem,
   FavoritesTimelineProjection,
   LibraryVideoItemProjection,
@@ -65,20 +68,23 @@ import {
   type UiIntent,
   type UiIntentEmitResult,
 } from '../../native/uiIntents';
-import { DEFAULT_FAVORITES_TOP_TABS, createFavoritesStore } from '../../stores/favorites';
-import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
-  PGC_TIMELINE_DAY_SKELETON_COUNT,
-  computePgcSeasonColumns,
-  computePgcTimelineColumns,
-} from './pgcView';
+  createFavoritesStore,
+  filterAndSortLocalVideos,
+  sliceTimelineDayWindow,
+} from '../../stores/favorites';
+import { createTsOverlayStore, type TsOverlayStore } from '../../stores/overlay';
+import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
   FAVORITES_CLOUD_RAIL_WIDTH,
   FAVORITES_MAX_WIDTH,
   FAVORITES_PICKER_MAX_WIDTH,
   FavoritesView,
+  PGC_TIMELINE_DAY_SKELETON_COUNT,
   computeFavoritesContentGeometry,
   computeLocalRailWidth,
+  computePgcSeasonColumns,
+  computePgcTimelineColumns,
   computeVideoGridColumns,
   computeVideoRowHeight,
   mountFavoritesPage,
@@ -140,39 +146,86 @@ function makeVideo(
     author: `UP主${index + 1}`,
     authorId: `${20000 + index}`,
     canOpenAuthor: true,
-    durationText: '12:34',
-    playCountText: '8.5万播放',
-    statusText: '',
-    timeText: '05-12',
-    progress: index === 0 ? 0.45 : null,
+    durationMs: (index + 1) * 120_000,
+    positionMs: index === 0 ? 54_000 : 0,
+    playCount: 85_000,
+    watchedAtMs: 1_735_600_000_000 - index * 86_400_000,
+    order: 1000 - index,
+    business: 'archive',
+    badge: '',
+    showTitle: '',
     watched: false,
     unavailable: false,
-    isLive: false,
     liveOnline: false,
-    isArticle: false,
     canOpen: true,
     hasMenu: true,
     canRemove: true,
-    dateBucket: 0,
     ...overrides,
   };
 }
 
-function makeFolder(
+function makeLocalFolder(
   id: string,
   title: string,
-  overrides: Partial<FavoritesFolderItemProjection> = {},
-): FavoritesFolderItemProjection {
+  overrides: Partial<FavoritesLocalFolderItemProjection> = {},
+): FavoritesLocalFolderItemProjection {
   return {
     id,
     title,
-    meta: '12 个视频',
-    countText: '12 个视频',
+    mediaCount: 12,
     coverAsset: `m:folder-${id}`,
     active: false,
     isPrivate: false,
-    subscribed: false,
-    hasMenu: true,
+    canRename: true,
+    canDelete: true,
+    canCreateChild: true,
+    canExportM3u8: true,
+    canExportJson: false,
+    ...overrides,
+  };
+}
+
+function makeCloudCaps(
+  overrides: Partial<FavoritesCloudFolderCapabilities> = {},
+): FavoritesCloudFolderCapabilities {
+  return {
+    canEditTitle: true,
+    canEditIntro: true,
+    canTogglePrivacy: true,
+    canDelete: true,
+    canUnsubscribe: false,
+    canImportLocal: true,
+    canExportM3u8: true,
+    canRefresh: true,
+    ...overrides,
+  };
+}
+
+function makeCloudFolder(
+  id: string,
+  title: string,
+  overrides: Partial<FavoritesCloudFolderItemProjection> = {},
+): FavoritesCloudFolderItemProjection {
+  const subscribed = overrides.subscribed ?? false;
+  return {
+    id,
+    title,
+    intro: '同步自 B 站云端的高质量技术与纪录片合集',
+    ownerName: subscribed ? '合集创建者' : '我自己',
+    mediaCount: 12,
+    coverAsset: `m:folder-${id}`,
+    active: false,
+    isPrivate: false,
+    subscribed,
+    capabilities: subscribed
+      ? makeCloudCaps({
+          canEditTitle: false,
+          canEditIntro: false,
+          canTogglePrivacy: false,
+          canDelete: false,
+          canUnsubscribe: true,
+        })
+      : makeCloudCaps(),
     ...overrides,
   };
 }
@@ -182,33 +235,37 @@ function makeLocalProjection(
 ): FavoritesLocalProjection {
   return {
     folders: [
-      makeFolder('local-default', '默认收藏夹', { active: true, countText: '3 个视频' }),
-      makeFolder('local-music', '精选音乐', { countText: '8 个视频', coverAsset: '' }),
+      makeLocalFolder('local-default', '默认收藏夹', { active: true, mediaCount: 3 }),
+      makeLocalFolder('local-music', '精选音乐', { mediaCount: 8, coverAsset: '' }),
     ],
     activeFolderId: 'local-default',
     hasFolderParam: true,
     selectedPath: '默认收藏夹',
     canCreate: true,
     canCreateChild: true,
-    hasDetailMenu: true,
-    query: '',
-    sortId: 'added',
-    sortLabel: '默认顺序',
-    sortChoices: [
-      { id: 'added', label: '默认顺序', active: true },
-      { id: 'title', label: '标题', active: false },
-      { id: 'author', label: 'UP 主', active: false },
-      { id: 'duration', label: '时长', active: false },
-    ],
+    canExportJson: false,
+    canExportM3u8: true,
     childFolders: [
       { id: 'sub-1', name: 'Rust 教程' },
       { id: 'sub-2', name: '音频工程' },
     ],
     videos: [
-      makeVideo(0, { title: 'Rust 异步引擎实战', author: '系统架构师', canOpenAuthor: false }),
-      makeVideo(1, { title: 'Skia 渲染管线解析', author: '图形研究员', canOpenAuthor: false }),
+      makeVideo(0, {
+        title: 'Rust 异步引擎实战',
+        author: '系统架构师',
+        canOpenAuthor: false,
+        durationMs: 300_000,
+      }),
+      makeVideo(1, {
+        title: 'Skia 渲染管线解析',
+        author: '图形研究员',
+        canOpenAuthor: false,
+        durationMs: 900_000,
+      }),
       makeVideo(2, {
         title: '已下架旧视频',
+        author: '归档账号',
+        durationMs: 120_000,
         unavailable: true,
         canOpen: false,
         hasMenu: false,
@@ -218,8 +275,6 @@ function makeLocalProjection(
     ],
     loading: false,
     folderLoading: false,
-    emptyText: '这个收藏夹还是空的',
-    canClearQuery: false,
     ...overrides,
   };
 }
@@ -230,20 +285,20 @@ function makeCloudProjection(
   return {
     external: false,
     folders: [
-      makeFolder('1001', '我的默认云端夹', {
+      makeCloudFolder('1001', '我的默认云端夹', {
         active: true,
         isPrivate: false,
         subscribed: false,
-        countText: '24 个视频',
+        mediaCount: 24,
       }),
-      makeFolder('1002', '私密灵感库', {
+      makeCloudFolder('1002', '私密灵感库', {
         isPrivate: true,
         subscribed: false,
-        countText: '6 个视频',
+        mediaCount: 6,
       }),
-      makeFolder('2001', '前端大合集', {
+      makeCloudFolder('2001', '前端大合集', {
         subscribed: true,
-        countText: '42 个视频',
+        mediaCount: 42,
         coverAsset: '',
       }),
     ],
@@ -252,19 +307,15 @@ function makeCloudProjection(
     activeFolderId: '1001',
     hasFolderParam: true,
     detailTitle: '我的默认云端夹',
-    detailSubtitle: '共 24 个视频',
+    detailOwnerName: '',
+    detailSubscribed: false,
     detailIntro: '同步自 B 站云端的高质量技术与纪录片合集',
     detailPrivate: true,
     mediaCount: 24,
     canCreate: true,
-    hasDetailMenu: true,
-    showSearch: true,
+    detailCapabilities: makeCloudCaps(),
     keyword: '',
-    orders: [
-      { id: 'mtime', label: '最近收藏', active: true },
-      { id: 'view', label: '最多播放', active: false },
-      { id: 'pubtime', label: '最新投稿', active: false },
-    ],
+    activeOrder: 'mtime',
     videos: [
       makeVideo(0, {
         id: 'BV1cloud0',
@@ -282,8 +333,6 @@ function makeCloudProjection(
     resourcesError: false,
     loading: false,
     hasMore: true,
-    emptyText: '这个收藏夹还是空的',
-    footerText: '已加载全部 2 个条目',
     ...overrides,
   };
 }
@@ -295,13 +344,10 @@ function makePickerProjection(
     cloud: true,
     kind: 'pick',
     organize: false,
-    title: '收藏到',
     sourceTitle: '待收藏视频：深入理解响应式信号',
-    submitLabel: '完成',
     canSubmit: true,
     canCancel: true,
     canCreate: true,
-    emptyText: '暂无可用的收藏夹',
     error: false,
     loading: false,
     pending: false,
@@ -310,7 +356,7 @@ function makePickerProjection(
         index: 0,
         id: 'pick-1',
         title: '默认收藏夹',
-        countText: '18 个视频',
+        mediaCount: 18,
         checked: true,
         isPrivate: false,
         disabled: false,
@@ -319,7 +365,7 @@ function makePickerProjection(
         index: 1,
         id: 'pick-2',
         title: '私密收藏夹',
-        countText: '3 个视频',
+        mediaCount: 3,
         checked: false,
         isPrivate: true,
         disabled: false,
@@ -328,7 +374,7 @@ function makePickerProjection(
         index: 2,
         id: 'pick-3',
         title: '已满收藏夹',
-        countText: '999 个视频',
+        mediaCount: 999,
         checked: false,
         isPrivate: false,
         disabled: true,
@@ -348,9 +394,9 @@ function makePgcSeason(
     mediaKey: `ss${40000 + index}`,
     title: `追番作品第 ${index + 1} 季`,
     coverAsset: `m:pgc-${index}`,
-    metaText: '番剧 · 全12话 · 在看',
-    progressText: index === 0 ? '看到第 5 话 12:30' : '尚未观看',
-    watched: index === 0,
+    seasonTypeName: '番剧',
+    indexShow: '全12话',
+    rawProgress: index === 0 ? '看到第 5 话 12:30' : '',
     followStatus: 2,
     ...overrides,
   };
@@ -360,23 +406,13 @@ function makePgcProjection(
   overrides: Partial<FavoritesPgcProjection> = {},
 ): FavoritesPgcProjection {
   return {
-    kindTabs: [
-      { label: '追番', active: true, tab: 'pgc', followType: 1, followStatus: 0 },
-      { label: '追剧', active: false, tab: 'pgc', followType: 2, followStatus: 0 },
-      { label: '时间表', active: false, tab: 'timeline' },
-    ],
-    statusTabs: [
-      { label: '全部', active: true, tab: 'pgc', followType: 1, followStatus: 0 },
-      { label: '想看', active: false, tab: 'pgc', followType: 1, followStatus: 1 },
-      { label: '在看', active: false, tab: 'pgc', followType: 1, followStatus: 2 },
-      { label: '看过', active: false, tab: 'pgc', followType: 1, followStatus: 3 },
-    ],
-    countText: '共 2 部',
+    authRequired: false,
+    followType: 1,
+    followStatus: 0,
+    total: 2,
     loading: false,
     hasMore: false,
-    notice: null,
     items: [makePgcSeason(0), makePgcSeason(1)],
-    footerText: '已显示全部 2 部',
     ...overrides,
   };
 }
@@ -398,28 +434,23 @@ function makeTimelineEpisode(
   };
 }
 
+function makeTimelineDays(): readonly FavoritesTimelineDayProjection[] {
+  return [
+    { date: '12-29', dayOfWeek: 2, isToday: false, episodeCount: 3 },
+    { date: '12-30', dayOfWeek: 3, isToday: false, episodeCount: 4 },
+    { date: '12-31', dayOfWeek: 4, isToday: true, episodeCount: 2 },
+    { date: '01-01', dayOfWeek: 5, isToday: false, episodeCount: 5 },
+  ];
+}
+
 function makeTimelineProjection(
   overrides: Partial<FavoritesTimelineProjection> = {},
 ): FavoritesTimelineProjection {
   return {
-    kindTabs: [
-      { label: '追番', active: false, tab: 'pgc', followType: 1 },
-      { label: '追剧', active: false, tab: 'pgc', followType: 2 },
-      { label: '时间表', active: true, tab: 'timeline' },
-    ],
-    typeTabs: [
-      { label: '番剧', active: true, tab: 'timeline', timelineType: 1 },
-      { label: '国创', active: false, tab: 'timeline', timelineType: 4 },
-    ],
-    dayTabs: [
-      { label: '周二 12-29', active: false, tab: 'timeline', timelineType: 1, date: '12-29' },
-      { label: '周三 12-30', active: false, tab: 'timeline', timelineType: 1, date: '12-30' },
-      { label: '今天 12-31', active: true, tab: 'timeline', timelineType: 1, date: '12-31' },
-      { label: '周五 01-01', active: false, tab: 'timeline', timelineType: 1, date: '01-01' },
-    ],
-    countText: '当日 2 部',
+    timelineType: 1,
+    selectedDate: '12-31',
+    days: makeTimelineDays(),
     loading: false,
-    emptyText: '当天暂无排期更新',
     items: [makeTimelineEpisode(0), makeTimelineEpisode(1)],
     ...overrides,
   };
@@ -427,25 +458,10 @@ function makeTimelineProjection(
 
 function makeProjection(overrides: Partial<FavoritesProjection> = {}): FavoritesProjection {
   const mode = overrides.mode ?? 'local';
-  const topTabs =
-    overrides.topTabs ??
-    (mode === 'picker'
-      ? DEFAULT_FAVORITES_TOP_TABS.slice(0, 2).map((tab) => ({
-          ...tab,
-          active: tab.id === (overrides.picker?.cloud ? 'cloud' : 'local'),
-        }))
-      : DEFAULT_FAVORITES_TOP_TABS.map((tab) => ({
-          ...tab,
-          active:
-            tab.id ===
-            (mode === 'cloud' ? 'cloud' : mode === 'pgc' || mode === 'timeline' ? 'pgc' : 'local'),
-        })));
   return {
     mode,
     organize: false,
-    topTabs,
-    gate: null,
-    queueVisible: true,
+    authRequired: false,
     loading: false,
     pending: false,
     coarse: false,
@@ -478,6 +494,7 @@ interface TestHarness {
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly intents: UiIntent[];
+  readonly overlay: TsOverlayStore;
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   clickA11y(labelSubstring: string, opts?: { readonly secondary?: boolean }): NodeHandle;
   walkSubtree(node: NodeHandle): NodeHandle[];
@@ -498,6 +515,9 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   const activeSprings = new Set<number>();
   const activeMediaBindings = new Map<number, MediaBindingRecord>();
   const intents: UiIntent[] = [];
+  const overlay = createTsOverlayStore((intent) => {
+    intents.push(intent);
+  });
 
   const scrollOffsets = new Map<number, readonly [number, number]>();
   const springSlots = new Map<number, SlotHandle<'scalar'>>();
@@ -725,6 +745,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   }
 
   function cleanup(): void {
+    overlay.reset();
     setTestUiIntentSink(null);
     clearPrimaryScrolls();
     clearScrollOffsetObservers();
@@ -752,6 +773,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     activeMediaBindings,
     activeCapabilities,
     intents,
+    overlay,
     findA11yNodes,
     clickA11y,
     walkSubtree,
@@ -779,54 +801,348 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. Store Unit Tests (`createFavoritesStore`)
+// 1. Store Unit Tests (`createFavoritesStore`, pure TS filter/sort/window & TsOverlayStore)
 // ---------------------------------------------------------------------------
 
 describe('createFavoritesStore', () => {
-  test('syncs local query/sort optimistically, emits FavoritesActionIntent, and resets on host sync', () => {
+  test('filters and sorts local videos 100% in TS with zero Rust intents, passes ids on playAll/enqueueAll, and supports reset()', () => {
     const emitted: UiIntent[] = [];
-    const store = createFavoritesStore(makeProjection({ mode: 'local' }), (i) => emitted.push(i));
+    const queueVisibleSig = signal(true);
+    const overlay = createTsOverlayStore((i) => emitted.push(i));
+    const store = createFavoritesStore(
+      {
+        emitIntent: (i) => emitted.push(i),
+        queueVisible: queueVisibleSig,
+        overlay,
+      },
+      makeProjection({ mode: 'local' }),
+    );
 
     expect(store.mode()).toBe('local');
+    expect(store.queueVisible()).toBe(true);
     expect(store.localQuery()).toBe('');
     expect(store.localSortId()).toBe('added');
     expect(store.localSortLabel()).toBe('默认顺序');
+    expect(store.local()?.videos.map((v) => v.id)).toEqual(['BV1fav0', 'BV1fav1', 'BV1fav2']);
 
-    store.setLocalQuery('Rust');
-    expect(store.localQuery()).toBe('Rust');
+    // Unfiltered/default sort playAll omits ids.
+    store.playAll();
+    expect(emitted).toEqual([{ kind: 'favoritesAction', op: 'playAll' }]);
+    emitted.length = 0;
+
+    // Pure TS filtering: zero intents emitted!
+    store.setLocalQuery('rust');
+    expect(store.localQuery()).toBe('rust');
     expect(store.local()?.canClearQuery).toBe(true);
-    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'setLocalQuery', query: 'Rust' });
+    expect(store.local()?.videos.map((v) => v.id)).toEqual(['BV1fav0']);
+    expect(emitted).toEqual([]);
 
+    // Pure TS sorting by duration descending: zero intents emitted!
+    store.setLocalQuery('');
     store.setLocalSort('duration');
     expect(store.localSortId()).toBe('duration');
     expect(store.localSortLabel()).toBe('时长');
     expect(store.localSortChoices().find((c) => c.id === 'duration')?.active).toBe(true);
-    expect(emitted[1]).toEqual({ kind: 'favoritesAction', op: 'setLocalSort', sort: 'duration' });
+    expect(store.local()?.videos.map((v) => v.id)).toEqual(['BV1fav1', 'BV1fav0', 'BV1fav2']);
+    expect(emitted).toEqual([]);
 
+    // Filtered/sorted playAll & enqueueAll send ordered playable ids (excluding unavailable).
+    store.playAll();
+    store.enqueueAll();
+    expect(emitted).toEqual([
+      { kind: 'favoritesAction', op: 'playAll', ids: ['BV1fav1', 'BV1fav0'] },
+      { kind: 'favoritesAction', op: 'enqueueAll', ids: ['BV1fav1', 'BV1fav0'] },
+    ]);
+    emitted.length = 0;
+
+    // Pure helper verifies title & author sorting stability.
+    const rawVideos = makeLocalProjection().videos;
+    expect(filterAndSortLocalVideos(rawVideos, '', 'title').map((v) => v.id)).toEqual([
+      'BV1fav0',
+      'BV1fav1',
+      'BV1fav2',
+    ]);
+    expect(filterAndSortLocalVideos(rawVideos, '', 'author').map((v) => v.id)).toEqual([
+      'BV1fav1',
+      'BV1fav2',
+      'BV1fav0',
+    ]);
+
+    // Prompt local query via TsOverlayStore updates localQuery with zero favoritesAction intent!
     store.promptLocalQuery();
-    store.openSortMenu([10, 20, 100, 36]);
-    expect(emitted[2]).toEqual({ kind: 'favoritesAction', op: 'promptLocalQuery' });
-    expect(emitted[3]).toEqual({
-      kind: 'favoritesAction',
-      op: 'openSortMenu',
-      anchor: [10, 20, 100, 36],
-    });
+    expect(overlay.activeKind()).toBe('input');
+    expect(overlay.submitInput('图形研究员')).toBeNull();
+    expect(store.localQuery()).toBe('图形研究员');
+    expect(store.local()?.videos.map((v) => v.id)).toEqual(['BV1fav1']);
+    expect(emitted.filter((i) => i.kind === 'favoritesAction')).toEqual([]);
 
-    // Host sync clears drafts and adopts authoritative state.
+    // Open sort menu via TsOverlayStore updates localSortId with zero favoritesAction intent!
+    store.openSortMenu([10, 20, 100, 36]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(1)).toBe(true); // 'title'
+    expect(store.localSortId()).toBe('title');
+    expect(emitted.filter((i) => i.kind === 'favoritesAction')).toEqual([]);
+
+    // Switching to another local folder clears localQuery; queueVisible tracks signal reactively.
+    queueVisibleSig(false);
+    expect(store.queueVisible()).toBe(false);
     store.sync(
       makeProjection({
         mode: 'local',
-        local: makeLocalProjection({ query: '', sortId: 'title', sortLabel: '标题' }),
+        local: makeLocalProjection({ activeFolderId: 'local-music' }),
       }),
     );
     expect(store.localQuery()).toBe('');
     expect(store.localSortId()).toBe('title');
-    expect(store.localSortLabel()).toBe('标题');
+
+    // reset() clears everything back to clean defaults.
+    store.reset();
+    expect(store.mode()).toBe('local');
+    expect(store.local()).toBeNull();
+    expect(store.localQuery()).toBe('');
+    expect(store.localSortId()).toBe('added');
+    expect(store.loadFailure()).toBeNull();
   });
 
-  test('syncs cloud order capsules, keyword, and created/subscribed groups', () => {
+  test('slices 7-day rolling PGC timeline window in TS and formats weekday labels', () => {
+    const tenDays: FavoritesTimelineDayProjection[] = [
+      { date: '12-26', dayOfWeek: 6, isToday: false, episodeCount: 1 },
+      { date: '12-27', dayOfWeek: 7, isToday: false, episodeCount: 2 },
+      { date: '12-28', dayOfWeek: 1, isToday: false, episodeCount: 3 },
+      { date: '12-29', dayOfWeek: 2, isToday: false, episodeCount: 4 },
+      { date: '12-30', dayOfWeek: 3, isToday: false, episodeCount: 5 },
+      { date: '12-31', dayOfWeek: 4, isToday: true, episodeCount: 6 },
+      { date: '01-01', dayOfWeek: 5, isToday: false, episodeCount: 7 },
+      { date: '01-02', dayOfWeek: 6, isToday: false, episodeCount: 8 },
+      { date: '01-03', dayOfWeek: 7, isToday: false, episodeCount: 9 },
+      { date: '01-04', dayOfWeek: 1, isToday: false, episodeCount: 10 },
+    ];
+
+    const centered = sliceTimelineDayWindow(tenDays, '12-31');
+    expect(centered.windowDays.map((d) => d.date)).toEqual([
+      '12-28',
+      '12-29',
+      '12-30',
+      '12-31',
+      '01-01',
+      '01-02',
+      '01-03',
+    ]);
+
+    const store = createFavoritesStore(
+      undefined,
+      makeProjection({
+        mode: 'timeline',
+        timeline: makeTimelineProjection({
+          selectedDate: '',
+          days: tenDays,
+        }),
+      }),
+    );
+    const tl = store.timeline();
+    expect(tl?.dayTabs).toHaveLength(7);
+    expect(tl?.dayTabs.find((d) => d.active)?.label).toBe('今天 12-31');
+    expect(tl?.dayTabs[0]?.label).toBe('周一 12-28');
+    expect(tl?.dayTabs[6]?.label).toBe('周日 01-03');
+    expect(tl?.countText).toBe('当日 6 部');
+  });
+
+  test('routes local/cloud folder menus, detail menus, folder select, createFolder, and PGC season menu through TsOverlayStore', () => {
     const emitted: UiIntent[] = [];
-    const store = createFavoritesStore(makeProjection({ mode: 'cloud' }), (i) => emitted.push(i));
+    const overlay = createTsOverlayStore((i) => emitted.push(i));
+    const store = createFavoritesStore(
+      { emitIntent: (i) => emitted.push(i), overlay },
+      makeProjection({ mode: 'local' }),
+    );
+    const favIntents = () => emitted.filter((i) => i.kind === 'favoritesAction');
+
+    // 1. Local folder menu: rename -> input validates empty -> submits renameLocalFolder
+    store.openFolderMenu('local', 'local-default', [10, 20, 44, 44]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(0)).toBe(true);
+    expect(overlay.activeKind()).toBe('input');
+    expect(overlay.submitInput('   ')).toBe('收藏夹名称不能为空');
+    expect(overlay.submitInput('重命名后的夹')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'renameLocalFolder',
+      folderId: 'local-default',
+      name: '重命名后的夹',
+    });
+
+    // 2. Local folder menu: createChild -> input -> createLocalFolder with parentId
+    emitted.length = 0;
+    store.openFolderMenu('local', 'local-default');
+    expect(overlay.selectMenu(1)).toBe(true);
+    expect(overlay.submitInput('新子夹')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'createLocalFolder',
+      parentId: 'local-default',
+      name: '新子夹',
+    });
+
+    // 3. Local detail menu: exportM3u8 & delete -> confirm -> deleteLocalFolder
+    emitted.length = 0;
+    store.openDetailMenu([10, 20, 44, 44]);
+    expect(overlay.selectMenu(2)).toBe(true);
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'exportFolderM3u8',
+      scope: 'local',
+      folderId: 'local-default',
+    });
+
+    emitted.length = 0;
+    store.openDetailMenu('local');
+    expect(overlay.selectMenu(3)).toBe(true);
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'deleteLocalFolder',
+      folderId: 'local-default',
+    });
+
+    // 4. Folder select menu -> selectFolder
+    emitted.length = 0;
+    store.openFolderSelectMenu([10, 20, 144, 36]);
+    expect(overlay.selectMenu(1)).toBe(true);
+    expect(favIntents()).toEqual([
+      {
+        kind: 'favoritesAction',
+        op: 'selectFolder',
+        scope: 'local',
+        folderId: 'local-music',
+        replace: true,
+      },
+    ]);
+
+    // 5. Cloud folder menus: editTitle, editIntro, togglePrivacy, importLocal, exportM3u8, delete, unsubscribe
+    store.sync(makeProjection({ mode: 'cloud' }));
+    emitted.length = 0;
+
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(0)).toBe(true); // 重命名
+    expect(overlay.submitInput('新云端标题')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'editCloudFolder',
+      folderId: '1001',
+      title: '新云端标题',
+    });
+
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(1)).toBe(true); // 编辑简介
+    expect(overlay.submitInput('全新简介')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'editCloudFolder',
+      folderId: '1001',
+      intro: '全新简介',
+    });
+
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(2)).toBe(true); // 设为私密 -> confirm
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'editCloudFolder',
+      folderId: '1001',
+      isPrivate: true,
+    });
+
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(3)).toBe(true); // 导入到本地
+    expect(overlay.submitInput('本地副本')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'importCloudFolder',
+      folderId: '1001',
+      name: '本地副本',
+    });
+
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(4)).toBe(true); // 导出 .m3u8
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'exportFolderM3u8',
+      scope: 'cloud',
+      folderId: '1001',
+    });
+
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '1001');
+    expect(overlay.selectMenu(6)).toBe(true); // 删除收藏夹 -> confirm
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'deleteCloudFolder',
+      folderId: '1001',
+    });
+
+    // Subscribed cloud folder -> unsubscribe confirm
+    emitted.length = 0;
+    store.openFolderMenu('cloud', '2001');
+    expect(overlay.selectMenu(3)).toBe(true); // 取消订阅
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'unsubscribeCloudFolder',
+      folderId: '2001',
+    });
+
+    // Cloud createFolder with anchor -> private menu -> input -> createCloudFolder
+    emitted.length = 0;
+    store.createFolder('cloud', [10, 20, 44, 44]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(1)).toBe(true); // 新建私密收藏夹
+    expect(overlay.submitInput('秘密宝库')).toBeNull();
+    expect(favIntents()).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'createCloudFolder',
+      title: '秘密宝库',
+      isPrivate: true,
+    });
+
+    // Cloud promptCloudKeyword & openSortMenu -> setCloudKeyword / setCloudOrder
+    emitted.length = 0;
+    store.promptCloudKeyword();
+    expect(overlay.submitInput('纪录片')).toBeNull();
+    store.openSortMenu([10, 20, 120, 36]);
+    expect(overlay.selectMenu(1)).toBe(true); // 'view'
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'setCloudKeyword', keyword: '纪录片' },
+      { kind: 'favoritesAction', op: 'setCloudOrder', order: 'view' },
+    ]);
+
+    // 6. PGC season menu -> setPgcFollowStatus & unfollowSeason confirm
+    store.sync(makeProjection({ mode: 'pgc' }));
+    emitted.length = 0;
+    store.openSeasonMenu('40000', 2, '追番作品第 1 季', [10, 20, 40, 40]);
+    expect(overlay.selectMenu(2)).toBe(true); // 标记为看过 -> status: 3
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'setPgcFollowStatus', seasonId: '40000', status: 3 },
+    ]);
+
+    emitted.length = 0;
+    store.openSeasonMenu('40000', 2, '追番作品第 1 季');
+    expect(overlay.selectMenu(3)).toBe(true); // 取消追番 -> confirm
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'unfollowSeason', seasonId: '40000' },
+    ]);
+  });
+
+  test('syncs cloud order capsules, keyword, created/subscribed groups, and loadMore deduplication', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore((i) => emitted.push(i), makeProjection({ mode: 'cloud' }));
 
     expect(store.cloudCreatedFolders().length).toBe(2);
     expect(store.cloudSubscribedFolders().length).toBe(1);
@@ -842,14 +1158,12 @@ describe('createFavoritesStore', () => {
     expect(emitted.length).toBe(1);
 
     store.setCloudKeyword('纪录片');
-    store.promptCloudKeyword();
     expect(store.cloudKeyword()).toBe('纪录片');
     expect(emitted[1]).toEqual({
       kind: 'favoritesAction',
       op: 'setCloudKeyword',
       keyword: '纪录片',
     });
-    expect(emitted[2]).toEqual({ kind: 'favoritesAction', op: 'promptCloudKeyword' });
 
     // Load more deduplicates until next host sync.
     store.loadMore();
@@ -864,76 +1178,111 @@ describe('createFavoritesStore', () => {
     );
   });
 
-  test('handles picker optimistic check toggle, pending guard, submit/cancel/retry, and rollback on sync', () => {
+  test('handles picker optimistic check toggle with stable id, organizeTransfer flows, pending guard, and rollback on sync', () => {
     const emitted: UiIntent[] = [];
-    const store = createFavoritesStore(makeProjection({ mode: 'picker' }), (i) => emitted.push(i));
+    const overlay = createTsOverlayStore((i) => emitted.push(i));
+    const store = createFavoritesStore(
+      { emitIntent: (i) => emitted.push(i), overlay },
+      makeProjection({ mode: 'picker' }),
+    );
+    const favIntents = () => emitted.filter((i) => i.kind === 'favoritesAction');
 
     expect(store.topTabs().length).toBe(2);
     expect(store.pickerRows()[1]?.checked).toBe(false);
 
-    // Optimistic toggle
-    store.pickerToggle(1);
+    // Optimistic toggle emits stable id ONLY (no index).
+    store.pickerToggle('pick-2');
     expect(store.pickerRows()[1]?.checked).toBe(true);
-    expect(emitted[0]).toEqual({
+    expect(favIntents()[0]).toEqual({
       kind: 'favoritesAction',
       op: 'pickerToggle',
-      index: 1,
       id: 'pick-2',
     });
 
-    // Disabled row ignores toggle
-    store.pickerToggle(2);
+    // Disabled row ignores toggle.
+    store.pickerToggle('pick-3');
     expect(store.pickerRows()[2]?.checked).toBe(false);
-    expect(emitted.length).toBe(1);
+    expect(favIntents().length).toBe(1);
 
     store.pickerSubmit();
     store.pickerCancel();
     store.pickerRetry();
-    expect(emitted.slice(1)).toEqual([
+    expect(favIntents().slice(1)).toEqual([
       { kind: 'favoritesAction', op: 'pickerSubmit' },
       { kind: 'favoritesAction', op: 'pickerCancel' },
       { kind: 'favoritesAction', op: 'pickerRetry' },
     ]);
 
+    // Organize transfer: copy emits directly; move confirms; transfer pops copy/move menu.
+    emitted.length = 0;
+    store.sync(
+      makeProjection({
+        mode: 'picker',
+        organize: true,
+        picker: makePickerProjection({ kind: 'copy', organize: true }),
+      }),
+    );
+    store.pickerToggle('pick-1');
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'organizeTransfer', targetFolderId: 'pick-1', mode: 'copy' },
+    ]);
+
+    emitted.length = 0;
+    store.sync(
+      makeProjection({
+        mode: 'picker',
+        organize: true,
+        picker: makePickerProjection({ kind: 'transfer', organize: true }),
+      }),
+    );
+    store.pickerToggle('pick-2', [10, 20, 144, 44]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(1)).toBe(true); // 移到此处 -> confirm
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'organizeTransfer', targetFolderId: 'pick-2', mode: 'move' },
+    ]);
+
     // Pending state blocks duplicate toggle/submit and rollback on sync restores host value.
+    emitted.length = 0;
     store.sync(
       makeProjection({
         mode: 'picker',
         pending: true,
-        picker: makePickerProjection({ pending: true, submitLabel: '保存中…' }),
+        picker: makePickerProjection({ pending: true }),
       }),
     );
+    expect(store.picker()?.submitLabel).toBe('保存中…');
     expect(store.pickerRows()[1]?.checked).toBe(false);
-    const beforePending = emitted.length;
-    store.pickerToggle(1);
+    store.pickerToggle('pick-2');
     store.pickerSubmit();
     store.switchTopTab('local');
-    expect(emitted.length).toBe(beforePending);
+    expect(favIntents()).toEqual([]);
   });
 
-  test('blocks playAll/enqueueAll when all videos are unavailable and dispatches PGC notice actions', () => {
+  test('blocks playAll/enqueueAll when all videos are unavailable, dispatches PGC notice actions, and enforces LoadFailure/retry', () => {
     const emitted: UiIntent[] = [];
     const store = createFavoritesStore(
+      (i) => emitted.push(i),
       makeProjection({
         mode: 'local',
         local: makeLocalProjection({
           videos: [makeVideo(0, { unavailable: true, canOpen: false, canRemove: true })],
         }),
       }),
-      (i) => emitted.push(i),
     );
 
     expect(store.hasPlayableVideos()).toBe(false);
     store.playAll();
     store.enqueueAll();
-    store.openVideo(0);
+    store.openVideo('BV1fav0');
     expect(emitted.length).toBe(0);
 
-    store.removeVideo(0);
+    store.removeVideo('BV1fav0');
     expect(emitted[0]).toEqual({
       kind: 'favoritesAction',
       op: 'removeVideo',
-      index: 0,
       id: 'BV1fav0',
     });
 
@@ -941,17 +1290,14 @@ describe('createFavoritesStore', () => {
       makeProjection({
         mode: 'pgc',
         pgc: makePgcProjection({
-          notice: {
-            title: '暂无想看的番剧',
-            hint: '可在菜单中调整状态',
-            buttonLabel: '查看全部',
-            actionKind: 'resetStatus',
-            followType: 2,
-          },
+          followType: 2,
+          followStatus: 1,
           items: [],
+          total: 0,
         }),
       }),
     );
+    expect(store.pgc()?.notice?.actionKind).toBe('resetStatus');
     store.triggerPgcNoticeAction();
     expect(emitted[1]).toEqual({
       kind: 'favoritesAction',
@@ -961,7 +1307,7 @@ describe('createFavoritesStore', () => {
       followStatus: 0,
     });
 
-    // LoadFailure sync normalization + retry phase intents + append failure loadMore guard
+    // LoadFailure sync normalization + retry phase intents + append failure loadMore guard.
     emitted.length = 0;
     const appendErr: LoadFailure = {
       phase: 'append',
@@ -986,9 +1332,10 @@ describe('createFavoritesStore', () => {
     expect(store.loadFailure()).toBeNull();
   });
 
-  test('emits stable id for removeVideo/pickerToggle and handles long CJK queries & TOO_LONG without throwing', () => {
+  test('emits stable id only for removeVideo and handles long CJK queries & TOO_LONG without throwing', () => {
     const emitted: UiIntent[] = [];
     const store = createFavoritesStore(
+      (i) => emitted.push(i),
       makeProjection({
         mode: 'local',
         local: makeLocalProjection({
@@ -998,47 +1345,33 @@ describe('createFavoritesStore', () => {
           ],
         }),
       }),
-      (i) => emitted.push(i),
     );
 
-    // Explicit stable id lookup resolves item even when index drifted.
-    store.removeVideo(0, 'BV1TARGET');
+    store.removeVideo('BV1TARGET');
     expect(emitted[0]).toEqual({
       kind: 'favoritesAction',
       op: 'removeVideo',
-      index: 1,
       id: 'BV1TARGET',
     });
 
-    // 120 Chinese chars (360 UTF-8 bytes > legacy 256-byte limit) emits intact.
+    // 120 Chinese chars & 600 Chinese chars clamp cleanly in pure TS without emitting intents.
     const cjk120 = '收'.repeat(120);
     store.setLocalQuery(cjk120);
     expect(store.localQuery()).toBe(cjk120);
-    expect(emitted[1]).toEqual({
-      kind: 'favoritesAction',
-      op: 'setLocalQuery',
-      query: cjk120,
-    });
-
-    // 600 Chinese chars (> 512 Unicode char cap) clamps cleanly without throwing.
     const cjk600 = '藏'.repeat(600);
     store.setLocalQuery(cjk600);
     expect(store.localQuery()).toBe('藏'.repeat(UI_INTENT_LIMITS.localQuery));
-    expect(emitted[2]).toEqual({
-      kind: 'favoritesAction',
-      op: 'setLocalQuery',
-      query: '藏'.repeat(UI_INTENT_LIMITS.localQuery),
-    });
+    expect(emitted).toHaveLength(1);
 
     // Cloud keyword + simulated TOO_LONG bridge response rolls back optimistic override gracefully.
     const cloudStore = createFavoritesStore(
-      makeProjection({ mode: 'cloud', cloud: makeCloudProjection({ keyword: '原始' }) }),
       (): UiIntentEmitResult => ({
         ok: false,
         code: 'TOO_LONG',
         field: 'keyword',
         maxChars: UI_INTENT_LIMITS.cloudKeyword,
       }),
+      makeProjection({ mode: 'cloud', cloud: makeCloudProjection({ keyword: '原始' }) }),
     );
     expect(() => cloudStore.setCloudKeyword(cjk120)).not.toThrow();
     expect(cloudStore.cloudKeyword()).toBe('原始');
@@ -1077,10 +1410,11 @@ describe('Favorites layout geometry formulas', () => {
 // ---------------------------------------------------------------------------
 
 describe('FavoritesView — Local mode', () => {
-  test('renders mobile 2-column stacked folder cards and triggers create, select, and folder menu', () => {
+  test('renders mobile 2-column stacked folder cards and triggers create, select, and folder menu via TsOverlayStore', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
     const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
       makeProjection({
         mode: 'local',
         local: makeLocalProjection({ hasFolderParam: false }),
@@ -1109,14 +1443,18 @@ describe('FavoritesView — Local mode', () => {
     });
     expect(twoColGrid).toBeDefined();
 
-    // Create button, folder select, folder menu
+    // Create button opens TS input overlay -> submit emits createLocalFolder
     h.clickA11y('新建收藏夹');
-    h.clickA11y('默认收藏夹');
-    h.clickA11y('收藏夹操作 默认收藏夹');
+    expect(h.overlay.activeKind()).toBe('input');
+    expect(h.overlay.submitInput('旅拍合集')).toBeNull();
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'createLocalFolder',
+      name: '旅拍合集',
+    });
 
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'createFolder', scope: 'local' }),
-    );
+    // Folder click emits selectFolder
+    h.clickA11y('默认收藏夹');
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
       op: 'selectFolder',
@@ -1124,24 +1462,30 @@ describe('FavoritesView — Local mode', () => {
       folderId: 'local-default',
       replace: false,
     });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({
-        kind: 'favoritesAction',
-        op: 'openFolderMenu',
-        scope: 'local',
-        folderId: 'local-default',
-      }),
-    );
+
+    // Folder menu button opens TS menu overlay -> export m3u8 emits exportFolderM3u8
+    h.clickA11y('收藏夹操作 默认收藏夹');
+    expect(h.overlay.activeKind()).toBe('menu');
+    expect(h.overlay.selectMenu(2)).toBe(true);
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'exportFolderM3u8',
+      scope: 'local',
+      folderId: 'local-default',
+    });
 
     activeApp.unmount();
     activeApp = null;
     h.assertZeroLeaks();
   });
 
-  test('renders wide two-column Taffy Grid split, QueueBar, child chips, mediaKey covers, Position.Relative badges, and unavailable remove', () => {
+  test('renders wide two-column Taffy Grid split, QueueBar, child chips, mediaKey covers, Position.Relative badges, overlay menus, and pure-TS filter clear', () => {
     const h = setupHarness(1440, 900);
     activeHarness = h;
-    const store = createFavoritesStore(makeProjection({ mode: 'local' }));
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'local' }),
+    );
 
     activeApp = mountInHarness(h, (scope) =>
       FavoritesView(scope, {
@@ -1180,14 +1524,21 @@ describe('FavoritesView — Local mode', () => {
       expect(parentStyle?.position).toBe(taffy().Position.Relative);
     }
 
-    // Trigger interactions: rail select (replace: true), path dropdown, sort dropdown, child chip, QueueBar, video open/menu, unavailable remove
+    // Rail select, folder select menu -> selectFolder, sort menu -> pure TS sort, child chip, QueueBar, detail menu, video open/menu, unavailable remove
     h.clickA11y('精选音乐');
     h.clickA11y('选择收藏夹');
+    expect(h.overlay.activeKind()).toBe('menu');
+    expect(h.overlay.selectMenu(1)).toBe(true);
     h.clickA11y('排序方式');
+    expect(h.overlay.activeKind()).toBe('menu');
+    expect(h.overlay.selectMenu(3)).toBe(true); // duration
+    expect(store.localSortId()).toBe('duration');
     h.clickA11y('Rust 教程');
     h.clickA11y('播放全部');
     h.clickA11y('加入队列');
     h.clickA11y('收藏夹更多操作');
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
     h.clickA11y('Rust 异步引擎实战');
     h.clickA11y('视频更多操作 Rust 异步引擎实战');
     h.clickA11y('移除失效视频 已下架旧视频');
@@ -1199,12 +1550,6 @@ describe('FavoritesView — Local mode', () => {
       folderId: 'local-music',
       replace: true,
     });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openFolderSelectMenu' }),
-    );
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openSortMenu' }),
-    );
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
       op: 'selectFolder',
@@ -1212,37 +1557,38 @@ describe('FavoritesView — Local mode', () => {
       folderId: 'sub-1',
       replace: true,
     });
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'playAll' });
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'enqueueAll' });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'playAll',
+      ids: ['BV1fav1', 'BV1fav0'],
+    });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'enqueueAll',
+      ids: ['BV1fav1', 'BV1fav0'],
+    });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'openVideo',
+      id: 'BV1fav0',
+    });
     expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openDetailMenu', scope: 'local' }),
-    );
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'openVideo', index: 0 });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', index: 0 }),
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', id: 'BV1fav0' }),
     );
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
       op: 'removeVideo',
-      index: 2,
       id: 'BV1fav2',
     });
 
-    // Empty filtered state renders 清除筛选 button
-    store.sync(
-      makeProjection({
-        mode: 'local',
-        local: makeLocalProjection({
-          query: '不存在',
-          canClearQuery: true,
-          videos: [],
-          emptyText: '当前收藏夹中没有匹配「不存在」的视频',
-        }),
-      }),
-    );
+    // Empty pure-TS filtered state renders 清除筛选 button and clears query locally with zero intents.
+    h.intents.length = 0;
+    store.setLocalQuery('不存在');
     flushAll();
     h.clickA11y('清除筛选');
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'setLocalQuery', query: '' });
+    expect(store.localQuery()).toBe('');
+    expect(store.local()?.videos).toHaveLength(3);
+    expect(h.intents).toEqual([]);
 
     activeApp.unmount();
     activeApp = null;
@@ -1253,6 +1599,7 @@ describe('FavoritesView — Local mode', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
     const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
       makeProjection({
         mode: 'local',
         local: makeLocalProjection({ hasFolderParam: true }),
@@ -1280,10 +1627,10 @@ describe('FavoritesView — Local mode', () => {
     expect(coverBindings.length).toBe(2);
     expect(coverBindings[0]?.opts?.width).toBe(120);
 
-    // Secondary click (right click) on card opens video menu
+    // Secondary click (right click) on card opens video menu with stable id
     h.clickA11y('Rust 异步引擎实战', { secondary: true });
     expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', index: 0 }),
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', id: 'BV1fav0' }),
     );
 
     // Loading state renders skeleton placeholders cleanly
@@ -1312,15 +1659,11 @@ describe('FavoritesView — Cloud mode', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
     const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
       makeProjection({
         mode: 'cloud',
+        authRequired: true,
         cloud: null,
-        gate: {
-          icon: 'cloud',
-          title: '未登录 B 站账号',
-          hint: '登录后可同步浏览 B 站云端收藏夹',
-          buttonLabel: '去登录',
-        },
       }),
     );
 
@@ -1356,6 +1699,7 @@ describe('FavoritesView — Cloud mode', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
     const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
       makeProjection({
         mode: 'cloud',
         cloud: makeCloudProjection({ hasFolderParam: false }),
@@ -1425,7 +1769,10 @@ describe('FavoritesView — Cloud mode', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
     let listCtrl: VirtualListController | null = null;
-    const store = createFavoritesStore(makeProjection({ mode: 'cloud' }));
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'cloud' }),
+    );
 
     activeApp = mountInHarness(h, (scope) =>
       FavoritesView(scope, {
@@ -1482,7 +1829,20 @@ describe('FavoritesView — Cloud mode', () => {
     store.sync(
       makeProjection({
         mode: 'cloud',
-        cloud: makeCloudProjection({ external: true, canCreate: false, hasDetailMenu: false }),
+        cloud: makeCloudProjection({
+          external: true,
+          canCreate: false,
+          detailCapabilities: makeCloudCaps({
+            canEditTitle: false,
+            canEditIntro: false,
+            canTogglePrivacy: false,
+            canDelete: false,
+            canUnsubscribe: false,
+            canImportLocal: false,
+            canExportM3u8: false,
+            canRefresh: false,
+          }),
+        }),
       }),
     );
     flushAll();
@@ -1506,7 +1866,10 @@ describe('FavoritesView — Picker mode', () => {
   test('renders 448dp centered pick card with 2 top tabs, optimistic check toggle, cancel/submit, organize mode, and error retry', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
-    const store = createFavoritesStore(makeProjection({ mode: 'picker' }));
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'picker' }),
+    );
 
     activeApp = mountInHarness(h, (scope) =>
       FavoritesView(scope, {
@@ -1533,13 +1896,12 @@ describe('FavoritesView — Picker mode', () => {
     });
     expect(pickerCard).toBeDefined();
 
-    // Toggle unchecked row -> optimistic selected becomes true
+    // Toggle unchecked row -> optimistic selected becomes true and emits stable id
     const rowNode = h.clickA11y('私密收藏夹');
     expect(h.a11yNodes.get(rowNode)?.selected).toBe(true);
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
       op: 'pickerToggle',
-      index: 1,
       id: 'pick-2',
     });
 
@@ -1548,7 +1910,7 @@ describe('FavoritesView — Picker mode', () => {
     expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerSubmit' });
     expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerCancel' });
 
-    // Organize mode (move/copy): hides top tabs & cancel/submit footer
+    // Organize mode (move): hides top tabs & cancel/submit footer; clicking row opens TS confirm -> organizeTransfer
     store.sync(
       makeProjection({
         mode: 'picker',
@@ -1556,7 +1918,6 @@ describe('FavoritesView — Picker mode', () => {
         picker: makePickerProjection({
           kind: 'move',
           organize: true,
-          title: '移动至收藏夹',
           canCreate: true,
         }),
       }),
@@ -1565,11 +1926,13 @@ describe('FavoritesView — Picker mode', () => {
     expect(h.findA11yNodes((spec) => spec.role === A11yRole.Tab).length).toBe(0);
     expect(h.findA11yNodes((spec) => spec.label === '取消').length).toBe(0);
     h.clickA11y('默认收藏夹');
+    expect(h.overlay.activeKind()).toBe('confirm');
+    expect(h.overlay.confirmActive()).toBe(true);
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
-      op: 'pickerToggle',
-      index: 0,
-      id: 'pick-1',
+      op: 'organizeTransfer',
+      targetFolderId: 'pick-1',
+      mode: 'move',
     });
 
     // Error state with 重试 button
@@ -1595,11 +1958,14 @@ describe('FavoritesView — Picker mode', () => {
 // ---------------------------------------------------------------------------
 
 describe('FavoritesView — PGC Follow mode', () => {
-  test('renders SegmentedControl, status Tabs, season grid with 3:4 cover mediaKey, more menu, and empty/login notices', () => {
+  test('renders SegmentedControl, status Tabs, season grid with 3:4 cover mediaKey, overlay season menu, and empty/login notices', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
     const widthSig = signal(1280);
-    const store = createFavoritesStore(makeProjection({ mode: 'pgc' }));
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'pgc' }),
+    );
 
     activeApp = mountInHarness(h, (scope) =>
       FavoritesView(scope, {
@@ -1621,11 +1987,13 @@ describe('FavoritesView — PGC Follow mode', () => {
     );
     expect(coverBindings.map((b) => b.opts?.mediaKey)).toEqual(['ss40000', 'ss40001']);
 
-    // SegmentedControl switch (追剧), status filter (在看), season open & menu
+    // SegmentedControl switch (追剧), status filter (在看), season open & overlay menu
     h.clickA11y('追剧');
     h.clickA11y('在看');
     h.clickA11y('追番作品第 1 季');
     h.clickA11y('更多操作 追番作品第 1 季');
+    expect(h.overlay.activeKind()).toBe('menu');
+    expect(h.overlay.selectMenu(0)).toBe(true); // 标记为想看
 
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
@@ -1642,9 +2010,12 @@ describe('FavoritesView — PGC Follow mode', () => {
       followStatus: 2,
     });
     expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'openSeason', index: 0 });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openSeasonMenu', index: 0 }),
-    );
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'setPgcFollowStatus',
+      seasonId: '40000',
+      status: 1,
+    });
 
     // Compact width (<= 680dp) wraps status tabs to 1-column grid
     widthSig(600);
@@ -1655,19 +2026,14 @@ describe('FavoritesView — PGC Follow mode', () => {
     });
     expect(oneColGrid).toBeDefined();
 
-    // Unauthenticated / empty notice states
+    // Unauthenticated / empty notice states derived in TS
     store.sync(
       makeProjection({
         mode: 'pgc',
         pgc: makePgcProjection({
-          statusTabs: [],
+          authRequired: true,
           items: [],
-          notice: {
-            title: '未登录 B 站账号',
-            hint: '登录后同步查看你的追番与追剧清单',
-            buttonLabel: '去登录',
-            actionKind: 'login',
-          },
+          total: 0,
         }),
       }),
     );
@@ -1679,13 +2045,10 @@ describe('FavoritesView — PGC Follow mode', () => {
       makeProjection({
         mode: 'pgc',
         pgc: makePgcProjection({
+          authRequired: false,
+          followStatus: 0,
           items: [],
-          notice: {
-            title: '还没有追番记录',
-            hint: '可在搜索页一键加入',
-            buttonLabel: '去搜索发现',
-            actionKind: 'search',
-          },
+          total: 0,
         }),
       }),
     );
@@ -1707,7 +2070,10 @@ describe('FavoritesView — PGC Timeline mode', () => {
   test('renders type tabs, day pills with 今天, 2-col schedule grid with mediaKey, loading 7 skeleton pills, and empty card', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
-    const store = createFavoritesStore(makeProjection({ mode: 'timeline' }));
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'timeline' }),
+    );
 
     activeApp = mountInHarness(h, (scope) =>
       FavoritesView(scope, {
@@ -1767,7 +2133,7 @@ describe('FavoritesView — PGC Timeline mode', () => {
     store.sync(
       makeProjection({
         mode: 'timeline',
-        timeline: makeTimelineProjection({ dayTabs: [], items: [], loading: true }),
+        timeline: makeTimelineProjection({ days: [], items: [], loading: true }),
       }),
     );
     flushAll();
@@ -1798,9 +2164,10 @@ describe('FavoritesView — PGC Timeline mode', () => {
 // ---------------------------------------------------------------------------
 
 describe('mountFavoritesPage — themes, responsive breakpoints, mode switching & zero leaks', () => {
-  test('switches light/dark themes, phone/tablet/desktop viewports, and all 5 modes with zero disposal leaks', () => {
+  test('switches light/dark themes, phone/tablet/desktop viewports, and all 5 modes with injected store and zero disposal leaks', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
+    const favStore = createFavoritesStore({ overlay: h.overlay, queueVisible: () => true });
 
     const darkSig = signal(false);
     const reducedSig = signal(false);
@@ -1843,6 +2210,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
         dark: darkSig,
         reduced: reducedSig,
         interactions: h.interactions,
+        stores: { favorites: favStore },
       });
       mountedSync = mounted.sync;
       return mounted.node;
@@ -1908,13 +2276,8 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       844,
       makeProjection({
         mode: 'cloud',
+        authRequired: true,
         cloud: null,
-        gate: {
-          icon: 'cloud',
-          title: '未登录',
-          hint: '请先登录',
-          buttonLabel: '去登录',
-        },
       }),
       false,
     );
@@ -1932,6 +2295,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
 
     // 1. Wide Local Split: left rail starts loading (no rail ScrollView yet), then loads folders!
     const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
       makeProjection({
         mode: 'local',
         loading: true,
@@ -1991,17 +2355,10 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     expect(getPrimaryScrollId()).toBe(localDetailScrollId);
     expect(getPrimaryScrollId()).not.toBe(localRailIds[0]);
 
-    // Right-click on local rail folder row uses onContextMenu (never breaks left-click).
-    h.intents.length = 0;
+    // Right-click on local rail folder row opens TS overlay folder menu!
     h.clickA11y('精选音乐', { secondary: true });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({
-        kind: 'favoritesAction',
-        op: 'openFolderMenu',
-        scope: 'local',
-        folderId: 'local-music',
-      }),
-    );
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
 
     // 2. Wide Cloud Split: left 264dp rail ScrollView MUST NOT steal primary scroll ID from right detail VirtualList!
     detailCtrl = null;
@@ -2029,17 +2386,10 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       computeVirtualSyncThreshold(expectedCloudRowH + 21.6, 3),
     );
 
-    // Right-click on cloud rail folder row uses onContextMenu; right-click on video more/remove buttons is a zero-trigger no-op!
-    h.intents.length = 0;
+    // Right-click on cloud rail folder row opens TS overlay menu; right-click on video more button is a zero-trigger no-op!
     h.clickA11y('私密灵感库', { secondary: true });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({
-        kind: 'favoritesAction',
-        op: 'openFolderMenu',
-        scope: 'cloud',
-        folderId: '1002',
-      }),
-    );
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
 
     const moreBtn = h.findA11yNodes(
       (s) =>
@@ -2072,17 +2422,16 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     expect(h.activeScrolls.size).toBe(2);
     expect(getPrimaryScrollId()).toBe(timelineScrollId);
 
-    // 4. PGC Follow: right-click season card uses onContextMenu; right-click more button is a no-op!
+    // 4. PGC Follow: right-click season card opens TS overlay menu; right-click more button is a no-op!
     detailCtrl = null;
     store.sync(makeProjection({ mode: 'pgc' }));
     flushAll();
     expect(detailCtrl).not.toBeNull();
     expect(getPrimaryScrollId()).toBe(detailCtrl!.nativeController()!.id!);
-    h.intents.length = 0;
     h.clickA11y('追番作品第 1 季', { secondary: true });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openSeasonMenu', index: 0 }),
-    );
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
+
     const pgcMoreBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '更多操作 追番作品第 1 季',
     )[0]!;
@@ -2110,6 +2459,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
   test('focuses host IME with search action on local/cloud search inputs and renders RetryState for initial/refresh/append load failures', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
+    const favStore = createFavoritesStore({ overlay: h.overlay, queueVisible: () => true });
 
     const focusCalls: { readonly id: number; readonly opts: TextInputHostFocusOptions }[] = [];
     const docs = new Map<number, string>();
@@ -2213,6 +2563,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
         dark: darkSig,
         reduced: reducedSig,
         interactions: h.interactions,
+        stores: { favorites: favStore },
       });
       mountedSync = mounted.sync;
       return mounted.node;
@@ -2226,7 +2577,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       flushAll();
     };
 
-    // 1. Local filter TextInput focuses host IME with search: true and emits setLocalQuery.
+    // 1. Local filter TextInput focuses host IME with search: true and filters purely in TS (0 intents!).
     const localSearch = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
     h.interactions.dispatchClick(localSearch);
     flushAll();
@@ -2237,13 +2588,12 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: localInputId });
     dispatchTextInputHostEvent({ kind: 'submit', controllerId: localInputId });
     flushAll();
-    expect(h.intents).toContainEqual({
-      kind: 'favoritesAction',
-      op: 'setLocalQuery',
-      query: 'Skia',
-    });
+    expect(favStore.localQuery()).toBe('Skia');
+    expect(favStore.local()?.videos.map((v) => v.id)).toEqual(['BV1fav1']);
+    expect(h.intents).toEqual([]);
 
     // 2. Local initial failure shows RetryState and suppresses EmptyState ('这个收藏夹还是空的').
+    favStore.setLocalQuery('');
     h.intents.length = 0;
     syncPage(
       makeProjection({
@@ -2251,7 +2601,6 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
         local: makeLocalProjection({
           videos: [],
           childFolders: [],
-          emptyText: '这个收藏夹还是空的',
         }),
       }),
       { phase: 'initial', message: '本地收藏夹读取失败', retryable: true },
@@ -2313,12 +2662,12 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     h.clickA11y('重试');
     expect(h.intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
 
-    // 5. Cloud append failure shows footer RetryState and suppresses end-of-list footerText ('已浏览全部内容')!
+    // 5. Cloud append failure shows footer RetryState and suppresses end-of-list footerText!
     h.intents.length = 0;
     syncPage(
       makeProjection({
         mode: 'cloud',
-        cloud: makeCloudProjection({ hasMore: false, footerText: '已浏览全部内容' }),
+        cloud: makeCloudProjection({ hasMore: false }),
       }),
       { phase: 'append', message: '追加云端收藏视频失败', retryable: true },
     );
@@ -2326,7 +2675,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
     ).toHaveLength(1);
     expect(h.findA11yNodes((s) => s.label === '追加云端收藏视频失败')).toHaveLength(1);
-    expect(h.findA11yNodes((s) => s.label === '已浏览全部内容')).toHaveLength(0);
+    expect(h.findA11yNodes((s) => s.label === '已加载全部 2 个条目')).toHaveLength(0);
     h.clickA11y('重试');
     expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
 
@@ -2335,7 +2684,7 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     syncPage(
       makeProjection({
         mode: 'pgc',
-        pgc: makePgcProjection({ hasMore: false, footerText: '已显示全部 2 部' }),
+        pgc: makePgcProjection({ hasMore: false }),
       }),
       { phase: 'append', message: '追加追番列表失败', retryable: true },
     );

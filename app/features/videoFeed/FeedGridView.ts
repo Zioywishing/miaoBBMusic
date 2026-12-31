@@ -5,10 +5,8 @@
  * `src/tabs.rs`, `src/app/input.rs`, and `src/scene.rs`:
  * - `VirtualGrid` (Taffy `Display.Grid`) + `<VideoCard mediaKey={...}>` for shared cover
  *   transition anchors (`cover-in` / `cover-out`).
- * - Horizontal capsule category strip (Home) and 14-board ranking bar + `播放榜单` CTA +
- *   weekly issue picker (`SelfRRect` auto-width pill) + single-line summary.
- * - Zero-reflow 40×40 floating pull-to-refresh indicator driven exclusively by `Slot<Matrix>`
- *   and `Slot<Scalar>` with 120 ms ease-out retract and `reducedMotion` support.
+ * - Delegates category/ranking header chrome to `FeedHeaderControls.ts` and zero-reflow
+ *   pull-to-refresh feedback to `PullRefreshIndicator.ts` (reusing `Spinner`).
  * - Repeat Home tap scroll-to-top via `scrollResetToken` without refreshing when already at top.
  */
 
@@ -17,9 +15,7 @@ import {
   LimNode,
   Show,
   computed,
-  createSlot,
   fixed,
-  shallowArrayEqual,
   signal,
   untrack,
   watch,
@@ -27,29 +23,14 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
+import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
-  HitMode,
-  SlotKind,
-  skia,
-  taffy,
-  type DrawOp,
-  type Matrix3,
-  type NodeShape,
-  type TaffyStyle,
-  type TaffyStyleFull,
-  type VisualSpec,
-} from '@lim/ui-core';
-import { A11yRole, useA11y, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import {
-  Button,
   Column,
   EmptyState,
-  Flex,
   Grid,
-  Icon,
   RetryState,
   Row,
-  ScrollView,
   Skeleton,
   Text,
   VideoCard,
@@ -59,26 +40,18 @@ import {
   type VirtualGridController,
 } from '../../components';
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
-import type { M3LoadIssue, M3PageFrame } from '../../contracts/m3';
+import type { M3PageFrame } from '../../contracts/m3';
 import type { PageInput } from '../../contracts/sections';
-import { measureAnchorBox } from '../../native/measureAnchor';
-import { createElasticController } from '../../native/motion';
-import type { ScrollControllerHandle } from '../../native/scroll';
-import type { AnchorBoxTuple } from '../../native/uiIntents';
 import {
-  PULL_INDICATOR_SIZE,
   computeFeedGridMetrics,
   computeFeedPlaceholderCount,
   createPullToRefresh,
+  formatFeedCardDuration,
   type FeedCardProjection,
   type FeedGridMetrics,
   type FeedStore,
-  type FeedTabProjection,
-  type HomeStore,
   type PullToRefreshController,
-  type RankingStore,
 } from '../../stores/feed';
-import { SPRING_PRESETS } from '../../theme/motion';
 import {
   NARROW_BREAKPOINT,
   RADIUS,
@@ -89,6 +62,28 @@ import {
   resolvePalette,
   type ThemePalette,
 } from '../../theme/tokens';
+import { sanitizeNonNegative } from '../../utils/collections';
+import {
+  HOME_STRIP_DESKTOP_HEIGHT,
+  HOME_STRIP_TOUCH_HEIGHT,
+  HomeFeedHeader,
+  IssueBannerRow,
+  RANKING_BAR_DESKTOP_HEIGHT,
+  RANKING_BAR_TOUCH_HEIGHT,
+  RANKING_STACK_BREAKPOINT,
+  RankingFeedHeader,
+  WEEKLY_PICKER_HEIGHT,
+} from './FeedHeaderControls';
+import { PullRefreshIndicator } from './PullRefreshIndicator';
+
+export {
+  HOME_STRIP_DESKTOP_HEIGHT,
+  HOME_STRIP_TOUCH_HEIGHT,
+  RANKING_BAR_DESKTOP_HEIGHT,
+  RANKING_BAR_TOUCH_HEIGHT,
+  RANKING_STACK_BREAKPOINT,
+  WEEKLY_PICKER_HEIGHT,
+};
 
 export type FeedPageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -126,44 +121,7 @@ export interface FeedGridViewProps {
   readonly nowMs?: (() => number) | undefined;
 }
 
-export const RANKING_STACK_BREAKPOINT = 640;
-export const HOME_STRIP_TOUCH_HEIGHT = 44;
-export const HOME_STRIP_DESKTOP_HEIGHT = 34;
-export const RANKING_BAR_TOUCH_HEIGHT = 44;
-export const RANKING_BAR_DESKTOP_HEIGHT = 36;
-export const WEEKLY_PICKER_HEIGHT = 40;
-
 const EMPTY_CARDS: readonly FeedCardProjection[] = Object.freeze([]);
-const PILL_GAP = 6;
-const PILL_PAD_X = 14;
-const PILL_MIN_WIDTH = 44;
-const ISSUE_CARD_RADIUS = 12;
-const PULL_ICON_SIZE = 18;
-const PULL_CIRCLE_RADIUS = PULL_INDICATOR_SIZE * 0.5;
-const SUMMARY_INSET_X = 3;
-
-function isWideCodePoint(cp: number): boolean {
-  return (
-    cp >= 0x1100 &&
-    (cp <= 0x115f ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xfe10 && cp <= 0xfe6f) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0xffe0 && cp <= 0xffe6) ||
-      cp >= 0x1f000)
-  );
-}
-
-function estimateLabelWidth(text: string, fontSize: number): number {
-  let width = 0;
-  for (const ch of Array.from(text)) {
-    const cp = ch.codePointAt(0) ?? 0;
-    width += isWideCodePoint(cp) ? fontSize : fontSize * 0.58;
-  }
-  return width;
-}
 
 export function readFeedFrame(address: FeedPageAddress, ranked: boolean): M3PageFrame {
   const f = address.snapshot?.frame;
@@ -177,833 +135,29 @@ export function readFeedFrame(address: FeedPageAddress, ranked: boolean): M3Page
       bottom: f.bottom,
     };
   }
-  const w = Math.max(1, address.w);
-  const h = Math.max(1, address.h);
+  const w = Math.max(1, sanitizeNonNegative(address.w, 1));
+  const h = Math.max(1, sanitizeNonNegative(address.h, 1));
   const edge = edgeMargin(w);
   const rail = !ranked && w > NARROW_BREAKPOINT && !address.fullscreen ? 60 + edge : 0;
-  const left = Math.min(w * 0.5, edge + rail + (address.safeLeft ?? 0));
-  const right = Math.min(w * 0.5, edge + (address.safeRight ?? 0));
+  const left = Math.min(w * 0.5, edge + rail + sanitizeNonNegative(address.safeLeft));
+  const right = Math.min(w * 0.5, edge + sanitizeNonNegative(address.safeRight));
   const available = Math.max(1, w - left - right);
   const limit = w < WIDE_BREAKPOINT ? 1032 : 1248;
   const contentWidth = Math.min(available, limit);
   const x = left + (available - contentWidth) * 0.5;
-  const y = Math.min(h, address.top + edge);
+  const top = sanitizeNonNegative(address.top);
+  const y = Math.min(h, top + edge);
   return {
     x,
     y,
     width: contentWidth,
     height: Math.max(1, h - y),
-    top: address.top,
-    bottom: Math.min(Math.max(0, h - y), address.bottom + address.mini),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Horizontal Capsule Pill Strip (Home categories & Ranking 14 boards)
-// ---------------------------------------------------------------------------
-
-interface MeasuredPillEntry {
-  readonly tab: FeedTabProjection;
-  readonly left: number;
-  readonly width: number;
-}
-
-interface FeedPillStripProps {
-  readonly tabs: Accessor<readonly FeedTabProjection[]>;
-  readonly activeId: Accessor<string>;
-  readonly onSelect: (id: string) => void;
-  readonly width: Accessor<number>;
-  readonly height: Accessor<number>;
-  readonly fontSize: Accessor<number>;
-  readonly coarse: Accessor<boolean>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly interactions: InteractionRegistry;
-  readonly reduced: Accessor<boolean>;
-}
-
-function FeedPillStrip(scope: Scope, props: FeedPillStripProps): LimChild {
-  const t = taffy();
-  const tabListA11y = useA11y(scope, () => ({ role: A11yRole.TabList }));
-  let hScrollCtrl: ScrollControllerHandle | null = null;
-
-  const layout = computed<{
-    readonly entries: readonly MeasuredPillEntry[];
-    readonly totalWidth: number;
-    readonly activeEntry: MeasuredPillEntry | null;
-  }>(() => {
-    const list = props.tabs();
-    const active = props.activeId();
-    const font = props.fontSize();
-    const entries: MeasuredPillEntry[] = [];
-    let cursor = 0;
-    let activeEntry: MeasuredPillEntry | null = null;
-
-    for (let i = 0; i < list.length; i++) {
-      const tab = list[i]!;
-      const pillW = Math.max(
-        PILL_MIN_WIDTH,
-        Math.ceil(estimateLabelWidth(tab.label, font) + PILL_PAD_X * 2),
-      );
-      const entry: MeasuredPillEntry = { tab, left: cursor, width: pillW };
-      entries.push(entry);
-      if (tab.id === active || (activeEntry === null && tab.active)) {
-        activeEntry = entry;
-      }
-      cursor += pillW + PILL_GAP;
-    }
-
-    const totalWidth = Math.max(0, cursor - (list.length > 0 ? PILL_GAP : 0));
-    return { entries, totalWidth, activeEntry };
-  });
-
-  const initialLeft = untrack(() => layout().activeEntry?.left ?? 0);
-  const indicatorMatrixSlot = createSlot(
-    scope,
-    SlotKind.Matrix,
-    initialLeft !== 0 ? skia().Matrix.translate(initialLeft, 0) : skia().Matrix.identity(),
-  );
-  const indicatorCtrl = createElasticController(scope, indicatorMatrixSlot.handle, {
-    pivotX: 0,
-    pivotY: 0,
-    stiffnessX: SPRING_PRESETS.standard.stiffness,
-    dampingX: SPRING_PRESETS.standard.damping,
-    stiffnessY: SPRING_PRESETS.standard.stiffness,
-    dampingY: SPRING_PRESETS.standard.damping,
-    stiffnessPos: SPRING_PRESETS.standard.stiffness,
-    dampingPos: SPRING_PRESETS.standard.damping,
-    mass: SPRING_PRESETS.standard.mass,
-  });
-  if (initialLeft !== 0) {
-    indicatorCtrl.snap(1, 1, initialLeft, 0);
-  }
-
-  watch(
-    scope,
-    () => {
-      const cur = layout();
-      return [
-        cur.activeEntry?.tab.id ?? '',
-        cur.activeEntry?.left ?? -1,
-        cur.activeEntry?.width ?? 0,
-        cur.totalWidth,
-        props.width(),
-        props.reduced(),
-      ] as const;
-    },
-    ([activeTabId, left, activeW, totalW, stripW, reduced], prev) => {
-      if (left < 0 || activeW <= 0) return;
-      const prevTabId = prev?.[0] ?? '';
-      const prevTotal = prev?.[3] ?? 0;
-      const shouldSnap = reduced || prevTabId === '' || Math.abs(totalW - prevTotal) > 0.5;
-      if (shouldSnap) {
-        indicatorCtrl.snap(1, 1, left, 0);
-      } else {
-        indicatorCtrl.setTarget(1, 1, left, 0);
-      }
-
-      if (hScrollCtrl !== null && totalW > stripW && activeTabId !== prevTabId) {
-        const desired = Math.max(
-          0,
-          Math.min(totalW - stripW, Math.round(left - (stripW - activeW) * 0.5)),
-        );
-        if (reduced) {
-          hScrollCtrl.scrollTo([desired, 0]);
-        } else {
-          hScrollCtrl.animateTo(
-            [desired, 0],
-            SPRING_PRESETS.standard.stiffness,
-            SPRING_PRESETS.standard.damping,
-          );
-        }
-      }
-    },
-    { equals: shallowArrayEqual },
-  );
-
-  const trackStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    const cur = layout();
-    st.display = t.Display.Flex;
-    st.position = t.Position.Relative;
-    st.flexDirection = t.FlexDirection.Row;
-    st.alignItems = t.AlignItems.Center;
-    st.flexShrink = 0;
-    st.gap.width = t.LengthPercentage.length(PILL_GAP);
-    st.size.width = t.Dimension.length(Math.max(props.width(), cur.totalWidth));
-    st.size.height = t.Dimension.length(props.height());
-    return st;
-  });
-
-  const indicatorStyle = computed<TaffyStyle>(() => {
-    const active = layout().activeEntry;
-    const h = props.height();
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
-      size: {
-        width: t.Dimension.length(active?.width ?? 0),
-        height: t.Dimension.length(h),
-      },
-    };
-  });
-
-  const indicatorVisual = (): VisualSpec => {
-    const active = layout().activeEntry;
-    const h = props.height();
-    const w = active?.width ?? 0;
-    const p = props.palette();
-    const radius = Math.min(w, h) * 0.5;
-    const shape: NodeShape =
-      w > 0 && h > 0
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: w, height: h },
-            radius,
-          }
-        : { kind: 'SelfBox' };
-    const fillHex = p.dark ? p.surfaceElevated : p.surface;
-    const content: DrawOp[] =
-      active !== null && w > 0 && h > 0
-        ? [
-            { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
-            ...(w > 1 && h > 1
-              ? [
-                  {
-                    op: 'shape' as const,
-                    geometry: {
-                      kind: 'RRect' as const,
-                      rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-                      radius: Math.max(0, radius - 0.5),
-                    },
-                    paint: {
-                      style: 'Stroke' as const,
-                      strokeWidth: 1,
-                      color: color4f(p.line),
-                      antiAlias: true,
-                    },
-                  },
-                ]
-              : []),
-          ]
-        : [];
-    return {
-      shape,
-      hit: HitMode.IgnoreSubtree,
-      transform: indicatorMatrixSlot.handle,
-      content,
-    };
-  };
-
-  return ScrollView(
-    scope,
-    {
-      axes: 'horizontal',
-      width: props.width,
-      height: props.height,
-      onScrollController: (ctrl) => {
-        hScrollCtrl = ctrl;
-      },
-    },
-    LimNode(
-      {
-        style: trackStyle,
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
-        attach: tabListA11y.attach,
-      },
-      LimNode({
-        style: indicatorStyle,
-        visual: indicatorVisual,
-      }),
-      For({
-        each: () => layout().entries,
-        key: (entry) => entry.tab.id,
-        children: (itemScope, entry) => {
-          const isActive = computed(() => {
-            const cur = entry().tab;
-            return cur.id === props.activeId();
-          });
-
-          const interactive = useInteractive(itemScope, props.interactions, {
-            onClick: () => {
-              props.onSelect(untrack(entry).tab.id);
-            },
-            trackPress: true,
-            trackHover: true,
-            pressInScroll: true,
-            a11y: () => {
-              const cur = entry().tab;
-              return {
-                role: A11yRole.Tab,
-                label: cur.label,
-                selected: isActive(),
-              };
-            },
-          });
-
-          const itemStyle = computed<TaffyStyle>(() => ({
-            display: t.Display.Flex,
-            flexDirection: t.FlexDirection.Row,
-            alignItems: t.AlignItems.Center,
-            justifyContent: t.JustifyContent.Center,
-            flexShrink: 0,
-            size: {
-              width: t.Dimension.length(entry().width),
-              height: t.Dimension.length(props.height()),
-            },
-          }));
-
-          const itemVisual = (): VisualSpec => {
-            const p = props.palette();
-            const w = entry().width;
-            const h = props.height();
-            const active = isActive();
-            const hovered = !active && !props.coarse() && !props.reduced() && interactive.hovered();
-            const pressed = interactive.pressed();
-            const radius = Math.min(w, h) * 0.5;
-            const shape: NodeShape =
-              w > 0 && h > 0
-                ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-                : { kind: 'SelfBox' };
-            const spec: VisualSpec = {
-              shape,
-              hit: HitMode.Auto,
-              ...(hovered
-                ? {
-                    underlay: [
-                      { op: 'shape', paint: { color: color4f(p.hover), antiAlias: true } },
-                    ],
-                  }
-                : {}),
-            };
-            if (pressed) {
-              spec.layer = { opacity: 0.72 };
-            }
-            return spec;
-          };
-
-          return LimNode(
-            {
-              style: itemStyle,
-              visual: itemVisual,
-              attach: interactive.attach,
-            },
-            Text(itemScope, {
-              text: () => entry().tab.label,
-              fontSize: props.fontSize,
-              fontWeight: fixed(500),
-              color: () => color4f(isActive() ? props.palette().ink : props.palette().muted),
-              maxLines: fixed(1),
-            }),
-          );
-        },
-      }),
+    top,
+    bottom: Math.min(
+      Math.max(0, h - y),
+      sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
     ),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Ranking Play CTA & Weekly Picker Controls
-// ---------------------------------------------------------------------------
-
-interface RankingPlayControlProps {
-  readonly label: Accessor<string>;
-  readonly enabled: Accessor<boolean>;
-  readonly fullWidth: Accessor<boolean>;
-  readonly width: Accessor<number>;
-  readonly height: Accessor<number>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly interactions: InteractionRegistry;
-  readonly reduced: Accessor<boolean>;
-  readonly onPlay: () => void;
-}
-
-function RankingPlayControl(scope: Scope, props: RankingPlayControlProps): LimChild {
-  const t = taffy();
-
-  return Show({
-    when: props.enabled,
-    fallback: (skelScope) =>
-      Skeleton(skelScope, {
-        width: () => (props.fullWidth() ? '100%' : props.width()),
-        height: props.height,
-        radius: () => props.height() * 0.5,
-        color: () => color4f(props.palette().soft),
-      }),
-    children: (btnScope) => {
-      const interactive = useInteractive(btnScope, props.interactions, {
-        onClick: () => props.onPlay(),
-        trackPress: true,
-        trackHover: true,
-        pressInScroll: true,
-        a11y: () => ({
-          role: A11yRole.Button,
-          label: props.label(),
-        }),
-      });
-
-      const style = computed<TaffyStyle>(() => {
-        const h = props.height();
-        return {
-          display: t.Display.Flex,
-          flexDirection: t.FlexDirection.Row,
-          alignItems: t.AlignItems.Center,
-          justifyContent: t.JustifyContent.Center,
-          flexShrink: 0,
-          gap: { width: t.LengthPercentage.length(7) },
-          padding: {
-            left: t.LengthPercentage.length(18),
-            right: t.LengthPercentage.length(18),
-          },
-          size: {
-            width: props.fullWidth() ? t.Dimension.percent(1) : t.Dimension.length(props.width()),
-            height: t.Dimension.length(h),
-          },
-        };
-      });
-
-      const visual = (): VisualSpec => {
-        const p = props.palette();
-        const spec: VisualSpec = {
-          shape: { kind: 'SelfRRect', radius: 9999 },
-          hit: HitMode.Auto,
-          underlay: [{ op: 'shape', paint: { color: color4f(p.cta), antiAlias: true } }],
-        };
-        if (interactive.pressed()) {
-          spec.layer = { opacity: 0.84 };
-        }
-        return spec;
-      };
-
-      return LimNode(
-        {
-          style,
-          visual,
-          attach: interactive.attach,
-        },
-        Icon(btnScope, {
-          name: fixed('play'),
-          size: fixed(17),
-          color: () => color4f(props.palette().onCta),
-        }),
-        Text(btnScope, {
-          text: props.label,
-          fontSize: fixed(13.12),
-          fontWeight: fixed(550),
-          color: () => color4f(props.palette().onCta),
-          maxLines: fixed(1),
-        }),
-      );
-    },
-  });
-}
-
-interface WeeklyPickerTriggerProps {
-  readonly label: Accessor<string>;
-  readonly mobile: Accessor<boolean>;
-  readonly maxWidth: Accessor<number>;
-  readonly coarse: Accessor<boolean>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly interactions: InteractionRegistry;
-  readonly reduced: Accessor<boolean>;
-  readonly onOpenMenu: (anchor: AnchorBoxTuple) => void;
-}
-
-function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): LimChild {
-  const t = taffy();
-
-  const interactive = useInteractive(scope, props.interactions, {
-    onClick: (handle, pointer) => {
-      props.onOpenMenu(measureAnchorBox(handle, pointer));
-    },
-    trackPress: true,
-    trackHover: true,
-    pressInScroll: true,
-    a11y: () => ({
-      role: A11yRole.Button,
-      label: props.label() || '每周必看',
-    }),
-  });
-
-  const style = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    const isMobile = props.mobile();
-    const avail = Math.max(1, props.maxWidth());
-    st.display = t.Display.Flex;
-    st.flexDirection = t.FlexDirection.Row;
-    st.alignItems = t.AlignItems.Center;
-    st.justifyContent = t.JustifyContent.SpaceBetween;
-    st.flexShrink = 0;
-    st.gap.width = t.LengthPercentage.length(10);
-    st.padding.left = t.LengthPercentage.length(14);
-    st.padding.right = t.LengthPercentage.length(14);
-    st.size.height = t.Dimension.length(WEEKLY_PICKER_HEIGHT);
-    if (isMobile) {
-      st.size.width = t.Dimension.length(avail);
-    } else {
-      st.size.width = t.Dimension.auto();
-      st.minSize.width = t.Dimension.length(Math.min(184, avail));
-      st.maxSize.width = t.Dimension.length(Math.min(352, avail));
-    }
-    return st;
-  });
-
-  const visual = (): VisualSpec => {
-    const p = props.palette();
-    const hovered = !props.coarse() && !props.reduced() && interactive.hovered();
-    const bgHex = hovered ? p.hover : p.dark ? p.surfaceElevated : p.surface;
-    const underlay: DrawOp[] = [
-      { op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } },
-      {
-        op: 'shape',
-        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 1,
-          color: color4f(p.line),
-          antiAlias: true,
-        },
-      },
-    ];
-    const spec: VisualSpec = {
-      shape: { kind: 'SelfRRect', radius: 9999 },
-      hit: HitMode.Auto,
-      underlay,
-    };
-    if (interactive.pressed()) {
-      spec.layer = { opacity: 0.82 };
-    }
-    return spec;
   };
-
-  return LimNode(
-    {
-      style,
-      visual,
-      attach: interactive.attach,
-    },
-    Text(scope, {
-      text: props.label,
-      fontSize: fixed(13),
-      fontWeight: fixed(500),
-      lineHeight: fixed(13 * 1.5),
-      color: () => color4f(props.palette().ink),
-      maxLines: fixed(1),
-      ellipsis: fixed(true),
-      maxWidth: () => {
-        const cap = props.mobile() ? props.maxWidth() : Math.min(352, props.maxWidth());
-        return Math.max(1, cap - 52);
-      },
-      style: fixed({
-        flexGrow: 1,
-        flexShrink: 1,
-        minSize: { width: t.Dimension.length(0) },
-      }),
-    }),
-    Icon(scope, {
-      name: fixed('down'),
-      size: fixed(14),
-      color: () => color4f(props.palette().muted),
-    }),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Compact Load Issue Banner
-// ---------------------------------------------------------------------------
-
-interface IssueBannerRowProps {
-  readonly issue: Accessor<M3LoadIssue>;
-  readonly width: Accessor<number>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly interactions: InteractionRegistry;
-  readonly reduced: Accessor<boolean>;
-  readonly onRetry: () => void;
-}
-
-function IssueBannerRow(scope: Scope, props: IssueBannerRowProps): LimChild {
-  const t = taffy();
-
-  const style = computed<TaffyStyle>(() => ({
-    display: t.Display.Flex,
-    flexDirection: t.FlexDirection.Row,
-    alignItems: t.AlignItems.Center,
-    gap: { width: t.LengthPercentage.length(10) },
-    padding: {
-      left: t.LengthPercentage.length(12),
-      right: t.LengthPercentage.length(10),
-      top: t.LengthPercentage.length(8),
-      bottom: t.LengthPercentage.length(8),
-    },
-    flexShrink: 0,
-    size: { width: t.Dimension.length(props.width()) },
-  }));
-
-  const visual = (): VisualSpec => {
-    const p = props.palette();
-    const underlay: DrawOp[] = [
-      { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
-      {
-        op: 'shape',
-        geometry: { kind: 'SelfRRect', radius: ISSUE_CARD_RADIUS, inset: 0.5 },
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 1,
-          color: color4f(p.line),
-          antiAlias: true,
-        },
-      },
-    ];
-    return {
-      shape: { kind: 'SelfRRect', radius: ISSUE_CARD_RADIUS },
-      hit: HitMode.PassThroughSelf,
-      underlay,
-    };
-  };
-
-  return LimNode(
-    {
-      style,
-      visual,
-    },
-    Icon(scope, {
-      name: fixed('alert-circle'),
-      size: fixed(16),
-      color: () => color4f(props.palette().danger),
-    }),
-    Column(
-      scope,
-      {
-        grow: 1,
-        shrink: 1,
-        minWidth: 0,
-        gap: 2,
-      },
-      Text(scope, {
-        text: () => `${props.issue().label}加载失败`,
-        fontSize: fixed(13),
-        fontWeight: fixed(500),
-        color: () => color4f(props.palette().ink),
-        maxLines: fixed(1),
-        ellipsis: fixed(true),
-        maxWidth: () => Math.max(1, props.width() - 120),
-      }),
-      Show({
-        when: () => {
-          const detail = props.issue().detail.trim();
-          return detail.length > 0 ? detail : null;
-        },
-        children: (detailScope, detailText) =>
-          Text(detailScope, {
-            text: detailText,
-            fontSize: fixed(TYPOGRAPHY.micro),
-            fontWeight: fixed(400),
-            color: () => color4f(props.palette().muted),
-            maxLines: fixed(2),
-            ellipsis: fixed(true),
-            maxWidth: () => Math.max(1, props.width() - 120),
-          }),
-      }),
-    ),
-    Button(scope, {
-      variant: 'secondary',
-      label: fixed('重试'),
-      minHitHeight: 32,
-      fontSize: fixed(12.5),
-      pressInScroll: true,
-      palette: props.palette,
-      interactions: props.interactions,
-      reduced: props.reduced,
-      onClick: props.onRetry,
-      style: fixed({
-        padding: {
-          left: t.LengthPercentage.length(12),
-          right: t.LengthPercentage.length(12),
-          top: t.LengthPercentage.length(4),
-          bottom: t.LengthPercentage.length(4),
-        },
-      }),
-    }),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Reflow Floating 40×40 Pull-to-Refresh Indicator
-// ---------------------------------------------------------------------------
-
-function buildContainerMatrix(
-  viewportWidth: number,
-  safeTop: number,
-  offset: number,
-  retractDy: number,
-  scale: number,
-  reduced: boolean,
-): Matrix3 {
-  const s = reduced ? 1 : Math.max(0.05, scale);
-  const cx = viewportWidth * 0.5;
-  const cy = safeTop + offset - 22 + retractDy;
-  const tx = cx - PULL_CIRCLE_RADIUS + PULL_CIRCLE_RADIUS * (1 - s);
-  const ty = cy - PULL_CIRCLE_RADIUS + PULL_CIRCLE_RADIUS * (1 - s);
-  return [s, 0, tx, 0, s, ty, 0, 0, 1];
-}
-
-function buildIconRotationMatrix(angleDeg: number, reduced: boolean): Matrix3 {
-  if (reduced || Math.abs(angleDeg) < 0.01) {
-    return skia().Matrix.identity();
-  }
-  const rad = (angleDeg * Math.PI) / 180;
-  const c = Math.cos(rad);
-  const s = Math.sin(rad);
-  const pivot = PULL_ICON_SIZE * 0.5;
-  const tx = pivot * (1 - c) + pivot * s;
-  const ty = pivot * (1 - c) - pivot * s;
-  return [c, -s, tx, s, c, ty, 0, 0, 1];
-}
-
-interface PullIndicatorProps {
-  readonly pull: PullToRefreshController;
-  readonly width: Accessor<number>;
-  readonly safeTop: Accessor<number>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly reduced: Accessor<boolean>;
-}
-
-function PullRefreshIndicator(scope: Scope, props: PullIndicatorProps): LimChild {
-  const t = taffy();
-
-  return Show({
-    when: props.pull.visible,
-    children: (indicatorScope) => {
-      const containerMatrixSlot = createSlot(
-        indicatorScope,
-        SlotKind.Matrix,
-        untrack(() =>
-          buildContainerMatrix(
-            props.width(),
-            props.safeTop(),
-            props.pull.offset(),
-            props.pull.retractDy(),
-            props.pull.scale(),
-            props.reduced(),
-          ),
-        ),
-      );
-      const opacitySlot = createSlot(
-        indicatorScope,
-        SlotKind.Scalar,
-        untrack(() => (props.reduced() ? 1 : props.pull.visibility())),
-      );
-      const iconMatrixSlot = createSlot(
-        indicatorScope,
-        SlotKind.Matrix,
-        untrack(() => buildIconRotationMatrix(props.pull.angleDeg(), props.reduced())),
-      );
-
-      watch(
-        indicatorScope,
-        () =>
-          [
-            props.width(),
-            props.safeTop(),
-            props.pull.offset(),
-            props.pull.retractDy(),
-            props.pull.scale(),
-            props.pull.visibility(),
-            props.pull.angleDeg(),
-            props.reduced(),
-          ] as const,
-        ([w, top, offset, retractDy, scale, vis, angleDeg, reduced]) => {
-          containerMatrixSlot.set(buildContainerMatrix(w, top, offset, retractDy, scale, reduced));
-          opacitySlot.set(reduced ? 1 : vis);
-          iconMatrixSlot.set(buildIconRotationMatrix(angleDeg, reduced));
-        },
-        { equals: shallowArrayEqual },
-      );
-
-      const indicatorStyle = fixed<TaffyStyle>({
-        display: t.Display.Flex,
-        position: t.Position.Absolute,
-        alignItems: t.AlignItems.Center,
-        justifyContent: t.JustifyContent.Center,
-        inset: {
-          left: t.LengthPercentageAuto.length(0),
-          top: t.LengthPercentageAuto.length(0),
-        },
-        size: {
-          width: t.Dimension.length(PULL_INDICATOR_SIZE),
-          height: t.Dimension.length(PULL_INDICATOR_SIZE),
-        },
-      });
-
-      const indicatorVisual = (): VisualSpec => {
-        const p = props.palette();
-        return {
-          shape: {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: PULL_INDICATOR_SIZE, height: PULL_INDICATOR_SIZE },
-            radius: PULL_CIRCLE_RADIUS,
-          },
-          hit: HitMode.IgnoreSubtree,
-          transform: containerMatrixSlot.handle,
-          layer: { opacity: opacitySlot.handle },
-          underlay: [
-            { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
-            {
-              op: 'shape',
-              geometry: {
-                kind: 'RRect',
-                rect: {
-                  x: 0.5,
-                  y: 0.5,
-                  width: PULL_INDICATOR_SIZE - 1,
-                  height: PULL_INDICATOR_SIZE - 1,
-                },
-                radius: PULL_CIRCLE_RADIUS - 0.5,
-              },
-              paint: {
-                style: 'Stroke',
-                strokeWidth: 1,
-                color: color4f(p.line),
-                antiAlias: true,
-              },
-            },
-          ],
-        };
-      };
-
-      return LimNode(
-        {
-          style: indicatorStyle,
-          visual: indicatorVisual,
-        },
-        LimNode(
-          {
-            style: fixed<TaffyStyle>({
-              display: t.Display.Flex,
-              alignItems: t.AlignItems.Center,
-              justifyContent: t.JustifyContent.Center,
-              size: {
-                width: t.Dimension.length(PULL_ICON_SIZE),
-                height: t.Dimension.length(PULL_ICON_SIZE),
-              },
-            }),
-            visual: fixed<VisualSpec>({
-              hit: HitMode.IgnoreSubtree,
-              transform: iconMatrixSlot.handle,
-            }),
-          },
-          Icon(indicatorScope, {
-            name: fixed('refresh'),
-            size: fixed(PULL_ICON_SIZE),
-            color: () =>
-              color4f(props.pull.armed() ? props.palette().accent : props.palette().muted),
-          }),
-        ),
-      );
-    },
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,221 +375,6 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
     props.reduced,
   );
 
-  // Home category header
-  const buildHomeHeader = (headerScope: Scope, homeStore: HomeStore): LimChild => {
-    const stripHeight = computed(() =>
-      largeControls() ? HOME_STRIP_TOUCH_HEIGHT : HOME_STRIP_DESKTOP_HEIGHT,
-    );
-    return Show({
-      when: () => homeStore.showCategories() && homeStore.categories().length > 0,
-      children: (barScope) =>
-        Column(
-          barScope,
-          {
-            width: contentWidth,
-            padding: () => ({ top: 2, bottom: metrics().sectionGap + 2 }),
-            shrink: 0,
-          },
-          FeedPillStrip(barScope, {
-            tabs: homeStore.categories,
-            activeId: homeStore.activeCategory,
-            onSelect: (id) => homeStore.selectCategory(id),
-            width: contentWidth,
-            height: stripHeight,
-            fontSize: () => 13,
-            coarse: homeStore.coarse,
-            palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-          }),
-        ),
-    });
-  };
-
-  // Ranking top bar + weekly picker / single-line summary row
-  const buildRankingHeader = (headerScope: Scope, rankingStore: RankingStore): LimChild => {
-    const stacked = computed(() => props.width() <= RANKING_STACK_BREAKPOINT);
-    const barHeight = computed(() =>
-      stacked() || rankingStore.coarse() ? RANKING_BAR_TOUCH_HEIGHT : RANKING_BAR_DESKTOP_HEIGHT,
-    );
-    const boardFontSize = computed(() => (stacked() ? 13.12 : 13.44));
-    const hasPlayCta = computed(() => rankingStore.playLabel() !== null);
-    const playLabelText = computed(() => rankingStore.playLabel() ?? '');
-    const desktopPlayWidth = computed(() => {
-      const label = playLabelText();
-      if (label.length === 0) return 0;
-      const estimated = Math.ceil(estimateLabelWidth(label, 13.12) + 17.6 + 7.2 + 35.6);
-      return Math.min(contentWidth(), Math.max(96, estimated));
-    });
-    const boardStripWidth = computed(() => {
-      const cw = contentWidth();
-      if (stacked() || !hasPlayCta()) return cw;
-      return Math.max(1, cw - desktopPlayWidth() - 12);
-    });
-
-    const summaryInnerWidth = computed(() => Math.max(1, contentWidth() - SUMMARY_INSET_X * 2));
-    const summaryMode = computed<'picker' | 'weeklySkeleton' | 'text'>(() => {
-      if (rankingStore.isWeekly()) {
-        if (rankingStore.weeklyIssues().length > 0) return 'picker';
-        if (rankingStore.weeklyLoading()) return 'weeklySkeleton';
-      }
-      return 'text';
-    });
-
-    const softColor = computed(() => color4f(palette().soft));
-
-    return Column(
-      headerScope,
-      {
-        width: contentWidth,
-        gap: () => metrics().sectionGap,
-        padding: () => ({ bottom: metrics().sectionGap }),
-        shrink: 0,
-      },
-      Flex(
-        headerScope,
-        {
-          direction: () => (stacked() ? 'column' : 'row'),
-          align: () => (stacked() ? 'stretch' : 'center'),
-          gap: () => (stacked() ? 8 : 12),
-          width: contentWidth,
-          shrink: 0,
-        },
-        FeedPillStrip(headerScope, {
-          tabs: rankingStore.boards,
-          activeId: rankingStore.activeBoard,
-          onSelect: (id) => rankingStore.selectBoard(id),
-          width: boardStripWidth,
-          height: barHeight,
-          fontSize: boardFontSize,
-          coarse: rankingStore.coarse,
-          palette,
-          interactions: props.interactions,
-          reduced: props.reduced,
-        }),
-        Show({
-          when: hasPlayCta,
-          children: (playScope) =>
-            RankingPlayControl(playScope, {
-              label: playLabelText,
-              enabled: rankingStore.canPlayChart,
-              fullWidth: stacked,
-              width: desktopPlayWidth,
-              height: barHeight,
-              palette,
-              interactions: props.interactions,
-              reduced: props.reduced,
-              onPlay: () => rankingStore.playChart(),
-            }),
-        }),
-      ),
-      Column(
-        headerScope,
-        {
-          width: contentWidth,
-          padding: { left: SUMMARY_INSET_X, right: SUMMARY_INSET_X },
-          shrink: 0,
-        },
-        Show({
-          when: summaryMode,
-          keyed: true,
-          children: (sumScope, modeVal) => {
-            const currentMode = untrack(modeVal);
-            if (currentMode === 'picker') {
-              return Flex(
-                sumScope,
-                {
-                  direction: () => (isMobile() ? 'column' : 'row'),
-                  align: () => (isMobile() ? 'start' : 'center'),
-                  gap: () => (isMobile() ? 6 : 10),
-                  width: summaryInnerWidth,
-                  shrink: 0,
-                },
-                WeeklyPickerTrigger(sumScope, {
-                  label: rankingStore.weeklySelectedLabel,
-                  mobile: isMobile,
-                  maxWidth: summaryInnerWidth,
-                  coarse: rankingStore.coarse,
-                  palette,
-                  interactions: props.interactions,
-                  reduced: props.reduced,
-                  onOpenMenu: (anchor) => rankingStore.openWeeklyMenu(anchor),
-                }),
-                Show({
-                  when: () => {
-                    const meta = rankingStore.weeklySummaryMeta().trim();
-                    return meta.length > 0 ? meta : null;
-                  },
-                  children: (metaScope, metaText) =>
-                    Text(metaScope, {
-                      text: metaText,
-                      fontSize: fixed(12.48),
-                      fontWeight: fixed(400),
-                      lineHeight: fixed(12.48 * 1.5),
-                      color: () => color4f(palette().muted),
-                      maxLines: fixed(1),
-                      ellipsis: fixed(true),
-                      maxWidth: () =>
-                        isMobile() ? summaryInnerWidth() : Math.max(1, summaryInnerWidth() - 194),
-                    }),
-                }),
-              );
-            }
-
-            if (currentMode === 'weeklySkeleton') {
-              return Flex(
-                sumScope,
-                {
-                  direction: () => (isMobile() ? 'column' : 'row'),
-                  align: () => (isMobile() ? 'start' : 'center'),
-                  gap: () => (isMobile() ? 6 : 10),
-                  width: summaryInnerWidth,
-                  shrink: 0,
-                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
-                },
-                Skeleton(sumScope, {
-                  width: () =>
-                    isMobile() ? summaryInnerWidth() : Math.min(summaryInnerWidth(), 260),
-                  height: fixed(WEEKLY_PICKER_HEIGHT),
-                  radius: fixed(WEEKLY_PICKER_HEIGHT * 0.5),
-                  color: softColor,
-                }),
-                Skeleton(sumScope, {
-                  width: () => {
-                    const iw = summaryInnerWidth();
-                    if (isMobile()) return Math.min(iw, 180);
-                    return Math.max(0, Math.min(160, iw - Math.min(iw, 260) - 10));
-                  },
-                  height: fixed(14),
-                  radius: fixed(6),
-                  color: softColor,
-                }),
-              );
-            }
-
-            return Show({
-              when: () => {
-                const text = rankingStore.summaryText().trim();
-                return text.length > 0 ? text : null;
-              },
-              children: (textScope, text) =>
-                Text(textScope, {
-                  text,
-                  fontSize: fixed(12.8),
-                  fontWeight: fixed(400),
-                  lineHeight: fixed(12.8 * 1.5),
-                  color: () => color4f(palette().muted),
-                  maxLines: fixed(1),
-                  ellipsis: fixed(true),
-                  maxWidth: summaryInnerWidth,
-                }),
-            });
-          },
-        }),
-      ),
-    );
-  };
-
   const gridPadding = computed(() => {
     const f = props.frame();
     const rightPad = Math.max(0, props.width() - f.x - f.width);
@@ -1530,8 +469,25 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           props.store.kind === 'ranking'
-            ? buildRankingHeader(headerScope, props.store)
-            : buildHomeHeader(headerScope, props.store),
+            ? RankingFeedHeader(headerScope, {
+                store: props.store,
+                width: props.width,
+                contentWidth,
+                isMobile,
+                metrics,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+              })
+            : HomeFeedHeader(headerScope, {
+                store: props.store,
+                contentWidth,
+                largeControls,
+                metrics,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+              }),
           Show({
             when: refreshFailure,
             children: (refreshScope) =>
@@ -1628,11 +584,7 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
                 }
               : {}),
             playCount: () => card().playCount,
-            duration: () => {
-              const cur = card();
-              if (cur.durationText.length > 0) return cur.durationText;
-              return cur.durationMs > 0 ? Math.floor(cur.durationMs / 1000) : '';
-            },
+            duration: () => formatFeedCardDuration(card().durationMs),
             publishDate: () => card().publishTs,
             progress: () => card().progress,
             coarse: props.store.coarse,

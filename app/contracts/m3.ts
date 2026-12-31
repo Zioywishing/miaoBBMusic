@@ -2,11 +2,11 @@
  * Shared read-only projection contracts for M3 pure TS Signals pages:
  * `Home`, `Ranking`, and `Search`.
  *
- * Security invariant (`tests/test_vm_contract.py`):
- * - Never expose raw proxy URLs, filesystem paths, cookies, tokens, headers,
- *   or arbitrary host action payloads.
+ * Security & architecture invariants:
+ * - Zero raw proxy URLs, filesystem paths, cookies, tokens, headers, or credentials.
+ * - Zero Rust-formatted Chinese UI copy, count/duration/year formatting, or pure UI state.
  * - All images/covers/avatars pass through `MediaImageStore` as opaque `"m:N"` keys.
- * - All 64-bit entity IDs are serialized as strings or resolved on the Rust host by index.
+ * - All 64-bit entity IDs are serialized as strings.
  */
 
 export interface M3PageFrame {
@@ -41,7 +41,6 @@ export interface FeedCardProjection {
   readonly author: string;
   readonly authorId: string;
   readonly playCount: number | null;
-  readonly durationText: string;
   readonly durationMs: number;
   readonly publishTs: number | null;
   readonly progress: number | null;
@@ -52,7 +51,6 @@ export interface FeedCardProjection {
 
 export interface WeeklyIssueOption {
   readonly number: number;
-  readonly label: string;
   readonly name: string;
   readonly active: boolean;
 }
@@ -75,14 +73,10 @@ export interface HomeProjection {
 export interface RankingProjection {
   readonly activeBoard: string;
   readonly boards: readonly FeedTabProjection[];
-  readonly playLabel: string | null;
-  readonly canPlayChart: boolean;
+  readonly chartLabel: string;
   readonly isWeekly: boolean;
   readonly weeklyLoading: boolean;
-  readonly weeklySelectedLabel: string;
-  readonly weeklySummaryMeta: string;
   readonly weeklyIssues: readonly WeeklyIssueOption[];
-  readonly summaryText: string;
   readonly cards: readonly FeedCardProjection[];
   readonly loading: boolean;
   readonly empty: boolean;
@@ -99,7 +93,7 @@ export interface RankingProjection {
 // ---------------------------------------------------------------------------
 
 export type SearchTabId = 'video' | 'bangumi' | 'ft' | 'live' | 'user';
-export type SearchFilterKey = 'order' | 'duration' | 'pubtimeRange' | 'tid' | 'userType';
+export type SearchFilterKey = string;
 
 export interface SearchTabProjection {
   readonly id: SearchTabId;
@@ -127,10 +121,15 @@ export interface SearchHotItemProjection {
   readonly showName: string;
 }
 
+export type SearchDirectJumpKind = 'video' | 'pgc' | 'live' | 'short';
+
 export interface SearchDirectJumpProjection {
-  readonly kind: 'video' | 'live' | 'short';
-  readonly label: string;
-  readonly hint: string;
+  readonly kind: SearchDirectJumpKind;
+  readonly targetId: string;
+  readonly displayHost: string;
+  readonly displayPath: string;
+  readonly part: number | null;
+  readonly startSecs: number | null;
   readonly busy: boolean;
   readonly error: string | null;
   readonly direct: boolean;
@@ -140,8 +139,6 @@ export interface SearchLinkFallbackProjection {
   readonly query: string;
   readonly resolvedTitle: string | null;
   readonly canOpenTarget: boolean;
-  readonly editLabel: string;
-  readonly keywordLabel: string;
 }
 
 export interface SearchUserItemProjection {
@@ -150,12 +147,11 @@ export interface SearchUserItemProjection {
   readonly name: string;
   readonly avatarAsset: string;
   readonly bio: string;
-  readonly fansText: string;
-  readonly videosText: string;
+  readonly fans: number;
+  readonly videos: number;
   readonly isLive: boolean;
   readonly following: boolean;
   readonly followPending: boolean;
-  readonly followLabel: string;
 }
 
 export interface SearchPgcItemProjection {
@@ -165,8 +161,12 @@ export interface SearchPgcItemProjection {
   readonly title: string;
   readonly coverAsset: string;
   readonly score: string;
-  readonly meta: string;
+  readonly seasonTypeName: string;
+  readonly pubtime: number;
+  readonly areas: string;
+  readonly styles: readonly string[];
   readonly indexShow: string;
+  readonly epCount: number;
   readonly badge: string;
   readonly desc: string;
 }
@@ -180,7 +180,7 @@ export interface SearchLiveItemProjection {
   readonly avatarAsset: string;
   readonly uname: string;
   readonly isLive: boolean;
-  readonly onlineText: string;
+  readonly online: number;
   readonly cateName: string;
 }
 
@@ -195,13 +195,17 @@ export interface SearchProjection {
   readonly composing: boolean;
   readonly activeTab: SearchTabId;
   readonly tabs: readonly SearchTabProjection[];
-  readonly filtersOpen: boolean;
+  readonly routeFilterOpen: boolean;
   readonly hasActiveFilters: boolean;
   readonly filterRows: readonly SearchFilterRowProjection[];
   readonly resetLabel: string;
   readonly resetEmptyLabel: string;
-  readonly statusText: string;
+  readonly total: number;
+  readonly unit: string;
+  readonly busyText: string;
   readonly emptyText: string;
+  readonly followOffLabel: string;
+  readonly followOnLabel: string;
   readonly loading: boolean;
   readonly pending: boolean;
   readonly hasMore: boolean;
@@ -211,7 +215,6 @@ export interface SearchProjection {
   readonly hot: readonly SearchHotItemProjection[];
   readonly suggestions: readonly string[];
   readonly activeSuggestion: number | null;
-  readonly showSuggestions: boolean;
   readonly directJump: SearchDirectJumpProjection | null;
   readonly linkFallback: SearchLinkFallbackProjection | null;
   readonly issues: readonly M3LoadIssue[];

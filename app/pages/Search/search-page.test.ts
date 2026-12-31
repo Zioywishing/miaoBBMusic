@@ -51,7 +51,12 @@ import type {
 import type { LimLiquidGlassGlobal } from '../../native/glass';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import {
+  clearMotionSettledListeners,
+  resetMockTweens,
+  stepMockTweens,
+  type LimMotionGlobal,
+} from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
@@ -75,9 +80,13 @@ import {
 import {
   DEFAULT_SEARCH_PROJECTION,
   DEFAULT_SEARCH_TABS,
-  SEARCH_FILTER_DISCLOSURE_OFFSET_Y,
+  SEARCH_USER_FOLLOW_BUSY_TEXT,
   computeSearchIdlePadding,
   createSearchStore,
+  formatSearchDirectJump,
+  formatSearchLive,
+  formatSearchPgc,
+  formatSearchUser,
 } from '../../stores/search';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
@@ -86,7 +95,7 @@ import {
   estimateSearchLiveRowHeight,
   estimateSearchPgcRowHeight,
   estimateSearchUserRowHeight,
-} from './cards';
+} from './resultCards';
 import {
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
@@ -209,7 +218,6 @@ function makeVideos(count: number): readonly FeedCardProjection[] {
     author: `测试UP主${i}`,
     authorId: `${10000 + i}`,
     playCount: 12300 + i * 1000,
-    durationText: '04:20',
     durationMs: 260_000,
     publishTs: 1_735_000_000,
     progress: i === 0 ? 0.45 : null,
@@ -226,12 +234,11 @@ function makeUsers(count: number): readonly SearchUserItemProjection[] {
     name: `创作者 ${i}`,
     avatarAsset: `m:user-av-${i}`,
     bio: i === 1 ? '' : `专注音频与影像创作 ${i}`,
-    fansText: `${(i + 1) * 1.5}万粉丝`,
-    videosText: `${40 + i} 视频`,
+    fans: (i + 1) * 15_000,
+    videos: 40 + i,
     isLive: i === 0,
     following: i === 1,
     followPending: false,
-    followLabel: i === 1 ? '已关注' : '关注',
   }));
 }
 
@@ -243,8 +250,12 @@ function makePgc(count: number, withMissingCover = false): readonly SearchPgcIte
     title: `剧集番剧标题 ${i}`,
     coverAsset: withMissingCover && i === 0 ? '' : `m:pgc-cover-${i}`,
     score: i === 0 ? '9.8' : '',
-    meta: '番剧 · 2025 · 日本 · 奇幻/冒险',
-    indexShow: `全 ${12 + i} 话`,
+    seasonTypeName: '番剧',
+    pubtime: 1_735_689_600, // 2025-01-01T00:00:00Z
+    areas: '日本',
+    styles: ['奇幻', '冒险', '热血'],
+    indexShow: i === 0 ? `全 ${12 + i} 话` : '',
+    epCount: 12 + i,
     badge: i === 0 ? '独家' : '',
     desc: `关于剧集 ${i} 的精彩剧情简介内容。`,
   }));
@@ -260,7 +271,7 @@ function makeLive(count: number): readonly SearchLiveItemProjection[] {
     avatarAsset: i === 1 ? '' : `m:live-av-${i}`,
     uname: `主播${i}`,
     isLive: i % 2 === 0,
-    onlineText: i % 2 === 0 ? '1.8万人气' : '',
+    online: i % 2 === 0 ? 18_000 : 0,
     cateName: '音乐电台',
   }));
 }
@@ -657,6 +668,8 @@ function setupHarness(width = 390, height = 844): TestHarness {
     clearScrollOffsetObservers();
     clearPrimaryScrolls();
     clearTextInputHostListeners();
+    clearMotionSettledListeners();
+    resetMockTweens();
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_text_input = undefined;
@@ -707,46 +720,298 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. Store & Geometry Math Tests
+// 1. Store, Formatting, Single-Source Editing & Layout Math Tests
 // ---------------------------------------------------------------------------
 
-describe('SearchStore & layout math', () => {
+describe('SearchStore, TS formatting & layout math', () => {
   test('computeSearchIdlePadding matches Rust idle_padding and shifts up under IME', () => {
     expect(computeSearchIdlePadding(400, 56)).toBe(0);
     expect(computeSearchIdlePadding(844, 16)).toBeCloseTo(186.56, 2);
-    // Soft keyboard reduces viewportHeight from 844 -> 524 -> max padding = 524 - 16 - 344 = 164
-    // desired = 524 * 0.24 - 16 = 109.76 < 164
     expect(computeSearchIdlePadding(524, 16)).toBeCloseTo(109.76, 2);
-    // Very short viewport with IME (380dp) clamps to 0
     expect(computeSearchIdlePadding(380, 44)).toBe(0);
   });
 
   test('responsive grid math aligns with src/tiles.rs (2/4/5) and src/search_ui.rs', () => {
-    // Video: phone 2, tablet 4, desktop 5
     expect(computeSearchVideoGridMetrics(390, 358).columns).toBe(2);
     expect(computeSearchVideoGridMetrics(1024, 892).columns).toBe(4);
     expect(computeSearchVideoGridMetrics(1440, 1284).columns).toBe(5);
 
-    // User: <= 719 -> 1 col, > 719 -> 2 cols
     expect(computeSearchResultGridMetrics('user', 719, 679).columns).toBe(1);
     expect(computeSearchResultGridMetrics('user', 720, 680).columns).toBe(2);
 
-    // Bangumi / FT: <= 680 -> 1, 681..1023 -> auto-fill 336, > 1023 -> 2
     expect(computeSearchResultGridMetrics('bangumi', 680, 648).columns).toBe(1);
     expect(computeSearchResultGridMetrics('bangumi', 750, 710).columns).toBe(2);
     expect(computeSearchResultGridMetrics('ft', 751, 657).columns).toBe(1);
     expect(computeSearchResultGridMetrics('bangumi', 1440, 1284).columns).toBe(2);
 
-    // Live: <= 600 -> 1 col, > 600 -> auto-fill 248 + 18 gap
     expect(computeSearchResultGridMetrics('live', 600, 568).columns).toBe(1);
     const desktopLive = computeSearchResultGridMetrics('live', 1280, 1186);
     expect(desktopLive.columns).toBe(4);
     expect(desktopLive.cardWidth).toBeCloseTo(283, 1);
 
-    // Row height estimators produce positive finite numbers
     expect(estimateSearchUserRowHeight(390)).toBeGreaterThan(80);
-    expect(estimateSearchPgcRowHeight(makePgc(2), 340, 1024)).toBeGreaterThan(120);
+    expect(estimateSearchPgcRowHeight(makePgc(2).map(formatSearchPgc), 340, 1024)).toBeGreaterThan(
+      120,
+    );
     expect(estimateSearchLiveRowHeight(283, 1280)).toBeGreaterThan(180);
+  });
+
+  test('formats directJump, users, pgc, live, and tab copy cleanly in TS', () => {
+    const videoJump = formatSearchDirectJump({
+      kind: 'video',
+      targetId: 'BV1xx411c7mD',
+      displayHost: '',
+      displayPath: '',
+      part: 3,
+      startSecs: 125,
+      busy: false,
+      error: null,
+      direct: true,
+    });
+    expect(videoJump.title).toBe('打开视频 BV1xx411c7mD（P3 · 跳至 02:05）');
+    expect(videoJump.meta).toBe('P3 · 跳至 02:05');
+    expect(videoJump.badge).toBe('Enter 直达');
+    expect(videoJump.buttonLabel).toBe('打开视频');
+
+    const barePgcJump = formatSearchDirectJump({
+      kind: 'pgc',
+      targetId: 'ss5001',
+      displayHost: '',
+      displayPath: '',
+      part: null,
+      startSecs: 3723,
+      busy: false,
+      error: null,
+      direct: false,
+    });
+    expect(barePgcJump.title).toBe('打开剧集 ss5001（跳至 1:02:03）');
+    expect(barePgcJump.badge).toBe('点击直达');
+    expect(barePgcJump.buttonLabel).toBe('打开剧集');
+
+    const liveJump = formatSearchDirectJump({
+      kind: 'live',
+      targetId: '7777',
+      displayHost: '',
+      displayPath: '',
+      part: null,
+      startSecs: null,
+      busy: false,
+      error: null,
+      direct: true,
+    });
+    expect(liveJump.title).toBe('进入直播间 7777');
+    expect(liveJump.buttonLabel).toBe('进入直播间');
+
+    const shortBusy = formatSearchDirectJump({
+      kind: 'short',
+      targetId: '',
+      displayHost: 'b23.tv',
+      displayPath: '/abc',
+      part: null,
+      startSecs: null,
+      busy: true,
+      error: null,
+      direct: true,
+    });
+    expect(shortBusy.title).toBe('正在解析 B 站短链…');
+    expect(shortBusy.badge).toBe('解析中');
+    expect(shortBusy.buttonLabel).toBe('解析中');
+
+    const shortReady = formatSearchDirectJump({
+      kind: 'short',
+      targetId: '',
+      displayHost: 'b23.tv',
+      displayPath: '/abc',
+      part: null,
+      startSecs: null,
+      busy: false,
+      error: null,
+      direct: true,
+    });
+    expect(shortReady.title).toBe('解析并打开 B 站短链 b23.tv/abc');
+    expect(shortReady.meta).toBe('b23.tv/abc');
+    expect(shortReady.badge).toBe('Enter 直达');
+
+    const userView = formatSearchUser(makeUsers(2)[0]!);
+    expect(userView.fansLabel).toBe('1.5万 粉丝');
+    expect(userView.videosLabel).toBe('40 视频');
+    expect(userView.followOffLabel).toBe('关注');
+    expect(userView.followOnLabel).toBe('已关注');
+    expect(userView.followLabel).toBe('关注');
+    expect(userView.busyText).toBe(SEARCH_USER_FOLLOW_BUSY_TEXT);
+    expect(formatSearchUser(makeUsers(2)[1]!).bioText).toBe('暂无简介');
+
+    const pgc0 = formatSearchPgc(makePgc(2)[0]!);
+    expect(pgc0.meta).toBe('番剧 · 2025 · 日本 · 奇幻/冒险');
+    expect(pgc0.indexShowText).toBe('全 12 话');
+    expect(pgc0.scoreValue).toBe('9.8');
+    expect(pgc0.scoreLabel).toBe('9.8分');
+    expect(pgc0.badgeLabel).toBe('独家');
+    const pgc1 = formatSearchPgc(makePgc(2)[1]!);
+    expect(pgc1.indexShowText).toBe('共 13 集');
+
+    const live0 = formatSearchLive(makeLive(2)[0]!);
+    expect(live0.statusLabel).toBe('直播中');
+    expect(live0.onlineLabel).toBe('1.8万人气');
+    const live1 = formatSearchLive(makeLive(2)[1]!);
+    expect(live1.statusLabel).toBe('未开播');
+    expect(live1.onlineLabel).toBe('');
+  });
+
+  test('pure TS filter disclosure, single-source draft authority, suggestVisible DI & reset()', () => {
+    const intents: UiIntent[] = [];
+    const hostSuggestOpen = signal(true);
+    const store = createSearchStore(
+      {
+        emitIntent: (intent) => intents.push(intent),
+        suggestVisible: (gen) => hostSuggestOpen() && gen >= 1,
+      },
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '初音',
+        draft: '初音',
+        activeTab: 'video',
+        routeFilterOpen: false,
+        hasActiveFilters: false,
+        filterRows: makeVideoFilters('totalrank', 0),
+        total: 42,
+        videos: makeVideos(2),
+      }),
+    );
+
+    expect(store.statusText()).toBe('42 个结果');
+    expect(store.filtersOpen()).toBe(false);
+
+    // Pure TS toggleFilters emits ZERO intents
+    store.toggleFilters();
+    expect(store.filtersOpen()).toBe(true);
+    expect(intents).toEqual([]);
+
+    // User manually collapses even when route activates non-default filters -> stays collapsed on same tab/query
+    store.toggleFilters(false);
+    expect(store.filtersOpen()).toBe(false);
+    store.sync(
+      makeProjection({
+        idle: false,
+        query: '初音',
+        draft: '初音',
+        activeTab: 'video',
+        routeFilterOpen: true,
+        hasActiveFilters: true,
+        filterRows: makeVideoFilters('click', 1),
+        total: 10,
+        videos: makeVideos(2),
+      }),
+    );
+    expect(store.filtersOpen()).toBe(false);
+    expect(intents).toEqual([]);
+
+    // Switching tab resets manual filter override -> auto-expands when new tab has routeFilterOpen / active filters
+    store.sync(
+      makeProjection({
+        idle: false,
+        query: '初音',
+        draft: '初音',
+        activeTab: 'user',
+        routeFilterOpen: false,
+        hasActiveFilters: true,
+        filterRows: makeUserFilters(),
+        total: 2,
+        users: makeUsers(2),
+      }),
+    );
+    expect(store.filtersOpen()).toBe(true);
+    expect(store.emptyText()).toBe('当前筛选条件下没有找到相关 UP 主');
+    expect(store.statusText()).toBe('2 位 UP 主');
+
+    // Single-source draft authority: editing locally is NEVER overwritten by redraws with unchanged query
+    store.focus();
+    expect(intents).toEqual([]); // pure TS focus
+    store.setDraft('初音未来 live');
+    expect(store.draft()).toBe('初音未来 live');
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: '初音未来 live' },
+    ]);
+
+    // Redraw with stale projection.draft === '初音' and same query === '初音' MUST NOT clobber draft
+    store.sync(
+      makeProjection({
+        idle: false,
+        query: '初音',
+        draft: '初音',
+        activeTab: 'user',
+        suggestions: ['初音未来 live 2025'],
+        users: makeUsers(2),
+      }),
+      null,
+      '2',
+    );
+    expect(store.draft()).toBe('初音未来 live');
+    expect(store.editing()).toBe(true);
+    expect(store.showSuggestions()).toBe(true);
+
+    // suggestVisible gate controls showSuggestions reactively
+    hostSuggestOpen(false);
+    expect(store.showSuggestions()).toBe(false);
+    hostSuggestOpen(true);
+    expect(store.showSuggestions()).toBe(true);
+
+    // Pure TS dismissSuggestions emits 0 intents, persists across redraws, and clears on focus/setDraft
+    intents.length = 0;
+    store.dismissSuggestions();
+    expect(store.showSuggestions()).toBe(false);
+    expect(intents).toEqual([]);
+    store.sync(
+      makeProjection({
+        idle: false,
+        query: '初音',
+        draft: '初音',
+        activeTab: 'user',
+        suggestions: ['初音未来 live 2025'],
+        users: makeUsers(2),
+      }),
+      null,
+      '2',
+    );
+    expect(store.showSuggestions()).toBe(false);
+    store.focus();
+    expect(store.showSuggestions()).toBe(true);
+
+    // Route query change updates draft cleanly and resets manual filter disclosure
+    store.sync(
+      makeProjection({
+        idle: false,
+        query: '新查询词',
+        draft: '新查询词',
+        activeTab: 'video',
+        filterRows: makeVideoFilters('totalrank', 0),
+        videos: makeVideos(1),
+      }),
+      null,
+      '3',
+    );
+    expect(store.draft()).toBe('新查询词');
+    expect(store.filtersOpen()).toBe(false);
+
+    // submit() sends current draft; submit(override) sends explicit query
+    intents.length = 0;
+    store.submit();
+    store.submit('自定义词');
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'submit', query: '新查询词' },
+      { kind: 'searchAction', op: 'submit', query: '自定义词' },
+    ]);
+
+    // reset() clears everything back to clean defaults
+    store.reset();
+    expect(store.idle()).toBe(true);
+    expect(store.query()).toBe('');
+    expect(store.draft()).toBe('');
+    expect(store.editing()).toBe(false);
+    expect(store.filtersOpen()).toBe(false);
+    expect(store.suggestionsDismissed()).toBe(false);
+    expect(store.videos()).toEqual([]);
   });
 
   test('store covers all semantic actions and optimistic follow reconciliation + rollback', () => {
@@ -787,6 +1052,7 @@ describe('SearchStore & layout math', () => {
     store.sync(
       makeProjection({
         idle: false,
+        query: '初音',
         activeTab: 'user',
         users: [{ ...makeUsers(2)[0]!, following: false, followPending: true }, makeUsers(2)[1]!],
       }),
@@ -798,6 +1064,7 @@ describe('SearchStore & layout math', () => {
     store.sync(
       makeProjection({
         idle: false,
+        query: '初音',
         activeTab: 'user',
         users: [{ ...makeUsers(2)[0]!, following: false, followPending: false }, makeUsers(2)[1]!],
       }),
@@ -806,82 +1073,71 @@ describe('SearchStore & layout math', () => {
     expect(store.users()[0]!.followLabel).toBe('关注');
     expect(store.optimisticFollowCount()).toBe(0);
 
-    // Other semantic actions emit exact SearchActionIntent payloads
-    store.editDraft('VOCALOID');
+    // Semantic actions emit slimmed SearchActionIntent payloads (zero pure-UI round-trips)
+    intents.length = 0;
+    store.setDraft('VOCALOID');
     store.focus();
     store.blur();
     store.submit();
-    store.clearInput();
+    store.clearInput(); // results page -> replaces back to idle search
     store.cancel();
     store.selectTab('video');
     store.applyFilter('order', 'fans');
     store.resetFilters();
     store.selectKeyword('现场');
     store.dismissSuggestions();
-    store.openDirectJump();
-    store.editLinkQuery();
+    store.openDirectJump('BV1xx411c7mD');
     store.searchAsKeyword();
     store.openResult(1);
     store.openResultAuthor('2000');
     store.openResultMenu(1, [10, 20, 100, 40]);
     store.loadMore(); // hasMore is false after sync -> guarded
 
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'editDraft', text: 'VOCALOID' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'focus' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'blur' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'submit' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'clearInput' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'cancel' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'selectTab', tab: 'video' });
-    expect(intents).toContainEqual({
-      kind: 'searchAction',
-      op: 'applyFilter',
-      key: 'order',
-      value: 'fans',
-    });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'resetFilters' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'selectKeyword', keyword: '现场' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'dismissSuggestions' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'openDirectJump' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'editLinkQuery' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'searchAsKeyword' });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'openResult', index: 1 });
-    expect(intents).toContainEqual({ kind: 'searchAction', op: 'openResultAuthor', mid: '2000' });
-    expect(intents).toContainEqual({
-      kind: 'searchAction',
-      op: 'openResultMenu',
-      index: 1,
-      anchor: [10, 20, 100, 40],
-    });
-    expect(intents.filter((i) => i.kind === 'searchAction' && i.op === 'loadMore').length).toBe(0);
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: 'VOCALOID' },
+      { kind: 'searchAction', op: 'submit', query: 'VOCALOID' },
+      { kind: 'replace', route: 'search' },
+      { kind: 'searchAction', op: 'cancel' },
+      { kind: 'searchAction', op: 'selectTab', tab: 'video' },
+      { kind: 'searchAction', op: 'applyFilter', key: 'order', value: 'fans' },
+      { kind: 'searchAction', op: 'resetFilters' },
+      { kind: 'searchAction', op: 'selectKeyword', keyword: '现场' },
+      { kind: 'searchAction', op: 'openDirectJump', query: 'BV1xx411c7mD' },
+      { kind: 'searchAction', op: 'searchAsKeyword' },
+      { kind: 'searchAction', op: 'openResult', index: 1 },
+      { kind: 'searchAction', op: 'openResultAuthor', mid: '2000' },
+      { kind: 'searchAction', op: 'openResultMenu', index: 1, anchor: [10, 20, 100, 40] },
+    ]);
   });
 
   test('handles long Chinese queries (120+ chars), clamps overlong inputs, and reconciles TOO_LONG without throwing', () => {
     const intents: UiIntent[] = [];
     const store = createSearchStore(
-      makeProjection({ idle: true, draft: '原词', showSuggestions: true, suggestions: ['联想'] }),
+      makeProjection({ idle: true, draft: '原词', editing: true, suggestions: ['联想'] }),
       (intent) => intents.push(intent),
     );
 
-    // 120 Chinese chars (360 UTF-8 bytes > legacy 256-byte limit) emits intact.
     const cjk120 = '搜'.repeat(120);
-    store.editDraft(cjk120);
+    store.setDraft(cjk120);
     store.selectKeyword(cjk120);
     store.removeHistory(cjk120);
     expect(store.draft()).toBe(cjk120);
     expect(intents).toEqual([
-      { kind: 'searchAction', op: 'editDraft', text: cjk120 },
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: cjk120 },
       { kind: 'searchAction', op: 'selectKeyword', keyword: cjk120 },
       { kind: 'searchAction', op: 'removeHistory', keyword: cjk120 },
     ]);
 
-    // Overlong draft (1200 Chinese chars) and keyword (600 Chinese chars) clamp cleanly without throwing.
     intents.length = 0;
-    expect(() => store.editDraft('草'.repeat(1200))).not.toThrow();
+    expect(() => store.setDraft('草'.repeat(1200))).not.toThrow();
     expect(() => store.selectKeyword('词'.repeat(600))).not.toThrow();
     expect(store.draft()).toBe('草'.repeat(UI_INTENT_LIMITS.editDraft));
     expect(intents).toEqual([
-      { kind: 'searchAction', op: 'editDraft', text: '草'.repeat(UI_INTENT_LIMITS.editDraft) },
+      {
+        kind: 'searchAction',
+        op: 'syncQueryForSuggest',
+        query: '草'.repeat(UI_INTENT_LIMITS.editDraft),
+      },
       {
         kind: 'searchAction',
         op: 'selectKeyword',
@@ -889,23 +1145,26 @@ describe('SearchStore & layout math', () => {
       },
     ]);
 
-    // Simulated bridge TOO_LONG response reconciles draft cleanly without throwing or desyncing.
     const bridgeCalls: UiIntent[] = [];
     const guardedStore = createSearchStore(
       makeProjection({ idle: true, draft: '初始' }),
       (intent): UiIntentEmitResult => {
         bridgeCalls.push(intent);
-        if (intent.kind === 'searchAction' && intent.op === 'editDraft' && intent.text.length > 8) {
-          return { ok: false, code: 'TOO_LONG', field: 'text', maxChars: 8 };
+        if (
+          intent.kind === 'searchAction' &&
+          intent.op === 'syncQueryForSuggest' &&
+          intent.query.length > 8
+        ) {
+          return { ok: false, code: 'TOO_LONG', field: 'query', maxChars: 8 };
         }
         return { ok: true };
       },
     );
-    expect(() => guardedStore.editDraft('一二三四五六七八九十')).not.toThrow();
+    expect(() => guardedStore.setDraft('一二三四五六七八九十')).not.toThrow();
     expect(guardedStore.draft()).toBe('一二三四五六七八');
     expect(bridgeCalls).toEqual([
-      { kind: 'searchAction', op: 'editDraft', text: '一二三四五六七八九十' },
-      { kind: 'searchAction', op: 'editDraft', text: '一二三四五六七八' },
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: '一二三四五六七八九十' },
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: '一二三四五六七八' },
     ]);
   });
 });
@@ -981,7 +1240,6 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     expect(dimLength(barRowStyle.size?.height)).toBe(SEARCH_BAR_IDLE_HEIGHT);
     expect(dimLength(barRowStyle.size?.width)).toBe(SEARCH_BAR_MAX_WIDTH);
 
-    // History & Hot sections present
     const allTexts = h.collectTexts();
     expect(allTexts).toContain(SEARCH_HISTORY_HEADING);
     expect(allTexts).toContain(SEARCH_HOT_HEADING);
@@ -1027,19 +1285,22 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     expect(h.interactions.dispatchClick([closeBtn])).toBe(true);
     expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'cancel' });
 
-    // TextInput controller focus, IME composing, edit, submit, clear
+    // TextInput controller focus (pure TS, 0 focus intent), IME composing -> syncQueryForSuggest, submit, clear
     expect(inputHandle).not.toBeNull();
+    h.intents.length = 0;
     inputHandle!.focus();
     flushAll();
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'focus' });
+    expect(store.editing()).toBe(true);
+    expect(h.intents).toEqual([]);
 
-    // IME composition sets composingStart/composingEnd & triggers editDraft
     const imeFx = inputHandle!.applyIme('nihao', 5, 5, 0, 5);
     flushAll();
     expect(imeFx.textChanged).toBe(true);
     expect(inputHandle!.snapshot().composingStart).toBe(0);
     expect(inputHandle!.snapshot().composingEnd).toBe(5);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'editDraft', text: 'nihao' });
+    expect(h.intents).toEqual([
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: 'nihao' },
+    ]);
 
     // Submit button (44x44) appears when editing && draft non-empty
     const submitBtn = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '搜索')[0];
@@ -1048,9 +1309,9 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     expect(dimLength(submitStyle.size?.width)).toBe(44);
     expect(dimLength(submitStyle.size?.height)).toBe(44);
     expect(h.interactions.dispatchClick([submitBtn!])).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit' });
+    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit', query: 'nihao' });
 
-    // Enter action submits via TextInput
+    // Enter action submits via TextInput with query
     const prevSubmitCount = h.intents.filter(
       (i) => i.kind === 'searchAction' && i.op === 'submit',
     ).length;
@@ -1059,18 +1320,22 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
       prevSubmitCount + 1,
     );
 
-    // Clear button inside TextInput triggers clearInput
+    // Clear button inside TextInput on idle clears draft & emits ONE syncQueryForSuggest: ''
+    h.intents.length = 0;
     const clearInputBtn = h.findA11yNodes((s) => s.label === '清除')[0]!;
     expect(h.interactions.dispatchClick([clearInputBtn])).toBe(true);
     flushAll();
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'clearInput' });
+    expect(h.intents).toEqual([{ kind: 'searchAction', op: 'syncQueryForSuggest', query: '' }]);
     expect(store.draft()).toBe('');
 
-    // Blur emits blur
+    // Pure TS blur updates editing to false with 0 intents
+    h.intents.length = 0;
     inputHandle!.blur();
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'blur' });
+    flushAll();
+    expect(store.editing()).toBe(false);
+    expect(h.intents).toEqual([]);
 
-    // Soft keyboard popup (imeHeight > 0): search bar automatically shifts upward!
+    // Soft keyboard popup (imeHeight > 0): search bar automatically shifts upward
     const beforeImePad = lpLength((h.mock.getNodeStyle(barWrapper) as TaffyStyle).padding?.top)!;
     store.sync(makeProjection({ idle: true, imeHeight: 340 }));
     viewportHeight(768 - 340);
@@ -1104,7 +1369,7 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
 // ---------------------------------------------------------------------------
 
 describe('DirectJumpCard, LinkFallback & Suggestions', () => {
-  test('renders video/live/short direct jump previews, spinner reducedMotion, error retry & linkFallback', () => {
+  test('renders video/live/short direct jump previews, spinner reducedMotion, error retry & pure-TS linkFallback edit', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
 
@@ -1116,8 +1381,11 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
         draft: 'https://www.bilibili.com/video/BV1xx411c7mD',
         directJump: {
           kind: 'video',
-          label: '打开视频 BV1xx411c7mD',
-          hint: 'Enter 直达',
+          targetId: 'BV1xx411c7mD',
+          displayHost: '',
+          displayPath: '',
+          part: null,
+          startSecs: null,
           busy: false,
           error: null,
           direct: true,
@@ -1141,33 +1409,51 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     );
     flushAll();
 
-    // Video direct jump clickable
+    // Video direct jump clickable -> openDirectJump with query
     const videoJumpBtn = h.findA11yNodes((s) => s.label === '打开视频 BV1xx411c7mD')[0]!;
     expect(h.interactions.dispatchClick([videoJumpBtn])).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'openDirectJump' });
+    expect(h.intents).toContainEqual({
+      kind: 'searchAction',
+      op: 'openDirectJump',
+      query: 'https://www.bilibili.com/video/BV1xx411c7mD',
+    });
 
     // Live direct jump
     const liveJump: SearchDirectJumpProjection = {
       kind: 'live',
-      label: '进入直播间 7777',
-      hint: 'Enter 直达',
+      targetId: '7777',
+      displayHost: '',
+      displayPath: '',
+      part: null,
+      startSecs: null,
       busy: false,
       error: null,
       direct: true,
     };
-    store.sync(makeProjection({ idle: true, discovery: false, directJump: liveJump }));
-    flushAll();
-    expect(h.collectTexts()).toContain('进入直播间 7777');
-
-    // Short link busy -> spinner clock runs; reducedMotion pauses clock & snaps phase
     store.sync(
       makeProjection({
         idle: true,
         discovery: false,
+        draft: 'https://live.bilibili.com/7777',
+        directJump: liveJump,
+      }),
+    );
+    flushAll();
+    expect(h.collectTexts()).toContain('进入直播间 7777');
+
+    // Short link busy -> shared Spinner clock runs; reducedMotion pauses clock & snaps phase
+    store.sync(
+      makeProjection({
+        idle: true,
+        discovery: false,
+        draft: 'https://b23.tv/abc',
         directJump: {
           kind: 'short',
-          label: '正在解析 B 站短链…',
-          hint: '解析中',
+          targetId: '',
+          displayHost: 'b23.tv',
+          displayPath: '/abc',
+          part: null,
+          startSecs: null,
           busy: true,
           error: null,
           direct: true,
@@ -1179,7 +1465,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     const spinnerClock = Array.from(h.activeClocks.values())[0]!;
     expect(spinnerClock.running).toBe(true);
 
-    // Busy direct jump ignores clicks
     const prevOpenCount = h.intents.filter(
       (i) => i.kind === 'searchAction' && i.op === 'openDirectJump',
     ).length;
@@ -1189,21 +1474,24 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
       h.intents.filter((i) => i.kind === 'searchAction' && i.op === 'openDirectJump').length,
     ).toBe(prevOpenCount);
 
-    // reducedMotion stops spinner clock and snaps phase to static 0.375
     reduced(true);
     flushAll();
     expect(spinnerClock.running).toBe(false);
     expect(h.mock.core.engine.getSlot(spinnerClock.slot)).toBeCloseTo(0.375, 4);
 
-    // Short link failed -> red error banner + 重试 button
+    // Short link failed -> red error banner + PillButton 重试
     store.sync(
       makeProjection({
         idle: true,
         discovery: false,
+        draft: 'https://b23.tv/abc',
         directJump: {
           kind: 'short',
-          label: '解析并打开 B 站短链 b23.tv/abc',
-          hint: 'Enter 直达',
+          targetId: '',
+          displayHost: 'b23.tv',
+          displayPath: '/abc',
+          part: null,
+          startSecs: null,
           busy: false,
           error: '短链解析超时',
           direct: true,
@@ -1219,39 +1507,50 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
       h.intents.filter((i) => i.kind === 'searchAction' && i.op === 'openDirectJump').length,
     ).toBe(prevOpenCount + 1);
 
-    // Link fallback view (修改关键词 / 按关键词搜索 / resolved target row)
+    // Link fallback view: 修改关键词 fills draft & focuses in pure TS (0 intents); 按关键词搜索 & target row emit intents
     store.sync(
       makeProjection({
         idle: true,
         linkPage: true,
         fallback: true,
         discovery: false,
+        query: 'https://b23.tv/abc',
+        draft: '',
+        editing: false,
         directJump: null,
         linkFallback: {
           query: 'https://b23.tv/abc',
           resolvedTitle: '解析结果：精彩现场回放',
           canOpenTarget: true,
-          editLabel: '修改关键词',
-          keywordLabel: '按关键词搜索',
         },
       }),
     );
     flushAll();
+    h.intents.length = 0;
+
     const editBtn = h.findA11yNodes((s) => s.label === '修改关键词')[0]!;
     const kwBtn = h.findA11yNodes((s) => s.label === '按关键词搜索')[0]!;
     const targetRow = h.findA11yNodes((s) => s.label === '解析结果：精彩现场回放')[0]!;
+
     expect(h.interactions.dispatchClick([editBtn])).toBe(true);
+    flushAll();
+    expect(store.draft()).toBe('https://b23.tv/abc');
+    expect(store.editing()).toBe(true);
+    expect(h.intents).toEqual([]); // pure TS editLinkQuery
+
     expect(h.interactions.dispatchClick([kwBtn])).toBe(true);
     expect(h.interactions.dispatchClick([targetRow])).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'editLinkQuery' });
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'searchAsKeyword' });
+    expect(h.intents).toEqual([
+      { kind: 'searchAction', op: 'searchAsKeyword' },
+      { kind: 'searchAction', op: 'openDirectJump', query: 'https://b23.tv/abc' },
+    ]);
 
     activeApp.unmount();
     activeApp = null;
     h.assertZeroLeaks();
   });
 
-  test('renders suggestions with activeSuggestion highlight, keyword selection & dismissSuggestions', () => {
+  test('renders suggestions with activeSuggestion highlight, keyword selection & pure-TS dismissSuggestions', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
 
@@ -1261,7 +1560,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
         discovery: false,
         draft: '初音',
         editing: true,
-        showSuggestions: true,
         suggestions: ['初音未来', '初音 现场', '初音 十周年'],
         activeSuggestion: 1,
       }),
@@ -1283,12 +1581,10 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     );
     flushAll();
 
-    // Active suggestion carries selected=true & hover highlight underlay
     const activeRow = h.findA11yNodes((s) => s.label === '初音 现场')[0]!;
     expect(h.a11yNodes.get(activeRow)?.selected).toBe(true);
     expect(h.mock.getNodeVisual(activeRow)?.underlay?.length).toBeGreaterThan(0);
 
-    // Clicking a suggestion row emits selectKeyword and dismisses suggestions
     const firstRow = h.findA11yNodes((s) => s.label === '初音未来')[0]!;
     expect(h.interactions.dispatchClick([firstRow])).toBe(true);
     expect(h.intents).toContainEqual({
@@ -1296,24 +1592,18 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
       op: 'selectKeyword',
       keyword: '初音未来',
     });
+    expect(store.showSuggestions()).toBe(false);
 
-    // Re-sync with suggestions open, then click outside/dismiss container -> dismissSuggestions
-    store.sync(
-      makeProjection({
-        idle: true,
-        discovery: false,
-        draft: '初音',
-        editing: true,
-        showSuggestions: true,
-        suggestions: ['初音未来', '初音 现场'],
-        activeSuggestion: 0,
-      }),
-    );
+    // Refocus re-opens suggestions; clicking dismiss closes them purely in TS (0 intents)
+    h.intents.length = 0;
+    store.focus();
     flushAll();
+    expect(store.showSuggestions()).toBe(true);
+
     const dismissNode = h.findA11yNodes((s) => s.label === '收起搜索建议')[0]!;
     expect(h.interactions.dispatchClick([dismissNode])).toBe(true);
     flushAll();
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'dismissSuggestions' });
+    expect(h.intents).toEqual([]);
     expect(store.showSuggestions()).toBe(false);
 
     activeApp.unmount();
@@ -1323,11 +1613,11 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Filter Panel 160ms Disclosure Motion & Filter Operations
+// 4. Filter Panel 160ms Disclosure Motion (createDisclosureMotion) & Pure TS Toggle
 // ---------------------------------------------------------------------------
 
 describe('SearchView 160ms filter disclosure panel', () => {
-  test('drives -6->0dp shift + 0->1 fade on open, snaps under reducedMotion, applies & resets filters', () => {
+  test('toggles purely in TS, runs symmetric 160ms enter/exit via createDisclosureMotion, snaps under reducedMotion', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
 
@@ -1339,10 +1629,10 @@ describe('SearchView 160ms filter disclosure panel', () => {
         query: '测试',
         draft: '测试',
         activeTab: 'video',
-        filtersOpen: false,
+        routeFilterOpen: false,
         hasActiveFilters: false,
         filterRows: makeVideoFilters('totalrank', 0),
-        statusText: '42 个结果',
+        total: 42,
         videos: makeVideos(4),
       }),
     );
@@ -1363,26 +1653,31 @@ describe('SearchView 160ms filter disclosure panel', () => {
     );
     flushAll();
 
-    // Clear initial mount motion events
-    h.springEvents.length = 0;
-    h.elasticEvents.length = 0;
+    // Closed initially -> filter chip not mounted
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(0);
 
-    // Click "展开筛选" -> emits toggleFilters(true) & runs -6->0dp + 0->1 motion
+    // Click "展开筛选" -> 100% pure TS toggle (0 intents!) & mounts panel with 160ms enter motion
+    h.intents.length = 0;
     const toggleBtn = h.findA11yNodes((s) => s.label === '展开筛选')[0]!;
     expect(h.interactions.dispatchClick([toggleBtn])).toBe(true);
     flushAll();
 
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'toggleFilters', open: true });
+    expect(h.intents).toEqual([]);
     expect(store.filtersOpen()).toBe(true);
     expect(
-      h.elasticEvents.some((e) => e.kind === 'snap' && e.ty === SEARCH_FILTER_DISCLOSURE_OFFSET_Y),
-    ).toBe(true);
-    expect(h.elasticEvents.some((e) => e.kind === 'target' && e.ty === 0)).toBe(true);
-    expect(h.springEvents.some((e) => e.kind === 'snap' && e.value === 0)).toBe(true);
-    expect(h.springEvents.some((e) => e.kind === 'target' && e.value === 1)).toBe(true);
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(1);
+
+    // Advance mock tween 160ms -> open settles cleanly
+    stepMockTweens(0.2);
+    flushAll();
 
     // Click filter Chip "最多播放" -> applyFilter('order', 'click')
-    const clickChip = h.findA11yNodes((s) => s.label === '最多播放')[0]!;
+    const clickChip = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '最多播放',
+    )[0]!;
     expect(h.interactions.dispatchClick([clickChip])).toBe(true);
     expect(h.intents).toContainEqual({
       kind: 'searchAction',
@@ -1399,10 +1694,10 @@ describe('SearchView 160ms filter disclosure panel', () => {
         query: '测试',
         draft: '测试',
         activeTab: 'video',
-        filtersOpen: true,
+        routeFilterOpen: true,
         hasActiveFilters: true,
         filterRows: makeVideoFilters('click', 0),
-        statusText: '18 个结果',
+        total: 18,
         videos: makeVideos(2),
       }),
     );
@@ -1411,21 +1706,52 @@ describe('SearchView 160ms filter disclosure panel', () => {
     expect(h.interactions.dispatchClick([resetBtn])).toBe(true);
     expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'resetFilters' });
 
-    // Under reducedMotion: collapsing & reopening snaps immediately without target animations
-    reduced(true);
-    flushAll();
-    h.springEvents.length = 0;
-    h.elasticEvents.length = 0;
-
+    // Collapse with animation -> remains mounted mid-flight and unmounts after 160ms settle
+    h.intents.length = 0;
     const collapseBtn = h.findA11yNodes((s) => s.label === '收起筛选')[0]!;
     expect(h.interactions.dispatchClick([collapseBtn])).toBe(true);
     flushAll();
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'toggleFilters', open: false });
-    expect(h.springEvents.some((e) => e.kind === 'target')).toBe(false);
-    expect(h.elasticEvents.some((e) => e.kind === 'target')).toBe(false);
+    expect(h.intents).toEqual([]);
+    expect(store.filtersOpen()).toBe(false);
     expect(
-      h.elasticEvents.some((e) => e.kind === 'snap' && e.ty === SEARCH_FILTER_DISCLOSURE_OFFSET_Y),
-    ).toBe(true);
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(1); // animating out
+
+    // Mid-flight interruption: reopen halfway through exit -> stays mounted after 200ms settle
+    stepMockTweens(0.08);
+    store.toggleFilters(true);
+    flushAll();
+    stepMockTweens(0.2);
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(1);
+
+    // Now collapse fully and let exit settle -> unmounts cleanly
+    store.toggleFilters(false);
+    flushAll();
+    stepMockTweens(0.2);
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(0);
+
+    // Under reducedMotion: reopen & collapse snaps immediately with zero tween delay
+    reduced(true);
+    flushAll();
+    const reopenBtn = h.findA11yNodes((s) => s.label === '展开筛选')[0]!;
+    expect(h.interactions.dispatchClick([reopenBtn])).toBe(true);
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(1);
+
+    const instantCollapseBtn = h.findA11yNodes((s) => s.label === '收起筛选')[0]!;
+    expect(h.interactions.dispatchClick([instantCollapseBtn])).toBe(true);
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '最多播放'),
+    ).toHaveLength(0);
 
     activeApp.unmount();
     activeApp = null;
@@ -1452,7 +1778,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         query: '音乐',
         draft: '音乐',
         activeTab: 'video',
-        statusText: '120 个结果',
+        total: 120,
         hasMore: true,
         filterRows: makeVideoFilters(),
         videos: makeVideos(10),
@@ -1510,9 +1836,10 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     expect(h.interactions.dispatchClick([backBtn])).toBe(true);
     expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'cancel' });
 
-    // Video tab: VideoCard forwards `mediaKey` to Image binding
+    // Video tab: VideoCard forwards `mediaKey` & formats durationMs cleanly
     const mediaKeys = Array.from(h.activeMediaBindings.values()).map((b) => b.mediaKey);
     expect(mediaKeys).toContain('BV1test000000');
+    expect(h.collectTexts()).toContain('04:20');
 
     // Clicking a video card -> openResult(0); right-click -> openResultMenu
     const videoCardNode = h.findA11yNodes((s) => s.label === '测试搜索视频标题 0')[0]!;
@@ -1545,7 +1872,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     expect(h.interactions.dispatchClick([userTabNode])).toBe(true);
     expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'selectTab', tab: 'user' });
 
-    // Sync UP 主 results (with live badge + bio fallback + follow button)
+    // Sync UP 主 results (with TS-formatted fansLabel/videosLabel, live badge, bio fallback & follow PillButton)
     store.sync(
       makeProjection({
         idle: false,
@@ -1554,7 +1881,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         draft: '音乐',
         activeTab: 'user',
         filterRows: makeUserFilters(),
-        statusText: '2 位 UP 主',
+        total: 2,
         hasMore: false,
         users: makeUsers(2),
       }),
@@ -1562,11 +1889,13 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     flushAll();
 
     expect(listCtrl).not.toBeNull();
+    expect(h.collectTexts()).toContain('2 位 UP 主');
     expect(h.collectTexts()).toContain('直播中');
     expect(h.collectTexts()).toContain('暂无简介');
+    expect(h.collectTexts()).toContain('1.5万 粉丝 · 40 视频');
     expect(h.collectTexts()).toContain(SEARCH_END_TEXT);
 
-    // Clicking Follow button stops propagation to outer user card!
+    // Clicking Follow PillButton stops propagation to outer user card
     const userCardNode = h.findA11yNodes((s) => s.label === '创作者 0')[0]!;
     const followBtnNode = h.findA11yNodes((s) => s.label === '关注 创作者 0')[0]!;
     const prevOpenResults = h.intents.filter(
@@ -1574,7 +1903,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     ).length;
     expect(h.interactions.dispatchClick([followBtnNode, userCardNode])).toBe(true);
     flushAll();
-    // Only toggleFollowUser fired, NOT openResult!
     expect(h.intents.filter((i) => i.kind === 'searchAction' && i.op === 'openResult').length).toBe(
       prevOpenResults,
     );
@@ -1585,7 +1913,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
       mid: '2000',
       follow: true,
     });
-    // Button label updated optimistically to 已关注
     expect(h.findA11yNodes((s) => s.label === '已关注 创作者 0').length).toBe(1);
 
     // Clicking outer card opens user space (openResult)
@@ -1594,7 +1921,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
       prevOpenResults + 1,
     );
 
-    // Switch to Bangumi (PGC) tab with missing cover fallback + mediaKey forwarding
+    // Switch to Bangumi (PGC) tab with TS-formatted meta, missing cover fallback & mediaKey forwarding
     store.sync(
       makeProjection({
         idle: false,
@@ -1602,15 +1929,17 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         query: '音乐',
         draft: '音乐',
         activeTab: 'bangumi',
-        statusText: '2 部番剧',
+        total: 2,
         hasMore: false,
         pgc: makePgc(2, true),
       }),
     );
     flushAll();
     const pgcMediaKeys = Array.from(h.activeMediaBindings.values()).map((b) => b.mediaKey);
-    expect(pgcMediaKeys).toContain('ss5001'); // item 1 has coverAsset + mediaKey
+    expect(pgcMediaKeys).toContain('ss5001');
+    expect(h.collectTexts()).toContain('2 部番剧');
     expect(h.collectTexts()).toContain('剧集番剧标题 0');
+    expect(h.collectTexts()).toContain('番剧 · 2025 · 日本 · 奇幻/冒险');
     expect(h.collectTexts()).toContain('9.8');
     expect(h.collectTexts()).toContain('独家');
 
@@ -1622,7 +1951,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         query: '音乐',
         draft: '音乐',
         activeTab: 'ft',
-        statusText: '1 部影视',
+        total: 1,
         hasMore: false,
         pgc: makePgc(1, false),
       }),
@@ -1630,7 +1959,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     flushAll();
     expect(Array.from(h.activeMediaBindings.values()).map((b) => b.mediaKey)).toContain('ss5000');
 
-    // Switch to Live tab (desktop vertical card -> phone horizontal card, author click stops bubble)
+    // Switch to Live tab (TS-formatted onlineLabel + CoverOverlayBadge + author stopPropagation)
     store.sync(
       makeProjection({
         idle: false,
@@ -1638,12 +1967,13 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         query: '音乐',
         draft: '音乐',
         activeTab: 'live',
-        statusText: '2 个直播间',
+        total: 2,
         hasMore: false,
         live: makeLive(2),
       }),
     );
     flushAll();
+    expect(h.collectTexts()).toContain('2 个直播间');
     expect(h.collectTexts()).toContain('直播中');
     expect(h.collectTexts()).toContain('未开播');
     expect(h.collectTexts()).toContain('1.8万人气');
@@ -1672,7 +2002,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     height(768);
     flushAll();
 
-    // Skeleton loading state -> preserves status row height and mounts skeletons
+    // Skeleton loading state -> derives TS busy status text & mounts skeletons
     store.sync(
       makeProjection({
         idle: false,
@@ -1681,7 +2011,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         draft: '音乐',
         activeTab: 'video',
         loading: true,
-        statusText: '搜索中…',
         videos: [],
       }),
     );
@@ -1700,8 +2029,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         hasMore: false,
         hasActiveFilters: true,
         filterRows: makeVideoFilters('click', 2),
-        emptyText: '没有找到相关视频',
-        resetEmptyLabel: '重置筛选条件',
         videos: [],
       }),
     );
@@ -1716,9 +2043,11 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     h.assertZeroLeaks();
   });
 
-  test('mountSearchPage syncs projection lifecycle and leaves zero nodes or slots on Scope dispose', () => {
+  test('mountSearchPage injects singleton ctx.stores.search, syncs lifecycle & leaves zero leaks on Scope dispose', () => {
     const h = setupHarness(390, 844);
     activeHarness = h;
+
+    const singletonStore = createSearchStore();
 
     const makeAddress = (
       searchData: SearchProjection,
@@ -1776,6 +2105,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
           dark: darkSig,
           reduced: reducedSig,
           interactions: h.interactions,
+          stores: { search: singletonStore },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -1784,6 +2114,8 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     );
     flushAll();
 
+    // Singleton store received initial sync
+    expect(singletonStore.history()).toEqual(['搜索记录A']);
     expect(h.collectTexts()).toContain('搜索记录A');
     expect(h.collectTexts()).toContain('热门1');
     expect(h.findA11yNodes((s) => s.label === SEARCH_PLACEHOLDER).length).toBe(1);
@@ -1796,7 +2128,7 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         query: '测试',
         draft: '测试',
         activeTab: 'video',
-        statusText: '3 个结果',
+        total: 3,
         videos: makeVideos(3),
       }),
       { generation: '2' },
@@ -1805,10 +2137,10 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     mountedSync!(resultsAddr);
     flushAll();
 
+    expect(singletonStore.query()).toBe('测试');
     expect(h.collectTexts()).toContain('3 个结果');
     expect(h.collectTexts()).toContain('测试搜索视频标题 0');
 
-    // Unmount Scope and assert zero leaked nodes, slots, effects, reactives, pictures, clocks, scrolls, media bindings, or layout observers
     activeApp.unmount();
     activeApp = null;
     h.assertZeroLeaks();
@@ -1816,15 +2148,15 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
 });
 
 // ---------------------------------------------------------------------------
-// 6. Wave 3.1-A: IME search action, primary scroll isolation, VideoCard
+// 6. Wave 3.1-A / 3.1-C: IME search action, primary scroll isolation, VideoCard
 //    context menu isolation, and Search RetryState (initial / refresh / append)
 // ---------------------------------------------------------------------------
 
 const CAP_CLICK_BIT = 1 << 0;
 const CAP_CONTEXT_MENU_BIT = 1 << 7;
 
-describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryState', () => {
-  test('wires TextInput imeAction="search" with host IME focus/imeSync/submit/blur round-trip', () => {
+describe('Search IME, primary scroll, right-click isolation & RetryState', () => {
+  test('wires TextInput imeAction="search" with host IME focus/imeSync/submit/blur and single-source draft authority', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
 
@@ -1973,14 +2305,15 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
     const controllerId = inputHandle!.controller.id!;
     expect(controllerId).toBeGreaterThan(0);
 
-    // Focusing search TextInput invokes host focus with `search: true` (`imeAction: 'search'`)
+    // Focusing search TextInput invokes host focus with `search: true` and 0 focus intents
     inputHandle!.focus();
     flushAll();
     expect(focusCalls).toHaveLength(1);
     expect(focusCalls[0]!.options.search).toBe(true);
     expect(focusCalls[0]!.options.multiline).toBe(false);
+    expect(h.intents).toEqual([]);
 
-    // Host IME composing sync updates draft and emits editDraft
+    // Host IME composing sync updates draft and emits read-only syncQueryForSuggest
     docs.set(controllerId, {
       ...docs.get(controllerId)!,
       text: 'mihoyo',
@@ -1995,15 +2328,27 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
     expect(store.draft()).toBe('mihoyo');
     expect(inputHandle!.snapshot().composingStart).toBe(0);
     expect(inputHandle!.snapshot().composingEnd).toBe(6);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'editDraft', text: 'mihoyo' });
+    expect(h.intents).toEqual([
+      { kind: 'searchAction', op: 'syncQueryForSuggest', query: 'mihoyo' },
+    ]);
 
-    // Host IME submit triggers Search submit intent
+    // Redraw while composing MUST NOT touch composing range or draft
+    store.sync(makeProjection({ idle: true, query: '', draft: '' }));
+    flushAll();
+    expect(store.draft()).toBe('mihoyo');
+    expect(inputHandle!.snapshot().composingStart).toBe(0);
+    expect(inputHandle!.snapshot().composingEnd).toBe(6);
+
+    // Host IME submit triggers Search submit intent carrying the edited query
     expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId })).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit' });
+    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit', query: 'mihoyo' });
 
-    // Host blur triggers Search blur intent
+    // Host blur updates TS editing state without emitting a blur intent
+    h.intents.length = 0;
     expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId })).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'blur' });
+    flushAll();
+    expect(store.editing()).toBe(false);
+    expect(h.intents).toEqual([]);
     expect(blurCalls).toEqual([]);
 
     activeApp.unmount();
@@ -2021,7 +2366,6 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         discovery: true,
         editing: true,
         draft: '初音',
-        showSuggestions: true,
         suggestions: ['初音未来', '初音 现场'],
         history: ['历史一', '历史二'],
         hot: [{ rank: 1, keyword: '热词', showName: '热词' }],
@@ -2053,17 +2397,17 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
     );
     flushAll();
 
-    // Idle discovery main ScrollView is primary; SuggestionsCard & SearchHistoryCard nested scrolls are NOT!
+    // Idle discovery main ScrollView is primary; SuggestionsCard & SearchHistoryCard nested scrolls are NOT
     const idlePrimaryId = getPrimaryScrollId();
     expect(idlePrimaryId).not.toBeNull();
-    expect(h.activeScrolls.size).toBe(3); // idle main + suggestions + history
+    expect(h.activeScrolls.size).toBe(3);
 
     // Dismissing SuggestionsCard must NOT alter getPrimaryScrollId()
     store.dismissSuggestions();
     flushAll();
     expect(getPrimaryScrollId()).toBe(idlePrimaryId);
 
-    // Switch to video results -> VirtualGrid becomes primary; opening FilterPanel horizontal rails must NOT hijack it!
+    // Switch to video results -> VirtualGrid becomes primary; opening FilterPanel horizontal rails must NOT hijack it
     const mixedVideos: readonly FeedCardProjection[] = [
       { ...makeVideos(2)[0]!, canOpenMenu: true },
       { ...makeVideos(2)[1]!, canOpenMenu: false },
@@ -2075,7 +2419,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         query: '测试',
         draft: '测试',
         activeTab: 'video',
-        filtersOpen: false,
+        routeFilterOpen: false,
         filterRows: makeVideoFilters(),
         videos: mixedVideos,
         hasMore: true,
@@ -2100,7 +2444,6 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
     expect(((h.activeCapabilities.get(vid1Node) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
     expect(((h.activeCapabilities.get(author0Node) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
 
-    // Primary click on vid0 -> openResult ONLY; right click on vid1 -> ignored
     h.intents.length = 0;
     expect(h.interactions.dispatchClick([vid0Node])).toBe(true);
     expect(h.intents).toEqual([{ kind: 'searchAction', op: 'openResult', index: 0 }]);
@@ -2121,7 +2464,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
     ).toBe(false);
     expect(h.intents).toEqual([]);
 
-    // Switch to user tab -> VirtualList becomes primary; SearchUserCard & follow button have NO CAP_CONTEXT_MENU
+    // Switch to user tab -> VirtualList becomes primary; SearchUserCard & follow PillButton have NO CAP_CONTEXT_MENU
     store.sync(
       makeProjection({
         idle: false,
@@ -2151,6 +2494,8 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
   test('renders RetryState on Search initial/refresh/append failures across VirtualGrid & VirtualList, suppresses EmptyState & end footer, and emits typed retry intents', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
+
+    const singletonStore = createSearchStore();
 
     const makeAddress = (
       searchData: SearchProjection,
@@ -2186,7 +2531,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
       },
     });
 
-    // 1) Initial search failure: MUST show RetryState and suppress "没有找到相关视频" EmptyState!
+    // 1) Initial search failure: shows RetryState and suppresses EmptyState
     const addressSig = signal<SearchPageAddress>(
       makeAddress(
         makeProjection({
@@ -2199,8 +2544,6 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
           hasMore: false,
           hasActiveFilters: true,
           filterRows: makeVideoFilters('click', 1),
-          emptyText: '没有找到相关视频',
-          resetEmptyLabel: '重置筛选条件',
           videos: [],
         }),
         { phase: 'initial', message: '搜索接口请求失败', retryable: true },
@@ -2217,6 +2560,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
           dark: darkSig,
           reduced: reducedSig,
           interactions: h.interactions,
+          stores: { search: singletonStore },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -2247,7 +2591,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         activeTab: 'video',
         loading: false,
         hasMore: true,
-        statusText: '4 个结果',
+        total: 4,
         videos: makeVideos(4),
       }),
       { phase: 'refresh', message: '刷新搜索结果超时', retryable: true },
@@ -2276,7 +2620,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         activeTab: 'video',
         loading: false,
         hasMore: false,
-        statusText: '4 个结果',
+        total: 4,
         videos: makeVideos(4),
       }),
       { phase: 'append', message: '加载更多视频失败', retryable: true },
@@ -2305,7 +2649,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         activeTab: 'user',
         loading: false,
         hasMore: false,
-        statusText: '2 位 UP 主',
+        total: 2,
         users: makeUsers(2),
       }),
       { phase: 'append', message: '加载更多 UP 主失败', retryable: true },
@@ -2334,7 +2678,7 @@ describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryS
         activeTab: 'user',
         loading: false,
         hasMore: false,
-        statusText: '2 位 UP 主',
+        total: 2,
         users: makeUsers(2),
       }),
       null,

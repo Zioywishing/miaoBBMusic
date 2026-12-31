@@ -88,6 +88,34 @@ impl InteractionRegistry {
         !self.node_capabilities.is_empty()
     }
 
+    /// Returns the number of nodes with registered static interaction capabilities.
+    #[inline]
+    #[must_use]
+    pub fn capability_count(&self) -> usize {
+        self.node_capabilities.len()
+    }
+
+    /// Returns the number of explicitly registered custom drag target nodes.
+    #[inline]
+    #[must_use]
+    pub fn drag_target_count(&self) -> usize {
+        self.drag_targets.len()
+    }
+
+    /// Returns the number of registered text-selection target nodes.
+    #[inline]
+    #[must_use]
+    pub fn text_selection_target_count(&self) -> usize {
+        self.text_selection_targets.len()
+    }
+
+    /// Returns the number of registered per-node local pointer uniform slots.
+    #[inline]
+    #[must_use]
+    pub fn local_pointer_slot_count(&self) -> usize {
+        self.local_pointer_slots.len()
+    }
+
     /// Finds the deepest node along `visual_path` (`[deepest, ..., root]`) whose capabilities
     /// intersect `mask`.
     #[must_use]

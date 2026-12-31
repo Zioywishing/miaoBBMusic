@@ -5,11 +5,13 @@
  * Strictly enforces unidirectional data flow:
  * - All internal state is held in private Signals.
  * - Exposed state consists exclusively of read-only Accessor / computed views.
- * - Mutations occur only via `sync()` (batched with structural equality guards) and
- *   semantic action methods that emit typed `FeedActionIntent` events to the host.
+ * - Mutations occur only via `sync()` (batched with structural equality guards), `reset()`,
+ *   and semantic action methods that emit typed `FeedActionIntent` events or open pure-TS
+ *   `TsOverlayStore` menus.
  */
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import type { MenuItemSpec } from '../../components/Menu';
 import { computeVideoCardHeight } from '../../components/VideoCard';
 import {
   normalizeLoadFailure,
@@ -30,10 +32,19 @@ import {
   emitUiIntent,
   type AnchorBoxTuple,
   type FeedActionIntent,
-  type UiIntent,
+  type UiIntentEmitter,
 } from '../../native/uiIntents';
 import { DURATION, easeCurve } from '../../theme/motion';
 import { NARROW_BREAKPOINT, WIDE_BREAKPOINT } from '../../theme/tokens';
+import {
+  clamp,
+  clamp01,
+  sameArrayBy,
+  sanitizeCount,
+  sanitizeNonNegative,
+} from '../../utils/collections';
+import { extractWeeklySpan, formatDurationSeconds } from '../../utils/format';
+import type { TsOverlayStore } from '../overlay';
 
 export type {
   AnchorBoxTuple,
@@ -61,6 +72,7 @@ export const FEED_END_FOOTER_TEXT = '已浏览全部内容';
 export const FEED_LOADING_MORE_TEXT = '正在加载…';
 export const HOME_DEFAULT_EMPTY_MESSAGE = '当前暂无内容，下拉可刷新';
 export const RANKING_DEFAULT_EMPTY_MESSAGE = '该榜单暂无数据';
+export const RANKING_PLAY_CHART_LABEL = '播放榜单';
 
 export const PULL_SLOP_DP = 12;
 export const PULL_TRIGGER_DP = 120;
@@ -105,6 +117,7 @@ const EMPTY_TABS: readonly FeedTabProjection[] = Object.freeze([]);
 const EMPTY_CARDS: readonly FeedCardProjection[] = Object.freeze([]);
 const EMPTY_ISSUES: readonly M3LoadIssue[] = Object.freeze([]);
 const EMPTY_WEEKLY_ISSUES: readonly WeeklyIssueOption[] = Object.freeze([]);
+const DEFAULT_MENU_ANCHOR: AnchorBoxTuple = Object.freeze([0, 0, 0, 0]);
 
 export const DEFAULT_HOME_PROJECTION: HomeProjection = Object.freeze({
   showCategories: false,
@@ -124,14 +137,10 @@ export const DEFAULT_HOME_PROJECTION: HomeProjection = Object.freeze({
 export const DEFAULT_RANKING_PROJECTION: RankingProjection = Object.freeze({
   activeBoard: 'popular',
   boards: EMPTY_TABS,
-  playLabel: null,
-  canPlayChart: false,
+  chartLabel: '',
   isWeekly: false,
   weeklyLoading: false,
-  weeklySelectedLabel: '',
-  weeklySummaryMeta: '',
   weeklyIssues: EMPTY_WEEKLY_ISSUES,
-  summaryText: '',
   cards: EMPTY_CARDS,
   loading: true,
   empty: false,
@@ -142,6 +151,48 @@ export const DEFAULT_RANKING_PROJECTION: RankingProjection = Object.freeze({
   initialScrollY: 0,
   scrollResetToken: 0,
 });
+
+// ---------------------------------------------------------------------------
+// Pure Feed Formatting & Derivation Helpers
+// ---------------------------------------------------------------------------
+
+/** Formats card duration from milliseconds via shared `formatDurationSeconds`. */
+export function formatFeedCardDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return '';
+  }
+  return formatDurationSeconds(Math.floor(durationMs / 1000));
+}
+
+/** Formats a weekly chart issue option label from its issue number and raw name. */
+export function formatWeeklyIssueLabel(issue: Pick<WeeklyIssueOption, 'number' | 'name'>): string {
+  const num = sanitizeCount(issue.number);
+  const trimmed = issue.name.trim();
+  const span = extractWeeklySpan(trimmed);
+  if (span.length > 0) {
+    return `第 ${num} 期 · ${span}`;
+  }
+  if (trimmed.length > 0) {
+    return `第 ${num} 期 · ${trimmed}`;
+  }
+  return `第 ${num} 期`;
+}
+
+/** Formats ranking summary line (`"{label} · 共 N 个视频"` / `"共 N 个视频"` / `label`). */
+export function formatRankingSummaryText(label: string, count: number): string {
+  const trimmed = label.trim();
+  const safeCount = sanitizeCount(count);
+  if (safeCount === 0) return trimmed;
+  if (trimmed.length === 0) return `共 ${safeCount} 个视频`;
+  return `${trimmed} · 共 ${safeCount} 个视频`;
+}
+
+function resolveRankingEmptyMessage(activeBoard: string, explicit: string): string {
+  const trimmed = explicit.trim();
+  if (trimmed.length > 0) return trimmed;
+  if (activeBoard === 'weekly') return '该期每周必看暂无数据';
+  return RANKING_DEFAULT_EMPTY_MESSAGE;
+}
 
 // ---------------------------------------------------------------------------
 // Grid Metrics (`src/tiles.rs::Grid::new` 1:1 parity)
@@ -174,9 +225,7 @@ export function computeFeedGridMetrics(
 
   const rawCols = Math.floor((safeContent + columnGap) / (FEED_MIN_CARD_WIDTH + columnGap));
   const columns =
-    mobile && safeContent >= FEED_MOBILE_TWO_COL_MIN_WIDTH
-      ? 2
-      : Math.max(1, Math.min(maxCols, rawCols));
+    mobile && safeContent >= FEED_MOBILE_TWO_COL_MIN_WIDTH ? 2 : clamp(rawCols, 1, maxCols);
 
   const cardWidth = Math.max(1, (safeContent - columnGap * (columns - 1)) / columns);
   const coverHeight = (cardWidth * 9) / 16;
@@ -284,9 +333,8 @@ export interface PullToRefreshController {
 }
 
 function clampUnit(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
+  if (!Number.isFinite(value)) return 0;
+  return clamp01(value);
 }
 
 function defaultNowMs(): number {
@@ -403,7 +451,7 @@ export function createPullToRefresh(options: PullToRefreshOptions = {}): PullToR
   }
 
   function setScrollState(offsetY: number, scrolling?: boolean): void {
-    fallbackScrollOffsetY = Number.isFinite(offsetY) ? Math.max(0, offsetY) : 0;
+    fallbackScrollOffsetY = sanitizeNonNegative(offsetY);
     if (scrolling !== undefined) {
       fallbackIsScrolling = scrolling;
     }
@@ -461,9 +509,10 @@ export function createPullToRefresh(options: PullToRefreshOptions = {}): PullToR
     if (atTop && currentDy > 0) {
       const prevArmed = untrack(armedSig);
       const nextArmed = currentDy >= PULL_TRIGGER_DP || (prevArmed && currentDy > PULL_CANCEL_DP);
-      const rawOffset = Math.max(
+      const rawOffset = clamp(
+        (currentDy - PULL_SLOP_DP) * PULL_OFFSET_SCALE,
         0,
-        Math.min(PULL_MAX_OFFSET_DP, (currentDy - PULL_SLOP_DP) * PULL_OFFSET_SCALE),
+        PULL_MAX_OFFSET_DP,
       );
       const nextProgress = clampUnit(rawOffset / PULL_PROGRESS_DENOM_DP);
       const nextVisibility = rawOffset > 0 ? clampUnit(nextProgress * 3) : 0;
@@ -588,48 +637,12 @@ function sameTab(a: FeedTabProjection, b: FeedTabProjection): boolean {
   return a.id === b.id && a.label === b.label && a.active === b.active;
 }
 
-function sameTabs(a: readonly FeedTabProjection[], b: readonly FeedTabProjection[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameTab(left, right)) return false;
-  }
-  return true;
-}
-
 function sameIssue(a: M3LoadIssue, b: M3LoadIssue): boolean {
   return a.label === b.label && a.detail === b.detail;
 }
 
-function sameIssues(a: readonly M3LoadIssue[], b: readonly M3LoadIssue[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameIssue(left, right)) return false;
-  }
-  return true;
-}
-
 function sameWeeklyOption(a: WeeklyIssueOption, b: WeeklyIssueOption): boolean {
-  return a.number === b.number && a.label === b.label && a.name === b.name && a.active === b.active;
-}
-
-function sameWeeklyOptions(
-  a: readonly WeeklyIssueOption[],
-  b: readonly WeeklyIssueOption[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameWeeklyOption(left, right)) return false;
-  }
-  return true;
+  return a.number === b.number && a.name === b.name && a.active === b.active;
 }
 
 function sameCard(a: FeedCardProjection, b: FeedCardProjection): boolean {
@@ -641,7 +654,6 @@ function sameCard(a: FeedCardProjection, b: FeedCardProjection): boolean {
     a.author === b.author &&
     a.authorId === b.authorId &&
     a.playCount === b.playCount &&
-    a.durationText === b.durationText &&
     a.durationMs === b.durationMs &&
     a.publishTs === b.publishTs &&
     a.progress === b.progress &&
@@ -649,27 +661,6 @@ function sameCard(a: FeedCardProjection, b: FeedCardProjection): boolean {
     a.rank === b.rank &&
     a.canOpenMenu === b.canOpenMenu
   );
-}
-
-function sameCards(a: readonly FeedCardProjection[], b: readonly FeedCardProjection[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameCard(left, right)) return false;
-  }
-  return true;
-}
-
-function sanitizeNonNegativeNumber(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
-  return value;
-}
-
-function sanitizeIntegerToken(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
-  return Math.floor(value);
 }
 
 function sanitizeAnchorTuple(anchor: AnchorBoxTuple): AnchorBoxTuple {
@@ -687,6 +678,17 @@ function sanitizeAnchorTuple(anchor: AnchorBoxTuple): AnchorBoxTuple {
 
 export type FeedContentMode = 'skeleton' | 'empty' | 'grid' | 'error';
 
+export interface HomeStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+}
+
+export interface RankingStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+  readonly queueVisible?: Accessor<boolean> | (() => boolean) | undefined;
+}
+
 export interface BaseFeedStore {
   readonly cards: Accessor<readonly FeedCardProjection[]>;
   readonly loading: Accessor<boolean>;
@@ -703,6 +705,7 @@ export interface BaseFeedStore {
   readonly footerText: Accessor<string>;
   readonly hasEditorialNotes: Accessor<boolean>;
   readonly contentTransitionKey: Accessor<string>;
+  reset(): void;
   openVideo(index: number): void;
   openAuthor(mid: string): void;
   openTileMenu(index: number, anchor: AnchorBoxTuple): void;
@@ -724,6 +727,8 @@ export interface RankingStore extends BaseFeedStore {
   readonly kind: 'ranking';
   readonly activeBoard: Accessor<string>;
   readonly boards: Accessor<readonly FeedTabProjection[]>;
+  readonly chartLabel: Accessor<string>;
+  readonly queueVisible: Accessor<boolean>;
   readonly playLabel: Accessor<string | null>;
   readonly canPlayChart: Accessor<boolean>;
   readonly isWeekly: Accessor<boolean>;
@@ -741,15 +746,56 @@ export interface RankingStore extends BaseFeedStore {
 
 export type FeedStore = HomeStore | RankingStore;
 
+function isHomeProjection(value: unknown): value is HomeProjection {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    ('cards' in value || 'activeCategory' in value || 'showCategories' in value)
+  );
+}
+
+function isRankingProjection(value: unknown): value is RankingProjection {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    ('cards' in value || 'activeBoard' in value || 'boards' in value)
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Home Store
 // ---------------------------------------------------------------------------
 
 export function createHomeStore(
-  initial?: HomeProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initialLoadFailure?: LoadFailure | null,
+  deps?: HomeStoreDeps | undefined,
+  initial?: HomeProjection | null | undefined,
+  initialLoadFailure?: LoadFailure | null | undefined,
+): HomeStore;
+export function createHomeStore(
+  initial: HomeProjection | null | undefined,
+  emitIntent?: UiIntentEmitter | undefined,
+  initialLoadFailure?: LoadFailure | null | undefined,
+): HomeStore;
+export function createHomeStore(
+  first?: HomeStoreDeps | HomeProjection | null | undefined,
+  second?: HomeProjection | UiIntentEmitter | null | undefined,
+  third?: LoadFailure | null | undefined,
 ): HomeStore {
+  let emitIntent: UiIntentEmitter = emitUiIntent;
+  let initial: HomeProjection | null | undefined;
+  const initialLoadFailure: LoadFailure | null | undefined = third;
+
+  if (isHomeProjection(first) || typeof second === 'function') {
+    initial = first as HomeProjection | null | undefined;
+    if (typeof second === 'function') {
+      emitIntent = second;
+    }
+  } else {
+    const deps = first as HomeStoreDeps | undefined;
+    emitIntent = deps?.emitIntent ?? emitUiIntent;
+    initial = second as HomeProjection | null | undefined;
+  }
+
   const showCategoriesSig = signal(false);
   const activeCategorySig = signal('rcmd');
   const categoriesSig = signal<readonly FeedTabProjection[]>(EMPTY_TABS);
@@ -823,8 +869,8 @@ export function createHomeStore(
     const nextIssues = next.issues;
     const normalizedFailure = normalizeLoadFailure(nextFailure);
     const nextCoarse = Boolean(next.coarse);
-    const nextInitialScrollY = sanitizeNonNegativeNumber(next.initialScrollY);
-    const nextScrollResetToken = sanitizeIntegerToken(next.scrollResetToken);
+    const nextInitialScrollY = sanitizeNonNegative(next.initialScrollY);
+    const nextScrollResetToken = sanitizeCount(next.scrollResetToken);
 
     loadMoreInFlight = false;
 
@@ -835,17 +881,17 @@ export function createHomeStore(
       if (untrack(activeCategorySig) !== nextActiveCategory) {
         activeCategorySig(nextActiveCategory);
       }
-      if (!sameTabs(untrack(categoriesSig), nextCategories)) {
+      if (!sameArrayBy(untrack(categoriesSig), nextCategories, sameTab)) {
         categoriesSig(nextCategories.length === 0 ? EMPTY_TABS : nextCategories.slice());
       }
-      if (!sameCards(untrack(cardsSig), nextCards)) {
+      if (!sameArrayBy(untrack(cardsSig), nextCards, sameCard)) {
         cardsSig(nextCards.length === 0 ? EMPTY_CARDS : nextCards.slice());
       }
       if (untrack(loadingSig) !== nextLoading) loadingSig(nextLoading);
       if (untrack(emptySig) !== nextEmpty) emptySig(nextEmpty);
       if (untrack(hasMoreSig) !== nextHasMore) hasMoreSig(nextHasMore);
       if (untrack(emptyMessageSig) !== nextEmptyMessage) emptyMessageSig(nextEmptyMessage);
-      if (!sameIssues(untrack(issuesSig), nextIssues)) {
+      if (!sameArrayBy(untrack(issuesSig), nextIssues, sameIssue)) {
         issuesSig(nextIssues.length === 0 ? EMPTY_ISSUES : nextIssues.slice());
       }
       if (!sameLoadFailure(untrack(loadFailureSig), normalizedFailure)) {
@@ -859,6 +905,10 @@ export function createHomeStore(
         scrollResetTokenSig(nextScrollResetToken);
       }
     });
+  }
+
+  function reset(): void {
+    sync(DEFAULT_HOME_PROJECTION, null);
   }
 
   function findCard(index: number): FeedCardProjection | undefined {
@@ -956,6 +1006,7 @@ export function createHomeStore(
     hasEditorialNotes,
     contentTransitionKey,
     sync,
+    reset,
     selectCategory,
     openVideo,
     openAuthor,
@@ -971,20 +1022,45 @@ export function createHomeStore(
 // ---------------------------------------------------------------------------
 
 export function createRankingStore(
-  initial?: RankingProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initialLoadFailure?: LoadFailure | null,
+  deps?: RankingStoreDeps | undefined,
+  initial?: RankingProjection | null | undefined,
+  initialLoadFailure?: LoadFailure | null | undefined,
+): RankingStore;
+export function createRankingStore(
+  initial: RankingProjection | null | undefined,
+  emitIntent?: UiIntentEmitter | undefined,
+  initialLoadFailure?: LoadFailure | null | undefined,
+): RankingStore;
+export function createRankingStore(
+  first?: RankingStoreDeps | RankingProjection | null | undefined,
+  second?: RankingProjection | UiIntentEmitter | null | undefined,
+  third?: LoadFailure | null | undefined,
 ): RankingStore {
+  let emitIntent: UiIntentEmitter = emitUiIntent;
+  let overlay: TsOverlayStore | undefined;
+  let readQueueVisible: Accessor<boolean> | (() => boolean) | undefined;
+  let initial: RankingProjection | null | undefined;
+  const initialLoadFailure: LoadFailure | null | undefined = third;
+
+  if (isRankingProjection(first) || typeof second === 'function') {
+    initial = first as RankingProjection | null | undefined;
+    if (typeof second === 'function') {
+      emitIntent = second;
+    }
+  } else {
+    const deps = first as RankingStoreDeps | undefined;
+    emitIntent = deps?.emitIntent ?? emitUiIntent;
+    overlay = deps?.overlay;
+    readQueueVisible = deps?.queueVisible;
+    initial = second as RankingProjection | null | undefined;
+  }
+
   const activeBoardSig = signal('popular');
   const boardsSig = signal<readonly FeedTabProjection[]>(EMPTY_TABS);
-  const playLabelSig = signal<string | null>(null);
-  const canPlayChartSig = signal(false);
+  const chartLabelSig = signal('');
   const isWeeklySig = signal(false);
   const weeklyLoadingSig = signal(false);
-  const weeklySelectedLabelSig = signal('');
-  const weeklySummaryMetaSig = signal('');
   const weeklyIssuesSig = signal<readonly WeeklyIssueOption[]>(EMPTY_WEEKLY_ISSUES);
-  const summaryTextSig = signal('');
   const cardsSig = signal<readonly FeedCardProjection[]>(EMPTY_CARDS);
   const loadingSig = signal(true);
   const emptySig = signal(false);
@@ -999,14 +1075,10 @@ export function createRankingStore(
 
   const activeBoard: Accessor<string> = () => activeBoardSig();
   const boards: Accessor<readonly FeedTabProjection[]> = () => boardsSig();
-  const playLabel: Accessor<string | null> = () => playLabelSig();
-  const canPlayChart: Accessor<boolean> = () => canPlayChartSig();
+  const chartLabel: Accessor<string> = () => chartLabelSig();
   const isWeekly: Accessor<boolean> = () => isWeeklySig();
   const weeklyLoading: Accessor<boolean> = () => weeklyLoadingSig();
-  const weeklySelectedLabel: Accessor<string> = () => weeklySelectedLabelSig();
-  const weeklySummaryMeta: Accessor<string> = () => weeklySummaryMetaSig();
   const weeklyIssues: Accessor<readonly WeeklyIssueOption[]> = () => weeklyIssuesSig();
-  const summaryText: Accessor<string> = () => summaryTextSig();
   const cards: Accessor<readonly FeedCardProjection[]> = () => cardsSig();
   const loading: Accessor<boolean> = () => loadingSig();
   const empty: Accessor<boolean> = () => emptySig();
@@ -1017,6 +1089,58 @@ export function createRankingStore(
   const coarse: Accessor<boolean> = () => coarseSig();
   const initialScrollY: Accessor<number> = () => initialScrollYSig();
   const scrollResetToken: Accessor<number> = () => scrollResetTokenSig();
+
+  const queueVisible = computed<boolean>(() => Boolean(readQueueVisible?.() ?? false));
+
+  const canPlayChart = computed<boolean>(() => queueVisible() && cardsSig().length > 0);
+
+  const playLabel = computed<string | null>(() =>
+    queueVisible() && (cardsSig().length > 0 || loadingSig()) ? RANKING_PLAY_CHART_LABEL : null,
+  );
+
+  const selectedWeeklyIssue = computed<WeeklyIssueOption | null>(() => {
+    const list = weeklyIssuesSig();
+    if (list.length === 0) return null;
+    return list.find((item) => item.active) ?? list[0] ?? null;
+  });
+
+  const weeklySelectedLabel = computed<string>(() => {
+    if (!isWeeklySig()) return '';
+    const selected = selectedWeeklyIssue();
+    return selected !== null ? formatWeeklyIssueLabel(selected) : '';
+  });
+
+  const weeklySummaryMeta = computed<string>(() => {
+    if (!isWeeklySig()) return '';
+    const selected = selectedWeeklyIssue();
+    if (selected === null) return '';
+    const span = extractWeeklySpan(selected.name);
+    return formatRankingSummaryText(span, cardsSig().length);
+  });
+
+  const summaryText = computed<string>(() => {
+    const count = cardsSig().length;
+    if (isWeeklySig()) {
+      if (weeklyIssuesSig().length > 0) {
+        return weeklySummaryMeta();
+      }
+      if (weeklyLoadingSig()) {
+        return '';
+      }
+      const fallbackLabel = chartLabelSig().trim() || '每周必看';
+      return formatRankingSummaryText(fallbackLabel, count);
+    }
+    const activeId = activeBoardSig();
+    const explicitChart = chartLabelSig().trim();
+    const activeBoardLabel =
+      boardsSig().find((tab) => tab.active || tab.id === activeId)?.label ??
+      DEFAULT_RANKING_BOARDS.find(([id]) => id === activeId)?.[1] ??
+      '全站热门';
+    return formatRankingSummaryText(
+      explicitChart.length > 0 ? explicitChart : activeBoardLabel,
+      count,
+    );
+  });
 
   const mode = computed<FeedContentMode>(() => {
     if (loadFailureSig()?.phase === 'initial') return 'error';
@@ -1056,64 +1180,47 @@ export function createRankingStore(
         ? next.activeBoard.trim()
         : 'popular';
     const nextBoards = next.boards;
-    const nextPlayLabel =
-      typeof next.playLabel === 'string' && next.playLabel.trim().length > 0
-        ? next.playLabel
-        : null;
-    const nextCanPlayChart = Boolean(next.canPlayChart) && nextPlayLabel !== null;
-    const nextIsWeekly = Boolean(next.isWeekly);
+    const nextChartLabel = typeof next.chartLabel === 'string' ? next.chartLabel.trim() : '';
+    const nextIsWeekly = Boolean(next.isWeekly) || nextActiveBoard === 'weekly';
     const nextWeeklyLoading = Boolean(next.weeklyLoading);
-    const nextWeeklySelectedLabel =
-      typeof next.weeklySelectedLabel === 'string' ? next.weeklySelectedLabel : '';
-    const nextWeeklySummaryMeta =
-      typeof next.weeklySummaryMeta === 'string' ? next.weeklySummaryMeta : '';
     const nextWeeklyIssues = next.weeklyIssues;
-    const nextSummaryText = typeof next.summaryText === 'string' ? next.summaryText : '';
     const nextCards = next.cards;
     const nextLoading = Boolean(next.loading);
     const nextEmpty = Boolean(next.empty);
     const nextHasMore = Boolean(next.hasMore);
-    const nextEmptyMessage =
-      typeof next.emptyMessage === 'string' && next.emptyMessage.trim().length > 0
-        ? next.emptyMessage
-        : RANKING_DEFAULT_EMPTY_MESSAGE;
+    const nextEmptyMessage = resolveRankingEmptyMessage(
+      nextActiveBoard,
+      typeof next.emptyMessage === 'string' ? next.emptyMessage : '',
+    );
     const nextIssues = next.issues;
     const normalizedFailure = normalizeLoadFailure(nextFailure);
     const nextCoarse = Boolean(next.coarse);
-    const nextInitialScrollY = sanitizeNonNegativeNumber(next.initialScrollY);
-    const nextScrollResetToken = sanitizeIntegerToken(next.scrollResetToken);
+    const nextInitialScrollY = sanitizeNonNegative(next.initialScrollY);
+    const nextScrollResetToken = sanitizeCount(next.scrollResetToken);
 
     loadMoreInFlight = false;
 
     batch(() => {
       if (untrack(activeBoardSig) !== nextActiveBoard) activeBoardSig(nextActiveBoard);
-      if (!sameTabs(untrack(boardsSig), nextBoards)) {
+      if (!sameArrayBy(untrack(boardsSig), nextBoards, sameTab)) {
         boardsSig(nextBoards.length === 0 ? EMPTY_TABS : nextBoards.slice());
       }
-      if (untrack(playLabelSig) !== nextPlayLabel) playLabelSig(nextPlayLabel);
-      if (untrack(canPlayChartSig) !== nextCanPlayChart) canPlayChartSig(nextCanPlayChart);
+      if (untrack(chartLabelSig) !== nextChartLabel) chartLabelSig(nextChartLabel);
       if (untrack(isWeeklySig) !== nextIsWeekly) isWeeklySig(nextIsWeekly);
       if (untrack(weeklyLoadingSig) !== nextWeeklyLoading) weeklyLoadingSig(nextWeeklyLoading);
-      if (untrack(weeklySelectedLabelSig) !== nextWeeklySelectedLabel) {
-        weeklySelectedLabelSig(nextWeeklySelectedLabel);
-      }
-      if (untrack(weeklySummaryMetaSig) !== nextWeeklySummaryMeta) {
-        weeklySummaryMetaSig(nextWeeklySummaryMeta);
-      }
-      if (!sameWeeklyOptions(untrack(weeklyIssuesSig), nextWeeklyIssues)) {
+      if (!sameArrayBy(untrack(weeklyIssuesSig), nextWeeklyIssues, sameWeeklyOption)) {
         weeklyIssuesSig(
           nextWeeklyIssues.length === 0 ? EMPTY_WEEKLY_ISSUES : nextWeeklyIssues.slice(),
         );
       }
-      if (untrack(summaryTextSig) !== nextSummaryText) summaryTextSig(nextSummaryText);
-      if (!sameCards(untrack(cardsSig), nextCards)) {
+      if (!sameArrayBy(untrack(cardsSig), nextCards, sameCard)) {
         cardsSig(nextCards.length === 0 ? EMPTY_CARDS : nextCards.slice());
       }
       if (untrack(loadingSig) !== nextLoading) loadingSig(nextLoading);
       if (untrack(emptySig) !== nextEmpty) emptySig(nextEmpty);
       if (untrack(hasMoreSig) !== nextHasMore) hasMoreSig(nextHasMore);
       if (untrack(emptyMessageSig) !== nextEmptyMessage) emptyMessageSig(nextEmptyMessage);
-      if (!sameIssues(untrack(issuesSig), nextIssues)) {
+      if (!sameArrayBy(untrack(issuesSig), nextIssues, sameIssue)) {
         issuesSig(nextIssues.length === 0 ? EMPTY_ISSUES : nextIssues.slice());
       }
       if (!sameLoadFailure(untrack(loadFailureSig), normalizedFailure)) {
@@ -1127,6 +1234,10 @@ export function createRankingStore(
         scrollResetTokenSig(nextScrollResetToken);
       }
     });
+  }
+
+  function reset(): void {
+    sync(DEFAULT_RANKING_PROJECTION, null);
   }
 
   function findCard(index: number): FeedCardProjection | undefined {
@@ -1144,7 +1255,7 @@ export function createRankingStore(
   }
 
   function playChart(): void {
-    if (untrack(playLabelSig) === null || !untrack(canPlayChartSig)) {
+    if (untrack(playLabel) === null || !untrack(canPlayChart)) {
       return;
     }
     const intent: FeedActionIntent = { kind: 'feedAction', op: 'playChart' };
@@ -1152,15 +1263,31 @@ export function createRankingStore(
   }
 
   function openWeeklyMenu(anchor?: AnchorBoxTuple): void {
-    if (!untrack(isWeeklySig) || untrack(weeklyIssuesSig).length === 0) {
+    if (overlay === undefined || !untrack(isWeeklySig)) {
       return;
     }
-    const intent: FeedActionIntent = {
-      kind: 'feedAction',
-      op: 'openWeeklyMenu',
-      ...(anchor !== undefined ? { anchor: sanitizeAnchorTuple(anchor) } : {}),
-    };
-    emitIntent(intent);
+    const issues = untrack(weeklyIssuesSig);
+    if (issues.length === 0) {
+      return;
+    }
+    const activeIndex = issues.findIndex((item) => item.active);
+    const menuItems: MenuItemSpec[] = issues.map((issue) => ({
+      key: issue.number,
+      label: formatWeeklyIssueLabel(issue),
+      selected: issue.active,
+    }));
+    overlay.openMenu({
+      kind: 'select',
+      items: menuItems,
+      anchor: anchor !== undefined ? sanitizeAnchorTuple(anchor) : DEFAULT_MENU_ANCHOR,
+      initialFocusIndex: activeIndex >= 0 ? activeIndex : 0,
+      onSelect: (index) => {
+        const picked = issues[index];
+        if (picked !== undefined) {
+          selectWeeklyIssue(picked.number, picked.name);
+        }
+      },
+    });
   }
 
   function selectWeeklyIssue(weeklyNumber: number, weeklyName: string): void {
@@ -1240,6 +1367,8 @@ export function createRankingStore(
     kind: 'ranking',
     activeBoard,
     boards,
+    chartLabel,
+    queueVisible,
     playLabel,
     canPlayChart,
     isWeekly,
@@ -1264,6 +1393,7 @@ export function createRankingStore(
     hasEditorialNotes,
     contentTransitionKey,
     sync,
+    reset,
     selectBoard,
     playChart,
     openWeeklyMenu,

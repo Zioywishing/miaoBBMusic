@@ -9,6 +9,7 @@ import type {
   FeedCardProjection,
   M3LoadIssue,
   M3PageFrame,
+  SearchDirectJumpKind,
   SearchDirectJumpProjection,
   SearchFilterKey,
   SearchFilterOptionProjection,
@@ -31,6 +32,13 @@ import {
   type UiIntentEmitter,
 } from '../../native/uiIntents';
 import { DURATION } from '../../theme/motion';
+import {
+  sameArrayBy,
+  sameStringList,
+  sanitizeCount,
+  sanitizeNonNegative,
+} from '../../utils/collections';
+import { formatCount, formatDurationSeconds } from '../../utils/format';
 
 export type {
   FeedCardProjection,
@@ -38,6 +46,7 @@ export type {
   LoadFailurePhase,
   M3LoadIssue,
   M3PageFrame,
+  SearchDirectJumpKind,
   SearchDirectJumpProjection,
   SearchFilterKey,
   SearchFilterOptionProjection,
@@ -57,6 +66,10 @@ export const SEARCH_FILTER_DISCLOSURE_OFFSET_Y = -6;
 export const SEARCH_IDLE_MIN_REMAINING_HEIGHT = 344;
 export const SEARCH_IDLE_TOP_RATIO = 0.24;
 
+export const SEARCH_USER_FOLLOW_BUSY_TEXT = '处理中…';
+export const SEARCH_LINK_EDIT_LABEL = '修改关键词';
+export const SEARCH_LINK_KEYWORD_LABEL = '按关键词搜索';
+
 export interface SearchFilterDisclosureState {
   readonly open: boolean;
   readonly durationMs: number;
@@ -65,6 +78,60 @@ export interface SearchFilterDisclosureState {
   readonly fromOpacity: number;
   readonly toOpacity: number;
 }
+
+export interface SearchDirectJumpView extends SearchDirectJumpProjection {
+  readonly title: string;
+  readonly meta: string;
+  readonly badge: string;
+  readonly buttonLabel: string;
+}
+
+export interface SearchLinkFallbackView extends SearchLinkFallbackProjection {
+  readonly editLabel: string;
+  readonly keywordLabel: string;
+}
+
+export interface SearchUserItemView extends SearchUserItemProjection {
+  readonly bioText: string;
+  readonly fansLabel: string;
+  readonly videosLabel: string;
+  readonly followOffLabel: string;
+  readonly followOnLabel: string;
+  readonly followLabel: string;
+  readonly busyText: string;
+}
+
+export interface SearchPgcItemView extends SearchPgcItemProjection {
+  readonly meta: string;
+  readonly indexShowText: string;
+  readonly scoreValue: string;
+  readonly scoreLabel: string;
+  readonly badgeLabel: string;
+}
+
+export interface SearchLiveItemView extends SearchLiveItemProjection {
+  readonly statusLabel: string;
+  readonly onlineLabel: string;
+}
+
+export interface SearchStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly suggestVisible?: ((generation: number) => boolean) | undefined;
+}
+
+interface TabCopyDefaults {
+  readonly unit: string;
+  readonly busy: string;
+  readonly empty: string;
+}
+
+const TAB_COPY_DEFAULTS: Readonly<Record<SearchTabId, TabCopyDefaults>> = Object.freeze({
+  video: Object.freeze({ unit: '个结果', busy: '搜索中…', empty: '没有找到相关视频' }),
+  bangumi: Object.freeze({ unit: '部番剧', busy: '搜索番剧中…', empty: '没有找到相关番剧' }),
+  ft: Object.freeze({ unit: '部影视', busy: '搜索影视中…', empty: '没有找到相关影视' }),
+  live: Object.freeze({ unit: '个直播间', busy: '搜索直播间中…', empty: '没有找到相关直播间' }),
+  user: Object.freeze({ unit: '位 UP 主', busy: '搜索 UP 主中…', empty: '没有找到相关 UP 主' }),
+});
 
 export const DEFAULT_SEARCH_TABS: readonly SearchTabProjection[] = Object.freeze([
   Object.freeze({ id: 'video', label: '视频', active: true }),
@@ -95,13 +162,17 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
   composing: false,
   activeTab: 'video',
   tabs: DEFAULT_SEARCH_TABS,
-  filtersOpen: false,
+  routeFilterOpen: false,
   hasActiveFilters: false,
   filterRows: EMPTY_FILTER_ROWS,
-  resetLabel: '重置筛选',
-  resetEmptyLabel: '重置筛选条件',
-  statusText: '',
-  emptyText: '没有找到相关视频',
+  resetLabel: '',
+  resetEmptyLabel: '',
+  total: 0,
+  unit: '',
+  busyText: '',
+  emptyText: '',
+  followOffLabel: '',
+  followOnLabel: '',
   loading: false,
   pending: false,
   hasMore: false,
@@ -111,7 +182,6 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
   hot: EMPTY_HOT,
   suggestions: EMPTY_STRINGS,
   activeSuggestion: null,
-  showSuggestions: false,
   directJump: null,
   linkFallback: null,
   issues: EMPTY_ISSUES,
@@ -135,6 +205,7 @@ export interface SearchStore {
   readonly composing: Accessor<boolean>;
   readonly activeTab: Accessor<SearchTabId>;
   readonly tabs: Accessor<readonly SearchTabProjection[]>;
+  readonly routeFilterOpen: Accessor<boolean>;
   readonly filtersOpen: Accessor<boolean>;
   readonly filterDisclosure: Accessor<SearchFilterDisclosureState>;
   readonly hasFilters: Accessor<boolean>;
@@ -142,8 +213,13 @@ export interface SearchStore {
   readonly filterRows: Accessor<readonly SearchFilterRowProjection[]>;
   readonly resetLabel: Accessor<string>;
   readonly resetEmptyLabel: Accessor<string>;
+  readonly total: Accessor<number>;
+  readonly unit: Accessor<string>;
+  readonly busyText: Accessor<string>;
   readonly statusText: Accessor<string>;
   readonly emptyText: Accessor<string>;
+  readonly followOffLabel: Accessor<string>;
+  readonly followOnLabel: Accessor<string>;
   readonly loading: Accessor<boolean>;
   readonly pending: Accessor<boolean>;
   readonly hasMore: Accessor<boolean>;
@@ -153,18 +229,19 @@ export interface SearchStore {
   readonly hot: Accessor<readonly SearchHotItemProjection[]>;
   readonly suggestions: Accessor<readonly string[]>;
   readonly activeSuggestion: Accessor<number | null>;
+  readonly suggestionsDismissed: Accessor<boolean>;
   readonly showSuggestions: Accessor<boolean>;
   readonly showHistory: Accessor<boolean>;
   readonly showHot: Accessor<boolean>;
   readonly showSubmitButton: Accessor<boolean>;
-  readonly directJump: Accessor<SearchDirectJumpProjection | null>;
-  readonly linkFallback: Accessor<SearchLinkFallbackProjection | null>;
+  readonly directJump: Accessor<SearchDirectJumpView | null>;
+  readonly linkFallback: Accessor<SearchLinkFallbackView | null>;
   readonly issues: Accessor<readonly M3LoadIssue[]>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly videos: Accessor<readonly FeedCardProjection[]>;
-  readonly users: Accessor<readonly SearchUserItemProjection[]>;
-  readonly pgc: Accessor<readonly SearchPgcItemProjection[]>;
-  readonly live: Accessor<readonly SearchLiveItemProjection[]>;
+  readonly users: Accessor<readonly SearchUserItemView[]>;
+  readonly pgc: Accessor<readonly SearchPgcItemView[]>;
+  readonly live: Accessor<readonly SearchLiveItemView[]>;
   readonly imeHeight: Accessor<number>;
   readonly coarse: Accessor<boolean>;
   readonly initialScrollY: Accessor<number>;
@@ -175,12 +252,17 @@ export interface SearchStore {
   readonly showEndFooter: Accessor<boolean>;
   readonly optimisticFollowCount: Accessor<number>;
 
-  sync(input: SearchProjection | null | undefined, loadFailure?: LoadFailure | null): void;
-  editDraft(text: string): void;
+  sync(
+    input: SearchProjection | null | undefined,
+    loadFailure?: LoadFailure | null,
+    generation?: number | string | null,
+  ): void;
+  reset(): void;
+  setDraft(text: string): void;
   focus(): void;
   blur(): void;
   cancel(): void;
-  submit(): void;
+  submit(overrideQuery?: string): void;
   clearInput(): void;
   selectTab(tab: SearchTabId): void;
   toggleFilters(open?: boolean): void;
@@ -190,7 +272,7 @@ export interface SearchStore {
   removeHistory(keyword: string): void;
   clearHistory(): void;
   dismissSuggestions(): void;
-  openDirectJump(): void;
+  openDirectJump(overrideQuery?: string): void;
   editLinkQuery(): void;
   searchAsKeyword(): void;
   openResult(index: number): void;
@@ -203,15 +285,12 @@ export interface SearchStore {
 
 /**
  * Computes the idle vertical offset above the centered search bar.
- * Matches `src/search_ui.rs::idle_padding`:
+ * Matches `src/m3_projection.rs::idle_padding`:
  * `clamp(viewportHeight * 0.24 - topInset, 0, max(0, viewportHeight - topInset - 344))`.
- *
- * When a soft keyboard is shown (`imeHeight > 0`), the host shrinks `viewportHeight` by the IME
- * inset so this formula smoothly raises the search bar clear of the keyboard.
  */
 export function computeSearchIdlePadding(viewportHeight: number, topInset: number): number {
-  const height = Number.isFinite(viewportHeight) ? Math.max(0, viewportHeight) : 0;
-  const top = Number.isFinite(topInset) ? Math.max(0, topInset) : 0;
+  const height = sanitizeNonNegative(viewportHeight);
+  const top = sanitizeNonNegative(topInset);
   const maxPadding = Math.max(0, height - top - SEARCH_IDLE_MIN_REMAINING_HEIGHT);
   const desired = height * SEARCH_IDLE_TOP_RATIO - top;
   if (desired <= 0) return 0;
@@ -234,11 +313,131 @@ export function normalizeSearchTab(raw: unknown): SearchTabId {
   }
 }
 
-function sanitizeNonNegative(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return 0;
+function formatPgcYear(pubtime: number): string {
+  if (!Number.isFinite(pubtime) || pubtime <= 0) return '';
+  const ms = pubtime < 1_000_000_000_000 ? pubtime * 1000 : pubtime;
+  const year = new Date(ms).getUTCFullYear();
+  if (!Number.isFinite(year) || year <= 0 || year > 2100) return '';
+  return String(year);
+}
+
+/** Formats structured direct-jump metadata into Chinese display copy matching `m3_projection.rs`. */
+export function formatSearchDirectJump(jump: SearchDirectJumpProjection): SearchDirectJumpView {
+  const hostPath = `${jump.displayHost}${jump.displayPath}`;
+  const defaultBadge = jump.direct ? 'Enter 直达' : '点击直达';
+
+  if (jump.kind === 'short') {
+    if (jump.busy) {
+      return {
+        ...jump,
+        title: '正在解析 B 站短链…',
+        meta: hostPath,
+        badge: '解析中',
+        buttonLabel: '解析中',
+      };
+    }
+    return {
+      ...jump,
+      title: hostPath.length > 0 ? `解析并打开 B 站短链 ${hostPath}` : '解析并打开 B 站短链',
+      meta: hostPath,
+      badge: defaultBadge,
+      buttonLabel: jump.error !== null && jump.error.trim().length > 0 ? '重试' : '打开短链',
+    };
   }
-  return value;
+
+  if (jump.kind === 'live') {
+    const id = jump.targetId.trim();
+    return {
+      ...jump,
+      title: id.length > 0 ? `进入直播间 ${id}` : '进入直播间',
+      meta: id,
+      badge: defaultBadge,
+      buttonLabel: '进入直播间',
+    };
+  }
+
+  const verb = jump.kind === 'pgc' ? '打开剧集' : '打开视频';
+  const id = jump.targetId.trim();
+  const details: string[] = [];
+  if (jump.part !== null && Number.isFinite(jump.part) && jump.part > 1) {
+    details.push(`P${Math.floor(jump.part)}`);
+  }
+  if (jump.startSecs !== null && Number.isFinite(jump.startSecs) && jump.startSecs > 0) {
+    const clock = formatDurationSeconds(jump.startSecs);
+    if (clock.length > 0) {
+      details.push(`跳至 ${clock}`);
+    }
+  }
+  const meta = details.join(' · ');
+  const baseTitle = id.length > 0 ? `${verb} ${id}` : verb;
+  return {
+    ...jump,
+    title: meta.length > 0 ? `${baseTitle}（${meta}）` : baseTitle,
+    meta,
+    badge: defaultBadge,
+    buttonLabel: verb,
+  };
+}
+
+/** Formats a raw `SearchUserItemProjection` into display labels using `formatCount`. */
+export function formatSearchUser(
+  user: SearchUserItemProjection,
+  followOffLabel = '关注',
+  followOnLabel = '已关注',
+): SearchUserItemView {
+  const off = followOffLabel.trim() || '关注';
+  const on = followOnLabel.trim() || '已关注';
+  const bio = user.bio.trim();
+  return {
+    ...user,
+    bioText: bio.length > 0 ? bio : '暂无简介',
+    fansLabel: `${formatCount(sanitizeCount(user.fans))} 粉丝`,
+    videosLabel: `${formatCount(sanitizeCount(user.videos))} 视频`,
+    followOffLabel: off,
+    followOnLabel: on,
+    followLabel: user.following ? on : off,
+    busyText: SEARCH_USER_FOLLOW_BUSY_TEXT,
+  };
+}
+
+/** Formats a raw `SearchPgcItemProjection` into metadata, episode count, and score labels. */
+export function formatSearchPgc(item: SearchPgcItemProjection): SearchPgcItemView {
+  const year = formatPgcYear(item.pubtime);
+  const styles = item.styles
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .slice(0, 2)
+    .join('/');
+  const meta = [item.seasonTypeName.trim(), year, item.areas.trim(), styles]
+    .filter((part) => part.length > 0)
+    .join(' · ');
+
+  const rawIndexShow = item.indexShow.trim();
+  const safeEps = sanitizeCount(item.epCount);
+  const indexShowText =
+    rawIndexShow.length > 0 ? rawIndexShow : safeEps > 0 ? `共 ${formatCount(safeEps)} 集` : '';
+
+  const rawScore = item.score.trim();
+  const scoreValue = rawScore.endsWith('分') ? rawScore.slice(0, -1).trim() : rawScore;
+  const scoreLabel = scoreValue.length > 0 ? `${scoreValue}分` : '';
+
+  return {
+    ...item,
+    meta,
+    indexShowText,
+    scoreValue,
+    scoreLabel,
+    badgeLabel: item.badge.trim(),
+  };
+}
+
+/** Formats a raw `SearchLiveItemProjection` into live status and online popularity labels. */
+export function formatSearchLive(item: SearchLiveItemProjection): SearchLiveItemView {
+  return {
+    ...item,
+    statusLabel: item.isLive ? '直播中' : '未开播',
+    onlineLabel: item.isLive ? `${formatCount(sanitizeCount(item.online))}人气` : '',
+  };
 }
 
 function normalizeTabs(
@@ -261,32 +460,8 @@ function normalizeTabs(
   });
 }
 
-function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function sameTabs(a: readonly SearchTabProjection[], b: readonly SearchTabProjection[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.id !== right.id ||
-      left.label !== right.label ||
-      left.active !== right.active
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameTab(a: SearchTabProjection, b: SearchTabProjection): boolean {
+  return a.id === b.id && a.label === b.label && a.active === b.active;
 }
 
 function sameFilterOption(
@@ -298,56 +473,17 @@ function sameFilterOption(
   );
 }
 
-function sameFilterRows(
-  a: readonly SearchFilterRowProjection[],
-  b: readonly SearchFilterRowProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.rail !== right.rail ||
-      left.key !== right.key ||
-      left.label !== right.label ||
-      left.options.length !== right.options.length
-    ) {
-      return false;
-    }
-    for (let j = 0; j < left.options.length; j++) {
-      const lo = left.options[j];
-      const ro = right.options[j];
-      if (lo === undefined || ro === undefined || !sameFilterOption(lo, ro)) {
-        return false;
-      }
-    }
-  }
-  return true;
+function sameFilterRow(a: SearchFilterRowProjection, b: SearchFilterRowProjection): boolean {
+  return (
+    a.rail === b.rail &&
+    a.key === b.key &&
+    a.label === b.label &&
+    sameArrayBy(a.options, b.options, sameFilterOption)
+  );
 }
 
-function sameHotList(
-  a: readonly SearchHotItemProjection[],
-  b: readonly SearchHotItemProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.rank !== right.rank ||
-      left.keyword !== right.keyword ||
-      left.showName !== right.showName
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameHotItem(a: SearchHotItemProjection, b: SearchHotItemProjection): boolean {
+  return a.rank === b.rank && a.keyword === b.keyword && a.showName === b.showName;
 }
 
 function sameDirectJump(
@@ -358,8 +494,11 @@ function sameDirectJump(
   if (a === null || b === null) return false;
   return (
     a.kind === b.kind &&
-    a.label === b.label &&
-    a.hint === b.hint &&
+    a.targetId === b.targetId &&
+    a.displayHost === b.displayHost &&
+    a.displayPath === b.displayPath &&
+    a.part === b.part &&
+    a.startSecs === b.startSecs &&
     a.busy === b.busy &&
     a.error === b.error &&
     a.direct === b.direct
@@ -375,154 +514,86 @@ function sameLinkFallback(
   return (
     a.query === b.query &&
     a.resolvedTitle === b.resolvedTitle &&
-    a.canOpenTarget === b.canOpenTarget &&
-    a.editLabel === b.editLabel &&
-    a.keywordLabel === b.keywordLabel
+    a.canOpenTarget === b.canOpenTarget
   );
 }
 
-function sameIssues(a: readonly M3LoadIssue[], b: readonly M3LoadIssue[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.label !== right.label ||
-      left.detail !== right.detail
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameIssue(a: M3LoadIssue, b: M3LoadIssue): boolean {
+  return a.label === b.label && a.detail === b.detail;
 }
 
-function sameVideos(a: readonly FeedCardProjection[], b: readonly FeedCardProjection[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.index !== right.index ||
-      left.mediaKey !== right.mediaKey ||
-      left.coverAsset !== right.coverAsset ||
-      left.title !== right.title ||
-      left.author !== right.author ||
-      left.authorId !== right.authorId ||
-      left.playCount !== right.playCount ||
-      left.durationText !== right.durationText ||
-      left.durationMs !== right.durationMs ||
-      left.publishTs !== right.publishTs ||
-      left.progress !== right.progress ||
-      left.editorialNote !== right.editorialNote ||
-      left.rank !== right.rank ||
-      left.canOpenMenu !== right.canOpenMenu
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameVideo(a: FeedCardProjection, b: FeedCardProjection): boolean {
+  return (
+    a.index === b.index &&
+    a.mediaKey === b.mediaKey &&
+    a.coverAsset === b.coverAsset &&
+    a.title === b.title &&
+    a.author === b.author &&
+    a.authorId === b.authorId &&
+    a.playCount === b.playCount &&
+    a.durationMs === b.durationMs &&
+    a.publishTs === b.publishTs &&
+    a.progress === b.progress &&
+    a.editorialNote === b.editorialNote &&
+    a.rank === b.rank &&
+    a.canOpenMenu === b.canOpenMenu
+  );
 }
 
-function sameUsers(
-  a: readonly SearchUserItemProjection[],
-  b: readonly SearchUserItemProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.index !== right.index ||
-      left.mid !== right.mid ||
-      left.name !== right.name ||
-      left.avatarAsset !== right.avatarAsset ||
-      left.bio !== right.bio ||
-      left.fansText !== right.fansText ||
-      left.videosText !== right.videosText ||
-      left.isLive !== right.isLive ||
-      left.following !== right.following ||
-      left.followPending !== right.followPending ||
-      left.followLabel !== right.followLabel
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameUser(a: SearchUserItemProjection, b: SearchUserItemProjection): boolean {
+  return (
+    a.index === b.index &&
+    a.mid === b.mid &&
+    a.name === b.name &&
+    a.avatarAsset === b.avatarAsset &&
+    a.bio === b.bio &&
+    a.fans === b.fans &&
+    a.videos === b.videos &&
+    a.isLive === b.isLive &&
+    a.following === b.following &&
+    a.followPending === b.followPending
+  );
 }
 
-function samePgc(
-  a: readonly SearchPgcItemProjection[],
-  b: readonly SearchPgcItemProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.index !== right.index ||
-      left.seasonId !== right.seasonId ||
-      left.mediaKey !== right.mediaKey ||
-      left.title !== right.title ||
-      left.coverAsset !== right.coverAsset ||
-      left.score !== right.score ||
-      left.meta !== right.meta ||
-      left.indexShow !== right.indexShow ||
-      left.badge !== right.badge ||
-      left.desc !== right.desc
-    ) {
-      return false;
-    }
-  }
-  return true;
+function samePgcItem(a: SearchPgcItemProjection, b: SearchPgcItemProjection): boolean {
+  return (
+    a.index === b.index &&
+    a.seasonId === b.seasonId &&
+    a.mediaKey === b.mediaKey &&
+    a.title === b.title &&
+    a.coverAsset === b.coverAsset &&
+    a.score === b.score &&
+    a.seasonTypeName === b.seasonTypeName &&
+    a.pubtime === b.pubtime &&
+    a.areas === b.areas &&
+    sameStringList(a.styles, b.styles) &&
+    a.indexShow === b.indexShow &&
+    a.epCount === b.epCount &&
+    a.badge === b.badge &&
+    a.desc === b.desc
+  );
 }
 
-function sameLive(
-  a: readonly SearchLiveItemProjection[],
-  b: readonly SearchLiveItemProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.index !== right.index ||
-      left.roomId !== right.roomId ||
-      left.uid !== right.uid ||
-      left.title !== right.title ||
-      left.coverAsset !== right.coverAsset ||
-      left.avatarAsset !== right.avatarAsset ||
-      left.uname !== right.uname ||
-      left.isLive !== right.isLive ||
-      left.onlineText !== right.onlineText ||
-      left.cateName !== right.cateName
-    ) {
-      return false;
-    }
-  }
-  return true;
+function sameLiveItem(a: SearchLiveItemProjection, b: SearchLiveItemProjection): boolean {
+  return (
+    a.index === b.index &&
+    a.roomId === b.roomId &&
+    a.uid === b.uid &&
+    a.title === b.title &&
+    a.coverAsset === b.coverAsset &&
+    a.avatarAsset === b.avatarAsset &&
+    a.uname === b.uname &&
+    a.isLive === b.isLive &&
+    a.online === b.online &&
+    a.cateName === b.cateName
+  );
 }
 
 function reconcileOptimisticFollow(
   overrides: ReadonlyMap<string, boolean>,
   incomingUsers: readonly SearchUserItemProjection[],
 ): ReadonlyMap<string, boolean> {
-  if (overrides.size === 0) return EMPTY_OPTIMISTIC_FOLLOW;
-  if (incomingUsers.length === 0) return EMPTY_OPTIMISTIC_FOLLOW;
+  if (overrides.size === 0 || incomingUsers.length === 0) return EMPTY_OPTIMISTIC_FOLLOW;
 
   const byMid = new Map<string, SearchUserItemProjection>();
   for (let i = 0; i < incomingUsers.length; i++) {
@@ -543,52 +614,105 @@ function reconcileOptimisticFollow(
   return kept ?? EMPTY_OPTIMISTIC_FOLLOW;
 }
 
-function applyOptimisticFollow(
-  raw: readonly SearchUserItemProjection[],
-  overrides: ReadonlyMap<string, boolean>,
-): readonly SearchUserItemProjection[] {
-  if (overrides.size === 0 || raw.length === 0) return raw;
-  let changed = false;
-  const next = raw.map((user) => {
-    const override = overrides.get(user.mid);
-    if (override === undefined || override === user.following) {
-      return user;
-    }
-    changed = true;
+function parseGeneration(generation: number | string | null | undefined): number | null {
+  if (typeof generation === 'number') {
+    return Number.isFinite(generation) && generation >= 0 ? Math.floor(generation) : null;
+  }
+  if (typeof generation === 'string' && generation.trim().length > 0) {
+    const parsed = Number(generation.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
+  }
+  return null;
+}
+
+function isSearchProjectionCandidate(value: unknown): value is SearchProjection {
+  if (value === null || typeof value !== 'object') return false;
+  return 'activeTab' in value || 'idle' in value || 'query' in value || 'filterRows' in value;
+}
+
+interface ResolvedCreateArgs {
+  readonly emitIntent: UiIntentEmitter;
+  readonly suggestVisible?: ((generation: number) => boolean) | undefined;
+  readonly initial?: SearchProjection | null | undefined;
+  readonly initialLoadFailure?: LoadFailure | null | undefined;
+}
+
+function resolveCreateArgs(
+  first?: SearchStoreDeps | UiIntentEmitter | SearchProjection | null,
+  second?: SearchProjection | UiIntentEmitter | null,
+  third?: LoadFailure | null,
+): ResolvedCreateArgs {
+  if (typeof first === 'function') {
     return {
-      ...user,
-      following: override,
-      followLabel: override ? '已关注' : '关注',
+      emitIntent: first,
+      initial: second as SearchProjection | null | undefined,
+      initialLoadFailure: third,
     };
-  });
-  return changed ? next : raw;
+  }
+  if (first !== null && first !== undefined && typeof first === 'object') {
+    if (!isSearchProjectionCandidate(first)) {
+      const deps = first as SearchStoreDeps;
+      return {
+        emitIntent: deps.emitIntent ?? emitUiIntent,
+        suggestVisible: deps.suggestVisible,
+        initial: second as SearchProjection | null | undefined,
+        initialLoadFailure: third,
+      };
+    }
+    return {
+      emitIntent: typeof second === 'function' ? second : emitUiIntent,
+      initial: first,
+      initialLoadFailure: third,
+    };
+  }
+  return {
+    emitIntent: typeof second === 'function' ? second : emitUiIntent,
+    initial: first ?? undefined,
+    initialLoadFailure: third,
+  };
 }
 
 export function createSearchStore(
+  deps?: SearchStoreDeps | UiIntentEmitter,
   initial?: SearchProjection | null,
-  emitIntent: UiIntentEmitter = emitUiIntent,
   initialLoadFailure?: LoadFailure | null,
+): SearchStore;
+export function createSearchStore(
+  initial?: SearchProjection | null,
+  emitIntent?: UiIntentEmitter,
+  initialLoadFailure?: LoadFailure | null,
+): SearchStore;
+export function createSearchStore(
+  first?: SearchStoreDeps | UiIntentEmitter | SearchProjection | null,
+  second?: SearchProjection | UiIntentEmitter | null,
+  third?: LoadFailure | null,
 ): SearchStore {
+  const resolved = resolveCreateArgs(first, second, third);
+  const emitIntent = resolved.emitIntent;
+  const suggestVisibleFn = resolved.suggestVisible;
+
   const rawIdle = signal<boolean>(DEFAULT_SEARCH_PROJECTION.idle);
   const rawLinkPage = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkPage);
   const rawFallback = signal<boolean>(DEFAULT_SEARCH_PROJECTION.fallback);
   const rawDiscovery = signal<boolean>(DEFAULT_SEARCH_PROJECTION.discovery);
   const rawQuery = signal<string>(DEFAULT_SEARCH_PROJECTION.query);
-  const rawDraft = signal<string>(DEFAULT_SEARCH_PROJECTION.draft);
-  const draftOverride = signal<string | null>(null);
-  const rawEditing = signal<boolean>(DEFAULT_SEARCH_PROJECTION.editing);
-  const editingOverride = signal<boolean | null>(null);
+  const draftSig = signal<string>(DEFAULT_SEARCH_PROJECTION.draft);
+  const editingSig = signal<boolean>(DEFAULT_SEARCH_PROJECTION.editing);
   const rawComposing = signal<boolean>(DEFAULT_SEARCH_PROJECTION.composing);
   const rawActiveTab = signal<SearchTabId>(DEFAULT_SEARCH_PROJECTION.activeTab);
   const rawTabs = signal<readonly SearchTabProjection[]>(DEFAULT_SEARCH_TABS);
-  const rawFiltersOpen = signal<boolean>(DEFAULT_SEARCH_PROJECTION.filtersOpen);
-  const filtersOpenOverride = signal<boolean | null>(null);
+  const rawRouteFilterOpen = signal<boolean>(DEFAULT_SEARCH_PROJECTION.routeFilterOpen);
+  const userFiltersOpen = signal<boolean | null>(null);
   const rawHasActiveFilters = signal<boolean>(DEFAULT_SEARCH_PROJECTION.hasActiveFilters);
   const rawFilterRows = signal<readonly SearchFilterRowProjection[]>(EMPTY_FILTER_ROWS);
   const rawResetLabel = signal<string>(DEFAULT_SEARCH_PROJECTION.resetLabel);
   const rawResetEmptyLabel = signal<string>(DEFAULT_SEARCH_PROJECTION.resetEmptyLabel);
-  const rawStatusText = signal<string>(DEFAULT_SEARCH_PROJECTION.statusText);
+  const rawTotal = signal<number>(DEFAULT_SEARCH_PROJECTION.total);
+  const rawUnit = signal<string>(DEFAULT_SEARCH_PROJECTION.unit);
+  const rawBusyText = signal<string>(DEFAULT_SEARCH_PROJECTION.busyText);
   const rawEmptyText = signal<string>(DEFAULT_SEARCH_PROJECTION.emptyText);
+  const rawFollowOffLabel = signal<string>(DEFAULT_SEARCH_PROJECTION.followOffLabel);
+  const rawFollowOnLabel = signal<string>(DEFAULT_SEARCH_PROJECTION.followOnLabel);
   const rawLoading = signal<boolean>(DEFAULT_SEARCH_PROJECTION.loading);
   const rawPending = signal<boolean>(DEFAULT_SEARCH_PROJECTION.pending);
   const rawHasMore = signal<boolean>(DEFAULT_SEARCH_PROJECTION.hasMore);
@@ -598,8 +722,7 @@ export function createSearchStore(
   const rawHot = signal<readonly SearchHotItemProjection[]>(EMPTY_HOT);
   const rawSuggestions = signal<readonly string[]>(EMPTY_STRINGS);
   const rawActiveSuggestion = signal<number | null>(null);
-  const rawShowSuggestions = signal<boolean>(DEFAULT_SEARCH_PROJECTION.showSuggestions);
-  const suggestionsDismissed = signal<boolean>(false);
+  const suggestionsDismissedSig = signal<boolean>(false);
   const rawDirectJump = signal<SearchDirectJumpProjection | null>(null);
   const rawLinkFallback = signal<SearchLinkFallbackProjection | null>(null);
   const rawIssues = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
@@ -611,8 +734,16 @@ export function createSearchStore(
   const rawImeHeight = signal<number>(0);
   const rawCoarse = signal<boolean>(false);
   const rawInitialScrollY = signal<number>(0);
+  const rawGeneration = signal<number>(0);
   const optimisticFollow = signal<ReadonlyMap<string, boolean>>(EMPTY_OPTIMISTIC_FOLLOW);
 
+  let hasSynced = false;
+  let lastSyncedQuery = '';
+  let lastSyncedIdle = true;
+  let lastSyncedProjectionDraft = '';
+  let lastSyncedProjectionEditing = false;
+  let localDraftDirty = false;
+  let lastSuggestSyncedQuery: string | null = null;
   let loadMoreInFlight = false;
 
   const idle = computed<boolean>(() => rawIdle());
@@ -620,17 +751,25 @@ export function createSearchStore(
   const fallback = computed<boolean>(() => rawFallback());
   const discovery = computed<boolean>(() => rawDiscovery());
   const query = computed<string>(() => rawQuery());
-  const draft = computed<string>(() => draftOverride() ?? rawDraft());
-  const editing = computed<boolean>(() => editingOverride() ?? rawEditing());
+  const draft = computed<string>(() => draftSig());
+  const editing = computed<boolean>(() => editingSig());
   const composing = computed<boolean>(() => rawComposing());
   const activeTab = computed<SearchTabId>(() => rawActiveTab());
   const tabs = computed<readonly SearchTabProjection[]>(() => rawTabs());
+  const routeFilterOpen = computed<boolean>(() => rawRouteFilterOpen());
   const filterRows = computed<readonly SearchFilterRowProjection[]>(() => rawFilterRows());
   const hasFilters = computed<boolean>(() => filterRows().length > 0);
+  const hasActiveFilters = computed<boolean>(() => rawHasActiveFilters());
+
+  // Pure TS disclosure state: expands automatically when route activated non-default filters
+  // or `routeFilterOpen === true` unless user manually collapsed; resets on tab/query/reset.
   const filtersOpen = computed<boolean>(() => {
     if (!hasFilters()) return false;
-    return filtersOpenOverride() ?? rawFiltersOpen();
+    const manual = userFiltersOpen();
+    if (manual !== null) return manual;
+    return rawRouteFilterOpen() || rawHasActiveFilters();
   });
+
   const filterDisclosure = computed<SearchFilterDisclosureState>(() => {
     const open = filtersOpen();
     return {
@@ -642,11 +781,35 @@ export function createSearchStore(
       toOpacity: open ? 1 : 0,
     };
   });
-  const hasActiveFilters = computed<boolean>(() => rawHasActiveFilters());
-  const resetLabel = computed<string>(() => rawResetLabel() || '重置筛选');
-  const resetEmptyLabel = computed<string>(() => rawResetEmptyLabel() || '重置筛选条件');
-  const statusText = computed<string>(() => rawStatusText());
-  const emptyText = computed<string>(() => rawEmptyText());
+
+  const resetLabel = computed<string>(() => rawResetLabel().trim() || '重置筛选');
+  const resetEmptyLabel = computed<string>(() => rawResetEmptyLabel().trim() || '重置筛选条件');
+  const total = computed<number>(() => rawTotal());
+  const unit = computed<string>(() => rawUnit().trim() || TAB_COPY_DEFAULTS[activeTab()].unit);
+  const busyText = computed<string>(
+    () => rawBusyText().trim() || TAB_COPY_DEFAULTS[activeTab()].busy,
+  );
+  const statusText = computed<string>(() => {
+    if (rawLoading()) {
+      return busyText();
+    }
+    const count = rawTotal();
+    if (count > 0) {
+      return `${count} ${unit()}`;
+    }
+    return '';
+  });
+  const emptyText = computed<string>(() => {
+    const explicit = rawEmptyText().trim();
+    if (explicit.length > 0) return explicit;
+    const tab = activeTab();
+    if (tab === 'user' && hasActiveFilters()) {
+      return '当前筛选条件下没有找到相关 UP 主';
+    }
+    return TAB_COPY_DEFAULTS[tab].empty;
+  });
+  const followOffLabel = computed<string>(() => rawFollowOffLabel().trim() || '关注');
+  const followOnLabel = computed<string>(() => rawFollowOnLabel().trim() || '已关注');
   const loading = computed<boolean>(() => rawLoading());
   const pending = computed<boolean>(() => rawPending());
   const hasMore = computed<boolean>(() => rawHasMore());
@@ -656,27 +819,57 @@ export function createSearchStore(
   const hot = computed<readonly SearchHotItemProjection[]>(() => rawHot());
   const suggestions = computed<readonly string[]>(() => rawSuggestions());
   const activeSuggestion = computed<number | null>(() => rawActiveSuggestion());
-  const directJump = computed<SearchDirectJumpProjection | null>(() => rawDirectJump());
-  const linkFallback = computed<SearchLinkFallbackProjection | null>(() => rawLinkFallback());
+  const suggestionsDismissed = computed<boolean>(() => suggestionsDismissedSig());
+
+  const directJump = computed<SearchDirectJumpView | null>(() => {
+    const raw = rawDirectJump();
+    return raw !== null ? formatSearchDirectJump(raw) : null;
+  });
+  const linkFallback = computed<SearchLinkFallbackView | null>(() => {
+    const raw = rawLinkFallback();
+    if (raw === null) return null;
+    return {
+      ...raw,
+      editLabel: SEARCH_LINK_EDIT_LABEL,
+      keywordLabel: SEARCH_LINK_KEYWORD_LABEL,
+    };
+  });
+
   const issues = computed<readonly M3LoadIssue[]>(() => rawIssues());
   const loadFailure = computed<LoadFailure | null>(() => rawLoadFailure());
   const videos = computed<readonly FeedCardProjection[]>(() => rawVideos());
-  const users = computed<readonly SearchUserItemProjection[]>(() =>
-    applyOptimisticFollow(rawUsers(), optimisticFollow()),
-  );
-  const pgc = computed<readonly SearchPgcItemProjection[]>(() => rawPgc());
-  const live = computed<readonly SearchLiveItemProjection[]>(() => rawLive());
+  const users = computed<readonly SearchUserItemView[]>(() => {
+    const list = rawUsers();
+    const overrides = optimisticFollow();
+    const off = followOffLabel();
+    const on = followOnLabel();
+    return list.map((user) => {
+      const override = overrides.get(user.mid);
+      const effective =
+        override !== undefined && override !== user.following
+          ? { ...user, following: override }
+          : user;
+      return formatSearchUser(effective, off, on);
+    });
+  });
+  const pgc = computed<readonly SearchPgcItemView[]>(() => rawPgc().map(formatSearchPgc));
+  const live = computed<readonly SearchLiveItemView[]>(() => rawLive().map(formatSearchLive));
   const imeHeight = computed<number>(() => rawImeHeight());
   const coarse = computed<boolean>(() => rawCoarse());
   const initialScrollY = computed<number>(() => rawInitialScrollY());
 
-  const showSuggestions = computed<boolean>(
-    () =>
-      !suggestionsDismissed() &&
-      rawShowSuggestions() &&
-      suggestions().length > 0 &&
-      directJump() === null,
-  );
+  const showSuggestions = computed<boolean>(() => {
+    if (suggestionsDismissedSig()) return false;
+    if (rawDirectJump() !== null) return false;
+    if (!editingSig()) return false;
+    if (draftSig().trim().length === 0) return false;
+    if (rawSuggestions().length === 0) return false;
+    if (suggestVisibleFn !== undefined && !suggestVisibleFn(rawGeneration())) {
+      return false;
+    }
+    return true;
+  });
+
   const showHistory = computed<boolean>(
     () => discovery() && historyEnabled() && history().length > 0,
   );
@@ -688,12 +881,12 @@ export function createSearchStore(
       case 'video':
         return videos().length;
       case 'user':
-        return users().length;
+        return rawUsers().length;
       case 'bangumi':
       case 'ft':
-        return pgc().length;
+        return rawPgc().length;
       case 'live':
-        return live().length;
+        return rawLive().length;
     }
   });
   const hasResults = computed<boolean>(() => currentResultCount() > 0);
@@ -713,6 +906,7 @@ export function createSearchStore(
   function sync(
     input: SearchProjection | null | undefined,
     nextFailure?: LoadFailure | null,
+    generation?: number | string | null,
   ): void {
     const next = input ?? DEFAULT_SEARCH_PROJECTION;
     const normalizedFailure = normalizeLoadFailure(nextFailure);
@@ -727,45 +921,100 @@ export function createSearchStore(
         : null;
     const nextIme = sanitizeNonNegative(next.imeHeight);
     const nextScrollY = sanitizeNonNegative(next.initialScrollY);
+    const nextTotal = sanitizeCount(next.total);
+    const nextGen = parseGeneration(generation);
+
+    const prevTab = untrack(rawActiveTab);
+    const nextIdle = Boolean(next.idle);
+    const nextProjectionEditing = Boolean(next.editing);
+    const routeQueryChanged = !hasSynced || next.query !== lastSyncedQuery;
+    const tabChanged = hasSynced && nextTab !== prevTab;
+    const idleChanged = !hasSynced || nextIdle !== lastSyncedIdle;
+    const projectionEditingChanged =
+      !hasSynced || nextProjectionEditing !== lastSyncedProjectionEditing;
 
     loadMoreInFlight = false;
 
     batch(() => {
-      if (untrack(draftOverride) !== null) draftOverride(null);
-      if (untrack(editingOverride) !== null) editingOverride(null);
-      if (untrack(filtersOpenOverride) !== null) filtersOpenOverride(null);
-      if (untrack(suggestionsDismissed)) suggestionsDismissed(false);
+      if (nextGen !== null && untrack(rawGeneration) !== nextGen) {
+        rawGeneration(nextGen);
+      }
+
+      // Reset manual filter disclosure when tab or route query changes.
+      if ((tabChanged || routeQueryChanged) && untrack(userFiltersOpen) !== null) {
+        userFiltersOpen(null);
+      }
+
+      // Single-source draft authority:
+      // - Initial sync adopts projection draft (or query).
+      // - Route query change (history/hot click, submit, navigation) adopts the new route query.
+      // - During normal redraws with unchanged query, never clobber an active/dirty TS draft.
+      if (!hasSynced) {
+        const initialDraft = next.draft.length > 0 ? next.draft : next.query;
+        if (untrack(draftSig) !== initialDraft) draftSig(initialDraft);
+        localDraftDirty = false;
+      } else if (routeQueryChanged) {
+        const nextDraft = next.query;
+        if (untrack(draftSig) !== nextDraft) draftSig(nextDraft);
+        localDraftDirty = false;
+        lastSuggestSyncedQuery = null;
+        if (untrack(suggestionsDismissedSig)) suggestionsDismissedSig(false);
+      } else if (
+        !untrack(editingSig) &&
+        !localDraftDirty &&
+        next.draft !== lastSyncedProjectionDraft &&
+        untrack(draftSig) !== next.draft
+      ) {
+        draftSig(next.draft);
+      }
+
+      // Editing focus state: adopt on initial sync, navigation transition, or explicit host toggle;
+      // never fight local TS focus/blur during redundant redraws.
+      if (routeQueryChanged || idleChanged || projectionEditingChanged) {
+        if (untrack(editingSig) !== nextProjectionEditing) {
+          editingSig(nextProjectionEditing);
+        }
+        if (nextProjectionEditing && untrack(suggestionsDismissedSig)) {
+          suggestionsDismissedSig(false);
+        }
+      }
 
       const nextFollow = reconcileOptimisticFollow(untrack(optimisticFollow), next.users);
       if (nextFollow !== untrack(optimisticFollow)) {
         optimisticFollow(nextFollow);
       }
 
-      if (untrack(rawIdle) !== Boolean(next.idle)) rawIdle(Boolean(next.idle));
+      if (untrack(rawIdle) !== nextIdle) rawIdle(nextIdle);
       if (untrack(rawLinkPage) !== Boolean(next.linkPage)) rawLinkPage(Boolean(next.linkPage));
       if (untrack(rawFallback) !== Boolean(next.fallback)) rawFallback(Boolean(next.fallback));
       if (untrack(rawDiscovery) !== Boolean(next.discovery)) rawDiscovery(Boolean(next.discovery));
       if (untrack(rawQuery) !== next.query) rawQuery(next.query);
-      if (untrack(rawDraft) !== next.draft) rawDraft(next.draft);
-      if (untrack(rawEditing) !== Boolean(next.editing)) rawEditing(Boolean(next.editing));
       if (untrack(rawComposing) !== Boolean(next.composing)) rawComposing(Boolean(next.composing));
       if (untrack(rawActiveTab) !== nextTab) rawActiveTab(nextTab);
-      if (!sameTabs(untrack(rawTabs), nextTabs)) rawTabs(nextTabs);
-      if (untrack(rawFiltersOpen) !== Boolean(next.filtersOpen)) {
-        rawFiltersOpen(Boolean(next.filtersOpen));
+      if (!sameArrayBy(untrack(rawTabs), nextTabs, sameTab)) rawTabs(nextTabs);
+      if (untrack(rawRouteFilterOpen) !== Boolean(next.routeFilterOpen)) {
+        rawRouteFilterOpen(Boolean(next.routeFilterOpen));
       }
       if (untrack(rawHasActiveFilters) !== Boolean(next.hasActiveFilters)) {
         rawHasActiveFilters(Boolean(next.hasActiveFilters));
       }
-      if (!sameFilterRows(untrack(rawFilterRows), next.filterRows)) {
+      if (!sameArrayBy(untrack(rawFilterRows), next.filterRows, sameFilterRow)) {
         rawFilterRows(next.filterRows.length === 0 ? EMPTY_FILTER_ROWS : next.filterRows.slice());
       }
       if (untrack(rawResetLabel) !== next.resetLabel) rawResetLabel(next.resetLabel);
       if (untrack(rawResetEmptyLabel) !== next.resetEmptyLabel) {
         rawResetEmptyLabel(next.resetEmptyLabel);
       }
-      if (untrack(rawStatusText) !== next.statusText) rawStatusText(next.statusText);
+      if (untrack(rawTotal) !== nextTotal) rawTotal(nextTotal);
+      if (untrack(rawUnit) !== next.unit) rawUnit(next.unit);
+      if (untrack(rawBusyText) !== next.busyText) rawBusyText(next.busyText);
       if (untrack(rawEmptyText) !== next.emptyText) rawEmptyText(next.emptyText);
+      if (untrack(rawFollowOffLabel) !== next.followOffLabel) {
+        rawFollowOffLabel(next.followOffLabel);
+      }
+      if (untrack(rawFollowOnLabel) !== next.followOnLabel) {
+        rawFollowOnLabel(next.followOnLabel);
+      }
       if (untrack(rawLoading) !== Boolean(next.loading)) rawLoading(Boolean(next.loading));
       if (untrack(rawPending) !== Boolean(next.pending)) rawPending(Boolean(next.pending));
       if (untrack(rawHasMore) !== Boolean(next.hasMore)) rawHasMore(Boolean(next.hasMore));
@@ -778,7 +1027,7 @@ export function createSearchStore(
       if (!sameStringList(untrack(rawHistory), next.history)) {
         rawHistory(next.history.length === 0 ? EMPTY_STRINGS : next.history.slice());
       }
-      if (!sameHotList(untrack(rawHot), next.hot)) {
+      if (!sameArrayBy(untrack(rawHot), next.hot, sameHotItem)) {
         rawHot(next.hot.length === 0 ? EMPTY_HOT : next.hot.slice());
       }
       if (!sameStringList(untrack(rawSuggestions), next.suggestions)) {
@@ -787,94 +1036,187 @@ export function createSearchStore(
       if (untrack(rawActiveSuggestion) !== nextActiveSuggestion) {
         rawActiveSuggestion(nextActiveSuggestion);
       }
-      if (untrack(rawShowSuggestions) !== Boolean(next.showSuggestions)) {
-        rawShowSuggestions(Boolean(next.showSuggestions));
-      }
       if (!sameDirectJump(untrack(rawDirectJump), next.directJump)) {
         rawDirectJump(next.directJump);
       }
       if (!sameLinkFallback(untrack(rawLinkFallback), next.linkFallback)) {
         rawLinkFallback(next.linkFallback);
       }
-      if (!sameIssues(untrack(rawIssues), next.issues)) {
+      if (!sameArrayBy(untrack(rawIssues), next.issues, sameIssue)) {
         rawIssues(next.issues.length === 0 ? EMPTY_ISSUES : next.issues.slice());
       }
       if (!sameLoadFailure(untrack(rawLoadFailure), normalizedFailure)) {
         rawLoadFailure(normalizedFailure);
       }
-      if (!sameVideos(untrack(rawVideos), next.videos)) {
+      if (!sameArrayBy(untrack(rawVideos), next.videos, sameVideo)) {
         rawVideos(next.videos.length === 0 ? EMPTY_VIDEOS : next.videos.slice());
       }
-      if (!sameUsers(untrack(rawUsers), next.users)) {
+      if (!sameArrayBy(untrack(rawUsers), next.users, sameUser)) {
         rawUsers(next.users.length === 0 ? EMPTY_USERS : next.users.slice());
       }
-      if (!samePgc(untrack(rawPgc), next.pgc)) {
+      if (!sameArrayBy(untrack(rawPgc), next.pgc, samePgcItem)) {
         rawPgc(next.pgc.length === 0 ? EMPTY_PGC : next.pgc.slice());
       }
-      if (!sameLive(untrack(rawLive), next.live)) {
+      if (!sameArrayBy(untrack(rawLive), next.live, sameLiveItem)) {
         rawLive(next.live.length === 0 ? EMPTY_LIVE : next.live.slice());
       }
       if (untrack(rawImeHeight) !== nextIme) rawImeHeight(nextIme);
       if (untrack(rawCoarse) !== Boolean(next.coarse)) rawCoarse(Boolean(next.coarse));
       if (untrack(rawInitialScrollY) !== nextScrollY) rawInitialScrollY(nextScrollY);
     });
+
+    hasSynced = true;
+    lastSyncedQuery = next.query;
+    lastSyncedIdle = nextIdle;
+    lastSyncedProjectionDraft = next.draft;
+    lastSyncedProjectionEditing = nextProjectionEditing;
   }
 
-  function editDraft(text: string): void {
-    const bounded = clampUnicodeChars(text, UI_INTENT_LIMITS.editDraft);
-    const prevDraft = untrack(draftOverride);
-    const prevDismissed = untrack(suggestionsDismissed);
+  function reset(): void {
+    hasSynced = false;
+    lastSyncedQuery = '';
+    lastSyncedIdle = true;
+    lastSyncedProjectionDraft = '';
+    lastSyncedProjectionEditing = false;
+    localDraftDirty = false;
+    lastSuggestSyncedQuery = null;
+    loadMoreInFlight = false;
+
     batch(() => {
-      draftOverride(bounded);
+      rawIdle(DEFAULT_SEARCH_PROJECTION.idle);
+      rawLinkPage(DEFAULT_SEARCH_PROJECTION.linkPage);
+      rawFallback(DEFAULT_SEARCH_PROJECTION.fallback);
+      rawDiscovery(DEFAULT_SEARCH_PROJECTION.discovery);
+      rawQuery(DEFAULT_SEARCH_PROJECTION.query);
+      draftSig(DEFAULT_SEARCH_PROJECTION.draft);
+      editingSig(DEFAULT_SEARCH_PROJECTION.editing);
+      rawComposing(DEFAULT_SEARCH_PROJECTION.composing);
+      rawActiveTab(DEFAULT_SEARCH_PROJECTION.activeTab);
+      rawTabs(DEFAULT_SEARCH_TABS);
+      rawRouteFilterOpen(DEFAULT_SEARCH_PROJECTION.routeFilterOpen);
+      userFiltersOpen(null);
+      rawHasActiveFilters(DEFAULT_SEARCH_PROJECTION.hasActiveFilters);
+      rawFilterRows(EMPTY_FILTER_ROWS);
+      rawResetLabel(DEFAULT_SEARCH_PROJECTION.resetLabel);
+      rawResetEmptyLabel(DEFAULT_SEARCH_PROJECTION.resetEmptyLabel);
+      rawTotal(DEFAULT_SEARCH_PROJECTION.total);
+      rawUnit(DEFAULT_SEARCH_PROJECTION.unit);
+      rawBusyText(DEFAULT_SEARCH_PROJECTION.busyText);
+      rawEmptyText(DEFAULT_SEARCH_PROJECTION.emptyText);
+      rawFollowOffLabel(DEFAULT_SEARCH_PROJECTION.followOffLabel);
+      rawFollowOnLabel(DEFAULT_SEARCH_PROJECTION.followOnLabel);
+      rawLoading(DEFAULT_SEARCH_PROJECTION.loading);
+      rawPending(DEFAULT_SEARCH_PROJECTION.pending);
+      rawHasMore(DEFAULT_SEARCH_PROJECTION.hasMore);
+      rawHistoryEnabled(DEFAULT_SEARCH_PROJECTION.historyEnabled);
+      rawShowDiscovery(DEFAULT_SEARCH_PROJECTION.showDiscovery);
+      rawHistory(EMPTY_STRINGS);
+      rawHot(EMPTY_HOT);
+      rawSuggestions(EMPTY_STRINGS);
+      rawActiveSuggestion(null);
+      suggestionsDismissedSig(false);
+      rawDirectJump(null);
+      rawLinkFallback(null);
+      rawIssues(EMPTY_ISSUES);
+      rawLoadFailure(null);
+      rawVideos(EMPTY_VIDEOS);
+      rawUsers(EMPTY_USERS);
+      rawPgc(EMPTY_PGC);
+      rawLive(EMPTY_LIVE);
+      rawImeHeight(0);
+      rawCoarse(false);
+      rawInitialScrollY(0);
+      rawGeneration(0);
+      optimisticFollow(EMPTY_OPTIMISTIC_FOLLOW);
+    });
+  }
+
+  function setDraft(text: string): void {
+    const bounded = clampUnicodeChars(text, UI_INTENT_LIMITS.editDraft);
+    const prevDraft = untrack(draftSig);
+    const prevDismissed = untrack(suggestionsDismissedSig);
+    localDraftDirty = true;
+    batch(() => {
+      draftSig(bounded);
       if (prevDismissed) {
-        suggestionsDismissed(false);
+        suggestionsDismissedSig(false);
       }
     });
-    const res = emitIntent({ kind: 'searchAction', op: 'editDraft', text: bounded });
+    lastSuggestSyncedQuery = bounded;
+    const res = emitIntent({ kind: 'searchAction', op: 'syncQueryForSuggest', query: bounded });
     if (isUiIntentEmitResult(res) && !res.ok) {
       const retryText = clampUnicodeChars(bounded, res.maxChars);
       if (retryText !== bounded) {
-        draftOverride(retryText);
-        const retryRes = emitIntent({ kind: 'searchAction', op: 'editDraft', text: retryText });
+        draftSig(retryText);
+        lastSuggestSyncedQuery = retryText;
+        const retryRes = emitIntent({
+          kind: 'searchAction',
+          op: 'syncQueryForSuggest',
+          query: retryText,
+        });
         if (isUiIntentEmitResult(retryRes) && !retryRes.ok) {
-          draftOverride(prevDraft);
+          draftSig(prevDraft);
+          lastSuggestSyncedQuery = prevDraft;
         }
       } else {
-        draftOverride(prevDraft);
+        draftSig(prevDraft);
+        lastSuggestSyncedQuery = prevDraft;
       }
     }
   }
 
   function focus(): void {
-    editingOverride(true);
-    emitIntent({ kind: 'searchAction', op: 'focus' });
+    batch(() => {
+      if (!untrack(editingSig)) editingSig(true);
+      if (untrack(suggestionsDismissedSig)) suggestionsDismissedSig(false);
+    });
   }
 
   function blur(): void {
-    editingOverride(false);
-    emitIntent({ kind: 'searchAction', op: 'blur' });
+    if (untrack(editingSig)) {
+      editingSig(false);
+    }
   }
 
   function cancel(): void {
     emitIntent({ kind: 'searchAction', op: 'cancel' });
   }
 
-  function submit(): void {
-    emitIntent({ kind: 'searchAction', op: 'submit' });
+  function submit(overrideQuery?: string): void {
+    const raw = overrideQuery !== undefined ? overrideQuery : untrack(draftSig);
+    const bounded = clampUnicodeChars(raw, UI_INTENT_LIMITS.editDraft);
+    if (overrideQuery !== undefined && untrack(draftSig) !== bounded) {
+      draftSig(bounded);
+    }
+    localDraftDirty = false;
+    emitIntent({ kind: 'searchAction', op: 'submit', query: bounded });
   }
 
   function clearInput(): void {
+    const isIdle = untrack(idle);
+    const alreadySyncedEmpty = untrack(draftSig) === '' && lastSuggestSyncedQuery === '';
+    localDraftDirty = true;
     batch(() => {
-      draftOverride('');
-      suggestionsDismissed(true);
+      if (untrack(draftSig) !== '') draftSig('');
+      if (untrack(suggestionsDismissedSig)) suggestionsDismissedSig(false);
+      if (!untrack(editingSig)) editingSig(true);
     });
-    emitIntent({ kind: 'searchAction', op: 'clearInput' });
+    if (!isIdle) {
+      lastSuggestSyncedQuery = '';
+      emitIntent({ kind: 'replace', route: 'search' });
+    } else if (!alreadySyncedEmpty) {
+      lastSuggestSyncedQuery = '';
+      emitIntent({ kind: 'searchAction', op: 'syncQueryForSuggest', query: '' });
+    }
   }
 
   function selectTab(tab: SearchTabId): void {
     const normalized = normalizeSearchTab(tab);
     if (normalized === untrack(activeTab)) {
       return;
+    }
+    if (untrack(userFiltersOpen) !== null) {
+      userFiltersOpen(null);
     }
     emitIntent({ kind: 'searchAction', op: 'selectTab', tab: normalized });
   }
@@ -884,8 +1226,7 @@ export function createSearchStore(
       return;
     }
     const nextOpen = open !== undefined ? Boolean(open) : !untrack(filtersOpen);
-    filtersOpenOverride(nextOpen);
-    emitIntent({ kind: 'searchAction', op: 'toggleFilters', open: nextOpen });
+    userFiltersOpen(nextOpen);
   }
 
   function applyFilter(key: SearchFilterKey, value: string | number): void {
@@ -899,11 +1240,12 @@ export function createSearchStore(
   function selectKeyword(keyword: string): void {
     const trimmed = clampUnicodeChars(keyword.trim(), UI_INTENT_LIMITS.searchKeyword);
     if (trimmed.length === 0) return;
-    const prevDismissed = untrack(suggestionsDismissed);
-    suggestionsDismissed(true);
+    const prevDismissed = untrack(suggestionsDismissedSig);
+    suggestionsDismissedSig(true);
+    localDraftDirty = false;
     const res = emitIntent({ kind: 'searchAction', op: 'selectKeyword', keyword: trimmed });
     if (isUiIntentEmitResult(res) && !res.ok) {
-      suggestionsDismissed(prevDismissed);
+      suggestionsDismissedSig(prevDismissed);
     }
   }
 
@@ -920,18 +1262,33 @@ export function createSearchStore(
   }
 
   function dismissSuggestions(): void {
-    suggestionsDismissed(true);
-    emitIntent({ kind: 'searchAction', op: 'dismissSuggestions' });
+    if (!untrack(suggestionsDismissedSig)) {
+      suggestionsDismissedSig(true);
+    }
   }
 
-  function openDirectJump(): void {
-    const jump = untrack(directJump);
+  function openDirectJump(overrideQuery?: string): void {
+    const jump = untrack(rawDirectJump);
     if (jump !== null && jump.busy) return;
-    emitIntent({ kind: 'searchAction', op: 'openDirectJump' });
+    const raw =
+      overrideQuery !== undefined
+        ? overrideQuery
+        : untrack(draftSig).trim().length > 0
+          ? untrack(draftSig)
+          : (untrack(rawLinkFallback)?.query ?? untrack(rawQuery));
+    const bounded = clampUnicodeChars(raw, UI_INTENT_LIMITS.editDraft);
+    emitIntent({ kind: 'searchAction', op: 'openDirectJump', query: bounded });
   }
 
   function editLinkQuery(): void {
-    emitIntent({ kind: 'searchAction', op: 'editLinkQuery' });
+    const target = untrack(rawLinkFallback)?.query || untrack(rawQuery);
+    const bounded = clampUnicodeChars(target, UI_INTENT_LIMITS.editDraft);
+    localDraftDirty = true;
+    batch(() => {
+      draftSig(bounded);
+      editingSig(true);
+      suggestionsDismissedSig(false);
+    });
   }
 
   function searchAsKeyword(): void {
@@ -999,10 +1356,10 @@ export function createSearchStore(
     emitIntent({ kind: 'retry', ...(phase !== undefined ? { phase } : {}) });
   }
 
-  if (initial !== undefined && initial !== null) {
-    sync(initial, initialLoadFailure);
-  } else if (initialLoadFailure !== undefined) {
-    const normalized = normalizeLoadFailure(initialLoadFailure);
+  if (resolved.initial !== undefined && resolved.initial !== null) {
+    sync(resolved.initial, resolved.initialLoadFailure);
+  } else if (resolved.initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(resolved.initialLoadFailure);
     if (!sameLoadFailure(untrack(rawLoadFailure), normalized)) {
       rawLoadFailure(normalized);
     }
@@ -1019,6 +1376,7 @@ export function createSearchStore(
     composing,
     activeTab,
     tabs,
+    routeFilterOpen,
     filtersOpen,
     filterDisclosure,
     hasFilters,
@@ -1026,8 +1384,13 @@ export function createSearchStore(
     filterRows,
     resetLabel,
     resetEmptyLabel,
+    total,
+    unit,
+    busyText,
     statusText,
     emptyText,
+    followOffLabel,
+    followOnLabel,
     loading,
     pending,
     hasMore,
@@ -1037,6 +1400,7 @@ export function createSearchStore(
     hot,
     suggestions,
     activeSuggestion,
+    suggestionsDismissed,
     showSuggestions,
     showHistory,
     showHot,
@@ -1059,7 +1423,8 @@ export function createSearchStore(
     showEndFooter,
     optimisticFollowCount,
     sync,
-    editDraft,
+    reset,
+    setDraft,
     focus,
     blur,
     cancel,

@@ -816,6 +816,9 @@ impl App {
         check_bounds: bool,
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("PrepareScene");
+        if self.pending_ts_overlay_dismiss {
+            self.dismiss_ts_overlay(engine, true);
+        }
         // Scroll offsets and decoded image/video slots already drive LIM.
         // Reusing the mounted tree also avoids reserializing large DTOs for
         // QuickJS when none of the shell signals have changed.
@@ -825,7 +828,7 @@ impl App {
         let keep_cover = matches!((&self.media.transition, &self.animation),
             (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start && a.motion.image.is_some())
             && self.pointer.is_none()
-            && self.modal.is_none()
+            && !self.has_active_modal()
             && !self.reduced
             && self.offsets.is_none()
             && !self.scene.needs_window();
@@ -871,7 +874,7 @@ impl App {
             settings["themeMode"] = json!("dark");
         }
         let [st, sr, sb, sl] = self.safe;
-        let search_ime_height = if self.modal.is_some() {
+        let search_ime_height = if self.has_active_modal() {
             0.
         } else if self.platform.uses_native_editor()
             && self.screen.route.name == "search"
@@ -1320,6 +1323,9 @@ impl App {
             None
         };
         let load_failure = self.current_load_failure(backing.unwrap_or(&self.screen).page.as_ref());
+        let active_ts_input_text = self.active_input_text();
+        let active_wants_text = self.wants_text();
+        let active_composing = self.is_composing();
         let scene = &mut self.scene;
         // Save the outgoing geometry and release native children before a
         // reactive scope can unmount its attachment. Sampling-only frames
@@ -1362,11 +1368,12 @@ impl App {
             .script
             .update(engine, scene.viewport, scene.root, &state)?;
         self.closing_modal.mark_synced();
+        let has_active_modal = self.modal.is_some() || scene.script.ts_overlay_open();
         let p = Palette::new(layout.dark);
         if let Some(mut offsets) = offsets {
             scene.show_field = self.platform.uses_native_editor()
                 && !drawer
-                && self.modal.is_none()
+                && !has_active_modal
                 && (self.previous.is_none() || self.editor.active);
             let parent = layout.body;
             let fonts = scene.fonts.clone();
@@ -1374,7 +1381,7 @@ impl App {
             let mut ui = Ui {
                 window: None,
                 images: &self.images,
-                mouse: (!self.coarse && self.modal.is_none()).then_some(self.mouse),
+                mouse: (!self.coarse && !has_active_modal).then_some(self.mouse),
                 engine,
                 scene,
                 parent,
@@ -1393,7 +1400,7 @@ impl App {
                 appending: self.appending,
                 draft: &editor.text,
                 position_ms: self.player.status.position_ms,
-                editing: editor.active && self.modal.is_none(),
+                editing: editor.active && !has_active_modal,
                 preedit: &editor.preedit,
                 select_all: editor.all,
                 cursor: editor.cursor,
@@ -1480,7 +1487,6 @@ impl App {
                     &route,
                     &page,
                     ui.loading,
-                    ui.scene.preferences.queue,
                     self.coarse,
                     &mut store,
                 )
@@ -1534,7 +1540,6 @@ impl App {
                     &page,
                     &settings,
                     ui.loading,
-                    ui.scene.preferences.queue,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1543,18 +1548,18 @@ impl App {
             });
             let search_data = (route.name == "search").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
+                let search_draft = active_ts_input_text.as_deref().unwrap_or(ui.draft);
                 crate::m3_projection::search_page_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
-                    ui.draft,
-                    ui.editing,
-                    self.editor.composing,
+                    search_draft,
+                    active_wants_text && !has_active_modal,
+                    active_composing,
                     ui.loading,
                     ui.pending,
                     ui.scene.preferences.history,
                     settings["showSearchDiscovery"] == true,
-                    None,
                     ime,
                     self.coarse,
                     initial_scroll_y,
@@ -1569,7 +1574,6 @@ impl App {
                     &page,
                     ui.loading,
                     ui.pending,
-                    ui.scene.preferences.queue,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,
@@ -1596,7 +1600,6 @@ impl App {
                     &page,
                     ui.loading,
                     ui.pending,
-                    ui.scene.preferences.queue,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,

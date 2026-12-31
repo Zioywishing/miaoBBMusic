@@ -230,6 +230,13 @@ impl AppInteraction {
         &self.registry
     }
 
+    /// Returns the number of currently active pointer contacts tracked by this controller.
+    #[inline]
+    #[must_use]
+    pub fn active_pointer_count(&self) -> usize {
+        self.active_pointers.len()
+    }
+
     /// Read-only access to the active [`InteractionConfig`].
     #[inline]
     #[must_use]

@@ -13,7 +13,6 @@ export {
   type SettingsPageAddress,
   type SettingsPageContext,
 } from './view';
-export { settingsModel as model } from './blocklist';
 
 export function Settings(p: Pick<PageInput, 'params'>, _s?: Partial<Snapshot>): Plan {
   const section = p.params?.section;

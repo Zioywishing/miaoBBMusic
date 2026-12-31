@@ -286,18 +286,27 @@ impl Shortcuts {
         binding: Shortcut,
         repeat: bool,
     ) -> bool {
-        let (overlay, menu_count) = match &app.modal {
-            Some(Modal::Menu(items, _)) => (Some("menu"), items.len()),
-            Some(Modal::Drawer(section)) => (
-                Some(if section == "queue" {
-                    "queue"
-                } else {
-                    "drawer"
-                }),
-                0,
-            ),
-            Some(_) => (Some("other"), 0),
-            None => (None, 0),
+        let (overlay, menu_count) = if let Some(kind) = app.scene.script.ts_overlay_kind() {
+            match kind {
+                crate::script::TsOverlayKind::Menu => (Some("menu"), 1),
+                crate::script::TsOverlayKind::Confirm | crate::script::TsOverlayKind::Input => {
+                    (Some("other"), 0)
+                }
+            }
+        } else {
+            match &app.modal {
+                Some(Modal::Menu(items, _)) => (Some("menu"), items.len()),
+                Some(Modal::Drawer(section)) => (
+                    Some(if section == "queue" {
+                        "queue"
+                    } else {
+                        "drawer"
+                    }),
+                    0,
+                ),
+                Some(_) => (Some("other"), 0),
+                None => (None, 0),
+            }
         };
         let row = app
             .focus
@@ -325,7 +334,7 @@ impl Shortcuts {
             "route":app.screen.route.name,"room":!app.screen.route.params["roomId"].is_null(),
             "busy":app.fetching||app.appending||app.mutation.is_some(),"stage":app.in_stage(),"live":status.live,
             "paused":status.paused,"ended":status.ended,"error":status.error.is_some(),"audio":status.audio_only,
-            "pip":app.pip(),"editing":app.wants_text(),"modal":app.modal.is_some(),"pointer":app.pointer.is_some()
+            "pip":app.pip(),"editing":app.wants_text(),"modal":app.has_active_modal(),"pointer":app.pointer.is_some()
         });
         let decision = match app.scene.script.program().keyboard::<Option<Plan>>(&event) {
             Ok(Some(p)) => p,
@@ -461,7 +470,7 @@ impl App {
         let status = &self.player.status;
         self.scene.script.program().keyboard(&json!({"op":"boost","stage":self.in_stage(),"live":status.live,
         "paused":status.paused,"ended":status.ended,"error":status.error.is_some(),"audio":status.audio_only,
-        "pip":self.pip(),"editing":self.wants_text(),"modal":self.modal.is_some(),"pointer":self.pointer.is_some()}))
+        "pip":self.pip(),"editing":self.wants_text(),"modal":self.has_active_modal(),"pointer":self.pointer.is_some()}))
         .unwrap_or_else(|err| {eprintln!("{err}");false})
     }
 

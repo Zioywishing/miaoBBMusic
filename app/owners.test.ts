@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { Capabilities } from './services/reads';
 import { createOwners } from './createOwners';
 import { selection } from './features/episodes/selection';
+import { compose, isNativePage, nativePageMeta, plans } from './router/pages';
 
 // Exercise the assembled graph with the JSON boundary used by Program. No
 // controller state can be observed by reading a mutable test-only property.
@@ -251,26 +252,29 @@ test('drawer and detail share tab order while preserving their different default
 });
 
 test('routes restore screen fields on back, and reset handles, inputs and notice tickets on account changes', () => {
-  const a = { name: 'favorites', params: { tab: 'local', folderId: '15' } };
+  const detailRoute = { name: 'detail', params: { videoId: 'BV1AAA' } };
+  const otherRoute = { name: 'space', params: { mid: '12345' } };
   const call = mount();
   const nav = (e: unknown) => call('navigation', e);
   call('session', { op: 'boot', auth: alice, settings: {} });
-  const { generation } = nav({ op: 'lifecycle', step: 'start', route: a });
-  const action = { op: 'intent', generation, intent: { kind: 'localQuery', value: 'mine' } };
-  expect(nav(action)).toEqual({ page: { localQuery: 'mine' } });
+  const { generation } = nav({ op: 'lifecycle', step: 'start', route: detailRoute });
+  const action = { op: 'intent', generation, intent: { kind: 'descriptionOpen', value: true } };
+  expect(nav(action)).toEqual({ page: { descriptionOpen: true } });
   expect(nav({ op: 'control', generation, control: { unknown: 'leak' } })).toBeNull();
   const section = { $u64: alice.uid };
-  expect(nav({ op: 'intent', generation, intent: { kind: 'section', id: section } })).toBeNull();
-  expect(nav({ op: 'readView' })).toEqual({ localQuery: 'mine' });
-  const { id } = nav({ op: 'push', from: a });
+  expect(nav({ op: 'intent', generation, intent: { kind: 'section', id: section } })).toEqual({
+    page: { descriptionOpen: true, watchSection: section, seasonFilter: '' },
+  });
+  expect(nav({ op: 'readView' }).descriptionOpen).toBe(true);
+  const { id } = nav({ op: 'push', from: detailRoute });
   nav({ op: 'lifecycle', step: 'cancel', generation });
   expect(nav(action)).toBeNull();
   expect(nav({ op: 'readView' })).toEqual({});
-  nav({ op: 'lifecycle', step: 'start', route: b });
+  nav({ op: 'lifecycle', step: 'start', route: otherRoute });
   expect(nav({ op: 'back' })).toEqual({ action: 'pop', id });
-  expect(nav({ op: 'readView' }).localQuery).toBe('mine');
+  expect(nav({ op: 'readView' }).descriptionOpen).toBe(true);
   nav({ op: 'put', key: 'favorites:cloud' });
-  nav({ op: 'push', from: a });
+  nav({ op: 'push', from: detailRoute });
   const { ticket } = call('overlays', { op: 'offer', lifetime: 1000 });
   const stamp = call('session', { op: 'begin' });
   expect(call('session', { op: 'snapshot', auth: bob, settings: {}, stamp }).reload).toBe(true);
@@ -340,12 +344,17 @@ test('page actions belong to a mounted instance and expire with their account', 
   expect(dispatch(detail, section)).toEqual({
     page: { watchSection: section.id, seasonFilter: '' },
   });
-  nav({ op: 'change', from: { name: 'detail', params: {} }, to: { name: 'search', params: {} } });
+  nav({
+    op: 'change',
+    from: { name: 'detail', params: {} },
+    to: { name: 'space', params: { mid: '1' } },
+  });
   expect(dispatch(detail, section)).toBeNull();
   nav({ op: 'push', from: { name: 'detail', params: {} } });
   nav({ op: 'lifecycle', step: 'cancel', generation: detail });
-  const generation = start('search');
-  expect(dispatch(generation, search)).toEqual({ page: { filterOpen: true } });
+  const spaceGen = start('space', { mid: '1' });
+  const spaceBio = { kind: 'bio', open: true };
+  expect(dispatch(spaceGen, spaceBio)).toEqual({ page: { _bio: true } });
   expect(dispatch(detail, section)).toBeNull();
   for (const auth of [bob, alice]) {
     call('session', {
@@ -354,39 +363,178 @@ test('page actions belong to a mounted instance and expire with their account', 
       auth,
       settings: {},
     });
-    const current = start('search');
+    const current = start('space', { mid: '1' });
     expect(nav({ op: 'readView' })).toEqual({});
-    expect(dispatch(generation, search)).toBeNull();
-    expect(dispatch(current, search)).toEqual({ page: { filterOpen: true } });
+    expect(dispatch(spaceGen, spaceBio)).toBeNull();
+    expect(dispatch(current, spaceBio)).toEqual({ page: { _bio: true } });
   }
 });
 
-test('same route name cannot transfer blocklist edits, local queries or video controls to a new identity', () => {
+test('same route name cannot transfer video or space controls to a new identity', () => {
   const call = mount();
   const mountPage = (name: string, params: object) =>
     call('navigation', { op: 'lifecycle', step: 'select', route: { name, params } }).generation;
   const action = (generation: number, intent: object) =>
     call('navigation', { op: 'intent', generation, intent });
   const view = () => call('navigation', { op: 'readView' });
-  const block = mountPage('settings', { section: 'blocklist' });
-  const edit = { kind: 'pattern', text: 'abc' };
-  expect(action(block, edit).page.draftPattern).toBe('abc');
-  mountPage('settings', { section: 'backup' });
-  expect(action(block, edit)).toBeNull();
+  const spaceA = mountPage('space', { mid: '100' });
+  const spaceBio = { kind: 'bio', open: true };
+  expect(action(spaceA, spaceBio).page._bio).toBe(true);
+  mountPage('space', { mid: '200' });
   expect(view()).toEqual({});
-  mountPage('settings', { section: 'blocklist' });
+  mountPage('image', {});
+  expect(action(spaceA, spaceBio)).toBeNull();
+  mountPage('space', { mid: '100' });
   expect(view()).toEqual({});
-  const folders = mountPage('favorites', { folderId: 1 });
-  const search = { kind: 'localQuery', value: 'test' };
-  expect(action(folders, search).page.localQuery).toBe('test');
-  mountPage('favorites', { folderId: 2 });
-  expect(view()).toEqual({});
-  mountPage('favorites', { tab: 'cloud' });
-  expect(action(folders, search)).toBeNull();
   const video = mountPage('detail', { videoId: 'BV1' });
   expect(action(video, { kind: 'descriptionOpen', value: true }).page.descriptionOpen).toBe(true);
   mountPage('detail', { videoId: 'BV1', partId: '22' });
   expect(view().descriptionOpen).toBe(true);
   mountPage('detail', { videoId: 'BV2' });
   expect(view()).toEqual({});
+});
+
+test('migrated M0-M4 pure-TS routes are absent from legacy plans/compose and expose nativePageMeta', () => {
+  const migrated = [
+    'home',
+    'ranking',
+    'search',
+    'favorites',
+    'history',
+    'later',
+    'me',
+    'settings',
+    'login',
+    'messages',
+    'downloads',
+    'plugins',
+    'plugin',
+  ] as const;
+  for (const route of migrated) {
+    expect(isNativePage(route)).toBe(true);
+    expect(plans[route]).toBeUndefined();
+    expect(() =>
+      compose({
+        route,
+        w: 1280,
+        h: 800,
+        dpr: 1,
+        top: 0,
+        bottom: 0,
+        mini: 0,
+        params: {},
+        settings: null,
+        systemDark: false,
+        fullscreen: false,
+        reduced: true,
+        loading: false,
+      }),
+    ).toThrow('Unknown view');
+    const meta = nativePageMeta(route, {
+      route,
+      w: 1280,
+      h: 800,
+      dpr: 1,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+    });
+    expect(meta.surface).toBe('scroll');
+  }
+});
+
+test('singleton DomainStores share DownloadsDomain state and reset atomically on account switch', () => {
+  const owner = createOwners(
+    new Capabilities({
+      suggest: () => true,
+      unread: () => true,
+      readSystem: () => true,
+      cancel: () => true,
+    }),
+  );
+  const { stores } = owner.selectors;
+  owner.session({ op: 'boot', auth: alice, settings: { enablePlayQueue: true } });
+
+  // Single-source settings -> downloads.queueVisible & favorites.queueVisible
+  expect(stores.downloads.queueVisible()).toBe(true);
+  expect(stores.favorites.queueVisible()).toBe(true);
+  expect(stores.watchLater.queueVisible()).toBe(true);
+  expect(stores.ranking.queueVisible()).toBe(true);
+
+  // DownloadsDomain cross-surface coherence: page sync populates drawer candidate lookup & invalidates cache on mutation
+  const read = { op: 'options', video: 'BV1COH', part: '100', page: 1 } as const;
+  const first = owner.downloads(read) as { load: boolean; id: number };
+  expect(first.load).toBe(true);
+  expect(owner.downloads({ op: 'received', id: first.id, page: 1, ok: true })).toBe(true);
+  expect((owner.downloads(read) as { load: boolean }).load).toBe(false);
+
+  stores.downloads.sync({
+    known: true,
+    loading: false,
+    tab: 'all',
+    totalBytes: 1024,
+    quotaBytes: 2 * 1024 ** 3,
+    coarse: false,
+    items: [
+      {
+        id: 'dl-1',
+        videoId: 'BV1COH',
+        partId: '100',
+        title: '测试视频',
+        partTitle: 'P1',
+        coverAsset: '',
+        mode: 'video',
+        quality: 80,
+        qualityLabel: '1080P',
+        status: 'completed',
+        downloadedBytes: 1024,
+        totalBytes: 1024,
+        speedBytesPerSec: 0,
+        errorKind: null,
+        safeErrorMessage: null,
+      },
+    ],
+  });
+  const rows = owner.downloads({
+    op: 'rows',
+    episodes: false,
+    video: 'BV1COH',
+    part: '100',
+    rows: [{ video: 'BV1COH', part: '100', label: 'P1', index: 0, raw: '', mode: '' }],
+  }) as { items: Array<{ status: string; recordStatus: string }> };
+  expect(rows.items[0]?.status).toBe('completed');
+  expect(rows.items[0]?.recordStatus).toBe('completed');
+
+  // Mutate transient states across multiple singleton domain stores & open TS overlay
+  stores.search.setDraft('音乐测试');
+  stores.search.toggleFilters();
+  stores.favorites.setLocalQuery('本地筛选');
+  stores.settings.setDraftPattern('屏蔽词');
+  stores.overlay.openConfirm({ message: '测试弹窗', onConfirm: () => {} });
+  expect(stores.overlay.isOpen()).toBe(true);
+  expect(stores.search.draft()).toBe('音乐测试');
+  expect(stores.favorites.localQuery()).toBe('本地筛选');
+  expect(stores.settings.draftPattern()).toBe('屏蔽词');
+
+  // Account switch resets ALL singleton domain stores & overlays atomically
+  const stamp = owner.session({ op: 'begin' }) as unknown as {
+    epoch: number;
+    revision: number;
+    read: number;
+  };
+  owner.session({ op: 'snapshot', auth: bob, settings: { enablePlayQueue: false }, stamp });
+  expect(stores.overlay.isOpen()).toBe(false);
+  expect(stores.search.draft()).toBe('');
+  expect(stores.search.filtersOpen()).toBe(false);
+  expect(stores.favorites.localQuery()).toBe('');
+  expect(stores.settings.draftPattern()).toBe('');
+  expect(stores.downloads.items()).toEqual([]);
+  expect(stores.downloads.queueVisible()).toBe(false);
+  expect((owner.downloads(read) as { load: boolean }).load).toBe(true);
 });

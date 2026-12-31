@@ -38,12 +38,20 @@ import type {
 import type { LimExtensionPanelGlobal } from '../../native/extensionPanel';
 import type { LimMotionGlobal } from '../../native/motion';
 import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import type { MountedNativePage, NativePageContext } from '../../router/pages';
+import type { DomainStores } from '../../stores/domains';
+import { createTsOverlayStore } from '../../stores/overlay';
 import {
   clampUnit,
   createPluginDetailStore,
   createPluginsCatalogStore,
+  derivePluginControllerJob,
+  derivePluginRouting,
+  formatModelSize,
+  formatPluginFrameInfo,
+  formatPluginPanelError,
+  formatPluginStatusText,
   formatSignatureText,
   quantizeParamValue,
 } from '../../stores/plugins';
@@ -176,8 +184,9 @@ function sampleDetailItem(
     removeLabel: '卸载插件',
     canRollback: true,
     models: null,
-    statusText: '正在处理播放音频',
-    frameInfo: null,
+    statusKind: 'effectPlaying',
+    statusDetail: '',
+    frameStats: null,
     controller: null,
     hasPanel: false,
     panel: null,
@@ -213,11 +222,9 @@ function sampleDetailItem(
     taskResultText: '最近一次分析：-14.2 LUFS',
     routing: {
       ready: true,
-      activeLabel: '人声置前',
-      presets: [
-        { id: 'dry', label: '原始分轨', active: false },
-        { id: 'vocal', label: '人声置前', active: true },
-      ],
+      active: '人声置前',
+      presets: [{ id: 'vocal', label: '人声置前' }],
+      saved: ['夜间模式'],
     },
     order: {
       index: 1,
@@ -655,9 +662,151 @@ describe('Plugins stores & pure helpers', () => {
       { kind: 'extensionAction', op: 'discard' },
       { kind: 'go', route: 'plugin', params: { id: 'open.ok', extension: true } },
     ]);
+
+    // reset() returns catalog store to clean default state
+    store.reset();
+    expect(store.mbx()).toBeFalse();
+    expect(store.preview()).toBeNull();
+    expect(store.items()).toEqual([]);
+    expect(store.loadFailure()).toBeNull();
   });
 
-  test('createPluginDetailStore enforces state guards and emits all extension intents', () => {
+  test('TS derivation helpers cover statusKind, frameStats, controller.job, panel.errorCode, routing, and model sizeBytes', () => {
+    expect(formatPluginStatusText({ statusKind: 'custom', statusDetail: '未启用' })).toBe('未启用');
+    expect(formatPluginStatusText({ statusKind: 'running', statusDetail: '' })).toBe(
+      '后台任务运行中',
+    );
+    expect(formatPluginStatusText({ statusKind: 'window', statusDetail: '分轨运行中' })).toBe(
+      '分轨运行中',
+    );
+    expect(formatPluginStatusText({ statusKind: 'model', statusDetail: '模型就绪' })).toBe(
+      '模型就绪',
+    );
+    expect(formatPluginStatusText({ statusKind: 'video', statusDetail: '插帧激活' })).toBe(
+      '插帧激活',
+    );
+    expect(formatPluginStatusText({ statusKind: 'service', statusDetail: '' })).toBe(
+      '插件服务已启用',
+    );
+    expect(formatPluginStatusText({ statusKind: 'effectPlaying', statusDetail: '' })).toBe(
+      '正在处理播放音频',
+    );
+    expect(formatPluginStatusText({ statusKind: 'effectWaiting', statusDetail: '' })).toBe(
+      '音效已启用，等待播放',
+    );
+    expect(formatPluginStatusText({ statusKind: 'controller', statusDetail: '' })).toBe(
+      '控制器已启用',
+    );
+    expect(formatPluginStatusText({ statusKind: 'task', statusDetail: '' })).toBe('可运行后台任务');
+    expect(formatPluginStatusText({ statusKind: 'audioPlaying', statusDetail: '' })).toBe(
+      '正在处理播放音频',
+    );
+    expect(formatPluginStatusText({ statusKind: 'audioWaiting', statusDetail: '' })).toBe(
+      '已连接，等待播放',
+    );
+
+    expect(formatPluginFrameInfo(null)).toBeNull();
+    expect(
+      formatPluginFrameInfo({ detail: 'RIFE 2x', effectiveFps: 60, inserted: 120, late: 0 }),
+    ).toBe('RIFE 2x · 目标 60 fps · 已插入 120 帧 · 迟到 0 帧');
+
+    expect(formatPluginPanelError({ error: '', errorCode: 'invalidPanelSize' })).toBe(
+      '面板文件大小不正确',
+    );
+    expect(formatPluginPanelError({ error: 'syntax error', errorCode: 'panelLoadFailed' })).toBe(
+      '面板加载失败 · syntax error',
+    );
+    expect(formatPluginPanelError({ error: 'oom', errorCode: 'panelRenderFailed' })).toBe(
+      '面板显示失败 · oom',
+    );
+    expect(formatPluginPanelError({ error: '自定义错误', errorCode: null })).toBe('自定义错误');
+
+    expect(formatModelSize(38_500_000)).toBe('38.5 MB');
+    expect(formatModelSize(96_000_000)).toBe('96.0 MB');
+    expect(formatModelSize(512_000)).toBe('512 KB');
+
+    expect(
+      derivePluginControllerJob({
+        message: '正在分析',
+        progress: 0.5,
+        running: true,
+        cancelled: false,
+        failed: false,
+        hasArtifact: false,
+      }),
+    ).toEqual({
+      text: '正在分析 · 50%',
+      failed: false,
+      running: true,
+      buttonLabel: '取消任务',
+      cancel: true,
+    });
+    expect(
+      derivePluginControllerJob({
+        message: '',
+        progress: 1,
+        running: false,
+        cancelled: false,
+        failed: false,
+        hasArtifact: true,
+      }),
+    ).toEqual({
+      text: '任务已完成',
+      failed: false,
+      running: false,
+      buttonLabel: '导出结果',
+      cancel: false,
+    });
+    expect(
+      derivePluginControllerJob({
+        message: '',
+        progress: 0,
+        running: false,
+        cancelled: true,
+        failed: false,
+        hasArtifact: false,
+      }).text,
+    ).toBe('任务已取消');
+    expect(
+      derivePluginControllerJob({
+        message: '',
+        progress: 0,
+        running: false,
+        cancelled: false,
+        failed: true,
+        hasArtifact: false,
+      }).text,
+    ).toBe('任务未完成');
+
+    const dryRouting = derivePluginRouting({
+      ready: true,
+      active: '',
+      presets: [{ id: 'vocal', label: '人声置前' }],
+      saved: ['夜间模式'],
+    });
+    expect(dryRouting.activeLabel).toBe('原始分轨');
+    expect(dryRouting.presets).toEqual([
+      { id: 'dry', label: '原始分轨', active: true },
+      { id: 'vocal', label: '人声置前', active: false },
+    ]);
+
+    const vocalRouting = derivePluginRouting({
+      ready: true,
+      active: '人声置前',
+      presets: [
+        { id: 'dry', label: '原始分轨' },
+        { id: 'vocal', label: '人声置前' },
+      ],
+      saved: [],
+    });
+    expect(vocalRouting.activeLabel).toBe('人声置前');
+    expect(vocalRouting.presets).toEqual([
+      { id: 'dry', label: '原始分轨', active: false },
+      { id: 'vocal', label: '人声置前', active: true },
+    ]);
+  });
+
+  test('createPluginDetailStore enforces state guards, non-empty IDs, confirm overlays, graph menu, and reset()', () => {
     const intents: UiIntent[] = [];
     const store = createPluginDetailStore((i) => intents.push(i));
 
@@ -668,7 +817,7 @@ describe('Plugins stores & pure helpers', () => {
     expect(intents).toEqual([{ kind: 'extensionAction', op: 'refresh' }]);
     intents.length = 0;
 
-    // Disabled plugin with offline models allows enable, remove, rollback, model actions
+    // Disabled plugin with offline models allows enable, remove, rollback, model actions (direct when no overlay)
     store.sync({
       pluginId: 'com.demo.eq',
       present: true,
@@ -689,14 +838,14 @@ describe('Plugins stores & pure helpers', () => {
             {
               id: 'small',
               name: 'Small Model',
-              sizeMbText: '42.0 MB',
+              sizeBytes: 42_000_000,
               local: false,
               selected: true,
             },
             {
               id: 'large',
               name: 'Large Model',
-              sizeMbText: '128.0 MB',
+              sizeBytes: 128_000_000,
               local: true,
               selected: false,
             },
@@ -752,11 +901,12 @@ describe('Plugins stores & pure helpers', () => {
         controller: {
           error: '连接中断',
           job: {
-            text: '运行中 40%',
-            failed: false,
+            message: '运行中',
+            progress: 0.4,
             running: true,
-            buttonLabel: '取消任务',
-            cancel: true,
+            cancelled: false,
+            failed: false,
+            hasArtifact: false,
           },
           commands: [{ key: 'export', label: '导出配置' }],
         },
@@ -769,11 +919,13 @@ describe('Plugins stores & pure helpers', () => {
     store.panelHit(2);
     store.panelSlider(3, 1.4);
     store.setPreset(1);
+    store.setPreset(99); // unknown index with no label -> blocked
     store.setParam(0, 0);
     store.setParam(1, 0.2); // quantized to 0.25 for [-12, 12] step 3
+    store.setParam(99, 0.5); // unknown index with no paramId -> blocked
     store.runTask('calibrate');
     store.selectGraphPreset('vocal');
-    store.openGraphMenu();
+    store.openGraphMenu(); // no-op when overlay not injected
     store.moveOrder(-1);
     store.moveOrder(1);
     store.cancelTask(); // blocked when running === false
@@ -807,14 +959,12 @@ describe('Plugins stores & pure helpers', () => {
         kind: 'extensionAction',
         op: 'setPreset',
         id: 'com.demo.eq',
-        presetIndex: 1,
         presetLabel: '人声增强',
       },
       {
         kind: 'extensionAction',
         op: 'setParam',
         id: 'com.demo.eq',
-        index: 0,
         paramId: 'bypass',
         value: 0,
       },
@@ -822,17 +972,171 @@ describe('Plugins stores & pure helpers', () => {
         kind: 'extensionAction',
         op: 'setParam',
         id: 'com.demo.eq',
-        index: 1,
         paramId: 'gain',
         value: 0.25,
       },
       { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
       { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'vocal' },
-      { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
       { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: -1 },
       { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: 1 },
       { kind: 'extensionAction', op: 'cancel', id: 'com.demo.eq' },
     ]);
+
+    // DI overlay path: confirm dialogs & graph menu via TsOverlayStore
+    const overlayIntents: UiIntent[] = [];
+    const overlay = createTsOverlayStore(() => {});
+    const diStore = createPluginDetailStore(
+      { emitIntent: (i) => overlayIntents.push(i), overlay },
+      {
+        pluginId: 'com.demo.eq',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({
+          enabled: false,
+          canRemove: true,
+          canRollback: true,
+          models: {
+            selectedId: 'large',
+            selectedName: '高清模型',
+            selectedFilename: 'hq.onnx',
+            progress: null,
+            importing: false,
+            canRemoveModel: true,
+            items: [],
+          },
+        }),
+      },
+    );
+
+    // removePlugin -> confirm dialog (cancel does not emit, confirm emits)
+    diStore.removePlugin();
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.dismiss();
+    expect(overlayIntents).toEqual([]);
+    diStore.removePlugin();
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(overlayIntents).toEqual([{ kind: 'extensionAction', op: 'remove', id: 'com.demo.eq' }]);
+    overlayIntents.length = 0;
+
+    // rollbackPlugin -> confirm dialog
+    diStore.rollbackPlugin();
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(overlayIntents).toEqual([
+      { kind: 'extensionAction', op: 'rollback', id: 'com.demo.eq' },
+    ]);
+    overlayIntents.length = 0;
+
+    // removeSelectedModel -> confirm dialog
+    diStore.removeSelectedModel();
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(overlayIntents).toEqual([
+      { kind: 'extensionAction', op: 'modelRemove', id: 'com.demo.eq', model: 'large' },
+    ]);
+    overlayIntents.length = 0;
+
+    // Enable plugin -> openGraphMenu builds import / save / restore / remove menu
+    diStore.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        enabled: true,
+        connected: true,
+        ready: true,
+        routing: {
+          ready: true,
+          active: '人声置前',
+          presets: [{ id: 'vocal', label: '人声置前' }],
+          saved: ['夜间模式'],
+        },
+      }),
+    });
+
+    diStore.openGraphMenu([20, 40, 200, 40]);
+    const activeMenu = overlay.active();
+    expect(activeMenu?.kind).toBe('menu');
+    if (activeMenu?.kind === 'menu') {
+      expect(activeMenu.items.map((item) => item.label)).toEqual([
+        '粘贴场景 JSON',
+        '保存当前场景',
+        '应用 · 夜间模式',
+        '删除 · 夜间模式',
+      ]);
+    }
+    // Select '粘贴场景 JSON' -> opens input modal, rejects empty, submits graphOp:'import'
+    expect(overlay.selectMenu(0)).toBeTrue();
+    expect(overlay.activeKind()).toBe('input');
+    expect(overlay.submitInput('   ')).not.toBeNull();
+    expect(overlay.submitInput('{"nodes":[]}')).toBeNull();
+    expect(overlayIntents).toEqual([
+      {
+        kind: 'extensionAction',
+        op: 'graphOp',
+        id: 'com.demo.eq',
+        graphOp: 'import',
+        value: '{"nodes":[]}',
+      },
+    ]);
+    overlayIntents.length = 0;
+
+    // Select '保存当前场景' -> input prefilled with active name, submits graphOp:'save'
+    diStore.openGraphMenu([20, 40, 200, 40]);
+    expect(overlay.selectMenu(1)).toBeTrue();
+    const saveInput = overlay.active();
+    expect(saveInput?.kind).toBe('input');
+    if (saveInput?.kind === 'input') {
+      expect(saveInput.initialValue).toBe('人声置前');
+    }
+    expect(overlay.submitInput('自定义方案')).toBeNull();
+    expect(overlayIntents).toEqual([
+      {
+        kind: 'extensionAction',
+        op: 'graphOp',
+        id: 'com.demo.eq',
+        graphOp: 'save',
+        value: '自定义方案',
+      },
+    ]);
+    overlayIntents.length = 0;
+
+    // Select '应用 · 夜间模式' -> emits graphOp:'restore'
+    diStore.openGraphMenu([20, 40, 200, 40]);
+    expect(overlay.selectMenu(2)).toBeTrue();
+    expect(overlayIntents).toEqual([
+      {
+        kind: 'extensionAction',
+        op: 'graphOp',
+        id: 'com.demo.eq',
+        graphOp: 'restore',
+        value: '夜间模式',
+      },
+    ]);
+    overlayIntents.length = 0;
+
+    // Select '删除 · 夜间模式' -> confirm dialog -> emits graphOp:'remove'
+    diStore.openGraphMenu([20, 40, 200, 40]);
+    expect(overlay.selectMenu(3)).toBeTrue();
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(overlayIntents).toEqual([
+      {
+        kind: 'extensionAction',
+        op: 'graphOp',
+        id: 'com.demo.eq',
+        graphOp: 'remove',
+        value: '夜间模式',
+      },
+    ]);
+
+    // reset() restores default empty detail state
+    diStore.reset();
+    expect(diStore.present()).toBeFalse();
+    expect(diStore.loading()).toBeTrue();
+    expect(diStore.activeItem()).toBeNull();
   });
 });
 
@@ -1094,13 +1398,14 @@ describe('PluginsView & mountPluginsPage', () => {
     const dark = signal(false);
     const reduced = signal(false);
 
-    // Compile-time check that mountPluginsPage is assignable to router/pages.ts NativePage contract
+    // Compile-time check that mountPluginsPage accepts NativePageContext + DomainStores
     const checkNativeMount: (
       scope: Parameters<typeof mountPluginsPage>[0],
-      ctx: NativePageContext,
+      ctx: NativePageContext & { readonly stores: DomainStores },
     ) => MountedNativePage = mountPluginsPage;
     expect(typeof checkNativeMount).toBe('function');
 
+    const pluginsStore = createPluginsCatalogStore({ emitIntent: emitUiIntent });
     let mountedRef: ReturnType<typeof mountPluginsPage> | null = null;
     activeApp = mountLimApp(
       (scope) => {
@@ -1109,6 +1414,7 @@ describe('PluginsView & mountPluginsPage', () => {
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { plugins: pluginsStore },
         });
         return mountedRef.node;
       },
@@ -1193,6 +1499,7 @@ describe('PluginsView & mountPluginsPage', () => {
     const dark = signal(false);
     const reduced = signal(false);
 
+    const pluginsStore = createPluginsCatalogStore({ emitIntent: emitUiIntent });
     let mountedRef: ReturnType<typeof mountPluginsPage> | null = null;
     activeApp = mountLimApp(
       (scope) => {
@@ -1201,6 +1508,7 @@ describe('PluginsView & mountPluginsPage', () => {
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { plugins: pluginsStore },
         });
         return mountedRef.node;
       },
@@ -1376,8 +1684,8 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
           importing: false,
           canRemoveModel: false,
           items: [
-            { id: 'm1', name: '轻量模型', sizeMbText: '38.5 MB', local: false, selected: true },
-            { id: 'm2', name: '高清模型', sizeMbText: '96.0 MB', local: true, selected: false },
+            { id: 'm1', name: '轻量模型', sizeBytes: 38_500_000, local: false, selected: true },
+            { id: 'm2', name: '高清模型', sizeBytes: 96_000_000, local: true, selected: false },
           ],
         },
       }),
@@ -1426,8 +1734,8 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
           importing: false,
           canRemoveModel: true,
           items: [
-            { id: 'm1', name: '轻量模型', sizeMbText: '38.5 MB', local: false, selected: false },
-            { id: 'm2', name: '高清模型', sizeMbText: '96.0 MB', local: true, selected: true },
+            { id: 'm1', name: '轻量模型', sizeBytes: 38_500_000, local: false, selected: false },
+            { id: 'm2', name: '高清模型', sizeBytes: 96_000_000, local: true, selected: true },
           ],
         },
       }),
@@ -1465,11 +1773,16 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     });
     flushAll();
     expect(harness.findLiveTexts((t) => t === '正在下载 轻量模型  ·  65%')).toHaveLength(1);
-    // 4dp progress bar exists
+    // 4dp ProgressBar track with 65% inner fill exists
     const progressBarTracks = harness
       .walkSubtree(harness.root)
       .filter((n) => dimLength(harness.mock.getNodeStyle(n)?.size?.height) === 4);
-    expect(progressBarTracks.length).toBeGreaterThanOrEqual(2); // bg + fill
+    expect(progressBarTracks.length).toBeGreaterThanOrEqual(1);
+    const fillChild = harness.mock.core.engine.children(progressBarTracks[0]!)[0];
+    expect(fillChild).toBeDefined();
+    expect(
+      (harness.mock.getNodeStyle(fillChild!)?.size?.width as unknown as DimLike)?.value,
+    ).toBeCloseTo(0.65, 2);
     harness.interactions.dispatchClick(harness.findButtons('取消')[0]!);
     expect(intents).toEqual([{ kind: 'extensionAction', op: 'modelCancel', id: 'com.demo.ai' }]);
     intents.length = 0;
@@ -1536,26 +1849,31 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     const reduced = signal(false);
     const intents: UiIntent[] = [];
 
-    const store = createPluginDetailStore((i) => intents.push(i), {
-      pluginId: 'com.demo.eq',
-      present: true,
-      loading: false,
-      mbx: true,
-      item: sampleDetailItem({
-        frameInfo: 'RIFE 2x · 目标 60 fps · 已插入 120 帧 · 迟到 0 帧',
-        controller: {
-          error: '控制器超时',
-          job: {
-            text: '正在分析 · 50%',
-            failed: false,
-            running: true,
-            buttonLabel: '停止分析',
-            cancel: true,
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createPluginDetailStore(
+      { emitIntent: (i) => intents.push(i), overlay },
+      {
+        pluginId: 'com.demo.eq',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({
+          frameStats: { detail: 'RIFE 2x', effectiveFps: 60, inserted: 120, late: 0 },
+          controller: {
+            error: '控制器超时',
+            job: {
+              message: '正在分析',
+              progress: 0.5,
+              running: true,
+              cancelled: false,
+              failed: false,
+              hasArtifact: false,
+            },
+            commands: [{ key: 'measure', label: '测量响度' }],
           },
-          commands: [{ key: 'measure', label: '测量响度' }],
-        },
-      }),
-    });
+        }),
+      },
+    );
 
     activeApp = mountLimApp(
       (scope) =>
@@ -1573,9 +1891,13 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     );
     flushAll();
 
-    // 1. Controller retry, job button, command button
+    // 1. Controller retry, job button (derived '取消任务'), command button
+    expect(
+      harness.findLiveTexts((t) => t === 'RIFE 2x · 目标 60 fps · 已插入 120 帧 · 迟到 0 帧'),
+    ).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '正在分析 · 50%')).toHaveLength(1);
     harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '重试控制器')[0]!);
-    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '停止分析')[0]!);
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '取消任务')[0]!);
     harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '测量响度')[0]!);
 
     // 2. Preset chip click
@@ -1607,11 +1929,13 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
       harness.findA11yNodes((s) => s.label === '分析当前曲目')[0]!,
     );
 
-    // 6. Routing preset chip + manage scenes button
+    // 6. Routing preset chip + manage scenes button (opens pure-TS overlay menu)
     harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '原始分轨')[0]!);
     harness.interactions.dispatchClick(
       harness.findA11yNodes((s) => s.label === '管理分轨场景')[0]!,
     );
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(2)).toBeTrue(); // '应用 · 夜间模式'
 
     // 7. Order up / down
     harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '上移')[0]!);
@@ -1625,14 +1949,12 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
         kind: 'extensionAction',
         op: 'setPreset',
         id: 'com.demo.eq',
-        presetIndex: 1,
         presetLabel: '人声增强',
       },
       {
         kind: 'extensionAction',
         op: 'setParam',
         id: 'com.demo.eq',
-        index: 0,
         paramId: 'bypass',
         value: 0,
       },
@@ -1640,7 +1962,6 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
         kind: 'extensionAction',
         op: 'setParam',
         id: 'com.demo.eq',
-        index: 1,
         paramId: 'gain',
         value: 0.25,
       },
@@ -1648,13 +1969,19 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
         kind: 'extensionAction',
         op: 'setParam',
         id: 'com.demo.eq',
-        index: 1,
         paramId: 'gain',
         value: 0.75,
       },
       { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
       { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'dry' },
-      { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
+      { kind: 'run', command: 'ui.dismiss' },
+      {
+        kind: 'extensionAction',
+        op: 'graphOp',
+        id: 'com.demo.eq',
+        graphOp: 'restore',
+        value: '夜间模式',
+      },
       { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: -1 },
       { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: 1 },
     ]);
@@ -1695,7 +2022,7 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
             step: 3,
           },
         ],
-        routing: { ready: false, activeLabel: '人声置前', presets: [] },
+        routing: { ready: false, active: '人声置前', presets: [], saved: [] },
         order: { index: 0, count: 2, canUp: false, canDown: true },
       }),
     });
@@ -1800,13 +2127,14 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     const dark = signal(false);
     const reduced = signal(false);
 
-    // Compile-time check against router/pages.ts NativePage contract
+    // Compile-time check against NativePageContext + DomainStores contract
     const checkNativeMount: (
       scope: Parameters<typeof mountPluginDetailPage>[0],
-      ctx: NativePageContext,
+      ctx: NativePageContext & { readonly stores: DomainStores },
     ) => MountedNativePage = mountPluginDetailPage;
     expect(typeof checkNativeMount).toBe('function');
 
+    const detailStore = createPluginDetailStore({ emitIntent: emitUiIntent });
     let mountedRef: ReturnType<typeof mountPluginDetailPage> | null = null;
     activeApp = mountLimApp(
       (scope) => {
@@ -1815,6 +2143,7 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { pluginDetail: detailStore },
         });
         return mountedRef.node;
       },
@@ -2114,6 +2443,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         panel: {
           state: 'error',
           error: '面板脚本超出预算',
+          errorCode: 'panelRenderFailed',
           height: 0,
           mount: '',
           revision: 4,
@@ -2122,6 +2452,8 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
       }),
     });
     flushAll();
+
+    expect(harness.findLiveTexts((t) => t === '面板显示失败 · 面板脚本超出预算')).toHaveLength(1);
 
     expect(harness.activePanelBindings.size).toBe(0);
     expect(harness.panelUnbindCalls).toEqual([1]);

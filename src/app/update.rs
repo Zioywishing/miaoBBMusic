@@ -155,7 +155,12 @@ impl App {
         self.invalidate();
     }
 
-    pub(super) fn handle_update_checked(&mut self, id: u64, result: Result<CheckOutcome, String>) {
+    pub(super) fn handle_update_checked(
+        &mut self,
+        engine: &mut UiEngine,
+        id: u64,
+        result: Result<CheckOutcome, String>,
+    ) {
         if self.updater.check_task.as_ref().map(|(cur, _)| *cur) != Some(id) {
             return;
         }
@@ -177,7 +182,7 @@ impl App {
             }
             Ok(CheckOutcome::Available(manifest)) => {
                 let dialog = UpdateDialog::new(manifest, self.build_info.can_install_in_app());
-                self.open_prompt(Modal::Update(dialog));
+                self.open_prompt_with_engine(engine, Modal::Update(dialog));
             }
             Err(error) => {
                 self.notify(error);

@@ -12,7 +12,6 @@ export {
   type MessagesPageContext,
   type MountedMessagesPage,
 } from './view';
-export { messagePrompt as model } from './model';
 
 export function Messages(_input: PageInput, _state: Snapshot): Plan {
   return { ...scroll(), [template]: () => null };

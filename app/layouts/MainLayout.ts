@@ -8,8 +8,15 @@ import { LimNode, fixed } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import { screen } from '../theme/layout';
 import { template, type WidgetTree } from '../contracts/sections';
-import { compose, mountNativePage, resolveNativeRoute } from '../router/pages';
+import {
+  compose,
+  mountNativePage,
+  nativePageComposition,
+  nativePageMeta,
+  resolveNativeRoute,
+} from '../router/pages';
 import type { InteractionRegistry } from '@lim/signals-widgets';
+import type { DomainStores } from '../stores/domains';
 import type { ShellState } from './Shell';
 
 type Address = ShellState & {
@@ -27,6 +34,7 @@ export function MainLayout(
   reduced: () => boolean,
   binding: () => import('../contracts/sections').BoundPage | undefined,
   interactions: InteractionRegistry,
+  stores: DomainStores,
 ) {
   let activeNativeRoute: string | null = null;
   let activeNativeSync: ((input: Address) => void) | undefined;
@@ -38,12 +46,19 @@ export function MainLayout(
     const current = address();
     return current ? resolveNativeRoute(current) : null;
   });
+  const nativeMeta = computed(() => {
+    const current = address();
+    const route = nativeRoute();
+    return current && route !== null ? nativePageMeta(route, current) : null;
+  });
+  // Legacy `compose()` runs strictly for unmigrated M5/M6 pages (0 calls on M0–M4).
   const plan = computed(() => {
     const value = address();
-    return value ? compose({ ...value, ...committed()?.project() }) : null;
+    if (!value || nativeRoute() !== null) return null;
+    return compose({ ...value, ...committed()?.project() });
   });
-  const scrolling = computed(() => plan()?.surface === 'scroll');
-  const legacyScrolling = computed(() => nativeRoute() === null && scrolling());
+  const scrolling = computed(() => nativeRoute() !== null || plan()?.surface === 'scroll');
+  const legacyScrolling = computed(() => nativeRoute() === null && plan()?.surface === 'scroll');
   const rows = computed(() => {
     const current = address();
     if (nativeRoute() !== null) return [];
@@ -170,6 +185,7 @@ export function MainLayout(
         dark,
         reduced,
         interactions,
+        stores,
       });
       if (!mountedPage) return null;
       const sync = mountedPage.sync;
@@ -199,9 +215,10 @@ export function MainLayout(
     safeLeft: () => address()?.safeLeft ?? 0,
     safeRight: () => address()?.safeRight ?? 0,
     contentX: () => address()?.snapshot?.frame?.x ?? 0,
-    title: () => plan()?.title ?? '',
+    title: () => nativeMeta()?.title ?? plan()?.title ?? '',
     showBar: () => Boolean(scrolling() && address()?.snapshot?.bar),
-    showStatusFade: () => Boolean(scrolling() && !address()?.snapshot?.bar && plan()?.fade),
+    showStatusFade: () =>
+      Boolean(scrolling() && !address()?.snapshot?.bar && (nativeMeta()?.fade ?? plan()?.fade)),
     dark,
     reduced,
     interactions,
@@ -217,16 +234,20 @@ export function MainLayout(
   function present(input: Address) {
     const nextNative = resolveNativeRoute(input);
     batch(() => {
-      const incoming = binding();
-      incoming?.receive?.(input.snapshot);
-      committed(incoming);
+      if (nextNative === null) {
+        const incoming = binding();
+        incoming?.receive?.(input.snapshot);
+        committed(incoming);
+      } else {
+        committed(undefined);
+      }
       address(input);
       if (nextNative !== null && activeNativeRoute === nextNative) {
         activeNativeSync?.(input);
       }
     });
     flushAll();
-    const view = plan();
+    const view = nextNative !== null ? nativePageComposition(nextNative, input) : plan();
     if (!view) throw new Error('Missing current page');
     const outlets = Object.fromEntries(
       Array.from(mounts)
@@ -245,7 +266,7 @@ export function MainLayout(
       },
       viewport,
       offset: body.offset,
-      children: rows().map((item) => mounted(item.key)),
+      children: nextNative !== null ? [] : rows().map((item) => mounted(item.key)),
     };
   }
   return { nodes, present, foreground: () => mounted('foreground') };

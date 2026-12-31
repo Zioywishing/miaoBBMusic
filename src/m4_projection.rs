@@ -4,12 +4,13 @@
 //! Security & architectural invariants:
 //! - Zero Skia drawing, zero manual pixel coordinates, zero legacy `Row::Shelf`.
 //! - All covers/posters pass through `MediaImageStore` as opaque `"m:N"` keys.
-//! - All 64-bit entity IDs are serialized as strings or resolved on the host by index.
+//! - All 64-bit entity IDs are serialized as strings and matched strictly on the host.
 //! - `CardMenus` caches finite VM menu templates without retaining row or action payloads.
+
+#![forbid(unsafe_code)]
 
 use std::{borrow::Cow, collections::HashMap};
 
-use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 
 use crate::{
@@ -21,8 +22,6 @@ use crate::{
     library::{FolderHit, MenuSlot, Picker},
     model::{Action, Button, Page, Route},
 };
-
-const SEP: &str = " · ";
 
 fn s(value: &Value) -> &str {
     value.as_str().unwrap_or_default().trim()
@@ -46,15 +45,6 @@ fn first<'a>(value: &'a Value, keys: &[&str]) -> &'a str {
         .unwrap_or("")
 }
 
-fn join(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .copied()
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(SEP)
-}
-
 fn cover(item: &Value) -> &str {
     first(item, &["coverResourceId", "coverUrl", "coverId"])
 }
@@ -63,15 +53,57 @@ fn video_id(item: &Value) -> &str {
     first(item, &["videoId", "id", "bvid"])
 }
 
-fn param(key: &str, value: &str) -> Action {
-    Action::Run("ui.control", json!({ "kind": key, "value": value }))
+fn normalize_timestamp_ms(value: &Value) -> u64 {
+    let stamp = n(value);
+    if stamp == 0 {
+        0
+    } else if stamp < 1_000_000_000_000 {
+        stamp.saturating_mul(1000)
+    } else {
+        stamp
+    }
 }
 
-fn input_action(label: &str, value: &str, action: Action) -> Action {
-    Action::Input {
-        label: label.into(),
-        initial: value.into(),
-        submit: Box::new(action),
+fn leading_count(text: &str) -> u64 {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn unwrap_action(action: &Action) -> &Action {
+    match action {
+        Action::Confirm(_, inner) | Action::Input { submit: inner, .. } => unwrap_action(inner),
+        other => other,
+    }
+}
+
+fn action_runs(action: &Action, method: &str) -> bool {
+    matches!(unwrap_action(action), Action::Run(m, _) if *m == method)
+}
+
+fn action_contains_method(action: &Action, method: &str) -> bool {
+    match action {
+        Action::Run(m, _) => *m == method,
+        Action::Confirm(_, inner) | Action::Input { submit: inner, .. } => {
+            action_contains_method(inner, method)
+        }
+        Action::Menu(buttons) => buttons
+            .iter()
+            .any(|b| action_contains_method(&b.action, method)),
+        _ => false,
+    }
+}
+
+fn button_has_cloud_edit(btn: &Button, field: &str) -> bool {
+    match &btn.action {
+        Action::Input { submit, .. } => {
+            matches!(&**submit, Action::Run("cloudFavorites.edit", body) if body[field] == "$input")
+        }
+        Action::Confirm(_, inner) if field == "isPrivate" => {
+            matches!(&**inner, Action::Run("cloudFavorites.edit", body) if body["isPrivate"].is_boolean())
+        }
+        _ => false,
     }
 }
 
@@ -92,65 +124,6 @@ fn reset_history(route: &Route) -> Action {
         params["keyword"] = Value::Null;
     }
     Action::Replace(Route::new("history", params))
-}
-
-fn duration_label(ms: u64) -> String {
-    let seconds = ms / 1000;
-    if seconds >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-fn date_local(value: &Value) -> Option<DateTime<Local>> {
-    let stamp = n(value);
-    if stamp == 0 {
-        return None;
-    }
-    let ms = if stamp < 1_000_000_000_000 {
-        stamp * 1000
-    } else {
-        stamp
-    };
-    DateTime::from_timestamp_millis(ms.try_into().ok()?).map(|d| d.with_timezone(&Local))
-}
-
-fn play_count(count: u64, later: bool) -> String {
-    if later && count == 0 {
-        return String::new();
-    }
-    let (divisor, unit) = if count >= 100_000_000 {
-        (100_000_000., "亿")
-    } else if count >= 10_000 {
-        (10_000., "万")
-    } else {
-        return format!("{count}播放");
-    };
-    let value = count as f64 / divisor;
-    let tenths = (value * 10.).floor();
-    let rounded = tenths as u64 + u64::from(value.mul_add(10., -tenths) >= 0.5);
-    let number = format!("{}.{}", rounded / 10, rounded % 10);
-    let number = if later {
-        number.trim_end_matches(".0")
-    } else {
-        &number
-    };
-    format!("{number}{unit}播放")
-}
-
-fn history_bucket(stamp: &Value, today: chrono::NaiveDate) -> u8 {
-    match date_local(stamp).map(|d| (today - d.date_naive()).num_days()) {
-        Some(..=0) => 0,
-        Some(1) => 1,
-        Some(2..=6) => 2,
-        _ => 3,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +253,10 @@ enum CardIntent {
 struct Choice {
     label: String,
     action: CardIntent,
+    #[serde(default, rename = "confirmPrefix")]
+    confirm_prefix: String,
+    #[serde(default, rename = "confirmSuffix")]
+    confirm_suffix: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -335,7 +312,12 @@ impl CardMenus {
                     Action::Go(Route::new("space", json!({ "mid": v.item["authorId"] })))
                 }
                 Block if caps.author => Action::Confirm(
-                    format!("屏蔽「{}」？", v.author()),
+                    format!(
+                        "{}{}{}",
+                        choice.confirm_prefix,
+                        v.author(),
+                        choice.confirm_suffix
+                    ),
                     Box::new(Action::Run(
                         "blocklist.addUp",
                         json!({ "mid": v.item["authorId"], "name": v.author() }),
@@ -426,12 +408,6 @@ fn activity_entries(page: &Page) -> Vec<Video<'_>> {
         .collect()
 }
 
-fn sorted_history_entries(page: &Page) -> Vec<Video<'_>> {
-    let mut entries = activity_entries(page);
-    entries.sort_by_key(|v| std::cmp::Reverse(n(&v.item["_library"]["order"])));
-    entries
-}
-
 fn folder_paths<'a>(node: &'a Value, prefix: &str, out: &mut Vec<(&'a Value, String)>) {
     if !node.is_object() {
         return;
@@ -454,31 +430,12 @@ fn active_local_folder_id<'a>(route: &'a Route, page: &'a Page) -> &'a str {
         .unwrap_or_else(|| s(&route.params["folderId"]))
 }
 
-fn local_sort_id(route: &Route) -> &'static str {
-    match s(&route.params["localSort"]) {
-        "title" => "title",
-        "author" => "author",
-        "duration" => "duration",
-        _ => "added",
-    }
-}
-
-fn local_sort_label(sort_id: &str) -> &'static str {
-    match sort_id {
-        "title" => "标题",
-        "author" => "UP 主",
-        "duration" => "时长",
-        _ => "默认顺序",
-    }
-}
-
-fn filtered_local_entries<'a>(route: &Route, page: &'a Page) -> Vec<Video<'a>> {
+fn local_entries(page: &Page) -> Vec<Video<'_>> {
     let lookup: HashMap<_, _> = list(&page.extra["favoriteVideos"])
         .iter()
         .map(|item| (video_id(item), item))
         .collect();
-    let mut entries: Vec<Video<'a>> = page
-        .folders
+    page.folders
         .videos
         .iter()
         .filter_map(|hit| {
@@ -490,28 +447,7 @@ fn filtered_local_entries<'a>(route: &Route, page: &'a Page) -> Vec<Video<'a>> {
                 unavailable: item["invalid"] == true,
             })
         })
-        .collect();
-
-    let term = s(&route.params["localQuery"]).to_lowercase();
-    if !term.is_empty() {
-        entries.retain(|v| {
-            v.row.title.to_lowercase().contains(term.as_str())
-                || v.author().to_lowercase().contains(term.as_str())
-        });
-    }
-
-    match local_sort_id(route) {
-        "title" => entries.sort_by(|a, b| a.row.title.cmp(b.row.title)),
-        "author" => {
-            entries.sort_by(|a, b| a.author().cmp(b.author()).then_with(|| a.row.title.cmp(b.row.title)));
-        }
-        "duration" => {
-            entries.sort_by(|a, b| n(&b.item["durationMs"]).cmp(&n(&a.item["durationMs"])));
-        }
-        _ => {}
-    }
-
-    entries
+        .collect()
 }
 
 fn cloud_entries(page: &Page) -> Vec<Video<'_>> {
@@ -557,19 +493,15 @@ fn video_business_id(v: &Video<'_>) -> Option<String> {
     room.map(|room_id| format!("live:{room_id}"))
 }
 
-fn find_video_by_id_or_index<'a>(
-    entries: &[Video<'a>],
-    index: usize,
-    id: Option<&str>,
-) -> Option<Video<'a>> {
-    if let Some(target_id) = id.filter(|v| !v.is_empty()) {
-        entries
-            .iter()
-            .copied()
-            .find(|v| video_business_id(v).as_deref() == Some(target_id))
-    } else {
-        entries.get(index).copied()
+fn find_video_by_id<'a>(entries: &[Video<'a>], id: &str) -> Option<Video<'a>> {
+    let target_id = id.trim();
+    if target_id.is_empty() {
+        return None;
     }
+    entries
+        .iter()
+        .copied()
+        .find(|v| video_business_id(v).as_deref() == Some(target_id))
 }
 
 fn picker_row_business_id(row: &FolderHit, page: &Page) -> Option<String> {
@@ -631,108 +563,23 @@ fn project_video_item(
     index: usize,
     v: Video<'_>,
     source: Source,
-    route: &Route,
-    today: chrono::NaiveDate,
     media_images: &mut MediaImageStore,
 ) -> Value {
     let item = v.item;
     let invalid = v.unavailable;
-    let ms = n(&item["durationMs"]);
-    let pos = n(&item["positionMs"]);
-    let watched = item["watched"] == true;
-    let is_live = source == Source::History && item["business"] == "live";
+    let business = match s(&item["business"]) {
+        "pgc" => "pgc",
+        "live" => "live",
+        "article" => "article",
+        _ => "archive",
+    };
+    let is_live = source == Source::History && business == "live";
     let live_online = is_live && item["liveStatus"] == 1;
-    let is_article = source == Source::History && item["business"] == "article";
-
-    let progress: Option<f64> = if !invalid && !is_live && !is_article && ms > 0 {
-        if watched || pos.saturating_add(1500) >= ms {
-            Some(1.0)
-        } else if pos > 0 {
-            Some((pos as f64 / ms as f64).clamp(0.0, 1.0))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let duration_text = if !invalid && !is_live && !is_article && ms > 0 {
-        duration_label(ms)
-    } else {
-        String::new()
-    };
-
-    let mut author = v.author().to_owned();
-    if item["business"] == "pgc" {
-        let subtitle = join(&[s(&item["badge"]), s(&item["showTitle"])]);
-        if !subtitle.is_empty() {
-            author = subtitle;
-        }
-    }
-    if source == Source::Cloud && author.is_empty() {
-        author = "未知 UP 主".into();
-    }
-    if invalid && author.is_empty() && source == Source::Later {
-        author = "视频已失效".into();
-    }
-
-    let mut play_count_text = String::new();
-    let mut status_text = String::new();
-    if !invalid {
-        match source {
-            Source::Later => {
-                if watched {
-                    status_text = "已看完".into();
-                } else if pos > 0 {
-                    status_text = format!("看到 {}", duration_label(pos));
-                } else {
-                    play_count_text = play_count(n(&item["playCount"]), true);
-                }
-            }
-            Source::Cloud => {
-                play_count_text = play_count(n(&item["playCount"]), false);
-            }
-            Source::History => {
-                status_text = if is_live {
-                    String::new()
-                } else if is_article {
-                    "专栏文章".into()
-                } else if watched || (ms > 0 && pos.saturating_add(1500) >= ms) {
-                    "已看完".into()
-                } else if pos == 0 {
-                    "刚刚开始".into()
-                } else {
-                    format!("看到 {}", duration_label(pos))
-                };
-            }
-            Source::Local => {}
-        }
-    }
-
-    let time_text = if source == Source::History {
-        date_local(&item["watchedAt"]).map_or_else(String::new, |d| {
-            let searching =
-                route.params["tab"] == "cloud" && !s(&route.params["keyword"]).is_empty();
-            let fmt = if searching {
-                "%m-%d"
-            } else {
-                match (today - d.date_naive()).num_days() {
-                    ..=0 => "%H:%M",
-                    1 => "昨天 %H:%M",
-                    _ => "%m-%d",
-                }
-            };
-            d.format(fmt).to_string()
-        })
-    } else {
-        String::new()
-    };
-
     let author_num = n(&item["authorId"]);
     let can_open_author = !is_live
         && !invalid
         && author_num > 0
-        && item["business"] != "pgc"
+        && business != "pgc"
         && source != Source::Local;
 
     let cover_asset = if invalid || v.row.image.is_empty() {
@@ -760,11 +607,6 @@ fn project_video_item(
             || v.row.route().is_some_and(|r| r.name == "detail")
             || author_num > 0
     };
-    let date_bucket = if source == Source::History {
-        history_bucket(&item["watchedAt"], today)
-    } else {
-        0
-    };
 
     json!({
         "index": index,
@@ -772,54 +614,24 @@ fn project_video_item(
         "mediaKey": media_key,
         "coverAsset": cover_asset,
         "title": v.row.title,
-        "author": author,
+        "author": v.author(),
         "authorId": if author_num > 0 { author_num.to_string() } else { String::new() },
         "canOpenAuthor": can_open_author,
-        "durationText": duration_text,
-        "playCountText": play_count_text,
-        "statusText": status_text,
-        "timeText": time_text,
-        "progress": progress,
-        "watched": watched,
+        "durationMs": n(&item["durationMs"]),
+        "positionMs": n(&item["positionMs"]),
+        "playCount": n(&item["playCount"]),
+        "watchedAtMs": normalize_timestamp_ms(&item["watchedAt"]),
+        "order": n(&item["_library"]["order"]),
+        "business": business,
+        "badge": s(&item["badge"]),
+        "showTitle": s(&item["showTitle"]),
+        "watched": item["watched"] == true,
         "unavailable": invalid,
-        "isLive": is_live,
         "liveOnline": live_online,
-        "isArticle": is_article,
         "canOpen": !invalid && v.row.open != &Action::None,
         "hasMenu": has_menu,
         "canRemove": can_remove,
-        "dateBucket": date_bucket,
     })
-}
-
-fn library_top_tabs(active: &str, picker_only: bool) -> Value {
-    let all = [
-        ("local", "本地收藏"),
-        ("cloud", "B 站收藏"),
-        ("later", "稍后再看"),
-        ("pgc", "追番追剧"),
-    ];
-    let slice = if picker_only { &all[..2] } else { &all[..] };
-    Value::Array(
-        slice
-            .iter()
-            .map(|&(id, label)| {
-                json!({
-                    "id": id,
-                    "label": label,
-                    "active": id == active,
-                })
-            })
-            .collect(),
-    )
-}
-
-fn create_cloud_action(page: &Page) -> Action {
-    if page.folders.create.is_empty() {
-        Action::None
-    } else {
-        Action::Menu(page.folders.create.clone())
-    }
 }
 
 fn is_external_cloud(route: &Route, page: &Page) -> bool {
@@ -841,40 +653,6 @@ fn is_picker_mode(route: &Route, page: &Page) -> bool {
     (!s(&route.params["pick"]).is_empty() || is_organize_mode(route)) && !gate_required(page)
 }
 
-fn day_window(days: &[Value], date: &str) -> (usize, usize, usize) {
-    let today = days
-        .iter()
-        .position(|d| d["isToday"] == true)
-        .map(|i| i as isize)
-        .unwrap_or(-1);
-    let selected = if date.is_empty() {
-        None
-    } else {
-        days.iter().position(|d| s(&d["date"]) == date)
-    };
-    let len = days.len() as isize;
-    let start = (today - 3).min(len - 7).max(0) as usize;
-    let index = selected.unwrap_or_else(|| today.max(0) as usize);
-    let end = (start + 7).min(days.len());
-    (index, start, end)
-}
-
-fn weekday_label(day_of_week: u64, is_today: bool) -> &'static str {
-    if is_today {
-        return "今天";
-    }
-    match day_of_week {
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        6 => "周六",
-        7 => "周日",
-        _ => "",
-    }
-}
-
 fn read_picker(vm: &Program, route: &Route, page: &Page, pending: bool, loading: bool) -> Picker {
     Picker::read(
         vm,
@@ -886,6 +664,99 @@ fn read_picker(vm: &Program, route: &Route, page: &Page, pending: bool, loading:
     .unwrap_or_default()
 }
 
+fn cloud_folder_capabilities(
+    folder: &Value,
+    node: Option<&FolderHit>,
+    page: Option<&Page>,
+    external: bool,
+) -> Value {
+    let buttons = node.map_or(&[][..], |hit| hit.buttons.as_slice());
+    let collected = folder["ownership"] == "collected";
+    let is_default = folder["isDefault"] == true;
+    let has_folder = folder.is_object();
+    let menu_has_edits = page.is_none_or(|p| {
+        p.folders.menu.is_empty()
+            || p.folders
+                .menu
+                .iter()
+                .any(|slot| matches!(slot, MenuSlot::Edits(_)))
+    });
+    let menu_has_delete = page.is_none_or(|p| {
+        p.folders.menu.is_empty()
+            || p.folders
+                .menu
+                .iter()
+                .any(|slot| matches!(slot, MenuSlot::Delete(_)))
+    });
+    let menu_has_detach = page.is_none_or(|p| {
+        p.folders.menu.is_empty()
+            || p.folders
+                .menu
+                .iter()
+                .any(|slot| matches!(slot, MenuSlot::Detach))
+    });
+    let can_edit_title = menu_has_edits
+        && (buttons.iter().any(|b| button_has_cloud_edit(b, "title"))
+            || (!external && !collected && !is_default && has_folder && buttons.is_empty()));
+    let can_edit_intro = menu_has_edits
+        && (buttons.iter().any(|b| button_has_cloud_edit(b, "intro"))
+            || (!external && !collected && has_folder && buttons.is_empty()));
+    let can_toggle_privacy = menu_has_edits
+        && (buttons.iter().any(|b| button_has_cloud_edit(b, "isPrivate"))
+            || (!external && !collected && has_folder && buttons.is_empty()));
+    let can_delete = menu_has_delete
+        && (buttons
+            .iter()
+            .any(|b| action_runs(&b.action, "cloudFavorites.delete"))
+            || (!external && !collected && !is_default && has_folder && buttons.is_empty()));
+    let menu_bound_unsub = page.is_some_and(|p| {
+        p.folders.menu.iter().any(|slot| {
+            matches!(slot, MenuSlot::Bound(b) if action_runs(&b.action, "cloudFavorites.unsubscribe"))
+        })
+    });
+    let can_unsubscribe = menu_bound_unsub
+        || (menu_has_detach
+            && (buttons
+                .iter()
+                .any(|b| action_runs(&b.action, "cloudFavorites.unsubscribe"))
+                || (collected && buttons.is_empty())));
+    let can_import_local = match page {
+        Some(p) => {
+            p.folders.menu.iter().any(|slot| {
+                matches!(slot, MenuSlot::Bound(b) if action_contains_method(&b.action, "cloudFavorites.importLocal"))
+            }) || (p.folders.menu.is_empty()
+                && (n(&folder["mediaCount"]) > 0 || n(&p.extra["mediaCount"]) > 0))
+        }
+        None => n(&folder["mediaCount"]) > 0,
+    };
+    let can_export_m3u8 = page.is_some_and(|p| {
+        p.folders.menu.iter().any(|slot| {
+            matches!(slot, MenuSlot::Bound(b) if action_contains_method(&b.action, "library.exportM3u8"))
+        })
+    });
+    let can_refresh = match page {
+        Some(p) => {
+            p.folders
+                .menu
+                .iter()
+                .any(|slot| matches!(slot, MenuSlot::Bound(b) if b.action == Action::Refresh))
+                || (p.folders.menu.is_empty() && (has_folder || n(&p.extra["folderId"]) > 0))
+        }
+        None => true,
+    };
+
+    json!({
+        "canEditTitle": can_edit_title,
+        "canEditIntro": can_edit_intro,
+        "canTogglePrivacy": can_toggle_privacy,
+        "canDelete": can_delete,
+        "canUnsubscribe": can_unsubscribe,
+        "canImportLocal": can_import_local,
+        "canExportM3u8": can_export_m3u8,
+        "canRefresh": can_refresh,
+    })
+}
+
 /// Builds the read-only `FavoritesProjection` JSON for M4 `Favorites` (all 5 modes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn favorites_projection(
@@ -894,7 +765,6 @@ pub(crate) fn favorites_projection(
     page: &Page,
     loading: bool,
     pending: bool,
-    queue_visible: bool,
     coarse: bool,
     initial_scroll_y: f32,
     media_images: &mut MediaImageStore,
@@ -916,22 +786,7 @@ pub(crate) fn favorites_projection(
     } else {
         "local"
     };
-    let top_active = match mode {
-        "cloud" => "cloud",
-        "pgc" | "timeline" => "pgc",
-        "picker" => {
-            if tab == "cloud" {
-                "cloud"
-            } else {
-                "local"
-            }
-        }
-        _ => "local",
-    };
-    let top_tabs = library_top_tabs(top_active, picker && !organize);
-    let today = Local::now().date_naive();
 
-    let mut gate_payload = Value::Null;
     let mut local_payload = Value::Null;
     let mut cloud_payload = Value::Null;
     let mut picker_payload = Value::Null;
@@ -950,35 +805,45 @@ pub(crate) fn favorites_projection(
                     _ => "transfer",
                 }
             };
-            let title = match kind {
-                "move" => "移动至收藏夹",
-                "copy" => "复制至收藏夹",
-                "transfer" => "选择目标收藏夹",
-                _ => "收藏到",
-            };
             let draft = if !organize {
                 read_picker(vm, route, page, pending, loading)
             } else {
                 Picker::default()
             };
+            let mut local_nodes = Vec::new();
+            if !cloud {
+                folder_paths(&page.extra["favorites"], "", &mut local_nodes);
+            }
             let entries = &page.folders.nodes;
             let picker_loading = entries.is_empty() && loading;
             let rows: Vec<Value> = entries
                 .iter()
                 .enumerate()
                 .map(|(index, row)| {
-                    let count_text = row.meta.rsplit(SEP).next().unwrap_or_default();
+                    let fid =
+                        picker_row_business_id(row, page).unwrap_or_else(|| index.to_string());
+                    let media_count = if cloud {
+                        list(&page.extra["folders"])
+                            .get(row.source)
+                            .and_then(|f| f["mediaCount"].as_u64())
+                            .unwrap_or_else(|| {
+                                leading_count(row.meta.rsplit(" \u{00b7} ").next().unwrap_or(&row.meta))
+                            })
+                    } else {
+                        local_nodes
+                            .iter()
+                            .find(|(node, _)| s(&node["id"]) == fid)
+                            .filter(|(node, _)| node["videoIds"].is_array())
+                            .map(|(node, _)| list(&node["videoIds"]).len() as u64)
+                            .unwrap_or_else(|| leading_count(&row.meta))
+                    };
                     let (checked, can_click) = if organize {
                         let has_action = match kind {
                             "move" => row.buttons.iter().any(|b| {
-                                matches!(
-                                    &b.action,
-                                    Action::Confirm(_, inner)
-                                        if matches!(&**inner, Action::Run("cloudFavorites.moveResources", _))
-                                )
+                                action_runs(&b.action, "cloudFavorites.moveResources")
                             }),
                             "copy" => row.buttons.iter().any(|b| {
-                                matches!(&b.action, Action::Run("cloudFavorites.copyResources", _))
+                                action_runs(&b.action, "cloudFavorites.copyResources")
                             }),
                             _ => !row.buttons.is_empty(),
                         };
@@ -991,13 +856,11 @@ pub(crate) fn favorites_projection(
                             .unwrap_or((false, Action::None));
                         (sel, act != Action::None)
                     };
-                    let fid =
-                        picker_row_business_id(row, page).unwrap_or_else(|| index.to_string());
                     json!({
                         "index": index,
                         "id": fid,
                         "title": row.title,
-                        "countText": count_text,
+                        "mediaCount": media_count,
                         "checked": checked,
                         "isPrivate": row.private,
                         "disabled": pending || !can_click,
@@ -1014,13 +877,10 @@ pub(crate) fn favorites_projection(
                 "cloud": cloud,
                 "kind": kind,
                 "organize": organize,
-                "title": title,
                 "sourceTitle": s(&route.params["sourceTitle"]),
-                "submitLabel": if pending { "保存中…" } else { "完成" },
                 "canSubmit": !pending && can_submit,
                 "canCancel": !pending && can_cancel,
                 "canCreate": organize && !page.folders.create.is_empty(),
-                "emptyText": if organize { "暂无其他自建收藏夹" } else { "暂无可用的收藏夹" },
                 "error": !picker_loading && entries.is_empty() && page.extra["pickerError"] == true,
                 "loading": picker_loading,
                 "pending": pending,
@@ -1028,14 +888,7 @@ pub(crate) fn favorites_projection(
             });
         }
         "cloud" => {
-            if gate {
-                gate_payload = json!({
-                    "icon": "cloud",
-                    "title": "未登录 B 站账号",
-                    "hint": "登录后可同步浏览 B 站云端收藏夹、一键播放或导入本地",
-                    "buttonLabel": "去登录",
-                });
-            } else {
+            if !gate {
                 let external = is_external_cloud(route, page);
                 let raw_folders = list(&page.extra["folders"]);
                 let folder_rows: Vec<_> = page
@@ -1070,17 +923,19 @@ pub(crate) fn favorites_projection(
                         } else {
                             media_images.register_asset(&node.image)
                         };
-                        let count_text = format!("{} 个视频", n(&folder["mediaCount"]));
+                        let capabilities =
+                            cloud_folder_capabilities(folder, Some(node), None, external);
                         ordered_folders.push(json!({
                             "id": fid.to_string(),
                             "title": node.title,
-                            "meta": node.meta,
-                            "countText": count_text,
+                            "intro": s(&folder["intro"]),
+                            "ownerName": s(&folder["ownerName"]),
+                            "mediaCount": n(&folder["mediaCount"]),
                             "coverAsset": cover_asset,
                             "active": fid == selected,
                             "isPrivate": folder["isPrivate"] == true,
                             "subscribed": collected,
-                            "hasMenu": !node.buttons.is_empty(),
+                            "capabilities": capabilities,
                         }));
                     }
                 }
@@ -1090,54 +945,40 @@ pub(crate) fn favorites_projection(
                 } else {
                     s(&page.extra["title"])
                 };
+                let detail_owner_name = if !s(&current_folder["ownerName"]).is_empty() {
+                    s(&current_folder["ownerName"])
+                } else {
+                    s(&page.extra["ownerName"])
+                };
+                let detail_subscribed = current_folder["ownership"] == "collected"
+                    || page.extra["isSubscribed"] == true
+                    || route.params["subscribed"] == true;
                 let media_count = current_folder["mediaCount"]
                     .as_u64()
                     .unwrap_or_else(|| n(&page.extra["mediaCount"]));
-                let mut detail_subtitle = format!("共 {media_count} 个视频");
-                if current_folder["ownership"] == "collected" {
-                    detail_subtitle =
-                        join(&[&detail_subtitle, "订阅", s(&current_folder["ownerName"])]);
-                }
                 let detail_intro = if !s(&current_folder["intro"]).is_empty() {
                     s(&current_folder["intro"])
                 } else {
                     s(&page.extra["intro"])
                 };
-                let detail_menu = build_cloud_detail_menu(page, current.map(|(_, n)| n));
+                let detail_capabilities = cloud_folder_capabilities(
+                    current_folder,
+                    current.map(|(_, node)| node),
+                    Some(page),
+                    external,
+                );
                 let keyword = s(&route.params["keyword"]);
                 let active_order = match s(&route.params["order"]) {
                     "view" => "view",
                     "pubtime" => "pubtime",
                     _ => "mtime",
                 };
-                let orders = [
-                    ("mtime", "最近收藏"),
-                    ("view", "最多播放"),
-                    ("pubtime", "最新投稿"),
-                ]
-                .into_iter()
-                .map(|(id, label)| {
-                    json!({
-                        "id": id,
-                        "label": label,
-                        "active": id == active_order,
-                    })
-                })
-                .collect::<Vec<_>>();
                 let entries = cloud_entries(page);
                 let videos: Vec<Value> = entries
                     .iter()
                     .enumerate()
-                    .map(|(idx, &v)| {
-                        project_video_item(idx, v, Source::Cloud, route, today, media_images)
-                    })
+                    .map(|(idx, &v)| project_video_item(idx, v, Source::Cloud, media_images))
                     .collect();
-                let empty_text = if keyword.is_empty() {
-                    "这个收藏夹还是空的".to_owned()
-                } else {
-                    format!("未找到包含「{keyword}」的收藏视频")
-                };
-                let footer_text = format!("已加载全部 {} 个条目", videos.len());
                 cloud_payload = json!({
                     "external": external,
                     "folders": ordered_folders,
@@ -1146,21 +987,19 @@ pub(crate) fn favorites_projection(
                     "activeFolderId": if selected > 0 { selected.to_string() } else { String::new() },
                     "hasFolderParam": param_fid > 0,
                     "detailTitle": detail_title,
-                    "detailSubtitle": detail_subtitle,
+                    "detailOwnerName": detail_owner_name,
+                    "detailSubscribed": detail_subscribed,
                     "detailIntro": detail_intro,
                     "detailPrivate": current_folder["isPrivate"] == true,
                     "mediaCount": media_count,
                     "canCreate": !page.folders.create.is_empty(),
-                    "hasDetailMenu": !detail_menu.is_empty(),
-                    "showSearch": media_count >= 12 || !keyword.is_empty(),
+                    "detailCapabilities": detail_capabilities,
                     "keyword": keyword,
-                    "orders": orders,
+                    "activeOrder": active_order,
                     "videos": videos,
                     "resourcesError": page.extra["resourcesError"] == true,
                     "loading": loading && current.is_none() && entries.is_empty(),
                     "hasMore": page.next.is_some(),
-                    "emptyText": empty_text,
-                    "footerText": footer_text,
                 });
             }
         }
@@ -1173,86 +1012,10 @@ pub(crate) fn favorites_projection(
             let entries = list(&page.extra["items"]);
             let records = entries.len();
             let pgc_loading = loading && records == 0;
-            let total_str = page.extra["total"]
+            let total = page.extra["total"]
                 .as_u64()
-                .map(|x| x.to_string())
-                .or_else(|| {
-                    let t = s(&page.extra["total"]);
-                    (!t.is_empty()).then(|| t.to_owned())
-                })
-                .unwrap_or_else(|| records.to_string());
-            let kind_tabs = vec![
-                json!({
-                    "label": "追番",
-                    "active": follow_type == 1,
-                    "tab": "pgc",
-                    "followType": 1,
-                    "followStatus": if gate || pgc_loading { Value::Null } else { json!(follow_status) },
-                }),
-                json!({
-                    "label": "追剧",
-                    "active": follow_type == 2,
-                    "tab": "pgc",
-                    "followType": 2,
-                    "followStatus": if gate || pgc_loading { Value::Null } else { json!(follow_status) },
-                }),
-                json!({
-                    "label": "时间表",
-                    "active": false,
-                    "tab": "timeline",
-                }),
-            ];
-            let marks = ["想看", "在看", "看过"];
-            let status_labels = ["全部", "想看", "在看", "看过"];
-            let status_tabs: Vec<Value> = if gate {
-                Vec::new()
-            } else {
-                status_labels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &label)| {
-                        json!({
-                            "label": label,
-                            "active": follow_status as usize == i,
-                            "tab": "pgc",
-                            "followType": follow_type,
-                            "followStatus": i,
-                        })
-                    })
-                    .collect()
-            };
-            let notice = if gate {
-                json!({
-                    "title": "未登录 B 站账号",
-                    "hint": "登录后同步查看你的追番与追剧清单及续看进度，也可切至上方「时间表」免登录浏览本周新番排期",
-                    "buttonLabel": "去登录",
-                    "actionKind": "login",
-                })
-            } else if !pgc_loading && records == 0 {
-                if follow_status == 0 {
-                    json!({
-                        "title": if follow_type == 2 { "还没有追剧记录" } else { "还没有追番记录" },
-                        "hint": "可在搜索页「番剧 / 影视」或播放页一键加入",
-                        "buttonLabel": "去搜索发现",
-                        "actionKind": "search",
-                    })
-                } else {
-                    json!({
-                        "title": format!(
-                            "暂无「{}」的{}",
-                            status_labels[follow_status as usize],
-                            if follow_type == 2 { "影视" } else { "番剧" }
-                        ),
-                        "hint": "可在卡片更多菜单或播放页调整观影状态",
-                        "buttonLabel": "查看全部",
-                        "actionKind": "resetStatus",
-                        "followType": follow_type,
-                    })
-                }
-            } else {
-                Value::Null
-            };
-            let with_status = follow_status == 0;
+                .or_else(|| s(&page.extra["total"]).parse::<u64>().ok())
+                .unwrap_or(records as u64);
             let items: Vec<Value> = if gate || pgc_loading {
                 Vec::new()
             } else {
@@ -1261,23 +1024,6 @@ pub(crate) fn favorites_projection(
                     .enumerate()
                     .map(|(index, item)| {
                         let season_id = n(&item["seasonId"]);
-                        let status = n(&item["followStatus"]);
-                        let selected_mark = marks
-                            .get(status.saturating_sub(1) as usize)
-                            .copied()
-                            .unwrap_or("");
-                        let meta_text = join(&[
-                            s(&item["seasonTypeName"]),
-                            s(&item["indexShow"]),
-                            if with_status { selected_mark } else { "" },
-                        ]);
-                        let raw_progress = s(&item["progress"]);
-                        let watched = !raw_progress.is_empty() && raw_progress != "尚未观看";
-                        let progress_text = if watched {
-                            raw_progress.to_owned()
-                        } else {
-                            "尚未观看".to_owned()
-                        };
                         let raw_cover = cover(item);
                         let cover_asset = if raw_cover.is_empty() {
                             String::new()
@@ -1290,23 +1036,22 @@ pub(crate) fn favorites_projection(
                             "mediaKey": if season_id > 0 { format!("ss{season_id}") } else { String::new() },
                             "title": s(&item["title"]),
                             "coverAsset": cover_asset,
-                            "metaText": meta_text,
-                            "progressText": progress_text,
-                            "watched": watched,
-                            "followStatus": status,
+                            "seasonTypeName": s(&item["seasonTypeName"]),
+                            "indexShow": s(&item["indexShow"]),
+                            "rawProgress": s(&item["progress"]),
+                            "followStatus": n(&item["followStatus"]),
                         })
                     })
                     .collect()
             };
             pgc_payload = json!({
-                "kindTabs": kind_tabs,
-                "statusTabs": status_tabs,
-                "countText": if gate || pgc_loading { String::new() } else { format!("共 {total_str} 部") },
+                "authRequired": gate,
+                "followType": follow_type,
+                "followStatus": follow_status,
+                "total": total,
                 "loading": !gate && pgc_loading,
                 "hasMore": page.next.is_some(),
-                "notice": notice,
                 "items": items,
-                "footerText": format!("已显示全部 {total_str} 部"),
             });
         }
         "timeline" => {
@@ -1316,53 +1061,36 @@ pub(crate) fn favorites_projection(
             };
             let days = list(&page.extra["days"]);
             let req_date = s(&route.params["date"]);
-            let (selected_idx, start, end) = day_window(days, req_date);
-            let selected_day = days.get(selected_idx);
-            let calendar_loading = loading && days.is_empty();
-            let kind_tabs = vec![
-                json!({ "label": "追番", "active": false, "tab": "pgc", "followType": 1 }),
-                json!({ "label": "追剧", "active": false, "tab": "pgc", "followType": 2 }),
-                json!({ "label": "时间表", "active": true, "tab": "timeline" }),
-            ];
-            let type_tabs = [("番剧", 1u8), ("国创", 4u8)]
-                .into_iter()
-                .map(|(label, value)| {
-                    json!({
-                        "label": label,
-                        "active": timeline_type == value,
-                        "tab": "timeline",
-                        "timelineType": value,
-                    })
+            let selected_idx = page.extra["_library"]["index"]
+                .as_u64()
+                .map(|v| v as usize)
+                .filter(|&i| i < days.len())
+                .or_else(|| {
+                    if req_date.is_empty() {
+                        None
+                    } else {
+                        days.iter().position(|d| s(&d["date"]) == req_date)
+                    }
                 })
-                .collect::<Vec<_>>();
-            let selected_date = selected_day.map(|d| s(&d["date"])).unwrap_or("");
-            let day_tabs: Vec<Value> = days
-                .get(start..end)
-                .unwrap_or(&[])
+                .or_else(|| days.iter().position(|d| d["isToday"] == true))
+                .unwrap_or(0);
+            let selected_date = days
+                .get(selected_idx)
+                .map(|d| s(&d["date"]))
+                .unwrap_or(req_date);
+            let projected_days: Vec<Value> = days
                 .iter()
                 .map(|day| {
-                    let date_str = s(&day["date"]);
-                    let week = weekday_label(n(&day["dayOfWeek"]), day["isToday"] == true);
-                    let label = if date_str.is_empty() {
-                        week.to_owned()
-                    } else {
-                        format!("{week} {date_str}")
-                    };
                     json!({
-                        "label": label,
-                        "active": date_str == selected_date,
-                        "tab": "timeline",
-                        "timelineType": timeline_type,
-                        "date": date_str,
+                        "date": s(&day["date"]),
+                        "dayOfWeek": n(&day["dayOfWeek"]),
+                        "isToday": day["isToday"] == true,
+                        "episodeCount": list(&day["episodes"]).len(),
                     })
                 })
                 .collect();
-            let day_idx = page.extra["_library"]["index"]
-                .as_u64()
-                .map(|v| v as usize)
-                .unwrap_or(selected_idx);
             let episodes = days
-                .get(day_idx)
+                .get(selected_idx)
                 .map_or(&[][..], |d| list(&d["episodes"]));
             let items: Vec<Value> = page
                 .calendar
@@ -1370,10 +1098,6 @@ pub(crate) fn favorites_projection(
                 .enumerate()
                 .filter_map(|(index, slot)| {
                     let item = episodes.get(slot.index)?;
-                    let title = s(&item["title"]);
-                    let title_text = if title.is_empty() { "未命名番剧" } else { title };
-                    let pub_time = s(&item["pubTime"]);
-                    let pub_time_text = if pub_time.is_empty() { "--:--" } else { pub_time };
                     let raw_cover = cover(item);
                     let cover_asset = if raw_cover.is_empty() {
                         String::new()
@@ -1389,25 +1113,20 @@ pub(crate) fn favorites_projection(
                     Some(json!({
                         "index": index,
                         "mediaKey": media_key,
-                        "title": title_text,
+                        "title": s(&item["title"]),
                         "coverAsset": cover_asset,
-                        "pubTime": pub_time_text,
+                        "pubTime": s(&item["pubTime"]),
                         "stateText": slot.state,
                         "published": slot.published,
                         "followsText": s(&item["follows"]),
                     }))
                 })
                 .collect();
-            let count_text = selected_day
-                .map(|d| format!("当日 {} 部", list(&d["episodes"]).len()))
-                .unwrap_or_default();
             timeline_payload = json!({
-                "kindTabs": kind_tabs,
-                "typeTabs": type_tabs,
-                "dayTabs": day_tabs,
-                "countText": count_text,
-                "loading": calendar_loading,
-                "emptyText": "当天暂无排期更新",
+                "timelineType": timeline_type,
+                "selectedDate": selected_date,
+                "days": projected_days,
+                "loading": loading && days.is_empty(),
                 "items": items,
             });
         }
@@ -1415,6 +1134,7 @@ pub(crate) fn favorites_projection(
             let folder_list = &page.folders.nodes;
             let active_id = active_local_folder_id(route, page);
             let has_folder_param = !s(&route.params["folderId"]).is_empty();
+            let root_id = s(&page.extra["favorites"]["id"]);
             let mut paths = Vec::new();
             folder_paths(&page.extra["favorites"], "", &mut paths);
             let (selected_node, selected_path) = paths
@@ -1424,6 +1144,22 @@ pub(crate) fn favorites_projection(
                     (&page.extra["favorites"], s(&page.extra["favorites"]["name"])),
                     |(node, p)| (*node, p.as_str()),
                 );
+            let can_create = page
+                .folders
+                .create
+                .first()
+                .is_some_and(|b| b.action != Action::None);
+            let can_create_child = page
+                .folders
+                .create
+                .get(1)
+                .is_some_and(|b| b.action != Action::None);
+            let can_export_json = page.folders.menu.iter().any(|slot| {
+                matches!(slot, MenuSlot::Bound(b) if action_contains_method(&b.action, "library.exportJson"))
+            });
+            let can_export_m3u8 = page.folders.menu.iter().any(|slot| {
+                matches!(slot, MenuSlot::Bound(b) if action_contains_method(&b.action, "library.exportM3u8"))
+            });
             let folders: Vec<Value> = folder_list
                 .iter()
                 .filter_map(|hit| {
@@ -1434,17 +1170,48 @@ pub(crate) fn favorites_projection(
                     } else {
                         media_images.register_asset(&hit.image)
                     };
-                    let count_text = hit.meta.split('·').next().unwrap_or("").trim();
+                    let node_val = paths
+                        .iter()
+                        .find(|(node, _)| s(&node["id"]) == fid)
+                        .map(|(node, _)| *node);
+                    let media_count = node_val
+                        .filter(|node| node["videoIds"].is_array())
+                        .map(|node| list(&node["videoIds"]).len() as u64)
+                        .unwrap_or_else(|| leading_count(&hit.meta));
+                    let is_root = !root_id.is_empty() && fid == root_id;
+                    let has_rename_btn = hit
+                        .buttons
+                        .iter()
+                        .any(|b| action_runs(&b.action, "favorite.renameNode"));
+                    let has_delete_btn = hit
+                        .buttons
+                        .iter()
+                        .any(|b| action_runs(&b.action, "favorite.deleteNode"));
+                    let can_rename = !is_root
+                        && (has_rename_btn || (!root_id.is_empty() && hit.buttons.is_empty()));
+                    let can_delete = !is_root
+                        && (has_delete_btn || (!root_id.is_empty() && hit.buttons.is_empty()));
+                    let can_folder_create_child = can_create
+                        || can_create_child
+                        || (!fid.is_empty() && page.folders.create.is_empty());
+                    let can_folder_export_m3u8 =
+                        if fid == active_id && !page.folders.menu.is_empty() {
+                            can_export_m3u8
+                        } else {
+                            media_count > 0
+                        };
                     Some(json!({
                         "id": fid,
                         "title": hit.title,
-                        "meta": hit.meta,
-                        "countText": count_text,
+                        "mediaCount": media_count,
                         "coverAsset": cover_asset,
                         "active": fid == active_id,
                         "isPrivate": hit.private,
-                        "subscribed": false,
-                        "hasMenu": !hit.buttons.is_empty(),
+                        "canRename": can_rename,
+                        "canDelete": can_delete,
+                        "canCreateChild": can_folder_create_child,
+                        "canExportM3u8": can_folder_export_m3u8,
+                        "canExportJson": can_export_json,
                     }))
                 })
                 .collect();
@@ -1457,58 +1224,27 @@ pub(crate) fn favorites_projection(
                     })
                 })
                 .collect();
-            let query = s(&route.params["localQuery"]);
-            let sort_id = local_sort_id(route);
-            let sort_label = local_sort_label(sort_id);
-            let sort_choices: Vec<Value> = [
-                ("added", "默认顺序"),
-                ("title", "标题"),
-                ("author", "UP 主"),
-                ("duration", "时长"),
-            ]
-            .into_iter()
-            .map(|(id, label)| {
-                json!({
-                    "id": id,
-                    "label": label,
-                    "active": id == sort_id,
-                })
-            })
-            .collect();
-            let entries = filtered_local_entries(route, page);
+            let entries = local_entries(page);
             let videos: Vec<Value> = entries
                 .iter()
                 .enumerate()
-                .map(|(idx, &v)| {
-                    project_video_item(idx, v, Source::Local, route, today, media_images)
-                })
+                .map(|(idx, &v)| project_video_item(idx, v, Source::Local, media_images))
                 .collect();
             let detail_loading = loading && entries.is_empty() && !selected_node.is_object();
             let folder_loading = loading && folder_list.is_empty();
-            let detail_menu = build_local_detail_menu(page, active_id);
-            let empty_text = if !query.is_empty() {
-                format!("当前收藏夹中没有匹配「{query}」的视频")
-            } else {
-                "这个收藏夹还是空的".to_owned()
-            };
             local_payload = json!({
                 "folders": folders,
                 "activeFolderId": active_id,
                 "hasFolderParam": has_folder_param,
                 "selectedPath": selected_path,
-                "canCreate": page.folders.create.first().is_some_and(|b| b.action != Action::None),
-                "canCreateChild": page.folders.create.get(1).is_some_and(|b| b.action != Action::None),
-                "hasDetailMenu": !detail_menu.is_empty(),
-                "query": query,
-                "sortId": sort_id,
-                "sortLabel": sort_label,
-                "sortChoices": sort_choices,
+                "canCreate": can_create,
+                "canCreateChild": can_create_child,
+                "canExportJson": can_export_json,
+                "canExportM3u8": can_export_m3u8,
                 "childFolders": child_folders,
                 "videos": videos,
                 "loading": detail_loading,
                 "folderLoading": folder_loading,
-                "emptyText": empty_text,
-                "canClearQuery": !query.is_empty(),
             });
         }
     }
@@ -1516,9 +1252,7 @@ pub(crate) fn favorites_projection(
     json!({
         "mode": mode,
         "organize": organize,
-        "topTabs": top_tabs,
-        "gate": gate_payload,
-        "queueVisible": queue_visible,
+        "authRequired": gate,
         "loading": loading,
         "pending": pending,
         "coarse": coarse,
@@ -1529,66 +1263,6 @@ pub(crate) fn favorites_projection(
         "pgc": pgc_payload,
         "timeline": timeline_payload,
     })
-}
-
-fn build_local_detail_menu(page: &Page, active_id: &str) -> Vec<Button> {
-    let mut menu = page
-        .folders
-        .nodes
-        .iter()
-        .find_map(|hit| {
-            let r = RowRef::from_folder(hit).route()?;
-            (r.name == "favorites" && s(&r.params["folderId"]) == active_id)
-                .then(|| hit.buttons.clone())
-        })
-        .unwrap_or_default();
-    menu.extend(page.folders.menu.iter().filter_map(|slot| match slot {
-        MenuSlot::Bound(b) => Some(b.clone()),
-        _ => None,
-    }));
-    menu
-}
-
-fn build_cloud_detail_menu(page: &Page, selected: Option<&FolderHit>) -> Vec<Button> {
-    let bound = selected.map_or(&[][..], |hit| hit.buttons.as_slice());
-    page.folders
-        .menu
-        .iter()
-        .filter_map(|slot| match slot {
-            MenuSlot::Bound(b) => Some(b.clone()),
-            MenuSlot::Edits(label) => {
-                let edits: Vec<_> = bound
-                    .iter()
-                    .filter(|b| match &b.action {
-                        Action::Confirm(_, a) | Action::Input { submit: a, .. } => {
-                            matches!(&**a, Action::Run("cloudFavorites.edit", _))
-                        }
-                        _ => false,
-                    })
-                    .cloned()
-                    .collect();
-                (!edits.is_empty()).then(|| Button::new(label, Action::Menu(edits)))
-            }
-            MenuSlot::Delete(label) => bound.iter().find_map(|b| match &b.action {
-                Action::Confirm(_, action)
-                    if matches!(&**action, Action::Run("cloudFavorites.delete", _)) =>
-                {
-                    Some(Button::new(label, b.action.clone()))
-                }
-                _ => None,
-            }),
-            MenuSlot::Detach => bound
-                .iter()
-                .find(|b| {
-                    matches!(
-                        &b.action,
-                        Action::Confirm(_, a)
-                            if matches!(&**a, Action::Run("cloudFavorites.unsubscribe", _))
-                    )
-                })
-                .cloned(),
-        })
-        .collect()
 }
 
 /// Builds the read-only `HistoryProjection` JSON for M4 `History` (local & cloud).
@@ -1607,41 +1281,20 @@ pub(crate) fn history_projection(
     let page = hydrated.as_ref();
     let cloud = s(&route.params["tab"]) == "cloud";
     let gate = gate_required(page);
-    let top_tabs = json!([
-        { "id": "local", "label": "本地", "active": !cloud },
-        { "id": "cloud", "label": "B 站云端", "active": cloud },
-    ]);
 
     if gate {
         return json!({
             "cloud": cloud,
-            "gate": {
-                "icon": "history",
-                "title": "未登录 B 站账号",
-                "hint": "登录后同步查看 B 站云端观看历史，支持跨设备断点续播。",
-                "buttonLabel": "去登录",
-            },
-            "topTabs": top_tabs,
+            "authRequired": true,
             "loading": false,
             "pending": pending,
             "hasMore": false,
             "query": "",
-            "searching": false,
-            "showSearch": false,
-            "placeholder": "搜索 B 站云端历史…",
-            "countText": "",
-            "canClearLocal": false,
             "activeBusiness": "all",
-            "businessFilters": [],
-            "hasCloudMenu": false,
+            "totalRecords": 0,
             "paused": false,
-            "pausedLabel": "已暂停记录 B 站云端观看历史",
-            "resumeLabel": "恢复记录",
-            "searchBannerText": "",
-            "resetLabel": Value::Null,
-            "emptyText": "",
-            "footerText": "",
-            "groupLabels": ["今天", "昨天", "本周", "更早"],
+            "shadowError": false,
+            "hasPausedState": false,
             "items": [],
             "coarse": coarse,
             "initialScrollY": 0.0,
@@ -1649,123 +1302,39 @@ pub(crate) fn history_projection(
     }
 
     let query = history_query(route);
-    let filtered = !query.is_empty();
-    let searching = cloud && filtered;
     let total_records = list(&page.extra["items"]).len();
-    let count_text = if total_records > 0 {
-        format!("{total_records} 条记录")
-    } else {
-        String::new()
-    };
     let active_business = match s(&route.params["business"]) {
         "archive" => "archive",
         "pgc" => "pgc",
         "live" => "live",
         _ => "all",
     };
-    let business_meta = [
-        ("all", "全部", "云端"),
-        ("archive", "视频", "视频"),
-        ("pgc", "番剧", "番剧与影视"),
-        ("live", "直播", "直播"),
-    ];
-    let current_empty_label = business_meta
-        .iter()
-        .find(|&&(id, _, _)| id == active_business)
-        .map_or("云端", |&(_, _, empty)| empty);
-    let business_filters: Vec<Value> = if cloud {
-        business_meta
-            .iter()
-            .map(|&(id, label, _)| {
-                json!({
-                    "id": id,
-                    "label": label,
-                    "active": id == active_business,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let cloud_menu = build_history_cloud_menu(cloud, page);
+    let has_paused_state = page.extra["paused"].is_boolean();
     let paused = page.extra["paused"] == true;
-    let entries = sorted_history_entries(page);
-    let today = Local::now().date_naive();
+    let shadow_error = page.extra["shadowError"] == true;
+    let entries = activity_entries(page);
     let items: Vec<Value> = entries
         .iter()
         .enumerate()
-        .map(|(idx, &v)| project_video_item(idx, v, Source::History, route, today, media_images))
+        .map(|(idx, &v)| project_video_item(idx, v, Source::History, media_images))
         .collect();
-    let empty_text = if searching {
-        format!("未找到与“{query}”匹配的云端历史记录。")
-    } else if cloud {
-        format!("暂无{current_empty_label}观看历史")
-    } else if filtered {
-        "没有找到匹配的观看记录".to_owned()
-    } else {
-        "还没有观看历史".to_owned()
-    };
-    let reset_label = if filtered {
-        Some(if cloud { "清除搜索" } else { "清除筛选" })
-    } else {
-        None
-    };
 
     json!({
         "cloud": cloud,
-        "gate": Value::Null,
-        "topTabs": top_tabs,
+        "authRequired": false,
         "loading": loading && entries.is_empty(),
         "pending": pending,
         "hasMore": page.next.is_some(),
         "query": query,
-        "searching": searching,
-        "showSearch": cloud || total_records >= 10 || filtered,
-        "placeholder": if cloud { "搜索 B 站云端历史…" } else { "搜索历史记录" },
-        "countText": count_text,
-        "canClearLocal": !cloud && total_records > 0,
         "activeBusiness": active_business,
-        "businessFilters": business_filters,
-        "hasCloudMenu": !cloud_menu.is_empty(),
+        "totalRecords": total_records,
         "paused": paused,
-        "pausedLabel": "已暂停记录 B 站云端观看历史",
-        "resumeLabel": "恢复记录",
-        "searchBannerText": if searching { format!("关键词“{query}”的云端历史结果") } else { String::new() },
-        "resetLabel": reset_label,
-        "emptyText": empty_text,
-        "footerText": if searching { "已显示全部搜索结果" } else { "已显示全部云端历史" },
-        "groupLabels": ["今天", "昨天", "本周", "更早"],
+        "shadowError": shadow_error,
+        "hasPausedState": has_paused_state,
         "items": items,
         "coarse": coarse,
         "initialScrollY": initial_scroll_y.max(0.0),
     })
-}
-
-fn build_history_cloud_menu(cloud: bool, page: &Page) -> Vec<Button> {
-    if !cloud || !page.extra["items"].is_array() {
-        return Vec::new();
-    }
-    let mut menu = Vec::new();
-    if page.extra["shadowError"] == true {
-        menu.push(Button::new("无法读取云端记录状态，重试", Action::Refresh));
-    }
-    if let Some(paused) = page.extra["paused"].as_bool() {
-        menu.push(
-            Button::new(
-                "暂停记录云端历史",
-                Action::Run("history.cloudShadowSet", json!({ "paused": !paused })),
-            )
-            .active(paused),
-        );
-    }
-    menu.push(Button::new(
-        "清空云端历史",
-        Action::Confirm(
-            "清空 B 站账号下的全部观看历史？其他设备上的云端记录也会删除。".into(),
-            Box::new(Action::Run("history.cloudClear", json!({}))),
-        ),
-    ));
-    menu
 }
 
 /// Builds the read-only `WatchLaterProjection` JSON for M4 `WatchLater`.
@@ -1776,7 +1345,6 @@ pub(crate) fn watch_later_projection(
     page: &Page,
     loading: bool,
     pending: bool,
-    queue_visible: bool,
     coarse: bool,
     initial_scroll_y: f32,
     media_images: &mut MediaImageStore,
@@ -1784,30 +1352,15 @@ pub(crate) fn watch_later_projection(
     let hydrated = hydrate_library_page(vm, route, page, loading);
     let page = hydrated.as_ref();
     let gate = gate_required(page);
-    let top_tabs = library_top_tabs("later", false);
 
     if gate {
         return json!({
-            "gate": {
-                "icon": "later",
-                "title": "未登录 B 站账号",
-                "hint": "登录后管理 B 站稍后再看",
-                "buttonLabel": "去登录",
-            },
-            "topTabs": top_tabs,
+            "authRequired": true,
             "loading": false,
             "pending": pending,
             "filterPending": false,
-            "allLabel": "全部",
-            "unfinishedLabel": "未看完",
             "totalCount": 0,
             "watchedCount": 0,
-            "queueVisible": queue_visible,
-            "showQueue": false,
-            "hasCleanMenu": false,
-            "emptyText": "",
-            "hintText": "",
-            "resetLabel": Value::Null,
             "items": [],
             "coarse": coarse,
             "initialScrollY": 0.0,
@@ -1821,67 +1374,24 @@ pub(crate) fn watch_later_projection(
         || route.params["pending"] == true
         || s(&route.params["filter"]) == "unwatched";
     let show_loading = loading && total == 0;
-    let label = |name: &str, count: usize| {
-        if show_loading {
-            name.to_owned()
-        } else {
-            format!("{name} {count}")
-        }
-    };
-    let all_label = label("全部", total);
-    let unfinished_label = label("未看完", total.saturating_sub(watched));
     let entries = activity_entries(page);
-    let today = Local::now().date_naive();
     let items: Vec<Value> = entries
         .iter()
         .enumerate()
-        .map(|(idx, &v)| project_video_item(idx, v, Source::Later, route, today, media_images))
+        .map(|(idx, &v)| project_video_item(idx, v, Source::Later, media_images))
         .collect();
-    let clean_menu = build_watch_later_clean_menu(total, watched);
 
     json!({
-        "gate": Value::Null,
-        "topTabs": top_tabs,
+        "authRequired": false,
         "loading": show_loading,
         "pending": pending,
         "filterPending": filter_pending,
-        "allLabel": all_label,
-        "unfinishedLabel": unfinished_label,
         "totalCount": total,
         "watchedCount": watched,
-        "queueVisible": queue_visible,
-        "showQueue": total > 0,
-        "hasCleanMenu": !clean_menu.is_empty(),
-        "emptyText": if filter_pending { "列表里的视频都看完了" } else { "稍后再看列表为空" },
-        "hintText": if filter_pending { "" } else { "可在任意视频卡片「⋯」或播放页一键加入" },
-        "resetLabel": if filter_pending { Some(&all_label) } else { None },
         "items": items,
         "coarse": coarse,
         "initialScrollY": initial_scroll_y.max(0.0),
     })
-}
-
-fn build_watch_later_clean_menu(total: usize, watched: usize) -> Vec<Button> {
-    let mut menu = Vec::new();
-    if watched > 0 {
-        menu.push(Button::new(
-            "清理已看完",
-            Action::Confirm(
-                "从稍后再看移除所有已看完的视频？".into(),
-                Box::new(Action::Run("watchLater.clearViewed", json!({}))),
-            ),
-        ));
-    }
-    if total > 0 {
-        menu.push(Button::new(
-            "清空列表",
-            Action::Confirm(
-                "清空 B 站稍后再看的全部视频？".into(),
-                Box::new(Action::Run("watchLater.clearAll", json!({}))),
-            ),
-        ));
-    }
-    menu
 }
 
 fn resolve_video_menu(
@@ -1988,7 +1498,7 @@ pub(crate) fn resolve_favorites_action(
                 );
                 (action, None)
             } else {
-                let mut next = page
+                let next = page
                     .folders
                     .nodes
                     .iter()
@@ -1998,7 +1508,6 @@ pub(crate) fn resolve_favorites_action(
                             .then(|| r.clone())
                     })
                     .unwrap_or_else(|| Route::new("favorites", json!({ "folderId": folder_id })));
-                next.params["localSort"] = route.params["localSort"].clone();
                 let action = if *replace {
                     Action::Replace(next)
                 } else {
@@ -2006,84 +1515,6 @@ pub(crate) fn resolve_favorites_action(
                 };
                 (action, None)
             }
-        }
-        FavoritesActionOp::OpenFolderMenu {
-            scope,
-            folder_id,
-            anchor,
-        } => {
-            let buttons = if *scope == "cloud" {
-                let target_fid = folder_id.parse::<u64>().unwrap_or(0);
-                page.folders
-                    .nodes
-                    .iter()
-                    .find(|hit| {
-                        RowRef::from_folder(hit)
-                            .route()
-                            .is_some_and(|r| n(&r.params["folderId"]) == target_fid)
-                    })
-                    .map(|hit| hit.buttons.clone())
-                    .unwrap_or_default()
-            } else {
-                page.folders
-                    .nodes
-                    .iter()
-                    .find(|hit| {
-                        RowRef::from_folder(hit)
-                            .route()
-                            .is_some_and(|r| s(&r.params["folderId"]) == folder_id)
-                    })
-                    .map(|hit| hit.buttons.clone())
-                    .unwrap_or_default()
-            };
-            let action = if buttons.is_empty() {
-                Action::None
-            } else {
-                Action::Menu(buttons)
-            };
-            (action, *anchor)
-        }
-        FavoritesActionOp::OpenFolderSelectMenu { anchor } => {
-            let active_id = active_local_folder_id(route, page);
-            let mut paths = Vec::new();
-            folder_paths(&page.extra["favorites"], "", &mut paths);
-            let choices: Vec<Button> = paths
-                .iter()
-                .map(|(node, label)| {
-                    let id = s(&node["id"]);
-                    let mut next = Route::new("favorites", json!({ "folderId": id }));
-                    next.params["localSort"] = route.params["localSort"].clone();
-                    Button::new(label, Action::Replace(next)).active(id == active_id)
-                })
-                .collect();
-            let action = if choices.is_empty() {
-                Action::None
-            } else {
-                Action::Menu(choices)
-            };
-            (action, *anchor)
-        }
-        FavoritesActionOp::OpenSortMenu { anchor } => {
-            let active = local_sort_id(route);
-            let choices: Vec<Button> = [
-                ("added", "默认顺序"),
-                ("title", "标题"),
-                ("author", "UP 主"),
-                ("duration", "时长"),
-            ]
-            .into_iter()
-            .map(|(id, label)| Button::new(label, param("localSort", id)).active(id == active))
-            .collect();
-            (Action::Menu(choices), *anchor)
-        }
-        FavoritesActionOp::SetLocalQuery { query } => (param("localQuery", query), None),
-        FavoritesActionOp::SetLocalSort { sort } => (param("localSort", sort), None),
-        FavoritesActionOp::PromptLocalQuery => {
-            let current = s(&route.params["localQuery"]);
-            (
-                input_action("筛选当前收藏夹", current, param("localQuery", "$input")),
-                None,
-            )
         }
         FavoritesActionOp::SetCloudOrder { order } => {
             let mut params = route.params.clone();
@@ -2113,133 +1544,329 @@ pub(crate) fn resolve_favorites_action(
             }
             (Action::Replace(Route::new("favorites", params)), None)
         }
-        FavoritesActionOp::PromptCloudKeyword => {
-            let current = s(&route.params["keyword"]);
-            let mut next = route.params.clone();
-            let actual = page.extra["folderId"]
-                .as_u64()
-                .or_else(|| s(&page.extra["folderId"]).parse().ok())
-                .unwrap_or_else(|| n(&route.params["folderId"]));
-            if actual > 0 {
-                next["folderId"] = json!(actual);
+        FavoritesActionOp::CreateLocalFolder { parent_id, name } => {
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                return (Action::None, None);
             }
-            next["keyword"] = json!("$input");
+            let root_id = s(&page.extra["favorites"]["id"]);
+            let parent = parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(if root_id.is_empty() { "root" } else { root_id });
             (
-                input_action(
-                    "搜索收藏夹内视频",
-                    current,
-                    Action::Replace(Route::new("favorites", next)),
+                Action::Run(
+                    "favorite.createFolder",
+                    json!({ "parentId": parent, "name": trimmed_name }),
                 ),
                 None,
             )
         }
-        FavoritesActionOp::CreateFolder { scope, anchor } => {
-            if *scope == "cloud" || organize {
-                (create_cloud_action(page), *anchor)
-            } else {
-                let idx = if anchor.is_some()
-                    && !s(&route.params["folderId"]).is_empty()
-                    && page.folders.create.len() > 1
-                {
-                    1
-                } else {
-                    0
-                };
-                let action = page
-                    .folders
-                    .create
-                    .get(idx)
-                    .or_else(|| page.folders.create.first())
-                    .map_or(Action::None, |b| b.action.clone());
-                (action, *anchor)
+        FavoritesActionOp::RenameLocalFolder { folder_id, name } => {
+            let fid = folder_id.trim();
+            let trimmed_name = name.trim();
+            let root_id = s(&page.extra["favorites"]["id"]);
+            if fid.is_empty() || trimmed_name.is_empty() || (!root_id.is_empty() && fid == root_id)
+            {
+                return (Action::None, None);
             }
+            (
+                Action::Run(
+                    "favorite.renameNode",
+                    json!({ "nodeId": fid, "name": trimmed_name }),
+                ),
+                None,
+            )
         }
-        FavoritesActionOp::OpenDetailMenu { scope, anchor } => {
-            let buttons = if *scope == "cloud" {
-                let raw_folders = list(&page.extra["folders"]);
-                let selected = page.extra["folderId"]
-                    .as_u64()
-                    .or_else(|| s(&page.extra["folderId"]).parse().ok())
-                    .unwrap_or_else(|| n(&route.params["folderId"]));
-                let current = page.folders.nodes.iter().find(|hit| {
-                    raw_folders
-                        .get(hit.source)
-                        .is_some_and(|f| n(&f["id"]) == selected)
-                });
-                build_cloud_detail_menu(page, current)
-            } else {
-                build_local_detail_menu(page, active_local_folder_id(route, page))
-            };
-            let action = if buttons.is_empty() {
-                Action::None
-            } else {
-                Action::Menu(buttons)
-            };
-            (action, *anchor)
+        FavoritesActionOp::DeleteLocalFolder { folder_id } => {
+            let fid = folder_id.trim();
+            let root_id = s(&page.extra["favorites"]["id"]);
+            if fid.is_empty() || (!root_id.is_empty() && fid == root_id) {
+                return (Action::None, None);
+            }
+            (
+                Action::Run("favorite.deleteNode", json!({ "nodeId": fid })),
+                None,
+            )
         }
-        FavoritesActionOp::PlayAll | FavoritesActionOp::EnqueueAll => {
-            let start = matches!(op, FavoritesActionOp::PlayAll);
+        FavoritesActionOp::CreateCloudFolder { title, is_private } => {
+            let trimmed_title = title.trim();
+            if trimmed_title.is_empty() {
+                return (Action::None, None);
+            }
+            (
+                Action::Run(
+                    "cloudFavorites.create",
+                    json!({ "title": trimmed_title, "isPrivate": is_private }),
+                ),
+                None,
+            )
+        }
+        FavoritesActionOp::EditCloudFolder {
+            folder_id,
+            title,
+            intro,
+            is_private,
+        } => {
+            let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
+                return (Action::None, None);
+            };
+            let folder = list(&page.extra["folders"])
+                .iter()
+                .find(|f| n(&f["id"]) == fid);
+            if folder.is_some_and(|f| f["ownership"] == "collected") {
+                return (Action::None, None);
+            }
+            let is_default = folder.is_some_and(|f| f["isDefault"] == true);
+            let existing_title = folder
+                .map(|f| s(&f["title"]))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| s(&page.extra["title"]));
+            let existing_intro = folder
+                .map(|f| s(&f["intro"]))
+                .unwrap_or_else(|| s(&page.extra["intro"]));
+            let existing_private = folder.is_some_and(|f| f["isPrivate"] == true);
+            if is_default
+                && title
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|next| next != existing_title)
+                && intro.is_none()
+                && is_private.is_none()
+            {
+                return (Action::None, None);
+            }
+            let next_title = if is_default {
+                existing_title
+            } else {
+                title.as_deref().map(str::trim).unwrap_or(existing_title)
+            };
+            if next_title.is_empty() {
+                return (Action::None, None);
+            }
+            let next_intro = intro.as_deref().unwrap_or(existing_intro);
+            let next_private = is_private.unwrap_or(existing_private);
+            let ownership = folder
+                .map(|f| s(&f["ownership"]))
+                .filter(|v| !v.is_empty())
+                .unwrap_or("created");
+            (
+                Action::Run(
+                    "cloudFavorites.edit",
+                    json!({
+                        "folderId": fid,
+                        "title": next_title,
+                        "intro": next_intro,
+                        "isPrivate": next_private,
+                        "isDefault": is_default,
+                        "ownership": ownership,
+                    }),
+                ),
+                None,
+            )
+        }
+        FavoritesActionOp::DeleteCloudFolder { folder_id } => {
+            let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
+                return (Action::None, None);
+            };
+            let folder = list(&page.extra["folders"])
+                .iter()
+                .find(|f| n(&f["id"]) == fid);
+            if folder.is_some_and(|f| f["ownership"] == "collected" || f["isDefault"] == true) {
+                return (Action::None, None);
+            }
+            (
+                Action::Run(
+                    "cloudFavorites.delete",
+                    json!({ "folderId": fid, "isDefault": false, "ownership": "created" }),
+                ),
+                None,
+            )
+        }
+        FavoritesActionOp::UnsubscribeCloudFolder { folder_id } => {
+            let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
+                return (Action::None, None);
+            };
+            (
+                Action::Run("cloudFavorites.unsubscribe", json!({ "folderId": fid })),
+                None,
+            )
+        }
+        FavoritesActionOp::ImportCloudFolder {
+            folder_id,
+            target_folder_id,
+            name,
+        } => {
+            let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
+                return (Action::None, None);
+            };
+            let trimmed_name = name.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            let trimmed_target = target_folder_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let root_id = s(&page.extra["favorites"]["id"]);
+            let default_parent = if root_id.is_empty() { "root" } else { root_id };
+            let payload = if let Some(new_name) = trimmed_name {
+                json!({
+                    "folderId": fid,
+                    "parentId": trimmed_target.unwrap_or(default_parent),
+                    "name": new_name,
+                })
+            } else if let Some(target_id) = trimmed_target {
+                json!({
+                    "folderId": fid,
+                    "targetId": target_id,
+                })
+            } else {
+                let fallback_name = list(&page.extra["folders"])
+                    .iter()
+                    .find(|f| n(&f["id"]) == fid)
+                    .map(|f| s(&f["title"]))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| s(&page.extra["title"]));
+                if fallback_name.is_empty() {
+                    return (Action::None, None);
+                }
+                json!({
+                    "folderId": fid,
+                    "parentId": default_parent,
+                    "name": fallback_name,
+                })
+            };
+            (Action::Run("cloudFavorites.importLocal", payload), None)
+        }
+        FavoritesActionOp::ExportFolderM3u8 { scope, folder_id } => {
+            let fid = folder_id.trim();
+            if *scope != "local" || fid.is_empty() {
+                return (Action::None, None);
+            }
+            (
+                Action::Input {
+                    label: String::new(),
+                    initial: String::new(),
+                    submit: Box::new(Action::Run(
+                        "library.exportM3u8",
+                        json!({ "nodeId": fid, "path": "$input" }),
+                    )),
+                },
+                None,
+            )
+        }
+        FavoritesActionOp::OrganizeTransfer {
+            target_folder_id,
+            mode,
+        } => {
+            if pending || !organize {
+                return (Action::None, None);
+            }
+            let Some(target_fid) = target_folder_id
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+            else {
+                return (Action::None, None);
+            };
+            let src_fid = n(&route.params["srcFolderId"]);
+            let aid = n(&route.params["aid"]);
+            if src_fid == 0 || src_fid == target_fid || aid == 0 {
+                return (Action::None, None);
+            }
+            let target_is_collected = list(&page.extra["folders"])
+                .iter()
+                .find(|f| n(&f["id"]) == target_fid)
+                .is_some_and(|f| f["ownership"] == "collected");
+            if target_is_collected {
+                return (Action::None, None);
+            }
+            let method = match *mode {
+                "move" => "cloudFavorites.moveResources",
+                "copy" => "cloudFavorites.copyResources",
+                _ => return (Action::None, None),
+            };
+            (
+                Action::Run(
+                    method,
+                    json!({
+                        "srcFolderId": src_fid,
+                        "targetFolderId": target_fid,
+                        "aids": [aid],
+                    }),
+                ),
+                None,
+            )
+        }
+        FavoritesActionOp::PlayAll { ids } | FavoritesActionOp::EnqueueAll { ids } => {
+            let start = matches!(op, FavoritesActionOp::PlayAll { .. });
             let entries = if tab == "cloud" {
                 cloud_entries(page)
             } else {
-                filtered_local_entries(route, page)
+                local_entries(page)
             };
-            let items: Vec<Value> = entries
-                .iter()
-                .filter(|v| !v.unavailable && v.row.route().is_some_and(|r| r.name == "detail"))
-                .map(Video::queue)
-                .collect();
+            let items: Vec<Value> = if let Some(ordered_ids) = ids {
+                ordered_ids
+                    .iter()
+                    .filter_map(|id| find_video_by_id(&entries, id))
+                    .filter(|v| !v.unavailable && v.row.route().is_some_and(|r| r.name == "detail"))
+                    .map(|v| v.queue())
+                    .collect()
+            } else {
+                entries
+                    .iter()
+                    .filter(|v| !v.unavailable && v.row.route().is_some_and(|r| r.name == "detail"))
+                    .map(Video::queue)
+                    .collect()
+            };
             (queue_action(start, &items), None)
         }
-        FavoritesActionOp::OpenVideo { index } => {
+        FavoritesActionOp::OpenVideo { id } => {
             let entries = if tab == "cloud" {
                 cloud_entries(page)
             } else {
-                filtered_local_entries(route, page)
+                local_entries(page)
             };
-            let action = entries
-                .get(*index)
+            let action = find_video_by_id(&entries, id)
                 .filter(|v| !v.unavailable)
                 .map_or(Action::None, |v| v.row.open.clone());
             (action, None)
         }
-        FavoritesActionOp::RemoveVideo { index, id } => {
+        FavoritesActionOp::RemoveVideo { id } => {
             let entries = if tab == "cloud" {
                 cloud_entries(page)
             } else {
-                filtered_local_entries(route, page)
+                local_entries(page)
             };
-            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
-                .map_or(Action::None, resolve_video_remove);
+            let action = find_video_by_id(&entries, id).map_or(Action::None, resolve_video_remove);
             (action, None)
         }
         FavoritesActionOp::OpenVideoAuthor { mid } => {
             (Action::Go(Route::new("space", json!({ "mid": mid }))), None)
         }
-        FavoritesActionOp::OpenVideoMenu { index, anchor } => {
+        FavoritesActionOp::OpenVideoMenu { id, anchor } => {
             let (source, entries) = if tab == "cloud" {
                 (Source::Cloud, cloud_entries(page))
             } else {
-                (Source::Local, filtered_local_entries(route, page))
+                (Source::Local, local_entries(page))
             };
-            let action = entries.get(*index).map_or(Action::None, |&v| {
+            let action = find_video_by_id(&entries, id).map_or(Action::None, |v| {
                 resolve_video_menu(vm, card_menus, v, source, queue_visible)
             });
             (action, *anchor)
         }
-        FavoritesActionOp::PickerToggle { index, id } => {
+        FavoritesActionOp::PickerToggle { id } => {
             if pending {
                 return (Action::None, None);
             }
-            let resolved_index = if let Some(target_id) = id.as_deref().filter(|v| !v.is_empty()) {
-                let Some(pos) = page.folders.nodes.iter().position(|row| {
-                    picker_row_business_id(row, page).as_deref() == Some(target_id)
-                }) else {
-                    return (Action::None, None);
-                };
-                pos
-            } else {
-                *index
+            let target_id = id.trim();
+            if target_id.is_empty() {
+                return (Action::None, None);
+            }
+            let Some(resolved_index) = page.folders.nodes.iter().position(|row| {
+                picker_row_business_id(row, page).as_deref() == Some(target_id)
+            }) else {
+                return (Action::None, None);
             };
             if organize {
                 let kind = s(&route.params["mode"]);
@@ -2251,26 +1878,17 @@ pub(crate) fn resolve_favorites_action(
                         "move" => row
                             .buttons
                             .iter()
-                            .find_map(|btn| match &btn.action {
-                                Action::Confirm(_, inner)
-                                    if matches!(
-                                        &**inner,
-                                        Action::Run("cloudFavorites.moveResources", _)
-                                    ) =>
-                                {
-                                    Some(btn.action.clone())
-                                }
-                                _ => None,
+                            .find_map(|btn| {
+                                action_runs(&btn.action, "cloudFavorites.moveResources")
+                                    .then(|| btn.action.clone())
                             })
                             .unwrap_or(Action::None),
                         "copy" => row
                             .buttons
                             .iter()
-                            .find_map(|btn| match &btn.action {
-                                Action::Run("cloudFavorites.copyResources", _) => {
-                                    Some(btn.action.clone())
-                                }
-                                _ => None,
+                            .find_map(|btn| {
+                                action_runs(&btn.action, "cloudFavorites.copyResources")
+                                    .then(|| btn.action.clone())
                             })
                             .unwrap_or(Action::None),
                         _ => {
@@ -2353,45 +1971,29 @@ pub(crate) fn resolve_favorites_action(
                 .unwrap_or(Action::None);
             (action, None)
         }
-        FavoritesActionOp::OpenSeasonMenu { index, anchor } => {
-            let follow_type = n(&route.params["followType"]);
-            let action = list(&page.extra["items"])
-                .get(*index)
-                .and_then(|item| {
-                    let season = n(&item["seasonId"]);
-                    if season == 0 {
-                        return None;
-                    }
-                    let status = n(&item["followStatus"]);
-                    let title = s(&item["title"]);
-                    let marks = [(1u8, "标记为想看"), (2u8, "标记为在看"), (3u8, "标记为看过")];
-                    let mut buttons: Vec<Button> = marks
-                        .into_iter()
-                        .map(|(next, label)| {
-                            Button::new(
-                                label,
-                                Action::Run(
-                                    "pgc.followStatusUpdate",
-                                    json!({ "seasonId": season, "status": next }),
-                                ),
-                            )
-                            .active(u64::from(next) == status)
-                        })
-                        .collect();
-                    buttons.push(Button::new(
-                        if follow_type == 2 { "取消追剧" } else { "取消追番" },
-                        Action::Confirm(
-                            format!("不再追看“{title}”？"),
-                            Box::new(Action::Run(
-                                "pgc.follow",
-                                json!({ "seasonId": season, "follow": false }),
-                            )),
-                        ),
-                    ));
-                    Some(Action::Menu(buttons))
-                })
-                .unwrap_or(Action::None);
-            (action, *anchor)
+        FavoritesActionOp::SetPgcFollowStatus { season_id, status } => {
+            if *season_id == 0 || !matches!(*status, 1..=3) {
+                return (Action::None, None);
+            }
+            (
+                Action::Run(
+                    "pgc.followStatusUpdate",
+                    json!({ "seasonId": season_id, "status": status }),
+                ),
+                None,
+            )
+        }
+        FavoritesActionOp::UnfollowSeason { season_id } => {
+            if *season_id == 0 {
+                return (Action::None, None);
+            }
+            (
+                Action::Run(
+                    "pgc.follow",
+                    json!({ "seasonId": season_id, "follow": false }),
+                ),
+                None,
+            )
         }
         FavoritesActionOp::OpenEpisode { index } => {
             let action = page
@@ -2420,7 +2022,6 @@ pub(crate) fn resolve_history_action(
 ) -> (Action, Option<[f32; 4]>) {
     let hydrated = hydrate_library_page(vm, route, page, false);
     let page = hydrated.as_ref();
-    let cloud = s(&route.params["tab"]) == "cloud";
 
     match op {
         HistoryActionOp::SwitchTab { tab } => (
@@ -2455,50 +2056,21 @@ pub(crate) fn resolve_history_action(
                 )
             }
         }
-        HistoryActionOp::PromptSearch => {
-            let keyword = history_query(route);
-            (
-                input_action(
-                    "输入标题或 UP 主名称",
-                    keyword,
-                    Action::Replace(Route::new(
-                        "history",
-                        json!({
-                            "tab": route.params["tab"],
-                            "business": route.params["business"],
-                            "keyword": "$input",
-                        }),
-                    )),
-                ),
-                None,
-            )
-        }
-        HistoryActionOp::ClearSearch => (reset_history(route), None),
-        HistoryActionOp::ClearLocalHistory => (
-            Action::Confirm(
-                "清空这台设备上的全部观看记录？".into(),
-                Box::new(Action::Run("history.clear", json!({}))),
-            ),
+        HistoryActionOp::SetCloudPaused { paused } => (
+            Action::Run("history.cloudShadowSet", json!({ "paused": paused })),
             None,
         ),
-        HistoryActionOp::OpenCloudMenu { anchor } => {
-            let menu = build_history_cloud_menu(cloud, page);
-            let action = if menu.is_empty() {
-                Action::None
-            } else {
-                Action::Menu(menu)
-            };
-            (action, *anchor)
-        }
+        HistoryActionOp::ClearSearch => (reset_history(route), None),
+        HistoryActionOp::ClearLocalHistory => (Action::Run("history.clear", json!({})), None),
+        HistoryActionOp::ClearCloudHistory => (Action::Run("history.cloudClear", json!({})), None),
         HistoryActionOp::ResumeCloudHistory => (
             Action::Run("history.cloudShadowSet", json!({ "paused": false })),
             None,
         ),
         HistoryActionOp::RetryCloudShadow => (Action::Refresh, None),
-        HistoryActionOp::OpenItem { index } => {
-            let entries = sorted_history_entries(page);
-            let action = entries
-                .get(*index)
+        HistoryActionOp::OpenItem { id } => {
+            let entries = activity_entries(page);
+            let action = find_video_by_id(&entries, id)
                 .filter(|v| !v.unavailable)
                 .map_or(Action::None, |v| v.row.open.clone());
             (action, None)
@@ -2506,15 +2078,14 @@ pub(crate) fn resolve_history_action(
         HistoryActionOp::OpenAuthor { mid } => {
             (Action::Go(Route::new("space", json!({ "mid": mid }))), None)
         }
-        HistoryActionOp::RemoveItem { index, id } => {
-            let entries = sorted_history_entries(page);
-            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
-                .map_or(Action::None, resolve_video_remove);
+        HistoryActionOp::RemoveItem { id } => {
+            let entries = activity_entries(page);
+            let action = find_video_by_id(&entries, id).map_or(Action::None, resolve_video_remove);
             (action, None)
         }
-        HistoryActionOp::OpenItemMenu { index, anchor } => {
-            let entries = sorted_history_entries(page);
-            let action = entries.get(*index).map_or(Action::None, |&v| {
+        HistoryActionOp::OpenItemMenu { id, anchor } => {
+            let entries = activity_entries(page);
+            let action = find_video_by_id(&entries, id).map_or(Action::None, |v| {
                 resolve_video_menu(vm, card_menus, v, Source::History, queue_visible)
             });
             (action, *anchor)
@@ -2559,22 +2130,13 @@ pub(crate) fn resolve_watch_later_action(
                 .collect();
             (queue_action(start, &items), None)
         }
-        WatchLaterActionOp::OpenCleanMenu { anchor } => {
-            let raw_items = list(&page.extra["items"]);
-            let total = raw_items.len();
-            let watched = raw_items.iter().filter(|i| i["watched"] == true).count();
-            let menu = build_watch_later_clean_menu(total, watched);
-            let action = if menu.is_empty() {
-                Action::None
-            } else {
-                Action::Menu(menu)
-            };
-            (action, *anchor)
+        WatchLaterActionOp::ClearViewed => {
+            (Action::Run("watchLater.clearViewed", json!({})), None)
         }
-        WatchLaterActionOp::OpenItem { index } => {
+        WatchLaterActionOp::ClearAll => (Action::Run("watchLater.clearAll", json!({})), None),
+        WatchLaterActionOp::OpenItem { id } => {
             let entries = activity_entries(page);
-            let action = entries
-                .get(*index)
+            let action = find_video_by_id(&entries, id)
                 .filter(|v| !v.unavailable)
                 .map_or(Action::None, |v| v.row.open.clone());
             (action, None)
@@ -2582,15 +2144,14 @@ pub(crate) fn resolve_watch_later_action(
         WatchLaterActionOp::OpenAuthor { mid } => {
             (Action::Go(Route::new("space", json!({ "mid": mid }))), None)
         }
-        WatchLaterActionOp::RemoveItem { index, id } => {
+        WatchLaterActionOp::RemoveItem { id } => {
             let entries = activity_entries(page);
-            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
-                .map_or(Action::None, resolve_video_remove);
+            let action = find_video_by_id(&entries, id).map_or(Action::None, resolve_video_remove);
             (action, None)
         }
-        WatchLaterActionOp::OpenItemMenu { index, anchor } => {
+        WatchLaterActionOp::OpenItemMenu { id, anchor } => {
             let entries = activity_entries(page);
-            let action = entries.get(*index).map_or(Action::None, |&v| {
+            let action = find_video_by_id(&entries, id).map_or(Action::None, |v| {
                 resolve_video_menu(vm, card_menus, v, Source::Later, queue_visible)
             });
             (action, *anchor)
@@ -2608,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn favorites_gate_and_pgc_notice_follow_auth_state() {
+    fn favorites_gate_and_pgc_follow_auth_state() {
         let vm = test_program();
         let mut media = MediaImageStore::new();
         let mut page = Page::default();
@@ -2620,14 +2181,15 @@ mod tests {
             &page,
             false,
             false,
-            true,
             false,
             0.0,
             &mut media,
         );
         assert_eq!(cloud["mode"], "cloud");
-        assert_eq!(cloud["gate"]["icon"], "cloud");
-        assert_eq!(cloud["gate"]["buttonLabel"], "去登录");
+        assert_eq!(cloud["authRequired"], true);
+        assert!(cloud["cloud"].is_null());
+        assert!(cloud.get("gate").is_none());
+        assert!(cloud.get("topTabs").is_none());
 
         let pgc = favorites_projection(
             &vm,
@@ -2635,43 +2197,45 @@ mod tests {
             &page,
             false,
             false,
-            true,
             false,
             0.0,
             &mut media,
         );
         assert_eq!(pgc["mode"], "pgc");
-        assert!(pgc["gate"].is_null());
-        assert_eq!(pgc["pgc"]["notice"]["actionKind"], "login");
-        assert_eq!(pgc["pgc"]["kindTabs"].as_array().unwrap().len(), 3);
+        assert_eq!(pgc["authRequired"], true);
+        assert_eq!(pgc["pgc"]["authRequired"], true);
+        assert_eq!(pgc["pgc"]["followType"], 1);
+        assert_eq!(pgc["pgc"]["followStatus"], 0);
     }
 
     #[test]
-    fn history_projection_and_actions_cover_cloud_paused_and_buckets() {
+    fn history_projection_and_actions_preserve_raw_fields_and_direct_runs() {
         let vm = test_program();
         let mut media = MediaImageStore::new();
         let mut menus = CardMenus::default();
-        let now_sec = chrono::Utc::now().timestamp() as u64;
+        let now_sec = 1_700_000_000_u64;
         let mut page = Page::default();
         page.activity.push(crate::library::ActivityBinding {
             open: Action::Go(Route::new("detail", json!({ "videoId": "BV1HIST00001" }))),
             remove: [Button::new(
-                "删除记录",
+                "remove",
                 Action::Run("history.cloudRemove", json!({ "kid": "1" })),
             )],
         });
         page.extra = json!({
             "paused": true,
+            "shadowError": false,
             "items": [
                 {
                     "bvid": "BV1HIST00001",
                     "videoId": "BV1HIST00001",
-                    "title": "现场回顾",
-                    "authorName": "音乐现场",
+                    "title": "Live Replay",
+                    "authorName": "Music Live",
                     "authorId": 10001,
                     "durationMs": 180000,
                     "positionMs": 60000,
                     "watchedAt": now_sec,
+                    "_library": { "order": 42, "visible": true },
                     "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
                 }
             ]
@@ -2679,14 +2243,21 @@ mod tests {
         let route = Route::new("history", json!({ "tab": "cloud", "business": "archive" }));
         let proj = history_projection(&vm, &route, &page, false, false, false, 0.0, &mut media);
         assert_eq!(proj["cloud"], true);
+        assert_eq!(proj["authRequired"], false);
         assert_eq!(proj["paused"], true);
-        assert_eq!(proj["hasCloudMenu"], true);
+        assert_eq!(proj["shadowError"], false);
+        assert_eq!(proj["hasPausedState"], true);
+        assert_eq!(proj["totalRecords"], 1);
         assert_eq!(proj["activeBusiness"], "archive");
         let items = proj["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["dateBucket"], 0);
+        assert_eq!(items[0]["order"], 42);
+        assert_eq!(items[0]["watchedAtMs"], now_sec * 1000);
+        assert_eq!(items[0]["durationMs"], 180000);
+        assert_eq!(items[0]["positionMs"], 60000);
         assert_eq!(items[0]["mediaKey"], "BV1HIST00001");
         assert!(items[0]["coverAsset"].as_str().unwrap().starts_with("m:"));
+        assert!(!proj.to_string().contains("127.0.0.1"));
 
         let (resume, _) = resolve_history_action(
             &HistoryActionOp::ResumeCloudHistory,
@@ -2700,21 +2271,40 @@ mod tests {
             resume,
             Action::Run("history.cloudShadowSet", json!({ "paused": false }))
         );
-        let (menu, _) = resolve_history_action(
-            &HistoryActionOp::OpenCloudMenu {
-                anchor: Some([10., 20., 44., 44.]),
-            },
+        let (pause_cmd, _) = resolve_history_action(
+            &HistoryActionOp::SetCloudPaused { paused: true },
             &vm,
             &mut menus,
             &route,
             &page,
             true,
         );
-        assert!(matches!(menu, Action::Menu(ref items) if items.len() == 2));
+        assert_eq!(
+            pause_cmd,
+            Action::Run("history.cloudShadowSet", json!({ "paused": true }))
+        );
+        let (clear_cloud, _) = resolve_history_action(
+            &HistoryActionOp::ClearCloudHistory,
+            &vm,
+            &mut menus,
+            &route,
+            &page,
+            true,
+        );
+        assert_eq!(clear_cloud, Action::Run("history.cloudClear", json!({})));
+        let (clear_local, _) = resolve_history_action(
+            &HistoryActionOp::ClearLocalHistory,
+            &vm,
+            &mut menus,
+            &route,
+            &page,
+            true,
+        );
+        assert_eq!(clear_local, Action::Run("history.clear", json!({})));
     }
 
     #[test]
-    fn watch_later_projection_handles_unavailable_items_and_clean_menu() {
+    fn watch_later_projection_handles_unavailable_items_and_direct_clean_actions() {
         let vm = test_program();
         let mut media = MediaImageStore::new();
         let mut menus = CardMenus::default();
@@ -2724,8 +2314,8 @@ mod tests {
                 {
                     "bvid": "BV1LATER0001",
                     "videoId": "BV1LATER0001",
-                    "title": "正常视频",
-                    "authorName": "作者",
+                    "title": "Valid Video",
+                    "authorName": "Author",
                     "authorId": 42,
                     "durationMs": 90000,
                     "watched": true,
@@ -2734,23 +2324,23 @@ mod tests {
                 {
                     "bvid": "BV1LATER0002",
                     "videoId": "BV1LATER0002",
-                    "title": "已失效视频",
+                    "title": "Invalid Video",
                     "invalid": true,
                     "durationMs": 0
                 }
             ]
         });
         let route = Route::root("later");
-        let proj = watch_later_projection(&vm, &route, &page, false, false, true, false, 0.0, &mut media);
+        let proj = watch_later_projection(&vm, &route, &page, false, false, false, 0.0, &mut media);
+        assert_eq!(proj["authRequired"], false);
         assert_eq!(proj["totalCount"], 2);
         assert_eq!(proj["watchedCount"], 1);
-        assert_eq!(proj["allLabel"], "全部 2");
-        assert_eq!(proj["unfinishedLabel"], "未看完 1");
-        assert_eq!(proj["hasCleanMenu"], true);
+        assert!(proj.get("queueVisible").is_none());
         let items = proj["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["unavailable"], false);
-        assert_eq!(items[0]["statusText"], "已看完");
+        assert_eq!(items[0]["watched"], true);
+        assert_eq!(items[0]["playCount"], 12000);
         assert_eq!(items[1]["unavailable"], true);
         assert_eq!(items[1]["canOpen"], false);
 
@@ -2768,34 +2358,65 @@ mod tests {
             }
             other => panic!("expected ui.playAll with 1 playable item, got {other:?}"),
         }
+        assert_eq!(
+            resolve_watch_later_action(
+                &WatchLaterActionOp::ClearViewed,
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                true,
+            )
+            .0,
+            Action::Run("watchLater.clearViewed", json!({}))
+        );
+        assert_eq!(
+            resolve_watch_later_action(
+                &WatchLaterActionOp::ClearAll,
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                true,
+            )
+            .0,
+            Action::Run("watchLater.clearAll", json!({}))
+        );
     }
 
     #[test]
-    fn favorites_remove_video_and_picker_toggle_resolve_by_stable_id_after_index_drift() {
+    fn favorites_actions_resolve_strict_ids_ordered_play_all_and_direct_mutations() {
         let vm = test_program();
         let mut media = MediaImageStore::new();
         let mut menus = CardMenus::default();
 
-        // Local favorites: originally [BV1ALPHA (0), BV1BETA (1)]; after reorder/insert it becomes
-        // [BV1GAMMA (0), BV1BETA (1), BV1ALPHA (2)].
         let mut page = Page::default();
         page.folders.nodes.push(FolderHit {
-            title: "默认收藏夹".into(),
-            meta: "3 个视频".into(),
+            title: "Root Folder".into(),
+            meta: "3 videos".into(),
             image: String::new(),
             open: Action::Go(Route::new("favorites", json!({ "folderId": "root" }))),
             buttons: vec![],
             source: 0,
             private: false,
         });
+        page.folders.nodes.push(FolderHit {
+            title: "Sub Folder".into(),
+            meta: "0 videos".into(),
+            image: String::new(),
+            open: Action::Go(Route::new("favorites", json!({ "folderId": "sub1" }))),
+            buttons: vec![],
+            source: 1,
+            private: false,
+        });
         for (source, vid) in ["BV1GAMMA", "BV1BETA", "BV1ALPHA"].into_iter().enumerate() {
             page.folders.videos.push(FolderHit {
-                title: format!("视频 {vid}"),
+                title: format!("Video {vid}"),
                 meta: String::new(),
                 image: String::new(),
                 open: Action::Go(Route::new("detail", json!({ "videoId": vid }))),
                 buttons: vec![Button::new(
-                    "移除",
+                    "remove",
                     Action::Run(
                         "favorite.removeVideo",
                         json!({ "folderId": "root", "videoId": vid }),
@@ -2807,21 +2428,38 @@ mod tests {
         }
         page.extra = json!({
             "folderId": "root",
-            "favorites": { "id": "root", "name": "默认收藏夹", "children": [] },
+            "favorites": {
+                "id": "root",
+                "name": "Root Folder",
+                "videoIds": ["BV1GAMMA", "BV1BETA", "BV1ALPHA"],
+                "children": [{ "id": "sub1", "name": "Sub Folder", "videoIds": [], "children": [] }]
+            },
             "favoriteVideos": [
-                { "videoId": "BV1GAMMA", "title": "视频 BV1GAMMA", "durationMs": 1000 },
-                { "videoId": "BV1BETA", "title": "视频 BV1BETA", "durationMs": 1000 },
-                { "videoId": "BV1ALPHA", "title": "视频 BV1ALPHA", "durationMs": 1000 },
+                { "videoId": "BV1GAMMA", "title": "Video BV1GAMMA", "durationMs": 1000, "authorId": 77, "authorName": "Host" },
+                { "videoId": "BV1BETA", "title": "Video BV1BETA", "durationMs": 2000 },
+                { "videoId": "BV1ALPHA", "title": "Video BV1ALPHA", "durationMs": 3000 },
             ]
         });
         let local_route = Route::new("favorites", json!({ "folderId": "root" }));
+        let local_proj = favorites_projection(
+            &vm,
+            &local_route,
+            &page,
+            false,
+            false,
+            false,
+            0.0,
+            &mut media,
+        );
+        assert_eq!(local_proj["local"]["folders"][0]["canRename"], false);
+        assert_eq!(local_proj["local"]["folders"][0]["canDelete"], false);
+        assert_eq!(local_proj["local"]["folders"][1]["canRename"], true);
+        assert_eq!(local_proj["local"]["folders"][1]["canDelete"], true);
 
-        // Stale index=0 carrying stable id="BV1ALPHA" must remove BV1ALPHA (now at index 2),
-        // NOT BV1GAMMA (which drifted into index 0)!
-        let (act, _) = resolve_favorites_action(
-            &FavoritesActionOp::RemoveVideo {
-                index: 0,
-                id: Some("BV1ALPHA".into()),
+        // Ordered PlayAll respects caller-provided TS sorted/filtered order.
+        let (play_ordered, _) = resolve_favorites_action(
+            &FavoritesActionOp::PlayAll {
+                ids: Some(vec!["BV1ALPHA".into(), "BV1GAMMA".into()]),
             },
             &vm,
             &mut menus,
@@ -2830,19 +2468,153 @@ mod tests {
             false,
             true,
         );
+        match play_ordered {
+            Action::Run("ui.playAll", payload) => {
+                let vids: Vec<&str> = payload["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["videoId"].as_str().unwrap())
+                    .collect();
+                assert_eq!(vids, vec!["BV1ALPHA", "BV1GAMMA"]);
+            }
+            other => panic!("expected ordered ui.playAll, got {other:?}"),
+        }
+
+        // Strict id lookup resolves BV1ALPHA and rejects missing IDs.
         assert_eq!(
-            act,
+            resolve_favorites_action(
+                &FavoritesActionOp::RemoveVideo {
+                    id: "BV1ALPHA".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
             Action::Run(
                 "favorite.removeVideo",
                 json!({ "folderId": "root", "videoId": "BV1ALPHA" }),
             )
         );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::RemoveVideo {
+                    id: "BV1DELETED".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::None
+        );
 
-        // Non-existent stable id MUST return Action::None and never delete BV1GAMMA at index 0.
-        let (missing, _) = resolve_favorites_action(
-            &FavoritesActionOp::RemoveVideo {
-                index: 0,
-                id: Some("BV1DELETED".into()),
+        // Local folder write intents.
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::CreateLocalFolder {
+                    parent_id: None,
+                    name: "New Folder".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run(
+                "favorite.createFolder",
+                json!({ "parentId": "root", "name": "New Folder" }),
+            )
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::RenameLocalFolder {
+                    folder_id: "root".into(),
+                    name: "Blocked".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::None
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::RenameLocalFolder {
+                    folder_id: "sub1".into(),
+                    name: "Renamed".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run(
+                "favorite.renameNode",
+                json!({ "nodeId": "sub1", "name": "Renamed" }),
+            )
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::DeleteLocalFolder {
+                    folder_id: "sub1".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run("favorite.deleteNode", json!({ "nodeId": "sub1" }))
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::ExportFolderM3u8 {
+                    scope: "local",
+                    folder_id: "root".into(),
+                },
+                &vm,
+                &mut menus,
+                &local_route,
+                &page,
+                false,
+                true,
+            )
+            .0,
+            Action::Input {
+                label: String::new(),
+                initial: String::new(),
+                submit: Box::new(Action::Run(
+                    "library.exportM3u8",
+                    json!({ "nodeId": "root", "path": "$input" }),
+                )),
+            }
+        );
+
+        // CardMenus::bind builds Block confirm prompt from TS confirmPrefix/confirmSuffix.
+        let (menu_act, _) = resolve_favorites_action(
+            &FavoritesActionOp::OpenVideoMenu {
+                id: "BV1GAMMA".into(),
+                anchor: None,
             },
             &vm,
             &mut menus,
@@ -2851,18 +2623,38 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(missing, Action::None);
+        if let Action::Menu(buttons) = menu_act {
+            let block_confirm = buttons.iter().find_map(|b| match &b.action {
+                Action::Confirm(prompt, inner)
+                    if matches!(&**inner, Action::Run("blocklist.addUp", _)) =>
+                {
+                    Some(prompt.as_str())
+                }
+                _ => None,
+            });
+            let prompt = block_confirm.expect("block confirm option present");
+            assert!(prompt.contains("Host"));
+            assert!(prompt.len() > "Host".len());
+        } else {
+            panic!("expected Action::Menu for OpenVideoMenu");
+        }
+    }
 
-        // Cloud organize picker: target folder "2002" shifted from index 0 -> index 1.
+    #[test]
+    fn picker_toggle_and_cloud_mutations_match_stable_ids() {
+        let vm = test_program();
+        let mut media = MediaImageStore::new();
+        let mut menus = CardMenus::default();
+
         let mut picker_page = Page::default();
         picker_page.folders.nodes = vec![
             FolderHit {
-                title: "新收藏夹".into(),
-                meta: "1 个视频".into(),
+                title: "Folder A".into(),
+                meta: "1 video".into(),
                 image: String::new(),
                 open: Action::None,
                 buttons: vec![Button::new(
-                    "复制",
+                    "copy",
                     Action::Run(
                         "cloudFavorites.copyResources",
                         json!({ "srcFolderId": 1000, "targetFolderId": 2001, "aids": [77] }),
@@ -2872,25 +2664,25 @@ mod tests {
                 private: false,
             },
             FolderHit {
-                title: "目标收藏夹".into(),
-                meta: "5 个视频".into(),
+                title: "Folder B".into(),
+                meta: "5 videos".into(),
                 image: String::new(),
                 open: Action::None,
                 buttons: vec![Button::new(
-                    "复制",
+                    "copy",
                     Action::Run(
                         "cloudFavorites.copyResources",
                         json!({ "srcFolderId": 1000, "targetFolderId": 2002, "aids": [77] }),
                     ),
                 )],
                 source: 1,
-                private: false,
+                private: true,
             },
         ];
         picker_page.extra = json!({
             "folders": [
-                { "id": 2001, "title": "新收藏夹" },
-                { "id": 2002, "title": "目标收藏夹" },
+                { "id": 2001, "title": "Folder A", "mediaCount": 1, "ownership": "created", "intro": "A", "isPrivate": false },
+                { "id": 2002, "title": "Folder B", "mediaCount": 5, "ownership": "created", "intro": "B", "isPrivate": true },
             ]
         });
         let picker_route = Route::new(
@@ -2903,76 +2695,151 @@ mod tests {
             &picker_page,
             false,
             false,
-            true,
             false,
             0.0,
             &mut media,
         );
         assert_eq!(proj["picker"]["rows"][0]["id"], "2001");
+        assert_eq!(proj["picker"]["rows"][0]["mediaCount"], 1);
         assert_eq!(proj["picker"]["rows"][1]["id"], "2002");
+        assert_eq!(proj["picker"]["rows"][1]["mediaCount"], 5);
 
-        let (copy_target, _) = resolve_favorites_action(
-            &FavoritesActionOp::PickerToggle {
-                index: 0,
-                id: Some("2002".into()),
-            },
-            &vm,
-            &mut menus,
-            &picker_route,
-            &picker_page,
-            false,
-            true,
-        );
         assert_eq!(
-            copy_target,
+            resolve_favorites_action(
+                &FavoritesActionOp::PickerToggle { id: "2002".into() },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
             Action::Run(
                 "cloudFavorites.copyResources",
                 json!({ "srcFolderId": 1000, "targetFolderId": 2002, "aids": [77] }),
             )
         );
-        let (missing_folder, _) = resolve_favorites_action(
-            &FavoritesActionOp::PickerToggle {
-                index: 0,
-                id: Some("9999".into()),
-            },
-            &vm,
-            &mut menus,
-            &picker_route,
-            &picker_page,
-            false,
-            true,
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::PickerToggle { id: "9999".into() },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
+            Action::None
         );
-        assert_eq!(missing_folder, Action::None);
+
+        // EditCloudFolder merges existing folder title/privacy when editing only intro.
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::EditCloudFolder {
+                    folder_id: "2002".into(),
+                    title: None,
+                    intro: Some("Updated Intro".into()),
+                    is_private: None,
+                },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run(
+                "cloudFavorites.edit",
+                json!({
+                    "folderId": 2002,
+                    "title": "Folder B",
+                    "intro": "Updated Intro",
+                    "isPrivate": true,
+                    "isDefault": false,
+                    "ownership": "created",
+                }),
+            )
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::OrganizeTransfer {
+                    target_folder_id: "2002".into(),
+                    mode: "move",
+                },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run(
+                "cloudFavorites.moveResources",
+                json!({ "srcFolderId": 1000, "targetFolderId": 2002, "aids": [77] }),
+            )
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::SetPgcFollowStatus {
+                    season_id: 99,
+                    status: 2,
+                },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run("pgc.followStatusUpdate", json!({ "seasonId": 99, "status": 2 }))
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::UnfollowSeason { season_id: 99 },
+                &vm,
+                &mut menus,
+                &picker_route,
+                &picker_page,
+                false,
+                true,
+            )
+            .0,
+            Action::Run("pgc.follow", json!({ "seasonId": 99, "follow": false }))
+        );
     }
 
     #[test]
-    fn history_and_watch_later_remove_item_match_projected_id_across_index_drift() {
+    fn history_and_watch_later_strict_id_matching_rejects_missing_ids() {
         let vm = test_program();
         let mut media = MediaImageStore::new();
         let mut menus = CardMenus::default();
-        let now_sec = chrono::Utc::now().timestamp() as u64;
+        let now_sec = 1_700_000_000_u64;
 
-        // History cloud list with a regular video + a live entry identified by `kid`.
         let mut hist_page = Page::default();
         hist_page.activity = vec![
             crate::library::ActivityBinding {
                 open: Action::Go(Route::new("detail", json!({ "videoId": "BV1NEW0001" }))),
                 remove: [Button::new(
-                    "删除",
+                    "remove",
                     Action::Run("history.cloudRemove", json!({ "kid": "archive_new" })),
                 )],
             },
             crate::library::ActivityBinding {
                 open: Action::Go(Route::new("live", json!({ "roomId": 8842 }))),
                 remove: [Button::new(
-                    "删除",
+                    "remove",
                     Action::Run("history.cloudRemove", json!({ "kid": "live_8842" })),
                 )],
             },
             crate::library::ActivityBinding {
                 open: Action::Go(Route::new("detail", json!({ "videoId": "BV1OLD0002" }))),
                 remove: [Button::new(
-                    "删除",
+                    "remove",
                     Action::Run("history.cloudRemove", json!({ "kid": "archive_old" })),
                 )],
             },
@@ -2982,7 +2849,7 @@ mod tests {
                 {
                     "bvid": "BV1NEW0001",
                     "videoId": "BV1NEW0001",
-                    "title": "新历史",
+                    "title": "New History",
                     "watchedAt": now_sec,
                     "_library": { "order": 30, "visible": true }
                 },
@@ -2990,14 +2857,14 @@ mod tests {
                     "business": "live",
                     "kid": "live_8842",
                     "roomId": 8842,
-                    "title": "直播间历史",
+                    "title": "Live History",
                     "watchedAt": now_sec - 10,
                     "_library": { "order": 20, "visible": true }
                 },
                 {
                     "bvid": "BV1OLD0002",
                     "videoId": "BV1OLD0002",
-                    "title": "旧历史",
+                    "title": "Old History",
                     "watchedAt": now_sec - 20,
                     "_library": { "order": 10, "visible": true }
                 }
@@ -3014,68 +2881,62 @@ mod tests {
             .collect();
         assert_eq!(projected_ids, vec!["BV1NEW0001", "live_8842", "BV1OLD0002"]);
 
-        // Stale index=0 with id="BV1OLD0002" removes archive_old (index 2), NOT archive_new!
-        let (rm_old, _) = resolve_history_action(
-            &HistoryActionOp::RemoveItem {
-                index: 0,
-                id: Some("BV1OLD0002".into()),
-            },
-            &vm,
-            &mut menus,
-            &hist_route,
-            &hist_page,
-            true,
-        );
         assert_eq!(
-            rm_old,
+            resolve_history_action(
+                &HistoryActionOp::RemoveItem {
+                    id: "BV1OLD0002".into(),
+                },
+                &vm,
+                &mut menus,
+                &hist_route,
+                &hist_page,
+                true,
+            )
+            .0,
             Action::Run("history.cloudRemove", json!({ "kid": "archive_old" }))
         );
-
-        // Live history entry removes cleanly by its projected `live_8842` id.
-        let (rm_live, _) = resolve_history_action(
-            &HistoryActionOp::RemoveItem {
-                index: 0,
-                id: Some("live_8842".into()),
-            },
-            &vm,
-            &mut menus,
-            &hist_route,
-            &hist_page,
-            true,
-        );
         assert_eq!(
-            rm_live,
+            resolve_history_action(
+                &HistoryActionOp::RemoveItem {
+                    id: "live_8842".into(),
+                },
+                &vm,
+                &mut menus,
+                &hist_route,
+                &hist_page,
+                true,
+            )
+            .0,
             Action::Run("history.cloudRemove", json!({ "kid": "live_8842" }))
         );
-
-        // Missing id returns Action::None without touching index 0.
-        let (rm_missing, _) = resolve_history_action(
-            &HistoryActionOp::RemoveItem {
-                index: 0,
-                id: Some("BV1GONE".into()),
-            },
-            &vm,
-            &mut menus,
-            &hist_route,
-            &hist_page,
-            true,
+        assert_eq!(
+            resolve_history_action(
+                &HistoryActionOp::RemoveItem {
+                    id: "BV1GONE".into(),
+                },
+                &vm,
+                &mut menus,
+                &hist_route,
+                &hist_page,
+                true,
+            )
+            .0,
+            Action::None
         );
-        assert_eq!(rm_missing, Action::None);
 
-        // WatchLater: stale index=0 with id="BV1LATER_B" hits item B after A was inserted at 0.
         let mut later_page = Page::default();
         later_page.activity = vec![
             crate::library::ActivityBinding {
                 open: Action::Go(Route::new("detail", json!({ "videoId": "BV1LATER_A" }))),
                 remove: [Button::new(
-                    "移除",
+                    "remove",
                     Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_A" })),
                 )],
             },
             crate::library::ActivityBinding {
                 open: Action::Go(Route::new("detail", json!({ "videoId": "BV1LATER_B" }))),
                 remove: [Button::new(
-                    "移除",
+                    "remove",
                     Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_B" })),
                 )],
             },
@@ -3088,32 +2949,62 @@ mod tests {
             ]
         });
         let later_route = Route::root("later");
-        let (rm_b, _) = resolve_watch_later_action(
-            &WatchLaterActionOp::RemoveItem {
-                index: 0,
-                id: Some("BV1LATER_B".into()),
-            },
-            &vm,
-            &mut menus,
-            &later_route,
-            &later_page,
-            true,
-        );
         assert_eq!(
-            rm_b,
+            resolve_watch_later_action(
+                &WatchLaterActionOp::RemoveItem {
+                    id: "BV1LATER_B".into(),
+                },
+                &vm,
+                &mut menus,
+                &later_route,
+                &later_page,
+                true,
+            )
+            .0,
             Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_B" }))
         );
-        let (rm_none, _) = resolve_watch_later_action(
-            &WatchLaterActionOp::RemoveItem {
-                index: 0,
-                id: Some("BV1LATER_MISSING".into()),
-            },
-            &vm,
-            &mut menus,
-            &later_route,
-            &later_page,
-            true,
+        assert_eq!(
+            resolve_watch_later_action(
+                &WatchLaterActionOp::RemoveItem {
+                    id: "BV1LATER_MISSING".into(),
+                },
+                &vm,
+                &mut menus,
+                &later_route,
+                &later_page,
+                true,
+            )
+            .0,
+            Action::None
         );
-        assert_eq!(rm_none, Action::None);
+    }
+
+    #[test]
+    fn timeline_projection_preserves_all_raw_days_without_window_slicing() {
+        let vm = test_program();
+        let mut media = MediaImageStore::new();
+        let mut days = Vec::new();
+        for idx in 1..=10 {
+            days.push(json!({
+                "date": format!("05-{idx:02}"),
+                "dayOfWeek": ((idx - 1) % 7) + 1,
+                "isToday": idx == 5,
+                "episodes": [{ "title": format!("Ep {idx}"), "pubTime": "18:00" }]
+            }));
+        }
+        let mut page = Page::default();
+        page.extra = json!({
+            "days": days,
+            "_library": { "index": 4 }
+        });
+        let route = Route::new("favorites", json!({ "tab": "timeline", "timelineType": 4 }));
+        let proj = favorites_projection(&vm, &route, &page, false, false, false, 0.0, &mut media);
+        assert_eq!(proj["mode"], "timeline");
+        assert_eq!(proj["timeline"]["timelineType"], 4);
+        assert_eq!(proj["timeline"]["selectedDate"], "05-05");
+        let out_days = proj["timeline"]["days"].as_array().unwrap();
+        assert_eq!(out_days.len(), 10);
+        assert_eq!(out_days[4]["isToday"], true);
+        assert_eq!(out_days[4]["episodeCount"], 1);
     }
 }

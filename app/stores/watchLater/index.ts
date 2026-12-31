@@ -1,86 +1,112 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import type { IconName } from '../../components/icons/lucide';
+import type { MenuItemSpec } from '../../components/Menu';
 import {
   normalizeLoadFailure,
   sameLoadFailure,
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
-import type {
-  LibraryGateProjection,
-  LibraryTopTabProjection,
-  LibraryVideoItemProjection,
-  WatchLaterProjection,
-} from '../../contracts/m4';
+import type { LibraryVideoItemProjection, WatchLaterProjection } from '../../contracts/m4';
 import {
   emitUiIntent,
   type AnchorBoxTuple,
   type UiIntentEmitter,
   type WatchLaterActionIntent,
 } from '../../native/uiIntents';
+import {
+  chunkIntoRows,
+  clamp01,
+  sanitizeCount,
+  sanitizeNonNegative,
+} from '../../utils/collections';
+import { formatDurationMs, formatPlayCount } from '../../utils/format';
+import type { TsOverlayStore } from '../overlay';
 
-export type {
-  LibraryGateProjection,
-  LibraryTopTabProjection,
-  LibraryVideoItemProjection,
-  LoadFailure,
-  LoadFailurePhase,
-  WatchLaterProjection,
-};
+export type { LibraryVideoItemProjection, LoadFailure, LoadFailurePhase, WatchLaterProjection };
 
-export type WatchLaterTopTabId = LibraryTopTabProjection['id'];
+export type WatchLaterTopTabId = 'local' | 'cloud' | 'later' | 'pgc';
 export type WatchLaterFilterId = 'all' | 'unfinished';
 export type WatchLaterContentMode = 'skeleton' | 'empty' | 'items';
+
+export interface WatchLaterTopTabItem {
+  readonly id: WatchLaterTopTabId;
+  readonly label: string;
+  readonly active: boolean;
+}
+
+export interface WatchLaterGateView {
+  readonly icon: IconName;
+  readonly title: string;
+  readonly hint: string;
+  readonly buttonLabel: string;
+}
 
 export interface WatchLaterFilterTab {
   readonly id: WatchLaterFilterId;
   readonly label: string;
 }
 
+export interface WatchLaterVideoItem extends LibraryVideoItemProjection {
+  readonly durationText: string;
+  readonly playCountText: string;
+  readonly statusText: string;
+  readonly progress: number | null;
+  readonly effectiveWatched: boolean;
+  readonly displayAuthor: string;
+}
+
 export interface WatchLaterVirtualRow {
   readonly rowIndex: number;
   readonly key: string;
-  readonly items: readonly LibraryVideoItemProjection[];
+  readonly items: readonly WatchLaterVideoItem[];
+}
+
+export interface WatchLaterStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly queueVisible?: (() => boolean) | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
 }
 
 export const WATCH_LATER_MOBILE_BREAKPOINT = 600;
 export const WATCH_LATER_GRID_MIN_COL_WIDTH = 216;
 export const WATCH_LATER_GRID_COL_GAP = 16;
+export const WATCH_LATER_WATCHED_RATIO = 0.95;
 
-export const DEFAULT_WATCH_LATER_TOP_TABS: readonly LibraryTopTabProjection[] = Object.freeze([
+export const DEFAULT_WATCH_LATER_TOP_TABS: readonly WatchLaterTopTabItem[] = Object.freeze([
   { id: 'local', label: '本地收藏', active: false },
   { id: 'cloud', label: 'B 站收藏', active: false },
   { id: 'later', label: '稍后再看', active: true },
   { id: 'pgc', label: '追番追剧', active: false },
 ]);
 
-const EMPTY_ITEMS: readonly LibraryVideoItemProjection[] = Object.freeze([]);
+export const WATCH_LATER_AUTH_GATE: WatchLaterGateView = Object.freeze({
+  icon: 'later',
+  title: '未登录 B 站账号',
+  hint: '登录后管理 B 站稍后再看',
+  buttonLabel: '去登录',
+});
+
+const EMPTY_RAW_ITEMS: readonly LibraryVideoItemProjection[] = Object.freeze([]);
 const EMPTY_ROWS: readonly WatchLaterVirtualRow[] = Object.freeze([]);
 
 export const DEFAULT_WATCH_LATER_PROJECTION: WatchLaterProjection = Object.freeze({
-  gate: null,
-  topTabs: DEFAULT_WATCH_LATER_TOP_TABS,
+  authRequired: false,
   loading: false,
   pending: false,
   filterPending: false,
-  allLabel: '全部',
-  unfinishedLabel: '未看完',
   totalCount: 0,
   watchedCount: 0,
-  queueVisible: false,
-  showQueue: false,
-  hasCleanMenu: false,
-  emptyText: '稍后再看列表为空',
-  hintText: '可在任意视频卡片「⋯」或播放页一键加入',
-  resetLabel: null,
-  items: EMPTY_ITEMS,
+  items: EMPTY_RAW_ITEMS,
   coarse: false,
   initialScrollY: 0,
 });
 
 export interface WatchLaterStore {
-  readonly gate: Accessor<LibraryGateProjection | null>;
+  readonly authRequired: Accessor<boolean>;
+  readonly gate: Accessor<WatchLaterGateView | null>;
   readonly requiresLogin: Accessor<boolean>;
-  readonly topTabs: Accessor<readonly LibraryTopTabProjection[]>;
+  readonly topTabs: Accessor<readonly WatchLaterTopTabItem[]>;
   readonly activeTopTab: Accessor<WatchLaterTopTabId>;
   readonly loading: Accessor<boolean>;
   readonly pending: Accessor<boolean>;
@@ -99,7 +125,7 @@ export interface WatchLaterStore {
   readonly emptyText: Accessor<string>;
   readonly hintText: Accessor<string>;
   readonly resetLabel: Accessor<string | null>;
-  readonly items: Accessor<readonly LibraryVideoItemProjection[]>;
+  readonly items: Accessor<readonly WatchLaterVideoItem[]>;
   readonly playableCount: Accessor<number>;
   readonly canPlayQueue: Accessor<boolean>;
   readonly mode: Accessor<WatchLaterContentMode>;
@@ -108,61 +134,86 @@ export interface WatchLaterStore {
   readonly initialScrollY: Accessor<number>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   sync(input?: WatchLaterProjection | null, loadFailure?: LoadFailure | null): void;
+  reset(): void;
   retry(phase?: LoadFailurePhase): void;
   switchTopTab(tab: WatchLaterTopTabId): void;
   setFilter(filterPending: boolean): void;
   playAll(): void;
   enqueueAll(): void;
   openCleanMenu(anchor?: AnchorBoxTuple): void;
-  openItem(index: number): void;
+  openItem(id: string): void;
   openAuthor(mid: string): void;
-  removeItem(index: number, id?: string): void;
-  openItemMenu(index: number, anchor?: AnchorBoxTuple): void;
+  removeItem(id: string): void;
+  openItemMenu(id: string, anchor?: AnchorBoxTuple): void;
   goLogin(): void;
 }
 
-function sanitizeCount(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return 0;
+export function isWatchLaterItemWatched(item: LibraryVideoItemProjection): boolean {
+  if (item.unavailable) return false;
+  if (item.watched) return true;
+  if (item.durationMs > 0 && item.positionMs >= item.durationMs * WATCH_LATER_WATCHED_RATIO) {
+    return true;
   }
-  return Math.floor(value);
+  return false;
 }
 
-function sanitizeScrollY(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return 0;
-  }
-  return value;
-}
+export function formatWatchLaterVideoItem(item: LibraryVideoItemProjection): WatchLaterVideoItem {
+  const invalid = item.unavailable;
+  const isLive = item.business === 'live';
+  const isArticle = item.business === 'article';
+  const effectiveWatched = isWatchLaterItemWatched(item);
 
-function sameGate(a: LibraryGateProjection | null, b: LibraryGateProjection | null): boolean {
-  if (a === b) return true;
-  if (a === null || b === null) return false;
-  return (
-    a.icon === b.icon && a.title === b.title && a.hint === b.hint && a.buttonLabel === b.buttonLabel
-  );
-}
-
-function sameTopTabs(
-  a: readonly LibraryTopTabProjection[],
-  b: readonly LibraryTopTabProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (
-      left === undefined ||
-      right === undefined ||
-      left.id !== right.id ||
-      left.label !== right.label ||
-      left.active !== right.active
-    ) {
-      return false;
+  let progress: number | null = null;
+  if (!invalid && !isLive && !isArticle && item.durationMs > 0) {
+    if (effectiveWatched || item.positionMs + 1500 >= item.durationMs) {
+      progress = 1;
+    } else if (item.positionMs > 0) {
+      progress = clamp01(item.positionMs / item.durationMs);
     }
   }
-  return true;
+
+  const durationText =
+    !invalid && !isLive && !isArticle && item.durationMs > 0
+      ? formatDurationMs(item.durationMs)
+      : '';
+
+  let displayAuthor = item.author.trim();
+  if (item.business === 'pgc') {
+    const subtitle = [item.badge.trim(), item.showTitle.trim()].filter(Boolean).join(' · ');
+    if (subtitle.length > 0) {
+      displayAuthor = subtitle;
+    }
+  }
+  if (invalid && displayAuthor.length === 0) {
+    displayAuthor = '视频已失效';
+  }
+
+  let playCountText = '';
+  let statusText = '';
+  if (!invalid) {
+    if (effectiveWatched) {
+      statusText = '已看完';
+    } else if (item.positionMs > 0) {
+      statusText = `看到 ${formatDurationMs(item.positionMs)}`;
+    } else {
+      playCountText = formatPlayCount(item.playCount, {
+        withUnit: true,
+        trimZero: true,
+        emptyOnZero: true,
+      });
+    }
+  }
+
+  return {
+    ...item,
+    watched: effectiveWatched,
+    effectiveWatched,
+    durationText,
+    playCountText,
+    statusText,
+    progress,
+    displayAuthor,
+  };
 }
 
 function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProjection): boolean {
@@ -175,20 +226,20 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.author === b.author &&
     a.authorId === b.authorId &&
     a.canOpenAuthor === b.canOpenAuthor &&
-    a.durationText === b.durationText &&
-    a.playCountText === b.playCountText &&
-    a.statusText === b.statusText &&
-    a.timeText === b.timeText &&
-    a.progress === b.progress &&
+    a.durationMs === b.durationMs &&
+    a.positionMs === b.positionMs &&
+    a.playCount === b.playCount &&
+    a.watchedAtMs === b.watchedAtMs &&
+    a.order === b.order &&
+    a.business === b.business &&
+    a.badge === b.badge &&
+    a.showTitle === b.showTitle &&
     a.watched === b.watched &&
     a.unavailable === b.unavailable &&
-    a.isLive === b.isLive &&
     a.liveOnline === b.liveOnline &&
-    a.isArticle === b.isArticle &&
     a.canOpen === b.canOpen &&
     a.hasMenu === b.hasMenu &&
-    a.canRemove === b.canRemove &&
-    a.dateBucket === b.dateBucket
+    a.canRemove === b.canRemove
   );
 }
 
@@ -228,91 +279,130 @@ export function computeWatchLaterColumns(viewportWidth: number, contentWidth: nu
 }
 
 /**
- * Pure row packer turning a flat `LibraryVideoItemProjection[]` list into responsive
+ * Pure row packer turning a flat `WatchLaterVideoItem[]` list into responsive
  * `VirtualList` rows of `columns` items each.
  */
 export function buildWatchLaterRows(
-  items: readonly LibraryVideoItemProjection[],
+  items: readonly WatchLaterVideoItem[],
   columns: number,
 ): readonly WatchLaterVirtualRow[] {
   if (items.length === 0) {
     return EMPTY_ROWS;
   }
   const cols = Number.isFinite(columns) ? Math.max(1, Math.floor(columns)) : 1;
-  const rows: WatchLaterVirtualRow[] = [];
-  for (let i = 0; i < items.length; i += cols) {
-    const rowIndex = rows.length;
-    rows.push({
-      rowIndex,
-      key: `row:${cols}:${rowIndex}`,
-      items: items.slice(i, i + cols),
-    });
-  }
-  return rows;
+  return chunkIntoRows(items, cols).map((rowItems, rowIndex) => ({
+    rowIndex,
+    key: `row:${cols}:${rowIndex}`,
+    items: rowItems,
+  }));
 }
 
 export function createWatchLaterStore(
+  deps?: WatchLaterStoreDeps | UiIntentEmitter,
   initial?: WatchLaterProjection | null,
-  emitIntent: UiIntentEmitter = emitUiIntent,
-  initialLoadFailure?: LoadFailure | null,
+  initialFailure?: LoadFailure | null,
 ): WatchLaterStore {
-  const gateSig = signal<LibraryGateProjection | null>(DEFAULT_WATCH_LATER_PROJECTION.gate);
-  const topTabsSig = signal<readonly LibraryTopTabProjection[]>(
-    DEFAULT_WATCH_LATER_PROJECTION.topTabs,
-  );
+  const resolvedDeps: WatchLaterStoreDeps =
+    typeof deps === 'function' ? { emitIntent: deps } : (deps ?? {});
+  const emitIntent = resolvedDeps.emitIntent ?? emitUiIntent;
+  const readQueueVisible = resolvedDeps.queueVisible;
+  const overlay = resolvedDeps.overlay;
+
+  const authRequiredSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.authRequired);
   const loadingSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.loading);
   const pendingSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.pending);
   const filterPendingSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.filterPending);
-  const allLabelSig = signal<string>(DEFAULT_WATCH_LATER_PROJECTION.allLabel);
-  const unfinishedLabelSig = signal<string>(DEFAULT_WATCH_LATER_PROJECTION.unfinishedLabel);
-  const totalCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.totalCount);
-  const watchedCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.watchedCount);
-  const queueVisibleSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.queueVisible);
-  const showQueueSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.showQueue);
-  const hasCleanMenuSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.hasCleanMenu);
-  const emptyTextSig = signal<string>(DEFAULT_WATCH_LATER_PROJECTION.emptyText);
-  const hintTextSig = signal<string>(DEFAULT_WATCH_LATER_PROJECTION.hintText);
-  const resetLabelSig = signal<string | null>(DEFAULT_WATCH_LATER_PROJECTION.resetLabel);
-  const itemsSig = signal<readonly LibraryVideoItemProjection[]>(EMPTY_ITEMS);
+  const rawTotalCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.totalCount);
+  const rawWatchedCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.watchedCount);
+  const rawItemsSig = signal<readonly LibraryVideoItemProjection[]>(EMPTY_RAW_ITEMS);
   const coarseSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.coarse);
   const initialScrollYSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.initialScrollY);
-  const loadFailureSig = signal<LoadFailure | null>(normalizeLoadFailure(initialLoadFailure));
+  const loadFailureSig = signal<LoadFailure | null>(normalizeLoadFailure(initialFailure));
 
-  const gate = computed<LibraryGateProjection | null>(() => gateSig());
-  const requiresLogin = computed<boolean>(() => gateSig() !== null);
-  const topTabs = computed<readonly LibraryTopTabProjection[]>(() => topTabsSig());
-  const activeTopTab = computed<WatchLaterTopTabId>(() => {
-    const active = topTabsSig().find((tab) => tab.active);
-    return active !== undefined ? active.id : 'later';
-  });
-  const loading = computed<boolean>(() => loadingSig());
+  const authRequired = computed<boolean>(() => authRequiredSig());
+  const gate = computed<WatchLaterGateView | null>(() =>
+    authRequiredSig() ? WATCH_LATER_AUTH_GATE : null,
+  );
+  const requiresLogin = computed<boolean>(() => authRequiredSig());
+  const topTabs = computed<readonly WatchLaterTopTabItem[]>(() => DEFAULT_WATCH_LATER_TOP_TABS);
+  const activeTopTab = computed<WatchLaterTopTabId>(() => 'later');
   const pending = computed<boolean>(() => pendingSig());
   const filterPending = computed<boolean>(() => filterPendingSig());
   const activeFilter = computed<WatchLaterFilterId>(() =>
     filterPendingSig() ? 'unfinished' : 'all',
   );
-  const allLabel = computed<string>(() => allLabelSig());
-  const unfinishedLabel = computed<string>(() => unfinishedLabelSig());
+
+  const formattedAllItems = computed<readonly WatchLaterVideoItem[]>(() =>
+    rawItemsSig().map(formatWatchLaterVideoItem),
+  );
+
+  const totalCount = computed<number>(() => {
+    if (authRequiredSig()) return 0;
+    return Math.max(rawTotalCountSig(), rawItemsSig().length);
+  });
+
+  const watchedCount = computed<number>(() => {
+    if (authRequiredSig()) return 0;
+    const total = totalCount();
+    let derivedWatched = 0;
+    const all = formattedAllItems();
+    for (let i = 0; i < all.length; i++) {
+      if (all[i]!.effectiveWatched) {
+        derivedWatched += 1;
+      }
+    }
+    return Math.min(total, Math.max(rawWatchedCountSig(), derivedWatched));
+  });
+
+  const unfinishedCount = computed<number>(() => Math.max(0, totalCount() - watchedCount()));
+
+  const items = computed<readonly WatchLaterVideoItem[]>(() => {
+    if (authRequiredSig()) return [];
+    const all = formattedAllItems();
+    if (!filterPendingSig()) return all;
+    return all.filter((entry) => !entry.effectiveWatched);
+  });
+
+  const loading = computed<boolean>(() => !authRequiredSig() && loadingSig() && totalCount() === 0);
+
+  const mode = computed<WatchLaterContentMode>(() => {
+    if (items().length > 0) return 'items';
+    return loading() ? 'skeleton' : 'empty';
+  });
+
+  const showSkeleton = computed<boolean>(() => mode() === 'skeleton');
+
+  const allLabel = computed<string>(() => (showSkeleton() ? '全部' : `全部 ${totalCount()}`));
+  const unfinishedLabel = computed<string>(() =>
+    showSkeleton() ? '未看完' : `未看完 ${unfinishedCount()}`,
+  );
   const filterTabs = computed<readonly WatchLaterFilterTab[]>(() => [
-    { id: 'all', label: allLabelSig() },
-    { id: 'unfinished', label: unfinishedLabelSig() },
+    { id: 'all', label: allLabel() },
+    { id: 'unfinished', label: unfinishedLabel() },
   ]);
-  const totalCount = computed<number>(() => totalCountSig());
-  const watchedCount = computed<number>(() => watchedCountSig());
-  const unfinishedCount = computed<number>(() => Math.max(0, totalCountSig() - watchedCountSig()));
-  const queueVisible = computed<boolean>(() => queueVisibleSig());
-  const showQueue = computed<boolean>(() => showQueueSig());
-  const hasCleanMenu = computed<boolean>(() => hasCleanMenuSig());
-  const emptyText = computed<string>(() => emptyTextSig());
-  const hintText = computed<string>(() => hintTextSig());
-  const resetLabel = computed<string | null>(() => resetLabelSig());
-  const items = computed<readonly LibraryVideoItemProjection[]>(() => itemsSig());
-  const coarse = computed<boolean>(() => coarseSig());
-  const initialScrollY = computed<number>(() => initialScrollYSig());
-  const loadFailure = computed<LoadFailure | null>(() => loadFailureSig());
+
+  const queueVisible = computed<boolean>(() => Boolean(readQueueVisible?.() ?? false));
+  const showQueue = computed<boolean>(() => !authRequiredSig() && totalCount() > 0);
+  const hasCleanMenu = computed<boolean>(() => !authRequiredSig() && totalCount() > 0);
+  const showToolbar = computed<boolean>(
+    () => showSkeleton() || (showQueue() && (queueVisible() || hasCleanMenu())),
+  );
+
+  const emptyText = computed<string>(() => {
+    if (authRequiredSig()) return '';
+    return filterPendingSig() ? '列表里的视频都看完了' : '稍后再看列表为空';
+  });
+  const hintText = computed<string>(() => {
+    if (authRequiredSig() || filterPendingSig()) return '';
+    return '可在任意视频卡片「⋯」或播放页一键加入';
+  });
+  const resetLabel = computed<string | null>(() => {
+    if (authRequiredSig() || !filterPendingSig()) return null;
+    return allLabel();
+  });
 
   const playableCount = computed<number>(() => {
-    const list = itemsSig();
+    const list = items();
     let count = 0;
     for (let i = 0; i < list.length; i++) {
       const entry = list[i]!;
@@ -324,17 +414,9 @@ export function createWatchLaterStore(
   });
 
   const canPlayQueue = computed<boolean>(() => !pendingSig() && playableCount() > 0);
-
-  const mode = computed<WatchLaterContentMode>(() => {
-    if (itemsSig().length > 0) return 'items';
-    return loadingSig() ? 'skeleton' : 'empty';
-  });
-
-  const showSkeleton = computed<boolean>(() => mode() === 'skeleton');
-
-  const showToolbar = computed<boolean>(
-    () => showSkeleton() || (showQueueSig() && (queueVisibleSig() || hasCleanMenuSig())),
-  );
+  const coarse = computed<boolean>(() => coarseSig());
+  const initialScrollY = computed<number>(() => initialScrollYSig());
+  const loadFailure = computed<LoadFailure | null>(() => loadFailureSig());
 
   function emit(intent: WatchLaterActionIntent): void {
     emitIntent(intent);
@@ -342,53 +424,26 @@ export function createWatchLaterStore(
 
   function sync(input?: WatchLaterProjection | null, rawLoadFailure?: LoadFailure | null): void {
     const src = input ?? DEFAULT_WATCH_LATER_PROJECTION;
-    const nextGate: LibraryGateProjection | null =
-      src.gate !== null
-        ? {
-            icon: src.gate.icon,
-            title: src.gate.title,
-            hint: src.gate.hint,
-            buttonLabel: src.gate.buttonLabel,
-          }
-        : null;
-    const nextTopTabs = src.topTabs.length > 0 ? src.topTabs.slice() : DEFAULT_WATCH_LATER_TOP_TABS;
+    const nextAuthRequired = Boolean(src.authRequired);
     const nextLoading = Boolean(src.loading);
     const nextPending = Boolean(src.pending);
-    const nextFilterPending = Boolean(src.filterPending);
-    const nextAllLabel = src.allLabel;
-    const nextUnfinishedLabel = src.unfinishedLabel;
-    const nextTotalCount = sanitizeCount(src.totalCount);
-    const nextWatchedCount = Math.min(nextTotalCount, sanitizeCount(src.watchedCount));
-    const nextQueueVisible = Boolean(src.queueVisible);
-    const nextShowQueue = Boolean(src.showQueue);
-    const nextHasCleanMenu = Boolean(src.hasCleanMenu);
-    const nextEmptyText = src.emptyText;
-    const nextHintText = src.hintText;
-    const nextResetLabel = src.resetLabel;
-    const nextItems = src.items.length === 0 ? EMPTY_ITEMS : src.items.slice();
+    const nextFilterPending = !nextAuthRequired && Boolean(src.filterPending);
+    const nextTotalCount = nextAuthRequired ? 0 : sanitizeCount(src.totalCount);
+    const nextWatchedCount = nextAuthRequired ? 0 : sanitizeCount(src.watchedCount);
+    const nextItems =
+      nextAuthRequired || src.items.length === 0 ? EMPTY_RAW_ITEMS : src.items.slice();
     const nextCoarse = Boolean(src.coarse);
-    const nextInitialScrollY = sanitizeScrollY(src.initialScrollY);
+    const nextInitialScrollY = sanitizeNonNegative(src.initialScrollY);
     const nextLoadFailure = normalizeLoadFailure(rawLoadFailure);
 
     batch(() => {
-      if (!sameGate(untrack(gateSig), nextGate)) gateSig(nextGate);
-      if (!sameTopTabs(untrack(topTabsSig), nextTopTabs)) topTabsSig(nextTopTabs);
+      if (untrack(authRequiredSig) !== nextAuthRequired) authRequiredSig(nextAuthRequired);
       if (untrack(loadingSig) !== nextLoading) loadingSig(nextLoading);
       if (untrack(pendingSig) !== nextPending) pendingSig(nextPending);
       if (untrack(filterPendingSig) !== nextFilterPending) filterPendingSig(nextFilterPending);
-      if (untrack(allLabelSig) !== nextAllLabel) allLabelSig(nextAllLabel);
-      if (untrack(unfinishedLabelSig) !== nextUnfinishedLabel) {
-        unfinishedLabelSig(nextUnfinishedLabel);
-      }
-      if (untrack(totalCountSig) !== nextTotalCount) totalCountSig(nextTotalCount);
-      if (untrack(watchedCountSig) !== nextWatchedCount) watchedCountSig(nextWatchedCount);
-      if (untrack(queueVisibleSig) !== nextQueueVisible) queueVisibleSig(nextQueueVisible);
-      if (untrack(showQueueSig) !== nextShowQueue) showQueueSig(nextShowQueue);
-      if (untrack(hasCleanMenuSig) !== nextHasCleanMenu) hasCleanMenuSig(nextHasCleanMenu);
-      if (untrack(emptyTextSig) !== nextEmptyText) emptyTextSig(nextEmptyText);
-      if (untrack(hintTextSig) !== nextHintText) hintTextSig(nextHintText);
-      if (untrack(resetLabelSig) !== nextResetLabel) resetLabelSig(nextResetLabel);
-      if (!sameVideoList(untrack(itemsSig), nextItems)) itemsSig(nextItems);
+      if (untrack(rawTotalCountSig) !== nextTotalCount) rawTotalCountSig(nextTotalCount);
+      if (untrack(rawWatchedCountSig) !== nextWatchedCount) rawWatchedCountSig(nextWatchedCount);
+      if (!sameVideoList(untrack(rawItemsSig), nextItems)) rawItemsSig(nextItems);
       if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
         initialScrollYSig(nextInitialScrollY);
@@ -399,13 +454,12 @@ export function createWatchLaterStore(
     });
   }
 
-  function retry(phase?: LoadFailurePhase): void {
-    emitIntent({ kind: 'retry', ...(phase ? { phase } : {}) });
+  function reset(): void {
+    sync(DEFAULT_WATCH_LATER_PROJECTION, null);
   }
 
-  function findItem(index: number): LibraryVideoItemProjection | undefined {
-    const list = untrack(itemsSig);
-    return list.find((entry) => entry.index === index);
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase ? { phase } : {}) });
   }
 
   function switchTopTab(tab: WatchLaterTopTabId): void {
@@ -438,22 +492,77 @@ export function createWatchLaterStore(
   }
 
   function openCleanMenu(anchor?: AnchorBoxTuple): void {
-    if (untrack(pendingSig) || !untrack(hasCleanMenuSig)) {
+    if (untrack(pendingSig) || !untrack(hasCleanMenu) || overlay === undefined) {
       return;
     }
-    emit({
-      kind: 'watchLaterAction',
-      op: 'openCleanMenu',
-      ...(anchor !== undefined ? { anchor } : {}),
+    const total = untrack(totalCount);
+    const watched = untrack(watchedCount);
+    const actions: Array<{ readonly spec: MenuItemSpec; readonly run: () => void }> = [];
+
+    if (watched > 0) {
+      actions.push({
+        spec: { key: 'clearViewed', label: '清除已看完视频', icon: 'eraser' },
+        run: () => {
+          overlay.openConfirm({
+            title: '清除已看完视频',
+            message: '从稍后再看移除所有已看完的视频？',
+            confirmLabel: '清除',
+            danger: true,
+            onConfirm: () => {
+              emit({ kind: 'watchLaterAction', op: 'clearViewed' });
+            },
+          });
+        },
+      });
+    }
+
+    if (total > 0) {
+      actions.push({
+        spec: {
+          key: 'clearAll',
+          label: '清空稍后再看',
+          icon: 'trash',
+          danger: true,
+          ...(actions.length > 0 ? { group: 1 } : {}),
+        },
+        run: () => {
+          overlay.openConfirm({
+            title: '清空稍后再看',
+            message: '清空 B 站稍后再看的全部视频？',
+            confirmLabel: '清空',
+            danger: true,
+            onConfirm: () => {
+              emit({ kind: 'watchLaterAction', op: 'clearAll' });
+            },
+          });
+        },
+      });
+    }
+
+    if (actions.length === 0) return;
+
+    overlay.openMenu({
+      kind: 'later',
+      items: actions.map((entry) => entry.spec),
+      anchor: anchor ?? [0, 0, 44, 44],
+      onSelect: (index) => {
+        actions[index]?.run();
+      },
     });
   }
 
-  function openItem(index: number): void {
-    const item = findItem(index);
+  function findItemById(id: string): WatchLaterVideoItem | undefined {
+    const trimmed = id.trim();
+    if (trimmed.length === 0) return undefined;
+    return untrack(items).find((entry) => entry.id === trimmed);
+  }
+
+  function openItem(id: string): void {
+    const item = findItemById(id);
     if (item === undefined || item.unavailable || !item.canOpen) {
       return;
     }
-    emit({ kind: 'watchLaterAction', op: 'openItem', index: item.index });
+    emit({ kind: 'watchLaterAction', op: 'openItem', id: item.id });
   }
 
   function openAuthor(mid: string): void {
@@ -464,35 +573,26 @@ export function createWatchLaterStore(
     emit({ kind: 'watchLaterAction', op: 'openAuthor', mid: trimmed });
   }
 
-  function removeItem(index: number, id?: string): void {
+  function removeItem(id: string): void {
     if (untrack(pendingSig)) {
       return;
     }
-    const item =
-      id !== undefined && id.length > 0
-        ? untrack(itemsSig).find((entry) => entry.id === id)
-        : findItem(index);
+    const item = findItemById(id);
     if (item === undefined || !item.canRemove) {
       return;
     }
-    const stableId = id !== undefined && id.length > 0 ? id : item.id;
-    emit({
-      kind: 'watchLaterAction',
-      op: 'removeItem',
-      index: item.index,
-      ...(stableId.length > 0 ? { id: stableId } : {}),
-    });
+    emit({ kind: 'watchLaterAction', op: 'removeItem', id: item.id });
   }
 
-  function openItemMenu(index: number, anchor?: AnchorBoxTuple): void {
-    const item = findItem(index);
+  function openItemMenu(id: string, anchor?: AnchorBoxTuple): void {
+    const item = findItemById(id);
     if (item === undefined || item.unavailable || !item.hasMenu) {
       return;
     }
     emit({
       kind: 'watchLaterAction',
       op: 'openItemMenu',
-      index: item.index,
+      id: item.id,
       ...(anchor !== undefined ? { anchor } : {}),
     });
   }
@@ -502,10 +602,11 @@ export function createWatchLaterStore(
   }
 
   if (initial !== undefined && initial !== null) {
-    sync(initial, initialLoadFailure);
+    sync(initial, initialFailure);
   }
 
   return {
+    authRequired,
     gate,
     requiresLogin,
     topTabs,
@@ -536,6 +637,7 @@ export function createWatchLaterStore(
     initialScrollY,
     loadFailure,
     sync,
+    reset,
     retry,
     switchTopTab,
     setFilter,

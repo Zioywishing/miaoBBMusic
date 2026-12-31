@@ -33,7 +33,7 @@ import type {
 } from '../../contracts/m4';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import { resetMockTweens, stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
@@ -62,8 +62,11 @@ import {
   buildHistoryVirtualRows,
   computeHistoryColumns,
   createHistoryStore,
+  formatHistoryVideoItem,
+  sortHistoryItems,
   type HistoryDateBucket,
 } from '../../stores/history';
+import { createTsOverlayStore } from '../../stores/overlay';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
   HISTORY_ARTICLE_TAG_LABEL,
@@ -131,10 +134,37 @@ function makeFrame(width: number, height: number): M4PageFrame {
   };
 }
 
+const MS_PER_DAY = 86_400_000;
+
+function watchedAtForBucket(bucket: HistoryDateBucket): number {
+  const now = new Date();
+  const baseToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    14,
+    30,
+    0,
+    0,
+  ).getTime();
+  switch (bucket) {
+    case 0:
+      return baseToday;
+    case 1:
+      return baseToday - MS_PER_DAY;
+    case 2:
+      return baseToday - 3 * MS_PER_DAY;
+    case 3:
+    default:
+      return baseToday - 15 * MS_PER_DAY;
+  }
+}
+
 function makeHistoryItem(
-  overrides: Partial<LibraryVideoItemProjection> = {},
+  overrides: Partial<LibraryVideoItemProjection> & { readonly dateBucket?: HistoryDateBucket } = {},
 ): LibraryVideoItemProjection {
-  const index = overrides.index ?? 0;
+  const { dateBucket, ...rest } = overrides;
+  const index = rest.index ?? 0;
   return {
     index,
     id: `BV1hist${index}`,
@@ -144,62 +174,40 @@ function makeHistoryItem(
     author: `UP主_${index}`,
     authorId: `${10000 + index}`,
     canOpenAuthor: true,
-    durationText: '12:34',
-    playCountText: '3.2万',
-    statusText: '看到 04:20',
-    timeText: '14:30',
-    progress: 0.35,
+    durationMs: 754_000,
+    positionMs: 260_000,
+    playCount: 32_000,
+    watchedAtMs: watchedAtForBucket(dateBucket ?? 0),
+    order: 1000 - index,
+    business: 'archive',
+    badge: '',
+    showTitle: '',
     watched: false,
     unavailable: false,
-    isLive: false,
     liveOnline: false,
-    isArticle: false,
     canOpen: true,
     hasMenu: true,
     canRemove: true,
-    dateBucket: 0,
-    ...overrides,
+    ...rest,
   };
 }
 
 function makeProjection(overrides: Partial<HistoryProjection> = {}): HistoryProjection {
   const cloud = overrides.cloud ?? false;
-  const activeBusiness = overrides.activeBusiness ?? 'all';
+  const items = overrides.items ?? [];
   return {
     cloud,
-    gate: null,
-    topTabs: [
-      { id: 'local', label: '本地', active: !cloud },
-      { id: 'cloud', label: 'B 站云端', active: cloud },
-    ],
+    authRequired: false,
     loading: false,
     pending: false,
     hasMore: false,
     query: '',
-    searching: false,
-    showSearch: cloud,
-    placeholder: cloud ? '搜索 B 站云端历史…' : '搜索历史记录',
-    countText: cloud ? '' : '3 条记录',
-    canClearLocal: !cloud,
-    activeBusiness,
-    businessFilters: cloud
-      ? [
-          { id: 'all', label: '全部', active: activeBusiness === 'all' },
-          { id: 'archive', label: '视频', active: activeBusiness === 'archive' },
-          { id: 'pgc', label: '番剧', active: activeBusiness === 'pgc' },
-          { id: 'live', label: '直播', active: activeBusiness === 'live' },
-        ]
-      : [],
-    hasCloudMenu: cloud,
+    activeBusiness: 'all',
+    totalRecords: overrides.totalRecords ?? items.length,
     paused: false,
-    pausedLabel: '已暂停记录 B 站云端观看历史',
-    resumeLabel: '恢复记录',
-    searchBannerText: '',
-    resetLabel: null,
-    emptyText: cloud ? '暂无云端观看历史' : '还没有观看历史',
-    footerText: cloud ? '已显示全部云端历史' : '',
-    groupLabels: DEFAULT_HISTORY_GROUP_LABELS,
-    items: [],
+    shadowError: false,
+    hasPausedState: cloud,
+    items,
     coarse: false,
     initialScrollY: 0,
     ...overrides,
@@ -464,6 +472,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
       clearPrimaryScrolls();
       clearScrollOffsetObservers();
       clearTextInputHostListeners();
+      resetMockTweens();
       interactions.clearAll();
       resetA11yRegistry();
       g.__lim_text_input = undefined;
@@ -538,14 +547,14 @@ describe('History store and virtual row slicer', () => {
   });
 
   test('buildHistoryVirtualRows buckets dates, omits empty buckets, and chunks rows', () => {
-    const items: LibraryVideoItemProjection[] = [
-      makeHistoryItem({ index: 0, dateBucket: 0 }),
-      makeHistoryItem({ index: 1, dateBucket: 0 }),
-      makeHistoryItem({ index: 2, dateBucket: 0 }),
+    const items = [
+      formatHistoryVideoItem(makeHistoryItem({ index: 0, dateBucket: 0 }), false),
+      formatHistoryVideoItem(makeHistoryItem({ index: 1, dateBucket: 0 }), false),
+      formatHistoryVideoItem(makeHistoryItem({ index: 2, dateBucket: 0 }), false),
       // bucket 1 (昨天) intentionally empty!
-      makeHistoryItem({ index: 3, dateBucket: 2 }),
-      makeHistoryItem({ index: 4, dateBucket: 3 }),
-      makeHistoryItem({ index: 5, dateBucket: 3 }),
+      formatHistoryVideoItem(makeHistoryItem({ index: 3, dateBucket: 2 }), false),
+      formatHistoryVideoItem(makeHistoryItem({ index: 4, dateBucket: 3 }), false),
+      formatHistoryVideoItem(makeHistoryItem({ index: 5, dateBucket: 3 }), false),
     ];
 
     const grouped = buildHistoryVirtualRows(items, DEFAULT_HISTORY_GROUP_LABELS, false, 2);
@@ -593,12 +602,33 @@ describe('History store and virtual row slicer', () => {
     expect(buildHistoryVirtualRows([], DEFAULT_HISTORY_GROUP_LABELS, false, 4)).toEqual([]);
   });
 
-  test('createHistoryStore maps every HistoryActionIntent with strict unidirectional guards', () => {
+  test('sortHistoryItems sorts descending by order with stable tie-break', () => {
+    const unsorted = [
+      makeHistoryItem({ index: 0, id: 'A', order: 10 }),
+      makeHistoryItem({ index: 1, id: 'B', order: 30 }),
+      makeHistoryItem({ index: 2, id: 'C', order: 20 }),
+      makeHistoryItem({ index: 3, id: 'D', order: 30 }),
+    ];
+    expect(sortHistoryItems(unsorted).map((item) => item.id)).toEqual(['B', 'D', 'C', 'A']);
+  });
+
+  test('createHistoryStore maps HistoryActionIntent, overlay dialogs/menus, sorting, and reset()', () => {
     const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => intents.push(intent);
+    const overlay = createTsOverlayStore(emit);
     const items = [
-      makeHistoryItem({ index: 0, canOpen: true, hasMenu: true, canRemove: true }),
+      makeHistoryItem({
+        index: 0,
+        id: 'BV1hist0',
+        order: 10,
+        canOpen: true,
+        hasMenu: true,
+        canRemove: true,
+      }),
       makeHistoryItem({
         index: 1,
+        id: 'BV1hist1',
+        order: 30,
         unavailable: true,
         canOpen: false,
         hasMenu: false,
@@ -606,7 +636,9 @@ describe('History store and virtual row slicer', () => {
       }),
       makeHistoryItem({
         index: 2,
-        isArticle: true,
+        id: 'cv2024',
+        order: 20,
+        business: 'article',
         canOpen: true,
         hasMenu: true,
         canRemove: true,
@@ -614,17 +646,21 @@ describe('History store and virtual row slicer', () => {
     ];
 
     const store = createHistoryStore(
+      { emitIntent: emit, overlay },
       makeProjection({
         cloud: false,
-        canClearLocal: true,
+        totalRecords: 3,
         items,
       }),
-      (intent) => intents.push(intent),
     );
 
     expect(store.activeTab()).toBe('local');
     expect(store.maxContentWidth()).toBe(HISTORY_LOCAL_MAX_WIDTH);
     expect(store.mode()).toBe('items');
+    expect(store.countText()).toBe('3 条记录');
+    expect(store.canClearLocal()).toBe(true);
+    // Items are sorted descending by order in TS
+    expect(store.items().map((it) => it.id)).toEqual(['BV1hist1', 'cv2024', 'BV1hist0']);
 
     // No-op when selecting already active tab or calling cloud-only ops on local tab.
     store.switchTab('local');
@@ -635,43 +671,54 @@ describe('History store and virtual row slicer', () => {
     store.loadMore();
     expect(intents).toEqual([]);
 
-    // Valid local ops.
+    // Valid local ops with stable IDs.
     store.switchTab('cloud');
     store.setQuery('rust');
-    store.promptSearch();
     store.clearSearch();
-    store.clearLocalHistory();
-    store.openItem(0);
-    store.openItem(1); // unavailable -> ignored
-    store.openItem(2); // article -> emits openItem
+    store.openItem('BV1hist0');
+    store.openItem('BV1hist1'); // unavailable -> ignored
+    store.openItem('cv2024'); // article -> emits openItem
     store.openAuthor('10000');
     store.openAuthor('   '); // blank -> ignored
-    store.removeItem(1);
-    store.openItemMenu(0, [10, 20, 30, 40]);
-    store.openItemMenu(1); // hasMenu: false -> ignored
+    store.removeItem('BV1hist1');
+    store.openItemMenu('BV1hist0', [10, 20, 30, 40]);
+    store.openItemMenu('BV1hist1'); // hasMenu: false -> ignored
     store.goLogin();
 
     expect(intents).toEqual([
       { kind: 'historyAction', op: 'switchTab', tab: 'cloud' },
       { kind: 'historyAction', op: 'setQuery', query: 'rust' },
-      { kind: 'historyAction', op: 'promptSearch' },
       { kind: 'historyAction', op: 'clearSearch' },
-      { kind: 'historyAction', op: 'clearLocalHistory' },
-      { kind: 'historyAction', op: 'openItem', index: 0 },
-      { kind: 'historyAction', op: 'openItem', index: 2 },
+      { kind: 'historyAction', op: 'openItem', id: 'BV1hist0' },
+      { kind: 'historyAction', op: 'openItem', id: 'cv2024' },
       { kind: 'historyAction', op: 'openAuthor', mid: '10000' },
-      { kind: 'historyAction', op: 'removeItem', index: 1, id: 'BV1hist1' },
-      { kind: 'historyAction', op: 'openItemMenu', index: 0, anchor: [10, 20, 30, 40] },
+      { kind: 'historyAction', op: 'removeItem', id: 'BV1hist1' },
+      { kind: 'historyAction', op: 'openItemMenu', id: 'BV1hist0', anchor: [10, 20, 30, 40] },
       { kind: 'historyAction', op: 'goLogin' },
     ]);
 
-    // Sync to cloud tab with paused + hasMore.
+    // promptSearch opens TsOverlayStore input -> submit emits setQuery
+    intents.length = 0;
+    store.promptSearch();
+    expect(overlay.active()?.kind).toBe('input');
+    intents.length = 0;
+    expect(overlay.submitInput('鬼畜合集')).toBeNull();
+    expect(intents).toEqual([{ kind: 'historyAction', op: 'setQuery', query: '鬼畜合集' }]);
+
+    // clearLocal opens TsOverlayStore confirm -> confirm emits clearLocalHistory
+    store.clearLocal();
+    expect(overlay.active()?.kind).toBe('confirm');
+    intents.length = 0;
+    expect(overlay.confirmActive()).toBe(true);
+    expect(intents).toEqual([{ kind: 'historyAction', op: 'clearLocalHistory' }]);
+
+    // Sync to cloud tab with paused + hasMore + hasPausedState.
     intents.length = 0;
     store.sync(
       makeProjection({
         cloud: true,
         activeBusiness: 'all',
-        hasCloudMenu: true,
+        hasPausedState: true,
         paused: true,
         hasMore: true,
         items,
@@ -682,20 +729,39 @@ describe('History store and virtual row slicer', () => {
 
     store.selectBusiness('all'); // already active -> no-op
     store.selectBusiness('pgc');
-    store.openCloudMenu([100, 12, 44, 44]);
     store.resumeCloudHistory();
     store.retryCloudShadow();
-    store.clearLocalHistory(); // cloud tab -> ignored
+    store.clearLocal(); // cloud tab -> ignored
     store.loadMore();
     store.loadMore(); // deduplicated while in flight!
 
     expect(intents).toEqual([
       { kind: 'historyAction', op: 'selectBusiness', business: 'pgc' },
-      { kind: 'historyAction', op: 'openCloudMenu', anchor: [100, 12, 44, 44] },
       { kind: 'historyAction', op: 'resumeCloudHistory' },
       { kind: 'historyAction', op: 'retryCloudShadow' },
       { kind: 'historyAction', op: 'loadMore' },
     ]);
+
+    // Cloud menu via TsOverlayStore: toggle paused -> setCloudPaused, clear -> confirm -> clearCloudHistory
+    store.openCloudMenu([100, 12, 44, 44]);
+    const cloudMenu = overlay.active();
+    expect(cloudMenu?.kind).toBe('menu');
+    if (cloudMenu?.kind === 'menu') {
+      expect(cloudMenu.items.map((it) => it.label)).toEqual([
+        '恢复云端历史记录',
+        '清空 B 站云端历史',
+      ]);
+    }
+    intents.length = 0;
+    expect(overlay.selectMenu(0)).toBe(true);
+    expect(intents).toEqual([{ kind: 'historyAction', op: 'setCloudPaused', paused: false }]);
+
+    store.openCloudMenu([100, 12, 44, 44]);
+    expect(overlay.selectMenu(1)).toBe(true);
+    expect(overlay.active()?.kind).toBe('confirm');
+    intents.length = 0;
+    expect(overlay.confirmActive()).toBe(true);
+    expect(intents).toEqual([{ kind: 'historyAction', op: 'clearCloudHistory' }]);
 
     // Next sync unlocks loadMore.
     intents.length = 0;
@@ -739,13 +805,16 @@ describe('History store and virtual row slicer', () => {
       { kind: 'retry', phase: 'refresh' },
       { kind: 'retry', phase: 'append' },
     ]);
-    store.sync(makeProjection({ cloud: true, hasMore: true, items }), null);
+    store.reset();
     expect(store.loadFailure()).toBeNull();
+    expect(store.items()).toEqual([]);
+    expect(store.cloud()).toBe(false);
   });
 
   test('emits stable id on removeItem and handles long CJK history queries & TOO_LONG gracefully', () => {
     const intents: UiIntent[] = [];
     const store = createHistoryStore(
+      (intent) => intents.push(intent),
       makeProjection({
         cloud: true,
         items: [
@@ -753,14 +822,14 @@ describe('History store and virtual row slicer', () => {
           makeHistoryItem({ index: 1, id: 'live_8842', canRemove: true }),
         ],
       }),
-      (intent) => intents.push(intent),
     );
 
-    store.removeItem(0, 'live_8842');
+    store.removeItem('live_8842');
+    store.removeItem('');
+    store.removeItem('   ');
     expect(intents[0]).toEqual({
       kind: 'historyAction',
       op: 'removeItem',
-      index: 1,
       id: 'live_8842',
     });
 
@@ -780,13 +849,13 @@ describe('History store and virtual row slicer', () => {
 
     // Structured TOO_LONG response from bridge never throws.
     const tooLongStore = createHistoryStore(
-      makeProjection({ cloud: true }),
       (): UiIntentEmitResult => ({
         ok: false,
         code: 'TOO_LONG',
         field: 'query',
         maxChars: UI_INTENT_LIMITS.historyQuery,
       }),
+      makeProjection({ cloud: true }),
     );
     expect(() => tooLongStore.setQuery(cjk120)).not.toThrow();
   });
@@ -808,6 +877,7 @@ describe('HistoryView mounted UI and interactions', () => {
     const dark = signal(false);
     const reduced = signal(false);
     const store = createHistoryStore(
+      undefined,
       makeProjection({
         cloud: false,
         items: [makeHistoryItem({ index: 0 })],
@@ -851,12 +921,7 @@ describe('HistoryView mounted UI and interactions', () => {
     store.sync(
       makeProjection({
         cloud: true,
-        gate: {
-          icon: 'history',
-          title: '',
-          hint: HISTORY_GATE_DEFAULT_HINT,
-          buttonLabel: HISTORY_GATE_DEFAULT_ACTION,
-        },
+        authRequired: true,
       }),
     );
     flushAll();
@@ -895,12 +960,12 @@ describe('HistoryView mounted UI and interactions', () => {
     const reduced = signal(false);
     let searchCtrl: TextInputInstance | null = null;
 
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createHistoryStore(
+      { emitIntent: (intent) => intents.push(intent), overlay },
       makeProjection({
         cloud: false,
-        countText: '',
-        canClearLocal: false,
-        showSearch: false,
+        totalRecords: 0,
         items: [],
       }),
     );
@@ -934,13 +999,11 @@ describe('HistoryView mounted UI and interactions', () => {
     h.interactions.dispatchClick(clearLocalDisabled);
     expect(intents).toEqual([]);
 
-    // Sync with 12 records and showSearch: true.
+    // Sync with 12 records (showSearch becomes true automatically when totalRecords >= 10).
     store.sync(
       makeProjection({
         cloud: false,
-        countText: '12 条记录',
-        canClearLocal: true,
-        showSearch: true,
+        totalRecords: 12,
         items: [makeHistoryItem({ index: 0 })],
       }),
     );
@@ -969,13 +1032,16 @@ describe('HistoryView mounted UI and interactions', () => {
     flushAll();
     expect(intents).toEqual([{ kind: 'historyAction', op: 'clearSearch' }]);
 
-    // Clicking 清空历史 emits clearLocalHistory.
+    // Clicking 清空历史 opens confirm dialog; confirming emits clearLocalHistory.
     intents.length = 0;
     const clearLocalEnabled = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '清空历史',
     )[0]!;
     expect(h.a11yNodes.get(clearLocalEnabled)?.disabled).toBe(false);
     h.interactions.dispatchClick(clearLocalEnabled);
+    expect(overlay.active()?.kind).toBe('confirm');
+    intents.length = 0;
+    expect(overlay.confirmActive()).toBe(true);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'clearLocalHistory' }]);
 
     // Narrow viewport <= 480dp wraps search input to full width (100%).
@@ -1002,13 +1068,14 @@ describe('HistoryView mounted UI and interactions', () => {
     const reduced = signal(false);
     let searchCtrl: TextInputInstance | null = null;
 
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createHistoryStore(
+      { emitIntent: (intent) => intents.push(intent), overlay },
       makeProjection({
         cloud: true,
         activeBusiness: 'all',
-        hasCloudMenu: true,
+        hasPausedState: true,
         paused: false,
-        searching: false,
         items: [makeHistoryItem({ index: 0 })],
       }),
     );
@@ -1045,7 +1112,7 @@ describe('HistoryView mounted UI and interactions', () => {
     h.interactions.dispatchClick(pgcChip);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'selectBusiness', business: 'pgc' }]);
 
-    // Verify 44x44 cloud menu button.
+    // Verify 44x44 cloud menu button opens pure-TS overlay menu.
     intents.length = 0;
     const cloudMenuBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '云端历史选项',
@@ -1054,8 +1121,8 @@ describe('HistoryView mounted UI and interactions', () => {
     expect(dimLength(menuStyle?.size?.width)).toBe(44);
     expect(dimLength(menuStyle?.size?.height)).toBe(44);
     h.interactions.dispatchClick(cloudMenuBtn);
-    expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({ kind: 'historyAction', op: 'openCloudMenu' });
+    expect(overlay.active()?.kind).toBe('menu');
+    overlay.dismiss(true);
 
     // Cloud search input: Enter submits setQuery; no premature per-keystroke intent.
     intents.length = 0;
@@ -1066,26 +1133,19 @@ describe('HistoryView mounted UI and interactions', () => {
     searchCtrl!.applyAction('insertText', '\n');
     expect(intents).toEqual([{ kind: 'historyAction', op: 'setQuery', query: '动画' }]);
 
-    // Toggle paused banner ON with reduced: false -> expect 160ms disclosure spring (0->1) + slide (-6->0).
-    h.springEvents.length = 0;
-    h.elasticEvents.length = 0;
+    // Toggle paused banner ON with reduced: false -> mounts 160ms Disclosure tween (0->1, -6->0).
+    expect(HISTORY_DISCLOSURE_SLIDE_Y).toBe(-6);
     store.sync(
       makeProjection({
         cloud: true,
         paused: true,
-        searching: true,
         query: '动画',
-        searchBannerText: '关键词“动画”的云端历史结果',
         items: [makeHistoryItem({ index: 0 })],
       }),
     );
     flushAll();
-
-    expect(h.springEvents.some((ev) => ev.kind === 'target' && ev.value === 1)).toBe(true);
-    expect(
-      h.elasticEvents.some((ev) => ev.kind === 'snap' && ev.ty === HISTORY_DISCLOSURE_SLIDE_Y),
-    ).toBe(true);
-    expect(h.elasticEvents.some((ev) => ev.kind === 'target' && ev.ty === 0)).toBe(true);
+    stepMockTweens(0.2);
+    flushAll();
 
     const texts = h.collectTexts(h.root);
     expect(texts).toContain('已暂停记录 B 站云端观看历史');
@@ -1107,15 +1167,17 @@ describe('HistoryView mounted UI and interactions', () => {
     h.interactions.dispatchClick(clearSearchBtn);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'clearSearch' }]);
 
-    // Turn off paused banner -> destroys its disclosure slots/controllers, then re-open under reducedMotion.
+    // Turn off paused banner -> symmetric exit tween settles and unmounts cleanly, then re-open under reducedMotion.
     store.sync(
       makeProjection({
         cloud: true,
         paused: false,
-        searching: false,
+        query: '',
         items: [makeHistoryItem({ index: 0 })],
       }),
     );
+    flushAll();
+    stepMockTweens(0.2);
     flushAll();
     expect(
       h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '恢复记录'),
@@ -1123,8 +1185,6 @@ describe('HistoryView mounted UI and interactions', () => {
 
     reduced(true);
     flushAll();
-    h.springEvents.length = 0;
-    h.elasticEvents.length = 0;
     store.sync(
       makeProjection({
         cloud: true,
@@ -1133,12 +1193,9 @@ describe('HistoryView mounted UI and interactions', () => {
       }),
     );
     flushAll();
-
-    // Under reducedMotion, disclosure snaps immediately with zero target animations!
-    expect(h.springEvents.some((ev) => ev.kind === 'target')).toBe(false);
-    expect(h.elasticEvents.some((ev) => ev.kind === 'target')).toBe(false);
-    expect(h.springEvents.some((ev) => ev.kind === 'snap' && ev.value === 1)).toBe(true);
-    expect(h.elasticEvents.some((ev) => ev.kind === 'snap' && ev.ty === 0)).toBe(true);
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '恢复记录'),
+    ).toHaveLength(1);
 
     // Narrow width <= 750dp wraps cloud search input to full width.
     width(720);
@@ -1182,6 +1239,7 @@ describe('HistoryView mounted UI and interactions', () => {
     }
 
     const store = createHistoryStore(
+      undefined,
       makeProjection({
         cloud: true,
         hasMore: true,
@@ -1251,7 +1309,6 @@ describe('HistoryView mounted UI and interactions', () => {
       makeProjection({
         cloud: true,
         hasMore: false,
-        footerText: '已显示全部云端历史',
         items,
       }),
     );
@@ -1286,10 +1343,8 @@ describe('HistoryView mounted UI and interactions', () => {
         author: '影视飓风',
         authorId: '946974',
         canOpenAuthor: true,
-        durationText: '18:05',
-        progress: 0.6,
-        statusText: '看到 10:50',
-        timeText: '15:00',
+        durationMs: 1_085_000,
+        positionMs: 650_000,
       }),
       makeHistoryItem({
         index: 1,
@@ -1299,11 +1354,9 @@ describe('HistoryView mounted UI and interactions', () => {
         author: '技术编辑部',
         authorId: '88888',
         canOpenAuthor: true,
-        isArticle: true,
-        durationText: '',
-        progress: null,
-        statusText: '专栏文章',
-        timeText: '12:10',
+        business: 'article',
+        durationMs: 0,
+        positionMs: 0,
       }),
       makeHistoryItem({
         index: 2,
@@ -1313,12 +1366,10 @@ describe('HistoryView mounted UI and interactions', () => {
         author: '某主播',
         authorId: '77777',
         canOpenAuthor: false,
-        isLive: true,
+        business: 'live',
         liveOnline: true,
-        durationText: '',
-        progress: null,
-        statusText: '',
-        timeText: '11:00',
+        durationMs: 0,
+        positionMs: 0,
       }),
       makeHistoryItem({
         index: 3,
@@ -1341,16 +1392,15 @@ describe('HistoryView mounted UI and interactions', () => {
         author: '休息主播',
         authorId: '88889',
         canOpenAuthor: false,
-        isLive: true,
+        business: 'live',
         liveOnline: false,
-        durationText: '',
-        progress: null,
-        statusText: '',
-        timeText: '09:00',
+        durationMs: 0,
+        positionMs: 0,
       }),
     ];
 
     const store = createHistoryStore(
+      undefined,
       makeProjection({
         cloud: true,
         items,
@@ -1454,20 +1504,20 @@ describe('HistoryView mounted UI and interactions', () => {
     expect(h.interactions.dispatchClick(videoCard, makeSecondaryPointer(240, 180))).toBeTrue();
 
     expect(intents).toEqual([
-      { kind: 'historyAction', op: 'openItem', index: 0 },
-      { kind: 'historyAction', op: 'openItem', index: 1 },
+      { kind: 'historyAction', op: 'openItem', id: 'BV1video' },
+      { kind: 'historyAction', op: 'openItem', id: 'cv9988' },
       { kind: 'historyAction', op: 'openAuthor', mid: '946974' },
       {
         kind: 'historyAction',
         op: 'openItemMenu',
-        index: 0,
+        id: 'BV1video',
         anchor: [0, 0, 100, 100],
       },
-      { kind: 'historyAction', op: 'removeItem', index: 3, id: 'BV1gone' },
+      { kind: 'historyAction', op: 'removeItem', id: 'BV1gone' },
       {
         kind: 'historyAction',
         op: 'openItemMenu',
-        index: 0,
+        id: 'BV1video',
         anchor: [0, 0, 100, 100],
       },
     ]);
@@ -1495,16 +1545,16 @@ describe('HistoryView mounted UI and interactions', () => {
       {
         kind: 'historyAction',
         op: 'openItemMenu',
-        index: 0,
+        id: 'BV1video',
         anchor: [0, 0, 100, 100],
       },
       {
         kind: 'historyAction',
         op: 'openItemMenu',
-        index: 0,
+        id: 'BV1video',
         anchor: [0, 0, 100, 100],
       },
-      { kind: 'historyAction', op: 'removeItem', index: 3, id: 'BV1gone' },
+      { kind: 'historyAction', op: 'removeItem', id: 'BV1gone' },
     ]);
 
     app.unmount();
@@ -1524,10 +1574,10 @@ describe('HistoryView mounted UI and interactions', () => {
     const reduced = signal(false);
 
     const store = createHistoryStore(
+      undefined,
       makeProjection({
         cloud: true,
         loading: true,
-        searching: false,
         items: [],
       }),
     );
@@ -1570,10 +1620,7 @@ describe('HistoryView mounted UI and interactions', () => {
       makeProjection({
         cloud: true,
         loading: false,
-        searching: true,
         query: '不存在的视频',
-        emptyText: '未找到与“不存在的视频”匹配的云端历史记录。',
-        resetLabel: '清除搜索',
         items: [],
       }),
     );
@@ -1590,7 +1637,7 @@ describe('HistoryView mounted UI and interactions', () => {
       makeProjection({
         cloud: true,
         loading: false,
-        searching: false,
+        query: '',
         items: [
           makeHistoryItem({ index: 0 }),
           makeHistoryItem({ index: 1 }),
@@ -1633,7 +1680,7 @@ describe('HistoryView mounted UI and interactions', () => {
 
     // Row height estimator returns positive finite numbers across breakpoints.
     const sampleRow = buildHistoryVirtualRows(
-      [makeHistoryItem({ index: 0 })],
+      [formatHistoryVideoItem(makeHistoryItem({ index: 0 }), false)],
       DEFAULT_HISTORY_GROUP_LABELS,
       false,
       1,
@@ -1680,9 +1727,7 @@ describe('HistoryView mounted UI and interactions', () => {
         frame: makeFrame(1280, 800),
         historyData: makeProjection({
           cloud: false,
-          countText: '2 条记录',
-          canClearLocal: true,
-          showSearch: true,
+          totalRecords: 12,
           items: [
             makeHistoryItem({ index: 0, dateBucket: 0 }),
             makeHistoryItem({ index: 1, dateBucket: 1 }),
@@ -1695,6 +1740,7 @@ describe('HistoryView mounted UI and interactions', () => {
     const address = signal<HistoryPageAddress>(makeAddress());
     const dark = signal(false);
     const reduced = signal(false);
+    const store = createHistoryStore();
     let mountedSync: ((addr: HistoryPageAddress) => void) | null = null;
 
     const app = mountLimApp(
@@ -1704,6 +1750,7 @@ describe('HistoryView mounted UI and interactions', () => {
           dark,
           reduced,
           interactions: h.interactions,
+          stores: { history: store },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -1731,9 +1778,7 @@ describe('HistoryView mounted UI and interactions', () => {
           cloud: true,
           activeBusiness: 'archive',
           paused: true,
-          searching: true,
           query: 'LIM',
-          searchBannerText: '关键词“LIM”的云端历史结果',
           hasMore: true,
           items: [makeHistoryItem({ index: 0, mediaKey: 'BV1cloud0' })],
         }),
@@ -1871,8 +1916,7 @@ describe('HistoryView mounted UI and interactions', () => {
       makeAddress(
         makeProjection({
           cloud: false,
-          showSearch: true,
-          emptyText: '还没有观看历史',
+          totalRecords: 10,
           items: [],
         }),
         { phase: 'initial', message: '历史记录加载失败', retryable: true },
@@ -1880,6 +1924,7 @@ describe('HistoryView mounted UI and interactions', () => {
     );
     const dark = signal(false);
     const reduced = signal(false);
+    const store = createHistoryStore();
     let mountedSync: ((addr: HistoryPageAddress) => void) | null = null;
 
     const app = mountLimApp(
@@ -1889,6 +1934,7 @@ describe('HistoryView mounted UI and interactions', () => {
           dark,
           reduced,
           interactions: h.interactions,
+          stores: { history: store },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -1965,7 +2011,6 @@ describe('HistoryView mounted UI and interactions', () => {
       makeProjection({
         cloud: true,
         hasMore: false,
-        footerText: '已显示全部云端历史',
         items: [makeHistoryItem({ index: 0, title: '云端保留条目' })],
       }),
       { phase: 'append', message: '加载下一页历史失败', retryable: true },

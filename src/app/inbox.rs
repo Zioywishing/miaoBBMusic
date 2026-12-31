@@ -88,12 +88,15 @@ impl App {
         route
     }
     pub(super) fn publish_suggestions(&mut self, page: u64, term: &str, items: Value) {
+        let active_text = self.active_input_text();
+        let text_matches = active_text.as_deref() == Some(term)
+            || (self.editor.active && self.editor.text == term)
+            || (!self.search_suggest_query.is_empty() && self.search_suggest_query == term);
         if page == self.generation
             && self.screen.route.name == "search"
-            && self.modal.is_none()
-            && self.editor.active
-            && !self.editor.composing
-            && self.editor.text == term
+            && !self.has_active_modal()
+            && !self.is_composing()
+            && text_matches
         {
             self.suggestions = items;
             self.invalidate();
@@ -114,6 +117,7 @@ impl App {
         self.discussion.release_account();
         self.scene.discussion_plan = Default::default();
         self.suggest_at = None;
+        self.search_suggest_query.clear();
         self.drain_effects();
         self.read_at = crate::motion::now();
     }
@@ -153,7 +157,7 @@ impl App {
         if self.inbox.watch != Some(self.generation)
             || self.screen.route.name != "messages"
             || self.previous.is_some()
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.pip
             || self.loading
         {

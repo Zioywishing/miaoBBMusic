@@ -1,7 +1,13 @@
 import { expect, test } from 'bun:test';
 import { commandEvent } from './index';
 import { keyboardEvent } from './keyboard';
-import { compose, isNativePage, resolveNativeRoute } from '../../router/pages';
+import {
+  compose,
+  isNativePage,
+  nativePageComposition,
+  nativePageMeta,
+  resolveNativeRoute,
+} from '../../router/pages';
 import { routes } from '../../router/routes';
 import type { ShellState } from '../../layouts/Shell';
 
@@ -124,15 +130,18 @@ const shell: ShellState = {
   reduced: true,
   loading: false,
 };
-test('all CLI destinations compose, including the dynamic alias and panels', () => {
+test('all CLI destinations resolve via nativePageMeta or legacy compose, including aliases and panels', () => {
   for (const route of Object.keys(routes)) {
-    const result = compose({ ...shell, route });
+    const native = resolveNativeRoute({ route });
+    const result =
+      native !== null
+        ? nativePageComposition(native, { ...shell, route })
+        : compose({ ...shell, route });
     expect(typeof result.title).toBe('string');
     expect(['scroll', 'discussion', 'stream', 'stage']).toContain(result.surface);
   }
   expect(compose({ ...shell, route: 'article' }).surface).toBe('discussion');
   expect(compose({ ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe('stream');
-  expect(compose({ ...shell, route: 'plugin', params: { extension: true } }).rows).toEqual([]);
   expect(isNativePage('plugin')).toBe(true);
   expect(resolveNativeRoute({ route: 'plugin' })).toBe('plugins');
   expect(
@@ -150,11 +159,13 @@ test('all CLI destinations compose, including the dynamic alias and panels', () 
     }),
   ).toBe('plugin');
   expect(compose({ ...shell, route: 'following', w: 751 }).spacing).toBe(18.390625);
-  expect(compose({ ...shell, route: 'settings', params: { section: 'backup' } })).toMatchObject({
+  expect(
+    nativePageMeta('settings', { ...shell, route: 'settings', params: { section: 'backup' } }),
+  ).toMatchObject({
     title: '备份与迁移',
   });
 });
-test('pure TS native discovery and profile pages emit zero legacy Plan.rows', () => {
+test('pure TS native discovery and profile pages bypass legacy compose and emit zero Plan.rows', () => {
   const snapshot = {
     empty: false,
     hasGrid: true,
@@ -164,7 +175,8 @@ test('pure TS native discovery and profile pages emit zero legacy Plan.rows', ()
     authenticated: true,
   };
   for (const route of ['home', 'ranking', 'search', 'me'] as const) {
-    const plan = compose({ ...shell, snapshot, route, w: 1280 });
+    expect(() => compose({ ...shell, snapshot, route, w: 1280 })).toThrow('Unknown view');
+    const plan = nativePageComposition(route, { ...shell, snapshot, route, w: 1280 });
     expect(plan.surface).toBe('scroll');
     expect(plan.rows).toEqual([]);
     expect(plan.fade).toBe(route !== 'search');

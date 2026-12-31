@@ -2,11 +2,11 @@
  * Shared read-only projection contracts for M2 pure TS Signals pages:
  * `Settings`, `Login`, `Messages`, `Downloads`, `Plugins`, and `Plugin`.
  *
- * Security invariant (`tests/test_vm_contract.py`):
- * - Never expose raw proxy URLs, filesystem paths, cookies, tokens, headers,
- *   or arbitrary host action payloads.
+ * Security & architecture invariants:
+ * - Zero raw proxy URLs, filesystem paths, cookies, tokens, headers, or credentials.
+ * - Zero Rust-formatted Chinese UI copy, unit/time formatting, or duplicated preference maps.
  * - All images/avatars/covers/QRs pass through `MediaImageStore` as opaque `"m:N"` keys.
- * - All 64-bit entity IDs are serialized as strings or resolved on the Rust host by index.
+ * - All 64-bit entity IDs are serialized as strings.
  */
 
 export interface M2PageFrame {
@@ -19,7 +19,7 @@ export interface M2PageFrame {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Settings
+// 1. Settings (preference values live solely in `Settings.projected`)
 // ---------------------------------------------------------------------------
 
 export interface SettingsBlockKeyword {
@@ -60,8 +60,8 @@ export interface SettingsDiagnosticsProjection {
   readonly isAndroid: boolean;
   readonly plugins: readonly SettingsDiagnosticsPlugin[];
   readonly pluginCount: number;
-  readonly counts: readonly [string, string, string, string, string, string];
-  readonly cacheLabel: string;
+  readonly counts: readonly [number, number, number, number, number, number];
+  readonly storageBytes: number;
 }
 
 export interface SettingsProjection {
@@ -72,8 +72,8 @@ export interface SettingsProjection {
   readonly avatarAsset: string;
   readonly pending: boolean;
   readonly coarse: boolean;
-  readonly values: Readonly<Record<string, string | number | boolean | null>>;
-  readonly cacheLabel: string | null;
+  readonly forceDark: boolean;
+  readonly mediaCacheBytes: number | null;
   readonly rulesCount: number | null;
   readonly diagnostics: SettingsDiagnosticsProjection | null;
   readonly blocklist: SettingsBlocklistProjection | null;
@@ -108,6 +108,8 @@ export interface LoginProjection {
 
 export type MessageChannelId = 'reply' | 'at' | 'like' | 'system';
 
+export type MessageBodyAction = 'open' | 'unsupported' | 'none';
+
 export interface MessageUnreadCounts {
   readonly reply: number;
   readonly at: number;
@@ -118,8 +120,6 @@ export interface MessageUnreadCounts {
 export interface MessageControlProjection {
   readonly controlIndex: number;
   readonly kind: 'like' | 'reply';
-  readonly label: string;
-  readonly icon: 'thumb-up' | 'message-circle';
   readonly active: boolean;
 }
 
@@ -132,11 +132,11 @@ export interface MessageItemProjection {
   readonly avatarAsset: string;
   readonly avatarFallback: string;
   readonly thumbAsset: string;
-  readonly timeText: string;
+  readonly timeMs: number;
   readonly content: string;
   readonly quote: string;
   readonly canOpenActor: boolean;
-  readonly canOpenBody: boolean;
+  readonly bodyAction: MessageBodyAction;
   readonly canOpenCover: boolean;
   readonly controls: readonly MessageControlProjection[];
 }
@@ -145,7 +145,6 @@ export interface MessagesProjection {
   readonly authenticated: boolean;
   readonly tab: MessageChannelId;
   readonly counts: MessageUnreadCounts;
-  readonly unsupportedNotice: boolean;
   readonly loading: boolean;
   readonly pending: boolean;
   readonly appending: boolean;
@@ -160,19 +159,25 @@ export interface MessagesProjection {
 
 export type DownloadTabId = 'all' | 'completed' | 'active';
 export type DownloadStatus = 'completed' | 'downloading' | 'paused' | 'queued' | 'failed';
-export type DownloadOperation = 'play' | 'pause' | 'resume' | 'queued' | 'retry';
-export type DownloadRemoveKind = 'delete' | 'cancel' | 'none';
+export type DownloadMode = 'audio' | 'video';
+export type DownloadErrorKind = 'auth' | 'rateLimit' | 'notFound' | 'message' | 'interrupted';
 
 export interface DownloadItemProjection {
   readonly id: string;
+  readonly videoId: string;
+  readonly partId: string;
   readonly title: string;
+  readonly partTitle: string;
   readonly coverAsset: string;
   readonly status: DownloadStatus;
-  readonly operation: DownloadOperation;
-  readonly removeKind: DownloadRemoveKind;
-  readonly metaText: string;
-  readonly progress: number;
-  readonly visible: boolean;
+  readonly mode: DownloadMode;
+  readonly quality: number;
+  readonly qualityLabel: string;
+  readonly totalBytes: number;
+  readonly downloadedBytes: number;
+  readonly speedBytesPerSec: number;
+  readonly errorKind?: DownloadErrorKind | null | undefined;
+  readonly safeErrorMessage?: string | null | undefined;
 }
 
 export interface DownloadsProjection {
@@ -181,14 +186,6 @@ export interface DownloadsProjection {
   readonly tab: DownloadTabId;
   readonly totalBytes: number;
   readonly quotaBytes: number;
-  readonly usedLabel: string;
-  readonly quotaLabel: string;
-  readonly usageRatio: number;
-  readonly warning: boolean;
-  readonly totalCount: number;
-  readonly doneCount: number;
-  readonly activeCount: number;
-  readonly queueVisible: boolean;
   readonly coarse: boolean;
   readonly items: readonly DownloadItemProjection[];
 }
@@ -234,7 +231,7 @@ export interface PluginsCatalogProjection {
 export interface PluginModelItemProjection {
   readonly id: string;
   readonly name: string;
-  readonly sizeMbText: string;
+  readonly sizeBytes: number;
   readonly local: boolean;
   readonly selected: boolean;
 }
@@ -250,11 +247,12 @@ export interface PluginModelsProjection {
 }
 
 export interface PluginControllerJobProjection {
-  readonly text: string;
-  readonly failed: boolean;
+  readonly message: string;
+  readonly progress: number;
   readonly running: boolean;
-  readonly buttonLabel: string | null;
-  readonly cancel: boolean;
+  readonly cancelled: boolean;
+  readonly failed: boolean;
+  readonly hasArtifact: boolean;
 }
 
 export interface PluginControllerCommandProjection {
@@ -268,6 +266,8 @@ export interface PluginControllerProjection {
   readonly commands: readonly PluginControllerCommandProjection[];
 }
 
+export type PluginPanelErrorCode = 'invalidPanelSize' | 'panelLoadFailed' | 'panelRenderFailed';
+
 export interface PluginPanelHitProjection {
   readonly hitIndex: number;
   readonly rect: readonly [x: number, y: number, width: number, height: number];
@@ -278,6 +278,7 @@ export interface PluginPanelHitProjection {
 export interface PluginPanelProjection {
   readonly state: 'loading' | 'ready' | 'error';
   readonly error: string;
+  readonly errorCode?: PluginPanelErrorCode | null | undefined;
   readonly height: number;
   readonly mount: string;
   readonly revision: number;
@@ -310,13 +311,13 @@ export interface PluginTaskProjection {
 export interface PluginRoutingPresetProjection {
   readonly id: string;
   readonly label: string;
-  readonly active: boolean;
 }
 
 export interface PluginRoutingProjection {
   readonly ready: boolean;
-  readonly activeLabel: string;
+  readonly active: string;
   readonly presets: readonly PluginRoutingPresetProjection[];
+  readonly saved: readonly string[];
 }
 
 export interface PluginOrderProjection {
@@ -324,6 +325,27 @@ export interface PluginOrderProjection {
   readonly count: number;
   readonly canUp: boolean;
   readonly canDown: boolean;
+}
+
+export type PluginDetailStatusKind =
+  | 'custom'
+  | 'running'
+  | 'window'
+  | 'model'
+  | 'video'
+  | 'service'
+  | 'effectPlaying'
+  | 'effectWaiting'
+  | 'controller'
+  | 'task'
+  | 'audioPlaying'
+  | 'audioWaiting';
+
+export interface PluginFrameStatsProjection {
+  readonly detail: string;
+  readonly effectiveFps: number;
+  readonly inserted: number;
+  readonly late: number;
 }
 
 export interface PluginDetailItemProjection {
@@ -346,8 +368,9 @@ export interface PluginDetailItemProjection {
   readonly removeLabel: string;
   readonly canRollback: boolean;
   readonly models: PluginModelsProjection | null;
-  readonly statusText: string;
-  readonly frameInfo: string | null;
+  readonly statusKind: PluginDetailStatusKind;
+  readonly statusDetail: string;
+  readonly frameStats: PluginFrameStatsProjection | null;
   readonly controller: PluginControllerProjection | null;
   readonly hasPanel: boolean;
   readonly panel: PluginPanelProjection | null;

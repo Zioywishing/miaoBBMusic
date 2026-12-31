@@ -14,15 +14,17 @@ import {
   type FeedPageContext,
   type MountedFeedPage,
 } from '../../features/videoFeed/FeedGridView';
+import type { DomainStores } from '../../stores/domains';
 import {
   RANKING_DEFAULT_EMPTY_MESSAGE,
   buildFallbackRankingBoards,
-  createRankingStore,
   type RankingProjection,
 } from '../../stores/feed';
 
 export type RankingPageAddress = FeedPageAddress;
-export type RankingPageContext = FeedPageContext;
+export interface RankingPageContext extends FeedPageContext {
+  readonly stores: Pick<DomainStores, 'ranking'>;
+}
 export type MountedRankingPage = MountedFeedPage;
 
 function toRankingProjection(address: RankingPageAddress): RankingProjection {
@@ -40,14 +42,10 @@ function toRankingProjection(address: RankingPageAddress): RankingProjection {
   return {
     activeBoard,
     boards: buildFallbackRankingBoards(activeBoard),
-    playLabel: null,
-    canPlayChart: false,
+    chartLabel: '',
     isWeekly,
     weeklyLoading: isWeekly && loading,
-    weeklySelectedLabel: '',
-    weeklySummaryMeta: '',
     weeklyIssues: [],
-    summaryText: '',
     cards: [],
     loading,
     empty: snap?.empty ?? false,
@@ -61,12 +59,11 @@ function toRankingProjection(address: RankingPageAddress): RankingProjection {
 }
 
 export function mountRankingPage(scope: Scope, ctx: RankingPageContext): MountedRankingPage {
+  const store = ctx.stores.ranking;
   const initial = untrack(ctx.address);
-  const store = createRankingStore(
-    toRankingProjection(initial),
-    undefined,
-    normalizeLoadFailure(initial.loadFailure),
-  );
+  batch(() => {
+    store.sync(toRankingProjection(initial), normalizeLoadFailure(initial.loadFailure));
+  });
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,

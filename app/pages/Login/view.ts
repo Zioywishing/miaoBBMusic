@@ -3,33 +3,21 @@ import {
   LimNode,
   Show,
   computed,
-  createDerivedSlot,
-  createRuntimeShader,
-  createShaderPaint,
-  createSlot,
   fixed,
   untrack,
-  watch,
   type Accessor,
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
 import {
   HitMode,
-  SlotKind,
   taffy,
   type Color4f,
   type DrawOp,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
-import {
-  A11yRole,
-  envelopeBounds,
-  shapeOp,
-  useInteractive,
-  type InteractionRegistry,
-} from '@lim/signals-widgets';
+import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Avatar,
   Button,
@@ -42,14 +30,15 @@ import {
   ScrollView,
   Skeleton,
   Spacer,
+  Spinner,
   Text,
 } from '../../components';
 import type { LoginProjection, M2PageFrame } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
-import { createClockController } from '../../native/motion';
-import { emitUiIntent } from '../../native/uiIntents';
-import { createLoginStore, type LoginStore } from '../../stores/login';
-import { RADIUS, TYPOGRAPHY, color4f, edgeMargin, resolvePalette } from '../../theme/tokens';
+import type { DomainStores } from '../../stores/domains';
+import type { LoginStore } from '../../stores/login';
+import { RADIUS, TYPOGRAPHY, color4f, resolvePalette } from '../../theme/tokens';
+import { readPageFrame } from '../../utils/collections';
 
 export type LoginPageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -62,6 +51,7 @@ export interface LoginPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly stores: Pick<DomainStores, 'login'>;
 }
 
 export interface MountedLoginPage {
@@ -105,35 +95,6 @@ const QR_ERROR_MAX_LINES = 4;
 const QR_ACTION_TOP_MARGIN = 4;
 const QR_LATER_TOP_MARGIN = 24;
 const SPINNER_SIZE = 16;
-const SPINNER_STATIC_PHASE = 0.375; // 135 deg, matches `src/settings_ui.rs`
-const SPINNER_TURNS_PER_SEC = 420 / 360; // 420 deg/s, matches `src/settings_ui.rs`
-
-// 270-degree circular arc spinner rendered via SkSL driven by Rust `FrameClock` (`u_phase`).
-const BUSY_SPINNER_SKSL = `
-uniform float4 u_color;
-uniform float u_phase;
-
-half4 main(float2 coord) {
-    float2 p = coord - float2(8.0, 8.0);
-    float dist = length(p);
-    float ring = 1.0 - smoothstep(0.55, 1.45, abs(dist - 6.5));
-    if (ring <= 0.001) {
-        return half4(0.0);
-    }
-    float angle = atan(p.y, p.x);
-    float norm = fract(angle / 6.28318530718 - u_phase);
-    float arc = 1.0 - smoothstep(0.73, 0.77, norm);
-    float a0 = u_phase * 6.28318530718;
-    float a1 = a0 + 4.71238898038;
-    float2 c0 = float2(cos(a0), sin(a0)) * 6.5;
-    float2 c1 = float2(cos(a1), sin(a1)) * 6.5;
-    float cap0 = 1.0 - smoothstep(0.55, 1.45, length(p - c0));
-    float cap1 = 1.0 - smoothstep(0.55, 1.45, length(p - c1));
-    float mask = max(ring * arc, max(cap0, cap1));
-    float out_a = clamp(u_color.a * mask, 0.0, 1.0);
-    return half4(half3(u_color.rgb * out_a), half(out_a));
-}
-`;
 
 function isWideCodePoint(cp: number): boolean {
   return (
@@ -201,58 +162,6 @@ function measureErrorBanner(text: string, maxInnerWidth: number): ErrorBannerMet
   return { text, width, height };
 }
 
-function BusySpinner(
-  scope: Scope,
-  props: {
-    readonly color: Accessor<Color4f>;
-    readonly reduced: Accessor<boolean>;
-  },
-): LimChild {
-  const t = taffy();
-  const phaseSlot = createSlot(scope, SlotKind.Scalar, SPINNER_STATIC_PHASE);
-  const clock = createClockController(scope, phaseSlot.handle, SPINNER_TURNS_PER_SEC);
-  const colorSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
-    const c = props.color();
-    return [c[0], c[1], c[2], c[3]] as const;
-  });
-  const effect = createRuntimeShader(scope, BUSY_SPINNER_SKSL);
-  const paint = createShaderPaint(scope, {
-    effect: effect.handle,
-    uniforms: {
-      u_color: colorSlot.handle,
-      u_phase: phaseSlot.handle,
-    },
-  });
-
-  const syncClock = (isReduced: boolean): void => {
-    clock.setRunning(!isReduced);
-    if (isReduced && !phaseSlot.disposed) {
-      phaseSlot.set(SPINNER_STATIC_PHASE);
-    }
-  };
-
-  syncClock(untrack(props.reduced));
-  watch(scope, props.reduced, syncClock);
-
-  return LimNode({
-    style: fixed<TaffyStyle>({
-      flexShrink: 0,
-      size: {
-        width: t.Dimension.length(SPINNER_SIZE),
-        height: t.Dimension.length(SPINNER_SIZE),
-      },
-    }),
-    visual: fixed<VisualSpec>({
-      hit: HitMode.IgnoreSubtree,
-      content: [
-        shapeOp(paint.handle, {
-          bounds: envelopeBounds([0, 0, SPINNER_SIZE, SPINNER_SIZE]),
-        }),
-      ],
-    }),
-  });
-}
-
 function toLoginStoreInput(address: LoginPageAddress): LoginProjection {
   const data = address.snapshot?.loginData;
   if (data !== null && data !== undefined) {
@@ -276,29 +185,6 @@ function toLoginStoreInput(address: LoginPageAddress): LoginProjection {
       mid,
       avatarAsset: '',
     },
-  };
-}
-
-function readFrame(address: LoginPageAddress): M2PageFrame {
-  const f = address.snapshot?.frame;
-  if (f !== undefined) {
-    return {
-      x: f.x,
-      y: f.y,
-      width: f.width,
-      height: f.height,
-      top: f.top,
-      bottom: f.bottom,
-    };
-  }
-  const margin = edgeMargin(address.w);
-  return {
-    x: margin,
-    y: address.top,
-    width: Math.max(1, address.w - margin * 2),
-    height: Math.max(1, address.h - address.top),
-    top: 0,
-    bottom: address.bottom + address.mini,
   };
 }
 
@@ -872,8 +758,11 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
         Show({
           when: props.store.busy,
           children: (spinScope) =>
-            BusySpinner(spinScope, {
+            Spinner(spinScope, {
+              size: fixed(SPINNER_SIZE),
+              strokeWidth: fixed(2),
               color: actionFgColor,
+              palette,
               reduced: props.reduced,
             }),
         }),
@@ -937,13 +826,13 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
 }
 
 export function mountLoginPage(scope: Scope, ctx: LoginPageContext): MountedLoginPage {
-  const initial = untrack(ctx.address);
-  const store = createLoginStore(emitUiIntent, toLoginStoreInput(initial));
+  const store = ctx.stores.login;
+  store.sync(toLoginStoreInput(untrack(ctx.address)));
   const node = LoginView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
-    frame: () => readFrame(ctx.address()),
+    frame: () => readPageFrame(ctx.address()),
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

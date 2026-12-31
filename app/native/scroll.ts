@@ -317,6 +317,18 @@ export function clearPrimaryScrolls(): void {
   }
 }
 
+export function scrollObserverCount(): number {
+  let count = 0;
+  for (const set of scrollStateListeners.values()) {
+    count += set.size;
+  }
+  return count;
+}
+
+export function primaryScrollStackDepth(): number {
+  return primaryScrollStack.length;
+}
+
 export function hostScroll(): LimScrollGlobal | null {
   return g.__lim_scroll ?? null;
 }

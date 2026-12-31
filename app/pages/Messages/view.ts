@@ -17,6 +17,7 @@ import {
   Button,
   Card,
   Column,
+  Divider,
   EmptyState,
   Icon,
   Image,
@@ -30,19 +31,14 @@ import {
   type VirtualListController,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type {
-  M2PageFrame,
-  MessageControlProjection,
-  MessageItemProjection,
-  MessagesProjection,
-  MessageUnreadCounts,
-} from '../../contracts/m2';
+import type { M2PageFrame, MessagesProjection, MessageUnreadCounts } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
-import { emitUiIntent } from '../../native/uiIntents';
+import type { DomainStores } from '../../stores/domains';
 import { channel } from '../../stores/inbox';
 import {
   EMPTY_UNREAD_COUNTS,
-  createMessagesStore,
+  type MessageControlView,
+  type MessageItemView,
   type MessagesStore,
 } from '../../stores/messages';
 import {
@@ -67,6 +63,7 @@ export interface MessagesPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly stores: Pick<DomainStores, 'messages'>;
 }
 
 export interface MountedMessagesPage {
@@ -120,7 +117,7 @@ function resolveAvatarGap(viewportWidth: number): number {
   return viewportWidth <= MESSAGES_MOBILE_BREAKPOINT ? 11.2 : 12.8;
 }
 
-function hasVisibleThumb(item: MessageItemProjection, viewportWidth: number): boolean {
+function hasVisibleThumb(item: MessageItemView, viewportWidth: number): boolean {
   return (
     !item.system && viewportWidth >= MESSAGES_THUMB_MIN_WIDTH && item.thumbAsset.trim().length > 0
   );
@@ -152,7 +149,7 @@ function estimateTextLines(
 }
 
 export function estimateMessageRowHeight(
-  item: MessageItemProjection,
+  item: MessageItemView,
   index: number,
   contentWidth: number,
   viewportWidth: number,
@@ -204,29 +201,7 @@ export function estimateMessageRowHeight(
   return Math.ceil(innerH + padY * 2 + dividerH);
 }
 
-function buildDividerNode(palette: Accessor<ThemePalette>): LimChild {
-  const t = taffy();
-  return LimNode({
-    style: fixed({
-      flexShrink: 0,
-      size: {
-        width: t.Dimension.percent(1),
-        height: t.Dimension.length(1),
-      },
-    }),
-    visual: () => ({
-      hit: HitMode.IgnoreSubtree,
-      content: [
-        {
-          op: 'shape',
-          paint: { color: color4f(palette().line) },
-        },
-      ],
-    }),
-  });
-}
-
-function resolveLikeColor(control: MessageControlProjection, palette: ThemePalette): string {
+function resolveLikeColor(control: MessageControlView, palette: ThemePalette): string {
   if (!control.active) return palette.muted;
   return palette.dark ? palette.accent : MESSAGES_LIGHT_LIKE_ACTIVE;
 }
@@ -353,7 +328,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
 
   const renderMessageRow = (
     itemScope: Scope,
-    item: Accessor<MessageItemProjection>,
+    item: Accessor<MessageItemView>,
     index: Accessor<number>,
   ): LimChild => {
     const showThumb = computed(() => hasVisibleThumb(item(), props.width()));
@@ -408,7 +383,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       },
       Show({
         when: () => index() > 0,
-        children: () => buildDividerNode(palette),
+        children: (divScope) => Divider(divScope, { palette }),
       }),
       Row(
         itemScope,
@@ -654,7 +629,8 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
                           gap: { width: t.LengthPercentage.length(4.8) },
                         };
                       }),
-                      onClick: () => props.store.triggerControl(item().index, ctrl().controlIndex),
+                      onClick: () =>
+                        props.store.triggerControl(item().index, ctrl().controlIndex, item().id),
                     }),
                 }),
               ),
@@ -786,7 +762,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
             shrink: 0,
             visual: fixed({ hit: HitMode.IgnoreSubtree }),
           },
-          rowIdx > 0 ? buildDividerNode(palette) : null,
+          rowIdx > 0 ? Divider(skelScope, { palette }) : null,
           Row(
             skelScope,
             {
@@ -936,7 +912,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       listController = null;
     });
 
-    return VirtualList<MessageItemProjection>(itemsScope, {
+    return VirtualList<MessageItemView>(itemsScope, {
       items: props.store.items,
       keyOf: (item, idx) => (item.id.length > 0 ? item.id : `msg-${item.index}-${idx}`),
       itemHeight: (item, idx) =>
@@ -1173,7 +1149,6 @@ function toMessagesStoreInput(address: MessagesPageAddress): MessagesProjection 
     authenticated: snap?.authenticated === true,
     tab: active.id,
     counts: normalizeFallbackCounts(address.inbox?.counts),
-    unsupportedNotice: address.inbox?.unsupported === true,
     loading: snap?.pending ?? address.loading,
     pending: false,
     appending: false,
@@ -1216,11 +1191,8 @@ function readMessagesFrame(address: MessagesPageAddress): M2PageFrame {
 
 export function mountMessagesPage(scope: Scope, ctx: MessagesPageContext): MountedMessagesPage {
   const initial = untrack(ctx.address);
-  const store = createMessagesStore(
-    emitUiIntent,
-    toMessagesStoreInput(initial),
-    normalizeLoadFailure(initial.loadFailure),
-  );
+  const store = ctx.stores.messages;
+  store.sync(toMessagesStoreInput(initial), normalizeLoadFailure(initial.loadFailure));
   const node = MessagesView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,

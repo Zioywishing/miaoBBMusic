@@ -8,6 +8,7 @@ import {
 } from '../../contracts/loadFailure';
 import type { MeProjection, MeRecentItem, MeRecentTarget, MeStoreInput } from '../../contracts/me';
 import { emitUiIntent, type UiIntent, type UiIntentParams } from '../../native/uiIntents';
+import { sameArrayBy } from '../../utils/collections';
 import { numberKey } from '../../router/routes';
 
 export type { MeProjection, MeRecentItem, MeRecentTarget, MeStoreInput };
@@ -50,6 +51,7 @@ export interface MeStore {
   readonly shortcuts: Accessor<readonly MeShortcutItem[]>;
   readonly settingsLinks: Accessor<readonly MeSettingsLinkItem[]>;
   sync(input: MeSyncInput, loadFailure?: LoadFailure | null): void;
+  reset(): void;
   retry(phase?: LoadFailurePhase): void;
   openProfile(): void;
   openShortcut(dest: MeShortcutDest): void;
@@ -97,16 +99,7 @@ function sameRecentItem(a: MeRecentItem, b: MeRecentItem): boolean {
 }
 
 function sameRecentList(a: readonly MeRecentItem[], b: readonly MeRecentItem[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameRecentItem(left, right)) {
-      return false;
-    }
-  }
-  return true;
+  return sameArrayBy(a, b, sameRecentItem);
 }
 
 export function createMeStore(
@@ -188,6 +181,19 @@ export function createMeStore(
     });
   }
 
+  function reset(): void {
+    batch(() => {
+      if (untrack(authenticated)) authenticated(false);
+      if (untrack(userId) !== '0') userId('0');
+      if (!untrack(empty)) empty(true);
+      if (untrack(pending)) pending(false);
+      if (untrack(name) !== '') name('');
+      if (untrack(avatarAsset) !== '') avatarAsset('');
+      if (untrack(recent).length > 0) recent(EMPTY_RECENT);
+      if (untrack(loadFailure) !== null) loadFailure(null);
+    });
+  }
+
   function retry(phase?: LoadFailurePhase): void {
     const resolvedPhase = phase ?? untrack(loadFailure)?.phase;
     if (resolvedPhase !== undefined) {
@@ -266,6 +272,7 @@ export function createMeStore(
     shortcuts,
     settingsLinks,
     sync,
+    reset,
     retry,
     openProfile,
     openShortcut,

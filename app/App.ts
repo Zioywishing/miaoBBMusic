@@ -6,6 +6,7 @@ import { MiniPlayer } from './layouts/MiniPlayer';
 import { GlobalMenu, type GlobalMenuState } from './layouts/GlobalMenu';
 import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
 import { LegacyOverlayHost } from './layouts/LegacyOverlayHost';
+import { TsOverlayHost } from './layouts/TsOverlayHost';
 import { pagination } from './composables/pagination';
 import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
@@ -20,7 +21,7 @@ import { tileMenuEvent } from './features/videoCard/menu';
 import { resumePrompt } from './features/playback/resume';
 import { keyboardEvent } from './features/commands/keyboard';
 import { commandEvent } from './features/commands';
-import { compose } from './router/pages';
+import { compose, nativePageComposition, resolveNativeRoute } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
 import { ensureTextFonts } from './native/fonts';
@@ -33,7 +34,6 @@ import { Capabilities } from './services/reads';
 import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
-import { createChromeStore } from './stores/chrome';
 import {
   engine,
   hexColor4f,
@@ -201,30 +201,29 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const interactions = createAppInteractions();
   const uninstallInteractions = interactions.installGlobal();
   const toast = Toast(ui);
-  const chromeStore = createChromeStore(
-    initial.chrome
-      ? {
-          width: initial.w,
-          height: initial.h,
-          dpr: initial.dpr,
-          safeTop: initial.chrome.safeTop,
-          safeRight: initial.safeRight ?? 0,
-          safeBottom: initial.chrome.safeBottom,
-          safeLeft: initial.safeLeft ?? 0,
-          dark: resolveDark(initial),
-          reduced: initial.reduced,
-          gpu: initial.chrome.gpu,
-          glassMode: initial.chrome.glassMode,
-          route: initial.route,
-          fromRoute: initial.chrome.fromRoute ?? null,
-          fullscreen: initial.fullscreen,
-          unread: initial.chrome.unread,
-          pageScrollable: initial.chrome.pageScrollable,
-          mini: initial.chrome.mini,
-          nowMs: 0,
-        }
-      : undefined,
-  );
+  const chromeStore = selectors.stores.chrome;
+  if (initial.chrome) {
+    chromeStore.sync({
+      width: initial.w,
+      height: initial.h,
+      dpr: initial.dpr,
+      safeTop: initial.chrome.safeTop,
+      safeRight: initial.safeRight ?? 0,
+      safeBottom: initial.chrome.safeBottom,
+      safeLeft: initial.safeLeft ?? 0,
+      dark: resolveDark(initial),
+      reduced: initial.reduced,
+      gpu: initial.chrome.gpu,
+      glassMode: initial.chrome.glassMode,
+      route: initial.route,
+      fromRoute: initial.chrome.fromRoute ?? null,
+      fullscreen: initial.fullscreen,
+      unread: initial.chrome.unread,
+      pageScrollable: initial.chrome.pageScrollable,
+      mini: initial.chrome.mini,
+      nowMs: 0,
+    });
+  }
   const menuState = signal<GlobalMenuState | null>(initial.menu ?? null);
   const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
   const legacyOverlayState = signal<LegacyOverlayPayload | null>(initial.legacyOverlay ?? null);
@@ -236,6 +235,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   let updateModal!: ReturnType<typeof UpdateModal>;
   let legacyOverlay!: ReturnType<typeof LegacyOverlayHost>;
   let dialog!: ReturnType<typeof Dialog>;
+  let tsOverlay!: ReturnType<typeof TsOverlayHost>;
   let sheets!: ReturnType<typeof RouteSheets>;
   let content: NodeHandle;
   const layers = nativeLayers();
@@ -272,30 +272,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       reduced: ui.reduced,
       interactions: interactions.registry,
     });
-    const readNavState = () => ({
-      ...navigationBar.inspect(),
-      navActive: navigationBar.active(),
-      miniActive: miniPlayer.active(),
-    });
-    const readShellMotionState = () => ({
-      navInspect: navigationBar.inspect(),
-      navActive: navigationBar.active(),
-      miniVisible: miniPlayer.visible(),
-      menuActive: globalMenu.active(),
-      menuClosing: globalMenu.isClosing(),
-      updateActive: updateModal.active(),
-      updateClosing: updateModal.isClosing(),
-      dialogActive: dialog.active(),
-      dialogClosing: dialog.isClosing(),
-      legacyOverlayActive: legacyOverlay.active(),
-      legacyOverlayClosing: legacyOverlay.isClosing(),
-    });
-    interactions.setMenuKeyHandler((key) => globalMenu.handleKey(key));
-    interactions.setNavInspectReader(readNavState);
-    interactions.setShellMotionReader(readShellMotionState);
-    interactions.setPageScrollableHandler((scrollable) => {
-      chromeStore.setPageScrollable(scrollable);
-    });
     updateModal = UpdateModal(scope, {
       state: updateModalState,
       width: ui.width,
@@ -314,7 +290,63 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       labels: ['取消', '确定'],
       placeholder: '请输入',
     });
-    page = MainLayout(scope, ui.dark, ui.reduced, selectors.pageBinding, interactions.registry);
+    tsOverlay = TsOverlayHost(scope, {
+      store: selectors.stores.overlay,
+      width: ui.width,
+      height: ui.height,
+      safeArea: computed(() => {
+        const [top, right, bottom, left] = chromeStore.safeInsets();
+        return { top, right, bottom, left };
+      }),
+      coarse: ui.coarse,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+    });
+    const readNavState = () => ({
+      ...navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      miniActive: miniPlayer.active(),
+    });
+    const readShellMotionState = () => ({
+      navInspect: navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      miniVisible: miniPlayer.visible(),
+      menuActive: globalMenu.active(),
+      menuClosing: globalMenu.isClosing(),
+      updateActive: updateModal.active(),
+      updateClosing: updateModal.isClosing(),
+      dialogActive: dialog.active(),
+      dialogClosing: dialog.isClosing(),
+      legacyOverlayActive: legacyOverlay.active(),
+      legacyOverlayClosing: legacyOverlay.isClosing(),
+      tsOverlayOpen: tsOverlay.isOpen(),
+      tsOverlayKind: tsOverlay.activeKind(),
+      tsOverlayActive: tsOverlay.active(),
+      tsOverlayClosing: tsOverlay.isClosing(),
+    });
+    interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key) || globalMenu.handleKey(key));
+    interactions.setTsOverlayControl({
+      readRoot: () => tsOverlay.modalRoot(),
+      dismiss: (immediate) => {
+        selectors.syncUiStores();
+        return tsOverlay.dismiss(immediate);
+      },
+      submit: () => tsOverlay.submit(),
+    });
+    interactions.setNavInspectReader(readNavState);
+    interactions.setShellMotionReader(readShellMotionState);
+    interactions.setPageScrollableHandler((scrollable) => {
+      chromeStore.setPageScrollable(scrollable);
+    });
+    page = MainLayout(
+      scope,
+      ui.dark,
+      ui.reduced,
+      selectors.pageBinding,
+      interactions.registry,
+      selectors.stores,
+    );
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -427,17 +459,20 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       globalMenu.node,
       updateModal.node,
       dialog.node,
+      tsOverlay.node,
       toast,
     ];
   }
 
   engine().setStyle(root, { size: fill });
+  selectors.setUiMounted(true);
   const app = mountLimApp(App, { viewport, root });
   flushAll();
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
   let rect: LayoutRect;
 
   function update(state: ShellState, now: number) {
+    selectors.syncUiStores();
     // Only publish a new dialog identity in the engine owner phase. Command
     // delivery has no native engine lease and must never trigger a mount.
     const placement = placePrompt(
@@ -505,8 +540,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     }
 
     // Native `lim-motion` Tweens drive NavigationBar, MiniPlayer, SessionBanner,
-    // GlobalMenu, UpdateModal, Dialog, and LegacyOverlayHost with 0 per-frame JS
-    // re-entry; only `Shell.ts` page/toast/loading transitions request JS `update()`.
+    // GlobalMenu, UpdateModal, Dialog, LegacyOverlayHost, and TsOverlayHost with
+    // 0 per-frame JS re-entry; only `Shell.ts` page/toast/loading transitions request JS `update()`.
     const shellAnimating = ui.animating();
 
     return {
@@ -539,12 +574,18 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dialogClosing: dialog.isClosing(),
       legacyOverlayActive: legacyOverlay.active(),
       legacyOverlayClosing: legacyOverlay.isClosing(),
+      tsOverlayOpen: tsOverlay.isOpen(),
+      tsOverlayKind: tsOverlay.activeKind(),
+      tsOverlayActive: tsOverlay.active(),
+      tsOverlayClosing: tsOverlay.isClosing(),
+      tsOverlayRoot: tsOverlay.modalRoot(),
     };
   }
   return {
     root,
     update,
     present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
+      selectors.syncUiStores();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
       return result;
@@ -552,6 +593,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     viewportChanged: ui.viewportChanged,
     unmount() {
       app.unmount();
+      selectors.setUiMounted(false);
       uninstallInteractions();
     },
   };
@@ -570,6 +612,10 @@ export const bridge = {
   resume: resumePrompt,
   command: commandEvent,
   composition(state: ShellState) {
+    const native = resolveNativeRoute(state);
+    if (native !== null) {
+      return nativePageComposition(native, state);
+    }
     const binding = selectors.pageBinding();
     binding?.receive?.(state.snapshot);
     return compose({ ...state, ...binding?.project(), queueVisible: selectors.queueVisible });
@@ -605,116 +651,10 @@ export const bridge = {
       thread: media.discussion.thread,
       compose: media.discussion.compose,
     };
-    const unreadCounts = address.route === 'messages' ? selectors.unread() : null;
-    const unsupportedNotice = address.route === 'messages' && selectors.notice() === 'unsupported';
-    const prefValues = address.route === 'settings' ? selectors.preferenceValues() : undefined;
-    let snapshot = address.snapshot;
-    if (snapshot) {
-      if (address.route === 'messages' && snapshot.messagesData) {
-        const prev = snapshot.messagesData;
-        const nextCounts = unreadCounts
-          ? {
-              reply: unreadCounts.reply ?? prev.counts.reply,
-              at: unreadCounts.at ?? prev.counts.at,
-              like: unreadCounts.like ?? prev.counts.like,
-              system: unreadCounts.system ?? prev.counts.system,
-            }
-          : prev.counts;
-        snapshot = {
-          ...snapshot,
-          messagesData: {
-            ...prev,
-            counts: nextCounts,
-            unsupportedNotice: prev.unsupportedNotice || unsupportedNotice,
-          },
-        };
-      } else if (address.route === 'settings' && snapshot.settingsData && prefValues) {
-        const merged: Record<string, string | number | boolean | null> = {
-          ...snapshot.settingsData.values,
-        };
-        for (const [k, v] of Object.entries(prefValues)) {
-          if (
-            typeof v === 'string' ||
-            typeof v === 'number' ||
-            typeof v === 'boolean' ||
-            v === null
-          ) {
-            merged[k] = v;
-          }
-        }
-        if (address.forceDark) merged.themeMode = 'dark';
-        snapshot = {
-          ...snapshot,
-          settingsData: {
-            ...snapshot.settingsData,
-            values: merged,
-          },
-        };
-      } else if (address.route === 'downloads' && snapshot.downloadsData) {
-        const queueVisible = selectors.queueVisible();
-        if (snapshot.downloadsData.queueVisible !== queueVisible) {
-          snapshot = {
-            ...snapshot,
-            downloadsData: {
-              ...snapshot.downloadsData,
-              queueVisible,
-            },
-          };
-        }
-      } else if (address.route === 'favorites' && snapshot.favoritesData) {
-        const queueVisible = selectors.queueVisible();
-        if (snapshot.favoritesData.queueVisible !== queueVisible) {
-          snapshot = {
-            ...snapshot,
-            favoritesData: {
-              ...snapshot.favoritesData,
-              queueVisible,
-            },
-          };
-        }
-      } else if (address.route === 'later' && snapshot.watchLaterData) {
-        const queueVisible = selectors.queueVisible();
-        if (snapshot.watchLaterData.queueVisible !== queueVisible) {
-          snapshot = {
-            ...snapshot,
-            watchLaterData: {
-              ...snapshot.watchLaterData,
-              queueVisible,
-            },
-          };
-        }
-      } else if (address.route === 'search' && snapshot.searchData) {
-        const prev = snapshot.searchData;
-        const suggestVisible = selectors.suggestVisible(Number(address.generation));
-        const openOverride = selectors.searchOpen();
-        const nextShowSuggestions = prev.showSuggestions && suggestVisible;
-        const nextFiltersOpen =
-          openOverride !== undefined
-            ? openOverride && prev.filterRows.length > 0
-            : prev.filtersOpen;
-        if (nextShowSuggestions !== prev.showSuggestions || nextFiltersOpen !== prev.filtersOpen) {
-          snapshot = {
-            ...snapshot,
-            searchData: {
-              ...prev,
-              showSuggestions: nextShowSuggestions,
-              filtersOpen: nextFiltersOpen,
-            },
-          };
-        }
-      }
-    }
     const page = app.present({
       ...address,
-      ...(snapshot !== undefined ? { snapshot } : {}),
       reading,
-      inbox:
-        address.route === 'messages'
-          ? { counts: unreadCounts, unsupported: unsupportedNotice }
-          : undefined,
-      searchOpen: selectors.searchOpen(),
       queueVisible: selectors.queueVisible,
-      preferenceValues: prefValues,
     });
     return { ...page, media };
   },

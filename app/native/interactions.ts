@@ -5,9 +5,16 @@
  * attachment changes, and deferred resource disposals commit deterministically per event.
  */
 
-import { batch, flushAll } from '@lim/signals-runtime';
+import {
+  batch,
+  flushAll,
+  pendingDisposalCount,
+  pendingFailedDisposalCount,
+} from '@lim/signals-runtime';
+import type { NodeHandle } from '@lim/ui-core';
 import { InteractionRegistry } from '@lim/signals-widgets';
 import type { StandardInteractionBridge } from '@lim/signals-widgets';
+import { observedLayoutCount } from './layoutMeasure';
 import {
   clearMotionSettledListeners,
   dispatchMotionSettledEvents,
@@ -17,6 +24,8 @@ import {
   clearPrimaryScrolls,
   clearScrollStateListeners,
   dispatchScrollStateEvents,
+  primaryScrollStackDepth,
+  scrollObserverCount,
   setPrimaryScrollReporter,
   type ScrollStateEvent,
 } from './scroll';
@@ -36,6 +45,8 @@ export type ShellMenuKey =
   | 'Enter'
   | 'Space'
   | 'Escape';
+
+export type TsOverlayKind = 'menu' | 'confirm' | 'input';
 
 export interface ShellNavInspect {
   readonly tracking: boolean;
@@ -65,12 +76,34 @@ export interface ShellMotionState {
   readonly dialogClosing: boolean;
   readonly legacyOverlayActive: boolean;
   readonly legacyOverlayClosing: boolean;
+  readonly tsOverlayOpen: boolean;
+  readonly tsOverlayKind: TsOverlayKind | null;
+  readonly tsOverlayActive: boolean;
+  readonly tsOverlayClosing: boolean;
+}
+
+export interface TsResourceStats {
+  readonly layoutObservers: number;
+  readonly scrollObservers: number;
+  readonly primaryScrollDepth: number;
+  readonly pendingDisposals: number;
+  readonly failedDisposals: number;
+}
+
+export interface TsOverlayHostControl {
+  readonly readRoot: () => NodeHandle | null;
+  readonly dismiss: (immediate?: boolean) => boolean;
+  readonly submit: () => boolean;
 }
 
 export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
   readShellMotionState(): ShellMotionState | null;
+  readTsOverlayRoot(): NodeHandle | null;
+  dismissTsOverlay(immediate?: boolean): boolean;
+  submitTsOverlay(): boolean;
+  readTsResourceStats(): TsResourceStats;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
   dispatchScrollEvents(events: readonly ScrollStateEvent[]): void;
   dispatchMotionSettled(events: readonly MotionSettledEvent[]): number;
@@ -102,6 +135,7 @@ export interface AppInteractions {
   setMenuKeyHandler(handler: ((key: ShellMenuKey) => boolean) | null): void;
   setNavInspectReader(reader: (() => ShellNavInspect) | null): void;
   setShellMotionReader(reader: (() => ShellMotionState) | null): void;
+  setTsOverlayControl(control: TsOverlayHostControl | null): void;
   setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void;
   installGlobal(): () => void;
 }
@@ -111,6 +145,7 @@ export function createAppInteractions(): AppInteractions {
   let menuKeyHandler: ((key: ShellMenuKey) => boolean) | null = null;
   let navInspectReader: (() => ShellNavInspect) | null = null;
   let shellMotionReader: (() => ShellMotionState) | null = null;
+  let tsOverlayControl: TsOverlayHostControl | null = null;
   let pageScrollableHandler: ((scrollable: boolean) => void) | null = null;
   const runBatched = <R>(fn: () => R): R => {
     const result = batch(fn);
@@ -132,6 +167,32 @@ export function createAppInteractions(): AppInteractions {
     },
     readShellMotionState(): ShellMotionState | null {
       return shellMotionReader !== null ? shellMotionReader() : null;
+    },
+    readTsOverlayRoot(): NodeHandle | null {
+      return tsOverlayControl !== null ? tsOverlayControl.readRoot() : null;
+    },
+    dismissTsOverlay(immediate = false): boolean {
+      if (tsOverlayControl === null) {
+        return false;
+      }
+      const ctrl = tsOverlayControl;
+      return runBatched(() => ctrl.dismiss(immediate));
+    },
+    submitTsOverlay(): boolean {
+      if (tsOverlayControl === null) {
+        return false;
+      }
+      const ctrl = tsOverlayControl;
+      return runBatched(() => ctrl.submit());
+    },
+    readTsResourceStats(): TsResourceStats {
+      return {
+        layoutObservers: observedLayoutCount(),
+        scrollObservers: scrollObserverCount(),
+        primaryScrollDepth: primaryScrollStackDepth(),
+        pendingDisposals: pendingDisposalCount(),
+        failedDisposals: pendingFailedDisposalCount(),
+      };
     },
     syncPageScrollable(scrollable: boolean): ShellNavInspect | null {
       if (pageScrollableHandler === null) {
@@ -167,6 +228,9 @@ export function createAppInteractions(): AppInteractions {
     setShellMotionReader(reader: (() => ShellMotionState) | null): void {
       shellMotionReader = reader;
     },
+    setTsOverlayControl(control: TsOverlayHostControl | null): void {
+      tsOverlayControl = control;
+    },
     setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void {
       pageScrollableHandler = handler;
     },
@@ -182,6 +246,7 @@ export function createAppInteractions(): AppInteractions {
         menuKeyHandler = null;
         navInspectReader = null;
         shellMotionReader = null;
+        tsOverlayControl = null;
         pageScrollableHandler = null;
         if (g.__lim_interactions === bridge) {
           g.__lim_interactions = undefined;

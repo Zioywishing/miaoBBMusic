@@ -51,7 +51,8 @@ import {
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { createTsOverlayStore } from '../../stores/overlay';
 import {
   DEFAULT_HOME_CATEGORIES,
   DEFAULT_RANKING_BOARDS,
@@ -64,6 +65,9 @@ import {
   createHomeStore,
   createPullToRefresh,
   createRankingStore,
+  formatFeedCardDuration,
+  formatRankingSummaryText,
+  formatWeeklyIssueLabel,
   type PullToRefreshController,
 } from '../../stores/feed';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
@@ -122,7 +126,6 @@ function makeCard(index: number, overrides: Partial<FeedCardProjection> = {}): F
     author: `创作者${index}`,
     authorId: String(10000 + index),
     playCount: 125_000 + index * 1000,
-    durationText: '04:32',
     durationMs: 272_000,
     publishTs: 1_760_000_000,
     progress: null,
@@ -145,13 +148,11 @@ function makeWeeklyIssues(activeNumber = 371): readonly WeeklyIssueOption[] {
   return [
     {
       number: 371,
-      label: '第371期 05.01 - 05.07',
       name: '每周必看第 371 期 05.01-05.07',
       active: activeNumber === 371,
     },
     {
       number: 370,
-      label: '第370期 04.24 - 04.30',
       name: '每周必看第 370 期 04.24-04.30',
       active: activeNumber === 370,
     },
@@ -182,14 +183,10 @@ function makeRankingProjection(overrides: Partial<RankingProjection> = {}): Rank
   return {
     activeBoard: active,
     boards: makeRankingBoards(active),
-    playLabel: '播放榜单',
-    canPlayChart: true,
+    chartLabel: active === 'weekly' ? '每周必看' : '',
     isWeekly: active === 'weekly',
     weeklyLoading: false,
-    weeklySelectedLabel: active === 'weekly' ? '第371期 05.01 - 05.07' : '',
-    weeklySummaryMeta: active === 'weekly' ? '05.01 - 05.07 · 共 20 个视频' : '',
     weeklyIssues: active === 'weekly' ? makeWeeklyIssues(371) : [],
-    summaryText: '全站热门 · 共 20 个视频',
     cards: [],
     loading: false,
     empty: false,
@@ -244,10 +241,12 @@ interface TestHarness {
   readonly elasticEvents: ElasticEvent[];
   readonly activeSprings: Set<number>;
   readonly springEvents: SpringEvent[];
+  readonly activeClocks: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
   readonly textSpecsByNode: Map<NodeHandle, ParagraphSpec>;
   readonly activeTextIds: Set<number>;
   readonly slotUpdates: Array<{ readonly slot: SlotHandle; readonly value: unknown }>;
+  readonly shaderColorSlots: SlotHandle[];
   getPictureCommands(handle: PictureHandle): readonly NativePictureCmd[] | undefined;
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   walkSubtree(node: NodeHandle): NodeHandle[];
@@ -267,9 +266,20 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     { x: number; y: number; width: number; height: number }
   >();
   const slotUpdates: Array<{ readonly slot: SlotHandle; readonly value: unknown }> = [];
+  const shaderColorSlots: SlotHandle[] = [];
 
   mock.setOnSetSlotHook((slot, value) => {
     slotUpdates.push({ slot, value });
+  });
+  mock.setOnBindShaderPaintHook((spec) => {
+    const colorUniform = spec.uniforms?.u_color;
+    if (
+      colorUniform !== undefined &&
+      typeof colorUniform === 'object' &&
+      '__limBrand' in colorUniform
+    ) {
+      shaderColorSlots.push(colorUniform as SlotHandle);
+    }
   });
 
   const origRecordPicture = mock.core.skia.recordPicture.bind(mock.core.skia);
@@ -326,6 +336,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
   const activeSprings = new Set<number>();
   const springEvents: SpringEvent[] = [];
   const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const activeClocks = new Set<number>();
   const activeMediaBindings = new Map<number, MediaBindingRecord>();
   const textSpecsByNode = new Map<NodeHandle, ParagraphSpec>();
   const activeTextIds = new Set<number>();
@@ -333,6 +344,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
   let nextScrollId = 1;
   let nextElasticId = 1;
   let nextSpringId = 1;
+  let nextClockId = 1;
   let nextMediaId = 1;
   let nextTextId = 1;
 
@@ -453,10 +465,14 @@ function setupHarness(width = 1138, height = 711): TestHarness {
       elasticSlots.delete(id);
     },
     createClock() {
-      return 1;
+      const id = nextClockId++;
+      activeClocks.add(id);
+      return id;
     },
     setClockRunning() {},
-    destroyClock() {},
+    destroyClock(id) {
+      activeClocks.delete(id);
+    },
     isActive: () => false,
     hasActiveAnimations: () => false,
   };
@@ -532,10 +548,12 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     elasticEvents,
     activeSprings,
     springEvents,
+    activeClocks,
     activeMediaBindings,
     textSpecsByNode,
     activeTextIds,
     slotUpdates,
+    shaderColorSlots,
     getPictureCommands(handle) {
       return pictureCommands.get(handle);
     },
@@ -602,6 +620,7 @@ function assertZeroLeaks(harness: TestHarness): void {
   expect(harness.activeScrolls.size).toBe(0);
   expect(harness.activeElastics.size).toBe(0);
   expect(harness.activeSprings.size).toBe(0);
+  expect(harness.activeClocks.size).toBe(0);
   expect(harness.activeMediaBindings.size).toBe(0);
   expect(harness.activeCapabilities.size).toBe(0);
   expect(harness.activeTextIds.size).toBe(0);
@@ -1287,23 +1306,13 @@ describe('Home FeedGridView & mountHomePage', () => {
     expect(indicatorNode).toBeDefined();
     const styleCountBeforeDrag = harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0;
 
-    // Continue dragging to 125dp (armed!) -> updates slots with ZERO setStyle reflows on indicator node
-    const findRefreshIconColor = (): readonly number[] | undefined => {
-      for (const n of harness.walkSubtree(indicatorNode!)) {
-        const vis = harness.mock.getNodeVisual(n);
-        for (const op of vis?.content ?? []) {
-          if (op.op === 'picture') {
-            const cmds = harness.getPictureCommands(op.handle as PictureHandle);
-            const first = cmds?.[0];
-            if (first && 'paint' in first && Array.isArray(first.paint.color)) {
-              return first.paint.color;
-            }
-          }
-        }
-      }
-      return undefined;
+    // Continue dragging to 125dp (armed!) -> updates Spinner u_color slot with ZERO setStyle reflows
+    const readSpinnerColor = (): readonly number[] | undefined => {
+      const slot = harness.shaderColorSlots[harness.shaderColorSlots.length - 1];
+      if (slot === undefined) return undefined;
+      return harness.mock.core.engine.getSlot(slot) as readonly number[];
     };
-    expect(findRefreshIconColor()).toEqual(color4f(LIGHT_PALETTE.muted));
+    expect(readSpinnerColor()).toEqual(color4f(LIGHT_PALETTE.muted));
 
     harness.slotUpdates.length = 0;
     harness.interactions.dispatchPointer(
@@ -1313,14 +1322,14 @@ describe('Home FeedGridView & mountHomePage', () => {
     );
     flushAll();
     expect(pullCtrl!.armed()).toBeTrue();
-    expect(findRefreshIconColor()).toEqual(color4f(LIGHT_PALETTE.accent));
+    expect(readSpinnerColor()).toEqual(color4f(LIGHT_PALETTE.accent));
     expect(harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0).toBe(styleCountBeforeDrag);
     expect(harness.slotUpdates.length).toBeGreaterThanOrEqual(2);
 
-    // Dark theme switches armed pull indicator icon color to DARK_PALETTE.accent
+    // Dark theme switches armed pull indicator Spinner color to DARK_PALETTE.accent
     dark(true);
     flushAll();
-    expect(findRefreshIconColor()).toEqual(color4f(DARK_PALETTE.accent));
+    expect(readSpinnerColor()).toEqual(color4f(DARK_PALETTE.accent));
     dark(false);
     flushAll();
 
@@ -1416,12 +1425,16 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
       makeCard(3, { rank: 4, editorialNote: '第四名编辑短评测试' }),
     ];
 
+    const queueVisibleSig = signal(true);
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createRankingStore(
+      {
+        emitIntent: (intent) => intents.push(intent),
+        overlay,
+        queueVisible: queueVisibleSig,
+      },
       makeRankingProjection({
         activeBoard: 'popular',
-        playLabel: '播放榜单',
-        canPlayChart: true,
-        summaryText: '全站热门 · 共 4 个视频',
         cards: rankedCards,
       }),
     );
@@ -1498,10 +1511,6 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
         isWeekly: true,
         weeklyLoading: true,
         weeklyIssues: [],
-        weeklySelectedLabel: '',
-        weeklySummaryMeta: '',
-        playLabel: '播放榜单',
-        canPlayChart: false,
         loading: true,
         cards: [],
       }),
@@ -1513,21 +1522,17 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     ).toHaveLength(0);
     expect(
       harness.findA11yNodes(
-        (s) => s.role === A11yRole.Button && (s.label?.includes('第371期') ?? false),
+        (s) => s.role === A11yRole.Button && (s.label?.includes('第 371 期') ?? false),
       ),
     ).toHaveLength(0);
 
-    // Weekly loaded state -> picker pill uses SelfRRect capsule shape + opens weekly menu with measureAnchorBox anchor
+    // Weekly loaded state -> picker pill uses SelfRRect capsule shape + opens pure-TS overlay menu
     store.sync(
       makeRankingProjection({
         activeBoard: 'weekly',
         isWeekly: true,
         weeklyLoading: false,
         weeklyIssues: makeWeeklyIssues(371),
-        weeklySelectedLabel: '第371期 05.01 - 05.07',
-        weeklySummaryMeta: '05.01 - 05.07 · 共 4 个视频',
-        playLabel: '播放榜单',
-        canPlayChart: true,
         loading: false,
         cards: rankedCards,
       }),
@@ -1535,7 +1540,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     flushAll();
 
     const pickerBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '第371期 05.01 - 05.07',
+      (s) => s.role === A11yRole.Button && s.label === '第 371 期 · 05.01 - 05.07',
     )[0]!;
     // Auto-width capsule pill directly uses NodeShape::SelfRRect (zero observeNodeLayout round-trip)
     const pickerVisual = harness.mock.getNodeVisual(pickerBtn);
@@ -1553,21 +1558,27 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     });
     expect(harness.getAllTexts()).toContain('05.01 - 05.07 · 共 4 个视频');
 
-    // Mock layout rect for measureAnchorBox click anchor resolution
+    // Mock layout rect for measureAnchorBox click anchor resolution -> opens TsOverlayStore select menu
     harness.setMockLayout(pickerBtn, { x: 48, y: 92, width: 228, height: 40 });
     intents.length = 0;
     harness.interactions.dispatchClick(pickerBtn);
-    expect(intents).toEqual([
-      {
-        kind: 'feedAction',
-        op: 'openWeeklyMenu',
-        anchor: [48, 92, 228, 40],
-      },
-    ]);
+    const weeklyMenu = overlay.active();
+    expect(weeklyMenu?.kind).toBe('menu');
+    if (weeklyMenu?.kind === 'menu') {
+      expect(weeklyMenu.menuKind).toBe('select');
+      expect(weeklyMenu.anchor).toEqual({ x: 48, y: 92, width: 228, height: 40 });
+      expect(weeklyMenu.initialFocusIndex).toBe(0);
+      expect(weeklyMenu.items.map((item) => item.label)).toEqual([
+        '第 371 期 · 05.01 - 05.07',
+        '第 370 期 · 04.24 - 04.30',
+      ]);
+      expect(weeklyMenu.items[0]?.selected).toBeTrue();
+      expect(weeklyMenu.items[1]?.selected).toBeFalse();
+    }
 
-    // Store semantic selectWeeklyIssue emits typed intent
+    // Selecting issue 370 from TS overlay menu emits typed selectWeeklyIssue intent
     intents.length = 0;
-    store.selectWeeklyIssue(370, '每周必看第 370 期 04.24-04.30');
+    expect(overlay.selectMenu(1)).toBeTrue();
     expect(intents).toEqual([
       {
         kind: 'feedAction',
@@ -1578,16 +1589,15 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     ]);
 
     // Weekly fallback when weeklyIssues=[] and !weeklyLoading renders single-line summaryText,
-    // and playLabel=null hides the play CTA & skeleton completely
+    // and queueVisible=false hides the play CTA & skeleton completely
+    queueVisibleSig(false);
     store.sync(
       makeRankingProjection({
         activeBoard: 'weekly',
         isWeekly: true,
         weeklyLoading: false,
         weeklyIssues: [],
-        summaryText: '每周必看 · 共 4 个视频',
-        playLabel: null,
-        canPlayChart: false,
+        chartLabel: '每周必看',
         loading: false,
         cards: rankedCards,
       }),
@@ -1598,17 +1608,14 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
       harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '播放榜单'),
     ).toHaveLength(0);
 
-    // Restore playLabel for mobile stacking check
+    // Restore queueVisible for mobile stacking check
+    queueVisibleSig(true);
     store.sync(
       makeRankingProjection({
         activeBoard: 'weekly',
         isWeekly: true,
         weeklyLoading: false,
         weeklyIssues: makeWeeklyIssues(371),
-        weeklySelectedLabel: '第371期 05.01 - 05.07',
-        weeklySummaryMeta: '05.01 - 05.07 · 共 4 个视频',
-        playLabel: '播放榜单',
-        canPlayChart: true,
         loading: false,
         cards: rankedCards,
       }),
@@ -1632,12 +1639,11 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     );
 
     // Ranking skeleton reserves 16:9 cover + 3 caption lines + 2 editorial note lines (6 blocks per card, 8 cards on 2 cols = 48 blocks)
+    queueVisibleSig(false);
     store.sync(
       makeRankingProjection({
         activeBoard: 'popular',
         isWeekly: false,
-        playLabel: null,
-        canPlayChart: false,
         loading: true,
         cards: [],
       }),
@@ -1783,6 +1789,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     );
     const dark = signal(false);
     const reduced = signal(false);
+    const homeStore = createHomeStore({ emitIntent: emitUiIntent });
     let homeSync: ((addr: FeedPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
@@ -1792,6 +1799,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
           dark,
           reduced,
           interactions: homeHarness.interactions,
+          stores: { home: homeStore },
         });
         homeSync = mounted.sync;
         return mounted.node;
@@ -1833,8 +1841,6 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
           activeBoard: 'weekly',
           isWeekly: true,
           weeklyIssues: makeWeeklyIssues(371),
-          weeklySelectedLabel: '第371期 05.01 - 05.07',
-          weeklySummaryMeta: '05.01 - 05.07 · 共 3 个视频',
           cards: [
             makeCard(0, { rank: 1, editorialNote: '短评 1' }),
             makeCard(1, { rank: 2, editorialNote: '短评 2' }),
@@ -1843,6 +1849,10 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
         }),
       }),
     );
+    const rankingStore = createRankingStore({
+      emitIntent: emitUiIntent,
+      queueVisible: () => true,
+    });
     let rankingSync: ((addr: FeedPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
@@ -1852,6 +1862,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
           dark,
           reduced,
           interactions: rankingHarness.interactions,
+          stores: { ranking: rankingStore },
         });
         rankingSync = mounted.sync;
         return mounted.node;
@@ -1867,7 +1878,6 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
         activeBoard: 'popular',
         isWeekly: false,
         weeklyIssues: [],
-        summaryText: '全站热门 · 共 2 个视频',
         cards: [makeCard(0, { rank: 1 }), makeCard(1, { rank: 2 })],
       }),
     });
@@ -2123,6 +2133,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
     );
     const dark = signal(false);
     const reduced = signal(false);
+    const homeStore = createHomeStore({ emitIntent: emitUiIntent });
     let homeSync: ((addr: FeedPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
@@ -2132,6 +2143,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
           dark,
           reduced,
           interactions: homeHarness.interactions,
+          stores: { home: homeStore },
         });
         homeSync = mounted.sync;
         return mounted.node;
@@ -2244,6 +2256,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
         loadFailure: { phase: 'initial', message: '排行榜加载失败', retryable: true },
       }),
     );
+    const rankStore = createRankingStore({ emitIntent: emitUiIntent });
     let rankSync: ((addr: FeedPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
@@ -2253,6 +2266,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
           dark,
           reduced,
           interactions: rankHarness.interactions,
+          stores: { ranking: rankStore },
         });
         rankSync = mounted.sync;
         return mounted.node;
@@ -2358,5 +2372,67 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
     expect(store.loadFailure()).toBeNull();
     store.loadMore();
     expect(intents).toEqual([{ kind: 'feedAction', op: 'loadMore' }]);
+
+    // reset() restores default empty home store state.
+    store.reset();
+    expect(store.cards()).toEqual([]);
+    expect(store.activeCategory()).toBe('rcmd');
+    expect(store.loading()).toBeTrue();
+    expect(store.loadFailure()).toBeNull();
+  });
+
+  test('Feed formatting helpers, RankingStore TS derivations, and reset() align with slimmed m3 contract', () => {
+    expect(formatFeedCardDuration(0)).toBe('');
+    expect(formatFeedCardDuration(-500)).toBe('');
+    expect(formatFeedCardDuration(272_000)).toBe('04:32');
+    expect(formatFeedCardDuration(3_723_000)).toBe('1:02:03');
+
+    expect(formatWeeklyIssueLabel({ number: 371, name: '2026第371期 05.01 - 05.07' })).toBe(
+      '第 371 期 · 05.01 - 05.07',
+    );
+    expect(formatWeeklyIssueLabel({ number: 370, name: '深夜不插电合辑' })).toBe(
+      '第 370 期 · 深夜不插电合辑',
+    );
+    expect(formatWeeklyIssueLabel({ number: 369, name: '' })).toBe('第 369 期');
+
+    expect(formatRankingSummaryText('全站热门', 20)).toBe('全站热门 · 共 20 个视频');
+    expect(formatRankingSummaryText('', 5)).toBe('共 5 个视频');
+    expect(formatRankingSummaryText('全站热门', 0)).toBe('全站热门');
+
+    const intents: UiIntent[] = [];
+    const queueVisible = signal(false);
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createRankingStore(
+      { emitIntent: (i) => intents.push(i), overlay, queueVisible },
+      makeRankingProjection({
+        activeBoard: 'weekly',
+        isWeekly: true,
+        weeklyIssues: makeWeeklyIssues(370),
+        cards: [makeCard(0), makeCard(1)],
+        emptyMessage: '',
+      }),
+    );
+
+    expect(store.queueVisible()).toBeFalse();
+    expect(store.canPlayChart()).toBeFalse();
+    expect(store.playLabel()).toBeNull();
+    expect(store.weeklySelectedLabel()).toBe('第 370 期 · 04.24 - 04.30');
+    expect(store.weeklySummaryMeta()).toBe('04.24 - 04.30 · 共 2 个视频');
+    expect(store.summaryText()).toBe('04.24 - 04.30 · 共 2 个视频');
+    expect(store.emptyMessage()).toBe('该期每周必看暂无数据');
+
+    queueVisible(true);
+    expect(store.queueVisible()).toBeTrue();
+    expect(store.canPlayChart()).toBeTrue();
+    expect(store.playLabel()).toBe('播放榜单');
+
+    store.playChart();
+    expect(intents).toEqual([{ kind: 'feedAction', op: 'playChart' }]);
+
+    store.reset();
+    expect(store.activeBoard()).toBe('popular');
+    expect(store.cards()).toEqual([]);
+    expect(store.weeklyIssues()).toEqual([]);
+    expect(store.loading()).toBeTrue();
   });
 });

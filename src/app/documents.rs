@@ -46,7 +46,10 @@ enum Target {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Plan {
-    Input,
+    Input {
+        #[serde(default)]
+        prompt: Option<String>,
+    },
     Open { kind: String, target: Target },
     Export { extension: String, target: Target },
     ControllerOpen,
@@ -162,6 +165,11 @@ impl Pending {
         }
     }
 }
+pub(super) enum PickResult {
+    Handled,
+    Input(Option<String>),
+}
+
 impl App {
     fn document_transition(&self, kind: &str, pending: &Pending) -> bool {
         self.scene
@@ -264,15 +272,15 @@ impl App {
         }
     }
 
-    pub(super) fn pick_document(&mut self, engine: &mut UiEngine, submit: &Action) -> bool {
+    pub(super) fn pick_document(&mut self, engine: &mut UiEngine, submit: &Action) -> PickResult {
         let Action::Run(method, data) = submit else {
-            return false;
+            return PickResult::Input(None);
         };
         let native = self.platform.uses_native_document_picker();
         let busy = self.document.is_some() || self.mutation.is_some();
         let plan = self.document_plan(pick_event(method, data, native, busy));
         match plan {
-            Plan::Input => return false,
+            Plan::Input { prompt } => return PickResult::Input(prompt),
             Plan::Notice { message } => self.notify(message),
             Plan::Open { kind, target }
                 if native && !busy && matches!(kind.as_str(), "json" | "lyrics") =>
@@ -310,7 +318,7 @@ impl App {
             }
             _ => self.notify(INVALID),
         }
-        true
+        PickResult::Handled
     }
 
     fn start_document(
@@ -624,14 +632,14 @@ mod tests {
     fn picker_cancellation_and_obsolete_results_only_release_owned_files() {
         let (dir, mut engine, mut app) = fixture();
         let submit = Action::Run("library.importJson", json!({"path":"$input"}));
-        assert!(app.pick_document(&mut engine, &submit));
+        assert!(matches!(app.pick_document(&mut engine, &submit), PickResult::Handled));
         let request = app.document.as_ref().unwrap().request;
         assert!(matches!(app.platform.drain_commands().as_slice(),
             [PlatformCommand::OpenDocument{request_id,kind}] if *request_id==request && kind=="json"));
         app.document_result(&mut engine, request, Ok(None));
         assert!(app.document.is_none() && app.toast.is_none());
 
-        assert!(app.pick_document(&mut engine, &submit));
+        assert!(matches!(app.pick_document(&mut engine, &submit), PickResult::Handled));
         let active = app.document.as_ref().unwrap().request;
         let foreign = dir.path().join("lim-import-foreign.json");
         let stale = dir.path().join("cache/lim-import-stale.json");

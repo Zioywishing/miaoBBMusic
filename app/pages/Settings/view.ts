@@ -13,25 +13,21 @@ import type { InteractionRegistry } from '@lim/signals-widgets';
 import { ScrollView, type TextInputInstance } from '../../components';
 import type { M2PageFrame } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
-import { emitUiIntent } from '../../native/uiIntents';
-import {
-  createSettingsStore,
-  type SettingsStore,
-  type SettingsStoreInput,
-} from '../../stores/settings/page';
+import type { DomainStores } from '../../stores/domains';
+import type { SettingsStore, SettingsStoreInput } from '../../stores/settings';
 import { edgeMargin, resolvePalette } from '../../theme/tokens';
+import { readPageFrame } from '../../utils/collections';
+import { SettingsAppearanceSection } from './sections/appearance';
+import { SettingsBlocklistSection } from './sections/blocklist';
 import {
-  SETTINGS_COMPACT_BREAKPOINT,
-  SettingsAppearanceSection,
   SettingsBackupSection,
-  SettingsBlocklistSection,
   SettingsControlsSection,
-  SettingsDiagnosticsSection,
-  SettingsHubSection,
   SettingsShortcutsSection,
   SettingsStorageSection,
-  type SettingsSectionRenderCtx,
-} from './sectionsView';
+} from './sections/controls';
+import { SettingsDiagnosticsSection } from './sections/diagnostics';
+import { SettingsHubSection } from './sections/hub';
+import { SETTINGS_COMPACT_BREAKPOINT, type SettingsSectionRenderCtx } from './sections/shared';
 
 export type SettingsPageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -44,6 +40,7 @@ export interface SettingsPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly stores: Pick<DomainStores, 'settings'>;
 }
 
 export interface MountedSettingsPage {
@@ -73,42 +70,18 @@ function readSectionParam(params: PageInput['params']): string {
 function toSettingsStoreInput(address: SettingsPageAddress): SettingsStoreInput {
   const s = address.snapshot;
   const sectionFallback = readSectionParam(address.params);
-  const fallbackValues = address.preferenceValues ?? address.settings ?? undefined;
   return {
     projection: s?.settingsData ?? null,
     loading: address.loading,
     forceDark: address.forceDark,
     sectionFallback,
-    fallbackValues,
     fallbackSigned: s?.authenticated === true,
     fallbackName: '',
     fallbackUid: s?.userId ?? '0',
     fallbackPending: s?.pending ?? false,
     fallbackCoarse: address.coarse ?? false,
-    fallbackCacheLabel: null,
+    fallbackMediaCacheBytes: null,
     fallbackRulesCount: null,
-  };
-}
-
-function readFrame(address: SettingsPageAddress): M2PageFrame {
-  const f = address.snapshot?.frame;
-  if (f !== undefined) {
-    return {
-      x: f.x,
-      y: f.y,
-      width: f.width,
-      height: f.height,
-      top: f.top,
-      bottom: f.bottom,
-    };
-  }
-  return {
-    x: 16,
-    y: address.top,
-    width: Math.max(1, address.w - 32),
-    height: Math.max(1, address.h - address.top),
-    top: 0,
-    bottom: address.bottom + address.mini,
   };
 }
 
@@ -205,13 +178,13 @@ export function SettingsView(scope: Scope, props: SettingsViewProps): LimChild {
 }
 
 export function mountSettingsPage(scope: Scope, ctx: SettingsPageContext): MountedSettingsPage {
-  const initial = untrack(ctx.address);
-  const store = createSettingsStore(emitUiIntent, toSettingsStoreInput(initial));
+  const store = ctx.stores.settings;
+  store.sync(toSettingsStoreInput(untrack(ctx.address)));
   const node = SettingsView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
-    frame: () => readFrame(ctx.address()),
+    frame: () => readPageFrame(ctx.address()),
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

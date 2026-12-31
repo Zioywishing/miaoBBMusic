@@ -765,6 +765,7 @@ export function createShell(initial: ShellState, _touch: boolean) {
     loadingPhase,
     width: computed(() => state().w),
     height: computed(() => state().h),
+    coarse: computed(() => state().coarse === true),
     top: computed(() => state().top),
     bottom: computed(() => state().bottom + state().mini),
     toast: computed(() => state().toast?.trim() || false),

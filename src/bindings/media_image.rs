@@ -209,6 +209,13 @@ impl MediaImageStore {
         self.key_to_url.len()
     }
 
+    /// Total number of pinned asset leases across all active projection lease scopes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn lease_count(&self) -> usize {
+        self.projection_leases.values().map(HashSet::len).sum()
+    }
+
     /// Registers a host/proxy image URL and returns a stable opaque handle
     /// (`"m:<id>"`) safe to pass into TS Signals props. Empty/whitespace inputs
     /// return `""`.

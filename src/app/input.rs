@@ -150,6 +150,7 @@ struct InputScope {
     media: u64,
     menu: u64,
     modal: Option<std::mem::Discriminant<Modal>>,
+    ts_overlay: Option<crate::script::TsOverlayKind>,
 }
 impl InputScope {
     fn current(app: &App) -> Self {
@@ -158,6 +159,7 @@ impl InputScope {
             media: app.media.controller_epoch,
             menu: app.menu_id,
             modal: app.modal.as_ref().map(std::mem::discriminant),
+            ts_overlay: app.scene.script.ts_overlay_kind(),
         }
     }
 }
@@ -263,6 +265,7 @@ fn fill_input(a: &mut Action, text: &str) {
 impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
         self.detach_ts_text_input();
+        self.dismiss_ts_overlay(engine, true);
         self.close_input_session();
         self.forget_drawer();
         self.close_modal(false);
@@ -295,6 +298,7 @@ impl App {
     }
     pub(super) fn cancel_suggestions(&mut self) {
         self.suggest_at = None;
+        self.search_suggest_query.clear();
         self.program_event(json!({"type":"blur"}));
     }
     pub(super) fn close_input_session(&mut self) {
@@ -376,12 +380,9 @@ impl App {
                     continue;
                 }
                 UiIntent::Action(action) => action,
-                UiIntent::SettingsAction(ref op) => crate::m2_projection::resolve_settings_action(
-                    op,
-                    &self.screen.page,
-                    &self.settings,
-                    self.extensions.items(),
-                ),
+                UiIntent::SettingsAction(ref op) => {
+                    crate::m2_projection::resolve_settings_action(op, &self.screen.page)
+                }
                 UiIntent::LoginAction(ref op) => {
                     crate::m2_projection::resolve_login_action(op, &self.screen.page)
                 }
@@ -393,20 +394,7 @@ impl App {
                 }
                 UiIntent::ExtensionAction(ref op) => self.extensions.resolve_intent(op),
                 UiIntent::FeedAction(ref op) => {
-                    if let crate::bindings::ui_intents::FeedActionOp::OpenWeeklyMenu {
-                        anchor: Some([ax, ay, aw, ah]),
-                    } = op
-                    {
-                        self.mouse = (ax + aw * 0.5, ay + ah);
-                    }
-                    let program = self.scene.script.program();
-                    crate::m3_projection::resolve_feed_action(
-                        op,
-                        &program,
-                        &self.screen.route,
-                        &self.screen.page,
-                        &self.settings,
-                    )
+                    crate::m3_projection::resolve_feed_action(op, &self.screen.page)
                 }
                 UiIntent::SearchAction(ref op) => {
                     use crate::m3_projection::SearchResolution;
@@ -417,43 +405,20 @@ impl App {
                         &program,
                         &route,
                         &self.screen.page,
-                        &self.editor.text,
-                        None,
                     ) {
                         SearchResolution::Action(a) => a,
-                        SearchResolution::Focus => {
-                            self.focus_search();
-                            continue;
-                        }
-                        SearchResolution::Blur => {
-                            if !self.blur_ts_text_input(engine) {
-                                self.blur();
+                        SearchResolution::SyncSuggest(query) => {
+                            self.search_suggest_query = query.clone();
+                            if self.screen.route.name == "search" && !self.has_active_modal() {
+                                self.suggest_at = None;
+                                self.program_event(json!({
+                                    "type": "edit",
+                                    "page": self.generation,
+                                    "text": query,
+                                    "composing": self.is_composing(),
+                                    "direct": crate::m3_projection::is_jump(&query),
+                                }));
                             }
-                            continue;
-                        }
-                        SearchResolution::EditDraft(text) => {
-                            if self.editor.text != text {
-                                self.editor.text = text;
-                                self.editor.cursor = self.editor.text.len();
-                                self.editor.all = false;
-                                self.editor.anchor = None;
-                                self.editor.preedit.clear();
-                                self.edited();
-                            }
-                            continue;
-                        }
-                        SearchResolution::ClearInput => {
-                            self.editor.text.clear();
-                            self.editor.cursor = 0;
-                            self.editor.all = false;
-                            self.editor.anchor = None;
-                            self.editor.preedit.clear();
-                            self.focus_search();
-                            self.edited();
-                            continue;
-                        }
-                        SearchResolution::Submit => {
-                            self.submit(engine);
                             continue;
                         }
                     }
@@ -570,21 +535,33 @@ impl App {
         visual_path: &[NodeId],
         mask: NodeInteractionCapabilities,
     ) -> Option<(NodeId, NodeInteractionCapabilities, Vec<NodeId>)> {
-        let legacy_idx = visual_path
-            .iter()
-            .position(|id| self.scene.actions.contains_key(id));
+        let ts_modal_open = self.scene.script.ts_overlay_open();
+        let scoped_path = if ts_modal_open {
+            let root = self.scene.script.ts_overlay_modal_root()?;
+            let root_idx = visual_path.iter().position(|&nid| nid == root)?;
+            &visual_path[..=root_idx]
+        } else {
+            visual_path
+        };
+        let legacy_idx = if ts_modal_open {
+            None
+        } else {
+            scoped_path
+                .iter()
+                .position(|id| self.scene.actions.contains_key(id))
+        };
         let reg = self.scene.script.interaction_registry().borrow();
         if !reg.has_any_node_capabilities() {
             return None;
         }
-        let (ts_idx, node, caps) = visual_path.iter().enumerate().find_map(|(idx, &nid)| {
+        let (ts_idx, node, caps) = scoped_path.iter().enumerate().find_map(|(idx, &nid)| {
             let caps = reg.node_capabilities(nid);
             caps.intersects(mask).then_some((idx, nid, caps))
         })?;
         if legacy_idx.is_some_and(|li| li <= ts_idx) {
             return None;
         }
-        Some((node, caps, visual_path[ts_idx..].to_vec()))
+        Some((node, caps, scoped_path[ts_idx..].to_vec()))
     }
 
     fn release_ts_press(
@@ -668,22 +645,38 @@ impl App {
         engine: &UiEngine,
         hits: &[NodeId],
     ) -> (Option<u32>, Option<u32>) {
-        let allow_ts = match self.modal {
-            None => self.screen.route.name != "image",
-            Some(Modal::Menu(..) | Modal::Update(_)) => true,
-            Some(_) => false,
+        let ts_modal_open = self.scene.script.ts_overlay_open();
+        let scoped_hits = if ts_modal_open {
+            let Some(root) = self.scene.script.ts_overlay_modal_root() else {
+                return (None, None);
+            };
+            let Some(root_idx) = hits.iter().position(|&nid| nid == root) else {
+                return (None, None);
+            };
+            &hits[..=root_idx]
+        } else {
+            hits
+        };
+        let allow_ts = if ts_modal_open {
+            true
+        } else {
+            match self.modal {
+                None => self.screen.route.name != "image",
+                Some(Modal::Menu(..) | Modal::Update(_)) => true,
+                Some(_) => false,
+            }
         };
         if !allow_ts {
             return (None, None);
         }
-        let modal_open = self.modal.is_some();
+        let modal_open = self.has_active_modal();
         let store = self.scene.script.scroll_store().borrow();
         if store.is_empty() {
             return (None, None);
         }
         let mut vert = None;
         let mut horiz = None;
-        for &nid in hits {
+        for &nid in scoped_hits {
             if modal_open && self.is_modal_backdrop(engine, nid) {
                 break;
             }
@@ -817,8 +810,9 @@ impl App {
         self.edited()
     }
     pub(super) fn edited(&mut self) {
-        if self.screen.route.name == "search" && self.modal.is_none() {
+        if self.screen.route.name == "search" && !self.has_active_modal() {
             self.suggest_at = None;
+            self.search_suggest_query.clone_from(&self.editor.text);
             self.program_event(json!({"type":"edit","page":self.generation,"text":self.editor.text,
                 "composing":self.editor.composing,"direct":crate::m3_projection::is_jump(&self.editor.text)}));
         }
@@ -947,6 +941,17 @@ impl App {
         engine: &UiEngine,
         a11y: &lim_a11y_rquickjs::A11yAdapterStore,
     ) -> Option<NodeId> {
+        // 0. Prefer the active pure-TS `TsOverlayHost` modal root when open.
+        if self.scene.script.ts_overlay_open() {
+            if let Some(root) = self
+                .scene
+                .script
+                .ts_overlay_modal_root()
+                .filter(|&r| engine.contains_node(r))
+            {
+                return Some(root);
+            }
+        }
         // 1. Prefer the topmost live, visible semantic modal declared in `lim-a11y`.
         let mut semantic_modal = None;
         let mut stack = vec![self.scene.root];
@@ -966,7 +971,7 @@ impl App {
         }
         // 2. Fall back to the topmost active overlay wrapper containing a modal backdrop
         //    when a modal or TS overlay is open.
-        if !(self.modal.is_some() || self.scene.script.overlay_active()) {
+        if !(self.has_active_modal() || self.scene.script.overlay_active()) {
             return None;
         }
         let children = engine.children(self.scene.root).ok()?;
@@ -998,7 +1003,7 @@ impl App {
     }
 
     pub(super) fn focusable_nodes(&self, engine: &mut UiEngine) -> Vec<NodeId> {
-        if !self.scene.order.is_empty() {
+        if !self.scene.order.is_empty() && !self.scene.script.ts_overlay_open() {
             return self
                 .scene
                 .order
@@ -1315,7 +1320,9 @@ impl App {
     }
 
     fn menu_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
-        if !matches!(self.modal, Some(Modal::Menu(..))) {
+        let is_menu = matches!(self.modal, Some(Modal::Menu(..)))
+            || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Menu);
+        if !is_menu {
             return false;
         }
         let Some(name) = (match key {
@@ -1436,7 +1443,8 @@ impl App {
         if self.menu_key(engine, key) {
             return true;
         }
-        if matches!(self.modal, Some(Modal::Menu(..)))
+        if (matches!(self.modal, Some(Modal::Menu(..)))
+            || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Menu))
             && matches!(key, Key::Left | Key::Right)
         {
             return true;
@@ -1528,23 +1536,40 @@ impl App {
                 }
             }
             Key::Enter if self.modal.is_some() => self.submit(engine),
-            Key::Search => {
+            Key::Enter
+                if self.scene.script.ts_overlay_kind()
+                    == Some(crate::script::TsOverlayKind::Confirm) =>
+            {
+                match self.scene.script.submit_ts_overlay(engine) {
+                    Ok(true) => {
+                        self.dirty = true;
+                        self.flush_ts_intents(engine);
+                    }
+                    Ok(false) => {}
+                    Err(e) => self.scene.error = Some(e),
+                }
+            }
+            Key::Search if !self.has_active_modal() => {
                 if self.screen.route.name != "search" {
                     self.navigate(engine, Route::root("search"), false)
                 }
                 self.focus_search()
             }
-            Key::Refresh => self.dispatch(engine, Action::Refresh),
+            Key::Refresh if !self.has_active_modal() => self.dispatch(engine, Action::Refresh),
             Key::Fullscreen => self.set_fullscreen(!self.fullscreen()),
-            Key::Space if self.media.playing() => self.dispatch(engine, run("player.toggle")),
-            Key::Left | Key::Right if self.screen.route.name == "image" && self.modal.is_none() => {
+            Key::Space if self.media.playing() && !self.has_active_modal() => {
+                self.dispatch(engine, run("player.toggle"))
+            }
+            Key::Left | Key::Right
+                if self.screen.route.name == "image" && !self.has_active_modal() =>
+            {
                 let delta = if key == Key::Left { -1 } else { 1 };
                 self.dispatch(
                     engine,
                     crate::social_ui::image_step(&self.screen.route, delta),
                 )
             }
-            Key::Left | Key::Right if self.in_stage() => self.dispatch(
+            Key::Left | Key::Right if self.in_stage() && !self.has_active_modal() => self.dispatch(
                 engine,
                 run(if key == Key::Left {
                     "player.rewind"
@@ -1552,7 +1577,7 @@ impl App {
                     "player.forward"
                 }),
             ),
-            Key::Up | Key::Down if self.in_stage() => self.dispatch(
+            Key::Up | Key::Down if self.in_stage() && !self.has_active_modal() => self.dispatch(
                 engine,
                 Action::Run(
                     "player.volume",
@@ -1573,6 +1598,9 @@ impl App {
         true
     }
     fn allowed_lane(&self, id: &str) -> bool {
+        if self.scene.script.ts_overlay_open() {
+            return false;
+        }
         match &self.modal {
             Some(Modal::Menu(..)) => id == "action.menu",
             Some(Modal::Drawer(_)) => id == "drawer" || id.starts_with("drawer-"),
@@ -1603,13 +1631,28 @@ impl App {
         let mut targets = Vec::new();
         {
             let store = self.scene.script.scroll_store().borrow();
-            let allow_ts = match self.modal {
-                None => self.screen.route.name != "image",
-                Some(Modal::Menu(..) | Modal::Update(_)) => true,
-                Some(_) => false,
+            let ts_modal_open = self.scene.script.ts_overlay_open();
+            let scoped_hits = if ts_modal_open {
+                self.scene
+                    .script
+                    .ts_overlay_modal_root()
+                    .and_then(|root| hits.iter().position(|&nid| nid == root))
+                    .map(|idx| &hits[..=idx])
+                    .unwrap_or(&[])
+            } else {
+                &hits[..]
             };
-            let modal_open = self.modal.is_some();
-            for &node in &hits {
+            let allow_ts = if ts_modal_open {
+                true
+            } else {
+                match self.modal {
+                    None => self.screen.route.name != "image",
+                    Some(Modal::Menu(..) | Modal::Update(_)) => true,
+                    Some(_) => false,
+                }
+            };
+            let modal_open = self.has_active_modal();
+            for &node in scoped_hits {
                 if modal_open && self.is_modal_backdrop(engine, node) {
                     break;
                 }
@@ -1785,7 +1828,7 @@ impl App {
         use crate::gallery::{Frame, Intent};
         use lim_gestures::{PointerEventKind as Kind, PointerId, PointerSample};
         if self.screen.route.name != "image"
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.active_contact.is_some()
         {
             return false;
@@ -1893,7 +1936,7 @@ impl App {
                     };
                 }
                 if ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::SECONDARY != 0 {
-                    if self.modal.is_none() && self.active_contact.is_none() {
+                    if !self.has_active_modal() && self.active_contact.is_none() {
                         self.mouse = (x, y);
                         let visual_path = self.ts_visual_path_at(engine, x, y);
                         let ts_secondary_mask = NodeInteractionCapabilities::CLICK
@@ -2052,13 +2095,14 @@ impl App {
         let raw_ts_drag_target = self
             .resolve_ts_target(&visual_path, NodeInteractionCapabilities::DRAG)
             .map(|(node, _, _)| node);
-        let ts_long_press_target = if self.modal.is_none() {
+        let ts_modal_open = self.scene.script.ts_overlay_open();
+        let ts_long_press_target = if !self.has_active_modal() {
             self.resolve_ts_target(&visual_path, NodeInteractionCapabilities::LONG_PRESS)
                 .map(|(node, _, _)| node)
         } else {
             None
         };
-        let target = if ts_target.is_some() || raw_ts_drag_target.is_some() {
+        let target = if ts_modal_open || ts_target.is_some() || raw_ts_drag_target.is_some() {
             None
         } else {
             hit.hit_path
@@ -2150,7 +2194,7 @@ impl App {
         let now = crate::motion::now();
         let context = target
             .as_ref()
-            .filter(|_| !edge.any() && self.modal.is_none())
+            .filter(|_| !edge.any() && !self.has_active_modal())
             .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
         let (ts_drag_target, ts_drag_pending) = if let Some(drag_tid) = raw_ts_drag_target {
@@ -2324,6 +2368,12 @@ impl App {
                 return;
             }
             self.clear_ts_hover(engine);
+            if self.scene.script.ts_overlay_open() {
+                if self.hover.take().is_some() {
+                    self.dirty = true;
+                }
+                return;
+            }
             let target = self.scene.hit(engine, x, y);
             if self.hover.as_ref().map(|t| t.binding_id) != target.as_ref().map(|t| t.binding_id) {
                 let picker = self.screen.route.name == "favorites"
@@ -2362,7 +2412,7 @@ impl App {
                     _ => false,
                 };
                 if !self.coarse
-                    && self.modal.is_none()
+                    && !self.has_active_modal()
                     && (target.as_ref().is_some_and(tile) || self.hover.as_ref().is_some_and(tile))
                 {
                     self.invalidate()
@@ -2583,7 +2633,7 @@ impl App {
                     event_ts_ns,
                     PressEndReason::Scroll,
                 );
-                if id == "page" && self.editor.active && self.modal.is_none() {
+                if id == "page" && self.editor.active && !self.has_active_modal() {
                     self.blur()
                 }
             } else {
@@ -2905,7 +2955,7 @@ impl App {
         if refresh
             && end == gesture::End::Drag(gesture::Axis::Vertical)
             && !self.fetching
-            && self.modal.is_none()
+            && !self.has_active_modal()
         {
             self.refresh_page()
         }
@@ -2975,7 +3025,7 @@ impl App {
             {
                 self.dispatch(engine, action)
             }
-        } else if self.modal.is_none() {
+        } else if !self.has_active_modal() {
             if !self.blur_ts_text_input(engine) && self.editor.active {
                 self.blur()
             }
@@ -3129,7 +3179,7 @@ impl App {
             let (x, y) = p.start;
             let pointer_id = p.pointer_id;
             let pointer_kind = p.pointer_kind;
-            let still_here = self.modal.is_none()
+            let still_here = !self.has_active_modal()
                 && engine.contains_node(lp_node)
                 && self.ts_visual_path_at(engine, x, y).contains(&lp_node);
             // Fire LongPress BEFORE pointer_cancel releases the press state;
@@ -3163,6 +3213,7 @@ impl App {
         };
         let (x, y) = p.start;
         let still_here = self.modal.is_none()
+            && !self.scene.script.ts_overlay_open()
             && self.scene.hit(engine, x, y).is_some_and(|t| {
                 p.target.as_ref().is_some_and(|down| down.same_item(&t))
                     && self.scene.context_actions.get(&t.binding_id) == Some(&action)
@@ -3202,9 +3253,12 @@ impl App {
         }
         if self.suggest_at.is_some_and(|at| at <= now) {
             self.suggest_at = None;
+            let text = self
+                .active_input_text()
+                .unwrap_or_else(|| self.search_suggest_query.clone());
             self.program_event(
-                json!({"type":"due","page":self.generation,"text":self.editor.text,
-                "focused":self.editor.active && self.modal.is_none() && !self.editor.composing}),
+                json!({"type":"due","page":self.generation,"text":text,
+                "focused":self.wants_text() && !self.has_active_modal() && !self.is_composing()}),
             );
         }
     }

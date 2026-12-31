@@ -35,7 +35,7 @@ import {
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createMessagesStore } from '../../stores/messages';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
@@ -100,15 +100,11 @@ function makeControls(liked = false): readonly MessageControlProjection[] {
     {
       controlIndex: 0,
       kind: 'like',
-      label: liked ? '已赞' : '赞',
-      icon: 'thumb-up',
       active: liked,
     },
     {
       controlIndex: 1,
       kind: 'reply',
-      label: '回复',
-      icon: 'message-circle',
       active: false,
     },
   ];
@@ -125,11 +121,11 @@ function makeMessageItem(overrides: Partial<MessageItemProjection> = {}): Messag
     avatarAsset: `m:avatar-${index}`,
     avatarFallback: '用',
     thumbAsset: `m:thumb-${index}`,
-    timeText: '3 分钟前',
+    timeMs: Date.now() - 180_000,
     content: `这是第 ${index} 条测试消息正文内容`,
     quote: '原评论：这条视频剪辑非常有节奏感，配乐也很棒',
     canOpenActor: true,
-    canOpenBody: true,
+    bodyAction: 'open',
     canOpenCover: true,
     controls: makeControls(false),
     ...overrides,
@@ -147,11 +143,11 @@ function makeSystemItem(overrides: Partial<MessageItemProjection> = {}): Message
     avatarAsset: '',
     avatarFallback: '',
     thumbAsset: `m:ignored-thumb-${index}`,
-    timeText: '昨天 18:30',
+    timeMs: Date.now() - 86_400_000,
     content: '您的投稿已通过审核，现已发布上线。',
     quote: '系统通知不应渲染引用块',
     canOpenActor: true,
-    canOpenBody: true,
+    bodyAction: 'open',
     canOpenCover: true,
     controls: makeControls(false),
     ...overrides,
@@ -163,7 +159,6 @@ function makeProjection(overrides: Partial<MessagesProjection> = {}): MessagesPr
     authenticated: true,
     tab: 'reply',
     counts: { reply: 0, at: 0, like: 0, system: 0 },
-    unsupportedNotice: false,
     loading: false,
     pending: false,
     appending: false,
@@ -539,32 +534,97 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     expect(intents).toEqual([]);
   });
 
-  test('dispatches login, tab replace, dismissNotice, body/actor/cover, and loadMore intents with guards', () => {
+  test('derives timeText, control labels/icons, live unread accessor, and reset()', () => {
+    const intents: UiIntent[] = [];
+    const liveUnread = signal<{
+      readonly reply: number;
+      readonly at: number;
+      readonly like: number;
+      readonly system: number;
+    } | null>({ reply: 0, at: 4, like: 0, system: 2 });
+    const store = createMessagesStore(
+      { emitIntent: (intent) => intents.push(intent), unread: liveUnread },
+      makeProjection({
+        tab: 'reply',
+        items: [makeMessageItem({ index: 0, timeMs: Date.now() - 180_000 })],
+      }),
+    );
+
+    expect(store.counts()).toEqual({ reply: 0, at: 4, like: 0, system: 2 });
+    expect(store.tabs()).toEqual([
+      { id: 'reply', label: '回复我的', dot: false },
+      { id: 'at', label: '@我的', dot: true },
+      { id: 'like', label: '收到的赞', dot: false },
+      { id: 'system', label: '系统通知', dot: true },
+    ]);
+
+    const item = store.items()[0]!;
+    expect(item.timeText).toBe('3分钟前');
+    expect(item.canOpenBody).toBeTrue();
+    expect(item.controls).toEqual([
+      { controlIndex: 0, kind: 'like', active: false, label: '赞', icon: 'heart' },
+      { controlIndex: 1, kind: 'reply', active: false, label: '回复', icon: 'message-circle' },
+    ]);
+
+    // reset() clears auth, items, notice, loadFailure, and reverts tab
+    liveUnread(null);
+    store.sync(
+      makeProjection({
+        authenticated: true,
+        tab: 'at',
+        items: [makeMessageItem({ index: 0, bodyAction: 'unsupported' })],
+      }),
+      { phase: 'refresh', message: '失败', retryable: true },
+    );
+    store.openBody(0);
+    expect(store.unsupportedNotice()).toBeTrue();
+    store.reset();
+    expect(store.authenticated()).toBeFalse();
+    expect(store.activeTab()).toBe('reply');
+    expect(store.unsupportedNotice()).toBeFalse();
+    expect(store.items()).toEqual([]);
+    expect(store.loadFailure()).toBeNull();
+    expect(intents).toEqual([]);
+  });
+
+  test('dispatches login, tab replace, local unsupportedNotice, body/actor/cover, and loadMore intents with guards', () => {
     const intents: UiIntent[] = [];
     const store = createMessagesStore(
       (intent) => intents.push(intent),
       makeProjection({
         tab: 'reply',
-        unsupportedNotice: true,
         hasMore: true,
         items: [
-          makeMessageItem({ index: 0 }),
+          makeMessageItem({ index: 0, bodyAction: 'open' }),
           makeMessageItem({
             index: 1,
             canOpenActor: false,
-            canOpenBody: false,
+            bodyAction: 'none',
             canOpenCover: false,
           }),
-          makeSystemItem({ index: 2 }),
+          makeSystemItem({ index: 2, bodyAction: 'open' }),
+          makeMessageItem({ index: 3, bodyAction: 'unsupported' }),
         ],
       }),
     );
 
     store.openLogin();
-    // Clicking active tab is a no-op; non-active tab emits replace
-    store.selectTab('reply');
-    store.selectTab('at');
+    // Clicking unsupported body sets local unsupportedNotice(true) with zero Rust intent round-trip
+    expect(store.unsupportedNotice()).toBeFalse();
+    store.openBody(3);
+    expect(store.unsupportedNotice()).toBeTrue();
+    // Dismiss clears locally without emitting any Rust intent
     store.dismissNotice();
+    expect(store.unsupportedNotice()).toBeFalse();
+
+    // Set notice again, then verify switching tabs clears unsupportedNotice
+    store.openBody(3);
+    expect(store.unsupportedNotice()).toBeTrue();
+    // Clicking active tab is a no-op; non-active tab clears notice & emits replace
+    store.selectTab('reply');
+    expect(store.unsupportedNotice()).toBeTrue();
+    store.selectTab('at');
+    expect(store.unsupportedNotice()).toBeFalse();
 
     // Item 0: all navigable
     store.openBody(0);
@@ -588,7 +648,6 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     expect(intents).toEqual([
       { kind: 'go', route: 'login' },
       { kind: 'replace', route: 'messages', params: { tab: 'at' } },
-      { kind: 'messageAction', op: 'dismissNotice' },
       { kind: 'messageAction', op: 'body', index: 0 },
       { kind: 'messageAction', op: 'actor', index: 0 },
       { kind: 'messageAction', op: 'cover', index: 0 },
@@ -596,11 +655,10 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
       { kind: 'run', command: 'ui.append' },
     ]);
 
-    // Dismissing notice when unsupportedNotice is false is a no-op; loadMore blocked when appending or !hasMore
+    // loadMore blocked when appending or !hasMore
     intents.length = 0;
     store.sync(
       makeProjection({
-        unsupportedNotice: false,
         hasMore: true,
         appending: true,
         items: [makeMessageItem({ index: 0 })],
@@ -612,7 +670,6 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
 
     store.sync(
       makeProjection({
-        unsupportedNotice: false,
         hasMore: false,
         appending: false,
         items: [makeMessageItem({ index: 0 })],
@@ -632,12 +689,13 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     // 1. Optimistic like flip: 赞 -> 已赞
     store.triggerControl(0, 0);
     expect(intents).toEqual([
-      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 0, itemId: 'msg-0' },
+      { kind: 'messageAction', op: 'control', controlIndex: 0, itemId: 'msg-0' },
     ]);
     expect(store.items()[0]!.controls[0]).toMatchObject({
       kind: 'like',
       active: true,
       label: '已赞',
+      icon: 'heart',
     });
 
     // 2. Host rollback (authoritative snapshot still active: false) overwrites optimistic state
@@ -673,7 +731,6 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     expect(intents[intents.length - 1]).toEqual({
       kind: 'messageAction',
       op: 'control',
-      index: 0,
       controlIndex: 1,
       itemId: 'msg-0',
     });
@@ -693,7 +750,7 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     expect(store.items()[0]!.controls[0]!.active).toBeFalse();
   });
 
-  test('triggerControl attaches stable itemId and resolves explicit itemId after list shift', () => {
+  test('triggerControl enforces non-empty stable itemId and resolves explicit itemId after list shift', () => {
     const intents: UiIntent[] = [];
     const store = createMessagesStore(
       (intent) => intents.push(intent),
@@ -701,20 +758,22 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
         items: [
           makeMessageItem({ index: 0, id: '2002', controls: makeControls(false) }),
           makeMessageItem({ index: 1, id: '1001', controls: makeControls(false) }),
+          makeMessageItem({ index: 2, id: '   ', controls: makeControls(false) }),
         ],
       }),
     );
 
     store.triggerControl(0, 0, '1001');
     expect(intents).toEqual([
-      { kind: 'messageAction', op: 'control', index: 1, controlIndex: 0, itemId: '1001' },
+      { kind: 'messageAction', op: 'control', controlIndex: 0, itemId: '1001' },
     ]);
     expect(store.items()[0]!.controls[0]!.active).toBeFalse();
     expect(store.items()[1]!.controls[0]!.active).toBeTrue();
 
-    // Missing explicit itemId emits nothing and mutates nothing.
+    // Missing explicit itemId or blank itemId emits nothing and mutates nothing.
     intents.length = 0;
     store.triggerControl(0, 0, '9999');
+    store.triggerControl(2, 0);
     expect(intents).toEqual([]);
     expect(store.items()[0]!.controls[0]!.active).toBeFalse();
   });
@@ -950,7 +1009,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     });
   });
 
-  test('renders unsupported notice banner and dismisses it on close click', () => {
+  test('renders unsupported notice banner locally on unsupported body click and dismisses it without Rust round-trips', () => {
     const harness = setupHarness(760, 800);
     activeHarness = harness;
 
@@ -967,8 +1026,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeProjection({
         authenticated: true,
         tab: 'reply',
-        unsupportedNotice: true,
-        items: [makeMessageItem({ index: 0 })],
+        items: [makeMessageItem({ index: 0, title: '不支持消息', bodyAction: 'unsupported' })],
       }),
     );
 
@@ -988,6 +1046,15 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     );
     flushAll();
 
+    // Initially hidden until user clicks an unsupported item body
+    expect(harness.findA11yNodes((s) => s.label === MESSAGES_NOTICE_TEXT)).toHaveLength(0);
+    const bodyBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '不支持消息',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(bodyBtn)).toBeTrue();
+    flushAll();
+    expect(intents).toEqual([]);
+
     // Notice copy and close button (>= 44x44 hit target) present
     expect(harness.findA11yNodes((s) => s.label === MESSAGES_NOTICE_TEXT)).toHaveLength(1);
     const closeBtns = harness.findA11yNodes(
@@ -998,20 +1065,10 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(dimLength(closeStyle?.minSize?.width)).toBeGreaterThanOrEqual(44);
     expect(dimLength(closeStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
 
-    // Click close -> dismissNotice intent
+    // Click close -> clears notice locally with ZERO Rust intents
     expect(harness.interactions.dispatchClick(closeBtns[0]!)).toBeTrue();
-    expect(intents).toEqual([{ kind: 'messageAction', op: 'dismissNotice' }]);
-
-    // Host clears notice -> banner disappears
-    store.sync(
-      makeProjection({
-        authenticated: true,
-        tab: 'reply',
-        unsupportedNotice: false,
-        items: [makeMessageItem({ index: 0 })],
-      }),
-    );
     flushAll();
+    expect(intents).toEqual([]);
     expect(harness.findA11yNodes((s) => s.label === MESSAGES_NOTICE_TEXT)).toHaveLength(0);
     expect(
       harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '关闭提示'),
@@ -1216,8 +1273,9 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(mountedActorButtons().length).toBeLessThan(20);
 
     // Verify variable height estimator differentiates items with/without quote
-    const hWithQuote = estimateMessageRowHeight(items[0]!, 0, 358, 390, false);
-    const hWithoutQuote = estimateMessageRowHeight(items[1]!, 1, 358, 390, false);
+    const viewItems = store.items();
+    const hWithQuote = estimateMessageRowHeight(viewItems[0]!, 0, 358, 390, false);
+    const hWithoutQuote = estimateMessageRowHeight(viewItems[1]!, 1, 358, 390, false);
     expect(hWithQuote).toBeGreaterThan(hWithoutQuote);
 
     // Scroll into the middle via native scroll offset observer -> window slides & topSpacer grows
@@ -1290,7 +1348,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         avatarFallback: '春',
         avatarAsset: 'm:avatar-0',
         thumbAsset: 'm:thumb-0',
-        timeText: '5 分钟前',
+        timeMs: Date.now() - 300_000,
         content: '太赞了！',
         quote: '这是一条被引用的原评论',
         controls: makeControls(false),
@@ -1299,7 +1357,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         index: 1,
         id: 's-1',
         title: '系统安全提醒',
-        timeText: '昨天',
+        timeMs: Date.now() - 86_400_000,
         content: '您在新设备上登录了账号。',
       }),
     ];
@@ -1365,7 +1423,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(intents).toEqual([
       { kind: 'messageAction', op: 'actor', index: 0 },
       { kind: 'messageAction', op: 'cover', index: 0 },
-      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 1, itemId: 'm-0' },
+      { kind: 'messageAction', op: 'control', controlIndex: 1, itemId: 'm-0' },
       { kind: 'messageAction', op: 'body', index: 0 },
       { kind: 'messageAction', op: 'body', index: 1 },
     ]);
@@ -1375,7 +1433,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const likeBtn = clickButton('赞');
     flushAll();
     expect(intents).toEqual([
-      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 0, itemId: 'm-0' },
+      { kind: 'messageAction', op: 'control', controlIndex: 0, itemId: 'm-0' },
     ]);
     expect(harness.a11yNodes.get(likeBtn)?.label).toBe('已赞');
 
@@ -1515,6 +1573,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { messages: createMessagesStore(emitUiIntent) },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -1530,13 +1589,12 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     harness.interactions.dispatchClick(loginBtn);
     expect(intents).toEqual([{ kind: 'go', route: 'login' }]);
 
-    // Sync authenticated messagesData with items + notice
+    // Sync authenticated messagesData with items
     const loadedAddr = makeAddress(
       makeProjection({
         authenticated: true,
         tab: 'reply',
         counts: { reply: 0, at: 2, like: 1, system: 0 },
-        unsupportedNotice: true,
         items: [makeMessageItem({ index: 0, title: '测试UP' }), makeSystemItem({ index: 1 })],
       }),
     );
@@ -1642,6 +1700,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { messages: createMessagesStore(emitUiIntent) },
         });
         mountedSync = mounted.sync;
         return mounted.node;

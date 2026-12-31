@@ -263,7 +263,7 @@ impl MiaoBiliHostApp {
                 "params": app.screen.route.params,
                 "settled": app.settled(),
                 "loading": app.loading,
-                "modal": app.modal.is_some(),
+                "modal": app.has_active_modal(),
                 "fullscreen": app.fullscreen(),
                 "pip": app.pip(),
                 "playing": app.media.playing(),
@@ -649,6 +649,7 @@ pub struct App {
     retry: Option<Action>,
     toast: Option<(String, Instant)>,
     modal: Option<Modal>,
+    pending_ts_overlay_dismiss: bool,
     build_info: crate::updater::BuildInfo,
     fixture: bool,
     updater: update::UpdateController,
@@ -700,6 +701,7 @@ pub struct App {
     editor: Editor,
     pending_ts_text_host_sync: Option<u32>,
     pending_ts_text_blur: Option<u32>,
+    search_suggest_query: String,
     suggestions: Value,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
@@ -865,6 +867,7 @@ impl App {
             retry: None,
             toast: None,
             modal: None,
+            pending_ts_overlay_dismiss: false,
             build_info: options.build_info,
             fixture: options.fixture,
             updater: update::UpdateController::default(),
@@ -910,6 +913,7 @@ impl App {
             editor: Editor::default(),
             pending_ts_text_host_sync: None,
             pending_ts_text_blur: None,
+            search_suggest_query: String::new(),
             suggestions: Value::Null,
             suggest_at: None,
             safe: [0.; 4],
@@ -1108,7 +1112,14 @@ impl App {
         }
     }
 
+    pub(crate) fn has_active_modal(&self) -> bool {
+        self.modal.is_some() || self.scene.script.ts_overlay_open()
+    }
+
     fn sync_host_outputs(&mut self, engine: &mut UiEngine) {
+        if self.pending_ts_overlay_dismiss {
+            self.dismiss_ts_overlay(engine, true);
+        }
         self.flush_playback_commands();
         let mut shortcuts = std::mem::take(&mut self.shortcuts);
         shortcuts.sync(self, engine);
@@ -1136,7 +1147,7 @@ impl App {
         #[cfg(target_os = "android")]
         {
             if self.keyboard.update(metrics.view_insets.bottom, h, rotated) {
-                if self.screen.route.name == "search" || self.modal.is_some() {
+                if self.screen.route.name == "search" || self.has_active_modal() {
                     self.invalidate();
                 } else {
                     self.dirty = true;
@@ -1156,7 +1167,7 @@ impl App {
             }
             if (ime_height - prev_ime).abs() > 1e-3 {
                 self.discussion.waiting_ime = None;
-                if self.screen.route.name == "search" || self.modal.is_some() {
+                if self.screen.route.name == "search" || self.has_active_modal() {
                     self.invalidate();
                 } else {
                     self.dirty = true;
@@ -1612,7 +1623,7 @@ impl App {
     pub fn can_back(&self) -> bool {
         self.fullscreen()
             || self.pip
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.discussion.thread.is_some()
             || self.wants_text()
             || !self.retained_pages.is_empty()
@@ -1657,7 +1668,7 @@ impl App {
         let hide = self.can_auto_hide_controls().then(|| {
             self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 })
         });
-        let refresh = (!self.fetching && self.mutation.is_none() && self.modal.is_none())
+        let refresh = (!self.fetching && self.mutation.is_none() && !self.has_active_modal())
             .then_some(self.refresh)
             .flatten();
         let unread = (self.auth["status"] == "authenticated").then_some(self.read_at);
@@ -1772,7 +1783,7 @@ impl App {
         if self.refresh.is_some_and(|at| now >= at)
             && !self.fetching
             && self.mutation.is_none()
-            && self.modal.is_none()
+            && !self.has_active_modal()
         {
             self.load(true)
         }
@@ -1968,7 +1979,7 @@ impl App {
             || self.fetching
             || self.appending
             || self.error.is_some()
-            || self.modal.is_some()
+            || self.has_active_modal()
         {
             return;
         }

@@ -1,4 +1,5 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import type { IconName } from '../../components/icons/lucide';
 import {
   normalizeLoadFailure,
   sameLoadFailure,
@@ -6,6 +7,7 @@ import {
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
 import type {
+  MessageBodyAction,
   MessageChannelId,
   MessageControlProjection,
   MessageItemProjection,
@@ -13,15 +15,23 @@ import type {
   MessageUnreadCounts,
 } from '../../contracts/m2';
 import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
+import { sameArrayBy, sanitizeCount } from '../../utils/collections';
+import { formatRelativeTime } from '../../utils/format';
 import { channel, channels } from '../inbox';
 
 export type {
+  MessageBodyAction,
   MessageChannelId,
   MessageControlProjection,
   MessageItemProjection,
   MessagesProjection,
   MessageUnreadCounts,
 };
+
+export interface MessagesStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly unread?: (() => MessageUnreadCounts | null) | undefined;
+}
 
 export type MessagesStoreInput = MessagesProjection & {
   readonly loadFailure?: LoadFailure | null | undefined;
@@ -33,6 +43,17 @@ export interface MessageTabItem {
   readonly id: MessageChannelId;
   readonly label: string;
   readonly dot: boolean;
+}
+
+export interface MessageControlView extends MessageControlProjection {
+  readonly label: string;
+  readonly icon: IconName;
+}
+
+export interface MessageItemView extends Omit<MessageItemProjection, 'controls'> {
+  readonly timeText: string;
+  readonly canOpenBody: boolean;
+  readonly controls: readonly MessageControlView[];
 }
 
 export interface MessagesStore {
@@ -51,8 +72,9 @@ export interface MessagesStore {
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly mode: Accessor<MessagesListMode>;
   readonly footerText: Accessor<string>;
-  readonly items: Accessor<readonly MessageItemProjection[]>;
+  readonly items: Accessor<readonly MessageItemView[]>;
   sync(input: MessagesStoreInput, loadFailure?: LoadFailure | null): void;
+  reset(): void;
   retry(phase?: LoadFailurePhase): void;
   openLogin(): void;
   selectTab(tab: MessageChannelId): void;
@@ -71,18 +93,12 @@ export const EMPTY_UNREAD_COUNTS: MessageUnreadCounts = Object.freeze({
   system: 0,
 });
 
-const EMPTY_ITEMS: readonly MessageItemProjection[] = Object.freeze([]);
+const EMPTY_RAW_ITEMS: readonly MessageItemProjection[] = Object.freeze([]);
+const EMPTY_VIEW_ITEMS: readonly MessageItemView[] = Object.freeze([]);
 const EMPTY_OPTIMISTIC_LIKES: ReadonlyMap<string, boolean> = new Map();
 
-function sanitizeCount(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return 0;
-  }
-  return Math.floor(value);
-}
-
-function normalizeCounts(raw: MessageUnreadCounts | undefined): MessageUnreadCounts {
-  if (raw === undefined) return EMPTY_UNREAD_COUNTS;
+function normalizeCounts(raw: MessageUnreadCounts | null | undefined): MessageUnreadCounts {
+  if (raw === null || raw === undefined) return EMPTY_UNREAD_COUNTS;
   const reply = sanitizeCount(raw.reply);
   const at = sanitizeCount(raw.at);
   const like = sanitizeCount(raw.like);
@@ -97,17 +113,11 @@ function sameCounts(a: MessageUnreadCounts, b: MessageUnreadCounts): boolean {
   return a.reply === b.reply && a.at === b.at && a.like === b.like && a.system === b.system;
 }
 
-function sameControl(a: MessageControlProjection, b: MessageControlProjection): boolean {
-  return (
-    a.controlIndex === b.controlIndex &&
-    a.kind === b.kind &&
-    a.label === b.label &&
-    a.icon === b.icon &&
-    a.active === b.active
-  );
+function sameControlProjection(a: MessageControlProjection, b: MessageControlProjection): boolean {
+  return a.controlIndex === b.controlIndex && a.kind === b.kind && a.active === b.active;
 }
 
-function sameItem(a: MessageItemProjection, b: MessageItemProjection): boolean {
+function sameItemProjection(a: MessageItemProjection, b: MessageItemProjection): boolean {
   if (
     a.index !== b.index ||
     a.id !== b.id ||
@@ -117,40 +127,16 @@ function sameItem(a: MessageItemProjection, b: MessageItemProjection): boolean {
     a.avatarAsset !== b.avatarAsset ||
     a.avatarFallback !== b.avatarFallback ||
     a.thumbAsset !== b.thumbAsset ||
-    a.timeText !== b.timeText ||
+    a.timeMs !== b.timeMs ||
     a.content !== b.content ||
     a.quote !== b.quote ||
     a.canOpenActor !== b.canOpenActor ||
-    a.canOpenBody !== b.canOpenBody ||
-    a.canOpenCover !== b.canOpenCover ||
-    a.controls.length !== b.controls.length
+    a.bodyAction !== b.bodyAction ||
+    a.canOpenCover !== b.canOpenCover
   ) {
     return false;
   }
-  for (let i = 0; i < a.controls.length; i++) {
-    const left = a.controls[i];
-    const right = b.controls[i];
-    if (left === undefined || right === undefined || !sameControl(left, right)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sameItemList(
-  a: readonly MessageItemProjection[],
-  b: readonly MessageItemProjection[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !sameItem(left, right)) {
-      return false;
-    }
-  }
-  return true;
+  return sameArrayBy(a.controls, b.controls, sameControlProjection);
 }
 
 function optimisticLikeKey(
@@ -161,55 +147,71 @@ function optimisticLikeKey(
   return `${key}:${controlIndex}`;
 }
 
-function resolveOptimisticLikeLabel(currentLabel: string, nextActive: boolean): string {
-  if (nextActive) {
-    return currentLabel === '' || currentLabel === '赞' ? '已赞' : currentLabel;
+function deriveControlView(
+  item: MessageItemProjection,
+  ctrl: MessageControlProjection,
+  overrides: ReadonlyMap<string, boolean>,
+): MessageControlView {
+  if (ctrl.kind === 'like') {
+    const override = overrides.get(optimisticLikeKey(item, ctrl.controlIndex));
+    const active = override !== undefined ? override : ctrl.active;
+    return {
+      controlIndex: ctrl.controlIndex,
+      kind: 'like',
+      active,
+      label: active ? '已赞' : '赞',
+      icon: 'heart',
+    };
   }
-  return currentLabel === '' || currentLabel === '已赞' ? '赞' : currentLabel;
+  return {
+    controlIndex: ctrl.controlIndex,
+    kind: 'reply',
+    active: ctrl.active,
+    label: '回复',
+    icon: 'message-circle',
+  };
 }
 
-function applyOptimisticLikes(
+function deriveItemViews(
   raw: readonly MessageItemProjection[],
   overrides: ReadonlyMap<string, boolean>,
-): readonly MessageItemProjection[] {
-  if (overrides.size === 0 || raw.length === 0) {
-    return raw;
+): readonly MessageItemView[] {
+  if (raw.length === 0) {
+    return EMPTY_VIEW_ITEMS;
   }
-
-  let changed = false;
-  const nextItems = raw.map((item) => {
-    if (item.controls.length === 0) return item;
-    let itemChanged = false;
-    const nextControls = item.controls.map((ctrl) => {
-      if (ctrl.kind !== 'like') return ctrl;
-      const override = overrides.get(optimisticLikeKey(item, ctrl.controlIndex));
-      if (override === undefined || override === ctrl.active) return ctrl;
-      itemChanged = true;
-      return {
-        ...ctrl,
-        active: override,
-        label: resolveOptimisticLikeLabel(ctrl.label, override),
-      };
-    });
-    if (!itemChanged) return item;
-    changed = true;
-    return {
-      ...item,
-      controls: nextControls,
-    };
-  });
-
-  return changed ? nextItems : raw;
+  return raw.map((item) => ({
+    index: item.index,
+    id: item.id,
+    system: item.system,
+    title: item.title,
+    summary: item.summary,
+    avatarAsset: item.avatarAsset,
+    avatarFallback: item.avatarFallback,
+    thumbAsset: item.thumbAsset,
+    timeMs: item.timeMs,
+    timeText: formatRelativeTime(item.timeMs),
+    content: item.content,
+    quote: item.quote,
+    canOpenActor: item.canOpenActor,
+    bodyAction: item.bodyAction,
+    canOpenBody: item.bodyAction !== 'none',
+    canOpenCover: item.canOpenCover,
+    controls: item.controls.map((ctrl) => deriveControlView(item, ctrl, overrides)),
+  }));
 }
 
 export function createMessagesStore(
-  emitIntent: UiIntentEmitter = emitUiIntent,
+  deps?: MessagesStoreDeps | UiIntentEmitter,
   initial?: MessagesStoreInput,
   initialLoadFailure?: LoadFailure | null,
 ): MessagesStore {
+  const emitIntent: UiIntentEmitter =
+    typeof deps === 'function' ? deps : (deps?.emitIntent ?? emitUiIntent);
+  const unreadAccessor = typeof deps === 'function' ? undefined : deps?.unread;
+
   const authenticated = signal(false);
   const activeTab = signal<MessageChannelId>('reply');
-  const counts = signal<MessageUnreadCounts>(EMPTY_UNREAD_COUNTS);
+  const syncedCounts = signal<MessageUnreadCounts>(EMPTY_UNREAD_COUNTS);
   const unsupportedNotice = signal(false);
   const loading = signal(false);
   const pending = signal(false);
@@ -217,9 +219,18 @@ export function createMessagesStore(
   const hasMore = signal(false);
   const coarse = signal(false);
   const loadFailure = signal<LoadFailure | null>(null);
-  const rawItems = signal<readonly MessageItemProjection[]>(EMPTY_ITEMS);
+  const rawItems = signal<readonly MessageItemProjection[]>(EMPTY_RAW_ITEMS);
   const optimisticLikes = signal<ReadonlyMap<string, boolean>>(EMPTY_OPTIMISTIC_LIKES);
   let appendInFlight = false;
+
+  const counts = computed<MessageUnreadCounts>((prev) => {
+    const live = unreadAccessor?.();
+    const next = live !== null && live !== undefined ? normalizeCounts(live) : syncedCounts();
+    if (prev !== undefined && sameCounts(prev, next)) {
+      return prev;
+    }
+    return next;
+  });
 
   const isSystemTab = computed<boolean>(() => activeTab() === 'system');
   const emptyText = computed<string>(() => channel(activeTab()).empty);
@@ -234,8 +245,8 @@ export function createMessagesStore(
     }));
   });
 
-  const items = computed<readonly MessageItemProjection[]>(() =>
-    applyOptimisticLikes(rawItems(), optimisticLikes()),
+  const items = computed<readonly MessageItemView[]>(() =>
+    deriveItemViews(rawItems(), optimisticLikes()),
   );
 
   const mode = computed<MessagesListMode>(() => {
@@ -255,7 +266,6 @@ export function createMessagesStore(
     const nextAuth = Boolean(input.authenticated);
     const nextTab = channel(input.tab).id;
     const nextCounts = normalizeCounts(input.counts);
-    const nextNotice = Boolean(input.unsupportedNotice);
     const nextLoading = Boolean(input.loading);
     const nextPending = Boolean(input.pending);
     const nextAppending = Boolean(input.appending);
@@ -265,6 +275,7 @@ export function createMessagesStore(
       explicitFailure !== undefined ? explicitFailure : input.loadFailure,
     );
     const nextItems = input.items;
+    const tabChanged = untrack(activeTab) !== nextTab;
 
     appendInFlight = false;
 
@@ -272,10 +283,12 @@ export function createMessagesStore(
       if (untrack(optimisticLikes).size > 0) {
         optimisticLikes(EMPTY_OPTIMISTIC_LIKES);
       }
+      if ((tabChanged || !nextAuth) && untrack(unsupportedNotice)) {
+        unsupportedNotice(false);
+      }
       if (untrack(authenticated) !== nextAuth) authenticated(nextAuth);
-      if (untrack(activeTab) !== nextTab) activeTab(nextTab);
-      if (!sameCounts(untrack(counts), nextCounts)) counts(nextCounts);
-      if (untrack(unsupportedNotice) !== nextNotice) unsupportedNotice(nextNotice);
+      if (tabChanged) activeTab(nextTab);
+      if (!sameCounts(untrack(syncedCounts), nextCounts)) syncedCounts(nextCounts);
       if (untrack(loading) !== nextLoading) loading(nextLoading);
       if (untrack(pending) !== nextPending) pending(nextPending);
       if (untrack(appending) !== nextAppending) appending(nextAppending);
@@ -284,9 +297,29 @@ export function createMessagesStore(
       if (!sameLoadFailure(untrack(loadFailure), nextLoadFailure)) {
         loadFailure(nextLoadFailure);
       }
-      if (!sameItemList(untrack(rawItems), nextItems)) {
-        rawItems(nextItems.length === 0 ? EMPTY_ITEMS : nextItems.slice());
+      if (!sameArrayBy(untrack(rawItems), nextItems, sameItemProjection)) {
+        rawItems(nextItems.length === 0 ? EMPTY_RAW_ITEMS : nextItems.slice());
       }
+    });
+  }
+
+  function reset(): void {
+    appendInFlight = false;
+    batch(() => {
+      if (untrack(authenticated)) authenticated(false);
+      if (untrack(activeTab) !== 'reply') activeTab('reply');
+      if (!sameCounts(untrack(syncedCounts), EMPTY_UNREAD_COUNTS)) {
+        syncedCounts(EMPTY_UNREAD_COUNTS);
+      }
+      if (untrack(unsupportedNotice)) unsupportedNotice(false);
+      if (untrack(loading)) loading(false);
+      if (untrack(pending)) pending(false);
+      if (untrack(appending)) appending(false);
+      if (untrack(hasMore)) hasMore(false);
+      if (untrack(coarse)) coarse(false);
+      if (untrack(loadFailure) !== null) loadFailure(null);
+      if (untrack(rawItems).length > 0) rawItems(EMPTY_RAW_ITEMS);
+      if (untrack(optimisticLikes).size > 0) optimisticLikes(EMPTY_OPTIMISTIC_LIKES);
     });
   }
 
@@ -308,24 +341,32 @@ export function createMessagesStore(
     if (target === untrack(activeTab)) {
       return;
     }
+    if (untrack(unsupportedNotice)) {
+      unsupportedNotice(false);
+    }
     emitIntent({ kind: 'replace', route: 'messages', params: { tab: target } });
   }
 
   function dismissNotice(): void {
-    if (!untrack(unsupportedNotice)) {
-      return;
+    if (untrack(unsupportedNotice)) {
+      unsupportedNotice(false);
     }
-    emitIntent({ kind: 'messageAction', op: 'dismissNotice' });
   }
 
-  function findItem(index: number): MessageItemProjection | undefined {
+  function findItem(index: number): MessageItemView | undefined {
     const list = untrack(items);
     return list.find((entry) => entry.index === index);
   }
 
   function openBody(index: number): void {
     const item = findItem(index);
-    if (item === undefined || !item.canOpenBody) {
+    if (item === undefined || item.bodyAction === 'none') {
+      return;
+    }
+    if (item.bodyAction === 'unsupported') {
+      if (!untrack(unsupportedNotice)) {
+        unsupportedNotice(true);
+      }
       return;
     }
     emitIntent({ kind: 'messageAction', op: 'body', index: item.index });
@@ -351,9 +392,10 @@ export function createMessagesStore(
     if (untrack(pending)) {
       return;
     }
+    const explicitId = itemId?.trim() ?? '';
     const item =
-      itemId !== undefined && itemId.length > 0
-        ? untrack(items).find((entry) => entry.id === itemId)
+      explicitId.length > 0
+        ? untrack(items).find((entry) => entry.id === explicitId)
         : findItem(index);
     if (item === undefined) {
       return;
@@ -362,13 +404,15 @@ export function createMessagesStore(
     if (control === undefined) {
       return;
     }
-    const stableId = itemId !== undefined && itemId.length > 0 ? itemId : item.id;
+    const stableId = (explicitId.length > 0 ? explicitId : item.id).trim();
+    if (stableId.length === 0) {
+      return;
+    }
     emitIntent({
       kind: 'messageAction',
       op: 'control',
-      index: item.index,
+      itemId: stableId,
       controlIndex: control.controlIndex,
-      ...(stableId.length > 0 ? { itemId: stableId } : {}),
     });
     if (control.kind === 'like') {
       const nextOverrides = new Map(untrack(optimisticLikes));
@@ -421,6 +465,7 @@ export function createMessagesStore(
     footerText,
     items,
     sync,
+    reset,
     retry,
     openLogin,
     selectTab,

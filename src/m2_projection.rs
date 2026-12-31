@@ -7,19 +7,17 @@
 
 #![forbid(unsafe_code)]
 
-use chrono::{DateTime, Local};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::{
     bindings::{
         media_image::MediaImageStore,
         ui_intents::{DownloadActionOp, LoginActionOp, MessageActionOp, SettingsActionOp},
     },
-    model::{Action, Button, Page, Route},
+    model::{Action, Page, Route},
 };
 
 const GB: u64 = 1024 * 1024 * 1024;
-const LOGOUT_PROMPT: &str = "退出当前 B 站账号？本地收藏、历史与设置将保留。";
 
 fn s(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
@@ -67,62 +65,14 @@ fn decimal_id(value: &Value) -> String {
     }
 }
 
-pub(crate) fn byte_label(bytes: u64) -> String {
-    if bytes < 1_000_000 {
-        format!("{} KB", (bytes + 500) / 1000)
-    } else if bytes < 1_000_000_000 {
-        format!("{:.1} MB", bytes as f64 / 1e6)
-    } else {
-        format!("{:.2} GB", bytes as f64 / 1e9)
-    }
-}
-
-pub(crate) fn binary_bytes(value: u64) -> String {
-    let mut scale = 1_u64;
-    let mut unit = 0;
-    while unit < 4 && value >= scale * 1024 {
-        scale *= 1024;
-        unit += 1;
-    }
-    let prec = [0, 0, 1, 2, 2][unit];
-    let factor = 10_u128.pow(prec);
-    let rounded = (value as u128 * factor + scale as u128 / 2) / scale as u128;
-    let whole = rounded / factor;
-    let suffix = ["B", "KB", "MB", "GB", "TB"][unit];
-    if prec == 0 {
-        format!("{whole} {suffix}")
-    } else {
-        format!(
-            "{whole}.{:0width$} {suffix}",
-            rounded % factor,
-            width = prec as usize
-        )
-    }
-}
-
-fn date(value: &Value) -> Option<DateTime<Local>> {
+fn normalize_timestamp_ms(value: &Value) -> u64 {
     let stamp = num(value);
     if stamp == 0 {
-        return None;
-    }
-    let ms = if stamp < 1_000_000_000_000 {
-        stamp * 1000
+        0
+    } else if stamp < 1_000_000_000_000 {
+        stamp.saturating_mul(1000)
     } else {
         stamp
-    };
-    DateTime::from_timestamp_millis(ms.try_into().ok()?).map(|d| d.with_timezone(&Local))
-}
-
-fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
-    let Some(time) = date(stamp) else {
-        return String::new();
-    };
-    match now.signed_duration_since(time).num_seconds() {
-        ..=59 => "刚刚".into(),
-        secs @ 60..=3599 => format!("{}分钟前", secs / 60),
-        secs @ 3600..=86399 => format!("{}小时前", secs / 3600),
-        secs @ 86400..=604799 => format!("{}天前", secs / 86400),
-        _ => time.format("%Y-%m-%d").to_string(),
     }
 }
 
@@ -130,62 +80,7 @@ fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
 // 1. Settings projection & action resolution
 // ---------------------------------------------------------------------------
 
-const SETTINGS_STR_KEYS: &[&str] = &[
-    "themeMode",
-    "glassMode",
-    "preferredVideoQuality",
-    "preferredVideoQualityWifi",
-    "preferredVideoQualityCellular",
-    "preferredAudioQuality",
-];
-
-const SETTINGS_BOOL_KEYS: &[&str] = &[
-    "followSystem",
-    "autoNext",
-    "subtitleEnabled",
-    "showHomeCategories",
-    "showSearchHistory",
-    "showSearchDiscovery",
-    "showComments",
-    "showCommentBadges",
-    "showRelated",
-    "showVideoChapters",
-    "enablePlayQueue",
-    "restoreQueueOnLaunch",
-    "showDanmaku",
-    "showSubtitles",
-    "autoPlayNext",
-    "enableMiniPlayer",
-    "enablePlayerGestures",
-    "autoRotateFullscreen",
-    "resumePlayback",
-    "showResumePrompt",
-    "syncCloudHistory",
-];
-
-fn sanitized_settings_values(settings: &Value, force_dark: bool) -> Value {
-    let mut map = Map::new();
-    for &key in SETTINGS_STR_KEYS {
-        if let Some(val) = settings[key].as_str() {
-            map.insert(key.to_owned(), Value::String(val.to_owned()));
-        }
-    }
-    for &key in SETTINGS_BOOL_KEYS {
-        if let Some(val) = settings[key].as_bool() {
-            map.insert(key.to_owned(), Value::Bool(val));
-        }
-    }
-    if let Some(qn) = settings["preferredLiveQuality"].as_u64() {
-        map.insert("preferredLiveQuality".into(), json!(qn));
-    } else if let Some(qn) = settings["preferredLiveQuality"].as_str() {
-        map.insert("preferredLiveQuality".into(), json!(qn));
-    }
-    if force_dark {
-        map.insert("themeMode".into(), Value::String("dark".into()));
-    }
-    Value::Object(map)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settings_projection(
     route: &Route,
     auth: &Value,
@@ -222,9 +117,7 @@ pub(crate) fn settings_projection(
     } else {
         String::new()
     };
-    let cache_label = page.extra["storage"]["mediaCacheBytes"]
-        .as_u64()
-        .map(byte_label);
+    let media_cache_bytes = page.extra["storage"]["mediaCacheBytes"].as_u64();
     let rules = &page.extra["blocklist"];
     let rules_count = rules
         .is_object()
@@ -244,17 +137,14 @@ pub(crate) fn settings_projection(
                 })
             })
             .collect();
-        let counts: Vec<String> = [
-            "folders",
-            "favoriteVideos",
-            "watchHistory",
-            "bookmarks",
-            "audioScenes",
-            "localLyrics",
-        ]
-        .iter()
-        .map(|k| data["counts"][*k].as_u64().unwrap_or_default().to_string())
-        .collect();
+        let counts: [u64; 6] = [
+            data["counts"]["folders"].as_u64().unwrap_or_default(),
+            data["counts"]["favoriteVideos"].as_u64().unwrap_or_default(),
+            data["counts"]["watchHistory"].as_u64().unwrap_or_default(),
+            data["counts"]["bookmarks"].as_u64().unwrap_or_default(),
+            data["counts"]["audioScenes"].as_u64().unwrap_or_default(),
+            data["counts"]["localLyrics"].as_u64().unwrap_or_default(),
+        ];
         let storage_bytes = data["storageBytes"].as_u64().unwrap_or_default();
         json!({
             "ready": ready,
@@ -272,7 +162,7 @@ pub(crate) fn settings_projection(
             "plugins": plugins,
             "pluginCount": list(&data["plugins"]).len(),
             "counts": counts,
-            "cacheLabel": byte_label(storage_bytes),
+            "storageBytes": storage_bytes,
         })
     } else {
         Value::Null
@@ -316,8 +206,8 @@ pub(crate) fn settings_projection(
         "avatarAsset": avatar_asset,
         "pending": pending,
         "coarse": coarse,
-        "values": sanitized_settings_values(settings, force_dark),
-        "cacheLabel": cache_label,
+        "forceDark": force_dark,
+        "mediaCacheBytes": media_cache_bytes,
         "rulesCount": rules_count,
         "diagnostics": diagnostics,
         "blocklist": blocklist,
@@ -330,179 +220,26 @@ fn login_generation_payload(page: &Page) -> Value {
         .map_or_else(|| json!({}), |n| json!({"loginGeneration": n.to_string()}))
 }
 
-fn diagnostics_copy_summary(page: &Page, installed_plugins: &[Value]) -> Option<String> {
-    let data = &page.extra["diagnostics"];
-    if !data.is_object() {
-        return None;
-    }
-    let storage_bytes = data["storageBytes"].as_u64().unwrap_or_default();
-    let counts = [
-        ("收藏夹", "folders"),
-        ("视频", "favoriteVideos"),
-        ("历史", "watchHistory"),
-        ("书签", "bookmarks"),
-        ("本地字幕", "localLyrics"),
-    ]
-    .iter()
-    .map(|(label, key)| format!("{label} {}", data["counts"][*key].as_u64().unwrap_or_default()))
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let line1 = format!(
-        "{} v{} · {} · {}",
-        s(&data["appName"]),
-        s(&data["appVersion"]),
-        s(&data["platform"]),
-        s(&data["arch"]),
-    );
-    let plugin_count = if data["plugins"].is_array() {
-        list(&data["plugins"]).len()
-    } else {
-        installed_plugins.len()
-    };
-    let line2 = format!("已安装插件 {plugin_count} 个");
-    let line3 = format!("{counts} · 缓存 {}", crate::library::bytes(storage_bytes));
-    Some(format!("{line1}\n{line2}\n{line3}"))
-}
-
-fn settings_select_menu(key: &'static str, settings: &Value) -> Action {
-    let current_str = settings[key].as_str().unwrap_or_default();
-    let buttons: Vec<Button> = match key {
-        "glassMode" => {
-            let active_val = if current_str.is_empty() {
-                "auto"
-            } else {
-                current_str
-            };
-            [
-                ("auto", "自动"),
-                ("liquid", "液态玻璃 · 质量"),
-                ("liquidPerformance", "液态玻璃 · 性能"),
-                ("blur", "高斯模糊"),
-                ("tint", "半透明底色"),
-            ]
-            .into_iter()
-            .map(|(val, label)| {
-                Button::new(label, Action::Run("settings.update", json!({ key: val })))
-                    .active(val == active_val)
-            })
-            .collect()
-        }
-        "preferredVideoQualityWifi" | "preferredVideoQualityCellular" => {
-            let fallback = if key == "preferredVideoQualityWifi" {
-                match settings["preferredVideoQuality"].as_str() {
-                    Some("highest" | "1080p60" | "1080p+" | "1080p" | "720p" | "480p") => {
-                        settings["preferredVideoQuality"].as_str().unwrap()
-                    }
-                    _ => "highest",
-                }
-            } else {
-                "720p"
-            };
-            let active_val = if current_str.is_empty() {
-                fallback
-            } else {
-                current_str
-            };
-            [
-                ("highest", "最高画质"),
-                ("1080p60", "1080P60"),
-                ("1080p+", "1080P 高码率"),
-                ("1080p", "1080P"),
-                ("720p", "720P"),
-                ("480p", "480P"),
-            ]
-            .into_iter()
-            .map(|(val, label)| {
-                Button::new(label, Action::Run("settings.update", json!({ key: val })))
-                    .active(val == active_val)
-            })
-            .collect()
-        }
-        "preferredAudioQuality" => {
-            let active_val = if current_str.is_empty() {
-                "auto"
-            } else {
-                current_str
-            };
-            [
-                ("auto", "自动最高"),
-                ("flac", "Hi-Res 无损"),
-                ("high", "高品质"),
-                ("standard", "标准"),
-            ]
-            .into_iter()
-            .map(|(val, label)| {
-                Button::new(label, Action::Run("settings.update", json!({ key: val })))
-                    .active(val == active_val)
-            })
-            .collect()
-        }
-        "preferredLiveQuality" => {
-            let active_qn = settings[key]
-                .as_u64()
-                .or_else(|| {
-                    settings[key]
-                        .as_str()
-                        .filter(|raw| *raw == raw.trim())
-                        .and_then(|raw| raw.parse::<u64>().ok())
-                })
-                .unwrap_or(0);
-            [
-                (0u64, "自动"),
-                (80, "流畅"),
-                (150, "高清"),
-                (250, "超清"),
-                (400, "蓝光"),
-                (10000, "原画"),
-                (20000, "4K"),
-            ]
-            .into_iter()
-            .map(|(qn, label)| {
-                Button::new(label, Action::Run("settings.update", json!({ key: qn })))
-                    .active(qn == active_qn)
-            })
-            .collect()
-        }
-        _ => return Action::None,
-    };
-    Action::Menu(buttons)
-}
-
-pub(crate) fn resolve_settings_action(
-    op: &SettingsActionOp,
-    page: &Page,
-    settings: &Value,
-    installed_plugins: &[Value],
-) -> Action {
+pub(crate) fn resolve_settings_action(op: &SettingsActionOp, page: &Page) -> Action {
     match op {
-        SettingsActionOp::Logout => Action::Confirm(
-            LOGOUT_PROMPT.into(),
-            Box::new(Action::Run("auth.logout", login_generation_payload(page))),
-        ),
-        SettingsActionOp::ClearCache => Action::Confirm(
-            "清理临时媒体缓存？已下载的离线文件将保留。".into(),
-            Box::new(Action::Run("cache.clear", json!({}))),
-        ),
+        SettingsActionOp::Logout => Action::Run("auth.logout", login_generation_payload(page)),
+        SettingsActionOp::ClearCache => Action::Run("cache.clear", json!({})),
         SettingsActionOp::ImportBackup => Action::Input {
-            label: "输入要合并的 .json 备份文件完整路径".into(),
+            label: String::new(),
             initial: String::new(),
             submit: Box::new(Action::Run("library.importJson", json!({"path": "$input"}))),
         },
         SettingsActionOp::ExportBackup => Action::Input {
-            label: "保存到新的 .json 文件，输入完整路径".into(),
+            label: String::new(),
             initial: String::new(),
             submit: Box::new(Action::Run("library.exportJson", json!({"path": "$input"}))),
         },
-        SettingsActionOp::CopyDiagnostics => diagnostics_copy_summary(page, installed_plugins)
-            .map_or(Action::None, |text| Action::Run("ui.copy", json!({"text": text}))),
-        SettingsActionOp::AddBlockUp { mid: Some(mid) } => {
+        SettingsActionOp::CopyDiagnostics { text } => {
+            Action::Run("ui.copy", json!({"text": text}))
+        }
+        SettingsActionOp::AddBlockUp { mid } => {
             Action::Run("blocklist.addUp", json!({"mid": mid}))
         }
-        SettingsActionOp::AddBlockUp { mid: None } => Action::Input {
-            label: "输入 UP 主的 UID".into(),
-            initial: String::new(),
-            submit: Box::new(Action::Run("blocklist.addUp", json!({"mid": "$input"}))),
-        },
         SettingsActionOp::AddBlockKeyword { pattern, is_regex } => Action::Run(
             "blocklist.addKeyword",
             json!({"pattern": pattern.trim(), "isRegex": is_regex}),
@@ -513,7 +250,6 @@ pub(crate) fn resolve_settings_action(
         SettingsActionOp::RemoveBlockUp { mid } => {
             Action::Run("blocklist.removeUp", json!({"mid": mid}))
         }
-        SettingsActionOp::OpenSelectMenu { key } => settings_select_menu(key, settings),
     }
 }
 
@@ -578,10 +314,7 @@ pub(crate) fn resolve_login_action(op: &LoginActionOp, page: &Page) -> Action {
     match op {
         LoginActionOp::StartQr => Action::Run("auth.startQrLogin", login_generation_payload(page)),
         LoginActionOp::PollQr => Action::Run("auth.pollQrLogin", login_generation_payload(page)),
-        LoginActionOp::Logout => Action::Confirm(
-            LOGOUT_PROMPT.into(),
-            Box::new(Action::Run("auth.logout", login_generation_payload(page))),
-        ),
+        LoginActionOp::Logout => Action::Run("auth.logout", login_generation_payload(page)),
     }
 }
 
@@ -601,6 +334,7 @@ fn message_row_business_id(item: &Value) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn messages_projection(
     route: &Route,
     auth: &Value,
@@ -625,7 +359,6 @@ pub(crate) fn messages_projection(
         "like": num(&inbox_counts["like"]),
         "system": num(&inbox_counts["system"]),
     });
-    let now = Local::now();
     let raw_items = list(&page.extra["items"]);
     let mut items = Vec::with_capacity(page.messages.len().min(raw_items.len()));
     for (index, (binding, item)) in page.messages.iter().zip(raw_items).enumerate() {
@@ -651,22 +384,23 @@ pub(crate) fn messages_projection(
         } else {
             media_images.register_asset(cover(&item["target"]))
         };
+        let body_action = match binding.body(item) {
+            Action::None => "none",
+            Action::Run("ui.control", ref v) if v["kind"] == "messageNotice" => "unsupported",
+            _ => "open",
+        };
         let controls: Vec<Value> = binding
             .controls(item)
             .enumerate()
-            .map(|(control_index, (label, icon, active, _action))| {
-                let is_like = matches!(icon, "like" | "liked" | "thumb-up");
-                let kind = if is_like { "like" } else { "reply" };
-                let icon_name = if is_like {
-                    "thumb-up"
+            .map(|(control_index, (_label, icon, active, _action))| {
+                let kind = if matches!(icon, "like" | "liked" | "thumb-up") {
+                    "like"
                 } else {
-                    "message-circle"
+                    "reply"
                 };
                 json!({
                     "controlIndex": control_index,
                     "kind": kind,
-                    "label": label,
-                    "icon": icon_name,
                     "active": active,
                 })
             })
@@ -681,11 +415,11 @@ pub(crate) fn messages_projection(
             "avatarAsset": avatar_asset,
             "avatarFallback": avatar_fallback,
             "thumbAsset": thumb_asset,
-            "timeText": relative_time(&item["time"], &now),
+            "timeMs": normalize_timestamp_ms(&item["time"]),
             "content": s(&item["content"]),
             "quote": if system { "" } else { s(&item["sourceExcerpt"]) },
             "canOpenActor": !system && binding.actor(item) != Action::None,
-            "canOpenBody": binding.body(item) != Action::None,
+            "bodyAction": body_action,
             "canOpenCover": !system && binding.cover(item) != Action::None,
             "controls": controls,
         }));
@@ -695,7 +429,6 @@ pub(crate) fn messages_projection(
         "authenticated": authenticated,
         "tab": tab,
         "counts": counts,
-        "unsupportedNotice": false,
         "loading": loading,
         "pending": pending,
         "appending": appending,
@@ -707,9 +440,6 @@ pub(crate) fn messages_projection(
 
 pub(crate) fn resolve_message_action(op: &MessageActionOp, page: &Page) -> Action {
     match op {
-        MessageActionOp::DismissNotice => {
-            Action::Run("ui.control", json!({"kind": "messageNotice", "value": ""}))
-        }
         MessageActionOp::Body { index } => {
             let Some(binding) = page.messages.get(*index) else {
                 return Action::None;
@@ -738,31 +468,30 @@ pub(crate) fn resolve_message_action(op: &MessageActionOp, page: &Page) -> Actio
             binding.cover(item)
         }
         MessageActionOp::Control {
-            index,
-            control_index,
             item_id,
+            control_index,
         } => {
+            let target_id = item_id.trim();
+            if target_id.is_empty() {
+                return Action::None;
+            }
             let items = list(&page.extra["items"]);
-            let resolved_index = if let Some(target_id) = item_id.as_deref().filter(|v| !v.is_empty())
+            let resolved_index = if let Some(pos) = items
+                .iter()
+                .position(|item| message_row_business_id(item).as_deref() == Some(target_id))
             {
-                if let Some(pos) = items
-                    .iter()
-                    .position(|item| message_row_business_id(item).as_deref() == Some(target_id))
-                {
-                    pos
-                } else if let Some((_, suffix)) = target_id.split_once(':')
-                    && let Ok(fallback_idx) = suffix.parse::<usize>()
-                    && fallback_idx == *index
-                    && items
-                        .get(*index)
-                        .is_some_and(|item| message_row_business_id(item).is_none())
-                {
-                    *index
-                } else {
-                    return Action::None;
-                }
+                pos
+            } else if let Some((prefix, suffix)) = target_id.split_once(':')
+                && matches!(prefix, "reply" | "at" | "like" | "system")
+                && let Ok(fallback_idx) = suffix.parse::<usize>()
+                && suffix == fallback_idx.to_string()
+                && items
+                    .get(fallback_idx)
+                    .is_some_and(|item| message_row_business_id(item).is_none())
+            {
+                fallback_idx
             } else {
-                *index
+                return Action::None;
             };
             let Some(binding) = page.messages.get(resolved_index) else {
                 return Action::None;
@@ -782,94 +511,6 @@ pub(crate) fn resolve_message_action(op: &MessageActionOp, page: &Page) -> Actio
 // 4. Downloads projection & action resolution
 // ---------------------------------------------------------------------------
 
-pub(crate) fn download_meta(item: &Value) -> (String, f32) {
-    let size = num(&item["totalBytes"]);
-    let used = num(&item["downloadedBytes"]);
-    let percent = if size > 0 {
-        (used as f64 / size as f64 * 100.).round().min(100.) as u64
-    } else {
-        0
-    };
-    let audio = item["mode"] == "audio";
-    let quality = if audio {
-        "仅音频".to_string()
-    } else if !s(&item["qualityLabel"]).is_empty() {
-        s(&item["qualityLabel"]).to_string()
-    } else {
-        match num(&item["quality"]) {
-            120.. => "4K".into(),
-            116.. => "1080P60".into(),
-            80.. => "1080P".into(),
-            64.. => "720P".into(),
-            32.. => "480P".into(),
-            0 => "视频".into(),
-            q => format!("{q}P"),
-        }
-    };
-    let text = match s(&item["status"]) {
-        "completed" => {
-            let size = binary_bytes(size.max(used));
-            if audio {
-                format!("离线音频 · {size}")
-            } else {
-                format!("离线可用 · {quality} · {size}")
-            }
-        }
-        "paused" => format!("已暂停 · {percent}% · {quality}"),
-        "queued" => format!("等待下载 · {quality}"),
-        "downloading" => {
-            let speed = num(&item["speedBytesPerSec"]);
-            let label = if speed > 0 {
-                format!("{}/s", binary_bytes(speed))
-            } else {
-                "准备中".to_owned()
-            };
-            format!("{percent}% · {label} · {quality}")
-        }
-        _ => {
-            let error = s(&item["error"]);
-            let raw = error.to_ascii_lowercase();
-            let compact = raw.split_whitespace().collect::<String>();
-            if compact.contains("code-101") || compact.contains("code-401") {
-                "请先登录 B 站账号".into()
-            } else if ["code-352", "code-412", "code-799", "http412", "http429"]
-                .iter()
-                .any(|key| compact.contains(key))
-            {
-                "请求过于频繁或触发安全校验，请稍后再试".into()
-            } else if error.contains("啥都木有") || compact.contains("code-404") {
-                "内容已不存在或已被删除".into()
-            } else if error
-                .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-                && ![
-                    "://",
-                    "bilibili returned api code",
-                    "error:",
-                    "network error",
-                    "bilibili transport failed",
-                    "failed to fetch",
-                    "load failed",
-                    "econnrefused",
-                    "etimedout",
-                    "aborterror",
-                    "hls_",
-                    "media_",
-                    "unexpected_error",
-                    "bootstrap_failed",
-                ]
-                .iter()
-                .any(|key| raw.contains(key))
-            {
-                error.to_string()
-            } else {
-                "下载中断".into()
-            }
-        }
-    };
-    (text, percent as f32 / 100.)
-}
-
 fn task_title(item: &Value) -> String {
     let title = s(&item["title"]);
     let part = s(&item["partTitle"]);
@@ -878,54 +519,58 @@ fn task_title(item: &Value) -> String {
     } else if title.is_empty() {
         part.into()
     } else {
-        format!("{title} · {part}")
+        format!("{title} \u{00b7} {part}")
     }
 }
 
-fn download_item_policy(item: &Value, tab: &str) -> (&'static str, &'static str, &'static str, bool) {
-    let status = match s(&item["status"]) {
-        "completed" => "completed",
-        "downloading" => "downloading",
-        "paused" => "paused",
-        "queued" => "queued",
-        _ => "failed",
-    };
-    let operation = match s(&item["_library"]["operation"]) {
-        "play" => "play",
-        "pause" => "pause",
-        "resume" => "resume",
-        "queued" => "queued",
-        "retry" => "retry",
-        _ => match status {
-            "completed" => "play",
-            "downloading" => "pause",
-            "queued" => "queued",
-            "paused" => "resume",
-            _ => "retry",
-        },
-    };
-    let remove = match s(&item["_library"]["remove"]) {
-        "delete" => "delete",
-        "cancel" => "cancel",
-        _ => if status == "completed" {
-            "delete"
-        } else {
-            "cancel"
-        },
-    };
-    let visible = match tab {
-        "completed" => status == "completed",
-        "active" => status != "completed",
-        _ => true,
-    };
-    (status, operation, remove, visible)
+pub(crate) fn classify_download_error(error: &str) -> (&'static str, Option<String>) {
+    let trimmed = error.trim();
+    let raw = trimmed.to_ascii_lowercase();
+    let compact = raw.split_whitespace().collect::<String>();
+    if compact.contains("code-101") || compact.contains("code-401") {
+        ("auth", None)
+    } else if ["code-352", "code-412", "code-799", "http412", "http429"]
+        .iter()
+        .any(|key| compact.contains(key))
+    {
+        ("rateLimit", None)
+    } else if trimmed.contains("\u{5565}\u{90fd}\u{6728}\u{6709}") || compact.contains("code-404") {
+        ("notFound", None)
+    } else if trimmed
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && ![
+            "://",
+            "bilibili returned api code",
+            "error:",
+            "network error",
+            "bilibili transport failed",
+            "failed to fetch",
+            "load failed",
+            "econnrefused",
+            "etimedout",
+            "aborterror",
+            "hls_",
+            "media_",
+            "unexpected_error",
+            "bootstrap_failed",
+            "sessdata",
+            "cookie",
+            "authorization",
+        ]
+        .iter()
+        .any(|key| raw.contains(key))
+    {
+        ("message", Some(trimmed.to_owned()))
+    } else {
+        ("interrupted", None)
+    }
 }
 
 pub(crate) fn downloads_projection(
     route: &Route,
     page: &Page,
     loading: bool,
-    queue_visible: bool,
     coarse: bool,
     media_images: &mut MediaImageStore,
 ) -> Value {
@@ -941,41 +586,46 @@ pub(crate) fn downloads_projection(
         .as_u64()
         .filter(|v| *v > 0)
         .unwrap_or(2 * GB);
-    let usage_ratio = (total_bytes as f64 / quota_bytes as f64).min(1.0);
-    let used_label = binary_bytes(total_bytes);
-    let quota_label = if quota_bytes.is_multiple_of(GB) {
-        format!("{} GB", quota_bytes / GB)
-    } else {
-        binary_bytes(quota_bytes)
-    };
-    let mut done_count = 0usize;
+
     let mut items = Vec::with_capacity(raw_items.len());
     for item in raw_items {
-        let (status, operation, remove_kind, visible) = download_item_policy(item, tab);
-        if status == "completed" {
-            done_count += 1;
-        }
-        let (meta_text, progress) = download_meta(item);
-        let display_title = if s(&item["title"]).is_empty() {
-            s(&item["partTitle"])
+        let status = match s(&item["status"]) {
+            "completed" => "completed",
+            "downloading" => "downloading",
+            "paused" => "paused",
+            "queued" => "queued",
+            _ => "failed",
+        };
+        let mode = if item["mode"] == "audio" {
+            "audio"
         } else {
-            s(&item["title"])
+            "video"
+        };
+        let (error_kind, safe_error_message) = if status == "failed" {
+            let (kind, msg) = classify_download_error(s(&item["error"]));
+            (Some(kind), msg)
+        } else {
+            (None, None)
         };
         let cover_asset = media_images.register_asset(cover(item));
         items.push(json!({
             "id": decimal_id(&item["id"]),
-            "title": display_title,
+            "videoId": video_id(item),
+            "partId": s(&item["partId"]),
+            "title": s(&item["title"]),
+            "partTitle": s(&item["partTitle"]),
             "coverAsset": cover_asset,
             "status": status,
-            "operation": operation,
-            "removeKind": remove_kind,
-            "metaText": meta_text,
-            "progress": progress,
-            "visible": visible,
+            "mode": mode,
+            "quality": num(&item["quality"]),
+            "qualityLabel": s(&item["qualityLabel"]),
+            "totalBytes": num(&item["totalBytes"]),
+            "downloadedBytes": num(&item["downloadedBytes"]),
+            "speedBytesPerSec": num(&item["speedBytesPerSec"]),
+            "errorKind": error_kind,
+            "safeErrorMessage": safe_error_message,
         }));
     }
-    let total_count = raw_items.len();
-    let active_count = total_count.saturating_sub(done_count);
 
     json!({
         "known": known,
@@ -983,14 +633,6 @@ pub(crate) fn downloads_projection(
         "tab": tab,
         "totalBytes": total_bytes,
         "quotaBytes": quota_bytes,
-        "usedLabel": used_label,
-        "quotaLabel": quota_label,
-        "usageRatio": usage_ratio,
-        "warning": usage_ratio >= 0.9,
-        "totalCount": total_count,
-        "doneCount": done_count,
-        "activeCount": active_count,
-        "queueVisible": queue_visible,
         "coarse": coarse,
         "items": items,
     })
@@ -1026,14 +668,8 @@ pub(crate) fn resolve_download_action(op: &DownloadActionOp, page: &Page) -> Act
         }
         DownloadActionOp::Pause { id } => Action::Run("downloads.pause", json!({"id": id})),
         DownloadActionOp::Resume { id } => Action::Run("downloads.resume", json!({"id": id})),
-        DownloadActionOp::Cancel { id } => Action::Confirm(
-            "取消任务并移除已下载的部分？".into(),
-            Box::new(Action::Run("downloads.cancel", json!({"id": id}))),
-        ),
-        DownloadActionOp::Remove { id } => Action::Confirm(
-            "删除此分集的离线文件？".into(),
-            Box::new(Action::Run("downloads.remove", json!({"id": id}))),
-        ),
+        DownloadActionOp::Cancel { id } => Action::Run("downloads.cancel", json!({"id": id})),
+        DownloadActionOp::Remove { id } => Action::Run("downloads.remove", json!({"id": id})),
         DownloadActionOp::RemoveBatch { ids } => {
             let entries: Vec<Value> = ids
                 .iter()
@@ -1050,16 +686,9 @@ pub(crate) fn resolve_download_action(op: &DownloadActionOp, page: &Page) -> Act
             if entries.is_empty() {
                 return Action::None;
             }
-            let prompt = format!("删除所选 {} 项离线任务及文件？", entries.len());
-            Action::Confirm(
-                prompt,
-                Box::new(Action::Run("downloads.remove", json!({"batch": entries}))),
-            )
+            Action::Run("downloads.remove", json!({"batch": entries}))
         }
-        DownloadActionOp::ClearAll => Action::Confirm(
-            "清空全部下载任务及离线文件？".into(),
-            Box::new(Action::Run("downloads.clearAll", json!({}))),
-        ),
+        DownloadActionOp::ClearAll => Action::Run("downloads.clearAll", json!({})),
         DownloadActionOp::SetQuota { quota_gb } => Action::Run(
             "downloads.setQuota",
             json!({"quotaBytes": quota_gb.saturating_mul(GB)}),
@@ -1096,27 +725,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_bytes_and_download_meta_match_expected_rounding_and_error_messages() {
-        assert_eq!(binary_bytes(0), "0 B");
-        assert_eq!(binary_bytes(1536), "2 KB");
-        assert_eq!(binary_bytes(GB + GB / 4), "1.25 GB");
-        let job = json!({
-            "status": "downloading",
-            "downloadedBytes": 1,
-            "totalBytes": 8,
-            "quality": 116,
-            "speedBytesPerSec": 1_048_576
-        });
+    fn classify_download_error_redacts_technical_and_sensitive_errors() {
         assert_eq!(
-            download_meta(&job),
-            ("13% · 1.0 MB/s · 1080P60".into(), 0.13)
+            classify_download_error("Bilibili returned API code -101"),
+            ("auth", None)
         );
-        let audio = json!({"status": "completed", "mode": "audio", "downloadedBytes": 1_048_576});
-        assert_eq!(download_meta(&audio).0, "离线音频 · 1.0 MB");
+        assert_eq!(classify_download_error("HTTP 429 Too Many Requests"), ("rateLimit", None));
         assert_eq!(
-            download_meta(&json!({"status": "failed", "error": "Bilibili returned API code -101"}))
-                .0,
-            "请先登录 B 站账号"
+            classify_download_error("code -404 missing"),
+            ("notFound", None)
+        );
+        assert_eq!(
+            classify_download_error("\u{5565}\u{90fd}\u{6728}\u{6709}"),
+            ("notFound", None)
+        );
+        let benign = "\u{5206}\u{533a}\u{6682}\u{4e0d}\u{53ef}\u{7528}";
+        assert_eq!(
+            classify_download_error(benign),
+            ("message", Some(benign.to_owned()))
+        );
+        let leaky = "\u{5931}\u{8d25} https://127.0.0.1:9999/secret?token=abc";
+        assert_eq!(classify_download_error(leaky), ("interrupted", None));
+        let cookie_leak = "\u{5931}\u{8d25} SESSDATA=secret";
+        assert_eq!(classify_download_error(cookie_leak), ("interrupted", None));
+        assert_eq!(classify_download_error("network error: econnrefused"), ("interrupted", None));
+    }
+
+    #[test]
+    fn downloads_projection_and_actions_emit_raw_fields_and_direct_runs() {
+        let mut media = MediaImageStore::new();
+        let mut page = Page::default();
+        page.extra = json!({
+            "totalBytes": 1_048_576,
+            "quotaBytes": 5 * GB,
+            "items": [
+                {
+                    "id": "dl-1",
+                    "videoId": "BV1TEST0001",
+                    "partId": "p1",
+                    "title": "Concert Live",
+                    "partTitle": "Part 1",
+                    "coverUrl": "http://127.0.0.1:18080/media/cover1",
+                    "status": "downloading",
+                    "mode": "video",
+                    "quality": 116,
+                    "qualityLabel": "1080P60",
+                    "totalBytes": 800,
+                    "downloadedBytes": 100,
+                    "speedBytesPerSec": 1024
+                },
+                {
+                    "id": "dl-2",
+                    "videoId": "BV1TEST0002",
+                    "partId": "p2",
+                    "title": "Failed Clip",
+                    "partTitle": "",
+                    "status": "failed",
+                    "mode": "audio",
+                    "error": "Bilibili returned API code -401"
+                }
+            ]
+        });
+
+        let proj = downloads_projection(
+            &Route::new("downloads", json!({ "tab": "active" })),
+            &page,
+            false,
+            true,
+            &mut media,
+        );
+        assert_eq!(proj["known"], true);
+        assert_eq!(proj["loading"], false);
+        assert_eq!(proj["tab"], "active");
+        assert_eq!(proj["totalBytes"], 1_048_576);
+        assert_eq!(proj["quotaBytes"], 5 * GB);
+        assert_eq!(proj["coarse"], true);
+        assert!(proj.get("queueVisible").is_none());
+        assert!(!proj.to_string().contains("127.0.0.1"));
+        assert_eq!(proj["items"][0]["id"], "dl-1");
+        assert_eq!(proj["items"][0]["mode"], "video");
+        assert!(proj["items"][0]["coverAsset"].as_str().unwrap().starts_with("m:"));
+        assert!(proj["items"][0]["errorKind"].is_null());
+        assert_eq!(proj["items"][1]["mode"], "audio");
+        assert_eq!(proj["items"][1]["errorKind"], "auth");
+        assert!(proj["items"][1]["safeErrorMessage"].is_null());
+
+        assert_eq!(
+            resolve_download_action(&DownloadActionOp::Cancel { id: "dl-1".into() }, &page),
+            Action::Run("downloads.cancel", json!({ "id": "dl-1" }))
+        );
+        assert_eq!(
+            resolve_download_action(&DownloadActionOp::Remove { id: "dl-2".into() }, &page),
+            Action::Run("downloads.remove", json!({ "id": "dl-2" }))
+        );
+        assert_eq!(
+            resolve_download_action(&DownloadActionOp::ClearAll, &page),
+            Action::Run("downloads.clearAll", json!({}))
         );
     }
 
@@ -1131,6 +835,10 @@ mod tests {
             ..Page::default()
         };
         assert!(login_qr(&page).is_some());
+        assert_eq!(
+            resolve_login_action(&LoginActionOp::Logout, &page),
+            Action::Run("auth.logout", json!({ "loginGeneration": "42" }))
+        );
         page.extra["auth"]["status"] = json!("expired");
         assert!(login_qr(&page).is_none());
         page.extra["auth"]["status"] = json!("waiting");
@@ -1145,7 +853,7 @@ mod tests {
             "status": "authenticated",
             "user": {
                 "id": 42,
-                "name": "喵春",
+                "name": "Tester",
                 "avatarResourceId": "http://127.0.0.1:9999/media/secret-avatar",
                 "cookie": "SESSDATA=secret"
             }
@@ -1156,15 +864,34 @@ mod tests {
             "showDanmaku": true,
             "secretPath": "/home/user/.config/token"
         });
-        let page = Page::default();
+        let mut page = Page::default();
+        page.account.generation = Some(7);
+        page.extra = json!({
+            "storage": { "mediaCacheBytes": 2048 },
+            "diagnostics": {
+                "appName": "MiaoBili",
+                "appVersion": "0.4.1",
+                "platform": "linux",
+                "arch": "x86_64",
+                "storageBytes": 4096,
+                "counts": {
+                    "folders": 2,
+                    "favoriteVideos": 5,
+                    "watchHistory": 10,
+                    "bookmarks": 1,
+                    "audioScenes": 0,
+                    "localLyrics": 3
+                }
+            }
+        });
         let projected = settings_projection(
-            &Route::root("settings"),
+            &Route::new("settings", json!({ "section": "diagnostics" })),
             &auth,
             &settings,
             &page,
             false,
             false,
-            false,
+            true,
             &[],
             &mut media,
         );
@@ -1172,7 +899,40 @@ mod tests {
         assert!(!serialized.contains("127.0.0.1"));
         assert!(!serialized.contains("SESSDATA"));
         assert!(!serialized.contains("secretPath"));
+        assert!(projected.get("values").is_none());
+        assert!(projected.get("cacheLabel").is_none());
+        assert_eq!(projected["forceDark"], true);
+        assert_eq!(projected["mediaCacheBytes"], 2048);
+        assert_eq!(projected["diagnostics"]["counts"], json!([2, 5, 10, 1, 0, 3]));
+        assert_eq!(projected["diagnostics"]["storageBytes"], 4096);
+        assert!(projected["diagnostics"].get("cacheLabel").is_none());
         assert!(projected["avatarAsset"].as_str().unwrap().starts_with("m:"));
+
+        assert_eq!(
+            resolve_settings_action(&SettingsActionOp::Logout, &page),
+            Action::Run("auth.logout", json!({ "loginGeneration": "7" }))
+        );
+        assert_eq!(
+            resolve_settings_action(&SettingsActionOp::ClearCache, &page),
+            Action::Run("cache.clear", json!({}))
+        );
+        assert_eq!(
+            resolve_settings_action(
+                &SettingsActionOp::CopyDiagnostics {
+                    text: "MiaoBili v0.4.1".into(),
+                },
+                &page,
+            ),
+            Action::Run("ui.copy", json!({ "text": "MiaoBili v0.4.1" }))
+        );
+        assert_eq!(
+            resolve_settings_action(&SettingsActionOp::ImportBackup, &page),
+            Action::Input {
+                label: String::new(),
+                initial: String::new(),
+                submit: Box::new(Action::Run("library.importJson", json!({"path": "$input"}))),
+            }
+        );
     }
 
     #[test]
@@ -1180,15 +940,15 @@ mod tests {
         let binding: crate::library::MessageBinding = serde_json::from_value(json!({
             "system": false,
             "titleFallback": "",
-            "summary": "回复了你的评论",
+            "summary": "replied",
             "actor": "actor",
             "body": "detail",
             "cover": "detail",
             "controls": [{
                 "action": "like",
-                "label": "赞",
+                "label": "like",
                 "icon": "like",
-                "selectedLabel": "已赞",
+                "selectedLabel": "liked",
                 "selectedIcon": "liked"
             }],
             "post": null,
@@ -1199,21 +959,44 @@ mod tests {
         }))
         .unwrap();
 
+        let notice_binding: crate::library::MessageBinding = serde_json::from_value(json!({
+            "system": false,
+            "titleFallback": "",
+            "summary": "unsupported",
+            "actor": "none",
+            "body": "notice",
+            "cover": "none",
+            "controls": [],
+            "post": null,
+            "parent": false,
+            "root": false,
+            "includeOid": false,
+            "includeType": false
+        }))
+        .unwrap();
+
         let mut page = Page::default();
-        page.messages = vec![binding.clone(), binding];
+        page.messages = vec![binding.clone(), binding, notice_binding];
         page.extra = json!({
             "items": [
                 {
                     "id": 2002,
-                    "actorName": "新评论者",
-                    "content": "新来的回复",
+                    "time": 1_700_000_100,
+                    "actorName": "ActorNew",
+                    "content": "New reply",
                     "target": { "bvid": "BV1NEW", "aid": 22, "oidStr": "22", "replyType": 1, "rpid": 9002, "rootRpid": 9002, "liked": false }
                 },
                 {
                     "id": 1001,
-                    "actorName": "原评论者",
-                    "content": "原来的回复",
+                    "time": 1_700_000_000_000_u64,
+                    "actorName": "ActorOld",
+                    "content": "Old reply",
                     "target": { "bvid": "BV1OLD", "aid": 11, "oidStr": "11", "replyType": 1, "rpid": 9001, "rootRpid": 9001, "liked": false }
+                },
+                {
+                    "actorName": "NoticeActor",
+                    "content": "Unsupported item",
+                    "target": {}
                 }
             ]
         });
@@ -1230,15 +1013,25 @@ mod tests {
             false,
             &mut media,
         );
+        assert!(proj.get("unsupportedNotice").is_none());
         assert_eq!(proj["items"][0]["id"], "2002");
+        assert_eq!(proj["items"][0]["timeMs"], 1_700_000_100_000_u64);
+        assert_eq!(proj["items"][0]["bodyAction"], "open");
+        assert_eq!(
+            proj["items"][0]["controls"][0],
+            json!({ "controlIndex": 0, "kind": "like", "active": false })
+        );
         assert_eq!(proj["items"][1]["id"], "1001");
+        assert_eq!(proj["items"][1]["timeMs"], 1_700_000_000_000_u64);
+        assert_eq!(proj["items"][2]["id"], "reply:2");
+        assert_eq!(proj["items"][2]["timeMs"], 0);
+        assert_eq!(proj["items"][2]["bodyAction"], "unsupported");
 
-        // Stale index=0 carrying item_id="1001" MUST like rpid 9001 (now at index 1), NOT 9002.
+        // Exact stable item_id="1001" targets rpid 9001 (index 1), not 9002.
         let liked = resolve_message_action(
             &MessageActionOp::Control {
-                index: 0,
+                item_id: "1001".into(),
                 control_index: 0,
-                item_id: Some("1001".into()),
             },
             &page,
         );
@@ -1248,12 +1041,21 @@ mod tests {
                 if payload["rpid"] == 9001 && payload["videoId"] == "BV1OLD" && payload["liked"] == true
         ));
 
-        // Non-existent item_id returns Action::None instead of mutating row 0.
+        // Fallback syntax cannot target rows that have a business ID.
+        let spoofed = resolve_message_action(
+            &MessageActionOp::Control {
+                item_id: "reply:0".into(),
+                control_index: 0,
+            },
+            &page,
+        );
+        assert_eq!(spoofed, Action::None);
+
+        // Non-existent item_id returns Action::None.
         let missing = resolve_message_action(
             &MessageActionOp::Control {
-                index: 0,
+                item_id: "9999".into(),
                 control_index: 0,
-                item_id: Some("9999".into()),
             },
             &page,
         );

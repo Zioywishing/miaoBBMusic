@@ -25,7 +25,7 @@ import type {
 } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import type { LimScrollGlobal } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createLoginStore } from '../../stores/login';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
@@ -478,6 +478,32 @@ describe('LoginStore domain state & semantic intents', () => {
       }),
     );
     expect(store.signed()).toBeTrue();
+    expect(store.account()).toEqual({
+      displayName: '我的账号',
+      caption: '已登录 B 站账号',
+      mid: '0',
+      canOpenSpace: false,
+      avatarAsset: '',
+    });
+
+    // reset() clears auth, QR, pending, error, and user projection state
+    store.sync(
+      makeLoginProjection({
+        status: 'waiting',
+        hasQr: true,
+        qrAsset: 'm:10',
+        pending: true,
+        error: '错误',
+        user: { name: 'A', uid: '1', mid: '1', avatarAsset: 'm:2' },
+      }),
+    );
+    store.reset();
+    expect(store.signed()).toBeFalse();
+    expect(store.poll()).toBeFalse();
+    expect(store.busy()).toBeFalse();
+    expect(store.imageMode()).toBe('placeholder');
+    expect(store.qrAsset()).toBe('');
+    expect(store.error()).toBe('');
     expect(store.account()).toEqual({
       displayName: '我的账号',
       caption: '已登录 B 站账号',
@@ -1202,6 +1228,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { login: createLoginStore(emitUiIntent) },
         });
         syncRef.fn = mounted.sync;
         return mounted.node;
@@ -1336,6 +1363,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
           dark: signal(false),
           reduced: signal(false),
           interactions: harness.interactions,
+          stores: { login: createLoginStore(emitUiIntent) },
         }).node,
       { viewport: 1, root: harness.root },
     );

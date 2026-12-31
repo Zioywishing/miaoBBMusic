@@ -170,7 +170,7 @@ mod presentation {
                 portrait: app.portrait_video(),
                 auto_rotate: app.settings["autoRotateFullscreen"].as_bool(),
                 locked: app.media.locked,
-                modal: app.modal.is_some(),
+                modal: app.has_active_modal(),
                 editing: app.wants_text(),
                 audio_only: status.audio_only,
                 paused: status.paused,

@@ -43,6 +43,34 @@ pub(crate) struct NavInspect {
     pub shown: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TsOverlayKind {
+    Menu,
+    Confirm,
+    Input,
+}
+
+impl TsOverlayKind {
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "menu" => Some(Self::Menu),
+            "confirm" => Some(Self::Confirm),
+            "input" => Some(Self::Input),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TsResourceStats {
+    pub layout_observers: usize,
+    pub scroll_observers: usize,
+    pub primary_scroll_depth: usize,
+    pub pending_disposals: usize,
+    pub failed_disposals: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ShellMotionSnapshot {
     nav_inspect: NavInspect,
@@ -56,11 +84,31 @@ struct ShellMotionSnapshot {
     dialog_closing: bool,
     legacy_overlay_active: bool,
     legacy_overlay_closing: bool,
+    ts_overlay_open: bool,
+    ts_overlay_kind: Option<TsOverlayKind>,
+    ts_overlay_active: bool,
+    ts_overlay_closing: bool,
+    ts_overlay_root: Option<NodeId>,
 }
 
 impl ShellMotionSnapshot {
-    fn read(obj: &Object<'_>) -> Option<Self> {
+    fn read_from_bridge(bridge: &Object<'_>, handle: &EngineHandle) -> Option<Self> {
+        let obj = bridge
+            .get::<_, Function<'_>>("readShellMotionState")
+            .ok()
+            .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())?;
         let nav_obj: Object<'_> = obj.get("navInspect").ok()?;
+        let ts_overlay_kind = obj
+            .get::<_, Option<String>>("tsOverlayKind")
+            .ok()
+            .flatten()
+            .and_then(|raw| TsOverlayKind::from_str(&raw));
+        let ts_overlay_root = bridge
+            .get::<_, Function<'_>>("readTsOverlayRoot")
+            .ok()
+            .and_then(|f| f.call::<_, rquickjs::Value<'_>>(()).ok())
+            .filter(|v| !v.is_null() && !v.is_undefined())
+            .and_then(|v| handle.extract_node_id(&v).ok());
         Some(Self {
             nav_inspect: NavInspect {
                 tracking: nav_obj.get("tracking").ok()?,
@@ -79,6 +127,11 @@ impl ShellMotionSnapshot {
             dialog_closing: obj.get("dialogClosing").ok()?,
             legacy_overlay_active: obj.get("legacyOverlayActive").ok()?,
             legacy_overlay_closing: obj.get("legacyOverlayClosing").ok()?,
+            ts_overlay_open: obj.get("tsOverlayOpen").unwrap_or(false),
+            ts_overlay_kind,
+            ts_overlay_active: obj.get("tsOverlayActive").unwrap_or(false),
+            ts_overlay_closing: obj.get("tsOverlayClosing").unwrap_or(false),
+            ts_overlay_root,
         })
     }
 }
@@ -278,6 +331,11 @@ pub struct Script {
     dialog_closing: bool,
     legacy_overlay_active: bool,
     legacy_overlay_closing: bool,
+    ts_overlay_open: bool,
+    ts_overlay_kind: Option<TsOverlayKind>,
+    ts_overlay_active: bool,
+    ts_overlay_closing: bool,
+    ts_overlay_root: Option<NodeId>,
     #[cfg(test)]
     sheet_slots: Option<SheetSlots>,
 }
@@ -460,6 +518,11 @@ impl Script {
             dialog_closing: false,
             legacy_overlay_active: false,
             legacy_overlay_closing: false,
+            ts_overlay_open: false,
+            ts_overlay_kind: None,
+            ts_overlay_active: false,
+            ts_overlay_closing: false,
+            ts_overlay_root: None,
             #[cfg(test)]
             sheet_slots: None,
         })
@@ -540,6 +603,98 @@ impl Script {
         self.dialog_closing = snap.dialog_closing;
         self.legacy_overlay_active = snap.legacy_overlay_active;
         self.legacy_overlay_closing = snap.legacy_overlay_closing;
+        self.ts_overlay_open = snap.ts_overlay_open;
+        self.ts_overlay_kind = snap.ts_overlay_kind;
+        self.ts_overlay_active = snap.ts_overlay_active;
+        self.ts_overlay_closing = snap.ts_overlay_closing;
+        self.ts_overlay_root = if snap.ts_overlay_open {
+            snap.ts_overlay_root
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn ts_overlay_open(&self) -> bool {
+        self.ts_overlay_open
+    }
+
+    pub(crate) fn ts_overlay_kind(&self) -> Option<TsOverlayKind> {
+        self.ts_overlay_open.then_some(self.ts_overlay_kind).flatten()
+    }
+
+    pub(crate) fn ts_overlay_modal_root(&self) -> Option<NodeId> {
+        self.ts_overlay_open.then_some(self.ts_overlay_root).flatten()
+    }
+
+    pub(crate) fn dismiss_ts_overlay(
+        &mut self,
+        engine: &mut UiEngine,
+        immediate: bool,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (dismissed, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dismissTsOverlay") else {
+                return Ok((false, None));
+            };
+            let dismissed: bool = handler.call((immediate,))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((dismissed, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        } else if dismissed || immediate {
+            self.ts_overlay_open = false;
+            self.ts_overlay_kind = None;
+            self.ts_overlay_root = None;
+            if immediate {
+                self.ts_overlay_active = false;
+                self.ts_overlay_closing = false;
+            }
+        }
+        Ok(dismissed)
+    }
+
+    pub(crate) fn submit_ts_overlay(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (submitted, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("submitTsOverlay") else {
+                return Ok((false, None));
+            };
+            let submitted: bool = handler.call(())?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((submitted, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(submitted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ts_resource_stats(&self, engine: &mut UiEngine) -> TsResourceStats {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(TsResourceStats::default());
+            };
+            let Ok(reader) = bridge.get::<_, Function<'_>>("readTsResourceStats") else {
+                return Ok(TsResourceStats::default());
+            };
+            let obj: Object<'_> = reader.call(())?;
+            Ok(TsResourceStats {
+                layout_observers: obj.get("layoutObservers").unwrap_or(0),
+                scroll_observers: obj.get("scrollObservers").unwrap_or(0),
+                primary_scroll_depth: obj.get("primaryScrollDepth").unwrap_or(0),
+                pending_disposals: obj.get("pendingDisposals").unwrap_or(0),
+                failed_disposals: obj.get("failedDisposals").unwrap_or(0),
+            })
+        })
+        .unwrap_or_default()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -573,17 +728,14 @@ impl Script {
         if events.is_empty() {
             return Ok(false);
         }
+        let handle = self.vm.engine();
         let (dispatched, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok((false, None));
             };
             let dispatched =
                 lim_motion_rquickjs::dispatch_settled_in_ctx(ctx, &bridge, &events)?;
-            let shell = bridge
-                .get::<_, Function<'_>>("readShellMotionState")
-                .ok()
-                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                .and_then(|obj| ShellMotionSnapshot::read(&obj));
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
             Ok((dispatched, shell))
         })?;
         if let Some(snap) = shell {
@@ -605,13 +757,7 @@ impl Script {
                 ctx.globals()
                     .get::<_, Object<'_>>("__lim_interactions")
                     .ok()
-                    .and_then(|bridge| {
-                        bridge
-                            .get::<_, Function<'_>>("readShellMotionState")
-                            .ok()
-                            .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                            .and_then(|obj| ShellMotionSnapshot::read(&obj))
-                    })
+                    .and_then(|bridge| ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
             } else {
                 None
             };
@@ -682,7 +828,11 @@ impl Script {
     }
 
     pub(crate) fn overlay_active(&self) -> bool {
-        self.menu_active || self.update_active || self.dialog_active || self.legacy_overlay_active
+        self.menu_active
+            || self.update_active
+            || self.dialog_active
+            || self.legacy_overlay_active
+            || self.ts_overlay_active
     }
 
     pub(crate) fn overlay_closing(&self) -> bool {
@@ -690,6 +840,7 @@ impl Script {
             || self.update_closing
             || self.dialog_closing
             || self.legacy_overlay_closing
+            || self.ts_overlay_closing
     }
 
     #[cfg(test)]
@@ -753,6 +904,7 @@ impl Script {
         engine: &mut UiEngine,
         scrollable: bool,
     ) -> Result<()> {
+        let handle = self.vm.engine();
         let shell = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok(None);
@@ -760,12 +912,7 @@ impl Script {
             if let Ok(f) = bridge.get::<_, Function<'_>>("syncPageScrollable") {
                 let _: rquickjs::Value<'_> = f.call((scrollable,))?;
             }
-            let shell = bridge
-                .get::<_, Function<'_>>("readShellMotionState")
-                .ok()
-                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                .and_then(|obj| ShellMotionSnapshot::read(&obj));
-            Ok(shell)
+            Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
         })?;
         if let Some(snap) = shell {
             self.apply_shell_motion_snapshot(snap);
@@ -774,6 +921,7 @@ impl Script {
     }
 
     pub(crate) fn dispatch_menu_key(&mut self, engine: &mut UiEngine, key: &str) -> Result<bool> {
+        let handle = self.vm.engine();
         let (handled, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok((false, None));
@@ -783,11 +931,7 @@ impl Script {
             };
             let handled: bool = handler.call((key,))?;
             let shell = if handled {
-                bridge
-                    .get::<_, Function<'_>>("readShellMotionState")
-                    .ok()
-                    .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                    .and_then(|obj| ShellMotionSnapshot::read(&obj))
+                ShellMotionSnapshot::read_from_bridge(&bridge, &handle)
             } else {
                 None
             };
@@ -814,11 +958,7 @@ impl Script {
             )?;
             let handled = outcome.is_some_and(|o| o.handled);
             let shell = if handled {
-                bridge
-                    .get::<_, Function<'_>>("readShellMotionState")
-                    .ok()
-                    .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                    .and_then(|obj| ShellMotionSnapshot::read(&obj))
+                ShellMotionSnapshot::read_from_bridge(&bridge, &handle)
             } else {
                 None
             };
@@ -991,6 +1131,11 @@ impl Script {
             dialog_closing: bool,
             legacy_overlay_active: bool,
             legacy_overlay_closing: bool,
+            ts_overlay_open: bool,
+            ts_overlay_kind: Option<TsOverlayKind>,
+            ts_overlay_active: bool,
+            ts_overlay_closing: bool,
+            ts_overlay_root: Option<NodeId>,
             #[cfg(test)]
             sheet_slots: SheetSlots,
         }
@@ -1183,6 +1328,20 @@ impl Script {
                 dialog_closing: result.get("dialogClosing")?,
                 legacy_overlay_active: result.get("legacyOverlayActive")?,
                 legacy_overlay_closing: result.get("legacyOverlayClosing")?,
+                ts_overlay_open: result.get("tsOverlayOpen").unwrap_or(false),
+                ts_overlay_kind: result
+                    .get::<_, Option<String>>("tsOverlayKind")
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| TsOverlayKind::from_str(&raw)),
+                ts_overlay_active: result.get("tsOverlayActive").unwrap_or(false),
+                ts_overlay_closing: result.get("tsOverlayClosing").unwrap_or(false),
+                ts_overlay_root: result
+                    .get::<_, Option<rquickjs::Value>>("tsOverlayRoot")
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.is_null() && !v.is_undefined())
+                    .and_then(|v| handle.extract_node_id(&v).ok()),
                 #[cfg(test)]
                 sheet_slots,
             })
@@ -1206,6 +1365,15 @@ impl Script {
         self.dialog_closing = sync.dialog_closing;
         self.legacy_overlay_active = sync.legacy_overlay_active;
         self.legacy_overlay_closing = sync.legacy_overlay_closing;
+        self.ts_overlay_open = sync.ts_overlay_open;
+        self.ts_overlay_kind = sync.ts_overlay_kind;
+        self.ts_overlay_active = sync.ts_overlay_active;
+        self.ts_overlay_closing = sync.ts_overlay_closing;
+        self.ts_overlay_root = if sync.ts_overlay_open {
+            sync.ts_overlay_root
+        } else {
+            None
+        };
         #[cfg(test)]
         {
             self.sheet_slots = Some(sync.sheet_slots);
@@ -1245,6 +1413,11 @@ impl Script {
         self.dialog_closing = false;
         self.legacy_overlay_active = false;
         self.legacy_overlay_closing = false;
+        self.ts_overlay_open = false;
+        self.ts_overlay_kind = None;
+        self.ts_overlay_active = false;
+        self.ts_overlay_closing = false;
+        self.ts_overlay_root = None;
         #[cfg(test)]
         {
             self.sheet_slots = None;

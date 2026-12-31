@@ -36,16 +36,21 @@ import {
   type TextEditingSnapshot,
   type TextInputHostFocusOptions,
 } from '../../native/textInput';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { createTsOverlayStore } from '../../stores/overlay';
 import {
+  Settings,
   createSettingsStore,
+  formatDiagnosticsSummary,
   formatDiagnosticsView,
+  normalizeBlockUpMid,
   normalizeSettingsSection,
   validateBlockKeyword,
   validateBlockRegex,
-} from '../../stores/settings/page';
+  validateBlockUpMid,
+} from '../../stores/settings';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
-import { SETTINGS_ACCOUNT_CARD_HEIGHT, SETTINGS_HUB_ROW_HEIGHT } from './sectionsView';
+import { SETTINGS_ACCOUNT_CARD_HEIGHT, SETTINGS_HUB_ROW_HEIGHT } from './sections/shared';
 import { SettingsView, mountSettingsPage, type SettingsPageAddress } from './view';
 
 interface TestGlobals {
@@ -100,8 +105,8 @@ function makeProjection(overrides: Partial<SettingsProjection> = {}): SettingsPr
     avatarAsset: '',
     pending: false,
     coarse: false,
-    values: {},
-    cacheLabel: null,
+    forceDark: false,
+    mediaCacheBytes: null,
     rulesCount: null,
     diagnostics: null,
     blocklist: null,
@@ -130,8 +135,8 @@ function makeDiagnostics(
       { name: 'Lyrics', version: 'V0.9.1', enabled: false },
     ],
     pluginCount: 2,
-    counts: ['3', '42', '128', '5', '1', '9'],
-    cacheLabel: '18.4 MB',
+    counts: [3, 42, 128, 5, 1, 9],
+    storageBytes: 18_400_000,
     ...overrides,
   };
 }
@@ -415,9 +420,11 @@ describe('SettingsStore & blocklist regex validation', () => {
     expect(normalizeSettingsSection('blocklist')).toBe('blocklist');
   });
 
-  test('syncs SettingsProjection, forceDark, u64 UID, pending guard, and section reset', () => {
+  test('derives values solely from Settings.projected, handles forceDark/overlay/reset, and guards pending/unknown keys', () => {
     const intents: UiIntent[] = [];
-    const store = createSettingsStore((i) => intents.push(i));
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const owner = new Settings({ emitIntent: (i) => intents.push(i), overlay });
+    const store = owner.page;
 
     expect(store.section()).toBe('hub');
     expect(store.account()).toEqual({
@@ -430,6 +437,8 @@ describe('SettingsStore & blocklist regex validation', () => {
     expect(store.themeMode()).toBe('light');
     expect(store.themeLabel()).toBe('浅色');
 
+    // Single-source: Settings.invalidate & Settings.stage directly drive store.values()
+    owner.invalidate({ followSystem: true, glassMode: 'liquid' });
     const maxU64 = '18446744073709551615';
     store.sync({
       projection: makeProjection({
@@ -438,7 +447,7 @@ describe('SettingsStore & blocklist regex validation', () => {
         name: '   ',
         uid: maxU64,
         avatarAsset: 'm:42',
-        values: { followSystem: true, glassMode: 'liquid' },
+        mediaCacheBytes: 1_500_000,
         rulesCount: 7,
         blocklist: { ready: true, keywords: [], ups: [] },
       }),
@@ -457,24 +466,31 @@ describe('SettingsStore & blocklist regex validation', () => {
     expect(store.themeLabel()).toBe('跟随系统');
     expect(store.glassMode()).toBe('liquid');
     expect(store.glassModeLabel()).toBe('液态玻璃 · 质量');
+    expect(store.cacheLabel()).toBe('1.5 MB');
 
-    // Local blocklist state is retained across same-section updates
+    // Staged write immediately reflects in store.values() without duplicating state
+    owner.stage({ kind: 'page', generation: 1, ticket: 1 }, { glassMode: 'blur' });
+    expect(store.glassMode()).toBe('blur');
+    expect(store.glassModeLabel()).toBe('高斯模糊');
+
+    // Local blocklist state is retained across same-section updates; forceDark overlays themeMode
     store.setDraftPattern('广告');
     store.setDraftIsRegex(true);
     store.toggleShowAllKeywords();
     store.toggleShowAllUps();
+    owner.invalidate({ themeMode: 'light' });
     store.sync({
       projection: makeProjection({
         section: 'blocklist',
         signed: true,
         name: '测试用户',
         uid: '42',
-        values: { themeMode: 'light' },
+        forceDark: true,
         blocklist: { ready: true, keywords: [], ups: [] },
       }),
-      forceDark: true,
     });
     expect(store.themeMode()).toBe('dark');
+    expect(owner.values.themeMode).toBe('light');
     expect(store.draftPattern()).toBe('广告');
     expect(store.draftIsRegex()).toBeTrue();
     expect(store.showAllKeywords()).toBeTrue();
@@ -499,40 +515,98 @@ describe('SettingsStore & blocklist regex validation', () => {
     store.exportBackup();
     store.clearCache();
     expect(intents).toEqual([]);
+    expect(overlay.isOpen()).toBeFalse();
 
     // Non-pending rejects unknown setting key
     store.sync({ projection: makeProjection({ section: 'hub', pending: false }) });
     store.updateSetting('__proto__', true);
     store.updateSetting('arbitraryEvilKey', 'x');
     expect(intents).toEqual([]);
+
+    // Overlay-backed select menu, confirm dialogs, and block-UP UID input
+    store.sync({
+      projection: makeProjection({
+        section: 'storage',
+        mediaCacheBytes: 2_000_000,
+        blocklist: { ready: true, keywords: [], ups: [{ mid: '42', name: 'Existing' }] },
+      }),
+    });
+    store.openSelectMenu('glassMode', [10, 20, 120, 36]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(1)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'settingsUpdate', key: 'glassMode', value: 'liquid' });
+
+    intents.length = 0;
+    store.logout();
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'settingsAction', op: 'logout' });
+
+    intents.length = 0;
+    store.clearCache();
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'settingsAction', op: 'clearCache' });
+
+    intents.length = 0;
+    store.addBlockUp();
+    expect(overlay.activeKind()).toBe('input');
+    expect(overlay.submitInput('abc')).toBe('请输入有效的正整数 UID');
+    expect(overlay.submitInput('0')).toBe('请输入有效的正整数 UID');
+    expect(overlay.submitInput('42')).toBe('该 UP 主已在屏蔽列表中');
+    expect(overlay.submitInput(' 007788 ')).toBeNull();
+    expect(intents).toContainEqual({ kind: 'settingsAction', op: 'addBlockUp', mid: '7788' });
+
+    // normalizeBlockUpMid & validateBlockUpMid edge cases
+    expect(normalizeBlockUpMid('00042')).toBe('42');
+    expect(normalizeBlockUpMid('18446744073709551615')).toBe('18446744073709551615');
+    expect(normalizeBlockUpMid('18446744073709551616')).toBeNull();
+    expect(validateBlockUpMid('', [])).toBe('请输入 UP 主 UID');
+
+    // store.reset() resets page projection state without clearing persisted preference values
+    store.reset();
+    expect(store.section()).toBe('hub');
+    expect(store.signed()).toBeFalse();
+    expect(store.mediaCacheBytes()).toBeNull();
+    expect(store.cacheLabel()).toBeNull();
+    expect(store.blocklist()).toBeNull();
+    expect(store.diagnostics()).toBeNull();
+    expect(owner.values.themeMode).toBe('light');
   });
 
-  test('formats diagnostics rows identically to controls.ts', () => {
-    const uid = '18446744073709551615';
-    const desktop = formatDiagnosticsView(
-      makeDiagnostics({
-        appName: 'MiaoMusic',
-        fallbackName: '测试版',
-        appVersion: '1',
-        platform: 'linux',
-        buildVersion: '2',
-        buildCommit: 'abc',
-        buildChannel: 'debug',
-        isAndroid: false,
-        plugins: [{ name: '插件', version: 'V1', enabled: false }],
-        counts: [uid, '2', '3', '4', '5', '6'],
-        cacheLabel: '1 KB',
-      }),
-    );
+  test('formats diagnostics rows and copy summary with formatDecimalBytes/formatBinaryBytes', () => {
+    const desktopProj = makeDiagnostics({
+      appName: 'MiaoMusic',
+      fallbackName: '测试版',
+      appVersion: '1',
+      platform: 'linux',
+      arch: 'x86_64',
+      buildVersion: '2',
+      buildCommit: 'abc',
+      buildChannel: 'debug',
+      isAndroid: false,
+      plugins: [{ name: '插件', version: 'V1', enabled: false }],
+      pluginCount: 1,
+      counts: [10, 2, 3, 4, 5, 6],
+      storageBytes: 1000,
+    });
+    const desktop = formatDiagnosticsView(desktopProj);
     expect(desktop.rows).toEqual([
       ['应用版本', '测试版 v2 · abc'],
       ['运行平台', 'Desktop · LIM'],
       ['已安装插件（1）', '插件 v1（已停用）'],
       [
         '本地数据概览',
-        `收藏夹 ${uid} · 收藏视频 2 · 历史记录 3 · 片段书签 4 · 音频场景 5 · 本地歌词 6 · 缓存 1 KB`,
+        '收藏夹 10 · 收藏视频 2 · 历史记录 3 · 片段书签 4 · 音频场景 5 · 本地歌词 6 · 缓存 1 KB',
       ],
     ]);
+
+    const summary = formatDiagnosticsSummary(desktopProj);
+    expect(summary).toContain('测试版 v2 · abc · linux · x86_64');
+    expect(summary).toContain('已安装插件 1 个：插件 v1（已停用）');
+    expect(summary).toContain('收藏夹 10');
+    expect(summary).toContain('1 KB');
+    expect(summary).not.toContain('://');
 
     const androidDebug = formatDiagnosticsView(
       makeDiagnostics({
@@ -651,11 +725,13 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
-    const store = createSettingsStore((i) => intents.push(i), {
+    const owner = new Settings({ emitIntent: (i) => intents.push(i) });
+    owner.invalidate({ themeMode: 'system' });
+    const store = owner.page;
+    store.sync({
       projection: makeProjection({
         section: '',
         signed: false,
-        values: { themeMode: 'system' },
         rulesCount: null,
       }),
       loading: true,
@@ -726,6 +802,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     viewportHeight(800);
     frame(makeFrame(1360, 800));
     dark(true);
+    owner.invalidate({ themeMode: 'dark' });
     store.sync({
       projection: makeProjection({
         section: 'hub',
@@ -733,7 +810,6 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
         name: '喵春',
         uid: '7788',
         avatarAsset: 'm:7788',
-        values: { themeMode: 'dark' },
         rulesCount: 12,
       }),
       loading: false,
@@ -829,10 +905,13 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
-    const store = createSettingsStore((i) => intents.push(i), {
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const owner = new Settings({ emitIntent: (i) => intents.push(i), overlay });
+    owner.invalidate({ themeMode: 'system', glassMode: 'liquid' });
+    const store = owner.page;
+    store.sync({
       projection: makeProjection({
         section: 'appearance',
-        values: { themeMode: 'system', glassMode: 'liquid' },
       }),
     });
 
@@ -892,14 +971,16 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const glassBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '材质',
     )[0]!;
-    expect(harness.a11yNodes.get(glassBtn)?.value).toBe('液态玻璃 · 质量');
+    expect(harness.allTexts()).toContain('液态玻璃 · 质量');
     harness.interactions.dispatchClick(glassBtn);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(3)).toBeTrue();
 
-    expect(intents).toEqual([
+    expect(intents.filter((i) => i.kind !== 'run')).toEqual([
       { kind: 'settingsUpdate', key: 'themeMode', value: 'system' },
       { kind: 'settingsUpdate', key: 'themeMode', value: 'light' },
       { kind: 'settingsUpdate', key: 'themeMode', value: 'dark' },
-      { kind: 'settingsAction', op: 'openSelectMenu', key: 'glassMode' },
+      { kind: 'settingsUpdate', key: 'glassMode', value: 'blur' },
     ]);
   });
 
@@ -915,15 +996,18 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
-    const store = createSettingsStore((i) => intents.push(i), {
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const owner = new Settings({ emitIntent: (i) => intents.push(i), overlay });
+    owner.invalidate({
+      showComments: false,
+      showCommentBadges: true,
+      showSearchHistory: false,
+      showHomeCategories: false,
+    });
+    const store = owner.page;
+    store.sync({
       projection: makeProjection({
         section: 'content',
-        values: {
-          showComments: false,
-          showCommentBadges: true,
-          showSearchHistory: false,
-          showHomeCategories: false,
-        },
       }),
     });
 
@@ -985,40 +1069,30 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
 
     // Verify reducedMotion snaps Switch springs instead of animating setSpringTarget
     harness.springCalls.length = 0;
-    store.sync({
-      projection: makeProjection({
-        section: 'content',
-        values: { showHomeCategories: true },
-      }),
-    });
+    owner.invalidate({ showHomeCategories: true });
     flushAll();
     expect(harness.springCalls.some((c) => !c.snapped && c.target === 1)).toBeTrue();
 
     reduced(true);
     flushAll();
     harness.springCalls.length = 0;
-    store.sync({
-      projection: makeProjection({
-        section: 'content',
-        values: { showHomeCategories: false },
-      }),
-    });
+    owner.invalidate({ showHomeCategories: false });
     flushAll();
     expect(harness.springCalls.length).toBeGreaterThan(0);
     expect(harness.springCalls.every((c) => c.snapped)).toBeTrue();
 
     // Switch to playback section: 4 select menus + 11 switches
+    owner.invalidate({
+      preferredVideoQualityWifi: '2160p',
+      preferredVideoQualityCellular: '720p',
+      preferredAudioQuality: 'flac',
+      preferredLiveQuality: '20000',
+      enablePlayQueue: false,
+      restoreQueueOnLaunch: true,
+    });
     store.sync({
       projection: makeProjection({
         section: 'playback',
-        values: {
-          preferredVideoQualityWifi: '2160p',
-          preferredVideoQualityCellular: '720p',
-          preferredAudioQuality: 'flac',
-          preferredLiveQuality: '20000',
-          enablePlayQueue: false,
-          restoreQueueOnLaunch: true,
-        },
       }),
     });
     flushAll();
@@ -1035,26 +1109,25 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     harness.interactions.dispatchClick(restoreSwitch);
     expect(intents).toEqual([]);
 
-    // Click all 4 select buttons and verify labels + intents
-    const expectedSelects: ReadonlyArray<readonly [string, string, string]> = [
-      ['Wi-Fi 默认画质', '最高画质', 'preferredVideoQualityWifi'],
-      ['流量默认画质', '720P', 'preferredVideoQualityCellular'],
-      ['首选音质', 'Hi-Res 无损', 'preferredAudioQuality'],
-      ['默认直播画质', '4K', 'preferredLiveQuality'],
+    // Click all 4 select buttons, verify displayed labels & TsOverlayStore menu selection -> settingsUpdate
+    const expectedSelects: ReadonlyArray<
+      readonly [string, string, number, string, string | number]
+    > = [
+      ['Wi-Fi 默认画质', '最高画质', 3, 'preferredVideoQualityWifi', '1080p'],
+      ['流量默认画质', '720P', 5, 'preferredVideoQualityCellular', '480p'],
+      ['首选音质', 'Hi-Res 无损', 2, 'preferredAudioQuality', 'high'],
+      ['默认直播画质', '4K', 5, 'preferredLiveQuality', 10000],
     ];
-    for (const [label, expectedVal] of expectedSelects) {
+    for (const [label, expectedVal, pickIdx] of expectedSelects) {
+      expect(harness.allTexts()).toContain(expectedVal);
       const btn = harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === label)[0]!;
-      expect(harness.a11yNodes.get(btn)?.value).toBe(expectedVal);
       harness.interactions.dispatchClick(btn);
+      expect(overlay.activeKind()).toBe('menu');
+      expect(overlay.selectMenu(pickIdx)).toBeTrue();
     }
 
     // Enable queue -> restoreQueueOnLaunch becomes interactive
-    store.sync({
-      projection: makeProjection({
-        section: 'playback',
-        values: { enablePlayQueue: true, restoreQueueOnLaunch: false },
-      }),
-    });
+    owner.invalidate({ enablePlayQueue: true, restoreQueueOnLaunch: false });
     flushAll();
     const enabledRestore = harness.findA11yNodes(
       (s) => s.role === A11yRole.Switch && s.label === '启动时恢复上次播放队列',
@@ -1062,11 +1135,11 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     expect(harness.a11yNodes.get(enabledRestore)?.disabled).toBeFalse();
     harness.interactions.dispatchClick(enabledRestore);
 
-    expect(intents).toEqual([
-      { kind: 'settingsAction', op: 'openSelectMenu', key: 'preferredVideoQualityWifi' },
-      { kind: 'settingsAction', op: 'openSelectMenu', key: 'preferredVideoQualityCellular' },
-      { kind: 'settingsAction', op: 'openSelectMenu', key: 'preferredAudioQuality' },
-      { kind: 'settingsAction', op: 'openSelectMenu', key: 'preferredLiveQuality' },
+    expect(intents.filter((i) => i.kind !== 'run')).toEqual([
+      { kind: 'settingsUpdate', key: 'preferredVideoQualityWifi', value: '1080p' },
+      { kind: 'settingsUpdate', key: 'preferredVideoQualityCellular', value: '480p' },
+      { kind: 'settingsUpdate', key: 'preferredAudioQuality', value: 'high' },
+      { kind: 'settingsUpdate', key: 'preferredLiveQuality', value: 10000 },
       { kind: 'settingsUpdate', key: 'restoreQueueOnLaunch', value: true },
     ]);
   });
@@ -1084,7 +1157,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
 
     const intents: UiIntent[] = [];
     const store = createSettingsStore((i) => intents.push(i), {
-      projection: makeProjection({ section: 'storage', cacheLabel: null }),
+      projection: makeProjection({ section: 'storage', mediaCacheBytes: null }),
       loading: true,
     });
 
@@ -1119,7 +1192,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
 
     // Storage: failed (null & !loading) shows 重新读取 -> refresh
     store.sync({
-      projection: makeProjection({ section: 'storage', cacheLabel: null }),
+      projection: makeProjection({ section: 'storage', mediaCacheBytes: null }),
       loading: false,
     });
     flushAll();
@@ -1129,12 +1202,13 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     harness.interactions.dispatchClick(retryCacheBtn);
     expect(intents.pop()).toEqual({ kind: 'refresh' });
 
-    // Storage: loaded shows capacity & enables 清理缓存 -> clearCache
+    // Storage: loaded shows formatted capacity & enables 清理缓存 -> clearCache
     store.sync({
-      projection: makeProjection({ section: 'storage', cacheLabel: '24.8 MB' }),
+      projection: makeProjection({ section: 'storage', mediaCacheBytes: 24_800_000 }),
       loading: false,
     });
     flushAll();
+    expect(harness.allTexts()).toContain('24.8 MB');
     const clearEnabled = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '清理缓存',
     )[0]!;
@@ -1232,7 +1306,11 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     harness.interactions.dispatchClick(copyBtn);
     expect(intents).toEqual([
       { kind: 'run', command: 'ui.update.check' },
-      { kind: 'settingsAction', op: 'copyDiagnostics' },
+      {
+        kind: 'settingsAction',
+        op: 'copyDiagnostics',
+        text: formatDiagnosticsSummary(makeDiagnostics({ checking: false, hasSummary: true })),
+      },
     ]);
     intents.length = 0;
 
@@ -1267,6 +1345,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
     let inputCtrl: TextInputInstance | null = null;
 
     const keywords: SettingsBlockKeyword[] = Array.from({ length: 8 }, (_, i) => ({
@@ -1279,10 +1358,13 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
       name: i === 0 ? '' : `UP主${i + 1}`,
     }));
 
-    const store = createSettingsStore((i) => intents.push(i), {
-      projection: makeProjection({ section: 'blocklist', blocklist: null }),
-      loading: true,
-    });
+    const store = createSettingsStore(
+      { emitIntent: (i) => intents.push(i), overlay },
+      {
+        projection: makeProjection({ section: 'blocklist', blocklist: null }),
+        loading: true,
+      },
+    );
 
     activeApp = mountLimApp(
       (scope) =>
@@ -1413,12 +1495,14 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
       ),
     ).toHaveLength(6);
 
-    // UP section: addBlockUp, >= 44dp remove button, expand/collapse 7 UPs
+    // UP section: addBlockUp opens TsOverlayStore input dialog, validates, and emits addBlockUp with mid
     const addUpBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '添加 UP 主',
     )[0]!;
     harness.interactions.dispatchClick(addUpBtn);
-    expect(intents.pop()).toEqual({ kind: 'settingsAction', op: 'addBlockUp' });
+    expect(overlay.activeKind()).toBe('input');
+    expect(overlay.submitInput('999888')).toBeNull();
+    expect(intents.pop()).toEqual({ kind: 'settingsAction', op: 'addBlockUp', mid: '999888' });
 
     const visibleUpRemoves = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && Boolean(s.label?.startsWith('移除 UP 主 ')),
@@ -1497,8 +1581,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
           name: '集成测试',
           uid: '999',
           avatarAsset: 'm:999',
-          values: { themeMode: 'system', glassMode: 'auto', enablePlayQueue: true },
-          cacheLabel: '10.0 MB',
+          mediaCacheBytes: 10_000_000,
           rulesCount: 2,
           diagnostics: makeDiagnostics(),
           blocklist: {
@@ -1514,6 +1597,8 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const address = signal<SettingsPageAddress>(makeAddress(''));
     const dark = signal(false);
     const reduced = signal(false);
+    const settingsOwner = new Settings({ emitIntent: emitUiIntent });
+    settingsOwner.invalidate({ themeMode: 'system', glassMode: 'auto', enablePlayQueue: true });
 
     let mountedSync: ((addr: SettingsPageAddress) => void) | null = null;
     activeApp = mountLimApp(
@@ -1523,6 +1608,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { settings: settingsOwner.page },
         });
         mountedSync = mounted.sync;
         return mounted.node;

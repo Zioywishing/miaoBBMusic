@@ -34,13 +34,6 @@ export class PageScopes {
   presentation() {
     return this.present?.controls?.presentation?.();
   }
-  messageNotice() {
-    return this.present?.controls?.notice?.();
-  }
-  searchOpen() {
-    const instance = this.present?.controls;
-    return instance?.open?.();
-  }
   prepare(route: Route) {
     this.next = route;
   }

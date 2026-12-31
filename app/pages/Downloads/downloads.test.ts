@@ -20,16 +20,18 @@ import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtim
 import type { VirtualListController } from '../../components';
 import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
 import type { LimMediaImageGlobal, MediaImageRole } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import { stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
   DOWNLOADS_EMPTY_HINT,
   DOWNLOADS_WARNING_TEXT,
+  createDownloadsDomain,
   createDownloadsPageStore,
   normalizeDownloadTab,
   resolveActiveQuotaGb,
-} from '../../stores/downloads/page';
+} from '../../stores/downloads';
+import { createTsOverlayStore } from '../../stores/overlay';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
   DOWNLOADS_CARD_RADIUS,
@@ -87,93 +89,117 @@ function sampleItems(): readonly DownloadItemProjection[] {
   return [
     {
       id: 'dl-done-1',
+      videoId: 'BV1TEST0001',
+      partId: '1',
       title: '已完成视频一 · 高清缓存',
+      partTitle: '',
       coverAsset: 'm:101',
       status: 'completed',
-      operation: 'play',
-      removeKind: 'delete',
-      metaText: '离线可用 · 1080P · 128 MB',
-      progress: 1,
-      visible: true,
+      mode: 'video',
+      quality: 80,
+      qualityLabel: '1080P',
+      totalBytes: 128 * 1024 * 1024,
+      downloadedBytes: 128 * 1024 * 1024,
+      speedBytesPerSec: 0,
+      errorKind: null,
+      safeErrorMessage: null,
     },
     {
       id: 'dl-done-2',
+      videoId: 'BV1TEST0002',
+      partId: '2',
       title: '已完成音频二 · 仅音频',
+      partTitle: '',
       coverAsset: 'm:102',
       status: 'completed',
-      operation: 'play',
-      removeKind: 'delete',
-      metaText: '离线音频 · 18 MB',
-      progress: 1,
-      visible: true,
+      mode: 'audio',
+      quality: 0,
+      qualityLabel: '',
+      totalBytes: 18 * 1024 * 1024,
+      downloadedBytes: 18 * 1024 * 1024,
+      speedBytesPerSec: 0,
+      errorKind: null,
+      safeErrorMessage: null,
     },
     {
       id: 'dl-active-3',
+      videoId: 'BV1TEST0003',
+      partId: '3',
       title: '下载中视频三 · 实时进度',
+      partTitle: '',
       coverAsset: 'm:103',
       status: 'downloading',
-      operation: 'pause',
-      removeKind: 'cancel',
-      metaText: '42% · 4.2 MB/s · 1080P',
-      progress: 0.42,
-      visible: true,
+      mode: 'video',
+      quality: 80,
+      qualityLabel: '1080P',
+      totalBytes: 100 * 1024 * 1024,
+      downloadedBytes: 42 * 1024 * 1024,
+      speedBytesPerSec: Math.round(4.2 * 1024 * 1024),
+      errorKind: null,
+      safeErrorMessage: null,
     },
     {
       id: 'dl-paused-4',
+      videoId: 'BV1TEST0004',
+      partId: '4',
       title: '已暂停视频四 · 断点续传',
+      partTitle: '',
       coverAsset: 'm:104',
       status: 'paused',
-      operation: 'resume',
-      removeKind: 'cancel',
-      metaText: '已暂停 · 65% · 720P',
-      progress: 0.65,
-      visible: true,
+      mode: 'video',
+      quality: 64,
+      qualityLabel: '720P',
+      totalBytes: 100 * 1024 * 1024,
+      downloadedBytes: 65 * 1024 * 1024,
+      speedBytesPerSec: 0,
+      errorKind: null,
+      safeErrorMessage: null,
     },
     {
       id: 'dl-queued-5',
+      videoId: 'BV1TEST0005',
+      partId: '5',
       title: '排队中视频五 · 等待队列',
+      partTitle: '',
       coverAsset: 'm:105',
       status: 'queued',
-      operation: 'queued',
-      removeKind: 'cancel',
-      metaText: '等待下载 · 1080P',
-      progress: 0,
-      visible: true,
+      mode: 'video',
+      quality: 80,
+      qualityLabel: '1080P',
+      totalBytes: 100 * 1024 * 1024,
+      downloadedBytes: 0,
+      speedBytesPerSec: 0,
+      errorKind: null,
+      safeErrorMessage: null,
     },
     {
       id: 'dl-failed-6',
+      videoId: 'BV1TEST0006',
+      partId: '6',
       title: '失败任务六 · 网络中断',
+      partTitle: '',
       coverAsset: 'm:106',
       status: 'failed',
-      operation: 'retry',
-      removeKind: 'cancel',
-      metaText: '下载中断',
-      progress: 0.12,
-      visible: true,
+      mode: 'video',
+      quality: 80,
+      qualityLabel: '1080P',
+      totalBytes: 100 * 1024 * 1024,
+      downloadedBytes: 12 * 1024 * 1024,
+      speedBytesPerSec: 0,
+      errorKind: 'interrupted',
+      safeErrorMessage: null,
     },
   ];
 }
 
 function makeProjection(overrides: Partial<DownloadsProjection> = {}): DownloadsProjection {
   const items = overrides.items ?? sampleItems();
-  const doneCount =
-    overrides.doneCount ?? items.filter((item) => item.status === 'completed').length;
-  const totalCount = overrides.totalCount ?? items.length;
-  const activeCount = overrides.activeCount ?? Math.max(0, totalCount - doneCount);
   return {
     known: true,
     loading: false,
     tab: 'all',
     totalBytes: 512 * 1024 * 1024,
     quotaBytes: 2 * GB,
-    usedLabel: '512 MB',
-    quotaLabel: '2 GB',
-    usageRatio: 0.25,
-    warning: false,
-    totalCount,
-    doneCount,
-    activeCount,
-    queueVisible: true,
     coarse: false,
     items,
     ...overrides,
@@ -183,14 +209,20 @@ function makeProjection(overrides: Partial<DownloadsProjection> = {}): Downloads
 function makeLargeItems(count: number): readonly DownloadItemProjection[] {
   return Array.from({ length: count }, (_, idx) => ({
     id: `dl-bulk-${idx}`,
+    videoId: `BV1BULK${String(idx).padStart(4, '0')}`,
+    partId: String(idx + 1),
     title: `批量缓存条目 #${idx + 1}`,
+    partTitle: '',
     coverAsset: `m:${1000 + idx}`,
     status: idx % 3 === 0 ? 'completed' : idx % 3 === 1 ? 'downloading' : 'paused',
-    operation: idx % 3 === 0 ? 'play' : idx % 3 === 1 ? 'pause' : 'resume',
-    removeKind: idx % 3 === 0 ? 'delete' : 'cancel',
-    metaText: idx % 3 === 0 ? '离线可用 · 1080P · 80 MB' : '50% · 1080P',
-    progress: idx % 3 === 0 ? 1 : 0.5,
-    visible: true,
+    mode: 'video',
+    quality: 80,
+    qualityLabel: '1080P',
+    totalBytes: 80 * 1024 * 1024,
+    downloadedBytes: idx % 3 === 0 ? 80 * 1024 * 1024 : 40 * 1024 * 1024,
+    speedBytesPerSec: 0,
+    errorKind: null,
+    safeErrorMessage: null,
   }));
 }
 
@@ -519,7 +551,11 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     expect(resolveActiveQuotaGb(3 * GB, '3 GB')).toBeNull();
 
     const intents: UiIntent[] = [];
-    const store = createDownloadsPageStore((intent) => intents.push(intent));
+    const queueVisibleSig = signal(true);
+    const store = createDownloadsPageStore({
+      emitIntent: (intent) => intents.push(intent),
+      queueVisible: queueVisibleSig,
+    });
 
     expect(store.showSkeleton()).toBeFalse();
     expect(store.usageSummary()).toBe('已用 0 B / 2 GB');
@@ -531,9 +567,7 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     expect(store.emptyHint()).toBe(DOWNLOADS_EMPTY_HINT);
 
     // Loading skeleton state
-    store.sync(
-      makeProjection({ known: false, loading: true, items: [], totalCount: 0, doneCount: 0 }),
-    );
+    store.sync(makeProjection({ known: false, loading: true, items: [] }));
     expect(store.showSkeleton()).toBeTrue();
     store.toggleQuotaExpanded();
     expect(store.quotaExpanded()).toBeFalse();
@@ -545,11 +579,8 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
       makeProjection({
         known: true,
         loading: false,
-        usageRatio: 0.94,
-        warning: false,
-        usedLabel: '1.88 GB',
-        quotaLabel: '2 GB',
-        queueVisible: true,
+        totalBytes: Math.round(1.88 * GB),
+        quotaBytes: 2 * GB,
       }),
     );
     expect(store.showSkeleton()).toBeFalse();
@@ -559,28 +590,47 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     expect(store.canPlayAll()).toBeTrue();
     expect(store.canBatchManage()).toBeTrue();
     expect(store.tabs().map((t) => t.label)).toEqual(['全部 6', '已完成 2', '下载中 4']);
+    expect(store.items()[0]).toMatchObject({
+      metaText: '离线可用 · 1080P · 128.0 MB',
+      operation: 'play',
+      removeKind: 'remove',
+      progress: 1,
+    });
+    expect(store.items()[5]).toMatchObject({
+      metaText: '下载中断',
+      operation: 'retry',
+      removeKind: 'remove',
+    });
 
     // Tab empty titles and playAll gating
-    store.sync(makeProjection({ tab: 'completed', items: [], totalCount: 2, doneCount: 2 }));
+    store.sync(makeProjection({ tab: 'completed', items: [] }));
     expect(store.emptyTitle()).toBe('暂无已完成的离线缓存');
+    expect(store.canPlayAll()).toBeFalse();
+
+    store.sync(makeProjection({ tab: 'completed', items: sampleItems().slice(0, 2) }));
     expect(store.canPlayAll()).toBeTrue();
 
-    store.sync(makeProjection({ tab: 'active', items: [], totalCount: 2, doneCount: 2 }));
+    store.sync(makeProjection({ tab: 'active', items: sampleItems().slice(0, 2) }));
     expect(store.emptyTitle()).toBe('当前没有进行中的下载任务');
+    expect(store.visibleItems()).toHaveLength(0);
     expect(store.canPlayAll()).toBeFalse();
 
-    store.sync(makeProjection({ tab: 'all', doneCount: 1, queueVisible: true }));
+    store.sync(makeProjection({ tab: 'all', items: sampleItems().slice(0, 1) }));
     expect(store.canPlayAll()).toBeFalse();
 
-    store.sync(makeProjection({ tab: 'all', doneCount: 3, queueVisible: false }));
+    queueVisibleSig(false);
+    store.sync(makeProjection({ tab: 'all', items: sampleItems() }));
     expect(store.canPlayAll()).toBeFalse();
 
     expect(intents).toEqual([]);
   });
 
-  test('manages quota expansion, tab switches, single actions, and batch selection lifecycle', () => {
+  test('manages quota expansion, tab switches, overlay confirmations, single actions, and batch selection lifecycle', () => {
     const intents: UiIntent[] = [];
-    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+    const store = createDownloadsPageStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
+      makeProjection(),
+    );
 
     // Quota toggle + preset selection collapses panel and emits setQuota
     store.toggleQuotaExpanded();
@@ -593,7 +643,7 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     store.playAll();
 
     // Single item actions
-    const [done1, , active3, paused4, queued5, failed6] = sampleItems();
+    const [done1, , active3, paused4, queued5, failed6] = store.items();
     store.openItem(done1!);
     store.openItem(active3!);
     store.pauseItem(active3!.id);
@@ -603,7 +653,7 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     store.removeItem(done1!.id);
     store.removeOrCancelItem(done1!);
     store.removeOrCancelItem(failed6!);
-    store.removeOrCancelItem({ ...failed6!, removeKind: 'none' });
+    store.removeOrCancelItem(active3!);
 
     // Batch selection workflow
     store.toggleBatchMode();
@@ -664,11 +714,36 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
       { kind: 'downloadAction', op: 'cancel', id: 'dl-queued-5' },
       { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
       { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
-      { kind: 'downloadAction', op: 'cancel', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'remove', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'removeBatch', ids: ['dl-active-3', 'dl-failed-6'] },
       { kind: 'replace', route: 'downloads', params: { tab: 'completed' } },
       { kind: 'replace', route: 'downloads', params: { tab: 'active' } },
       { kind: 'replace', route: 'downloads' },
+    ]);
+
+    // Destructive actions gate through TsOverlayStore confirm dialog when injected
+    const overlayIntents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => overlayIntents.push(i));
+    const guarded = createDownloadsPageStore(
+      { emitIntent: (i) => overlayIntents.push(i), queueVisible: () => true, overlay },
+      makeProjection(),
+    );
+    guarded.clearAll();
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.confirmActive();
+    guarded.cancelItem('dl-active-3');
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.confirmActive();
+    guarded.enterBatchMode();
+    guarded.toggleSelect('dl-done-1');
+    guarded.removeSelected();
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.confirmActive();
+    expect(overlayIntents.filter((i) => i.kind === 'downloadAction')).toEqual([
+      { kind: 'downloadAction', op: 'clearAll' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'removeBatch', ids: ['dl-done-1'] },
     ]);
   });
 });
@@ -687,13 +762,10 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
 
     const intents: UiIntent[] = [];
     const store = createDownloadsPageStore(
-      (intent) => intents.push(intent),
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
-        usedLabel: '1.85 GB',
-        quotaLabel: '2 GB',
+        totalBytes: Math.round(1.85 * GB),
         quotaBytes: 2 * GB,
-        usageRatio: 0.925,
-        warning: true,
       }),
     );
 
@@ -723,16 +795,15 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     expect(harness.hasText('已用 1.85 GB / 2 GB')).toBeTrue();
     expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeTrue();
 
-    // Verify 6dp progress bar fill uses danger color when warning === true
+    // Verify 6dp ProgressBar fill uses danger color when warning === true
     const allNodes = harness.walkSubtree(harness.root);
-    const progressBars = allNodes.filter((n) => {
+    const progressTracks = allNodes.filter((n) => {
       const st = harness.mock.getNodeStyle(n);
-      const vis = harness.mock.getNodeVisual(n);
-      return dimLength(st?.size?.height) === 6 && (vis?.content?.length ?? 0) === 2;
+      return dimLength(st?.size?.height) === 6 && harness.mock.core.engine.children(n).length === 1;
     });
-    expect(progressBars).toHaveLength(1);
-    const dangerBarOps = harness.mock.getNodeVisual(progressBars[0]!)?.content;
-    expect(dangerBarOps?.[1]).toMatchObject({
+    expect(progressTracks).toHaveLength(1);
+    const fillNode = harness.mock.core.engine.children(progressTracks[0]!)[0]!;
+    expect(harness.mock.getNodeVisual(fillNode)?.content?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: color4f(LIGHT_PALETTE.danger) },
     });
@@ -740,17 +811,13 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     // Drop below 90% -> warning hides and bar fill switches to palette.cta
     store.sync(
       makeProjection({
-        usedLabel: '512 MB',
-        quotaLabel: '2 GB',
+        totalBytes: 512 * 1024 * 1024,
         quotaBytes: 2 * GB,
-        usageRatio: 0.25,
-        warning: false,
       }),
     );
     flushAll();
     expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeFalse();
-    const normalBarOps = harness.mock.getNodeVisual(progressBars[0]!)?.content;
-    expect(normalBarOps?.[1]).toMatchObject({
+    expect(harness.mock.getNodeVisual(fillNode)?.content?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: color4f(LIGHT_PALETTE.cta) },
     });
@@ -766,8 +833,10 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       expect(harness.a11yNodes.get(chipNode)?.selected).toBe(label === '2 GB');
     }
 
-    // Select '5 GB' -> emits setQuota(5) and collapses preset Chip row
+    // Select '5 GB' -> emits setQuota(5) and collapses preset Chip row after 160ms exit settle
     harness.clickButton('5 GB');
+    stepMockTweens(0.2);
+    flushAll();
     expect(
       harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '5 GB'),
     ).toHaveLength(0);
@@ -787,7 +856,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     frame(makeFrame(390, 844));
     flushAll();
     expect(harness.hasText('离线缓存')).toBeFalse();
-    expect(harness.hasText('已用 512 MB / 2 GB')).toBeTrue();
+    expect(harness.hasText('已用 512.0 MB / 2 GB')).toBeTrue();
   });
 
   test('drives 3-tab SegmentedControl, createTabContentFade, playAll, and all 5 task action states', () => {
@@ -802,7 +871,10 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
-    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+    const store = createDownloadsPageStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
+      makeProjection(),
+    );
 
     activeApp = mountLimApp(
       (scope) =>
@@ -847,7 +919,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           st?.position === harness.mock.core.taffy.Position.Absolute &&
           dimLength(st.size?.width) === size &&
           dimLength(st.size?.height) === size &&
-          vis?.shape?.kind === 'RRect'
+          vis?.shape?.kind === 'SelfRRect'
         );
       });
     expect(findPlayBadges(22)).toHaveLength(1);
@@ -858,27 +930,24 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     flushAll();
     expect(findPlayBadges(22)).toHaveLength(1);
 
-    // Verify 3dp progress bars appear only on downloading/paused/queued (3 items), NOT completed/failed
+    // Audio item displays CoverOverlayBadge '音频'
+    expect(harness.hasText('音频')).toBeTrue();
+
+    // Verify 3dp ProgressBars appear only on downloading/paused/queued (3 items), NOT completed/failed
     const itemProgressBars = harness.walkSubtree(harness.root).filter((n) => {
       const st = harness.mock.getNodeStyle(n);
-      const vis = harness.mock.getNodeVisual(n);
-      return dimLength(st?.size?.height) === 3 && (vis?.content?.length ?? 0) >= 1;
+      return dimLength(st?.size?.height) === 3 && harness.mock.core.engine.children(n).length === 1;
     });
     expect(itemProgressBars).toHaveLength(3);
 
-    // Verify 1dp horizontal dividers on sliced rows (5 dividers across 6 rows, inset 16dp)
-    const expectedRowW = computeDownloadsContentGeometry(1138, frame()).contentWidth;
+    // Verify 1dp Divider primitives on sliced rows (5 dividers across 6 rows, inset 16dp)
     const rowDividers = harness.walkSubtree(harness.root).filter((n) => {
-      const vis = harness.mock.getNodeVisual(n);
-      return (vis?.underlay ?? []).some(
-        (op) =>
-          op.op === 'shape' &&
-          op.geometry?.kind === 'Rect' &&
-          'x' in op.geometry.rect &&
-          op.geometry.rect.x === 16 &&
-          op.geometry.rect.y === 0 &&
-          op.geometry.rect.width === expectedRowW - 16 &&
-          op.geometry.rect.height === 1,
+      const st = harness.mock.getNodeStyle(n);
+      const insetLeft = (st?.inset?.left as unknown as DimLike | undefined)?.value;
+      return (
+        st?.position === harness.mock.core.taffy.Position.Absolute &&
+        dimLength(st.size?.height) === 1 &&
+        insetLeft === 16
       );
     });
     expect(rowDividers).toHaveLength(5);
@@ -887,7 +956,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     harness.clickButton('全部连播');
 
     // Interact with all 5 item states: completed (play + trash), downloading (detail + pause + cancel),
-    // paused (resume + cancel), queued (pause + cancel), failed (retry + cancel)
+    // paused (resume + cancel), queued (pause + cancel), failed (retry + remove)
     harness.clickButton('已完成视频一 · 高清缓存');
     harness.clickButton('删除 已完成视频一 · 高清缓存');
     harness.clickButton('下载中视频三 · 实时进度');
@@ -897,7 +966,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     harness.clickButton('取消 已暂停视频四 · 断点续传');
     harness.clickButton('暂停 排队中视频五 · 等待队列');
     harness.clickButton('重试 失败任务六 · 网络中断');
-    harness.clickButton('取消 失败任务六 · 网络中断');
+    harness.clickButton('删除 失败任务六 · 网络中断');
 
     // Switch tab to 'completed' and sync -> verifies replace intent + 160ms content fade dip/target
     harness.springEvents.length = 0;
@@ -906,7 +975,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     store.sync(
       makeProjection({
         tab: 'completed',
-        items: sampleItems().map((item) => ({ ...item, visible: item.status === 'completed' })),
+        items: sampleItems(),
       }),
     );
     flushAll();
@@ -926,7 +995,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     store.sync(
       makeProjection({
         tab: 'active',
-        items: sampleItems().map((item) => ({ ...item, visible: item.status !== 'completed' })),
+        items: sampleItems(),
       }),
     );
     flushAll();
@@ -951,7 +1020,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       { kind: 'downloadAction', op: 'cancel', id: 'dl-paused-4' },
       { kind: 'downloadAction', op: 'pause', id: 'dl-queued-5' },
       { kind: 'downloadAction', op: 'resume', id: 'dl-failed-6' },
-      { kind: 'downloadAction', op: 'cancel', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'remove', id: 'dl-failed-6' },
       { kind: 'replace', route: 'downloads', params: { tab: 'completed' } },
       { kind: 'replace', route: 'downloads', params: { tab: 'active' } },
       { kind: 'replace', route: 'downloads' },
@@ -970,7 +1039,10 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
-    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+    const store = createDownloadsPageStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
+      makeProjection(),
+    );
 
     activeApp = mountLimApp(
       (scope) =>
@@ -1048,10 +1120,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const reduced = signal(false);
 
     const bulk = makeLargeItems(60);
-    const store = createDownloadsPageStore(
-      () => {},
-      makeProjection({ items: bulk, totalCount: 60, doneCount: 20, activeCount: 40 }),
-    );
+    const store = createDownloadsPageStore(() => {}, makeProjection({ items: bulk }));
 
     let listCtrl: VirtualListController | null = null;
     activeApp = mountLimApp(
@@ -1136,9 +1205,6 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           known: false,
           loading: true,
           items: [],
-          totalCount: 0,
-          doneCount: 0,
-          activeCount: 0,
         }),
       },
     });
@@ -1153,6 +1219,12 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: {
+            downloads: createDownloadsDomain({
+              emitIntent: emitUiIntent,
+              queueVisible: () => true,
+            }).page,
+          },
         });
         return mounted.node;
       },
@@ -1203,9 +1275,6 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           loading: false,
           tab,
           items: [],
-          totalCount: 0,
-          doneCount: 0,
-          activeCount: 0,
         }),
       );
       expect(harness.hasText(expectedTitle)).toBeTrue();
@@ -1324,6 +1393,12 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: {
+            downloads: createDownloadsDomain({
+              emitIntent: emitUiIntent,
+              queueVisible: () => true,
+            }).page,
+          },
         }).node,
       { viewport: 1, root: harness.root },
     );
@@ -1381,10 +1456,11 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     });
 
     // 1. Initial load failure: renders RetryState and suppresses EmptyState
-    const initialAddr = makeAddress(
-      makeProjection({ known: false, loading: false, items: [], totalCount: 0, doneCount: 0 }),
-      { phase: 'initial', message: '读取缓存索引失败', retryable: true },
-    );
+    const initialAddr = makeAddress(makeProjection({ known: false, loading: false, items: [] }), {
+      phase: 'initial',
+      message: '读取缓存索引失败',
+      retryable: true,
+    });
     const address = signal<DownloadsPageAddress>(initialAddr);
     const dark = signal(false);
     const reduced = signal(false);
@@ -1397,6 +1473,12 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: {
+            downloads: createDownloadsDomain({
+              emitIntent: emitUiIntent,
+              queueVisible: () => true,
+            }).page,
+          },
         });
         return mounted.node;
       },

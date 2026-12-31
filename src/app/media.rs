@@ -647,7 +647,7 @@ impl App {
                 || (!self.player.status.paused
                     && !self.player.status.loading
                     && !self.player.status.ended))
-            && self.modal.is_none()
+            && !self.has_active_modal()
             && self.pointer.is_none()
     }
 
@@ -834,7 +834,7 @@ impl App {
                 if open.queue {
                     self.scene.watch.drawer_episode.reset();
                 }
-                self.present_modal(Modal::Drawer(open.target), false);
+                self.present_modal_with_engine(engine, Modal::Drawer(open.target), false);
                 if open.queue {
                     self.page_intent(router::PageIntent::OpenQueue);
                 }

@@ -82,6 +82,7 @@ struct Tab {
 pub(crate) struct Picker {
     selected: Option<u32>,
     params: Value,
+    #[allow(dead_code)]
     pub(crate) title: String,
 }
 

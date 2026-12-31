@@ -38,6 +38,11 @@ import { measureAnchorRect } from '../native/measureAnchor';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
+import {
+  formatDurationSeconds,
+  formatPlayCount as formatPlayCountUtil,
+  formatPublishDate as formatPublishDateUtil,
+} from '../utils/format';
 import { Column, Row, applyPadding, type MaybeProp, type SpacingInput } from './Flex';
 import { Icon } from './Icon';
 import type { IconName } from './icons/lucide';
@@ -106,64 +111,23 @@ function pad2(n: number): string {
 }
 
 export function formatPlayCount(count: number | null | undefined): string {
-  if (count === null || count === undefined || !Number.isFinite(count) || count < 0) {
-    return '';
-  }
-  const n = Math.floor(count);
-  if (n < 10_000) {
-    return `${n}`;
-  }
-  if (n >= 100_000_000) {
-    const roundedTenths = Math.floor((n + 5_000_000) / 10_000_000);
-    return `${Math.floor(roundedTenths / 10)}.${roundedTenths % 10}亿`;
-  }
-  const roundedTenths = Math.floor((n + 500) / 1_000);
-  return `${Math.floor(roundedTenths / 10)}.${roundedTenths % 10}万`;
+  return formatPlayCountUtil(count);
 }
 
 export function formatDuration(seconds: number | null | undefined): string {
-  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
-    return '';
-  }
-  const total = Math.floor(seconds);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hours > 0) {
-    return `${hours}:${pad2(minutes)}:${pad2(secs)}`;
-  }
-  return `${pad2(minutes)}:${pad2(secs)}`;
+  return formatDurationSeconds(seconds);
 }
 
 export function formatPublishDate(
   timestampSec: number | null | undefined,
   referenceYear?: number,
 ): string {
-  if (
-    timestampSec === null ||
-    timestampSec === undefined ||
-    !Number.isFinite(timestampSec) ||
-    timestampSec <= 0
-  ) {
-    return '';
+  if (referenceYear !== undefined && Number.isFinite(referenceYear)) {
+    const refDate = new Date(0);
+    refDate.setFullYear(Math.floor(referenceYear), 0, 1);
+    return formatPublishDateUtil(timestampSec, refDate);
   }
-  const ms = timestampSec >= 1_000_000_000_000 ? timestampSec : timestampSec * 1000;
-  const date = new Date(ms);
-  const year = date.getFullYear();
-  if (!Number.isFinite(year)) {
-    return '';
-  }
-  const refYear =
-    referenceYear !== undefined && Number.isFinite(referenceYear)
-      ? Math.floor(referenceYear)
-      : new Date().getFullYear();
-  const mm = pad2(date.getMonth() + 1);
-  const dd = pad2(date.getDate());
-  if (year === refYear) {
-    return `${mm}-${dd}`;
-  }
-  const yy = pad2(Math.abs(year) % 100);
-  return `${yy}-${mm}-${dd}`;
+  return formatPublishDateUtil(timestampSec);
 }
 
 export function computeVideoCardHeight(

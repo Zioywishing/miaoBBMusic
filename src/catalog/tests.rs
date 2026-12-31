@@ -232,8 +232,6 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
             &program,
             route(&selected),
             &section,
-            s(&query.params["query"]),
-            None,
         ) {
             crate::m3_projection::SearchResolution::Action(a) => a,
             _ => Action::None,
@@ -262,8 +260,6 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
                 &program,
                 route(&selected),
                 &section,
-                s(&query.params["query"]),
-                None,
             ) {
                 crate::m3_projection::SearchResolution::Action(a) => a,
                 _ => Action::None,
@@ -767,7 +763,6 @@ async fn hidden_results_keep_source_totals_and_next_page() {
         false,
         true,
         true,
-        None,
         0.,
         false,
         0.,

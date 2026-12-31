@@ -1,4 +1,5 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import type { MenuItemSpec } from '../../components/Menu';
 import {
   normalizeLoadFailure,
   sameLoadFailure,
@@ -12,9 +13,12 @@ import type {
   PluginControllerProjection,
   PluginDetailItemProjection,
   PluginDetailProjection,
+  PluginDetailStatusKind,
+  PluginFrameStatsProjection,
   PluginModelItemProjection,
   PluginModelsProjection,
   PluginOrderProjection,
+  PluginPanelErrorCode,
   PluginPanelHitProjection,
   PluginPanelProjection,
   PluginParamProjection,
@@ -25,18 +29,33 @@ import type {
   PluginTaskProjection,
   PluginsCatalogProjection,
 } from '../../contracts/m2';
-import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  countUnicodeChars,
+  emitUiIntent,
+  type AnchorBoxTuple,
+  type ExtensionGraphOpKind,
+  type UiIntentEmitter,
+} from '../../native/uiIntents';
+import { clamp01, sameArrayBy, sameStringList, sanitizeCount } from '../../utils/collections';
+import { formatDecimalBytes } from '../../utils/format';
+import type { TsOverlayStore } from '../overlay';
 
 export type {
+  AnchorBoxTuple,
+  ExtensionGraphOpKind,
   PluginCatalogItemProjection,
   PluginControllerCommandProjection,
   PluginControllerJobProjection,
   PluginControllerProjection,
   PluginDetailItemProjection,
   PluginDetailProjection,
+  PluginDetailStatusKind,
+  PluginFrameStatsProjection,
   PluginModelItemProjection,
   PluginModelsProjection,
   PluginOrderProjection,
+  PluginPanelErrorCode,
   PluginPanelHitProjection,
   PluginPanelProjection,
   PluginParamProjection,
@@ -48,8 +67,34 @@ export type {
   PluginsCatalogProjection,
 };
 
+export interface DerivedPluginControllerJob {
+  readonly text: string;
+  readonly failed: boolean;
+  readonly running: boolean;
+  readonly buttonLabel: string | null;
+  readonly cancel: boolean;
+}
+
+export interface DerivedPluginRoutingPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly active: boolean;
+}
+
+export interface DerivedPluginRouting {
+  readonly ready: boolean;
+  readonly active: string;
+  readonly activeLabel: string;
+  readonly presets: readonly DerivedPluginRoutingPreset[];
+  readonly saved: readonly string[];
+}
+
+export const DEFAULT_DRY_ROUTING_PRESET_ID = 'dry';
+export const DEFAULT_DRY_ROUTING_LABEL = '原始分轨';
+
 const EMPTY_CATALOG_ITEMS: readonly PluginCatalogItemProjection[] = Object.freeze([]);
 const EMPTY_PANEL_HITS: readonly PluginPanelHitProjection[] = Object.freeze([]);
+const DEFAULT_MENU_ANCHOR: AnchorBoxTuple = Object.freeze([0, 0, 0, 0]);
 
 export const EMPTY_PLUGINS_CATALOG: PluginsCatalogProjection = Object.freeze({
   mbx: false,
@@ -70,9 +115,8 @@ export const EMPTY_PLUGIN_DETAIL: PluginDetailProjection = Object.freeze({
 });
 
 export function clampUnit(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
+  if (!Number.isFinite(value)) return 0;
+  return clamp01(value);
 }
 
 /**
@@ -112,6 +156,171 @@ export function formatSignatureText(
   return '本地导入 · 未签名';
 }
 
+/** Formats offline model byte size using decimal storage units (`KB` / `MB` / `GB`). */
+export function formatModelSize(sizeBytes: number): string {
+  return formatDecimalBytes(sizeBytes);
+}
+
+/** Maps typed `PluginDetailStatusKind` + `statusDetail` to user-facing Chinese status copy. */
+export function formatPluginStatusText(
+  item: Pick<PluginDetailItemProjection, 'statusKind' | 'statusDetail'>,
+): string {
+  switch (item.statusKind) {
+    case 'running':
+      return '后台任务运行中';
+    case 'service':
+      return '插件服务已启用';
+    case 'effectPlaying':
+      return '正在处理播放音频';
+    case 'effectWaiting':
+      return '音效已启用，等待播放';
+    case 'controller':
+      return '控制器已启用';
+    case 'task':
+      return '可运行后台任务';
+    case 'audioPlaying':
+      return '正在处理播放音频';
+    case 'audioWaiting':
+      return '已连接，等待播放';
+    case 'custom':
+    case 'window':
+    case 'model':
+    case 'video':
+    default:
+      return item.statusDetail.trim();
+  }
+}
+
+/** Formats frame interpolation statistics into single-line Chinese status copy. */
+export function formatPluginFrameInfo(
+  stats: PluginFrameStatsProjection | null | undefined,
+): string | null {
+  if (stats === null || stats === undefined) return null;
+  const fps = Number.isFinite(stats.effectiveFps) ? Math.max(0, Math.round(stats.effectiveFps)) : 0;
+  const inserted = sanitizeCount(stats.inserted);
+  const late = sanitizeCount(stats.late);
+  const detail = stats.detail.trim();
+  const tail = `目标 ${fps} fps · 已插入 ${inserted} 帧 · 迟到 ${late} 帧`;
+  return detail.length > 0 ? `${detail} · ${tail}` : tail;
+}
+
+/** Maps typed panel `errorCode` + raw detail message to localized panel error copy. */
+export function formatPluginPanelError(
+  panel: Pick<PluginPanelProjection, 'error' | 'errorCode'> | null | undefined,
+): string {
+  if (panel === null || panel === undefined) return '';
+  const detail = panel.error.trim();
+  switch (panel.errorCode) {
+    case 'invalidPanelSize':
+      return '面板文件大小不正确';
+    case 'panelLoadFailed':
+      return detail.length > 0 ? `面板加载失败 · ${detail}` : '面板加载失败';
+    case 'panelRenderFailed':
+      return detail.length > 0 ? `面板显示失败 · ${detail}` : '面板显示失败';
+    default:
+      return detail;
+  }
+}
+
+/** Derives controller job display text and action button metadata from typed projection fields. */
+export function derivePluginControllerJob(
+  job: PluginControllerJobProjection,
+): DerivedPluginControllerJob {
+  const msg = job.message.trim();
+  const pct = Math.round(clampUnit(job.progress) * 100);
+  let text: string;
+  if (job.running) {
+    text = msg.length > 0 ? `${msg} · ${pct}%` : `任务运行中 · ${pct}%`;
+  } else if (msg.length > 0) {
+    text = msg;
+  } else if (job.cancelled) {
+    text = '任务已取消';
+  } else if (job.failed) {
+    text = '任务未完成';
+  } else {
+    text = '任务已完成';
+  }
+  const buttonLabel = job.running ? '取消任务' : job.hasArtifact ? '导出结果' : null;
+  return {
+    text,
+    failed: job.failed,
+    running: job.running,
+    buttonLabel,
+    cancel: job.running,
+  };
+}
+
+/** Derives active routing label and preset selection flags (prepending `'dry'` if omitted). */
+export function derivePluginRouting(routing: PluginRoutingProjection): DerivedPluginRouting {
+  const active = routing.active.trim();
+  const activeLabel = active.length > 0 ? active : DEFAULT_DRY_ROUTING_LABEL;
+  const hasDry = routing.presets.some((p) => p.id === DEFAULT_DRY_ROUTING_PRESET_ID);
+  const basePresets: readonly PluginRoutingPresetProjection[] = hasDry
+    ? routing.presets
+    : [{ id: DEFAULT_DRY_ROUTING_PRESET_ID, label: DEFAULT_DRY_ROUTING_LABEL }, ...routing.presets];
+  const presets: DerivedPluginRoutingPreset[] = basePresets.map((preset, idx) => {
+    const label =
+      preset.label.trim().length > 0
+        ? preset.label.trim()
+        : preset.id === DEFAULT_DRY_ROUTING_PRESET_ID
+          ? DEFAULT_DRY_ROUTING_LABEL
+          : preset.id;
+    const isActive =
+      active.length > 0
+        ? label === active || preset.id === active
+        : preset.id === DEFAULT_DRY_ROUTING_PRESET_ID || idx === 0;
+    return {
+      id: preset.id,
+      label,
+      active: isActive,
+    };
+  });
+  return {
+    ready: routing.ready,
+    active,
+    activeLabel,
+    presets,
+    saved: routing.saved,
+  };
+}
+
+/** Resolves the primary toggle button label with typed fallback from `toggleKind`. */
+export function resolveToggleButtonLabel(
+  item: Pick<PluginDetailItemProjection, 'buttonLabel' | 'toggleKind' | 'enabled'>,
+): string {
+  const explicit = item.buttonLabel.trim();
+  if (explicit.length > 0) return explicit;
+  switch (item.toggleKind) {
+    case 'modelCancel':
+      return '取消';
+    case 'disable':
+      return '停用';
+    case 'enable':
+      return '启用';
+    case 'none':
+    default:
+      return item.enabled ? '停用' : '启用';
+  }
+}
+
+/** Resolves the remove/restore button label with fallback from `bundled`. */
+export function resolveRemoveButtonLabel(
+  item: Pick<PluginDetailItemProjection, 'removeLabel' | 'bundled'>,
+): string {
+  const explicit = item.removeLabel.trim();
+  if (explicit.length > 0) return explicit;
+  return item.bundled ? '恢复内置版' : '移除插件';
+}
+
+function sanitizeAnchorTuple(anchor: AnchorBoxTuple): AnchorBoxTuple {
+  return [
+    Number.isFinite(anchor[0]) ? anchor[0] : 0,
+    Number.isFinite(anchor[1]) ? anchor[1] : 0,
+    Number.isFinite(anchor[2]) ? Math.max(0, anchor[2]) : 0,
+    Number.isFinite(anchor[3]) ? Math.max(0, anchor[3]) : 0,
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // Structural equality helpers (prevent redundant reactive updates on tick sync)
 // ---------------------------------------------------------------------------
@@ -149,28 +358,11 @@ function sameCatalogItem(a: PluginCatalogItemProjection, b: PluginCatalogItemPro
   );
 }
 
-function sameArray<T>(
-  a: readonly T[],
-  b: readonly T[],
-  eq: (left: T, right: T) => boolean,
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i];
-    const right = b[i];
-    if (left === undefined || right === undefined || !eq(left, right)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function sameModelItem(a: PluginModelItemProjection, b: PluginModelItemProjection): boolean {
   return (
     a.id === b.id &&
     a.name === b.name &&
-    a.sizeMbText === b.sizeMbText &&
+    a.sizeBytes === b.sizeBytes &&
     a.local === b.local &&
     a.selected === b.selected
   );
@@ -186,7 +378,7 @@ function sameModels(a: PluginModelsProjection | null, b: PluginModelsProjection 
     a.progress === b.progress &&
     a.importing === b.importing &&
     a.canRemoveModel === b.canRemoveModel &&
-    sameArray(a.items, b.items, sameModelItem)
+    sameArrayBy(a.items, b.items, sameModelItem)
   );
 }
 
@@ -197,11 +389,12 @@ function sameControllerJob(
   if (a === b) return true;
   if (a === null || b === null) return false;
   return (
-    a.text === b.text &&
-    a.failed === b.failed &&
+    a.message === b.message &&
+    a.progress === b.progress &&
     a.running === b.running &&
-    a.buttonLabel === b.buttonLabel &&
-    a.cancel === b.cancel
+    a.cancelled === b.cancelled &&
+    a.failed === b.failed &&
+    a.hasArtifact === b.hasArtifact
   );
 }
 
@@ -221,7 +414,7 @@ function sameController(
   return (
     a.error === b.error &&
     sameControllerJob(a.job, b.job) &&
-    sameArray(a.commands, b.commands, sameControllerCommand)
+    sameArrayBy(a.commands, b.commands, sameControllerCommand)
   );
 }
 
@@ -239,8 +432,7 @@ function samePanelHit(a: PluginPanelHitProjection, b: PluginPanelHitProjection):
 
 function readPanelMount(panel: PluginPanelProjection | null): string | undefined {
   if (panel === null) return undefined;
-  const raw = (panel as PluginPanelProjection & { readonly mount?: unknown }).mount;
-  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+  return panel.mount.length > 0 ? panel.mount : undefined;
 }
 
 function samePanel(a: PluginPanelProjection | null, b: PluginPanelProjection | null): boolean {
@@ -249,10 +441,11 @@ function samePanel(a: PluginPanelProjection | null, b: PluginPanelProjection | n
   return (
     a.state === b.state &&
     a.error === b.error &&
+    (a.errorCode ?? null) === (b.errorCode ?? null) &&
     a.height === b.height &&
     readPanelMount(a) === readPanelMount(b) &&
     a.revision === b.revision &&
-    sameArray(a.hits, b.hits, samePanelHit)
+    sameArrayBy(a.hits, b.hits, samePanelHit)
   );
 }
 
@@ -282,7 +475,7 @@ function sameRoutingPreset(
   a: PluginRoutingPresetProjection,
   b: PluginRoutingPresetProjection,
 ): boolean {
-  return a.id === b.id && a.label === b.label && a.active === b.active;
+  return a.id === b.id && a.label === b.label;
 }
 
 function sameRouting(
@@ -293,8 +486,9 @@ function sameRouting(
   if (a === null || b === null) return false;
   return (
     a.ready === b.ready &&
-    a.activeLabel === b.activeLabel &&
-    sameArray(a.presets, b.presets, sameRoutingPreset)
+    a.active === b.active &&
+    sameArrayBy(a.presets, b.presets, sameRoutingPreset) &&
+    sameStringList(a.saved, b.saved)
   );
 }
 
@@ -303,6 +497,20 @@ function sameOrder(a: PluginOrderProjection | null, b: PluginOrderProjection | n
   if (a === null || b === null) return false;
   return (
     a.index === b.index && a.count === b.count && a.canUp === b.canUp && a.canDown === b.canDown
+  );
+}
+
+function sameFrameStats(
+  a: PluginFrameStatsProjection | null,
+  b: PluginFrameStatsProjection | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return (
+    a.detail === b.detail &&
+    a.effectiveFps === b.effectiveFps &&
+    a.inserted === b.inserted &&
+    a.late === b.late
   );
 }
 
@@ -331,16 +539,17 @@ function sameDetailItem(
     a.canRemove === b.canRemove &&
     a.removeLabel === b.removeLabel &&
     a.canRollback === b.canRollback &&
-    a.statusText === b.statusText &&
-    a.frameInfo === b.frameInfo &&
+    a.statusKind === b.statusKind &&
+    a.statusDetail === b.statusDetail &&
     a.hasPanel === b.hasPanel &&
     a.taskResultText === b.taskResultText &&
+    sameFrameStats(a.frameStats, b.frameStats) &&
     sameModels(a.models, b.models) &&
     sameController(a.controller, b.controller) &&
     samePanel(a.panel, b.panel) &&
-    sameArray(a.presets, b.presets, samePreset) &&
-    sameArray(a.parameters, b.parameters, sameParam) &&
-    sameArray(a.tasks, b.tasks, sameTask) &&
+    sameArrayBy(a.presets, b.presets, samePreset) &&
+    sameArrayBy(a.parameters, b.parameters, sameParam) &&
+    sameArrayBy(a.tasks, b.tasks, sameTask) &&
     sameRouting(a.routing, b.routing) &&
     sameOrder(a.order, b.order)
   );
@@ -349,6 +558,10 @@ function sameDetailItem(
 // ---------------------------------------------------------------------------
 // 1. Plugins Catalog Store
 // ---------------------------------------------------------------------------
+
+export interface PluginsCatalogStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+}
 
 export type PluginsCatalogStoreInput = PluginsCatalogProjection & {
   readonly loadFailure?: LoadFailure | null | undefined;
@@ -369,6 +582,7 @@ export interface PluginsCatalogStore {
     input: PluginsCatalogStoreInput | null | undefined,
     hostLoadFailure?: LoadFailure | null,
   ): void;
+  reset(): void;
   retry(phase?: LoadFailurePhase): void;
   importPackage(): void;
   refresh(): void;
@@ -379,10 +593,13 @@ export interface PluginsCatalogStore {
 }
 
 export function createPluginsCatalogStore(
-  emitIntent: UiIntentEmitter = emitUiIntent,
-  initial?: PluginsCatalogStoreInput | null,
-  initialHostLoadFailure?: LoadFailure | null,
+  deps?: PluginsCatalogStoreDeps | UiIntentEmitter | undefined,
+  initial?: PluginsCatalogStoreInput | null | undefined,
+  initialHostLoadFailure?: LoadFailure | null | undefined,
 ): PluginsCatalogStore {
+  const emitIntent: UiIntentEmitter =
+    typeof deps === 'function' ? deps : (deps?.emitIntent ?? emitUiIntent);
+
   const mbx = signal(false);
   const busy = signal(false);
   const scanning = signal(false);
@@ -441,10 +658,14 @@ export function createPluginsCatalogStore(
       if (!samePreview(untrack(preview), next.preview)) {
         preview(next.preview === null ? null : { ...next.preview });
       }
-      if (!sameArray(untrack(items), next.items, sameCatalogItem)) {
+      if (!sameArrayBy(untrack(items), next.items, sameCatalogItem)) {
         items(next.items.length === 0 ? EMPTY_CATALOG_ITEMS : next.items.slice());
       }
     });
+  }
+
+  function reset(): void {
+    sync(EMPTY_PLUGINS_CATALOG, null);
   }
 
   function retry(phase?: LoadFailurePhase): void {
@@ -511,6 +732,7 @@ export function createPluginsCatalogStore(
     showCatalogSection,
     emptyMessage,
     sync,
+    reset,
     retry,
     importPackage,
     refresh,
@@ -525,6 +747,11 @@ export function createPluginsCatalogStore(
 // 2. Plugin Detail Store
 // ---------------------------------------------------------------------------
 
+export interface PluginDetailStoreDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+}
+
 export interface PluginDetailStore {
   readonly pluginId: Accessor<string>;
   readonly present: Accessor<boolean>;
@@ -534,7 +761,15 @@ export interface PluginDetailStore {
   readonly activeItem: Accessor<PluginDetailItemProjection | null>;
   readonly controlsReady: Accessor<boolean>;
   readonly panelHits: Accessor<readonly PluginPanelHitProjection[]>;
+  readonly statusText: Accessor<string>;
+  readonly frameInfo: Accessor<string | null>;
+  readonly panelErrorText: Accessor<string>;
+  readonly controllerJob: Accessor<DerivedPluginControllerJob | null>;
+  readonly routingView: Accessor<DerivedPluginRouting | null>;
+  readonly toggleButtonLabel: Accessor<string>;
+  readonly removeButtonLabel: Accessor<string>;
   sync(input: PluginDetailProjection | null | undefined): void;
+  reset(): void;
   refresh(): void;
   toggleEnabled(): void;
   removePlugin(): void;
@@ -551,15 +786,21 @@ export interface PluginDetailStore {
   setParam(index: number, normalizedValue: number, paramId?: string): void;
   runTask(taskId: string): void;
   selectGraphPreset(preset: string): void;
-  openGraphMenu(): void;
+  graphOp(op: ExtensionGraphOpKind, value: string): void;
+  openGraphMenu(anchor?: AnchorBoxTuple): void;
   moveOrder(delta: -1 | 1): void;
   cancelTask(): void;
 }
 
 export function createPluginDetailStore(
-  emitIntent: UiIntentEmitter = emitUiIntent,
-  initial?: PluginDetailProjection | null,
+  deps?: PluginDetailStoreDeps | UiIntentEmitter | undefined,
+  initial?: PluginDetailProjection | null | undefined,
 ): PluginDetailStore {
+  const emitIntent: UiIntentEmitter =
+    typeof deps === 'function' ? deps : (deps?.emitIntent ?? emitUiIntent);
+  const overlay: TsOverlayStore | undefined =
+    typeof deps === 'function' ? undefined : deps?.overlay;
+
   const pluginId = signal('');
   const present = signal(false);
   const loading = signal(true);
@@ -578,6 +819,41 @@ export function createPluginDetailStore(
     return cur?.panel?.hits ?? EMPTY_PANEL_HITS;
   });
 
+  const statusText = computed<string>(() => {
+    const cur = activeItem();
+    return cur === null ? '' : formatPluginStatusText(cur);
+  });
+
+  const frameInfo = computed<string | null>(() => {
+    const cur = activeItem();
+    return cur === null ? null : formatPluginFrameInfo(cur.frameStats);
+  });
+
+  const panelErrorText = computed<string>(() => {
+    const cur = activeItem();
+    return cur === null ? '' : formatPluginPanelError(cur.panel);
+  });
+
+  const controllerJob = computed<DerivedPluginControllerJob | null>(() => {
+    const job = activeItem()?.controller?.job;
+    return job !== null && job !== undefined ? derivePluginControllerJob(job) : null;
+  });
+
+  const routingView = computed<DerivedPluginRouting | null>(() => {
+    const routing = activeItem()?.routing;
+    return routing !== null && routing !== undefined ? derivePluginRouting(routing) : null;
+  });
+
+  const toggleButtonLabel = computed<string>(() => {
+    const cur = activeItem();
+    return cur === null ? '' : resolveToggleButtonLabel(cur);
+  });
+
+  const removeButtonLabel = computed<string>(() => {
+    const cur = activeItem();
+    return cur === null ? '' : resolveRemoveButtonLabel(cur);
+  });
+
   function sync(input: PluginDetailProjection | null | undefined): void {
     const next = input ?? EMPTY_PLUGIN_DETAIL;
     batch(() => {
@@ -589,6 +865,10 @@ export function createPluginDetailStore(
         item(next.item);
       }
     });
+  }
+
+  function reset(): void {
+    sync(EMPTY_PLUGIN_DETAIL);
   }
 
   function refresh(): void {
@@ -616,13 +896,42 @@ export function createPluginDetailStore(
   function removePlugin(): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.canRemove) return;
-    emitIntent({ kind: 'extensionAction', op: 'remove', id: cur.id });
+    const actionLabel = resolveRemoveButtonLabel(cur);
+    const id = cur.id;
+    const emitRemove = (): void => {
+      emitIntent({ kind: 'extensionAction', op: 'remove', id });
+    };
+    if (overlay === undefined) {
+      emitRemove();
+      return;
+    }
+    overlay.openConfirm({
+      title: actionLabel,
+      message: `${actionLabel}「${cur.name}」并清理已安装的外部版本及其配置？`,
+      confirmLabel: actionLabel,
+      danger: true,
+      onConfirm: emitRemove,
+    });
   }
 
   function rollbackPlugin(): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.canRollback) return;
-    emitIntent({ kind: 'extensionAction', op: 'rollback', id: cur.id });
+    const id = cur.id;
+    const emitRollback = (): void => {
+      emitIntent({ kind: 'extensionAction', op: 'rollback', id });
+    };
+    if (overlay === undefined) {
+      emitRollback();
+      return;
+    }
+    overlay.openConfirm({
+      title: '回退版本',
+      message: '切回上一个版本并恢复其参数？',
+      confirmLabel: '回退版本',
+      danger: false,
+      onConfirm: emitRollback,
+    });
   }
 
   function selectModel(modelId: string): void {
@@ -642,11 +951,27 @@ export function createPluginDetailStore(
     ) {
       return;
     }
-    emitIntent({
-      kind: 'extensionAction',
-      op: 'modelRemove',
-      id: cur.id,
-      model: cur.models.selectedId,
+    const id = cur.id;
+    const model = cur.models.selectedId;
+    const modelName = cur.models.selectedName;
+    const emitRemoveModel = (): void => {
+      emitIntent({
+        kind: 'extensionAction',
+        op: 'modelRemove',
+        id,
+        model,
+      });
+    };
+    if (overlay === undefined) {
+      emitRemoveModel();
+      return;
+    }
+    overlay.openConfirm({
+      title: '移除所选模型',
+      message: `移除 ${modelName} 的离线文件？下次使用时需要重新下载。`,
+      confirmLabel: '移除',
+      danger: true,
+      onConfirm: emitRemoveModel,
     });
   }
 
@@ -677,13 +1002,13 @@ export function createPluginDetailStore(
 
   function triggerControllerJob(): void {
     const cur = untrack(activeItem);
-    const job = cur?.controller?.job;
-    if (cur === null || job == null || job.buttonLabel === null) return;
+    const derived = untrack(controllerJob);
+    if (cur === null || derived === null || derived.buttonLabel === null) return;
     emitIntent({
       kind: 'extensionAction',
       op: 'controllerJob',
       id: cur.id,
-      cancel: job.cancel,
+      cancel: derived.cancel,
     });
   }
 
@@ -747,51 +1072,43 @@ export function createPluginDetailStore(
   function setPreset(presetIndex: number, presetLabel?: string): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
+    const explicit = presetLabel?.trim() ?? '';
     const preset =
-      presetLabel !== undefined && presetLabel.length > 0
-        ? (cur.presets.find((p) => p.label === presetLabel) ??
+      explicit.length > 0
+        ? (cur.presets.find((p) => p.label.trim() === explicit) ??
           cur.presets.find((p) => p.index === presetIndex))
         : cur.presets.find((p) => p.index === presetIndex);
-    const resolvedLabel =
-      presetLabel !== undefined && presetLabel.length > 0
-        ? presetLabel
-        : preset !== undefined && preset.label.length > 0
-          ? preset.label
-          : undefined;
+    const resolvedLabel = explicit.length > 0 ? explicit : (preset?.label.trim() ?? '');
+    if (resolvedLabel.length === 0) return;
     emitIntent({
       kind: 'extensionAction',
       op: 'setPreset',
       id: cur.id,
-      presetIndex: preset?.index ?? presetIndex,
-      ...(resolvedLabel !== undefined ? { presetLabel: resolvedLabel } : {}),
+      presetLabel: resolvedLabel,
     });
   }
 
   function setParam(index: number, normalizedValue: number, paramId?: string): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
+    const explicitId = paramId?.trim() ?? '';
     const param =
-      paramId !== undefined && paramId.length > 0
-        ? (cur.parameters.find((p) => p.id === paramId) ??
+      explicitId.length > 0
+        ? (cur.parameters.find((p) => p.id.trim() === explicitId) ??
           cur.parameters.find((p) => p.index === index))
         : cur.parameters.find((p) => p.index === index);
+    const resolvedParamId = explicitId.length > 0 ? explicitId : (param?.id.trim() ?? '');
+    if (resolvedParamId.length === 0) return;
     const value =
       param !== undefined && !param.isBoolean
         ? quantizeParamValue(normalizedValue, param.min, param.max, param.step)
         : clampUnit(normalizedValue);
-    const resolvedParamId =
-      paramId !== undefined && paramId.length > 0
-        ? paramId
-        : param !== undefined && param.id.length > 0
-          ? param.id
-          : undefined;
     emitIntent({
       kind: 'extensionAction',
       op: 'setParam',
       id: cur.id,
-      index: param?.index ?? index,
+      paramId: resolvedParamId,
       value,
-      ...(resolvedParamId !== undefined ? { paramId: resolvedParamId } : {}),
     });
   }
 
@@ -816,7 +1133,7 @@ export function createPluginDetailStore(
     emitIntent({ kind: 'extensionAction', op: 'graphPreset', id: cur.id, preset });
   }
 
-  function openGraphMenu(): void {
+  function graphOp(op: ExtensionGraphOpKind, value: string): void {
     const cur = untrack(activeItem);
     if (
       cur === null ||
@@ -828,7 +1145,163 @@ export function createPluginDetailStore(
     ) {
       return;
     }
-    emitIntent({ kind: 'extensionAction', op: 'openGraphMenu', id: cur.id });
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return;
+    const limit = op === 'import' ? UI_INTENT_LIMITS.graphJson : UI_INTENT_LIMITS.folderName;
+    if (countUnicodeChars(trimmed) > limit) return;
+    emitIntent({
+      kind: 'extensionAction',
+      op: 'graphOp',
+      id: cur.id,
+      graphOp: op,
+      value: trimmed,
+    });
+  }
+
+  function openGraphMenu(anchor?: AnchorBoxTuple): void {
+    const cur = untrack(activeItem);
+    if (
+      overlay === undefined ||
+      cur === null ||
+      !cur.enabled ||
+      !cur.connected ||
+      !cur.ready ||
+      cur.routing === null ||
+      !cur.routing.ready
+    ) {
+      return;
+    }
+
+    const pluginIdVal = cur.id;
+    const activeName = cur.routing.active.trim();
+    const savedScenes = cur.routing.saved.filter((name) => name.trim().length > 0);
+    const items: MenuItemSpec[] = [];
+    const actions: Array<() => void> = [];
+
+    items.push({
+      key: 'import',
+      label: '粘贴场景 JSON',
+      group: 0,
+    });
+    actions.push(() => {
+      overlay.openInput({
+        title: '粘贴场景 JSON',
+        label: '输入或粘贴分轨场景 JSON',
+        placeholder: '粘贴分轨场景 JSON',
+        initialValue: '',
+        confirmLabel: '导入',
+        maxLength: UI_INTENT_LIMITS.graphJson,
+        validate: (raw) => {
+          const trimmed = raw.trim();
+          if (trimmed.length === 0) return '请输入分轨场景 JSON';
+          if (countUnicodeChars(trimmed) > UI_INTENT_LIMITS.graphJson) {
+            return `内容不能超过 ${UI_INTENT_LIMITS.graphJson} 个字符`;
+          }
+          return null;
+        },
+        onSubmit: (raw) => {
+          const trimmed = raw.trim();
+          if (trimmed.length === 0) return;
+          emitIntent({
+            kind: 'extensionAction',
+            op: 'graphOp',
+            id: pluginIdVal,
+            graphOp: 'import',
+            value: trimmed,
+          });
+        },
+      });
+    });
+
+    if (activeName.length > 0) {
+      items.push({
+        key: 'save',
+        label: '保存当前场景',
+        group: 0,
+      });
+      actions.push(() => {
+        overlay.openInput({
+          title: '保存当前场景',
+          label: '场景名称（同名覆盖）',
+          placeholder: '输入场景名称',
+          initialValue: activeName,
+          confirmLabel: '保存',
+          maxLength: UI_INTENT_LIMITS.folderName,
+          validate: (raw) => {
+            const trimmed = raw.trim();
+            if (trimmed.length === 0) return '请输入场景名称';
+            if (countUnicodeChars(trimmed) > UI_INTENT_LIMITS.folderName) {
+              return `名称不能超过 ${UI_INTENT_LIMITS.folderName} 个字符`;
+            }
+            return null;
+          },
+          onSubmit: (raw) => {
+            const trimmed = raw.trim();
+            if (trimmed.length === 0) return;
+            emitIntent({
+              kind: 'extensionAction',
+              op: 'graphOp',
+              id: pluginIdVal,
+              graphOp: 'save',
+              value: trimmed,
+            });
+          },
+        });
+      });
+    }
+
+    for (let i = 0; i < savedScenes.length; i++) {
+      const scene = savedScenes[i]!;
+      items.push({
+        key: `restore:${scene}`,
+        label: `应用 · ${scene}`,
+        selected: scene === activeName,
+        group: 1,
+      });
+      actions.push(() => {
+        emitIntent({
+          kind: 'extensionAction',
+          op: 'graphOp',
+          id: pluginIdVal,
+          graphOp: 'restore',
+          value: scene,
+        });
+      });
+
+      items.push({
+        key: `remove:${scene}`,
+        label: `删除 · ${scene}`,
+        danger: true,
+        group: 1,
+      });
+      actions.push(() => {
+        overlay.openConfirm({
+          title: '删除场景',
+          message: `删除场景「${scene}」？`,
+          confirmLabel: '删除',
+          danger: true,
+          onConfirm: () => {
+            emitIntent({
+              kind: 'extensionAction',
+              op: 'graphOp',
+              id: pluginIdVal,
+              graphOp: 'remove',
+              value: scene,
+            });
+          },
+        });
+      });
+    }
+
+    overlay.openMenu({
+      kind: 'popover',
+      title: '管理分轨场景',
+      items,
+      anchor: anchor !== undefined ? sanitizeAnchorTuple(anchor) : DEFAULT_MENU_ANCHOR,
+      onSelect: (index) => {
+        actions[index]?.();
+      },
+    });
   }
 
   function moveOrder(delta: -1 | 1): void {
@@ -858,7 +1331,15 @@ export function createPluginDetailStore(
     activeItem,
     controlsReady,
     panelHits,
+    statusText,
+    frameInfo,
+    panelErrorText,
+    controllerJob,
+    routingView,
+    toggleButtonLabel,
+    removeButtonLabel,
     sync,
+    reset,
     refresh,
     toggleEnabled,
     removePlugin,
@@ -875,6 +1356,7 @@ export function createPluginDetailStore(
     setParam,
     runTask,
     selectGraphPreset,
+    graphOp,
     openGraphMenu,
     moveOrder,
     cancelTask,

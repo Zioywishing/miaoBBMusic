@@ -7,9 +7,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::sync::LazyLock;
 
-use chrono::Datelike;
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
@@ -57,18 +56,6 @@ fn decimal_id(value: &Value) -> String {
     }
 }
 
-fn count_label(n: u64) -> String {
-    let (divisor, unit) = match n {
-        100_000_000.. => (100_000_000.0, "亿"),
-        10_000.. => (10_000.0, "万"),
-        _ => return n.to_string(),
-    };
-    let value = n as f64 / divisor;
-    let tenths = (value * 10.0).floor();
-    let rounded = tenths as u64 + u64::from(value.mul_add(10.0, -tenths) >= 0.5);
-    format!("{}.{}{unit}", rounded / 10, rounded % 10)
-}
-
 fn duration_ms_from_badge(badge: &str) -> u64 {
     let mut seconds = 0_u64;
     let mut count = 0;
@@ -86,18 +73,6 @@ fn duration_ms_from_badge(badge: &str) -> u64 {
     }
 }
 
-fn card_duration<'a>(card: &'a Card, item: &Value, search: bool) -> Cow<'a, str> {
-    if let Some(ms) = item["durationMs"].as_u64() {
-        if search && ms >= 3_600_000 {
-            return format!("{:02}:{:02}", ms / 60_000, ms / 1000 % 60).into();
-        }
-        if ms == 0 {
-            return "00:00".into();
-        }
-    }
-    Cow::Borrowed(&card.badge)
-}
-
 fn publication_ts(item: &Value) -> Option<i64> {
     ["pubdate", "pubTs"].iter().find_map(|key| {
         let v = &item[*key];
@@ -105,23 +80,6 @@ fn publication_ts(item: &Value) -> Option<i64> {
             .or_else(|| s(v).parse().ok())
             .filter(|&n| n > 0)
     })
-}
-
-fn weekly_span(name: &str) -> String {
-    static DATES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"([0-9]{2}\.[0-9]{2})\s*-\s*([0-9]{2}\.[0-9]{2})").unwrap());
-    DATES
-        .captures(name)
-        .map(|c| format!("{} - {}", &c[1], &c[2]))
-        .unwrap_or_default()
-}
-
-fn summary_text(label: &str, count: usize) -> String {
-    match (label.is_empty(), count) {
-        (_, 0) => label.to_owned(),
-        (true, _) => format!("共 {count} 个视频"),
-        _ => format!("{label} · 共 {count} 个视频"),
-    }
 }
 
 fn project_issues(page: &Page) -> Vec<Value> {
@@ -135,7 +93,6 @@ fn project_feed_card(
     index: usize,
     card: &Card,
     ranked: bool,
-    search: bool,
     media_images: &mut MediaImageStore,
 ) -> Value {
     let params = match &card.action {
@@ -157,7 +114,6 @@ fn project_feed_card(
         .map(|n| n.to_string())
         .unwrap_or_default();
     let play_count = item["playCount"].as_u64();
-    let duration_text = card_duration(card, item, search).into_owned();
     let duration_ms = item["durationMs"]
         .as_u64()
         .unwrap_or_else(|| duration_ms_from_badge(&card.badge));
@@ -180,7 +136,6 @@ fn project_feed_card(
         "author": author,
         "authorId": author_id,
         "playCount": play_count,
-        "durationText": duration_text,
         "durationMs": duration_ms,
         "publishTs": publish_ts,
         "progress": progress,
@@ -251,9 +206,7 @@ pub(crate) fn home_projection(
     let show_categories = plan
         .as_ref()
         .map_or(settings["showHomeCategories"] == true, |p| p.show);
-    let empty_message = plan
-        .as_ref()
-        .map_or("当前暂无内容，下拉可刷新", |p| p.empty.as_str());
+    let empty_message = plan.as_ref().map_or("", |p| p.empty.as_str());
     let mut active_category = String::from("rcmd");
     let categories: Vec<Value> = plan
         .as_ref()
@@ -281,7 +234,7 @@ pub(crate) fn home_projection(
         .cards()
         .iter()
         .enumerate()
-        .map(|(i, card)| project_feed_card(i, card, false, false, media_images))
+        .map(|(i, card)| project_feed_card(i, card, false, media_images))
         .collect();
     let has_cards = !cards.is_empty();
     let is_empty = !has_cards && !loading && page.has_projection() && page.next.is_none();
@@ -308,18 +261,14 @@ pub(crate) fn ranking_projection(
     page: &Page,
     settings: &Value,
     loading: bool,
-    queue_visible: bool,
     coarse: bool,
     initial_scroll_y: f32,
     scroll_reset_token: u64,
     media_images: &mut MediaImageStore,
 ) -> Value {
     let plan: Option<FeedPlan> = program.feed(&catalog::feed_input(route, settings)).ok();
-    let empty_message = plan
-        .as_ref()
-        .map_or("该榜单暂无数据", |p| p.empty.as_str());
+    let empty_message = plan.as_ref().map_or("", |p| p.empty.as_str());
     let mut active_board = String::from("popular");
-    let mut active_board_label = String::from("全站热门");
     let boards: Vec<Value> = plan
         .as_ref()
         .map(|p| {
@@ -330,11 +279,8 @@ pub(crate) fn ranking_projection(
                         Action::Replace(r) => s(&r.params["board"]).to_owned(),
                         _ => String::new(),
                     };
-                    if b.active {
-                        if !id.is_empty() {
-                            active_board = id.clone();
-                        }
-                        active_board_label = b.label.clone();
+                    if b.active && !id.is_empty() {
+                        active_board = id.clone();
                     }
                     json!({
                         "id": id,
@@ -350,77 +296,41 @@ pub(crate) fn ranking_projection(
         .cards()
         .iter()
         .enumerate()
-        .map(|(i, card)| project_feed_card(i, card, true, false, media_images))
+        .map(|(i, card)| project_feed_card(i, card, true, media_images))
         .collect();
-    let count = cards.len();
-    let has_cards = count > 0;
+    let has_cards = !cards.is_empty();
     let initial_loading = loading || (!has_cards && !page.has_projection() && page.failure.is_none());
     let is_empty = !has_cards && !initial_loading && page.next.is_none();
 
-    let is_weekly = plan.as_ref().is_some_and(|p| p.picker.is_some())
-        || active_board == "weekly";
+    let is_weekly =
+        plan.as_ref().is_some_and(|p| p.picker.is_some()) || active_board == "weekly";
     let mut weekly_issues = Vec::new();
-    let mut weekly_selected_label = String::new();
-    let mut weekly_summary_meta = String::new();
     let mut weekly_loading = false;
-    let summary = if let Some(picker) = plan.as_ref().and_then(|p| p.picker.as_ref()) {
+    if let Some(picker) = plan.as_ref().and_then(|p| p.picker.as_ref()) {
         if let Some(list) = page.extra["weeklyIssues"]
             .as_array()
             .filter(|list| !list.is_empty())
         {
-            let (choices, name) = picker.choices(list);
-            let span = weekly_span(&name);
-            weekly_summary_meta = summary_text(&span, count);
+            let (choices, _) = picker.choices(list);
             for (choice, item) in choices.into_iter().zip(list.iter()) {
-                let number = num(&item["number"]);
-                let item_name = s(&item["name"]).to_owned();
-                if choice.active {
-                    weekly_selected_label = choice.label.clone();
-                }
                 weekly_issues.push(json!({
-                    "number": number,
-                    "label": choice.label,
-                    "name": item_name,
+                    "number": num(&item["number"]),
+                    "name": s(&item["name"]),
                     "active": choice.active,
                 }));
             }
-            if weekly_selected_label.is_empty()
-                && let Some(first) = weekly_issues.first()
-            {
-                weekly_selected_label = s(&first["label"]).to_owned();
-            }
-            weekly_summary_meta.clone()
         } else if loading || !page.has_projection() {
             weekly_loading = true;
-            String::new()
-        } else {
-            summary_text(&picker.title, count)
         }
-    } else {
-        let mut label = s(&page.extra["chartLabel"]);
-        if label.is_empty() {
-            label = active_board_label.as_str();
-        }
-        summary_text(label, count)
-    };
-
-    let play_label = if queue_visible && (has_cards || initial_loading) {
-        Some("播放榜单")
-    } else {
-        None
-    };
+    }
 
     json!({
         "activeBoard": active_board,
         "boards": boards,
-        "playLabel": play_label,
-        "canPlayChart": has_cards,
+        "chartLabel": s(&page.extra["chartLabel"]),
         "isWeekly": is_weekly,
         "weeklyLoading": weekly_loading,
-        "weeklySelectedLabel": weekly_selected_label,
-        "weeklySummaryMeta": weekly_summary_meta,
         "weeklyIssues": weekly_issues,
-        "summaryText": summary,
         "cards": cards,
         "loading": initial_loading,
         "empty": is_empty,
@@ -433,13 +343,7 @@ pub(crate) fn ranking_projection(
     })
 }
 
-pub(crate) fn resolve_feed_action(
-    op: &FeedActionOp,
-    program: &Program,
-    route: &Route,
-    page: &Page,
-    settings: &Value,
-) -> Action {
+pub(crate) fn resolve_feed_action(op: &FeedActionOp, page: &Page) -> Action {
     match op {
         FeedActionOp::OpenVideo { index } => page
             .cards()
@@ -473,22 +377,6 @@ pub(crate) fn resolve_feed_action(
         FeedActionOp::SelectBoard { board } => {
             Action::Replace(Route::new("ranking", json!({ "board": board })))
         }
-        FeedActionOp::OpenWeeklyMenu { .. } => {
-            let Ok(plan) = program.feed::<FeedPlan>(&catalog::feed_input(route, settings)) else {
-                return Action::None;
-            };
-            let Some(picker) = plan.picker.as_ref() else {
-                return Action::None;
-            };
-            let Some(list) = page.extra["weeklyIssues"]
-                .as_array()
-                .filter(|list| !list.is_empty())
-            else {
-                return Action::None;
-            };
-            let (choices, _) = picker.choices(list);
-            Action::Menu(choices)
-        }
         FeedActionOp::SelectWeeklyIssue {
             weekly_number,
             weekly_name,
@@ -507,7 +395,7 @@ pub(crate) fn resolve_feed_action(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Search pure helpers (migrated from src/search_ui.rs, zero UI drawing)
+// 2. Search pure helpers (zero UI drawing)
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Debug)]
@@ -521,7 +409,6 @@ struct SearchControls {
     reset_label: String,
     #[serde(rename = "resetEmptyLabel")]
     reset_empty_label: String,
-    open: bool,
     keyword: Value,
     repeat: Value,
     unit: String,
@@ -583,16 +470,6 @@ impl SearchControls {
             .as_ref()
             .map_or(Action::None, |p| bind_query(p, query))
     }
-
-    fn status(&self, total: u64, loading: bool) -> String {
-        if loading {
-            self.busy.clone()
-        } else if total > 0 {
-            format!("{total} {}", self.unit)
-        } else {
-            String::new()
-        }
-    }
 }
 
 pub(crate) fn bind_query(params: &Value, query: &str) -> Action {
@@ -653,16 +530,32 @@ fn term_state(route: &Route, term: &str) -> Term {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JumpKind {
     Video,
+    Pgc,
     Live,
     Short,
 }
 
-struct Jump {
+impl JumpKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Pgc => "pgc",
+            Self::Live => "live",
+            Self::Short => "short",
+        }
+    }
+}
+
+struct JumpTarget {
     kind: JumpKind,
-    label: String,
+    target_id: String,
+    display_host: String,
+    display_path: String,
+    part: Option<u32>,
+    start_secs: Option<u64>,
     action: Action,
     direct: bool,
 }
@@ -692,28 +585,19 @@ fn timestamp(raw: &str) -> Option<u64> {
     Some(seconds)
 }
 
-fn clock(seconds: u64) -> String {
-    if seconds >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-fn jump(raw: &str) -> Option<Jump> {
+fn jump(raw: &str) -> Option<JumpTarget> {
     let text = raw.trim();
     if text.is_empty() {
         return None;
     }
     static BARE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(BV1[0-9A-Za-z]{9,11}|(?i:av|ep|ss)[1-9][0-9]*)$").unwrap());
-    static WEB: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)https?://[^\s<>「」『』【】（）()]+").unwrap());
+    static WEB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            "(?i)https?://[^\\s<>\u{300c}\u{300d}\u{300e}\u{300f}\u{3010}\u{3011}\u{ff08}\u{ff09}()]+",
+        )
+        .unwrap()
+    });
     let bare = BARE.is_match(text);
     let url = if bare {
         let path = if matches!(text[..2].to_ascii_lowercase().as_str(), "ep" | "ss") {
@@ -743,9 +627,10 @@ fn jump(raw: &str) -> Option<Jump> {
             })
         });
         if let Some(raw_url) = candidate {
-            Url::parse(
-                raw_url.trim_end_matches(|c: char| ".,!?;:'\"’”)]】）》，。！？；".contains(c)),
-            )
+            Url::parse(raw_url.trim_end_matches(|c: char| {
+                ".,!?;:'\"\u{2019}\u{201d})]\u{3011}\u{ff09}\u{300b}\u{ff0c}\u{3002}\u{ff01}\u{ff1f}\u{ff1b}"
+                    .contains(c)
+            }))
             .ok()?
         } else {
             if text.contains(char::is_whitespace) || text.contains("://") {
@@ -766,10 +651,14 @@ fn jump(raw: &str) -> Option<Jump> {
         if path.is_empty() {
             return None;
         }
-        let display_host = host.strip_prefix("www.").unwrap_or(host);
-        return Some(Jump {
+        let display_host = host.strip_prefix("www.").unwrap_or(host).to_owned();
+        return Some(JumpTarget {
             kind: JumpKind::Short,
-            label: format!("解析并打开 B 站短链 {display_host}{path}"),
+            target_id: String::new(),
+            display_host,
+            display_path: path.to_owned(),
+            part: None,
+            start_secs: None,
             action: Action::Replace(Route::new("search", json!({"query": url.as_str()}))),
             direct: true,
         });
@@ -782,9 +671,13 @@ fn jump(raw: &str) -> Option<Jump> {
     }
     let dest = classify_bilibili_url(&url);
     if let Some(id) = dest.room_id {
-        return Some(Jump {
+        return Some(JumpTarget {
             kind: JumpKind::Live,
-            label: format!("进入直播间 {id}"),
+            target_id: id.to_string(),
+            display_host: String::new(),
+            display_path: String::new(),
+            part: None,
+            start_secs: None,
             action: Action::Go(Route::new("live", json!({"roomId": id}))),
             direct: true,
         });
@@ -793,7 +686,6 @@ fn jump(raw: &str) -> Option<Jump> {
         .video_id
         .or_else(|| dest.ep_id.map(|n| format!("ep{n}")))
         .or_else(|| dest.season_id.map(|n| format!("ss{n}")))?;
-    let part = dest.page.unwrap_or(1);
     let start = url
         .query_pairs()
         .filter(|(key, _)| key == "t")
@@ -804,26 +696,18 @@ fn jump(raw: &str) -> Option<Jump> {
                 .then(|| timestamp(raw))
                 .flatten()
         });
-    let seconds = start.unwrap_or_default();
-    let verb = if dest.target_kind == "pgc" {
-        "打开剧集"
+    let kind = if dest.target_kind == "pgc" {
+        JumpKind::Pgc
     } else {
-        "打开视频"
+        JumpKind::Video
     };
-    let mut label = format!("{verb} {id}");
-    let mut details = Vec::new();
-    if part > 1 {
-        details.push(format!("P{part}"));
-    }
-    if seconds > 0 {
-        details.push(format!("跳至 {}", clock(seconds)));
-    }
-    if !details.is_empty() {
-        label.push_str(&format!("（{}）", details.join(" · ")));
-    }
-    Some(Jump {
-        kind: JumpKind::Video,
-        label,
+    Some(JumpTarget {
+        kind,
+        target_id: id.clone(),
+        display_host: String::new(),
+        display_path: String::new(),
+        part: dest.page.filter(|&p| p > 1),
+        start_secs: start.filter(|&s| s > 0),
         action: Action::Go(Route::new(
             "detail",
             json!({
@@ -866,7 +750,7 @@ fn selection(
     program: &Program,
     route: &Route,
     draft: &str,
-    candidate: Option<Jump>,
+    candidate: Option<JumpTarget>,
     palette: bool,
 ) -> anyhow::Result<Action> {
     let p = &route.params;
@@ -885,7 +769,7 @@ fn selection(
     });
     let validated = || {
         candidate
-            .ok_or_else(|| anyhow::anyhow!("无效的直达目标"))
+            .ok_or_else(|| anyhow::anyhow!("invalid jump target"))
             .map(|jump| jump.action)
     };
     Ok(match program.discovery::<Submission>(&input)? {
@@ -898,7 +782,7 @@ fn selection(
         Submission::Draft { params } => bind_query(&params, draft),
         Submission::Suggestion { params } => bind_query(
             &params,
-            suggestion.ok_or_else(|| anyhow::anyhow!("搜索建议已失效"))?,
+            suggestion.ok_or_else(|| anyhow::anyhow!("stale search suggestion"))?,
         ),
     })
 }
@@ -937,53 +821,39 @@ pub(crate) fn search_bar_rect(
     Rect::from_xywh(input_x, field_y, input_w, field_h)
 }
 
-fn year_label(unix_seconds: u64) -> String {
-    i64::try_from(unix_seconds)
-        .ok()
-        .filter(|seconds| *seconds > 0)
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map(|date| date.year())
-        .filter(|year| *year <= 2100)
-        .map(|year| year.to_string())
-        .unwrap_or_default()
-}
-
-fn pgc_meta(dto: &Value) -> String {
-    let yr = year_label(num(&dto["pubtime"]));
-    let styles = items(&dto["styles"])
-        .iter()
-        .map(s)
-        .filter(|v| !v.is_empty())
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("/");
-    [s(&dto["seasonTypeName"]), &yr, s(&dto["areas"]), &styles]
-        .into_iter()
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-fn filter_key_for_rail(rail: &str) -> &'static str {
+fn filter_key_for_rail(rail: &str) -> &str {
     match rail {
         "search.sort" | "search.userOrder" => "order",
         "search.duration" => "duration",
         "search.pubtime" => "pubtimeRange",
         "search.tid" => "tid",
         "search.userType" => "userType",
-        _ => "order",
+        other => other.strip_prefix("search.").unwrap_or(other),
     }
 }
 
-fn fetch_search_controls(program: &Program, route: &Route, filter_open: Option<bool>) -> Option<SearchControls> {
-    let mut params = search_projection(&route.params);
-    if let Some(open) = filter_open {
-        if open {
-            params["filterOpen"] = json!(true);
-        } else if let Some(obj) = params.as_object_mut() {
-            obj.remove("filterOpen");
-        }
+fn default_filter_value(key: &str, active_tab: &str) -> Value {
+    if key == "order" {
+        return json!(if active_tab == "user" {
+            "default"
+        } else {
+            "totalrank"
+        });
     }
+    if let Some(&(_, _, numeric, choices)) = crate::bindings::routes::SEARCH_FIELDS
+        .iter()
+        .find(|&&(k, _, _, _)| k == key)
+    {
+        if numeric {
+            return json!(0);
+        }
+        return json!(choices.first().copied().unwrap_or("all"));
+    }
+    json!("all")
+}
+
+fn fetch_search_controls(program: &Program, route: &Route) -> Option<SearchControls> {
+    let params = search_projection(&route.params);
     program
         .discovery::<SearchControls>(&json!({ "type": "controls", "params": params }))
         .ok()
@@ -1001,7 +871,6 @@ pub(crate) fn search_page_projection(
     pending: bool,
     history_enabled: bool,
     show_discovery: bool,
-    filter_open_override: Option<bool>,
     ime_height: f32,
     coarse: bool,
     initial_scroll_y: f32,
@@ -1021,10 +890,8 @@ pub(crate) fn search_page_projection(
     let fallback = idle && link_page && preview.is_none() && matches;
     let discovery = idle && !fallback && trimmed_draft.is_empty() && preview.is_none();
 
-    let controls = fetch_search_controls(program, route, filter_open_override);
-    let active_tab = controls
-        .as_ref()
-        .map_or("video", |c| c.active.as_str());
+    let controls = fetch_search_controls(program, route);
+    let active_tab = controls.as_ref().map_or("video", |c| c.active.as_str());
 
     let tab_ids = ["video", "bangumi", "ft", "live", "user"];
     let tabs: Vec<Value> = controls
@@ -1043,16 +910,10 @@ pub(crate) fn search_page_projection(
                 .collect()
         })
         .unwrap_or_else(|| {
-            [
-                ("video", "视频"),
-                ("bangumi", "番剧"),
-                ("ft", "影视"),
-                ("live", "直播"),
-                ("user", "UP 主"),
-            ]
-            .into_iter()
-            .map(|(id, label)| json!({ "id": id, "label": label, "active": id == active_tab }))
-            .collect()
+            tab_ids
+                .into_iter()
+                .map(|id| json!({ "id": id, "label": "", "active": id == active_tab }))
+                .collect()
         });
 
     let filter_rows: Vec<Value> = controls
@@ -1066,17 +927,11 @@ pub(crate) fn search_page_projection(
                         .options
                         .iter()
                         .map(|opt| {
-                            let val = opt.params.get(key).cloned().unwrap_or_else(|| {
-                                if matches!(key, "duration" | "tid" | "userType") {
-                                    json!(0)
-                                } else if key == "pubtimeRange" {
-                                    json!("all")
-                                } else if active_tab == "user" {
-                                    json!("default")
-                                } else {
-                                    json!("totalrank")
-                                }
-                            });
+                            let val = opt
+                                .params
+                                .get(key)
+                                .cloned()
+                                .unwrap_or_else(|| default_filter_value(key, active_tab));
                             json!({
                                 "value": val,
                                 "label": opt.label,
@@ -1096,17 +951,21 @@ pub(crate) fn search_page_projection(
         })
         .unwrap_or_default();
 
-    let filters_open = controls.as_ref().is_some_and(|c| c.open);
+    let route_filter_open = params["filterOpen"] == true;
     let has_active_filters = controls.as_ref().is_some_and(|c| c.reset.is_some());
-    let reset_label = controls
-        .as_ref()
-        .map_or("重置筛选", |c| c.reset_label.as_str());
+    let reset_label = controls.as_ref().map_or("", |c| c.reset_label.as_str());
     let reset_empty_label = controls
         .as_ref()
-        .map_or("重置筛选条件", |c| c.reset_empty_label.as_str());
-    let empty_text = controls
-        .as_ref()
-        .map_or("没有找到相关视频", |c| c.empty.as_str());
+        .map_or("", |c| c.reset_empty_label.as_str());
+    let unit = controls.as_ref().map_or("", |c| c.unit.as_str());
+    let busy_text = controls.as_ref().map_or("", |c| c.busy.as_str());
+    let empty_text = controls.as_ref().map_or("", |c| c.empty.as_str());
+    let (follow_off_label, follow_on_label) = match controls.as_ref().map(|c| &c.card) {
+        Some(SearchResultCard::Creator {
+            follow, unfollow, ..
+        }) => (follow.label.as_str(), unfollow.label.as_str()),
+        _ => ("", ""),
+    };
 
     let direct_jump = preview.as_ref().map(|j| {
         let busy = j.kind == JumpKind::Short && link_page && loading;
@@ -1115,27 +974,13 @@ pub(crate) fn search_page_projection(
         } else {
             None
         };
-        let label = if busy {
-            "正在解析 B 站短链…"
-        } else {
-            j.label.as_str()
-        };
-        let hint = if busy {
-            "解析中"
-        } else if j.direct {
-            "Enter 直达"
-        } else {
-            "点击直达"
-        };
-        let kind = match j.kind {
-            JumpKind::Video => "video",
-            JumpKind::Live => "live",
-            JumpKind::Short => "short",
-        };
         json!({
-            "kind": kind,
-            "label": label,
-            "hint": hint,
+            "kind": j.kind.as_str(),
+            "targetId": j.target_id,
+            "displayHost": j.display_host,
+            "displayPath": j.display_path,
+            "part": j.part,
+            "startSecs": j.start_secs,
             "busy": busy,
             "error": error,
             "direct": j.direct,
@@ -1152,8 +997,6 @@ pub(crate) fn search_page_projection(
             "query": query,
             "resolvedTitle": resolved_title,
             "canOpenTarget": resolved_title.is_some(),
-            "editLabel": "修改关键词",
-            "keywordLabel": "按关键词搜索",
         }))
     } else {
         None
@@ -1185,8 +1028,6 @@ pub(crate) fn search_page_projection(
         .filter(|t| !t.is_empty())
         .collect();
     let active_suggestion = params["_activeSuggestion"].as_u64();
-    let show_suggestions =
-        preview.is_none() && !trimmed_draft.is_empty() && editing && !suggestions.is_empty();
 
     let matching_tab = page.extra["tab"] == active_tab;
     let raw_entries = if matching_tab {
@@ -1207,47 +1048,40 @@ pub(crate) fn search_page_projection(
                 videos = raw_cards
                     .iter()
                     .enumerate()
-                    .map(|(i, card)| project_feed_card(i, card, false, true, media_images))
+                    .map(|(i, card)| project_feed_card(i, card, false, media_images))
                     .collect();
             }
             "user" => {
                 let follow_pending_mid = num(&params["_followPendingMid"]);
-                let (follow_off, follow_on) = match controls.as_ref().map(|c| &c.card) {
-                    Some(SearchResultCard::Creator {
-                        follow, unfollow, ..
-                    }) => (follow.label.as_str(), unfollow.label.as_str()),
-                    _ => ("关注", "已关注"),
-                };
                 for (index, dto) in raw_entries.iter().enumerate() {
                     let mid = num(&dto["mid"]);
                     let following = dto["isFollowing"] == true || dto["following"] == true;
-                    let bio = [s(&dto["officialDesc"]), s(&dto["sign"]), "暂无简介"]
+                    let bio = [s(&dto["officialDesc"]), s(&dto["sign"])]
                         .into_iter()
                         .find(|t| !t.is_empty())
-                        .unwrap_or("暂无简介");
+                        .unwrap_or("");
                     users.push(json!({
                         "index": index,
                         "mid": decimal_id(&dto["mid"]),
                         "name": s(&dto["name"]),
                         "avatarAsset": media_images.register_asset(s(&dto["avatarResourceId"])),
                         "bio": bio,
-                        "fansText": format!("{}粉丝", count_label(num(&dto["fans"]))),
-                        "videosText": format!("{} 视频", count_label(num(&dto["videos"]))),
+                        "fans": num(&dto["fans"]),
+                        "videos": num(&dto["videos"]),
                         "isLive": dto["isLive"] == true,
                         "following": following,
                         "followPending": pending && follow_pending_mid == mid && mid != 0,
-                        "followLabel": if following { follow_on } else { follow_off },
                     }));
                 }
             }
             "bangumi" | "ft" => {
                 for (index, dto) in raw_entries.iter().enumerate() {
                     let season_id = num(&dto["seasonId"]);
-                    let mut index_show = s(&dto["indexShow"]).to_owned();
-                    let ep_count = num(&dto["epCount"]);
-                    if index_show.is_empty() && ep_count > 0 {
-                        index_show = format!("共 {ep_count} 集");
-                    }
+                    let styles: Vec<&str> = items(&dto["styles"])
+                        .iter()
+                        .map(s)
+                        .filter(|v| !v.is_empty())
+                        .collect();
                     pgc.push(json!({
                         "index": index,
                         "seasonId": season_id.to_string(),
@@ -1255,8 +1089,12 @@ pub(crate) fn search_page_projection(
                         "title": s(&dto["title"]),
                         "coverAsset": media_images.register_asset(s(&dto["coverResourceId"])),
                         "score": s(&dto["score"]),
-                        "meta": pgc_meta(dto),
-                        "indexShow": index_show,
+                        "seasonTypeName": s(&dto["seasonTypeName"]),
+                        "pubtime": num(&dto["pubtime"]),
+                        "areas": s(&dto["areas"]),
+                        "styles": styles,
+                        "indexShow": s(&dto["indexShow"]),
+                        "epCount": num(&dto["epCount"]),
                         "badge": s(&dto["badge"]),
                         "desc": s(&dto["desc"]),
                     }));
@@ -1274,7 +1112,7 @@ pub(crate) fn search_page_projection(
                         "avatarAsset": media_images.register_asset(s(&dto["avatarResourceId"])),
                         "uname": s(&dto["uname"]),
                         "isLive": is_live,
-                        "onlineText": if is_live { format!("{}人气", count_label(num(&dto["online"]))) } else { String::new() },
+                        "online": num(&dto["online"]),
                         "cateName": s(&dto["cateName"]),
                     }));
                 }
@@ -1282,11 +1120,6 @@ pub(crate) fn search_page_projection(
             _ => {}
         }
     }
-
-    let status_text = controls
-        .as_ref()
-        .map(|c| c.status(num(&page.extra["total"]), loading))
-        .unwrap_or_default();
 
     json!({
         "idle": idle,
@@ -1299,13 +1132,17 @@ pub(crate) fn search_page_projection(
         "composing": composing,
         "activeTab": active_tab,
         "tabs": tabs,
-        "filtersOpen": filters_open,
+        "routeFilterOpen": route_filter_open,
         "hasActiveFilters": has_active_filters,
         "filterRows": filter_rows,
         "resetLabel": reset_label,
         "resetEmptyLabel": reset_empty_label,
-        "statusText": status_text,
+        "total": num(&page.extra["total"]),
+        "unit": unit,
+        "busyText": busy_text,
         "emptyText": empty_text,
+        "followOffLabel": follow_off_label,
+        "followOnLabel": follow_on_label,
         "loading": loading,
         "pending": pending,
         "hasMore": page.next.is_some(),
@@ -1315,7 +1152,6 @@ pub(crate) fn search_page_projection(
         "hot": hot,
         "suggestions": suggestions,
         "activeSuggestion": active_suggestion,
-        "showSuggestions": show_suggestions,
         "directJump": direct_jump,
         "linkFallback": link_fallback,
         "issues": project_issues(page),
@@ -1331,11 +1167,7 @@ pub(crate) fn search_page_projection(
 
 pub(crate) enum SearchResolution {
     Action(Action),
-    Focus,
-    Blur,
-    EditDraft(String),
-    ClearInput,
-    Submit,
+    SyncSuggest(String),
 }
 
 pub(crate) fn resolve_search_action(
@@ -1343,20 +1175,20 @@ pub(crate) fn resolve_search_action(
     program: &Program,
     route: &Route,
     page: &Page,
-    draft: &str,
-    filter_open_override: Option<bool>,
 ) -> SearchResolution {
     let query = s(&route.params["query"]);
-    let controls = fetch_search_controls(program, route, filter_open_override);
+    let controls = fetch_search_controls(program, route);
     match op {
-        SearchActionOp::Focus => SearchResolution::Focus,
-        SearchActionOp::Blur => SearchResolution::Blur,
         SearchActionOp::Cancel => {
             SearchResolution::Action(Action::Run("ui.cancelSearch", Value::Null))
         }
-        SearchActionOp::Submit => SearchResolution::Submit,
-        SearchActionOp::ClearInput => SearchResolution::ClearInput,
-        SearchActionOp::EditDraft { text } => SearchResolution::EditDraft(text.clone()),
+        SearchActionOp::SyncQueryForSuggest { query: draft } => {
+            SearchResolution::SyncSuggest(draft.clone())
+        }
+        SearchActionOp::Submit { query: draft } => {
+            let action = submit(program, route, draft).unwrap_or(Action::None);
+            SearchResolution::Action(action)
+        }
         SearchActionOp::SelectTab { tab } => {
             let tab_ids = ["video", "bangumi", "ft", "live", "user"];
             let action = controls
@@ -1371,10 +1203,6 @@ pub(crate) fn resolve_search_action(
                 .unwrap_or(Action::None);
             SearchResolution::Action(action)
         }
-        SearchActionOp::ToggleFilters { open } => SearchResolution::Action(Action::Run(
-            "ui.control",
-            json!({ "kind": "searchFilters", "value": open }),
-        )),
         SearchActionOp::ApplyFilter { key, value } => {
             let action = controls
                 .as_ref()
@@ -1384,17 +1212,11 @@ pub(crate) fn resolve_search_action(
                         .find(|row| filter_key_for_rail(&row.rail) == *key)
                         .and_then(|row| {
                             row.options.iter().find(|opt| {
-                                let opt_val = opt.params.get(*key).cloned().unwrap_or_else(|| {
-                                    if matches!(*key, "duration" | "tid" | "userType") {
-                                        json!(0)
-                                    } else if *key == "pubtimeRange" {
-                                        json!("all")
-                                    } else if c.active == "user" {
-                                        json!("default")
-                                    } else {
-                                        json!("totalrank")
-                                    }
-                                });
+                                let opt_val = opt
+                                    .params
+                                    .get(*key)
+                                    .cloned()
+                                    .unwrap_or_else(|| default_filter_value(key, &c.active));
                                 opt_val == *value
                             })
                         })
@@ -1420,10 +1242,7 @@ pub(crate) fn resolve_search_action(
         SearchActionOp::ClearHistory => {
             SearchResolution::Action(Action::Run("search.history.clear", json!({})))
         }
-        SearchActionOp::DismissSuggestions => {
-            SearchResolution::Action(Action::Run("ui.dismissSuggestions", Value::Null))
-        }
-        SearchActionOp::OpenDirectJump => {
+        SearchActionOp::OpenDirectJump { query: draft } => {
             let action = if let Some(j) = jump(draft) {
                 if page.extra["link"] == true {
                     if !page.issues.is_empty() {
@@ -1445,11 +1264,6 @@ pub(crate) fn resolve_search_action(
             };
             SearchResolution::Action(action)
         }
-        SearchActionOp::EditLinkQuery => SearchResolution::Action(Action::Input {
-            label: "搜索视频、番剧、影视或粘贴链接".into(),
-            initial: query.into(),
-            submit: Box::new(Action::Go(Route::new("search", json!({ "query": "$input" })))),
-        }),
         SearchActionOp::SearchAsKeyword => {
             let action = page
                 .link
@@ -1528,7 +1342,7 @@ pub(crate) fn resolve_search_action(
 #[cfg(test)]
 pub(crate) fn click_control_for_test(route: &Route, label: &str) -> Action {
     let script = crate::script::Script::new().unwrap();
-    let controls = fetch_search_controls(&script.program(), route, None).unwrap();
+    let controls = fetch_search_controls(&script.program(), route).unwrap();
     let query = s(&route.params["query"]);
     if label == controls.reset_label && controls.reset.is_some() {
         return controls.reset_action(query);
@@ -1558,13 +1372,20 @@ mod tests {
         route
     }
 
+    fn resolve_replace(program: &Program, route: &Route, op: SearchActionOp) -> Route {
+        match resolve_search_action(&op, program, route, &Page::default()) {
+            SearchResolution::Action(act) => replace(act),
+            SearchResolution::SyncSuggest(q) => panic!("unexpected SyncSuggest({q})"),
+        }
+    }
+
     #[test]
     fn search_projection_filters_unsafe_and_preserves_independent_tab_orders() {
         let params = json!({
             "tab": "users",
-            "query": "秘密",
+            "query": "secret-term",
             "cursor": "opaque",
-            "_suggestions": ["词"],
+            "_suggestions": ["term"],
             "_search": { "url": "https://example.invalid/media" },
             "tid": u64::MAX,
             "order": "/private/key",
@@ -1572,31 +1393,46 @@ mod tests {
         });
         assert_eq!(search_projection(&params), json!({ "tab": "users" }));
 
+        let program = crate::script::Script::new().unwrap().program();
         let video = Route::new(
             "search",
             json!({
-                "query": "现场",
+                "query": "concert",
                 "order": "click",
                 "tid": 3,
                 "duration": 2,
                 "pubtimeRange": "1d",
                 "page": 2,
                 "cursor": "page-2",
-                "_suggestions": ["现场版"],
+                "_suggestions": ["concert live"],
                 "_activeSuggestion": 0
             }),
         );
-        let user = replace(click_control_for_test(&video, "UP 主"));
+        let user = resolve_replace(&program, &video, SearchActionOp::SelectTab { tab: "user" });
         for key in ["order", "page", "cursor", "_suggestions", "_activeSuggestion"] {
             assert!(user.params[key].is_null());
         }
-        let user = replace(click_control_for_test(&user, "粉丝数最多"));
-        let user = replace(click_control_for_test(&user, "认证用户"));
+        let user = resolve_replace(
+            &program,
+            &user,
+            SearchActionOp::ApplyFilter {
+                key: "order",
+                value: json!("fans"),
+            },
+        );
+        let user = resolve_replace(
+            &program,
+            &user,
+            SearchActionOp::ApplyFilter {
+                key: "userType",
+                value: json!(3),
+            },
+        );
         assert_eq!(user.params["userType"], 3);
-        let video = replace(click_control_for_test(&user, "视频"));
+        let video = resolve_replace(&program, &user, SearchActionOp::SelectTab { tab: "video" });
         assert_eq!(video.params["order"], "click");
         assert_eq!(video.params["tid"], 3);
-        let reset = replace(click_control_for_test(&video, "重置筛选"));
+        let reset = resolve_replace(&program, &video, SearchActionOp::ResetFilters);
         for key in ["order", "tid", "duration", "pubtimeRange"] {
             assert!(reset.params[key].is_null());
         }
@@ -1605,7 +1441,7 @@ mod tests {
     #[test]
     fn jump_classification_and_submission_rules_stay_exact() {
         for term in [
-            "普通关键词",
+            "plain keyword",
             "https://example.org/video/av123",
             "https://b23.tv.example.com/abc",
             "https://name@b23.tv/abc",
@@ -1621,23 +1457,36 @@ mod tests {
             "ss1234",
             "BV1xx411c7mD",
             "b23.tv/fixture",
-            "分享 https://bili2233.cn/234。",
+            "share https://bili2233.cn/234\u{3002}",
         ] {
             assert!(is_jump(term), "{term}");
         }
 
         let route = Route::new(
             "search",
-            json!({ "_suggestions": ["初音", "初音 现场"], "_activeSuggestion": 1 }),
+            json!({ "_suggestions": ["vocaloid", "vocaloid live"], "_activeSuggestion": 1 }),
         );
-        let search = replace(test_submit(&route, "初音"));
-        assert_eq!(search.params["query"], "初音 现场");
+        let search = replace(test_submit(&route, "vocaloid"));
+        assert_eq!(search.params["query"], "vocaloid live");
 
-        let url = "分享 https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m23s";
-        assert_eq!(
-            jump(url).unwrap().label,
-            "打开视频 BV1xx411c7mD（P2 · 跳至 01:23）"
-        );
+        let url = "share https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m23s";
+        let target_jump = jump(url).unwrap();
+        assert_eq!(target_jump.kind, JumpKind::Video);
+        assert_eq!(target_jump.target_id, "BV1xx411c7mD");
+        assert_eq!(target_jump.part, Some(2));
+        assert_eq!(target_jump.start_secs, Some(83));
+        assert!(target_jump.direct);
+
+        let pgc_jump = jump("ss1234").unwrap();
+        assert_eq!(pgc_jump.kind, JumpKind::Pgc);
+        assert_eq!(pgc_jump.target_id, "ss1234");
+        assert!(!pgc_jump.direct);
+
+        let short_jump = jump("https://www.b23.tv/abc123/").unwrap();
+        assert_eq!(short_jump.kind, JumpKind::Short);
+        assert_eq!(short_jump.display_host, "b23.tv");
+        assert_eq!(short_jump.display_path, "/abc123");
+
         let Action::Go(target) = test_submit(&route, url) else {
             panic!("expected detail");
         };
@@ -1665,22 +1514,23 @@ mod tests {
             "partId": "42",
             "tile": {
                 "aid": 200,
-                "creator": "音乐现场",
+                "creator": "Music Live",
                 "authorId": "10001",
                 "playCount": 1_257_000,
                 "durationMs": 3_901_000,
-                "editorialNote": "短评"
+                "editorialNote": "Editor pick"
             }
         });
         let card = Card {
-            title: "晴天 · 现场版".into(),
+            title: "Sunny Day Live".into(),
             meta: "display fallback".into(),
             cover: "http://127.0.0.1:18080/media/secret".into(),
             badge: "1:05:01".into(),
             action: Action::Go(Route::new("detail", params.clone())),
         };
         let mut page = Page::default();
-        page.clips = Some(vec![card.clone()]);
+        page.clips = Some(vec![card]);
+        page.extra = json!({ "chartLabel": "Hot Chart" });
         let script = crate::script::Script::new().unwrap();
         let proj = ranking_projection(
             &script.program(),
@@ -1688,17 +1538,21 @@ mod tests {
             &page,
             &json!({ "enablePlayQueue": true }),
             false,
-            true,
             false,
             0.0,
             0,
             &mut store,
         );
+        assert_eq!(proj["chartLabel"], "Hot Chart");
+        assert!(proj.get("playLabel").is_none());
+        assert!(proj.get("summaryText").is_none());
         let projected_card = &proj["cards"][0];
         assert!(projected_card["coverAsset"].as_str().unwrap().starts_with("m:"));
         assert!(!projected_card.to_string().contains("127.0.0.1"));
+        assert!(projected_card.get("durationText").is_none());
+        assert_eq!(projected_card["durationMs"], 3_901_000);
         assert_eq!(projected_card["rank"], 1);
-        assert_eq!(projected_card["editorialNote"], "短评");
+        assert_eq!(projected_card["editorialNote"], "Editor pick");
         assert_eq!(projected_card["mediaKey"], "BV123");
 
         let Action::Run("ui.tile", menu) = resolve_feed_action(
@@ -1706,10 +1560,7 @@ mod tests {
                 index: 0,
                 anchor: [10.0, 20.0, 200.0, 180.0],
             },
-            &script.program(),
-            &Route::root("ranking"),
             &page,
-            &json!({}),
         ) else {
             panic!("expected ui.tile action");
         };
@@ -1721,21 +1572,70 @@ mod tests {
     }
 
     #[test]
-    fn weekly_summary_and_pgc_meta_helpers_match_expected_labels() {
-        let span = weekly_span("每周必看第 371 期 05.01-05.07");
-        assert_eq!(summary_text(&span, 12), "05.01 - 05.07 · 共 12 个视频");
-        assert_eq!(summary_text("", 0), "");
-        assert_eq!(summary_text("", 3), "共 3 个视频");
-        assert_eq!(count_label(1_257_000), "125.7万");
-        assert_eq!(count_label(10_000), "1.0万");
-        assert_eq!(count_label(12_500), "1.3万");
-        assert_eq!(count_label(100_000_000), "1.0亿");
-        let pgc = json!({
-            "seasonTypeName": "番剧",
-            "pubtime": 1_700_000_000,
-            "areas": "日本",
-            "styles": ["奇幻", "", "冒险", "热血"]
+    fn search_page_projection_emits_raw_entities_and_sync_suggest_resolution() {
+        let script = crate::script::Script::new().unwrap();
+        let program = script.program();
+        let mut store = MediaImageStore::new();
+        let mut page = Page::default();
+        page.extra = json!({
+            "tab": "bangumi",
+            "total": 12,
+            "items": [{
+                "seasonId": 4567,
+                "title": "Sample Series",
+                "coverResourceId": "http://127.0.0.1:18080/media/pgc1",
+                "score": "9.6",
+                "seasonTypeName": "Anime",
+                "pubtime": 1_700_000_000,
+                "areas": "JP",
+                "styles": ["Fantasy", "", "Adventure"],
+                "indexShow": "Ep 12",
+                "epCount": 12,
+                "badge": "VIP",
+                "desc": "Synopsis"
+            }]
         });
-        assert_eq!(pgc_meta(&pgc), "番剧 · 2023 · 日本 · 奇幻/冒险");
+        let route = Route::new(
+            "search",
+            json!({ "query": "sample", "tab": "bangumi", "filterOpen": true }),
+        );
+        let proj = search_page_projection(
+            &program,
+            &route,
+            &page,
+            "sample",
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            0.0,
+            false,
+            0.0,
+            &mut store,
+        );
+        assert_eq!(proj["routeFilterOpen"], true);
+        assert_eq!(proj["total"], 12);
+        assert!(proj.get("filtersOpen").is_none());
+        assert!(proj.get("showSuggestions").is_none());
+        assert!(proj.get("statusText").is_none());
+        assert_eq!(proj["pgc"][0]["seasonId"], "4567");
+        assert_eq!(proj["pgc"][0]["pubtime"], 1_700_000_000);
+        assert_eq!(proj["pgc"][0]["styles"], json!(["Fantasy", "Adventure"]));
+        assert_eq!(proj["pgc"][0]["epCount"], 12);
+        assert!(proj["pgc"][0].get("meta").is_none());
+
+        assert!(matches!(
+            resolve_search_action(
+                &SearchActionOp::SyncQueryForSuggest {
+                    query: "abc".into(),
+                },
+                &program,
+                &route,
+                &page,
+            ),
+            SearchResolution::SyncSuggest(q) if q == "abc"
+        ));
     }
 }

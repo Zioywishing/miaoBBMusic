@@ -12,11 +12,25 @@ type Input =
 
 type Target = 'library' | 'lyrics';
 type Plan =
-  | { action: 'input' | 'discard' | 'report' | 'resume' | 'process' | 'save' }
+  | { action: 'input'; prompt?: string | undefined }
+  | { action: 'discard' | 'report' | 'resume' | 'process' | 'save' }
   | { action: 'notice'; message: string }
   | { action: 'open'; kind: 'json' | 'lyrics'; target: Target }
   | { action: 'export'; extension: 'json' | 'm3u8' | 'lrc'; target: Target }
   | { action: 'controllerOpen' | 'controllerSave' | 'desktopOpen' | 'desktopSave' };
+
+function desktopPrompt(method: string): string | undefined {
+  switch (method) {
+    case 'library.importJson':
+      return '输入要合并的 .json 备份文件完整路径';
+    case 'library.exportJson':
+      return '保存到新的 .json 文件，输入完整路径';
+    case 'library.exportM3u8':
+      return '导出为 .m3u8 播放列表，输入完整路径';
+    default:
+      return undefined;
+  }
+}
 
 function selection(method: string, op: string | null): Plan {
   switch (method) {
@@ -39,7 +53,10 @@ export function documentsEvent(event: Input): Plan {
   switch (event.type) {
     case 'pick': {
       // Desktop uses the existing path editor and exclusive file writers.
-      if (!event.native) return { action: 'input' };
+      if (!event.native) {
+        const prompt = desktopPrompt(event.method);
+        return prompt !== undefined ? { action: 'input', prompt } : { action: 'input' };
+      }
       const plan = selection(event.method, event.op);
       return plan.action !== 'input' && event.busy
         ? { action: 'notice', message: '请先完成当前操作' }

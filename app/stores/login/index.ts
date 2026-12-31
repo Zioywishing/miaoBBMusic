@@ -45,6 +45,7 @@ export interface LoginStore {
   readonly account: Accessor<LoginAccountView>;
   readonly links: Accessor<readonly LoginQuickLink[]>;
   sync(input: LoginProjection): void;
+  reset(): void;
   openAccountSpace(): void;
   openQuickLink(dest: LoginQuickLinkDest): void;
   logout(): void;
@@ -175,6 +176,23 @@ export function createLoginStore(
     });
   }
 
+  function reset(): void {
+    batch(() => {
+      if (untrack(status) !== '') status('');
+      if (untrack(sessionExpired)) sessionExpired(false);
+      if (untrack(pending)) pending(false);
+      if (untrack(loading)) loading(false);
+      if (untrack(authenticated)) authenticated(false);
+      if (untrack(hasQr)) hasQr(false);
+      if (untrack(rawQrAsset) !== '') rawQrAsset('');
+      if (untrack(rawError) !== '') rawError('');
+      if (untrack(userName) !== '') userName('');
+      if (untrack(userUid) !== '') userUid('');
+      if (untrack(userMid) !== '0') userMid('0');
+      if (untrack(userAvatarAsset) !== '') userAvatarAsset('');
+    });
+  }
+
   function openAccountSpace(): void {
     const current = untrack(account);
     if (!current.canOpenSpace) return;
@@ -231,6 +249,7 @@ export function createLoginStore(
     account,
     links,
     sync,
+    reset,
     openAccountSpace,
     openQuickLink,
     logout,

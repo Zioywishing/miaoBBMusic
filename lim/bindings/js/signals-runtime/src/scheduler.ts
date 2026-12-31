@@ -97,6 +97,14 @@ export function hasPendingDisposals(): boolean {
 }
 
 /**
+ * Returns the total number of queued deferred scope retirements and native resource
+ * disposal entries currently awaiting flush.
+ */
+export function pendingDisposalCount(): number {
+  return deferredScopes.length + deferredEntries.length;
+}
+
+/**
  * Returns the number of historical failed deferred resource entries (owned or standalone)
  * currently awaiting explicit retry via `flushDeferredDisposals()` or `scope.dispose()`.
  */

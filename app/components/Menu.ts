@@ -33,6 +33,7 @@ import {
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import type { ScrollControllerHandle } from '../native/scroll';
 import { color4f, type ThemePalette } from '../theme/tokens';
+import { clamp } from '../utils/collections';
 import { Column, Row } from './Flex';
 import { Icon } from './Icon';
 import type { IconName } from './icons/lucide';
@@ -162,12 +163,6 @@ const OPTION = dp(37.6);
 const TOGGLE_PAD_X = dp(10.4);
 const TOGGLE_ROW_HEIGHT = 44 + dp(8.8) * 2;
 const DEFAULT_TOGGLE_SUBTITLE = '开启后不再同步新播放';
-
-function clamp(v: number, min: number, max: number): number {
-  if (v < min) return min;
-  if (v > max) return max;
-  return v;
-}
 
 function kindInset(kind: MenuKind): number {
   return kind === 'detail' ? 1 + dp(4.8) : 5;

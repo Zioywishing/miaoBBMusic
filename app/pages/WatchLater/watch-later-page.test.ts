@@ -41,11 +41,14 @@ import {
 } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
-  DEFAULT_WATCH_LATER_TOP_TABS,
+  WATCH_LATER_AUTH_GATE,
   buildWatchLaterRows,
   computeWatchLaterColumns,
   createWatchLaterStore,
+  formatWatchLaterVideoItem,
+  isWatchLaterItemWatched,
 } from '../../stores/watchLater';
+import { createTsOverlayStore } from '../../stores/overlay';
 import {
   DARK_PALETTE,
   HIT_TARGET_MIN,
@@ -124,20 +127,20 @@ function makeVideoItem(
     author: `UP主${index}`,
     authorId: `${10000 + index}`,
     canOpenAuthor: true,
-    durationText: '12:34',
-    playCountText: '12.3万',
-    statusText: '',
-    timeText: '',
-    progress: 0.4,
+    durationMs: 754_000,
+    positionMs: 301_600,
+    playCount: 123_000,
+    watchedAtMs: 0,
+    order: 0,
+    business: 'archive',
+    badge: '',
+    showTitle: '',
     watched: false,
     unavailable: false,
-    isLive: false,
     liveOnline: false,
-    isArticle: false,
     canOpen: true,
     hasMenu: true,
     canRemove: true,
-    dateBucket: 0,
     ...overrides,
   };
 }
@@ -155,10 +158,9 @@ function makeUnavailableItem(
     author: '',
     authorId: '',
     canOpenAuthor: false,
-    durationText: '',
-    playCountText: '',
-    statusText: WATCH_LATER_UNAVAILABLE_SUBTITLE,
-    progress: null,
+    durationMs: 0,
+    positionMs: 0,
+    playCount: 0,
     watched: false,
     unavailable: true,
     canOpen: false,
@@ -172,29 +174,14 @@ function makeProjection(overrides: Partial<WatchLaterProjection> = {}): WatchLat
   const items = overrides.items ?? [];
   const totalCount = overrides.totalCount ?? items.length;
   const watchedCount =
-    overrides.watchedCount ?? items.filter((item) => item.watched && !item.unavailable).length;
-  const filterPending = overrides.filterPending ?? false;
-  const loading = overrides.loading ?? false;
-  const allLabel = overrides.allLabel ?? (loading ? '全部' : `全部 ${totalCount}`);
-  const unfinishedLabel =
-    overrides.unfinishedLabel ??
-    (loading ? '未看完' : `未看完 ${Math.max(0, totalCount - watchedCount)}`);
+    overrides.watchedCount ?? items.filter((item) => isWatchLaterItemWatched(item)).length;
   return {
-    gate: null,
-    topTabs: DEFAULT_WATCH_LATER_TOP_TABS,
-    loading,
+    authRequired: false,
+    loading: false,
     pending: false,
-    filterPending,
-    allLabel,
-    unfinishedLabel,
+    filterPending: false,
     totalCount,
     watchedCount,
-    queueVisible: true,
-    showQueue: totalCount > 0,
-    hasCleanMenu: totalCount > 0,
-    emptyText: filterPending ? '列表里的视频都看完了' : '稍后再看列表为空',
-    hintText: filterPending ? '' : '可在任意视频卡片「⋯」或播放页一键加入',
-    resetLabel: filterPending ? allLabel : null,
     items,
     coarse: false,
     initialScrollY: 0,
@@ -604,7 +591,9 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
 
     expect(buildWatchLaterRows([], 4)).toEqual([]);
 
-    const items = Array.from({ length: 11 }, (_, i) => makeVideoItem({ index: i }));
+    const items = Array.from({ length: 11 }, (_, i) =>
+      formatWatchLaterVideoItem(makeVideoItem({ index: i })),
+    );
     const rows4 = buildWatchLaterRows(items, 4);
     expect(rows4).toHaveLength(3);
     expect(rows4[0]!.items.map((x) => x.index)).toEqual([0, 1, 2, 3]);
@@ -617,27 +606,39 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     expect(rows1.map((r) => r.items[0]!.index)).toEqual([0, 1, 2]);
   });
 
-  test('computes playableCount, guards actions, and maps semantic methods to WatchLaterActionIntent', () => {
+  test('computes playableCount, TS watched filtering, overlay clean menu, reset(), and WatchLaterActionIntent', () => {
     const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => intents.push(intent);
+    const overlay = createTsOverlayStore(emit);
+    const queueVisibleSig = signal(true);
     const store = createWatchLaterStore(
+      { emitIntent: emit, queueVisible: queueVisibleSig, overlay },
       makeProjection({
         items: [
-          makeVideoItem({ index: 0, canOpen: true, unavailable: false }),
-          makeUnavailableItem({ index: 1 }),
-          makeVideoItem({ index: 2, canOpen: false, unavailable: false }),
+          makeVideoItem({ index: 0, id: 'BV1OPEN0000', canOpen: true, unavailable: false }),
+          makeUnavailableItem({ index: 1, id: 'BV1DEAD0001' }),
+          makeVideoItem({
+            index: 2,
+            id: 'BV1NEAR95',
+            canOpen: false,
+            unavailable: false,
+            durationMs: 100_000,
+            positionMs: 96_000,
+            watched: false,
+          }),
         ],
         totalCount: 3,
-        watchedCount: 1,
-        queueVisible: true,
-        showQueue: true,
-        hasCleanMenu: true,
+        watchedCount: 0,
       }),
-      (intent) => intents.push(intent),
     );
 
     expect(store.playableCount()).toBe(1);
     expect(store.canPlayQueue()).toBeTrue();
+    // Item 2 has positionMs/durationMs >= 0.95 so TS marks it as watched automatically
+    expect(store.watchedCount()).toBe(1);
     expect(store.unfinishedCount()).toBe(2);
+    expect(store.allLabel()).toBe('全部 3');
+    expect(store.unfinishedLabel()).toBe('未看完 2');
     expect(store.activeTopTab()).toBe('later');
     expect(store.activeFilter()).toBe('all');
 
@@ -646,16 +647,15 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     store.setFilter(false);
     expect(intents).toEqual([]);
 
-    // Valid intents
+    // Valid intents (stable IDs, no index)
     store.switchTopTab('cloud');
     store.setFilter(true);
     store.playAll();
     store.enqueueAll();
-    store.openCleanMenu([10, 20, 44, 44]);
-    store.openItem(0);
+    store.openItem('BV1OPEN0000');
     store.openAuthor('10000');
-    store.openItemMenu(0, [100, 200, 36, 36]);
-    store.removeItem(1);
+    store.openItemMenu('BV1OPEN0000', [100, 200, 36, 36]);
+    store.removeItem('BV1DEAD0001');
     store.goLogin();
 
     expect(intents).toEqual([
@@ -663,31 +663,70 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
       { kind: 'watchLaterAction', op: 'setFilter', pending: true },
       { kind: 'watchLaterAction', op: 'playAll' },
       { kind: 'watchLaterAction', op: 'enqueueAll' },
-      { kind: 'watchLaterAction', op: 'openCleanMenu', anchor: [10, 20, 44, 44] },
-      { kind: 'watchLaterAction', op: 'openItem', index: 0 },
+      { kind: 'watchLaterAction', op: 'openItem', id: 'BV1OPEN0000' },
       { kind: 'watchLaterAction', op: 'openAuthor', mid: '10000' },
-      { kind: 'watchLaterAction', op: 'openItemMenu', index: 0, anchor: [100, 200, 36, 36] },
-      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1DEAD0001' },
+      {
+        kind: 'watchLaterAction',
+        op: 'openItemMenu',
+        id: 'BV1OPEN0000',
+        anchor: [100, 200, 36, 36],
+      },
+      { kind: 'watchLaterAction', op: 'removeItem', id: 'BV1DEAD0001' },
       { kind: 'watchLaterAction', op: 'goLogin' },
     ]);
 
-    // Blocked intents: unavailable openItem/openItemMenu, non-openable item, blank author
+    // Clean menu opens via TsOverlayStore -> confirm -> clearViewed / clearAll
     intents.length = 0;
-    store.openItem(1);
-    store.openItem(2);
-    store.openItemMenu(1);
+    store.openCleanMenu([10, 20, 44, 44]);
+    const menuOverlay = overlay.active();
+    expect(menuOverlay?.kind).toBe('menu');
+    if (menuOverlay?.kind === 'menu') {
+      expect(menuOverlay.items.map((item) => item.label)).toEqual([
+        '清除已看完视频',
+        '清空稍后再看',
+      ]);
+    }
+    expect(overlay.selectMenu(0)).toBeTrue();
+    expect(overlay.active()?.kind).toBe('confirm');
+    intents.length = 0;
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'clearViewed' }]);
+
+    store.openCleanMenu([10, 20, 44, 44]);
+    expect(overlay.selectMenu(1)).toBeTrue();
+    expect(overlay.active()?.kind).toBe('confirm');
+    intents.length = 0;
+    expect(overlay.confirmActive()).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'clearAll' }]);
+
+    // filterPending filters watched items cleanly in TS
+    store.sync(
+      makeProjection({
+        items: [
+          makeVideoItem({ index: 0, id: 'BV1KEEP', durationMs: 100_000, positionMs: 20_000 }),
+          makeVideoItem({ index: 1, id: 'BV1DONE', durationMs: 100_000, positionMs: 95_000 }),
+        ],
+        totalCount: 2,
+        watchedCount: 1,
+        filterPending: true,
+      }),
+    );
+    expect(store.items().map((it) => it.id)).toEqual(['BV1KEEP']);
+
+    // Blocked intents: unavailable openItem/openItemMenu, empty id, blank author
+    intents.length = 0;
+    store.openItem('');
+    store.openItem('BV1DONE');
+    store.openItemMenu('');
     store.openAuthor('   ');
     expect(intents).toEqual([]);
 
     // When all items are unavailable, playableCount === 0 disables playAll & enqueueAll
     store.sync(
       makeProjection({
-        items: [makeUnavailableItem({ index: 0 })],
+        items: [makeUnavailableItem({ index: 0, id: 'BV1DEAD0000' })],
         totalCount: 1,
         watchedCount: 0,
-        queueVisible: true,
-        showQueue: true,
-        hasCleanMenu: true,
       }),
     );
     expect(store.playableCount()).toBe(0);
@@ -696,8 +735,14 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     store.enqueueAll();
     expect(intents).toEqual([]);
 
-    // Syncing null resets cleanly to default projection
-    store.sync(null);
+    // Reactive queueVisible reflects deps.queueVisible()
+    queueVisibleSig(false);
+    expect(store.queueVisible()).toBeFalse();
+    queueVisibleSig(true);
+    expect(store.queueVisible()).toBeTrue();
+
+    // reset() restores defaults cleanly
+    store.reset();
     expect(store.items()).toHaveLength(0);
     expect(store.playableCount()).toBe(0);
     expect(store.showQueue()).toBeFalse();
@@ -726,26 +771,26 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     expect(store.loadFailure()).toBeNull();
   });
 
-  test('emits stable id on removeItem even when locating by explicit id after index shift', () => {
+  test('emits non-empty stable id on removeItem and ignores empty or unknown ids', () => {
     const intents: UiIntent[] = [];
     const store = createWatchLaterStore(
+      (intent) => intents.push(intent),
       makeProjection({
         items: [
           makeVideoItem({ index: 0, id: 'BV1SHIFT_A', canRemove: true }),
           makeVideoItem({ index: 1, id: 'BV1SHIFT_B', canRemove: true }),
         ],
       }),
-      (intent) => intents.push(intent),
     );
 
-    store.removeItem(0, 'BV1SHIFT_B');
-    expect(intents).toEqual([
-      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1SHIFT_B' },
-    ]);
+    store.removeItem('BV1SHIFT_B');
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'removeItem', id: 'BV1SHIFT_B' }]);
 
-    // Missing explicit id emits nothing.
+    // Empty or missing id emits nothing.
     intents.length = 0;
-    store.removeItem(0, 'BV1MISSING');
+    store.removeItem('');
+    store.removeItem('   ');
+    store.removeItem('BV1MISSING');
     expect(intents).toEqual([]);
   });
 });
@@ -764,16 +809,11 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
 
     const intents: UiIntent[] = [];
     const store = createWatchLaterStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
-        gate: {
-          icon: 'later',
-          title: '',
-          hint: WATCH_LATER_GATE_DEFAULT_HINT,
-          buttonLabel: WATCH_LATER_GATE_DEFAULT_ACTION,
-        },
+        authRequired: true,
         items: [],
       }),
-      (intent) => intents.push(intent),
     );
 
     activeApp = mountLimApp(
@@ -807,12 +847,13 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     // No VirtualList scroll surface while unauthenticated
     expect(harness.activeScrolls.size).toBe(0);
 
-    // Gate heading + login button
+    // Gate heading + hint + login button
     expect(
       harness.findA11yNodes(
-        (s) => s.role === A11yRole.Heading && s.label === WATCH_LATER_GATE_DEFAULT_HINT,
+        (s) => s.role === A11yRole.Heading && s.label === WATCH_LATER_AUTH_GATE.title,
       ),
     ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === WATCH_LATER_GATE_DEFAULT_HINT)).toHaveLength(1);
     const loginBtns = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === WATCH_LATER_GATE_DEFAULT_ACTION,
     );
@@ -840,18 +881,24 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
 
     const intents: UiIntent[] = [];
     const items = [
-      makeVideoItem({ index: 0, watched: false, statusText: '看到 02:15' }),
-      makeVideoItem({ index: 1, watched: true, statusText: '已看完', progress: 1 }),
-      makeVideoItem({ index: 2, watched: false, playCountText: '8.8万' }),
+      makeVideoItem({ index: 0, watched: false, durationMs: 300_000, positionMs: 135_000 }),
+      makeVideoItem({ index: 1, watched: true, durationMs: 300_000, positionMs: 300_000 }),
+      makeVideoItem({
+        index: 2,
+        watched: false,
+        durationMs: 300_000,
+        positionMs: 0,
+        playCount: 88_000,
+      }),
     ];
     const store = createWatchLaterStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
         items,
         totalCount: 3,
         watchedCount: 1,
         filterPending: false,
       }),
-      (intent) => intents.push(intent),
     );
 
     activeApp = mountLimApp(
@@ -940,16 +987,16 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     const reduced = signal(false);
 
     const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => intents.push(intent);
+    const overlay = createTsOverlayStore(emit);
+    const queueVisibleSig = signal(true);
     const store = createWatchLaterStore(
+      { emitIntent: emit, queueVisible: queueVisibleSig, overlay },
       makeProjection({
         loading: true,
         items: [],
         totalCount: 0,
-        queueVisible: true,
-        showQueue: false,
-        hasCleanMenu: false,
       }),
-      (intent) => intents.push(intent),
     );
 
     activeApp = mountLimApp(
@@ -991,9 +1038,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         items: [makeVideoItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
         totalCount: 2,
         watchedCount: 0,
-        queueVisible: true,
-        showQueue: true,
-        hasCleanMenu: true,
       }),
     );
     flushAll();
@@ -1017,15 +1061,19 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(harness.interactions.dispatchClick(playBtn)).toBeTrue();
     expect(harness.interactions.dispatchClick(enqueueBtn)).toBeTrue();
     expect(harness.interactions.dispatchClick(cleanBtn)).toBeTrue();
-    expect(intents).toHaveLength(3);
-    expect(intents[0]).toEqual({ kind: 'watchLaterAction', op: 'playAll' });
-    expect(intents[1]).toEqual({ kind: 'watchLaterAction', op: 'enqueueAll' });
-    expect(intents[2]).toMatchObject({ kind: 'watchLaterAction', op: 'openCleanMenu' });
-    if (intents[2]?.kind === 'watchLaterAction' && intents[2].op === 'openCleanMenu') {
-      expect(intents[2].anchor).toHaveLength(4);
-      expect(intents[2].anchor![2]).toBeGreaterThan(0);
-      expect(intents[2].anchor![3]).toBeGreaterThan(0);
+    expect(intents.slice(0, 2)).toEqual([
+      { kind: 'watchLaterAction', op: 'playAll' },
+      { kind: 'watchLaterAction', op: 'enqueueAll' },
+    ]);
+    // Clicking clean button opens pure-TS overlay menu (with anchor box > 0)
+    const activeMenu = overlay.active();
+    expect(activeMenu?.kind).toBe('menu');
+    if (activeMenu?.kind === 'menu') {
+      expect(activeMenu.anchor.width).toBeGreaterThan(0);
+      expect(activeMenu.anchor.height).toBeGreaterThan(0);
+      expect(activeMenu.items.map((item) => item.label)).toEqual(['清空稍后再看']);
     }
+    overlay.dismiss(true);
 
     // 3. All unavailable -> playableCount === 0 -> playAll & enqueueAll dimmed and disabled
     intents.length = 0;
@@ -1035,9 +1083,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         items: [makeUnavailableItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
         totalCount: 2,
         watchedCount: 0,
-        queueVisible: true,
-        showQueue: true,
-        hasCleanMenu: true,
       }),
     );
     flushAll();
@@ -1051,15 +1096,13 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(intents).toEqual([]);
 
     // 4. queueVisible === false hides Play All & Enqueue All while preserving Clean Menu
+    queueVisibleSig(false);
     store.sync(
       makeProjection({
         loading: false,
         items: [makeVideoItem({ index: 0 })],
         totalCount: 1,
         watchedCount: 0,
-        queueVisible: false,
-        showQueue: true,
-        hasCleanMenu: true,
       }),
     );
     flushAll();
@@ -1075,8 +1118,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     );
     expect(remainingCleanBtns).toHaveLength(1);
     expect(harness.interactions.dispatchClick(remainingCleanBtns[0]!)).toBeTrue();
-    expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openCleanMenu' });
+    expect(overlay.active()?.kind).toBe('menu');
+    overlay.dismiss(true);
 
     expect(WATCH_LATER_TOOLBAR_HEIGHT).toBe(HIT_TARGET_MIN);
 
@@ -1105,9 +1148,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       title: '高清 4K 风景纪录片',
       author: '风光摄影师',
       authorId: '54321',
-      durationText: '18:45',
-      statusText: '看到 05:12',
-      progress: 0.35,
+      durationMs: 1_125_000,
+      positionMs: 312_000,
     });
     const unavailableItem = makeUnavailableItem({
       index: 1,
@@ -1117,12 +1159,12 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     });
 
     const store = createWatchLaterStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
         items: [normalItem, unavailableItem],
         totalCount: 2,
         watchedCount: 0,
       }),
-      (intent) => intents.push(intent),
     );
 
     activeApp = mountLimApp(
@@ -1155,7 +1197,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     )[0]!;
     expect(harness.a11yNodes.get(normalCardNode)?.disabled).toBeFalse();
     expect(harness.interactions.dispatchClick(normalCardNode)).toBeTrue();
-    expect(intents[0]).toEqual({ kind: 'watchLaterAction', op: 'openItem', index: 0 });
+    expect(intents[0]).toEqual({ kind: 'watchLaterAction', op: 'openItem', id: 'BV1GOOD0001' });
 
     const authorLink = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '风光摄影师',
@@ -1167,7 +1209,11 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       (s) => s.role === A11yRole.Button && s.label === '更多操作 高清 4K 风景纪录片',
     )[0]!;
     expect(harness.interactions.dispatchClick(moreMenuBtn)).toBeTrue();
-    expect(intents[2]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+    expect(intents[2]).toMatchObject({
+      kind: 'watchLaterAction',
+      op: 'openItemMenu',
+      id: 'BV1GOOD0001',
+    });
 
     // Secondary click (right-click) opens item menu with resolved anchor box
     intents.length = 0;
@@ -1175,7 +1221,11 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       harness.interactions.dispatchClick(normalCardNode, makeSecondaryPointer(320, 260)),
     ).toBeTrue();
     expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+    expect(intents[0]).toMatchObject({
+      kind: 'watchLaterAction',
+      op: 'openItemMenu',
+      id: 'BV1GOOD0001',
+    });
     if (intents[0]?.kind === 'watchLaterAction' && intents[0].op === 'openItemMenu') {
       expect(intents[0].anchor).toHaveLength(4);
       expect(intents[0].anchor![2]).toBeGreaterThan(0);
@@ -1192,7 +1242,11 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     });
     expect(harness.interactions.dispatchLongPress(normalCardNode, touchPointer)).toBeTrue();
     expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+    expect(intents[0]).toMatchObject({
+      kind: 'watchLaterAction',
+      op: 'openItemMenu',
+      id: 'BV1GOOD0001',
+    });
 
     intents.length = 0;
     harness.interactions.dispatchPress(normalCardNode, false, 1, {
@@ -1277,9 +1331,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(intents).toEqual([]);
 
     expect(harness.interactions.dispatchClick(removeBtn)).toBeTrue();
-    expect(intents).toEqual([
-      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1GONE0002' },
-    ]);
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'removeItem', id: 'BV1GONE0002' }]);
 
     activeApp.unmount();
     activeApp = null;
@@ -1300,7 +1352,10 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     const items = Array.from({ length: 120 }, (_, i) =>
       makeVideoItem({ index: i, id: `BV1LONG${String(i).padStart(4, '0')}` }),
     );
-    const store = createWatchLaterStore(makeProjection({ items, totalCount: 120 }));
+    const store = createWatchLaterStore(
+      { queueVisible: () => true },
+      makeProjection({ items, totalCount: 120 }),
+    );
 
     let listCtrl: VirtualListController | null = null;
     activeApp = mountLimApp(
@@ -1384,21 +1439,13 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
 
     const intents: UiIntent[] = [];
     const store = createWatchLaterStore(
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
         items: [],
         totalCount: 4,
         watchedCount: 4,
         filterPending: true,
-        allLabel: '全部 4',
-        unfinishedLabel: '未看完 0',
-        showQueue: true,
-        queueVisible: true,
-        hasCleanMenu: true,
-        emptyText: '列表里的视频都看完了',
-        hintText: '',
-        resetLabel: '全部 4',
       }),
-      (intent) => intents.push(intent),
     );
 
     activeApp = mountLimApp(
@@ -1440,11 +1487,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         totalCount: 0,
         watchedCount: 0,
         filterPending: false,
-        showQueue: false,
-        hasCleanMenu: false,
-        emptyText: '稍后再看列表为空',
-        hintText: '可在任意视频卡片「⋯」或播放页一键加入',
-        resetLabel: null,
       }),
     );
     flushAll();
@@ -1476,7 +1518,10 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     const reduced = signal(false);
 
     const items = Array.from({ length: 6 }, (_, i) => makeVideoItem({ index: i }));
-    const store = createWatchLaterStore(makeProjection({ items, totalCount: 6 }));
+    const store = createWatchLaterStore(
+      { queueVisible: () => true },
+      makeProjection({ items, totalCount: 6 }),
+    );
 
     activeApp = mountLimApp(
       (scope) =>
@@ -1596,7 +1641,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         hasGrid: true,
         next: false,
         pending: false,
-        authenticated: proj?.gate === null,
+        authenticated: proj?.authRequired !== true,
         userId: '10086',
         frame: makeFrame(1280, 800),
         watchLaterData: proj,
@@ -1606,13 +1651,14 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     const address = signal<WatchLaterPageAddress>(
       makeAddress(
         makeProjection({
-          items: [makeVideoItem({ index: 0, title: '挂载测试视频 A' })],
+          items: [makeVideoItem({ index: 0, id: 'BV1MOUNT_A', title: '挂载测试视频 A' })],
           totalCount: 1,
         }),
       ),
     );
     const dark = signal(false);
     const reduced = signal(false);
+    const store = createWatchLaterStore({ queueVisible: () => true });
 
     let mountedSync: ((addr: WatchLaterPageAddress) => void) | null = null;
     activeApp = mountLimApp(
@@ -1622,6 +1668,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { watchLater: store },
         });
         mountedSync = mounted.sync;
         return mounted.node;
@@ -1637,7 +1684,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     // Sync updated projection through mounted.sync(address)
     const nextAddress = makeAddress(
       makeProjection({
-        items: [makeVideoItem({ index: 0, title: '同步后新视频 B' })],
+        items: [makeVideoItem({ index: 0, id: 'BV1MOUNT_B', title: '同步后新视频 B' })],
         totalCount: 1,
       }),
     );
@@ -1649,7 +1696,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       (s) => s.role === A11yRole.Button && s.label === '同步后新视频 B',
     )[0]!;
     expect(harness.interactions.dispatchClick(cardB)).toBeTrue();
-    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'openItem', index: 0 }]);
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'openItem', id: 'BV1MOUNT_B' }]);
 
     activeApp.unmount();
     activeApp = null;
@@ -1707,7 +1754,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         makeProjection({
           items: [],
           totalCount: 0,
-          emptyText: '稍后再看列表为空',
         }),
         {
           phase: 'initial',
@@ -1718,6 +1764,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     );
     const dark = signal(false);
     const reduced = signal(false);
+    const store = createWatchLaterStore({ queueVisible: () => true });
     let mountedSync: ((addr: WatchLaterPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
@@ -1727,6 +1774,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { watchLater: store },
         });
         mountedSync = mounted.sync;
         return mounted.node;

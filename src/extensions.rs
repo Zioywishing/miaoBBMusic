@@ -11,7 +11,7 @@
 use crate::{
     bindings::{extension_panel_host::ExtensionPanelHostStore, ui_intents::ExtensionActionOp},
     extension_panel::{Frame, Interaction, Panel},
-    model::{Action, Button},
+    model::Action,
 };
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -65,19 +65,56 @@ pub(crate) fn task(item: &Value, id: &str) -> Action {
     Action::Run("extension.run", arg)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelErrorCode {
+    InvalidPanelSize,
+    PanelLoadFailed,
+    PanelRenderFailed,
+}
+
+impl PanelErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidPanelSize => "invalidPanelSize",
+            Self::PanelLoadFailed => "panelLoadFailed",
+            Self::PanelRenderFailed => "panelRenderFailed",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PanelError {
+    code: PanelErrorCode,
+    detail: String,
+}
+
 struct Session {
     mount: String,
     key: Value,
-    panel: Result<Panel, String>,
+    panel: Result<Panel, PanelError>,
     last_input: Option<(Value, f32, f32)>,
     frame: Option<Frame>,
     revision: u64,
+}
+
+enum PanelSessionState<'a> {
+    Ready {
+        frame: &'a Frame,
+        mount: &'a str,
+        revision: u64,
+    },
+    Error {
+        code: PanelErrorCode,
+        detail: &'a str,
+    },
+    Loading,
 }
 
 pub(crate) enum PanelRenderState<'a> {
     Ready {
         frame: &'a Frame,
         mount: &'a str,
+        #[allow(dead_code)]
         revision: u64,
     },
     Error(&'a str),
@@ -262,12 +299,25 @@ impl Extensions {
             return false;
         }
         let key = target(item);
-        let panel = load(&key).and_then(|script| {
-            if script.is_empty() || script.len() > 256 * 1024 {
-                return Err("面板文件大小不正确".into());
+        let panel = match load(&key) {
+            Err(detail) => Err(PanelError {
+                code: PanelErrorCode::PanelLoadFailed,
+                detail,
+            }),
+            Ok(script) => {
+                if script.is_empty() || script.len() > 256 * 1024 {
+                    Err(PanelError {
+                        code: PanelErrorCode::InvalidPanelSize,
+                        detail: String::new(),
+                    })
+                } else {
+                    Panel::new(&script).map_err(|e| PanelError {
+                        code: PanelErrorCode::PanelLoadFailed,
+                        detail: format!("{e:#}"),
+                    })
+                }
             }
-            Panel::new(&script).map_err(|e| format!("面板加载失败 · {e:#}"))
-        });
+        };
         self.serial = self.serial.wrapping_add(1);
         self.session = Some(Session {
             mount: self.serial.to_string(),
@@ -280,23 +330,22 @@ impl Extensions {
         true
     }
 
-    /// Renders or reuses the isolated sandbox panel `Frame` for `id`.
-    pub(crate) fn render_panel_session(
+    fn render_panel_session_detailed(
         &mut self,
         id: &str,
         w: f32,
         dpr: f32,
         dark: bool,
         playing: bool,
-    ) -> PanelRenderState<'_> {
+    ) -> PanelSessionState<'_> {
         let Some(item) = find(&self.state, id) else {
-            return PanelRenderState::Loading;
+            return PanelSessionState::Loading;
         };
         let Some(session) = &mut self.session else {
-            return PanelRenderState::Loading;
+            return PanelSessionState::Loading;
         };
         if !same(item, &session.key) {
-            return PanelRenderState::Loading;
+            return PanelSessionState::Loading;
         }
         let width = w.clamp(1.0, 2048.0);
         let model = json!({
@@ -319,21 +368,55 @@ impl Extensions {
                     session.last_input = Some(input);
                 }
                 Err(e) => {
-                    session.panel = Err(format!("面板显示失败 · {e}"));
+                    session.panel = Err(PanelError {
+                        code: PanelErrorCode::PanelRenderFailed,
+                        detail: e.to_string(),
+                    });
                     session.frame = None;
                 }
             }
         }
         if let Some(frame) = &session.frame {
-            PanelRenderState::Ready {
+            PanelSessionState::Ready {
                 frame,
                 mount: &session.mount,
                 revision: session.revision,
             }
-        } else if let Err(msg) = &session.panel {
-            PanelRenderState::Error(msg)
+        } else if let Err(err) = &session.panel {
+            PanelSessionState::Error {
+                code: err.code,
+                detail: &err.detail,
+            }
         } else {
-            PanelRenderState::Loading
+            PanelSessionState::Loading
+        }
+    }
+
+    /// Renders or reuses the isolated sandbox panel `Frame` for `id`.
+    pub(crate) fn render_panel_session(
+        &mut self,
+        id: &str,
+        w: f32,
+        dpr: f32,
+        dark: bool,
+        playing: bool,
+    ) -> PanelRenderState<'_> {
+        match self.render_panel_session_detailed(id, w, dpr, dark, playing) {
+            PanelSessionState::Ready {
+                frame,
+                mount,
+                revision,
+            } => PanelRenderState::Ready {
+                frame,
+                mount,
+                revision,
+            },
+            PanelSessionState::Error { code, detail } => PanelRenderState::Error(if detail.is_empty() {
+                code.as_str()
+            } else {
+                detail
+            }),
+            PanelSessionState::Loading => PanelRenderState::Loading,
         }
     }
 
@@ -505,8 +588,8 @@ impl Extensions {
 
         panel_host.retain_only(Some(id));
         let panel_json = if has_panel {
-            match self.render_panel_session(id, panel_width, dpr, dark, playing) {
-                PanelRenderState::Ready {
+            match self.render_panel_session_detailed(id, panel_width, dpr, dark, playing) {
+                PanelSessionState::Ready {
                     frame,
                     mount,
                     revision,
@@ -543,28 +626,31 @@ impl Extensions {
                     json!({
                         "state": "ready",
                         "error": "",
+                        "errorCode": Value::Null,
                         "height": frame.height,
                         "mount": mount,
                         "revision": revision,
                         "hits": hits,
                     })
                 }
-                PanelRenderState::Error(msg) => {
+                PanelSessionState::Error { code, detail } => {
                     panel_host.remove_picture(id);
                     json!({
                         "state": "error",
-                        "error": msg,
+                        "error": detail,
+                        "errorCode": code.as_str(),
                         "height": 0.0,
                         "mount": "",
                         "revision": 0,
                         "hits": [],
                     })
                 }
-                PanelRenderState::Loading => {
+                PanelSessionState::Loading => {
                     panel_host.remove_picture(id);
                     json!({
                         "state": "loading",
                         "error": "",
+                        "errorCode": Value::Null,
                         "height": 0.0,
                         "mount": "",
                         "revision": 0,
@@ -610,11 +696,19 @@ impl Extensions {
                 let items: Vec<Value> = models_list
                     .iter()
                     .map(|m| {
-                        let mb = m["size_bytes"].as_f64().unwrap_or(0.0) / 1e6;
+                        let size_bytes = m["size_bytes"]
+                            .as_u64()
+                            .or_else(|| {
+                                m["size_bytes"]
+                                    .as_f64()
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .map(|v| v as u64)
+                            })
+                            .unwrap_or(0);
                         json!({
                             "id": s(&m["id"]),
                             "name": s(&m["name"]),
-                            "sizeMbText": format!("{mb:.1} MB"),
+                            "sizeBytes": size_bytes,
                             "local": m["local"] == true,
                             "selected": m["id"] == current["id"],
                         })
@@ -631,46 +725,45 @@ impl Extensions {
                 })
             });
 
-        let status_text = if !is_ready {
-            s(&view["status"]).to_owned()
+        let (status_kind, status_detail): (&'static str, &str) = if !is_ready {
+            ("custom", s(&view["status"]))
         } else if running {
-            "后台任务运行中".to_owned()
+            ("running", "")
         } else if !s(&stats["windowState"]).is_empty() {
-            s(&stats["windowState"]).to_owned()
+            ("window", s(&stats["windowState"]))
         } else if stats["modelState"].is_string() {
-            s(&stats["modelState"]).to_owned()
+            ("model", s(&stats["modelState"]))
         } else if item["video"] == true {
-            s(&item["videoStatus"]).to_owned()
+            ("video", s(&item["videoStatus"]))
         } else if item["kind"] == "service" {
-            "插件服务已启用".to_owned()
+            ("service", "")
         } else if item["effect"].is_object() {
             if playing {
-                "正在处理播放音频".to_owned()
+                ("effectPlaying", "")
             } else {
-                "音效已启用，等待播放".to_owned()
+                ("effectWaiting", "")
             }
         } else if item["native"] == false {
-            "控制器已启用".to_owned()
+            ("controller", "")
         } else if item["kind"] == "task" {
-            "可运行后台任务".to_owned()
+            ("task", "")
         } else if playing && stats["frames"].as_u64().unwrap_or(0) > 0 {
-            "正在处理播放音频".to_owned()
+            ("audioPlaying", "")
         } else {
-            "已连接，等待播放".to_owned()
+            ("audioWaiting", "")
         };
 
-        let frame_info = if item["frameMode"] == "interpolate"
+        let frame_stats = if item["frameMode"] == "interpolate"
             && stats["frames"].as_u64().unwrap_or(0) > 0
         {
-            Some(format!(
-                "{} · 目标 {:.0} fps · 已插入 {} 帧 · 迟到 {} 帧",
-                s(&stats["detail"]),
-                stats["effectiveFps"].as_f64().unwrap_or(0.0),
-                stats["inserted"].as_u64().unwrap_or(0),
-                stats["late"].as_u64().unwrap_or(0),
-            ))
+            json!({
+                "detail": s(&stats["detail"]),
+                "effectiveFps": stats["effectiveFps"].as_f64().unwrap_or(0.0),
+                "inserted": stats["inserted"].as_u64().unwrap_or(0),
+                "late": stats["late"].as_u64().unwrap_or(0),
+            })
         } else {
-            None
+            Value::Null
         };
 
         let controller = (self.controller.0 == id).then(|| {
@@ -679,34 +772,13 @@ impl Extensions {
                 let job_running = task["running"] == true;
                 let cancelled = task["cancelled"] == true;
                 let failed = task["failed"] == true;
-                let msg = s(&task["message"]);
-                let text = if job_running {
-                    format!(
-                        "{msg} · {:.0}%",
-                        task["progress"].as_f64().unwrap_or(0.0) * 100.0
-                    )
-                } else if !msg.is_empty() {
-                    msg.to_owned()
-                } else if cancelled {
-                    "任务已取消".to_owned()
-                } else if failed {
-                    "任务未完成".to_owned()
-                } else {
-                    "任务已完成".to_owned()
-                };
-                let button_label = if job_running {
-                    Some("取消任务")
-                } else if task["artifact"].is_object() {
-                    Some("导出结果")
-                } else {
-                    None
-                };
                 json!({
-                    "text": text,
-                    "failed": failed,
+                    "message": s(&task["message"]),
+                    "progress": task["progress"].as_f64().unwrap_or(0.0),
                     "running": job_running,
-                    "buttonLabel": button_label,
-                    "cancel": job_running,
+                    "cancelled": cancelled,
+                    "failed": failed,
+                    "hasArtifact": task["artifact"].is_object(),
                 })
             });
             let commands: Vec<Value> = self
@@ -801,30 +873,24 @@ impl Extensions {
 
         let routing = if item["window"] == true {
             let active = s(&item["graph"]["active"]);
-            let active_label = if active.is_empty() {
-                "原始分轨"
-            } else {
-                active
-            };
-            let presets: Vec<Value> = std::iter::once(("dry", "原始分轨"))
-                .chain(
-                    list(&item["graphPresets"])
-                        .iter()
-                        .map(|p| (s(&p["id"]), s(&p["label"]))),
-                )
-                .enumerate()
-                .map(|(idx, (pid, label))| {
+            let presets: Vec<Value> = list(&item["graphPresets"])
+                .iter()
+                .map(|p| {
                     json!({
-                        "id": pid,
-                        "label": label,
-                        "active": label == active || (active.is_empty() && idx == 0),
+                        "id": s(&p["id"]),
+                        "label": s(&p["label"]),
                     })
                 })
                 .collect();
+            let saved: Vec<&str> = list(&item["graph"]["saved"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
             json!({
                 "ready": is_ready,
-                "activeLabel": active_label,
+                "active": active,
                 "presets": presets,
+                "saved": saved,
             })
         } else {
             Value::Null
@@ -868,8 +934,9 @@ impl Extensions {
                 "removeLabel": s(&view["label"]),
                 "canRollback": !s(&view["rollback"]).is_empty(),
                 "models": models,
-                "statusText": status_text,
-                "frameInfo": frame_info,
+                "statusKind": status_kind,
+                "statusDetail": status_detail,
+                "frameStats": frame_stats,
                 "controller": controller,
                 "hasPanel": item["panel"] != false,
                 "panel": panel_json,
@@ -991,7 +1058,6 @@ impl Extensions {
             }
             ExtensionActionOp::SetParam {
                 id,
-                index,
                 param_id,
                 value,
             } => {
@@ -1002,21 +1068,16 @@ impl Extensions {
                 if !ready {
                     return Action::None;
                 }
+                let target_param_id = param_id.trim();
+                if target_param_id.is_empty() {
+                    return Action::None;
+                }
                 let params = list(&item["parameters"]);
-                let resolved_index = if let Some(target_param_id) =
-                    param_id.as_deref().filter(|v| !v.is_empty())
-                {
-                    let Some(pos) = params.iter().position(|p| s(&p["id"]) == target_param_id)
-                    else {
-                        return Action::None;
-                    };
-                    pos
-                } else {
-                    *index
-                };
-                let Some(param) = params.get(resolved_index) else {
+                let Some(resolved_index) = params.iter().position(|p| s(&p["id"]) == target_param_id)
+                else {
                     return Action::None;
                 };
+                let param = &params[resolved_index];
                 let lo = param["min"].as_f64().unwrap_or(0.0);
                 let hi = param["max"].as_f64().unwrap_or(1.0);
                 let step = param["step"].as_f64().unwrap_or(0.0);
@@ -1028,11 +1089,7 @@ impl Extensions {
                 };
                 parameter(item, resolved_index, quantized as f32)
             }
-            ExtensionActionOp::SetPreset {
-                id,
-                preset_index,
-                preset_label,
-            } => {
+            ExtensionActionOp::SetPreset { id, preset_label } => {
                 let Some(item) = find(&self.state, id) else {
                     return Action::None;
                 };
@@ -1040,18 +1097,12 @@ impl Extensions {
                 if !ready {
                     return Action::None;
                 }
+                let target_label = preset_label.trim();
+                if target_label.is_empty() {
+                    return Action::None;
+                }
                 let presets = list(&item["presets"]);
-                let preset = if let Some(target_label) =
-                    preset_label.as_deref().filter(|v| !v.is_empty())
-                {
-                    presets
-                        .get(*preset_index)
-                        .filter(|p| s(&p["label"]) == target_label)
-                        .or_else(|| presets.iter().find(|p| s(&p["label"]) == target_label))
-                } else {
-                    presets.get(*preset_index)
-                };
-                let Some(preset) = preset else {
+                let Some(preset) = presets.iter().find(|p| s(&p["label"]) == target_label) else {
                     return Action::None;
                 };
                 let mut arg = target(item);
@@ -1102,52 +1153,18 @@ impl Extensions {
                 arg["preset"] = json!(preset);
                 Action::Run("extension.graph", arg)
             }
-            ExtensionActionOp::OpenGraphMenu { id } => {
+            ExtensionActionOp::GraphOp {
+                id,
+                graph_op,
+                value,
+            } => {
                 let Some(item) = find(&self.state, id) else {
                     return Action::None;
                 };
-                let active = s(&item["graph"]["active"]);
-                let act = |graph_op: &str, value: &str| {
-                    let mut arg = target(item);
-                    arg["op"] = graph_op.into();
-                    arg["preset"] = value.into();
-                    Action::Run("extension.graph", arg)
-                };
-                let mut choices = vec![Button::new(
-                    "粘贴场景 JSON",
-                    Action::Input {
-                        label: "输入或粘贴分轨场景 JSON".into(),
-                        initial: String::new(),
-                        submit: Box::new(act("import", "$input")),
-                    },
-                )];
-                if !active.is_empty() {
-                    choices.push(Button::new(
-                        "保存当前场景",
-                        Action::Input {
-                            label: "场景名称（同名覆盖）".into(),
-                            initial: active.to_owned(),
-                            submit: Box::new(act("save", "$input")),
-                        },
-                    ));
-                }
-                for scene in list(&item["graph"]["saved"])
-                    .iter()
-                    .filter_map(Value::as_str)
-                {
-                    choices.push(Button::new(
-                        format!("应用 · {scene}"),
-                        act("restore", scene),
-                    ));
-                    choices.push(Button::new(
-                        format!("删除 · {scene}"),
-                        Action::Confirm(
-                            format!("删除场景「{scene}」？"),
-                            Box::new(act("remove", scene)),
-                        ),
-                    ));
-                }
-                Action::Menu(choices)
+                let mut arg = target(item);
+                arg["op"] = json!(graph_op.as_str());
+                arg["preset"] = json!(value);
+                Action::Run("extension.graph", arg)
             }
             ExtensionActionOp::PanelHit {
                 id,
@@ -1429,7 +1446,7 @@ mod tests {
             "items": [{
                 "id": "test.external",
                 "revision": "signed-1",
-                "name": "测试音效",
+                "name": "Test Effect",
                 "author": "A",
                 "version": "1.0",
                 "enabled": true,
@@ -1438,8 +1455,8 @@ mod tests {
                 "stats": {"ready": false},
                 "values": [1.0, 0.5],
                 "parameters": [
-                    {"id": "bypass", "label": "开关", "min": 0, "max": 1, "step": 1},
-                    {"id": "gain", "label": "增益", "min": 0, "max": 10, "step": 0.5}
+                    {"id": "bypass", "label": "Bypass", "min": 0, "max": 1, "step": 1},
+                    {"id": "gain", "label": "Gain", "min": 0, "max": 10, "step": 0.5}
                 ]
             }]
         });
@@ -1447,8 +1464,7 @@ mod tests {
         assert_eq!(
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "test.external".into(),
-                index: 0,
-                param_id: Some("bypass".into()),
+                param_id: "bypass".into(),
                 value: 0.0,
             }),
             Action::None,
@@ -1459,34 +1475,80 @@ mod tests {
             "items": [{
                 "id": "test.external",
                 "revision": "signed-1",
-                "name": "测试音效",
+                "name": "Test Effect",
                 "author": "A",
                 "version": "1.0",
                 "enabled": true,
                 "connected": true,
                 "panel": false,
-                "stats": {"ready": true},
+                "frameMode": "interpolate",
+                "window": true,
+                "graph": { "active": "SceneA", "saved": ["SceneA", "SceneB"] },
+                "graphPresets": [{ "id": "vocal", "label": "Vocal" }],
+                "selectedModel": "m1",
+                "models": [{ "id": "m1", "name": "Model 1", "filename": "m1.bin", "size_bytes": 12_500_000, "local": true }],
+                "stats": {"ready": true, "frames": 10, "detail": "GPU", "effectiveFps": 60.0, "inserted": 5, "late": 1},
                 "values": [1.0, 0.5],
                 "parameters": [
-                    {"id": "bypass", "label": "开关", "min": 0, "max": 1, "step": 1},
-                    {"id": "gain", "label": "增益", "min": 0, "max": 10, "step": 0.5}
+                    {"id": "bypass", "label": "Bypass", "min": 0, "max": 1, "step": 1},
+                    {"id": "gain", "label": "Gain", "min": 0, "max": 10, "step": 0.5}
                 ]
             }]
         });
         ext.update(ready);
-        let detail = ext.detail_projection("test.external", 640., 1., false, false, &mut panel_host);
+        ext.controller_view(
+            "test.external",
+            vec![("run".into(), "Run".into())],
+            json!({}),
+            None,
+            json!({ "message": "Working", "progress": 0.5, "running": true, "cancelled": false, "failed": false, "artifact": { "name": "out.wav" } }),
+        );
+        let detail = ext.detail_projection("test.external", 640., 1., false, true, &mut panel_host);
         assert_eq!(detail["present"], true);
+        assert_eq!(detail["item"]["statusKind"], "audioPlaying");
+        assert_eq!(detail["item"]["statusDetail"], "");
+        assert_eq!(detail["item"]["models"]["items"][0]["sizeBytes"], 12_500_000);
+        assert_eq!(detail["item"]["frameStats"], json!({
+            "detail": "GPU",
+            "effectiveFps": 60.0,
+            "inserted": 5,
+            "late": 1
+        }));
+        assert_eq!(detail["item"]["controller"]["job"], json!({
+            "message": "Working",
+            "progress": 0.5,
+            "running": true,
+            "cancelled": false,
+            "failed": false,
+            "hasArtifact": true
+        }));
+        assert_eq!(detail["item"]["routing"], json!({
+            "ready": true,
+            "active": "SceneA",
+            "presets": [{ "id": "vocal", "label": "Vocal" }],
+            "saved": ["SceneA", "SceneB"]
+        }));
         assert_eq!(detail["item"]["parameters"][0]["isBoolean"], true);
         assert_eq!(detail["item"]["parameters"][1]["isBoolean"], false);
         assert!(matches!(
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "test.external".into(),
-                index: 0,
-                param_id: Some("bypass".into()),
+                param_id: "bypass".into(),
                 value: 0.0,
             }),
             Action::Run("extension.set", v) if v["index"] == 0 && v["value"] == 0.0
         ));
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::GraphOp {
+                id: "test.external".into(),
+                graph_op: crate::bindings::ui_intents::ExtensionGraphOpKind::Restore,
+                value: "SceneB".into(),
+            }),
+            Action::Run(
+                "extension.graph",
+                json!({ "id": "test.external", "revision": "signed-1", "op": "restore", "preset": "SceneB" })
+            )
+        );
     }
 
     const INTERACTIVE_PANEL_SCRIPT: &str = r#"
@@ -1536,12 +1598,12 @@ mod tests {
             "stats": { "ready": true },
             "values": [v0, 0.25],
             "parameters": [
-                { "id": "gain", "label": "增益" },
-                { "id": "mix", "label": "混合" }
+                { "id": "gain", "label": "Gain" },
+                { "id": "mix", "label": "Mix" }
             ],
             "tasks": [
-                { "id": "runA", "label": "运行 A" },
-                { "id": "runB", "label": "运行 B" }
+                { "id": "runA", "label": "Run A" },
+                { "id": "runB", "label": "Run B" }
             ]
         })
     }
@@ -1702,67 +1764,79 @@ mod tests {
             "items": [{
                 "id": "demo.eq",
                 "revision": "signed-2",
-                "name": "十段均衡器",
+                "name": "Ten Band EQ",
                 "enabled": true,
                 "connected": true,
                 "panel": false,
                 "stats": { "ready": true },
                 "values": [0.5, 1.0],
-                // Parameters reordered: gain is now index 0, bypass is index 1.
                 "parameters": [
-                    { "id": "gain", "label": "主增益", "min": -12, "max": 12, "step": 3 },
-                    { "id": "bypass", "label": "开关", "min": 0, "max": 1, "step": 1 }
+                    { "id": "gain", "label": "Master Gain", "min": -12, "max": 12, "step": 3 },
+                    { "id": "bypass", "label": "Bypass", "min": 0, "max": 1, "step": 1 }
                 ],
-                // Presets reordered: "人声增强" is now index 0, "默认" is index 1.
                 "presets": [
-                    { "label": "人声增强", "values": { "gain": 0.75, "bypass": 1.0 } },
-                    { "label": "默认", "values": { "gain": 0.5, "bypass": 1.0 } }
+                    { "label": "Vocal Boost", "values": { "gain": 0.75, "bypass": 1.0 } },
+                    { "label": "Default", "values": { "gain": 0.5, "bypass": 1.0 } }
                 ]
             }]
         }));
 
-        // Stale index=1 with param_id="gain" resolves to index 0 and quantizes with gain's step.
         assert!(matches!(
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "demo.eq".into(),
-                index: 1,
-                param_id: Some("gain".into()),
+                param_id: "gain".into(),
                 value: 0.2,
             }),
             Action::Run("extension.set", arg)
                 if arg["index"] == 0 && (arg["value"].as_f64().unwrap() - 0.25).abs() < 1e-6
         ));
 
-        // Unknown param_id must return Action::None rather than mutating the parameter at index 0.
         assert_eq!(
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "demo.eq".into(),
-                index: 0,
-                param_id: Some("removed_param".into()),
+                param_id: "removed_param".into(),
                 value: 0.5,
             }),
             Action::None
         );
 
-        // Stale preset_index=1 with preset_label="人声增强" applies "人声增强" (now at index 0).
         assert!(matches!(
             ext.resolve_intent(&ExtensionActionOp::SetPreset {
                 id: "demo.eq".into(),
-                preset_index: 1,
-                preset_label: Some("人声增强".into()),
+                preset_label: "Vocal Boost".into(),
             }),
             Action::Run("extension.setMany", arg)
                 if arg["values"] == json!({ "gain": 0.75, "bypass": 1.0 })
         ));
 
-        // Unknown preset_label must return Action::None rather than applying index 0's preset.
         assert_eq!(
             ext.resolve_intent(&ExtensionActionOp::SetPreset {
                 id: "demo.eq".into(),
-                preset_index: 0,
-                preset_label: Some("不存在的预设".into()),
+                preset_label: "Missing Preset".into(),
             }),
             Action::None
         );
+    }
+
+    #[test]
+    fn panel_error_codes_report_invalid_size_and_load_failure_without_hardcoded_copy() {
+        let mut ext = Extensions::default();
+        let mut panel_host = ExtensionPanelHostStore::new();
+        ext.update(json!({ "items": [ready_panel_item("plugin.err", 0.4)] }));
+
+        assert!(ext.sync_panel("plugin.err", |_| Ok(String::new())));
+        let empty_err =
+            ext.detail_projection("plugin.err", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(empty_err["item"]["panel"]["state"], "error");
+        assert_eq!(empty_err["item"]["panel"]["errorCode"], "invalidPanelSize");
+        assert_eq!(empty_err["item"]["panel"]["error"], "");
+
+        ext.release();
+        assert!(ext.sync_panel("plugin.err", |_| Err("io failure".into())));
+        let load_err =
+            ext.detail_projection("plugin.err", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(load_err["item"]["panel"]["state"], "error");
+        assert_eq!(load_err["item"]["panel"]["errorCode"], "panelLoadFailed");
+        assert_eq!(load_err["item"]["panel"]["error"], "io failure");
     }
 }

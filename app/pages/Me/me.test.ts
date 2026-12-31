@@ -25,7 +25,7 @@ import {
   type LimScrollGlobal,
   type ScrollCreateConfig,
 } from '../../native/scroll';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createMeStore, type MeRecentItem } from '../../stores/me';
 import { Button, Card, ListRow } from '../../components';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
@@ -419,6 +419,34 @@ describe('MeStore domain state & semantic intents', () => {
     expect(store.showRecent()).toBeFalse();
     expect(store.recentPending()).toBeFalse();
     expect(intents).toEqual([]);
+
+    // reset() clears authenticated user, recent list, pending, and loadFailure
+    store.sync(
+      {
+        authenticated: true,
+        userId: '999',
+        empty: false,
+        pending: true,
+        me: { name: '测试', avatarAsset: 'm:9', recent: items },
+      },
+      { phase: 'refresh', message: '失败', retryable: true },
+    );
+    expect(store.profile().guest).toBeFalse();
+    expect(store.recentItems()).toHaveLength(3);
+    expect(store.loadFailure()).not.toBeNull();
+
+    store.reset();
+    expect(store.profile()).toEqual({
+      guest: true,
+      title: '登录',
+      caption: '登录后同步观看记录和收藏',
+      mid: '0',
+      avatarAsset: '',
+    });
+    expect(store.pending()).toBeFalse();
+    expect(store.showRecent()).toBeFalse();
+    expect(store.recentItems()).toEqual([]);
+    expect(store.loadFailure()).toBeNull();
   });
 
   test('dispatches all five semantic intent categories accurately', () => {
@@ -1099,6 +1127,7 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
           dark,
           reduced,
           interactions: harness.interactions,
+          stores: { me: createMeStore(emitUiIntent) },
         });
         return mountedRef.node;
       },

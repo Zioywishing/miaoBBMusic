@@ -501,12 +501,43 @@ impl App {
         self.tray_view = Value::Null;
         self.updater.abort_all();
         self.modal = None;
+        self.pending_ts_overlay_dismiss = self.scene.script.ts_overlay_open();
         self.drawer_parent = None;
         self.closing_modal.cancel();
         self.notice = None;
         self.closing_notice = None;
         self.toast = None;
         self.scene.sync_notice(false);
+    }
+    pub(super) fn dismiss_ts_overlay(&mut self, engine: &mut UiEngine, immediate: bool) -> bool {
+        self.pending_ts_overlay_dismiss = false;
+        if !self.scene.script.ts_overlay_open() {
+            return false;
+        }
+        self.detach_ts_text_input();
+        match self.scene.script.dismiss_ts_overlay(engine, immediate) {
+            Ok(dismissed) => {
+                if dismissed {
+                    self.focus = None;
+                    self.dirty = true;
+                    self.invalidate();
+                }
+                dismissed
+            }
+            Err(e) => {
+                self.scene.error = Some(e);
+                false
+            }
+        }
+    }
+    pub(super) fn present_modal_with_engine(
+        &mut self,
+        engine: &mut UiEngine,
+        modal: Modal,
+        capture: bool,
+    ) {
+        self.dismiss_ts_overlay(engine, true);
+        self.present_modal(modal, capture);
     }
     pub(super) fn overlay<T: serde::de::DeserializeOwned>(&self, input: Value) -> Option<T> {
         match self.scene.script.program().overlays(&input) {
@@ -549,6 +580,9 @@ impl App {
             return;
         }
         self.closing_modal.cancel();
+        if self.scene.script.ts_overlay_open() {
+            self.pending_ts_overlay_dismiss = true;
+        }
         self.tray_stamp = plan.stamp;
         self.modal = Some(modal);
     }

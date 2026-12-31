@@ -38,6 +38,7 @@ import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { DURATION } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
+import { clamp } from '../utils/collections';
 
 export interface RectBox {
   readonly x: number;
@@ -86,12 +87,6 @@ const STANDARD_DURATION_SECS = DURATION.standard / 1000;
 const CLOSED_MATRIX: Vec4 = [0.98, 0.98, 0, -4];
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
 const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
-
-function clamp(value: number, min: number, max: number): number {
-  if (value < min) return min;
-  if (value > max) return max;
-  return value;
-}
 
 function encodePresentationKey(key: string | number): string {
   return `${typeof key}:${String(key)}`;

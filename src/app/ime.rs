@@ -203,7 +203,7 @@ impl App {
         target: &crate::bindings::text_input::ActiveTextFieldTarget,
         state: &ImeState,
     ) {
-        if !target.search || self.screen.route.name != "search" || self.modal.is_some() {
+        if !target.search || self.screen.route.name != "search" || self.has_active_modal() {
             return;
         }
         let pos = state.selection.unwrap_or_else(|| {
@@ -351,7 +351,7 @@ impl App {
             Key::End => TextEditAction::MoveLineEnd { select: false },
             Key::SelectAll => TextEditAction::SelectAll,
             Key::Up | Key::Down => {
-                if target.search && self.screen.route.name == "search" && self.modal.is_none() {
+                if target.search && self.screen.route.name == "search" && !self.has_active_modal() {
                     self.program_event(json!({
                         "type": "moveSuggestion",
                         "page": self.generation,
@@ -423,7 +423,7 @@ impl App {
             EditCommand::MoveDocStartSelect => TextEditAction::MoveDocStart { select: true },
             EditCommand::MoveDocEndSelect => TextEditAction::MoveDocEnd { select: true },
             EditCommand::MoveUp | EditCommand::MoveDown => {
-                if target.search && self.screen.route.name == "search" && self.modal.is_none() {
+                if target.search && self.screen.route.name == "search" && !self.has_active_modal() {
                     self.program_event(json!({
                         "type": "moveSuggestion",
                         "page": self.generation,

@@ -1734,9 +1734,15 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
         .center();
     b.tap(glass_btn.x, glass_btn.y);
     b.draw();
-    assert!(matches!(&b.app.modal, Some(Modal::Menu(opts, _)) if opts.len() == 5));
+    assert!(b.app.has_active_modal());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Menu)
+    );
+    assert!(b.app.modal.is_none());
     assert!(b.app.key(&mut b.engine, Key::Escape));
     b.settled();
+    assert!(!b.app.has_active_modal());
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert!(b.app.screen.route.params["section"].is_null());
@@ -4885,12 +4891,28 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
         false
     );
 
+    let first_item_id = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        crate::m2_projection::messages_projection(
+            &b.app.screen.route,
+            &b.app.auth,
+            &b.app.screen.page,
+            &b.app.inbox.counts,
+            false,
+            false,
+            false,
+            false,
+            &mut store,
+        )["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let like_action = (0..4)
         .map(|control_index| {
             crate::m2_projection::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
-                    index: 0,
-                    item_id: None,
+                    item_id: first_item_id.clone(),
                     control_index,
                 },
                 &b.app.screen.page,
@@ -5013,12 +5035,28 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
         .navigate(&mut b.engine, Route::root("messages"), false);
     b.settled();
 
+    let first_item_id = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        crate::m2_projection::messages_projection(
+            &b.app.screen.route,
+            &b.app.auth,
+            &b.app.screen.page,
+            &b.app.inbox.counts,
+            false,
+            false,
+            false,
+            false,
+            &mut store,
+        )["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let reply_action = (0..4)
         .map(|control_index| {
             crate::m2_projection::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
-                    index: 0,
-                    item_id: None,
+                    item_id: first_item_id.clone(),
                     control_index,
                 },
                 &b.app.screen.page,
@@ -5116,9 +5154,25 @@ fn local_patch_removes_watch_later_without_full_reload() {
     assert!(before_len > 0);
     let gen_before = b.app.generation;
     let vm = b.app.scene.script.program();
+    let first_id = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        crate::m4_projection::watch_later_projection(
+            &vm,
+            &b.app.screen.route,
+            &b.app.screen.page,
+            false,
+            false,
+            false,
+            0.0,
+            &mut store,
+        )["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let (menu_act, _) = crate::m4_projection::resolve_watch_later_action(
         &crate::bindings::ui_intents::WatchLaterActionOp::OpenItemMenu {
-            index: 0,
+            id: first_id,
             anchor: None,
         },
         &vm,
@@ -5321,9 +5375,9 @@ fn account_switch_discards_private_projections_and_rejects_same_page_aba() {
         .unwrap();
     app.start_read().unwrap();
     let first = app.session_read.clone();
-    app.select_route(Route::new("favorites", json!({"tab":"local"})));
-    assert!(app.activate_control(json!({"kind":"localQuery","value":"alice"})));
-    assert_eq!(app.screen.param("localQuery"), "alice");
+    app.select_route(Route::new("detail", json!({"videoId":"BV1AAA"})));
+    assert!(app.activate_control(json!({"kind":"descriptionOpen","value":true})));
+    assert_eq!(app.screen.param("descriptionOpen"), true);
     app.screen.edit().extra = json!({"private":"alice"});
     app.notify("old");
     let switched = app
@@ -5410,16 +5464,37 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
         })
     };
     let back = find_back(&mut b).expect("TS TopBar back button must be mounted");
+    // Focus the TS blocklist keyword TextInput and edit through ActiveTextFieldBridge.
+    assert!(
+        !b.app.scene.script.text_input_store().borrow().is_empty(),
+        "blocklist section must mount its TS TextInput"
+    );
+    for (_, r) in b.ts_clickable_nodes() {
+        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        {
+            b.tap(r.center_x(), r.center_y());
+            b.draw();
+            if b.app.active_ts_text_target().is_some() {
+                break;
+            }
+        }
+    }
+    assert!(
+        b.app.active_ts_text_target().is_some(),
+        "tapping blocklist TS TextInput must focus ActiveTextFieldBridge"
+    );
     for value in ["first", "second", ""] {
-        b.app.run_command(
-            &mut b.engine,
-            "ui.control",
-            json!({"kind":"pattern","text":value}),
-        );
+        b.app.replace_text(value);
         b.draw();
-        assert_eq!(b.app.screen.fields["draftPattern"], value);
+        assert_eq!(b.app.active_input_text().as_deref(), Some(value));
         assert_eq!(find_back(&mut b), Some(back));
     }
+    // First Back blurs the focused TextInput while keeping the page mounted;
+    // second Back pops settings/blocklist back to home and retires the page.
+    assert!(b.app.back(&mut b.engine));
+    b.draw();
+    assert!(b.app.active_ts_text_target().is_none());
+    assert!(b.engine.contains_node(back));
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert!(!b.engine.contains_node(back));
@@ -6062,15 +6137,17 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
             let pt = menu_btn.center();
             b.tap(pt.x, pt.y);
             b.settled();
-            assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
-            // Select weekly issue 370 through TS GlobalMenu keyboard navigation.
-            let target_idx = match &b.app.modal {
-                Some(Modal::Menu(items, _)) => items
-                    .iter()
-                    .position(|item| matches!(&item.action, Action::Replace(r) if r.name == "ranking" && r.params["weeklyNumber"] == 370))
-                    .expect("issue 370 menu item"),
-                _ => unreachable!(),
-            };
+            assert!(b.app.has_active_modal());
+            assert_eq!(
+                b.app.scene.script.ts_overlay_kind(),
+                Some(crate::script::TsOverlayKind::Menu)
+            );
+            assert!(b.app.modal.is_none());
+            // Select weekly issue 370 through pure-TS TsOverlayHost keyboard navigation.
+            let target_idx = b.app.screen.page.extra["weeklyIssues"]
+                .as_array()
+                .and_then(|arr| arr.iter().position(|item| item["number"] == 370))
+                .expect("issue 370 in weeklyIssues");
             assert!(b.app.key(&mut b.engine, Key::Home));
             for _ in 0..target_idx {
                 assert!(b.app.key(&mut b.engine, Key::Down));
@@ -8351,5 +8428,839 @@ fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
     assert!(
         b.app.scene.error.is_none(),
         "oversized CJK input must never leave uncaught JS bridge error"
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct W31cResourceSnapshot {
+    engine_slots: usize,
+    engine_js_slots: usize,
+    engine_runtime_effects: usize,
+    engine_pictures: usize,
+    engine_reactive_pictures: usize,
+    engine_reactive_paints: usize,
+    engine_reactive_filters: usize,
+    scroll_controllers: usize,
+    motion_controllers: usize,
+    motion_clocks: usize,
+    motion_pending_settled: usize,
+    interaction_capabilities: usize,
+    interaction_drag_targets: usize,
+    interaction_text_selection_targets: usize,
+    interaction_local_pointer_slots: usize,
+    active_pointer_present: bool,
+    ts_layout_observers: usize,
+    ts_scroll_observers: usize,
+    ts_primary_scroll_depth: usize,
+    ts_pending_disposals: usize,
+    ts_failed_disposals: usize,
+    media_assets: usize,
+    media_leases: usize,
+    extension_panel_pictures: usize,
+    text_inputs: usize,
+}
+
+impl W31cResourceSnapshot {
+    fn capture(b: &mut Bench) -> Self {
+        let engine_stats = b.app.scene.script.resource_stats();
+        let scroll_controllers = b.app.scene.script.scroll_store().borrow().len();
+        let (motion_controllers, motion_clocks, motion_pending_settled) = {
+            let m = b.app.scene.script.motion_store().borrow();
+            (
+                m.total_controllers(),
+                m.clock_count(),
+                m.pending_settled_count(),
+            )
+        };
+        let (
+            interaction_capabilities,
+            interaction_drag_targets,
+            interaction_text_selection_targets,
+            interaction_local_pointer_slots,
+        ) = {
+            let r = b.app.scene.script.interaction_registry().borrow();
+            (
+                r.capability_count(),
+                r.drag_target_count(),
+                r.text_selection_target_count(),
+                r.local_pointer_slot_count(),
+            )
+        };
+        let ts_stats = b.app.scene.script.ts_resource_stats(&mut b.engine);
+        let (media_assets, media_leases) = {
+            let mi = b.app.scene.script.media_images().borrow();
+            (mi.asset_count(), mi.lease_count())
+        };
+        let extension_panel_pictures = b
+            .app
+            .scene
+            .script
+            .extension_panel_host()
+            .borrow()
+            .cached_picture_count();
+        let text_inputs = b.app.scene.script.text_input_store().borrow().len();
+        Self {
+            engine_slots: engine_stats.slots,
+            engine_js_slots: engine_stats.js_slots,
+            engine_runtime_effects: engine_stats.runtime_effects,
+            engine_pictures: engine_stats.pictures,
+            engine_reactive_pictures: engine_stats.reactive_pictures,
+            engine_reactive_paints: engine_stats.reactive_paints,
+            engine_reactive_filters: engine_stats.reactive_filters,
+            scroll_controllers,
+            motion_controllers,
+            motion_clocks,
+            motion_pending_settled,
+            interaction_capabilities,
+            interaction_drag_targets,
+            interaction_text_selection_targets,
+            interaction_local_pointer_slots,
+            active_pointer_present: b.app.pointer.is_some(),
+            ts_layout_observers: ts_stats.layout_observers,
+            ts_scroll_observers: ts_stats.scroll_observers,
+            ts_primary_scroll_depth: ts_stats.primary_scroll_depth,
+            ts_pending_disposals: ts_stats.pending_disposals,
+            ts_failed_disposals: ts_stats.failed_disposals,
+            media_assets,
+            media_leases,
+            extension_panel_pictures,
+            text_inputs,
+        }
+    }
+}
+
+fn find_ts_clickable_by_label(b: &mut Bench, needle: &str) -> Option<(NodeId, Rect)> {
+    let clickables = b.ts_clickable_nodes();
+    let tree = b.app.scene.script.a11y_store().borrow();
+    let a11y = tree.tree();
+    for (node, rect) in clickables {
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            if let Some(sem) = a11y.get_node(cur)
+                && sem
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.contains(needle))
+            {
+                return Some((node, rect));
+            }
+            if let Ok(children) = b.engine.children(cur) {
+                stack.extend(children.iter().copied());
+            }
+        }
+    }
+    None
+}
+
+fn is_node_descendant(engine: &UiEngine, ancestor: NodeId, target: NodeId) -> bool {
+    let mut stack = vec![ancestor];
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if let Ok(children) = engine.children(cur) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    false
+}
+
+#[test]
+fn w31c_all_migrated_pages_multi_cycle_full_resource_stability() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let routes = [
+        Route::root("home"),
+        Route::root("ranking"),
+        Route::new("ranking", json!({"board": "weekly"})),
+        Route::root("search"),
+        Route::new("search", json!({"query": "music"})),
+        Route::root("favorites"),
+        Route::new("favorites", json!({"tab": "cloud"})),
+        Route::new("favorites", json!({"tab": "pgc"})),
+        Route::new("favorites", json!({"tab": "timeline"})),
+        Route::root("history"),
+        Route::new("history", json!({"tab": "cloud"})),
+        Route::root("later"),
+        Route::root("me"),
+        Route::root("login"),
+        Route::root("messages"),
+        Route::new("messages", json!({"tab": "system"})),
+        Route::root("settings"),
+        Route::new("settings", json!({"section": "appearance"})),
+        Route::new("settings", json!({"section": "content"})),
+        Route::new("settings", json!({"section": "playback"})),
+        Route::new("settings", json!({"section": "storage"})),
+        Route::new("settings", json!({"section": "backup"})),
+        Route::new("settings", json!({"section": "shortcuts"})),
+        Route::new("settings", json!({"section": "diagnostics"})),
+        Route::new("settings", json!({"section": "blocklist"})),
+        Route::root("downloads"),
+        Route::root("plugins"),
+        Route::new("plugin", json!({"id": "demo.plugin"})),
+        Route::root("home"),
+    ];
+
+    let mut baseline: Option<W31cResourceSnapshot> = None;
+
+    for cycle in 1..=5 {
+        for route in &routes {
+            b.app.navigate(&mut b.engine, route.clone(), true);
+            b.settled();
+            assert!(
+                b.app.scene.error.is_none(),
+                "cycle {cycle} route {:?} JS scene error: {:?}",
+                route,
+                b.app.scene.error
+            );
+
+            // Exercise TsOverlayHost Menu/Confirm/Input open + dismiss inside the cycle
+            if route.name == "settings" && route.params["section"] == "storage" {
+                if let Some((_, rect)) = find_ts_clickable_by_label(&mut b, "清理缓存") {
+                    b.tap(rect.center_x(), rect.center_y());
+                    b.draw();
+                    assert!(
+                        b.app.scene.script.ts_overlay_open(),
+                        "cycle {cycle}: storage clear-cache must open TsOverlayHost confirm"
+                    );
+                    assert!(b.app.key(&mut b.engine, Key::Escape));
+                    b.settled();
+                    assert!(!b.app.scene.script.ts_overlay_open());
+                }
+            } else if route.name == "settings" && route.params["section"] == "blocklist" {
+                if let Some((_, rect)) = find_ts_clickable_by_label(&mut b, "添加 UP 主") {
+                    b.tap(rect.center_x(), rect.center_y());
+                    b.draw();
+                    assert!(
+                        b.app.scene.script.ts_overlay_open(),
+                        "cycle {cycle}: blocklist add-UP must open TsOverlayHost input"
+                    );
+                    assert!(b.app.key(&mut b.engine, Key::Escape));
+                    b.settled();
+                    assert!(!b.app.scene.script.ts_overlay_open());
+                }
+            } else if route.name == "plugin" {
+                // Seed an ExtensionPanel picture and verify leaving plugin prunes it to 0.
+                let mut recorder = sk::PictureRecorder::new();
+                let canvas = recorder.begin_recording(Rect::from_wh(80., 32.), false);
+                canvas.clear(sk::Color::GREEN);
+                let pic = recorder.finish_recording_as_picture(None).unwrap();
+                b.app
+                    .scene
+                    .script
+                    .extension_panel_host()
+                    .borrow_mut()
+                    .set_frame("demo.plugin", "cycle-mount", cycle as u64, Some(pic));
+            }
+        }
+
+        let snap = W31cResourceSnapshot::capture(&mut b);
+        assert_eq!(snap.ts_failed_disposals, 0, "cycle {cycle}: failed disposals");
+        assert_eq!(snap.ts_pending_disposals, 0, "cycle {cycle}: pending disposals");
+        assert!(!snap.active_pointer_present, "cycle {cycle}: dangling pointer");
+        assert_eq!(
+            snap.extension_panel_pictures, 0,
+            "cycle {cycle}: extension panel pictures must be pruned after leaving plugin"
+        );
+        assert_eq!(snap.text_inputs, 0, "cycle {cycle}: text inputs on home");
+        assert_eq!(
+            snap.motion_pending_settled, 0,
+            "cycle {cycle}: pending settled motion events"
+        );
+        assert!(
+            snap.ts_primary_scroll_depth <= 1,
+            "cycle {cycle}: primary scroll depth leaked: {}",
+            snap.ts_primary_scroll_depth
+        );
+
+        if let Some(ref base) = baseline {
+            assert_eq!(
+                &snap, base,
+                "cycle {cycle} resource snapshot diverged from cycle 1 baseline"
+            );
+        } else {
+            baseline = Some(snap);
+        }
+    }
+
+    // Teardown unmount must release all engine, scroll, motion, interaction, observer, and input resources to 0.
+    b.app.scene.script.unmount(&mut b.engine).unwrap();
+    let after_unmount = W31cResourceSnapshot::capture(&mut b);
+    assert_eq!(after_unmount.engine_slots, 0);
+    assert_eq!(after_unmount.engine_js_slots, 0);
+    assert_eq!(after_unmount.engine_pictures, 0);
+    assert_eq!(after_unmount.engine_reactive_pictures, 0);
+    assert_eq!(after_unmount.engine_reactive_paints, 0);
+    assert_eq!(after_unmount.engine_reactive_filters, 0);
+    assert_eq!(after_unmount.scroll_controllers, 0);
+    assert_eq!(after_unmount.motion_controllers, 0);
+    assert_eq!(after_unmount.motion_clocks, 0);
+    assert_eq!(after_unmount.motion_pending_settled, 0);
+    assert_eq!(after_unmount.interaction_capabilities, 0);
+    assert_eq!(after_unmount.interaction_drag_targets, 0);
+    assert_eq!(after_unmount.interaction_text_selection_targets, 0);
+    assert_eq!(after_unmount.interaction_local_pointer_slots, 0);
+    assert_eq!(after_unmount.ts_layout_observers, 0);
+    assert_eq!(after_unmount.ts_scroll_observers, 0);
+    assert_eq!(after_unmount.ts_primary_scroll_depth, 0);
+    assert_eq!(after_unmount.ts_pending_disposals, 0);
+    assert_eq!(after_unmount.ts_failed_disposals, 0);
+    assert_eq!(after_unmount.text_inputs, 0);
+}
+
+#[test]
+fn w31c_ts_overlay_host_modal_arbitration() {
+    use lim_a11y::accesskit::{Action as A11yAction, ActionRequest, NodeId as AkNodeId, TreeId};
+    use lim_host::EventResult;
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+
+    // Push settings/storage on top of home so Back stack has home.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({"section": "storage"})),
+        false,
+    );
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "settings");
+    assert_eq!(b.app.screen.param("section"), "storage");
+
+    let (back_node, back_rect) =
+        find_ts_clickable_by_label(&mut b, "返回").expect("TopBar back button must exist");
+    let (_, clear_rect) = find_ts_clickable_by_label(&mut b, "清理缓存")
+        .expect("storage clear-cache button must exist");
+
+    // 1. Open pure-TS Confirm overlay via real tap.
+    b.tap(clear_rect.center_x(), clear_rect.center_y());
+    b.draw();
+    assert!(b.app.has_active_modal());
+    assert!(
+        b.app.modal.is_none(),
+        "Settings clear-cache must use pure-TS TsOverlayHost, not legacy Rust Modal"
+    );
+    assert!(b.app.scene.script.ts_overlay_open());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Confirm)
+    );
+    let modal_root = b
+        .app
+        .scene
+        .script
+        .ts_overlay_modal_root()
+        .expect("TS overlay modal root NodeId must be exposed");
+    assert!(b.app.can_back());
+
+    // 2. Focus isolation: focusable_nodes strictly inside TS modal root; background excluded.
+    let focusables = b.app.focusable_nodes(&mut b.engine);
+    assert!(
+        focusables.len() >= 2,
+        "TS Confirm overlay must expose cancel & confirm focusables"
+    );
+    assert!(
+        !focusables.contains(&back_node),
+        "background TopBar back node must be excluded while TS modal is open"
+    );
+    for &node in &focusables {
+        assert!(
+            is_node_descendant(&b.engine, modal_root, node),
+            "every focusable node while TS modal is open must descend from modal_root"
+        );
+    }
+    for _ in 0..4 {
+        assert!(b.app.key(&mut b.engine, Key::Tab));
+        let f = b.app.focus.expect("Tab must focus inside TS modal");
+        assert!(
+            focusables.contains(&f),
+            "Tab focus must stay trapped inside TS modal"
+        );
+    }
+
+    // 3. Anti-penetration: background A11yAction & secondary click do not hit underlying page.
+    let bg_click = ActionRequest {
+        action: A11yAction::Click,
+        target_tree: TreeId::ROOT,
+        target_node: AkNodeId(u64::from(back_node.to_taffy())),
+        data: None,
+    };
+    assert_eq!(
+        b.app.handle_a11y_action(&mut b.engine, bg_click),
+        EventResult::IGNORED,
+        "background A11yAction::Click must be rejected behind open TS modal"
+    );
+    let sec_ev = w31a_pointer_event(
+        lim_input::PointerKind::Mouse,
+        lim_input::PointerPhase::Down,
+        back_rect.center_x(),
+        back_rect.center_y(),
+        lim_input::pointer_buttons::SECONDARY,
+        10_000_000,
+        1,
+    );
+    b.app.handle_pointer_event(&mut b.engine, sec_ev);
+    b.draw();
+    assert_eq!(b.app.screen.route.name, "settings");
+    assert_eq!(b.app.screen.param("section"), "storage");
+    assert!(b.app.scene.script.ts_overlay_open());
+
+    // 4. Android Back closes TS Confirm WITHOUT popping settings/storage route.
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+    assert!(!b.app.scene.script.ts_overlay_open());
+    assert_eq!(b.app.screen.route.name, "settings");
+    assert_eq!(b.app.screen.param("section"), "storage");
+
+    // 5. Mutual exclusion: opening legacy host Modal strictly dismisses active TS overlay.
+    b.tap(clear_rect.center_x(), clear_rect.center_y());
+    b.draw();
+    assert!(b.app.scene.script.ts_overlay_open());
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm("legacy host modal".into(), Box::new(Action::None)),
+    );
+    b.draw();
+    assert!(b.app.modal.is_some());
+    assert!(
+        !b.app.scene.script.ts_overlay_open(),
+        "opening legacy host Modal must strictly dismiss active TsOverlayHost"
+    );
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+
+    // 6. Now Back pops settings/storage back to home.
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    // 7. TS Input overlay on settings/blocklist also arbitrates Back/Escape cleanly.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({"section": "blocklist"})),
+        false,
+    );
+    b.settled();
+    let (_, add_up_rect) = find_ts_clickable_by_label(&mut b, "添加 UP 主")
+        .expect("blocklist add-UP button must exist");
+    b.tap(add_up_rect.center_x(), add_up_rect.center_y());
+    b.draw();
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Input)
+    );
+    assert!(b.app.has_active_modal());
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+    assert_eq!(b.app.screen.route.name, "settings");
+    assert_eq!(b.app.screen.param("section"), "blocklist");
+}
+
+#[test]
+fn w31c_search_ime_single_authority_no_cursor_clobber() {
+    use lim_input::{ImeAction, ImeEvent, ImeSelection, ImeState, Utf16Range};
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    let search_target = b
+        .app
+        .active_ts_text_target()
+        .expect("Search TS TextInput must be focused");
+    assert!(search_target.search);
+    b.app.sync_ime_host(&mut b.engine);
+    let _ = b.app.host_io.take_ime_commands();
+    let conn = b
+        .app
+        .host_io
+        .active_ime_connection()
+        .expect("IME connection for Search");
+
+    // 1. Mid-string CJK selection + composing range survives SyncQueryForSuggest & redraws.
+    let text = "哔哩哔哩音乐测试";
+    assert!(
+        b.app
+            .handle_ime_event(
+                &mut b.engine,
+                ImeEvent::StateChanged {
+                    connection: conn,
+                    state: ImeState {
+                        text: text.into(),
+                        selection: Some(ImeSelection::new(2, 4)),
+                        composing: Some(Utf16Range::new(2, 4)),
+                    },
+                },
+            )
+            .unwrap()
+    );
+    b.draw();
+    b.tick();
+    b.draw();
+    {
+        let store = b.app.scene.script.text_input_store().borrow();
+        let val = store.value(search_target.controller_id).unwrap();
+        assert_eq!(val.text, text);
+        assert_eq!(
+            (val.selection.base, val.selection.extent),
+            (2, 4),
+            "SyncQueryForSuggest must never clobber mid-string selection"
+        );
+        assert_eq!(
+            val.composing.map(|r| (r.start, r.end)),
+            Some((2, 4)),
+            "SyncQueryForSuggest must never clear active IME composing range"
+        );
+    }
+
+    // 2. Commit composing with collapsed cursor in the middle (UTF-16 index 3): must NOT jump to end (8).
+    assert!(
+        b.app
+            .handle_ime_event(
+                &mut b.engine,
+                ImeEvent::StateChanged {
+                    connection: conn,
+                    state: ImeState {
+                        text: text.into(),
+                        selection: Some(ImeSelection::collapsed(3)),
+                        composing: None,
+                    },
+                },
+            )
+            .unwrap()
+    );
+    b.draw();
+    b.tick();
+    b.draw();
+    assert_eq!(b.app.search_suggest_query, text);
+    {
+        let store = b.app.scene.script.text_input_store().borrow();
+        let val = store.value(search_target.controller_id).unwrap();
+        assert_eq!(val.text, text);
+        assert_eq!(
+            (val.selection.base, val.selection.extent),
+            (3, 3),
+            "mid-string cursor must stay at 3 and never jump to end-of-string"
+        );
+        assert_eq!(val.composing, None);
+    }
+
+    // 3. Submitting Search navigates cleanly with the TS draft text and zero JS errors.
+    assert!(
+        b.app
+            .handle_ime_event(
+                &mut b.engine,
+                ImeEvent::Action {
+                    connection: conn,
+                    action: ImeAction::Search,
+                },
+            )
+            .unwrap()
+    );
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "search");
+    assert_eq!(b.app.screen.param("query"), text);
+    assert!(b.app.scene.error.is_none());
+}
+
+#[test]
+fn w31c_downloads_domain_cross_surface_coherence() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let alice = json!({"status": "authenticated", "user": {"id": 90001}});
+    let bob = json!({"status": "authenticated", "user": {"id": 90002}});
+    let base = json!({"themeMode": "light"});
+
+    b.app
+        .navigate(&mut b.engine, Route::root("downloads"), false);
+    b.settled();
+
+    // Seed an active download task into the live Downloads page projection and draw to sync singleton DownloadsDomain.
+    b.app.screen.edit().extra = json!({
+        "known": true,
+        "totalBytes": 1024,
+        "quotaBytes": 1073741824,
+        "items": [{
+            "id": "dl-w31c-1",
+            "videoId": "BV1W31C001",
+            "partId": "2001",
+            "title": "单源测试音频",
+            "partTitle": "P1",
+            "status": "downloading",
+            "mode": "audio",
+            "quality": 30280,
+            "qualityLabel": "192K",
+            "downloadedBytes": 1024,
+            "totalBytes": 2048,
+            "coverUrl": "",
+            "createdAt": 1700000000000u64,
+            "updatedAt": 1700000001000u64
+        }]
+    });
+    b.app.invalidate();
+    b.draw();
+
+    // 1. Player drawer `rows` RPC reads authoritative status directly from shared DownloadsDomain `statusByKey`.
+    let rows_reply: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "rows",
+            "video": "BV1W31C001",
+            "part": "2001",
+            "episodes": false,
+            "rows": [{
+                "video": "BV1W31C001",
+                "part": "2001",
+                "index": 0,
+                "label": "P1",
+                "raw": "",
+                "mode": ""
+            }]
+        }))
+        .unwrap();
+    let rows = rows_reply["items"].as_array().expect("items array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["recordStatus"], "downloading",
+        "drawer rows must reflect shared DownloadsDomain statusByKey: {rows_reply}"
+    );
+    assert_eq!(rows[0]["status"], "active");
+    assert_eq!(rows[0]["existingMode"], "audio");
+
+    // 2. Prime drawer options cache -> second call is cached (`load: false`).
+    let opt1: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "options",
+            "video": "BV1W31C001",
+            "part": "2001",
+            "page": 1
+        }))
+        .unwrap();
+    assert_eq!(opt1["load"], true);
+    let req_id = opt1["id"].as_u64().unwrap();
+    let ack: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "received",
+            "id": req_id,
+            "page": 1,
+            "ok": true
+        }))
+        .unwrap();
+    assert_eq!(ack, true);
+    let opt2: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "options",
+            "video": "BV1W31C001",
+            "part": "2001",
+            "page": 1
+        }))
+        .unwrap();
+    assert_eq!(opt2["load"], false, "drawer options must be cached");
+
+    // 3. Mutating on Downloads page (tapping Pause button) invalidates drawer options cache automatically.
+    let (_, pause_rect) =
+        find_ts_clickable_by_label(&mut b, "暂停").expect("Downloads task pause button");
+    b.tap(pause_rect.center_x(), pause_rect.center_y());
+    b.draw();
+    let opt3: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "options",
+            "video": "BV1W31C001",
+            "part": "2001",
+            "page": 1
+        }))
+        .unwrap();
+    assert_eq!(
+        opt3["load"], true,
+        "Downloads page mutation must invalidate shared drawer options cache"
+    );
+
+    // 4. Account switch resets BOTH drawer cache and shared statusByKey atomically.
+    b.app
+        .observe_session(&mut b.engine, "page", alice, &base, &Value::Null)
+        .unwrap();
+    b.app.start_read().unwrap();
+    let switch_stamp = b.app.session_read.clone();
+    b.app
+        .observe_session(&mut b.engine, "snapshot", bob, &base, &switch_stamp)
+        .unwrap();
+    b.draw();
+    let rows_after: Value = b
+        .app
+        .scene
+        .script
+        .program()
+        .downloads(&json!({
+            "op": "rows",
+            "video": "BV1W31C001",
+            "part": "2001",
+            "episodes": false,
+            "rows": [{
+                "video": "BV1W31C001",
+                "part": "2001",
+                "index": 0,
+                "label": "P1",
+                "raw": "",
+                "mode": ""
+            }]
+        }))
+        .unwrap();
+    assert_ne!(
+        rows_after["items"][0]["recordStatus"], "downloading",
+        "account switch must clear shared DownloadsDomain statusByKey"
+    );
+    assert!(b.app.error.is_none());
+    assert!(b.app.scene.error.is_none());
+}
+
+#[test]
+fn w31c_account_switch_resets_all_singleton_domain_stores() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let bob = json!({"status": "authenticated", "user": {"id": 80002}});
+    let base = json!({"themeMode": "light"});
+
+    // 1. Dirty Search singleton store (draft + filter panel open).
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("search", json!({"query": "music"})),
+        false,
+    );
+    b.settled();
+    if let Some((_, filter_rect)) = find_ts_clickable_by_label(&mut b, "筛选") {
+        b.tap(filter_rect.center_x(), filter_rect.center_y());
+        b.draw();
+    }
+    b.app.focus_search();
+    b.app.replace_text("alice-secret-query");
+    b.draw();
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some("alice-secret-query")
+    );
+
+    // 2. Dirty Settings/blocklist singleton store (draft keyword) AND open TsOverlayHost Input modal.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({"section": "blocklist"})),
+        false,
+    );
+    b.settled();
+    // Capture current session stamp after fixture page settles (distinct from `bob` id 80002).
+    assert_ne!(b.app.auth, bob);
+    b.app.start_read().unwrap();
+    let switch_stamp = b.app.session_read.clone();
+    for (_, r) in b.ts_clickable_nodes() {
+        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        {
+            b.tap(r.center_x(), r.center_y());
+            b.draw();
+            if b.app.active_ts_text_target().is_some() {
+                break;
+            }
+        }
+    }
+    assert!(b.app.active_ts_text_target().is_some());
+    b.app.replace_text("alice-block-kw");
+    b.draw();
+    assert_eq!(b.app.active_input_text().as_deref(), Some("alice-block-kw"));
+
+    let (_, add_up_rect) = find_ts_clickable_by_label(&mut b, "添加 UP 主")
+        .expect("blocklist add-UP button must exist");
+    b.tap(add_up_rect.center_x(), add_up_rect.center_y());
+    b.draw();
+    assert!(b.app.scene.script.ts_overlay_open());
+    assert!(b.app.has_active_modal());
+
+    // 3. Account switch Alice -> Bob under live mounted UiEngine: zero lease error, immediate overlay close, full store reset.
+    let switched = b
+        .app
+        .observe_session(&mut b.engine, "snapshot", bob, &base, &switch_stamp)
+        .unwrap();
+    assert!(switched.reload);
+    assert!(
+        b.app.error.is_none(),
+        "account switch must not trigger app error: {:?}",
+        b.app.error
+    );
+    assert!(
+        b.app.scene.error.is_none(),
+        "account switch must not trigger JS UiEngine lease error: {:?}",
+        b.app.scene.error
+    );
+    assert!(
+        !b.app.scene.script.ts_overlay_open(),
+        "account switch must immediately dismiss open TsOverlayHost"
+    );
+    assert!(!b.app.has_active_modal());
+    assert!(b.app.active_ts_text_target().is_none());
+    b.settled();
+
+    // 4. Re-entering Settings/blocklist must NOT retain Alice's draft keyword.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({"section": "blocklist"})),
+        false,
+    );
+    b.settled();
+    for (_, r) in b.ts_clickable_nodes() {
+        if r.top >= 52. && r.top <= 360. && r.width() >= 140. && r.height() >= 34. && r.height() <= 56.
+        {
+            b.tap(r.center_x(), r.center_y());
+            b.draw();
+            if b.app.active_ts_text_target().is_some() {
+                break;
+            }
+        }
+    }
+    assert!(b.app.active_ts_text_target().is_some());
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some(""),
+        "Bob must see empty blocklist draft, never Alice's draft"
+    );
+
+    // 5. Re-entering Search must NOT retain Alice's draft query.
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some(""),
+        "Bob must see empty Search draft, never Alice's draft"
     );
 }

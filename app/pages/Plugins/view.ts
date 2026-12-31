@@ -15,6 +15,7 @@ import {
   Card,
   Column,
   Icon,
+  IconActionButton,
   RetryState,
   Row,
   ScrollView,
@@ -24,13 +25,10 @@ import {
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { M2PageFrame, PluginsCatalogProjection } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
-import { emitUiIntent } from '../../native/uiIntents';
-import {
-  EMPTY_PLUGINS_CATALOG,
-  createPluginsCatalogStore,
-  type PluginsCatalogStore,
-} from '../../stores/plugins';
+import type { DomainStores } from '../../stores/domains';
+import { EMPTY_PLUGINS_CATALOG, type PluginsCatalogStore } from '../../stores/plugins';
 import { HIT_TARGET_MIN, RADIUS, color4f, edgeMargin, resolvePalette } from '../../theme/tokens';
+import { readPageFrame } from '../../utils/collections';
 
 export const PLUGINS_MAX_CONTENT_WIDTH = 640;
 export const PLUGINS_ITEM_CARD_HEIGHT = 68;
@@ -47,6 +45,7 @@ export interface PluginsPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly stores: Pick<DomainStores, 'plugins'>;
 }
 
 export interface MountedPluginsPage {
@@ -63,29 +62,6 @@ export interface PluginsViewProps {
   readonly reduced: Accessor<boolean>;
   readonly store: PluginsCatalogStore;
   readonly interactions: InteractionRegistry;
-}
-
-function readFrame(address: PluginsPageAddress): M2PageFrame {
-  const f = address.snapshot?.frame;
-  if (f !== undefined) {
-    return {
-      x: f.x,
-      y: f.y,
-      width: f.width,
-      height: f.height,
-      top: f.top,
-      bottom: f.bottom,
-    };
-  }
-  const edge = edgeMargin(address.w);
-  return {
-    x: edge,
-    y: address.top,
-    width: Math.max(1, address.w - edge * 2),
-    height: Math.max(1, address.h - address.top),
-    top: address.top,
-    bottom: address.bottom + address.mini,
-  };
 }
 
 function toCatalogProjection(address: PluginsPageAddress): PluginsCatalogProjection {
@@ -349,23 +325,16 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
               padding: { left: t.LengthPercentage.length(3) },
             }),
           }),
-          Button(listScope, {
-            variant: 'ghost',
+          IconActionButton(listScope, {
             icon: fixed('refresh'),
+            size: fixed(HIT_TARGET_MIN),
             iconSize: fixed(18),
-            minHitHeight: HIT_TARGET_MIN,
-            color: () => palette().muted,
-            a11yLabel: fixed('刷新插件列表'),
+            tone: fixed('ghost'),
+            label: fixed('刷新插件列表'),
             palette,
             interactions: props.interactions,
             reduced: props.reduced,
             pressInScroll: true,
-            style: fixed({
-              size: {
-                width: t.Dimension.length(HIT_TARGET_MIN),
-                height: t.Dimension.length(HIT_TARGET_MIN),
-              },
-            }),
             onClick: () => props.store.refresh(),
           }),
         ),
@@ -637,17 +606,14 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
 }
 
 export function mountPluginsPage(scope: Scope, ctx: PluginsPageContext): MountedPluginsPage {
+  const store = ctx.stores.plugins;
   const initial = untrack(ctx.address);
-  const store = createPluginsCatalogStore(
-    emitUiIntent,
-    toCatalogProjection(initial),
-    normalizeLoadFailure(initial.loadFailure),
-  );
+  store.sync(toCatalogProjection(initial), normalizeLoadFailure(initial.loadFailure));
   const node = PluginsView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
-    frame: () => readFrame(ctx.address()),
+    frame: () => readPageFrame(ctx.address()),
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

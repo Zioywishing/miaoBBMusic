@@ -771,7 +771,7 @@ impl App {
                     self.invalidate();
                 }
             }
-            Event::UpdateChecked(id, result) => self.handle_update_checked(id, result),
+            Event::UpdateChecked(id, result) => self.handle_update_checked(engine, id, result),
             Event::UpdateProgress(id, downloaded, total) => {
                 self.handle_update_progress(id, downloaded, total)
             }
@@ -901,7 +901,8 @@ impl App {
                             }
                             Some(Failure::Retry) => {
                                 if let Some((m, p)) = prev {
-                                    self.present_modal(
+                                    self.present_modal_with_engine(
+                                        engine,
                                         Modal::Confirm(format!("{e}。重试？"), Action::Run(m, p)),
                                         false,
                                     );
@@ -1218,7 +1219,7 @@ impl App {
         use router::Back;
         let response=self.scene.script.program().navigation::<Back>(&json!({
             "op":"back","extension":matches!(&self.modal, Some(Modal::Drawer(t)) if t=="extension"),
-            "modal":self.modal.is_some(),"editing":self.wants_text(),"pip":self.pip,"fullscreen":self.fullscreen(),
+            "modal":self.has_active_modal(),"editing":self.wants_text(),"pip":self.pip,"fullscreen":self.fullscreen(),
             "locked":self.media.locked,"thread":self.discussion.thread.is_some(),"image":self.screen.route.name=="image"
         }));
         let prev = match response {
@@ -1232,7 +1233,14 @@ impl App {
                 return true;
             }
             Ok(Back::Dismiss) => {
-                self.dismiss();
+                if self.scene.script.ts_overlay_open()
+                    && self.modal.is_none()
+                    && self.discussion.composer.is_none()
+                {
+                    self.dismiss_ts_overlay(engine, false);
+                } else {
+                    self.dismiss();
+                }
                 return true;
             }
             Ok(Back::Blur) => {
@@ -1551,9 +1559,15 @@ impl App {
         }
         true
     }
+    #[cfg(test)]
     pub(super) fn open_prompt(&mut self, modal: Modal) {
         self.focus = None;
         self.present_modal(modal, true);
+        self.invalidate();
+    }
+    pub(super) fn open_prompt_with_engine(&mut self, engine: &mut UiEngine, modal: Modal) {
+        self.focus = None;
+        self.present_modal_with_engine(engine, modal, true);
         self.invalidate();
     }
     fn return_to_drawer(&mut self) {
@@ -1744,22 +1758,33 @@ impl App {
                     s.jump_to([0., 0.])?;
                     Ok(())
                 });
-                self.open_prompt(Modal::Menu(items, self.mouse))
+                self.open_prompt_with_engine(engine, Modal::Menu(items, self.mouse))
             }
-            Action::Confirm(msg, action) => self.open_prompt(Modal::Confirm(msg, *action)),
+            Action::Confirm(msg, action) => {
+                self.open_prompt_with_engine(engine, Modal::Confirm(msg, *action))
+            }
             Action::Input {
-                label,
+                mut label,
                 initial,
                 submit,
             } => {
-                if self.pick_document(engine, &submit) {
-                    self.return_to_drawer();
-                    return;
+                match self.pick_document(engine, &submit) {
+                    documents::PickResult::Handled => {
+                        self.return_to_drawer();
+                        return;
+                    }
+                    documents::PickResult::Input(prompt) => {
+                        if label.trim().is_empty()
+                            && let Some(fallback) = prompt.filter(|p| !p.trim().is_empty())
+                        {
+                            label = fallback;
+                        }
+                    }
                 }
                 self.detach_ts_text_input();
                 self.close_input_session();
                 self.editor = Editor::input(initial);
-                self.open_prompt(Modal::Input(label, *submit))
+                self.open_prompt_with_engine(engine, Modal::Input(label, *submit))
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(engine, a),
             Action::Run(key, v) => self.run_command(engine, key, v),

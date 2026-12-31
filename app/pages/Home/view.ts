@@ -14,15 +14,17 @@ import {
   type FeedPageContext,
   type MountedFeedPage,
 } from '../../features/videoFeed/FeedGridView';
+import type { DomainStores } from '../../stores/domains';
 import {
   HOME_DEFAULT_EMPTY_MESSAGE,
   buildFallbackHomeTabs,
-  createHomeStore,
   type HomeProjection,
 } from '../../stores/feed';
 
 export type HomePageAddress = FeedPageAddress;
-export type HomePageContext = FeedPageContext;
+export interface HomePageContext extends FeedPageContext {
+  readonly stores: Pick<DomainStores, 'home'>;
+}
 export type MountedHomePage = MountedFeedPage;
 
 function toHomeProjection(address: HomePageAddress): HomeProjection {
@@ -54,12 +56,11 @@ function toHomeProjection(address: HomePageAddress): HomeProjection {
 }
 
 export function mountHomePage(scope: Scope, ctx: HomePageContext): MountedHomePage {
+  const store = ctx.stores.home;
   const initial = untrack(ctx.address);
-  const store = createHomeStore(
-    toHomeProjection(initial),
-    undefined,
-    normalizeLoadFailure(initial.loadFailure),
-  );
+  batch(() => {
+    store.sync(toHomeProjection(initial), normalizeLoadFailure(initial.loadFailure));
+  });
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,

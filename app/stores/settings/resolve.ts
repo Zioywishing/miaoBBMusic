@@ -1,6 +1,9 @@
-import { switchValue } from './index';
 import { type Fields, text } from '../../utils/scalars';
 import { content, playbackSwitches } from './keys';
+
+export function switchValue(value: unknown, legacy: unknown, fallback: boolean) {
+  return typeof value === 'boolean' ? value : typeof legacy === 'boolean' ? legacy : fallback;
+}
 
 const enabledByDefault = new Set([
   'showSearchHistory',

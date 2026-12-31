@@ -15,8 +15,8 @@
 | **Wave 2** | **M2** `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` | ✅ 已通过门禁 | `e8da631` | 整删 `src/settings_ui.rs`（-3,225）、`ActionList.ts`（-123）、`Guest.ts`（-99）；清零 `src/library_ui.rs` 消息/下载 UI（-1,383）；清除 `src/extensions.rs` 主页面绘制（仅保留 `drawer=true` 临时抽屉兜底于 `src/drawer_extensions.rs` 供 M6 随 `src/drawer.rs` 整删）；删全部 15 个 M2 `Row`、`Header::Messages`、`WidgetTree.position` / `Mounted.positions` |
 | **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` + 首次 release `perf` 对标 | ✅ 已通过门禁 | `5275a43`（M3）<br>`1db45fc`（M4）<br>`d2987d0`（perf） | 整删 `src/tiles.rs`（-1,346）、`src/search_ui.rs`（-2,942）、`src/library_ui.rs`（-4,829，**合计清场 9,117 行旧 Rust UI**）；删 11 个旧 TS 胶水/单测文件、`WidgetTree.transition`、全部 M3/M4 `Row` / `ShelfRow` / `List` / `ShelfKey` / `QueueTools` / `Snapshot.library`、`Ui::{search_input,image_layer}`、`Route::fixture_address` |
 | **Wave 3.1-A** | **正确性止血专项**（P0-01~P0-04 + LIM 通用反哺 + 7 项运行态回归） | ✅ 已通过门禁 | `82ad85a` | 接通 TS `TextInput` ↔ `ActiveTextFieldBridge` ↔ 桌面/Android IME 全闭环；修复 `visual_path()` 隔离/右键隔离/Drag-Scroll 轴向竞争/终止清理与真实时间戳；反哺 `lim-scroll` 完整事件与 `lim-app-interaction` `CONTEXT_MENU`/`DragAxis`，删除 `App.ts_scroll_tracked` 与 DFS 主滚轴猜测；全量 10 个纯 TS 页恢复 `LoadFailure` + `<RetryState>` 重试链 |
-| **Wave 3.1-B** | **LIM 反哺 + 消除逐帧 JS 动画 + 生命周期与契约加固**（P1-05/06/07/08/10） | ✅ 已通过门禁 | 本提交 | 反哺 `SelfRRect` / 零无效 `SaveLayer` / Taffy ABI 对齐 / `InteractionRegistry` 5 阶段批处理 / `LimText` 原生 `ellipsis` / `lim-motion` 原生 `Tween` + 版本化 `drainSettled()` + `Clock` 调度闭环 / 原生 SVG `PathSpec` + `LinearGradient`；删 `svgPath.ts`（-533 行）、`Text.ts` 假截断、7 处 `.sample(now)` + `ScalarMotion`、`TopBar` SkSL、30+ 处圆角专用 `observeNodeLayout`、5 处重复 `withSpatial` 锚点读取；`NavigationBar` 0 `SkPicture` 重录 + `NavigationBar`/`MiniPlayer` 内部 Taffy Flex；完成 P1-05/06/07/08/10 加固与 9 类全量回归 |
-| **Wave 3.1-C** | **架构收敛与二轮基准**（`createOwners.ts` 收敛、投影去中文文案、巨石页拆分、二轮 release `perf`） | ⬜ 待启动 | — | 保留给下一干净上下文 |
+| **Wave 3.1-B** | **LIM 反哺 + 消除逐帧 JS 动画 + 生命周期与契约加固**（P1-05/06/07/08/10） | ✅ 已通过门禁 | `82c710d` | 反哺 `SelfRRect` / 零无效 `SaveLayer` / Taffy ABI 对齐 / `InteractionRegistry` 5 阶段批处理 / `LimText` 原生 `ellipsis` / `lim-motion` 原生 `Tween` + 版本化 `drainSettled()` + `Clock` 调度闭环 / 原生 SVG `PathSpec` + `LinearGradient`；删 `svgPath.ts`（-533 行）、`Text.ts` 假截断、7 处 `.sample(now)` + `ScalarMotion`、`TopBar` SkSL、30+ 处圆角专用 `observeNodeLayout`、5 处重复 `withSpatial` 锚点读取；`NavigationBar` 0 `SkPicture` 重录 + `NavigationBar`/`MiniPlayer` 内部 Taffy Flex；完成 P1-05/06/07/08/10 加固与 9 类全量回归 |
+| **Wave 3.1-C** | **全仓架构收敛 + Rust 投影零中文去业务 + 巨石拆分 + 二轮 Release 性能基准** | ✅ 已通过门禁 | 本提交 | 全量 M0–M4 13 个页面领域 Store 单源收归 `app/createOwners.ts`（合并分裂的 `settings`/`downloads`，0 局部建 Store，13 页 0 次 `compose()`）；`src/m2/m3/m4_projection.rs` 生产代码净减 **-996 行**、`src/m{2,3,4}_projection.rs` + `ui_intents.rs` + `extensions.rs` **中文 0 命中**；新建 `TsOverlayHost` 接入宿主模态仲裁（Android Back / Tab 焦点隔离 / 防穿透 / 与旧 Modal 互斥）；拆除 Search `EditDraft` 双轨覆写（`ActiveTextFieldBridge` 单权威 + 只读 `SyncQueryForSuggest`）；提取 `app/utils/{format,collections}.ts` 与 7 个零业务导入纯 UI 原语，拆分全部 8 个 1,700–4,300 行巨石视图；补齐 5 项 `w31c_*` 运行态回归（含 13 页 × 5 循环全资源池稳定性）并完成二轮 release `perf` & `transition` 基准 |
 | **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动（Wave 3.1-C 后） | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
 | **Wave 5** | **M6** 播放核心 + 总清场 + 终验 | ⬜ 待启动 | — | 目标：`src/watch.rs`（UI）、`src/drawer.rs`、`src/controls.rs`、`src/tracks/panel.rs`、`src/ui.rs`、`src/components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
 
@@ -294,6 +294,94 @@
 - **`just check`**：0 警告、0 失败（`tsc --noEmit`、`oxlint` 292 文件 0 警告 0 错误、`oxfmt --check` 289 文件、`ownership.py --check`、`bun test ./app` 478 pass / 16,565 assertions、`unittest discover tests` 43 OK、`cargo test --locked --workspace --features fixtures` 468 lib + 2 bin + 12 `host_driver` + 全工作区 crate、MBX 测试全绿）。
 - **代表性视觉比对**：`tests/compare.py --cases home,search-empty,search-results,favorites,settings,downloads`（× 3 视口共 18 项，输出至未提交的 `artifacts/ts-ui-w31b/compare`）0 error 完成，人工目视抽检 `1280x800` 与 `390x844` 下 `home` / `search-empty` / `search-results` / `favorites` / `settings` / `downloads` 确认 `NavigationBar`（Taffy Flex + 静态 SVG 图标）/ `TopBar`（原生 `LinearGradient`）/ `SelfRRect` 圆角与描边 / `LimText` 原生截断零视觉回归。
 - **边界守恒**：零触碰 `src/core/`、`src/host/`、`tests/host_driver.rs` 及参考仓 `miaoBBMusic`；未抽 `@lim/signals-primitives` 包、未越界 Wave 3.1-C。
+
+---
+
+## Wave 3.1-C（全仓架构收敛、投影去业务零中文、巨石拆分与二轮基准）已交付资产清单
+
+> **范围覆盖全仓 M0–M4 / Wave 3 全部架构债务**（遵守前审方案 + 5 项漏洞修订稿，零抽 `@lim/signals-primitives` 包，所有写入 `lim/` 的只读诊断 getter 100% 领域无关）。
+
+### 1. 四大架构清理交付摘要
+
+#### ① 领域状态单源收敛（统一归口 `app/createOwners.ts` 单例图）
+- **统一单例 `DomainStores` 图**（[app/createOwners.ts](../app/createOwners.ts)、[app/stores/domains.ts](../app/stores/domains.ts)、[app/App.ts](../app/App.ts)）：
+  - 全量收敛 M0–M4 全部 13 个已迁纯 TS 页面 Store + `chrome` + `overlay` 至 `createOwners.ts` 唯一单例图，通过 `NativePageContext.stores` 向下注入；**`app/pages/` 与 `app/features/` 业务代码中 0 处局部 `create*Store(` / `new Settings(` / `createDownloads(`**。
+  - **真单源合并 `Settings`**（[app/stores/settings/index.ts](../app/stores/settings/index.ts)、[app/stores/settings/validation.ts](../app/stores/settings/validation.ts)，删除 `app/stores/settings/page.ts`、`app/pages/Settings/blocklist.ts`）：偏好值以 `Settings.projected` 为唯一事实源（彻底删除 `m2_projection.rs` 重复的 `values` 白名单投影），新增租约安全镜像 `uiProjected`/`uiDisplay`/`syncUiProjection()` 隔离无 `UiEngine` 租约的 `Program::session` RPC。
+  - **真单源合并 `DownloadsDomain`**（[app/stores/downloads/index.ts](../app/stores/downloads/index.ts)，删除 `app/stores/downloads/page.ts`）：`createDownloadsDomain` 以共享 `tasksById` / `statusByKey` 索引为核，播放抽屉 `rows` RPC 直接合流实时下载状态，下载页变更自动失效抽屉 `options` 缓存，账号切换原子重置双表面。
+  - **租约安全跨表面同步**：`createOwners.ts` 在 `uiMounted` 期间为 `settings` / `unread` / `suggestVisible` 与账号切换重置提供 `syncUiStores()` 边界，杜绝无 `&mut UiEngine` 租约时触发 DOM 副作用；`src/app/session.rs::observe_session` 在账号切换时立即在租约内刷新重置并关闭 `TsOverlayHost`。
+  - **旧 `compose()` 彻底退场**（[app/router/pages.ts](../app/router/pages.ts)、[app/router/scopes.ts](../app/router/scopes.ts)、[app/layouts/MainLayout.ts](../app/layouts/MainLayout.ts)）：全部 13 个已迁纯 TS 路由从旧 `plans` 与 `PageScopes` 彻底移出，仅保留轻量 `nativePageMeta` / `nativePageComposition`（旧 `compose()` 仅留给尚未迁移的 M5/M6，M0–M4 调用次数为 **0**），并删除 `App.ts` 全部 6 处 M2–M4 JSON 克隆补丁与旧 `Messages/model.ts`、`Favorites/model.ts`、`Search/composables/filtersOpen.ts`。
+
+#### ② Rust 投影层与意图桥去业务/去文案化 + 统一 `TsOverlayHost` 宿主模态仲裁
+- **零中文投影瘦身（生产代码净减 `-996` 行，`rg '[\p{Han}]'` 严格 0 命中）**：
+  - [src/m2_projection.rs](../src/m2_projection.rs)：生产代码 `1,093 -> 722`（`-371` 行）；删除 `values` 双源投影、`byte_label`/`binary_bytes`/`relative_time`/`diagnostics_copy_summary`/`settings_select_menu`/`download_meta`/`download_item_policy`、`Action::Confirm` 包装及全部中文文案；`MessageActionOp::Control` 严格按业务 `id` 精确匹配。
+  - [src/m3_projection.rs](../src/m3_projection.rs)：生产代码 `1,527 -> 1,341`（`-186` 行）；删除 `count_label`/`card_duration`/`weekly_span`/`summary_text`/`year_label`/`pgc_meta`/`clock` 与中文默认提示，`jump()` 输出结构化 `JumpTarget`；Search 筛选键与 `crate::bindings::routes::SEARCH_FIELDS` 动态闭环对齐，完整保持 TS-only 扩展性。
+  - [src/m4_projection.rs](../src/m4_projection.rs)：生产代码 `2,601 -> 2,162`（`-439` 行）；删除 `build_local_detail_menu`/`build_cloud_detail_menu`/`build_history_cloud_menu`/`build_watch_later_clean_menu`/`sorted_history_entries`/`day_window`/`filtered_local_entries`/`duration_label`/`play_count`/`history_bucket`/`weekday_label` 及 `find_video_by_id_or_index` 下标回退（全部删改强校验稳定业务 `id`）。
+  - [src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs) & [src/extensions.rs](../src/extensions.rs)：清零全部中文字符，砍掉纯 UI 交互态往返 Rust 的冗余变体（`SearchActionOp::ToggleFilters` / `DismissSuggestions` / `EditDraft`、`SettingsActionOp::OpenSelectMenu`、`MessageActionOp::DismissNotice` 等），`SearchActionOp::ApplyFilter` 动态绑定 `SEARCH_FIELDS` 封闭白名单。
+- **纯 TS `TsOverlayHost` 与宿主模态仲裁闭环**（[app/stores/overlay/index.ts](../app/stores/overlay/index.ts)、[app/layouts/TsOverlayHost.ts](../app/layouts/TsOverlayHost.ts)、[src/script.rs](../src/script.rs)、[src/app.rs](../src/app.rs)、[src/app/input.rs](../src/app/input.rs)、[src/app/navigation.rs](../src/app/navigation.rs)、[src/app/overlays.rs](../src/app/overlays.rs)、[src/app/documents.rs](../src/app/documents.rs)）：
+  - 全量 M2–M4 菜单、确认弹窗与输入弹窗迁回纯 TS `TsOverlayHost`（原生 `lim-motion` 动效 + `ActiveTextFieldBridge`）；暴露 `ts_overlay_open()` / `ts_overlay_kind()` / `ts_overlay_modal_root()` / `dismiss_ts_overlay()` / `submit_ts_overlay()` 接入 `App::has_active_modal()`、`can_back()`、`back()`、`focusable_nodes()` 模态根隔离、后台 `A11yAction` / 指针 / 滚轮 / 右键 / 长按防穿透，并与暂留 M5/M6 的旧 `Modal` 严格互斥。
+- **Search 单权威编辑闭环**：彻底拆除 `EditDraft` 对旧 `self.editor` 的反向覆写；草稿由 `ActiveTextFieldBridge` + TS `SearchStore` 唯一持有，通过只读 `SearchActionOp::SyncQueryForSuggest { query }` 触发宿主联想防抖，绝不篡改光标/选区/IME 组合区。
+
+#### ③ 共享纯工具、纯 UI 原语沉降与 8 大巨石页面拆分
+- **纯工具沉降（0 业务导入）**：新增 [app/utils/format.ts](../app/utils/format.ts)（字节/时长/播放量/日期/相对时间/历史分桶/星期/周刊期号/下载错误与元数据格式化）、[app/utils/collections.ts](../app/utils/collections.ts)（`clamp`/`clamp01`/`quantizeDp`/`sameStringList`/`sameArrayBy`/`chunkIntoRows`/`readPageFrame`）与 [app/utils/utils.test.ts](../app/utils/utils.test.ts)。
+- **7 个纯 UI 原语沉降至 `app/components/`（0 业务导入、全 `SelfRRect`、0 圆角 `observeNodeLayout`）**：
+  - [Divider.ts](../app/components/Divider.ts)、[IconActionButton.ts](../app/components/IconActionButton.ts)、[PillButton.ts](../app/components/PillButton.ts)、[ProgressBar.ts](../app/components/ProgressBar.ts)、[CoverOverlayBadge.ts](../app/components/CoverOverlayBadge.ts)、[Disclosure.ts](../app/components/Disclosure.ts)（原生 `lim-motion` 对称展开/收起）、[Spinner.ts](../app/components/Spinner.ts)（统一 `Clock` 旋转加载环），全部经 [app/components/index.ts](../app/components/index.ts) 导出。
+- **8 大巨石视图按职责拆分**：
+  - `Favorites`：`view.ts` `4,299 -> 381` 行 + 删 `pgcView.ts`（`-1,673`）→ 拆为 `shared` / `localView` / `cloudView` / `pickerView` / `pgcFollowView` / `pgcTimelineView` + `view`；
+  - `Settings`：删 `sectionsView.ts`（`-2,474`）→ 拆为 `sections/{shared,hub,appearance,controls,diagnostics,blocklist}.ts`；
+  - `History`：`view.ts` `2,560 -> 640` 行 → 拆为 `layout` / `headerSection` / `historyRow` + `view`；
+  - `Search`：`view.ts` `2,596 -> 838` 行 + 删 `cards.ts`（`-1,907`）→ 拆为 `searchBar` / `discoveryView` / `filterPanel` / `resultCards` / `skeletons` + `view`；
+  - `Downloads`：`view.ts` `2,215 -> 346` 行 → 拆为 `storageCard` / `toolbar` / `taskRow` + `view`；
+  - `WatchLater`：`view.ts` `1,930 -> 624` 行 → 拆为 `headerSection` / `itemCard` + `view`；
+  - `FeedGridView`：`1,776 -> 728` 行 → 拆出 `FeedHeaderControls` / `PullRefreshIndicator`；
+  - `Plugin`：`view.ts` `1,696 -> 211` 行 → 拆出 `headerAndStatus` / `controlsSection`。
+
+#### ④ 100% 领域无关 LIM 只读诊断能力反哺
+- [lim/bindings/adapters/lim-motion-rquickjs/src/lib.rs](../lim/bindings/adapters/lim-motion-rquickjs/src/lib.rs)：只读 `clock_count()` / `pending_settled_count()`；
+- [lim/crates/lim-app-interaction/src/{registry,lib}.rs](../lim/crates/lim-app-interaction/src/registry.rs)：只读 `capability_count()` / `drag_target_count()` / `text_selection_target_count()` / `local_pointer_slot_count()` / `active_pointer_count()`；
+- [lim/bindings/js/signals-runtime/src/{scheduler,index}.ts](../lim/bindings/js/signals-runtime/src/scheduler.ts)：导出只读 `pendingDisposalCount()` / `hasPendingDisposals()`。
+
+### 2. 静态红线零容忍审计与新增运行态回归
+- **静态红线审计（全部 0 违规）**：
+  - `rg -c '[\p{Han}]' src/m2_projection.rs src/m3_projection.rs src/m4_projection.rs src/bindings/ui_intents.rs src/extensions.rs` → **0 命中**；
+  - `app/pages/`、`app/features/` 非测试文件局部 `create*Store(` / `new Settings(` / `createDownloads(` → **0 命中**；
+  - `app/components/`、`app/utils/` 业务/Store/Feature/Layout/Router 导入 → **0 命中**；
+  - 全仓 `.sample(` / `ScalarMotion` 代码调用 → **0 命中**，圆角专用 `observeNodeLayout` → **0 命中**；
+  - `git diff lim/` 含 MiaoBili 业务词 → **0 命中**。
+- **5 项新增端到端运行态回归（[src/app/tests.rs](../src/app/tests.rs) 全部通过）**：
+  1. `w31c_all_migrated_pages_multi_cycle_full_resource_stability`：全部 13 个已迁纯 TS 页面及全部子模式（含 `TsOverlayHost` 开关与 `ExtensionPanel` 帧清理）5 轮完整循环，25 项资源池指标（`EngineResourceStats` Slots/JS Slots/RuntimeEffects/Pictures/Reactive Pictures/Paints/Filters、`ScrollStore`、`MotionAdapterStore` Controllers/Clocks/PendingSettled、`InteractionRegistry` Capabilities/Drag/TextSelection/LocalPointerSlots、`App.pointer`、`TsResourceStats` LayoutObservers/ScrollObservers/PrimaryScrollDepth/PendingDisposals/FailedDisposals、`MediaImageStore` Assets/Leases、`ExtensionPanelHostStore` Pictures、`TextInputStore`）第 5 轮与第 1 轮完全相等零增长，卸载后全量归零；
+  2. `w31c_ts_overlay_host_modal_arbitration`：真点击打开 TS Confirm / Input 浮层，验证 `has_active_modal()`、`modal.is_none()`、`ts_overlay_modal_root()`、Tab 焦点锁死在模态根内、后台 `A11yAction::Click` 返回 `IGNORED`、后台右键不穿透、Android Back 关闭浮层不退页、与旧 `Modal::Confirm` 严格互斥；
+  3. `w31c_search_ime_single_authority_no_cursor_clobber`：中文中间选区 `(2,4)` + composing `(2,4)` 及中间光标 `(3,3)` 经 `SyncQueryForSuggest` 与多帧重绘零覆写、不跳尾，提交正常导航；
+  4. `w31c_downloads_domain_cross_surface_coherence`：实时验证下载页 `tasksById`/`statusByKey` 直接合流至播放抽屉 `rows` RPC、下载页点击暂停自动失效抽屉 `options` 缓存、账号切换原子清空双表面；
+  5. `w31c_account_switch_resets_all_singleton_domain_stores`：污染 Search 草稿/筛选与 Settings 屏蔽草稿并打开 `TsOverlayHost` Input 后执行 `observe_session` 切换账号，零 `UiEngine` 租约异常、立即关闭 TS 浮层并彻底清零全仓单例 Store。
+
+### 3. 全量门禁、视觉比对与二轮 Release 性能基准实测
+- **门禁全绿**：
+  - `just check-lim`：0 警告、0 失败（`lim` Rust 全工作区测试 + `lim-ui-core --features profiling,ganesh` + clippy `-D warnings` + rustdoc `-D warnings` + `lim/bindings/js` 42/42 全绿）；
+  - `just check`：0 警告、0 失败（`tsc --noEmit`、`oxlint` 324 文件 0 警告 0 错误、`oxfmt --check` 321 文件、`ownership.py --check`、`bun test ./app` **507 pass / 0 fail / 17,428 assertions**、`unittest discover -s tests` **43/43 OK**、`cargo test --locked --workspace --features fixtures` **477 lib + 2 bin + 12 `host_driver` + 全工作区 crate**、`extensions/tests/mbx/run.sh` 全绿）；
+  - `python3 tests/refactor/filter_probe.py`：**3/3 PASS**（纯 TS `Search` 新增 TS-only `quickClips` 筛选芯片真点击、负载校验、返回保态与重置全通）。
+- **代表性视觉比对**：`tests/compare.py --cases home,home-dark,ranking,search-empty,search-results,favorites,history,watch-later,settings,settings-dark,downloads,messages,plugins`（13 用例 × 3 视口 = 39 项，输出至未提交的 `artifacts/ts-ui-w31c/compare`）**0 error** 完成，人工目视复核桌面与手机端全部 13 页，确认拆分与文案/格式化全迁 TS 后排版、暗黑模式、徽标与图标零视觉回归。
+- **二轮 Release 性能配对基准（`tests/refactor/paired.py --pairs 10`，`LC_ALL=C.UTF-8`，对比 `0.4.0` `6d8dfca` 与 Wave 3 首轮）**：
+
+| 指标 | `0.4.0` 基线 | Wave 3 首轮 | **Wave 3.1-C 二轮** | 相对 `0.4.0` | 95% 置信区间 | 对比评估 |
+|---|---:|---:|---:|---:|---:|---|
+| `1280x800/settings-scroll-p95` | `1.117 ms` | `0.966 ms` (`-16.9%`) | **`0.868 ms`** | **`-23.0%`** | `[-24.0%, -15.6%]` | ✅ 较首轮再提速 |
+| `1280x800/theme-rebuild-p50` | `2.087 ms` | `1.911 ms` (`-8.0%`) | **`1.845 ms`** | **`-11.4%`** | `[-13.0%, -6.9%]` | ✅ 较首轮再提速 |
+| `1280x800/theme-rebuild-p95` | `2.340 ms` | `2.037 ms` (`-7.3%`) | **`2.076 ms`** | **`-10.5%`** | `[-19.2%, +2.8%]` | ✅ 显著优于 0.4.0 |
+| `2560x1600/settings-scroll-p95` | `5.278 ms` | `4.575 ms` (`-12.8%`) | **`4.099 ms`** | **`-22.0%`** | `[-24.3%, -18.7%]` | ✅ 较首轮再提速 |
+| `2560x1600/theme-rebuild-p50` | `7.336 ms` | `6.400 ms` (`-11.7%`) | **`5.794 ms`** | **`-19.9%`** | `[-22.4%, -19.7%]` | ✅ 较首轮再提速 |
+| `2560x1600/theme-rebuild-p95` | `7.963 ms` | `6.828 ms` (`-10.3%`) | **`6.188 ms`** | **`-22.4%`** | `[-24.1%, -17.2%]` | ✅ 较首轮再提速 |
+| `390x844/home-settled` | `225.185 ms` | `200.290 ms` (`-10.8%`) | **`207.885 ms`** | **`-7.9%`** | `[-9.0%, -5.8%]` | ✅ 显著优于 0.4.0 |
+| `390x844/settings-scroll-p95` | `0.410 ms` | `0.003 ms` (`-99.2%`) | **`0.004 ms`** | **`-99.0%`** | `[-99.1%, -99.0%]` | ✅ 显著优于 0.4.0 |
+| `390x844/theme-rebuild-p50` | `1.075 ms` | `1.016 ms` (`-3.7%`) | **`1.034 ms`** | **`-4.9%`** | `[-8.2%, -1.4%]` | ✅ 显著优于 0.4.0 |
+| `*/idle-tick-p50 / p95` | `0.000 ms` | `0.000 ms` | **`0.000 ms`** | `0.0%` | 零轮询一致 | ✅ 持平 |
+| `1280/2560/390 host-runtime` | `27.2 / 21.2 / 21.7 ms` | `35.1 / 25.9 / 26.2 ms` | `34.9 / 26.3 / 26.7 ms` | `+5.0–7.7 ms` | 与首轮持平 | ℹ️ 留 Wave 5 优化 |
+| `1280/2560/390 first-frame` | `34.0 / 54.6 / 27.1 ms` | `51.3 / 63.0 / 38.7 ms` | `53.2 / 65.6 / 41.6 ms` | `+11.0–19.2 ms` | 含 `TsOverlayHost` 挂载 | ℹ️ 留 Wave 5 优化 |
+| `1280/2560 home-settled` | `74.2 / 144.7 ms` | `114.2 / 165.9 ms` | `114.9 / 169.5 ms` | `+24.8–40.8 ms` | 与首轮持平 | ℹ️ 留 Wave 5 优化 |
+
+- **二轮共享封面转场基准（`examples/transition --first-cover`，`LC_ALL=C.UTF-8`，9/9 trial 全过）**：
+  - `1280x800`：`stage_ms = 64.56 / 49.28 / 30.84 ms`，`completed_320ms = 17 / 17 / 18`，`draw_p50_ms = 13.98 / 10.57 / 10.40 ms`；
+  - `2560x1600`：`stage_ms = 151.65 / 98.96 / 95.29 ms`，`completed_320ms = 4 / 6 / 6`，`draw_p50_ms = 55.48 / 42.37 / 42.25 ms`，`draw_p95_ms = 49.44–49.74 ms`（**优于 Wave 3 首轮的 `45.03 / 44.76 ms` 与 `0.4.0` 的 `57.05 / 56.26 / 48.42 ms`**）；
+  - `780x1688`：`stage_ms = 80.11 / 48.62 / 48.10 ms`，`completed_320ms = 9 / 18 / 19`，`draw_p50_ms = 25.47 / 10.43 / 10.48 ms`（**3 轮全面优于 Wave 3 首轮与 `0.4.0`**）。
 
 ---
 

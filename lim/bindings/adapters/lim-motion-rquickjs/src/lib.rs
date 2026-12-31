@@ -886,6 +886,18 @@ impl MotionAdapterStore {
             + self.clocks.len()
     }
 
+    /// Returns the number of registered continuous clock controllers.
+    #[must_use]
+    pub fn clock_count(&self) -> usize {
+        self.clocks.len()
+    }
+
+    /// Returns the number of queued settled-completion notifications awaiting drain.
+    #[must_use]
+    pub fn pending_settled_count(&self) -> usize {
+        self.settled_events.len()
+    }
+
     fn allocate_id(&mut self) -> Result<u32, String> {
         if self.next_id == 0 {
             self.next_id = 1;
