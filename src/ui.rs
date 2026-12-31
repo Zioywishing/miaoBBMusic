@@ -615,15 +615,6 @@ impl Ui<'_> {
         self.mount_image_node(url, role, x, y, w, h, r, role.policy().contain, None, None);
     }
 
-    pub fn image_layer(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        let role = if url.starts_with("emote:") {
-            ImageRole::Emote
-        } else {
-            ImageRole::Cover
-        };
-        self.image_layer_with_role(url, role, x, y, w, h, r);
-    }
-
     pub fn image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
         let role = if url.starts_with("emote:") {
             ImageRole::Emote

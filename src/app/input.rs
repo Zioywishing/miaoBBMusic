@@ -440,6 +440,56 @@ impl App {
                         }
                     }
                 }
+                UiIntent::FavoritesAction(op) => {
+                    let pending = self.mutation.is_some() && self.optimistic.is_none();
+                    let queue = self.scene.preferences.queue;
+                    let vm = self.scene.script.program();
+                    let (act, anchor) = crate::m4_projection::resolve_favorites_action(
+                        &op,
+                        &vm,
+                        &mut self.scene.card_menus,
+                        &self.screen.route,
+                        &self.screen.page,
+                        pending,
+                        queue,
+                    );
+                    if let Some([ax, ay, aw, ah]) = anchor {
+                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
+                    }
+                    act
+                }
+                UiIntent::HistoryAction(op) => {
+                    let queue = self.scene.preferences.queue;
+                    let vm = self.scene.script.program();
+                    let (act, anchor) = crate::m4_projection::resolve_history_action(
+                        &op,
+                        &vm,
+                        &mut self.scene.card_menus,
+                        &self.screen.route,
+                        &self.screen.page,
+                        queue,
+                    );
+                    if let Some([ax, ay, aw, ah]) = anchor {
+                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
+                    }
+                    act
+                }
+                UiIntent::WatchLaterAction(op) => {
+                    let queue = self.scene.preferences.queue;
+                    let vm = self.scene.script.program();
+                    let (act, anchor) = crate::m4_projection::resolve_watch_later_action(
+                        &op,
+                        &vm,
+                        &mut self.scene.card_menus,
+                        &self.screen.route,
+                        &self.screen.page,
+                        queue,
+                    );
+                    if let Some([ax, ay, aw, ah]) = anchor {
+                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
+                    }
+                    act
+                }
             };
             if action != Action::None {
                 self.dispatch(engine, action);

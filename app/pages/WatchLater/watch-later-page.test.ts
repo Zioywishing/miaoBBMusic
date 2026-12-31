@@ -1,0 +1,1572 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import type {
+  AnyPictureHandle,
+  Dim,
+  LimCoreGlobal,
+  Matrix3,
+  NativePictureCmd,
+  NodeHandle,
+  PaintInput,
+  PictureHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+  type PointerDetail,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { VirtualListController } from '../../components';
+import type {
+  LibraryVideoItemProjection,
+  M4PageFrame,
+  WatchLaterProjection,
+} from '../../contracts/m4';
+import { observedLayoutCount } from '../../native/layoutMeasure';
+import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
+import type { LimMotionGlobal } from '../../native/motion';
+import {
+  clearScrollOffsetObservers,
+  notifyScrollOffsets,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  DEFAULT_WATCH_LATER_TOP_TABS,
+  buildWatchLaterRows,
+  computeWatchLaterColumns,
+  createWatchLaterStore,
+} from '../../stores/watchLater';
+import {
+  DARK_PALETTE,
+  HIT_TARGET_MIN,
+  LIGHT_PALETTE,
+  color4f,
+  edgeMargin,
+} from '../../theme/tokens';
+import {
+  WATCH_LATER_GATE_DEFAULT_ACTION,
+  WATCH_LATER_GATE_DEFAULT_HINT,
+  WATCH_LATER_MAX_WIDTH,
+  WATCH_LATER_MOBILE_COVER_WIDTH,
+  WATCH_LATER_SKELETON_COUNT,
+  WATCH_LATER_SMALL_COVER_WIDTH,
+  WATCH_LATER_TOOLBAR_HEIGHT,
+  WATCH_LATER_UNAVAILABLE_BADGE,
+  WATCH_LATER_UNAVAILABLE_SUBTITLE,
+  WatchLaterView,
+  estimateWatchLaterRowHeight,
+  mountWatchLaterPage,
+  resolveWatchLaterCoverWidth,
+  type WatchLaterPageAddress,
+} from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+interface DimLike {
+  readonly tag?: string;
+  readonly value?: number;
+}
+
+function dimLength(dim: Dim | undefined): number | undefined {
+  if (dim === undefined) return undefined;
+  const raw = dim as unknown as DimLike;
+  return raw.tag === 'length' ? raw.value : undefined;
+}
+
+function makeFrame(width: number, height: number, maxContent?: number): M4PageFrame {
+  const edge = edgeMargin(width);
+  const available = Math.max(1, width - edge * 2);
+  const limit = maxContent ?? WATCH_LATER_MAX_WIDTH;
+  const contentWidth = Math.min(available, limit);
+  const x = edge + (available - contentWidth) / 2;
+  const top = edge;
+  const bottom = width <= 750 ? 96 : 0;
+  return {
+    x,
+    y: top,
+    width: contentWidth,
+    height: Math.max(1, height - top - bottom),
+    top,
+    bottom,
+  };
+}
+
+function makeVideoItem(
+  overrides: Partial<LibraryVideoItemProjection> = {},
+): LibraryVideoItemProjection {
+  const index = overrides.index ?? 0;
+  return {
+    index,
+    id: `BV1TEST${String(index).padStart(4, '0')}`,
+    mediaKey: `BV1TEST${String(index).padStart(4, '0')}`,
+    coverAsset: `m:cover-${index}`,
+    title: `测试稍后再看视频标题 #${index}`,
+    author: `UP主${index}`,
+    authorId: `${10000 + index}`,
+    canOpenAuthor: true,
+    durationText: '12:34',
+    playCountText: '12.3万',
+    statusText: '',
+    timeText: '',
+    progress: 0.4,
+    watched: false,
+    unavailable: false,
+    isLive: false,
+    liveOnline: false,
+    isArticle: false,
+    canOpen: true,
+    hasMenu: true,
+    canRemove: true,
+    dateBucket: 0,
+    ...overrides,
+  };
+}
+
+function makeUnavailableItem(
+  overrides: Partial<LibraryVideoItemProjection> = {},
+): LibraryVideoItemProjection {
+  const index = overrides.index ?? 99;
+  return makeVideoItem({
+    index,
+    id: `BV1DEAD${String(index).padStart(4, '0')}`,
+    mediaKey: `BV1DEAD${String(index).padStart(4, '0')}`,
+    coverAsset: '',
+    title: `已失效稿件 #${index}`,
+    author: '',
+    authorId: '',
+    canOpenAuthor: false,
+    durationText: '',
+    playCountText: '',
+    statusText: WATCH_LATER_UNAVAILABLE_SUBTITLE,
+    progress: null,
+    watched: false,
+    unavailable: true,
+    canOpen: false,
+    hasMenu: false,
+    canRemove: true,
+    ...overrides,
+  });
+}
+
+function makeProjection(overrides: Partial<WatchLaterProjection> = {}): WatchLaterProjection {
+  const items = overrides.items ?? [];
+  const totalCount = overrides.totalCount ?? items.length;
+  const watchedCount =
+    overrides.watchedCount ?? items.filter((item) => item.watched && !item.unavailable).length;
+  const filterPending = overrides.filterPending ?? false;
+  const loading = overrides.loading ?? false;
+  const allLabel = overrides.allLabel ?? (loading ? '全部' : `全部 ${totalCount}`);
+  const unfinishedLabel =
+    overrides.unfinishedLabel ??
+    (loading ? '未看完' : `未看完 ${Math.max(0, totalCount - watchedCount)}`);
+  return {
+    gate: null,
+    topTabs: DEFAULT_WATCH_LATER_TOP_TABS,
+    loading,
+    pending: false,
+    filterPending,
+    allLabel,
+    unfinishedLabel,
+    totalCount,
+    watchedCount,
+    queueVisible: true,
+    showQueue: totalCount > 0,
+    hasCleanMenu: totalCount > 0,
+    emptyText: filterPending ? '列表里的视频都看完了' : '稍后再看列表为空',
+    hintText: filterPending ? '' : '可在任意视频卡片「⋯」或播放页一键加入',
+    resetLabel: filterPending ? allLabel : null,
+    items,
+    coarse: false,
+    initialScrollY: 0,
+    ...overrides,
+  };
+}
+
+interface SpringEvent {
+  readonly id: number;
+  readonly kind: 'snap' | 'target';
+  readonly value: number;
+}
+
+interface ElasticEvent {
+  readonly id: number;
+  readonly kind: 'snap' | 'target';
+  readonly sx: number;
+  readonly sy: number;
+  readonly tx: number;
+  readonly ty: number;
+}
+
+interface MediaBindingRecord {
+  readonly node: NodeHandle;
+  readonly assetKey: string;
+  readonly role: string;
+  readonly opts?: MediaImageBindOptions | undefined;
+}
+
+function makeSecondaryPointer(x: number, y: number): PointerDetail {
+  return {
+    pointerId: 1,
+    device: 'mouse',
+    phase: 'up',
+    viewportPos: [x, y],
+    downPos: [x, y],
+    localPos: [4, 4],
+    timestampSecs: 1,
+    shift: false,
+    secondary: true,
+  };
+}
+
+function paintColorOf(
+  paint: PaintInput | undefined,
+): readonly [number, number, number, number] | undefined {
+  if (paint === undefined || typeof paint !== 'object' || !('color' in paint)) {
+    return undefined;
+  }
+  return paint.color as readonly [number, number, number, number] | undefined;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeSlots: Set<SlotHandle>;
+  readonly activeScrolls: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeMediaBindings: Map<number, MediaBindingRecord>;
+  readonly activeCapabilities: Map<NodeHandle, number>;
+  readonly springEvents: SpringEvent[];
+  readonly elasticEvents: ElasticEvent[];
+  getPictureCommands(handle: AnyPictureHandle): readonly NativePictureCmd[] | undefined;
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  walkSubtree(node: NodeHandle): NodeHandle[];
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): TestHarness {
+  const mock = createStrictMockLimCore();
+  const pictureCommands = new Map<AnyPictureHandle, readonly NativePictureCmd[]>();
+  const activeSlots = new Set<SlotHandle>();
+  const origCreateSlot = mock.core.engine.createSlot.bind(mock.core.engine);
+  const origDestroySlot = mock.core.engine.destroySlot.bind(mock.core.engine);
+  (
+    mock.core.engine as {
+      createSlot: typeof mock.core.engine.createSlot;
+      destroySlot: typeof mock.core.engine.destroySlot;
+    }
+  ).createSlot = ((
+    kind: Parameters<typeof origCreateSlot>[0],
+    initial: Parameters<typeof origCreateSlot>[1],
+  ) => {
+    const slot = origCreateSlot(kind, initial);
+    activeSlots.add(slot);
+    return slot;
+  }) as typeof mock.core.engine.createSlot;
+  (
+    mock.core.engine as {
+      destroySlot: typeof mock.core.engine.destroySlot;
+    }
+  ).destroySlot = (slot) => {
+    activeSlots.delete(slot);
+    origDestroySlot(slot);
+  };
+  const origRecordPicture = mock.core.skia.recordPicture.bind(mock.core.skia);
+  const origDestroyPicture = mock.core.skia.destroyPicture.bind(mock.core.skia);
+  (
+    mock.core.skia as {
+      recordPicture: typeof mock.core.skia.recordPicture;
+      destroyPicture: typeof mock.core.skia.destroyPicture;
+    }
+  ).recordPicture = (cmds, cullRect) => {
+    const handle = origRecordPicture(cmds, cullRect);
+    pictureCommands.set(handle, cmds);
+    return handle;
+  };
+  (
+    mock.core.skia as {
+      destroyPicture: typeof mock.core.skia.destroyPicture;
+    }
+  ).destroyPicture = (handle) => {
+    pictureCommands.delete(handle as PictureHandle);
+    origDestroyPicture(handle);
+  };
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeCapabilities = new Map<NodeHandle, number>();
+  const activeScrolls = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activeMediaBindings = new Map<number, MediaBindingRecord>();
+  const springEvents: SpringEvent[] = [];
+  const elasticEvents: ElasticEvent[] = [];
+
+  const scrollOffsets = new Map<number, readonly [number, number]>();
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<
+    number,
+    {
+      readonly slot: SlotHandle<'matrix'>;
+      readonly px: number;
+      readonly py: number;
+    }
+  >();
+
+  let nextScrollId = 1;
+  let nextElasticId = 1;
+  let nextSpringId = 1;
+  let nextMediaId = 1;
+
+  g.__lim_host_io = {
+    setNodeCapabilities(node, bits) {
+      if (bits > 0) activeCapabilities.set(node, bits);
+      else activeCapabilities.delete(node);
+    },
+    clearNodeCapabilities(node) {
+      activeCapabilities.delete(node);
+    },
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create(_slot, config) {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
+      return id;
+    },
+    setBounds() {},
+    scrollTo(id, offset) {
+      scrollOffsets.set(id, offset);
+    },
+    animateTo(id, target) {
+      scrollOffsets.set(id, target);
+    },
+    cancel() {},
+    offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+      scrollOffsets.delete(id);
+    },
+  };
+
+  function writeElasticMatrix(id: number, sx: number, sy: number, tx: number, ty: number): void {
+    const rec = elasticSlots.get(id);
+    if (!rec) return;
+    const mat: Matrix3 =
+      sx === 1 && sy === 1 && tx === 0 && ty === 0
+        ? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        : [sx, 0, rec.px * (1 - sx) + tx, 0, sy, rec.py * (1 - sy) + ty, 0, 0, 1];
+    mock.core.engine.setSlot(rec.slot, mat);
+  }
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget(id, target) {
+      springEvents.push({ id, kind: 'target', value: target });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    snapSpring(id, value) {
+      springEvents.push({ id, kind: 'snap', value });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot, _energySlot, params) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, {
+        slot: matrixSlot,
+        px: params.pivotX ?? 0,
+        py: params.pivotY ?? 0,
+      });
+      writeElasticMatrix(id, 1, 1, 0, 0);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      elasticEvents.push({ id, kind: 'target', sx, sy, tx, ty });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    impulseElastic() {},
+    snapElastic(id, sx, sy, tx, ty) {
+      elasticEvents.push({ id, kind: 'snap', sx, sy, tx, ty });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_media_image = {
+    bind(node, assetKey, role, _imageSlot, _alphaSlot, opts) {
+      const id = nextMediaId++;
+      activeMediaBindings.set(id, { node, assetKey, role, opts });
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update(id, assetKey, role, opts) {
+      const prev = activeMediaBindings.get(id);
+      if (!prev) return false;
+      activeMediaBindings.set(id, { node: prev.node, assetKey, role, opts });
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function walkSubtree(node: NodeHandle): NodeHandle[] {
+    const result: NodeHandle[] = [node];
+    for (const child of mock.core.engine.children(node)) {
+      result.push(...walkSubtree(child));
+    }
+    return result;
+  }
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if (predicate(spec)) matches.push(node);
+    }
+    return matches;
+  }
+
+  function cleanup(): void {
+    setTestUiIntentSink(null);
+    clearScrollOffsetObservers();
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_media_image = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeSlots,
+    activeScrolls,
+    activeElastics,
+    activeSprings,
+    activeMediaBindings,
+    activeCapabilities,
+    springEvents,
+    elasticEvents,
+    getPictureCommands: (handle) => pictureCommands.get(handle),
+    findA11yNodes,
+    walkSubtree,
+    cleanup,
+  };
+}
+
+function assertZeroLeaks(harness: TestHarness): void {
+  flushAll();
+  expect(harness.mock.liveNodeCount()).toBe(1); // Only the root viewport node remains
+  expect(harness.mock.core.engine.slotCount()).toBe(0);
+  expect(harness.activeSlots.size).toBe(0);
+  expect(harness.mock.livePictureCount()).toBe(0);
+  expect(harness.mock.liveReactiveCount()).toBe(0);
+  expect(harness.mock.liveEffectCount()).toBe(0);
+  expect(harness.activeScrolls.size).toBe(0);
+  expect(harness.activeElastics.size).toBe(0);
+  expect(harness.activeSprings.size).toBe(0);
+  expect(harness.activeMediaBindings.size).toBe(0);
+  expect(harness.activeCapabilities.size).toBe(0);
+  expect(
+    Array.from(harness.a11yNodes.values()).filter(
+      (spec) => spec.role === A11yRole.Button || spec.role === A11yRole.Tab,
+    ),
+  ).toHaveLength(0);
+  expect(
+    Array.from(harness.a11yNodes.keys()).filter((node) =>
+      harness.mock.core.engine.containsNode(node),
+    ),
+  ).toHaveLength(0);
+  expect(observedLayoutCount()).toBe(0);
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+describe('WatchLaterStore domain state, playableCount, and pure row builder', () => {
+  test('computeWatchLaterColumns and buildWatchLaterRows pack items cleanly across breakpoints', () => {
+    // Mobile <= 600 always 1 column
+    expect(computeWatchLaterColumns(360, 328)).toBe(1);
+    expect(computeWatchLaterColumns(390, 358)).toBe(1);
+    expect(computeWatchLaterColumns(600, 568)).toBe(1);
+
+    // Wide > 600: max(1, floor((contentWidth + 16) / (216 + 16)))
+    expect(computeWatchLaterColumns(601, 400)).toBe(1);
+    expect(computeWatchLaterColumns(768, 720)).toBe(3); // floor(736 / 232) = 3
+    expect(computeWatchLaterColumns(1024, 976)).toBe(4); // floor(992 / 232) = 4
+    expect(computeWatchLaterColumns(1280, 1216)).toBe(5); // floor(1232 / 232) = 5
+    expect(computeWatchLaterColumns(1440, 1248)).toBe(5); // floor(1264 / 232) = 5
+
+    expect(buildWatchLaterRows([], 4)).toEqual([]);
+
+    const items = Array.from({ length: 11 }, (_, i) => makeVideoItem({ index: i }));
+    const rows4 = buildWatchLaterRows(items, 4);
+    expect(rows4).toHaveLength(3);
+    expect(rows4[0]!.items.map((x) => x.index)).toEqual([0, 1, 2, 3]);
+    expect(rows4[1]!.items.map((x) => x.index)).toEqual([4, 5, 6, 7]);
+    expect(rows4[2]!.items.map((x) => x.index)).toEqual([8, 9, 10]);
+    expect(new Set(rows4.map((r) => r.key)).size).toBe(3);
+
+    const rows1 = buildWatchLaterRows(items.slice(0, 3), 1);
+    expect(rows1).toHaveLength(3);
+    expect(rows1.map((r) => r.items[0]!.index)).toEqual([0, 1, 2]);
+  });
+
+  test('computes playableCount, guards actions, and maps semantic methods to WatchLaterActionIntent', () => {
+    const intents: UiIntent[] = [];
+    const store = createWatchLaterStore(
+      makeProjection({
+        items: [
+          makeVideoItem({ index: 0, canOpen: true, unavailable: false }),
+          makeUnavailableItem({ index: 1 }),
+          makeVideoItem({ index: 2, canOpen: false, unavailable: false }),
+        ],
+        totalCount: 3,
+        watchedCount: 1,
+        queueVisible: true,
+        showQueue: true,
+        hasCleanMenu: true,
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    expect(store.playableCount()).toBe(1);
+    expect(store.canPlayQueue()).toBeTrue();
+    expect(store.unfinishedCount()).toBe(2);
+    expect(store.activeTopTab()).toBe('later');
+    expect(store.activeFilter()).toBe('all');
+
+    // No-op when switching to active tab or same filter
+    store.switchTopTab('later');
+    store.setFilter(false);
+    expect(intents).toEqual([]);
+
+    // Valid intents
+    store.switchTopTab('cloud');
+    store.setFilter(true);
+    store.playAll();
+    store.enqueueAll();
+    store.openCleanMenu([10, 20, 44, 44]);
+    store.openItem(0);
+    store.openAuthor('10000');
+    store.openItemMenu(0, [100, 200, 36, 36]);
+    store.removeItem(1);
+    store.goLogin();
+
+    expect(intents).toEqual([
+      { kind: 'watchLaterAction', op: 'switchTopTab', tab: 'cloud' },
+      { kind: 'watchLaterAction', op: 'setFilter', pending: true },
+      { kind: 'watchLaterAction', op: 'playAll' },
+      { kind: 'watchLaterAction', op: 'enqueueAll' },
+      { kind: 'watchLaterAction', op: 'openCleanMenu', anchor: [10, 20, 44, 44] },
+      { kind: 'watchLaterAction', op: 'openItem', index: 0 },
+      { kind: 'watchLaterAction', op: 'openAuthor', mid: '10000' },
+      { kind: 'watchLaterAction', op: 'openItemMenu', index: 0, anchor: [100, 200, 36, 36] },
+      { kind: 'watchLaterAction', op: 'removeItem', index: 1 },
+      { kind: 'watchLaterAction', op: 'goLogin' },
+    ]);
+
+    // Blocked intents: unavailable openItem/openItemMenu, non-openable item, blank author
+    intents.length = 0;
+    store.openItem(1);
+    store.openItem(2);
+    store.openItemMenu(1);
+    store.openAuthor('   ');
+    expect(intents).toEqual([]);
+
+    // When all items are unavailable, playableCount === 0 disables playAll & enqueueAll
+    store.sync(
+      makeProjection({
+        items: [makeUnavailableItem({ index: 0 })],
+        totalCount: 1,
+        watchedCount: 0,
+        queueVisible: true,
+        showQueue: true,
+        hasCleanMenu: true,
+      }),
+    );
+    expect(store.playableCount()).toBe(0);
+    expect(store.canPlayQueue()).toBeFalse();
+    store.playAll();
+    store.enqueueAll();
+    expect(intents).toEqual([]);
+
+    // Syncing null resets cleanly to default projection
+    store.sync(null);
+    expect(store.items()).toHaveLength(0);
+    expect(store.playableCount()).toBe(0);
+    expect(store.showQueue()).toBeFalse();
+  });
+});
+
+describe('WatchLaterView pure TS Signals UI, interactions, virtualization, themes & zero leaks', () => {
+  test('renders top library tabs, switches top tabs, and shows centered login gate when gate != null', () => {
+    const harness = setupHarness(1024, 768);
+    activeHarness = harness;
+
+    const width = signal(1024);
+    const height = signal(768);
+    const viewportHeight = signal(768);
+    const frame = signal(makeFrame(1024, 768));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createWatchLaterStore(
+      makeProjection({
+        gate: {
+          icon: 'later',
+          title: '',
+          hint: WATCH_LATER_GATE_DEFAULT_HINT,
+          buttonLabel: WATCH_LATER_GATE_DEFAULT_ACTION,
+        },
+        items: [],
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Top library tabs remain mounted and interactive even under login gate
+    const topTabNodes = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
+    expect(topTabNodes.map((n) => harness.a11yNodes.get(n)?.label)).toEqual([
+      '本地收藏',
+      'B 站收藏',
+      '稍后再看',
+      '追番追剧',
+    ]);
+    const localTab = topTabNodes.find((n) => harness.a11yNodes.get(n)?.label === '本地收藏')!;
+    expect(harness.interactions.dispatchClick(localTab)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'switchTopTab', tab: 'local' }]);
+
+    // No VirtualList scroll surface while unauthenticated
+    expect(harness.activeScrolls.size).toBe(0);
+
+    // Gate heading + login button
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Heading && s.label === WATCH_LATER_GATE_DEFAULT_HINT,
+      ),
+    ).toHaveLength(1);
+    const loginBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === WATCH_LATER_GATE_DEFAULT_ACTION,
+    );
+    expect(loginBtns).toHaveLength(1);
+
+    intents.length = 0;
+    expect(harness.interactions.dispatchClick(loginBtns[0]!)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'goLogin' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('switches filter tabs (全部 / 未看完) with 160ms indicator + content fade + reducedMotion', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const width = signal(1280);
+    const height = signal(800);
+    const viewportHeight = signal(800);
+    const frame = signal(makeFrame(1280, 800));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const items = [
+      makeVideoItem({ index: 0, watched: false, statusText: '看到 02:15' }),
+      makeVideoItem({ index: 1, watched: true, statusText: '已看完', progress: 1 }),
+      makeVideoItem({ index: 2, watched: false, playCountText: '8.8万' }),
+    ];
+    const store = createWatchLaterStore(
+      makeProjection({
+        items,
+        totalCount: 3,
+        watchedCount: 1,
+        filterPending: false,
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Two TabLists: top library tabs + filter tabs
+    expect(harness.findA11yNodes((s) => s.role === A11yRole.TabList)).toHaveLength(2);
+    const allFilterTab = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Tab && s.label === '全部 3',
+    );
+    const unfinishedFilterTab = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Tab && s.label === '未看完 2',
+    );
+    expect(allFilterTab).toHaveLength(1);
+    expect(unfinishedFilterTab).toHaveLength(1);
+    expect(harness.a11yNodes.get(allFilterTab[0]!)?.selected).toBeTrue();
+    expect(harness.a11yNodes.get(unfinishedFilterTab[0]!)?.selected).toBeFalse();
+
+    // Click '未看完 2' -> emits setFilter(true)
+    expect(harness.interactions.dispatchClick(unfinishedFilterTab[0]!)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'setFilter', pending: true }]);
+
+    // Host responds by syncing filterPending = true -> triggers animated underline + content fade
+    harness.springEvents.length = 0;
+    harness.elasticEvents.length = 0;
+    store.sync(
+      makeProjection({
+        items: [items[0]!, items[2]!],
+        totalCount: 3,
+        watchedCount: 1,
+        filterPending: true,
+      }),
+    );
+    flushAll();
+
+    expect(harness.a11yNodes.get(unfinishedFilterTab[0]!)?.selected).toBeTrue();
+    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value < 1)).toBeTrue();
+    expect(harness.springEvents.some((e) => e.kind === 'target' && e.value === 1)).toBeTrue();
+    expect(harness.elasticEvents.some((e) => e.kind === 'target' && e.tx > 0)).toBeTrue();
+
+    // Under reducedMotion: switching back snaps immediately without dip/target animation
+    reduced(true);
+    flushAll();
+    harness.springEvents.length = 0;
+    harness.elasticEvents.length = 0;
+    store.sync(
+      makeProjection({
+        items,
+        totalCount: 3,
+        watchedCount: 1,
+        filterPending: false,
+      }),
+    );
+    flushAll();
+    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value === 1)).toBeTrue();
+    expect(harness.springEvents.some((e) => e.kind === 'target')).toBeFalse();
+    expect(harness.elasticEvents.some((e) => e.kind === 'snap')).toBeTrue();
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('manages queue toolbar enabled/disabled states, queueVisible=false, clean menu 44dp hit target, and loading skeleton', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const width = signal(1280);
+    const height = signal(800);
+    const viewportHeight = signal(800);
+    const frame = signal(makeFrame(1280, 800));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createWatchLaterStore(
+      makeProjection({
+        loading: true,
+        items: [],
+        totalCount: 0,
+        queueVisible: true,
+        showQueue: false,
+        hasCleanMenu: false,
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Loading state: toolbar skeleton + 8 skeleton cards (no real play/enqueue buttons yet)
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '播放全部'),
+    ).toHaveLength(0);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '清理菜单'),
+    ).toHaveLength(0);
+    const skelGridNodes = harness.walkSubtree(harness.root).filter((n) => {
+      const st = harness.mock.getNodeStyle(n);
+      return st?.display === harness.mock.core.taffy.Display.Grid;
+    });
+    expect(skelGridNodes.length).toBeGreaterThanOrEqual(1);
+    expect(harness.mock.core.engine.children(skelGridNodes[0]!)).toHaveLength(
+      WATCH_LATER_SKELETON_COUNT,
+    );
+
+    // 2. Ready state with playable items: Play All + Enqueue All + 44dp Clean Menu all active
+    store.sync(
+      makeProjection({
+        loading: false,
+        items: [makeVideoItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
+        totalCount: 2,
+        watchedCount: 0,
+        queueVisible: true,
+        showQueue: true,
+        hasCleanMenu: true,
+      }),
+    );
+    flushAll();
+
+    const playBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '播放全部',
+    )[0]!;
+    const enqueueBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '加入队列',
+    )[0]!;
+    const cleanBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '清理菜单',
+    )[0]!;
+
+    expect(harness.a11yNodes.get(playBtn)?.disabled).toBeFalse();
+    expect(harness.a11yNodes.get(enqueueBtn)?.disabled).toBeFalse();
+    const cleanStyle = harness.mock.getNodeStyle(cleanBtn);
+    expect(dimLength(cleanStyle?.size?.width)).toBe(HIT_TARGET_MIN);
+    expect(dimLength(cleanStyle?.size?.height)).toBe(HIT_TARGET_MIN);
+
+    expect(harness.interactions.dispatchClick(playBtn)).toBeTrue();
+    expect(harness.interactions.dispatchClick(enqueueBtn)).toBeTrue();
+    expect(harness.interactions.dispatchClick(cleanBtn)).toBeTrue();
+    expect(intents).toHaveLength(3);
+    expect(intents[0]).toEqual({ kind: 'watchLaterAction', op: 'playAll' });
+    expect(intents[1]).toEqual({ kind: 'watchLaterAction', op: 'enqueueAll' });
+    expect(intents[2]).toMatchObject({ kind: 'watchLaterAction', op: 'openCleanMenu' });
+    if (intents[2]?.kind === 'watchLaterAction' && intents[2].op === 'openCleanMenu') {
+      expect(intents[2].anchor).toHaveLength(4);
+      expect(intents[2].anchor![2]).toBeGreaterThan(0);
+      expect(intents[2].anchor![3]).toBeGreaterThan(0);
+    }
+
+    // 3. All unavailable -> playableCount === 0 -> playAll & enqueueAll dimmed and disabled
+    intents.length = 0;
+    store.sync(
+      makeProjection({
+        loading: false,
+        items: [makeUnavailableItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
+        totalCount: 2,
+        watchedCount: 0,
+        queueVisible: true,
+        showQueue: true,
+        hasCleanMenu: true,
+      }),
+    );
+    flushAll();
+
+    expect(harness.a11yNodes.get(playBtn)?.disabled).toBeTrue();
+    expect(harness.a11yNodes.get(enqueueBtn)?.disabled).toBeTrue();
+    expect(harness.mock.getNodeVisual(playBtn)?.layer?.opacity).toBeLessThan(0.6);
+    expect(harness.mock.getNodeVisual(enqueueBtn)?.layer?.opacity).toBeLessThan(0.6);
+    harness.interactions.dispatchClick(playBtn);
+    harness.interactions.dispatchClick(enqueueBtn);
+    expect(intents).toEqual([]);
+
+    // 4. queueVisible === false hides Play All & Enqueue All while preserving Clean Menu
+    store.sync(
+      makeProjection({
+        loading: false,
+        items: [makeVideoItem({ index: 0 })],
+        totalCount: 1,
+        watchedCount: 0,
+        queueVisible: false,
+        showQueue: true,
+        hasCleanMenu: true,
+      }),
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '播放全部'),
+    ).toHaveLength(0);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '加入队列'),
+    ).toHaveLength(0);
+    const remainingCleanBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '清理菜单',
+    );
+    expect(remainingCleanBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(remainingCleanBtns[0]!)).toBeTrue();
+    expect(intents).toHaveLength(1);
+    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openCleanMenu' });
+
+    expect(WATCH_LATER_TOOLBAR_HEIGHT).toBe(HIT_TARGET_MIN);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('renders normal & unavailable items accurately, binds <Image mediaKey> only on normal covers, and handles card actions', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const width = signal(1280);
+    const height = signal(800);
+    const viewportHeight = signal(800);
+    const frame = signal(makeFrame(1280, 800));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const normalItem = makeVideoItem({
+      index: 0,
+      id: 'BV1GOOD0001',
+      mediaKey: 'BV1GOOD0001',
+      coverAsset: 'm:good-1',
+      title: '高清 4K 风景纪录片',
+      author: '风光摄影师',
+      authorId: '54321',
+      durationText: '18:45',
+      statusText: '看到 05:12',
+      progress: 0.35,
+    });
+    const unavailableItem = makeUnavailableItem({
+      index: 1,
+      id: 'BV1GONE0002',
+      mediaKey: 'BV1GONE0002',
+      title: '已下架的原视频',
+    });
+
+    const store = createWatchLaterStore(
+      makeProjection({
+        items: [normalItem, unavailableItem],
+        totalCount: 2,
+        watchedCount: 0,
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. <Image mediaKey> anchor bound ONLY for normal card, NEVER for unavailable card
+    const bindings = Array.from(harness.activeMediaBindings.values());
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]!.assetKey).toBe('m:good-1');
+    expect(bindings[0]!.role).toBe('cover');
+    expect(bindings[0]!.opts?.mediaKey).toBe('BV1GOOD0001');
+    expect(bindings[0]!.opts?.mediaTitle).toBe('高清 4K 风景纪录片');
+
+    // 2. Normal item interactions: openItem, openAuthor, openItemMenu (button + right-click + long-press)
+    const normalCardNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '高清 4K 风景纪录片',
+    )[0]!;
+    expect(harness.a11yNodes.get(normalCardNode)?.disabled).toBeFalse();
+    expect(harness.interactions.dispatchClick(normalCardNode)).toBeTrue();
+    expect(intents[0]).toEqual({ kind: 'watchLaterAction', op: 'openItem', index: 0 });
+
+    const authorLink = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '风光摄影师',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(authorLink)).toBeTrue();
+    expect(intents[1]).toEqual({ kind: 'watchLaterAction', op: 'openAuthor', mid: '54321' });
+
+    const moreMenuBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '更多操作 高清 4K 风景纪录片',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(moreMenuBtn)).toBeTrue();
+    expect(intents[2]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+
+    // Secondary click (right-click) opens item menu with resolved anchor box
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(normalCardNode, makeSecondaryPointer(320, 260)),
+    ).toBeTrue();
+    expect(intents).toHaveLength(1);
+    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+    if (intents[0]?.kind === 'watchLaterAction' && intents[0].op === 'openItemMenu') {
+      expect(intents[0].anchor).toHaveLength(4);
+      expect(intents[0].anchor![2]).toBeGreaterThan(0);
+    }
+
+    // Long-press opens item menu; scroll-cancelled press suppresses long-press
+    intents.length = 0;
+    const touchPointer = makeSecondaryPointer(320, 260);
+    harness.interactions.dispatchPress(normalCardNode, true, 1, {
+      pointerId: 1,
+      reason: 'down',
+      pointer: touchPointer,
+      target: normalCardNode,
+    });
+    expect(harness.interactions.dispatchLongPress(normalCardNode, touchPointer)).toBeTrue();
+    expect(intents).toHaveLength(1);
+    expect(intents[0]).toMatchObject({ kind: 'watchLaterAction', op: 'openItemMenu', index: 0 });
+
+    intents.length = 0;
+    harness.interactions.dispatchPress(normalCardNode, false, 1, {
+      pointerId: 1,
+      reason: 'scroll',
+      pointer: touchPointer,
+      target: normalCardNode,
+    });
+    harness.interactions.dispatchLongPress(normalCardNode, touchPointer);
+    expect(intents).toEqual([]);
+
+    // Duration & watch status texts rendered
+    expect(harness.findA11yNodes((s) => s.label === '18:45')).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '看到 05:12')).toHaveLength(1);
+
+    // 3. Unavailable item: badge '已失效', subtitle '视频已失效', muted title, click disabled, 44dp close remove button
+    expect(harness.findA11yNodes((s) => s.label === WATCH_LATER_UNAVAILABLE_BADGE)).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === WATCH_LATER_UNAVAILABLE_SUBTITLE)).toHaveLength(
+      1,
+    );
+
+    const deadCardNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '已下架的原视频',
+    )[0]!;
+    expect(harness.a11yNodes.get(deadCardNode)?.disabled).toBeTrue();
+
+    intents.length = 0;
+    harness.interactions.dispatchClick(deadCardNode);
+    harness.interactions.dispatchClick(deadCardNode, makeSecondaryPointer(400, 260));
+    expect(intents).toEqual([]);
+
+    // Verify unavailable title uses muted color vs normal title ink color
+    const normalTitleText = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Label && s.label === '高清 4K 风景纪录片',
+    )[0]!;
+    const normalTitlePic = harness.mock.getNodeVisual(normalTitleText)?.content?.[0];
+    expect(normalTitlePic?.op).toBe('picture');
+    if (normalTitlePic?.op === 'picture') {
+      const cmds = harness.getPictureCommands(normalTitlePic.handle);
+      const drawText = cmds?.find((c) => c.op === 'drawText');
+      expect(drawText?.op).toBe('drawText');
+      if (drawText?.op === 'drawText') {
+        expect(drawText.color ?? drawText.paint?.color).toEqual(color4f(LIGHT_PALETTE.ink));
+      }
+    }
+
+    const deadTitleText = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Label && s.label === '已下架的原视频',
+    )[0]!;
+    const deadTitlePic = harness.mock.getNodeVisual(deadTitleText)?.content?.[0];
+    expect(deadTitlePic?.op).toBe('picture');
+    if (deadTitlePic?.op === 'picture') {
+      const cmds = harness.getPictureCommands(deadTitlePic.handle);
+      const drawText = cmds?.find((c) => c.op === 'drawText');
+      expect(drawText?.op).toBe('drawText');
+      if (drawText?.op === 'drawText') {
+        expect(drawText.color ?? drawText.paint?.color).toEqual(color4f(LIGHT_PALETTE.muted));
+      }
+    }
+
+    // Direct 44dp close remove button emits removeItem(1)
+    const removeBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '移除 已下架的原视频',
+    )[0]!;
+    const removeStyle = harness.mock.getNodeStyle(removeBtn);
+    expect(dimLength(removeStyle?.size?.width)).toBe(HIT_TARGET_MIN);
+    expect(dimLength(removeStyle?.size?.height)).toBe(HIT_TARGET_MIN);
+    expect(harness.interactions.dispatchClick(removeBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'removeItem', index: 1 }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('virtualizes long lists (120 items) via VirtualList viewport slicing and updates on scroll', () => {
+    const harness = setupHarness(1280, 760);
+    activeHarness = harness;
+
+    const width = signal(1280);
+    const height = signal(760);
+    const viewportHeight = signal(760);
+    const frame = signal(makeFrame(1280, 760));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const items = Array.from({ length: 120 }, (_, i) =>
+      makeVideoItem({ index: i, id: `BV1LONG${String(i).padStart(4, '0')}` }),
+    );
+    const store = createWatchLaterStore(makeProjection({ items, totalCount: 120 }));
+
+    let listCtrl: VirtualListController | null = null;
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+          onListController: (ctrl) => {
+            listCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(listCtrl).not.toBeNull();
+    // 120 items / 5 cols = 24 rows; viewport 760px mounts only initial window + overscan (far below 120!)
+    const initialWindow = listCtrl!.window();
+    expect(initialWindow.startIndex).toBe(0);
+    expect(initialWindow.endIndex).toBeLessThan(12);
+    expect(harness.activeMediaBindings.size).toBeLessThan(60);
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Button && s.label === '测试稍后再看视频标题 #0',
+      ),
+    ).toHaveLength(1);
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Button && s.label === '测试稍后再看视频标题 #115',
+      ),
+    ).toHaveLength(0);
+
+    // Scroll deep into the list via native scroll offset notification
+    const scrollId = listCtrl!.nativeController()!.id!;
+    const rowH = estimateWatchLaterRowHeight(1280, frame().width);
+    notifyScrollOffsets([[scrollId, rowH * 18]]);
+    flushAll();
+
+    const scrolledWindow = listCtrl!.window();
+    expect(scrolledWindow.startIndex).toBeGreaterThan(10);
+    expect(scrolledWindow.topSpacer).toBeGreaterThan(0);
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Button && s.label === '测试稍后再看视频标题 #0',
+      ),
+    ).toHaveLength(0);
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Button && s.label === '测试稍后再看视频标题 #95',
+      ),
+    ).toHaveLength(1);
+    expect(harness.activeMediaBindings.size).toBeLessThan(60);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('renders EmptyState with filter reset recovery button when unfinished filter yields 0 items', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+
+    const width = signal(390);
+    const height = signal(844);
+    const viewportHeight = signal(844);
+    const frame = signal(makeFrame(390, 844));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createWatchLaterStore(
+      makeProjection({
+        items: [],
+        totalCount: 4,
+        watchedCount: 4,
+        filterPending: true,
+        allLabel: '全部 4',
+        unfinishedLabel: '未看完 0',
+        showQueue: true,
+        queueVisible: true,
+        hasCleanMenu: true,
+        emptyText: '列表里的视频都看完了',
+        hintText: '',
+        resetLabel: '全部 4',
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Empty heading rendered
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Heading && s.label === '列表里的视频都看完了',
+      ),
+    ).toHaveLength(1);
+
+    // Reset button restores '全部' filter -> emits setFilter(false)
+    const resetBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '全部 4',
+    );
+    expect(resetBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(resetBtns[0]!)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'setFilter', pending: false }]);
+
+    // True empty list (resetLabel === null) renders hint text and no reset button
+    intents.length = 0;
+    store.sync(
+      makeProjection({
+        items: [],
+        totalCount: 0,
+        watchedCount: 0,
+        filterPending: false,
+        showQueue: false,
+        hasCleanMenu: false,
+        emptyText: '稍后再看列表为空',
+        hintText: '可在任意视频卡片「⋯」或播放页一键加入',
+        resetLabel: null,
+      }),
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '稍后再看列表为空'),
+    ).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.label === '可在任意视频卡片「⋯」或播放页一键加入'),
+    ).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部 4'),
+    ).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('adapts across phone (360dp / 390dp), tablet (768dp), desktop (1440dp clamped 1248dp), and light/dark themes', () => {
+    const harness = setupHarness(360, 740);
+    activeHarness = harness;
+
+    const width = signal(360);
+    const height = signal(740);
+    const viewportHeight = signal(740);
+    const frame = signal(makeFrame(360, 740));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const items = Array.from({ length: 6 }, (_, i) => makeVideoItem({ index: i }));
+    const store = createWatchLaterStore(makeProjection({ items, totalCount: 6 }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        WatchLaterView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Small phone (360dp): 1-col horizontal cards with 104dp cover, no Taffy Grid
+    expect(resolveWatchLaterCoverWidth(360, frame().width, 1)).toBe(WATCH_LATER_SMALL_COVER_WIDTH);
+    const smallCovers = Array.from(harness.activeMediaBindings.values());
+    expect(smallCovers.length).toBeGreaterThan(0);
+    expect(smallCovers[0]!.opts?.width).toBe(WATCH_LATER_SMALL_COVER_WIDTH);
+    expect(
+      harness
+        .walkSubtree(harness.root)
+        .filter(
+          (n) => harness.mock.getNodeStyle(n)?.display === harness.mock.core.taffy.Display.Grid,
+        ),
+    ).toHaveLength(0);
+
+    // 2. Standard phone (390dp): 1-col horizontal cards with 120dp cover
+    width(390);
+    frame(makeFrame(390, 844));
+    flushAll();
+    expect(Array.from(harness.activeMediaBindings.values())[0]!.opts?.width).toBe(
+      WATCH_LATER_MOBILE_COVER_WIDTH,
+    );
+
+    // 3. Tablet (768dp): switches to Taffy Display.Grid with 3 columns
+    width(768);
+    frame(makeFrame(768, 1024));
+    viewportHeight(1024);
+    flushAll();
+    const tabletGrids = harness
+      .walkSubtree(harness.root)
+      .filter(
+        (n) => harness.mock.getNodeStyle(n)?.display === harness.mock.core.taffy.Display.Grid,
+      );
+    expect(tabletGrids.length).toBeGreaterThanOrEqual(2);
+    expect(harness.mock.getNodeStyle(tabletGrids[0]!)?.gridTemplateColumns).toHaveLength(3);
+
+    // 4. Desktop (1440dp): centered maxWidth 1248dp with 5-column Taffy Display.Grid
+    width(1440);
+    frame({ x: 32, y: 32, width: 1376, height: 868, top: 0, bottom: 0 });
+    viewportHeight(900);
+    flushAll();
+    const desktopGrids = harness
+      .walkSubtree(harness.root)
+      .filter(
+        (n) => harness.mock.getNodeStyle(n)?.display === harness.mock.core.taffy.Display.Grid,
+      );
+    expect(desktopGrids.length).toBeGreaterThanOrEqual(2);
+    expect(dimLength(harness.mock.getNodeStyle(desktopGrids[0]!)?.size?.width)).toBe(
+      WATCH_LATER_MAX_WIDTH,
+    );
+    expect(harness.mock.getNodeStyle(desktopGrids[0]!)?.gridTemplateColumns).toHaveLength(5);
+
+    // 5. Light -> Dark theme transition updates top header bg underlay reactively
+    const rootColumn = harness.mock.core.engine.children(harness.root)[0]!;
+    const topTabsHeader = harness.mock.core.engine.children(rootColumn)[0]!;
+    const lightUnderlay = harness.mock.getNodeVisual(topTabsHeader)?.underlay?.[0];
+    expect(lightUnderlay?.op).toBe('shape');
+    if (lightUnderlay?.op === 'shape') {
+      expect(paintColorOf(lightUnderlay.paint)).toEqual(color4f(LIGHT_PALETTE.bg));
+    }
+
+    dark(true);
+    flushAll();
+    const darkUnderlay = harness.mock.getNodeVisual(topTabsHeader)?.underlay?.[0];
+    expect(darkUnderlay?.op).toBe('shape');
+    if (darkUnderlay?.op === 'shape') {
+      expect(paintColorOf(darkUnderlay.paint)).toEqual(color4f(DARK_PALETTE.bg));
+    }
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('mountWatchLaterPage integrates NativePageContext, syncs host snapshots, and disposes cleanly', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (proj: WatchLaterProjection | null): WatchLaterPageAddress => ({
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      route: 'later',
+      params: {},
+      settings: { themeMode: 'light' },
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      coarse: false,
+      failed: false,
+      generation: '1',
+      snapshot: {
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: proj?.gate === null,
+        userId: '10086',
+        frame: makeFrame(1280, 800),
+        watchLaterData: proj,
+      },
+    });
+
+    const address = signal<WatchLaterPageAddress>(
+      makeAddress(
+        makeProjection({
+          items: [makeVideoItem({ index: 0, title: '挂载测试视频 A' })],
+          totalCount: 1,
+        }),
+      ),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    let mountedSync: ((addr: WatchLaterPageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountWatchLaterPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '挂载测试视频 A'),
+    ).toHaveLength(1);
+
+    // Sync updated projection through mounted.sync(address)
+    const nextAddress = makeAddress(
+      makeProjection({
+        items: [makeVideoItem({ index: 0, title: '同步后新视频 B' })],
+        totalCount: 1,
+      }),
+    );
+    address(nextAddress);
+    mountedSync!(nextAddress);
+    flushAll();
+
+    const cardB = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '同步后新视频 B',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(cardB)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'openItem', index: 0 }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+
+    // Stale clicks on previously mounted handles must do nothing
+    intents.length = 0;
+    expect(harness.interactions.dispatchClick(cardB)).toBeFalse();
+    expect(intents).toEqual([]);
+  });
+});

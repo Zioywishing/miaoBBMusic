@@ -326,11 +326,10 @@ pub struct Scene {
     pub(crate) composite_node: Option<NodeId>,
     pub tile_captions: lim_text::LayoutCache<(bool, Option<usize>, bool, Color, Color)>,
     pub tile_labels: lim_text::LayoutCache<sk::textlayout::TextStyle>,
-    pub library_text: lim_text::LayoutCache<crate::library_ui::LibraryStyle>,
     pub router: lim_input_router::TopologyRouter,
     pub field: Option<(NodeId, f32, Color, Color, String)>,
     pub show_field: bool,
-    pub(crate) card_menus: crate::library_ui::CardMenus,
+    pub(crate) card_menus: crate::m4_projection::CardMenus,
     pub script: Script,
     pub root: NodeId,
     pub(crate) static_widgets: HashMap<NodeId, StaticWidget>,
@@ -456,7 +455,6 @@ impl Scene {
             clock: Default::default(),
             tile_captions: lim_text::LayoutCache::new(96, 512),
             tile_labels: lim_text::LayoutCache::new(144, 160),
-            library_text: lim_text::LayoutCache::new(160, 512),
             occluded: engine.create_slot(0.),
             search_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
@@ -905,7 +903,6 @@ impl Scene {
 
         self.tile_labels.clear();
         self.tile_captions.clear();
-        self.library_text.clear();
     }
 
     pub(crate) fn release_widget(&mut self, engine: &mut UiEngine, parent: NodeId) -> Result<()> {

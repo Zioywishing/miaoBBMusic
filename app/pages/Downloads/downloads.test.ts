@@ -1303,14 +1303,6 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
         pending: false,
         authenticated: true,
         userId: '1',
-        library: {
-          downloads: { count: 4, done: 2, known: true, usage: 0.92 },
-          folderId: '',
-          organize: false,
-          records: 0,
-          missing: false,
-          login: false,
-        },
       },
     });
     const dark = signal(false);
@@ -1328,13 +1320,12 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     );
     flushAll();
 
-    expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeTrue();
     expect(harness.hasText('暂无已完成的离线缓存')).toBeTrue();
     const tabs = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
     expect(tabs.map((n) => harness.a11yNodes.get(n)?.label)).toEqual([
-      '全部 4',
-      '已完成 2',
-      '下载中 2',
+      '全部 0',
+      '已完成 0',
+      '下载中 0',
     ]);
     expect(harness.a11yNodes.get(tabs[1]!)?.selected).toBeTrue();
   });

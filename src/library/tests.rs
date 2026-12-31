@@ -29,14 +29,6 @@ async fn view(host: &Host, name: &'static str, params: Value) -> Page {
     load(host, &Route::new(name, params)).await.unwrap()
 }
 
-pub(crate) fn local_inventory(vm: &Program, params: &Value, data: Value) -> Page {
-    favorites::present(vm, params, &json!({"kind":"local"}), data).unwrap()
-}
-pub(crate) fn cloud_inventory(vm: &Program, params: &Value, data: Value) -> Page {
-    let mut p = favorites::header(params);
-    favorites::cloud_folders(vm, params, &mut p, data).unwrap();
-    p
-}
 fn buttons(p: &Page) -> impl Iterator<Item = &Button> {
     p.folders
         .create
@@ -70,21 +62,48 @@ fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
         .chain(activity_rows(p).map(|(item, hit)| (s(&item["title"]), &hit.open)))
 }
 fn shelf_menu(page: &Page, route: Route, name: &str) -> Action {
-    crate::library_ui::tests::mounted_shelf(page, route)
-        .into_iter()
-        .find_map(|a| match a {
-            Action::Menu(buttons) => buttons
-                .into_iter()
-                .find(|b| b.label == name)
-                .map(|b| b.action),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("Missing menu: {name}"))
+    let vm = crate::script::Script::new().unwrap().program();
+    let mut menus = crate::m4_projection::CardMenus::default();
+    let action = match route.name {
+        "history" => {
+            crate::m4_projection::resolve_history_action(
+                &HistoryActionOp::OpenCloudMenu { anchor: None },
+                &vm,
+                &mut menus,
+                &route,
+                page,
+                true,
+            )
+            .0
+        }
+        "later" => {
+            crate::m4_projection::resolve_watch_later_action(
+                &WatchLaterActionOp::OpenCleanMenu { anchor: None },
+                &vm,
+                &mut menus,
+                &route,
+                page,
+                true,
+            )
+            .0
+        }
+        _ => Action::None,
+    };
+    match action {
+        Action::Menu(buttons) => buttons
+            .into_iter()
+            .find(|b| b.label == name)
+            .map(|b| b.action)
+            .unwrap_or_else(|| panic!("Missing menu: {name}")),
+        _ => panic!("Missing menu: {name}"),
+    }
 }
 
 use crate::bindings::media_image::MediaImageStore;
-use crate::bindings::ui_intents::{DownloadActionOp, LoginActionOp, SettingsActionOp};
-use crate::library_ui::tests::mounted_shelf;
+use crate::bindings::ui_intents::{
+    DownloadActionOp, FavoritesActionOp, HistoryActionOp, LoginActionOp, SettingsActionOp,
+    WatchLaterActionOp,
+};
 use crate::m2_projection::{
     downloads_projection, login_projection, resolve_download_action, resolve_login_action,
     resolve_settings_action, settings_projection,
@@ -344,14 +363,33 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     assert_eq!(expired.refresh_ms, None);
     assert_eq!(expired.extra["auth"]["status"], "expired");
     execute(&host, &login_hit(&expired, "auth.startQrLogin")).await;
-    assert!(
-        crate::library_ui::tests::mounted_shelf(
-            &view(&other, "later", Value::Null).await,
-            Route::root("later")
-        )
-        .iter()
-        .any(|a| matches!(a,Action::Go(r) if r.name=="login"))
-    );
+    {
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut media = MediaImageStore::new();
+        let mut menus = crate::m4_projection::CardMenus::default();
+        let later_page = view(&other, "later", Value::Null).await;
+        let proj = crate::m4_projection::watch_later_projection(
+            &vm,
+            &Route::root("later"),
+            &later_page,
+            false,
+            false,
+            true,
+            false,
+            0.0,
+            &mut media,
+        );
+        assert!(proj["gate"].is_object());
+        let (go_login, _) = crate::m4_projection::resolve_watch_later_action(
+            &WatchLaterActionOp::GoLogin,
+            &vm,
+            &mut menus,
+            &Route::root("later"),
+            &later_page,
+            true,
+        );
+        assert!(matches!(go_login, Action::Go(r) if r.name == "login"));
+    }
     account::set_deadlines(&host, false).await;
     let account = view(&host, "login", Value::Null).await;
     assert_eq!(account.refresh_ms, None);
@@ -657,26 +695,40 @@ async fn settings_and_quota_write_through_native_host() {
     for tab in ["pgc", "timeline"] {
         let page = view(&host, "favorites", json!({"tab":tab})).await;
         assert!(page.failure.is_none() && page.issues.is_empty() && page.cards().is_empty());
-        let hits = mounted_shelf(&page, Route::new("favorites", json!({"tab":tab})));
-        assert!(hits.len() > 2, "{tab} missing controls");
-        assert!(
-            hits.iter()
-                .any(|a| matches!(a,Action::Go(r) if r.name=="detail"))
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut media = MediaImageStore::new();
+        let mut menus = crate::m4_projection::CardMenus::default();
+        let route = Route::new("favorites", json!({"tab":tab}));
+        let proj = crate::m4_projection::favorites_projection(
+            &vm, &route, &page, false, false, true, false, 0.0, &mut media,
         );
         if tab == "pgc" {
-            let menu = hits
-                .iter()
-                .find_map(|a| match a {
-                    Action::Menu(m)
-                        if m.iter().any(|b| {
-                            matches!(b.action, Action::Run("pgc.followStatusUpdate", _))
-                        }) =>
-                    {
-                        Some(m)
-                    }
-                    _ => None,
-                })
-                .expect("mounted season choices");
+            assert!(!proj["pgc"]["items"].as_array().unwrap().is_empty());
+            let (open, _) = crate::m4_projection::resolve_favorites_action(
+                &FavoritesActionOp::OpenSeason { index: 0 },
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(matches!(open, Action::Go(r) if r.name == "detail"));
+            let (menu_act, _) = crate::m4_projection::resolve_favorites_action(
+                &FavoritesActionOp::OpenSeasonMenu {
+                    index: 0,
+                    anchor: None,
+                },
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            let Action::Menu(menu) = menu_act else {
+                panic!("expected season menu");
+            };
             let item = &page.extra["items"][0];
             assert_eq!(menu.len(), 4);
             for (i, b) in menu.iter().take(3).enumerate() {
@@ -688,6 +740,18 @@ async fn settings_and_quota_write_through_native_host() {
             assert!(
                 matches!(&menu[3].action,Action::Confirm(prompt,a) if prompt.contains(s(&item["title"])) && matches!(&**a,Action::Run("pgc.follow",v) if v["follow"]==false&&v["seasonId"]==item["seasonId"]))
             );
+        } else {
+            assert!(!proj["timeline"]["items"].as_array().unwrap().is_empty());
+            let (open, _) = crate::m4_projection::resolve_favorites_action(
+                &FavoritesActionOp::OpenEpisode { index: 0 },
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(matches!(open, Action::Go(r) if r.name == "detail"));
         }
     }
 }
@@ -995,10 +1059,23 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
 async fn timeline_opens_the_season_when_an_episode_is_delayed() {
     let (_dir, host) = fixture().await;
     let timeline = view(&host, "favorites", json!({"tab":"timeline"})).await;
-    let actions = mounted_shelf(
-        &timeline,
-        Route::new("favorites", json!({"tab":"timeline"})),
-    );
+    let vm = crate::script::Script::new().unwrap().program();
+    let mut menus = crate::m4_projection::CardMenus::default();
+    let route = Route::new("favorites", json!({"tab":"timeline"}));
+    let actions: Vec<Action> = (0..timeline.calendar.len())
+        .map(|index| {
+            crate::m4_projection::resolve_favorites_action(
+                &FavoritesActionOp::OpenEpisode { index },
+                &vm,
+                &mut menus,
+                &route,
+                &timeline,
+                false,
+                true,
+            )
+            .0
+        })
+        .collect();
     let opens = |id: &str| {
         actions.iter().any(|action|
         matches!(action, Action::Go(r) if r.name == "detail" && r.params["videoId"] == id)
@@ -1153,16 +1230,32 @@ async fn missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries() {
         assert!(
             matches!(&**remove,Action::Run("cloudFavorites.deal",v) if v["delFolderIds"]==json!([actual]))
         );
-        let hits = mounted_shelf(&page, Route::new("favorites", params));
-        let orders: Vec<_> = hits
-            .iter()
-            .filter_map(|a| match a {
-                Action::Replace(route) if route.params["order"].is_string() => Some(&route.params),
-                _ => None,
-            })
-            .collect();
-        assert!(!orders.is_empty());
-        assert!(orders.iter().all(|target| target["folderId"] == actual));
-        assert!(hits.iter().any(|a|matches!(a,Action::Input{submit,..} if matches!(&**submit,Action::Replace(route) if route.params["folderId"]==actual && route.params["keyword"]=="$input"))));
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut menus = crate::m4_projection::CardMenus::default();
+        let route = Route::new("favorites", params);
+        for order in ["mtime", "view", "pubtime"] {
+            let (act, _) = crate::m4_projection::resolve_favorites_action(
+                &FavoritesActionOp::SetCloudOrder { order },
+                &vm,
+                &mut menus,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(
+                matches!(act, Action::Replace(r) if r.params["folderId"] == actual && r.params["order"] == order)
+            );
+        }
+        let (prompt_act, _) = crate::m4_projection::resolve_favorites_action(
+            &FavoritesActionOp::PromptCloudKeyword,
+            &vm,
+            &mut menus,
+            &route,
+            &page,
+            false,
+            true,
+        );
+        assert!(matches!(prompt_act, Action::Input { submit, .. } if matches!(&*submit, Action::Replace(r) if r.params["folderId"] == actual && r.params["keyword"] == "$input")));
     }
 }

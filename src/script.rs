@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(script.scroll_store().borrow().len(), 1);
         // Navigating to a legacy route releases all native-page ScrollViews cleanly.
         let mut legacy = away.clone();
-        legacy["route"] = json!("history");
+        legacy["route"] = json!("following");
         legacy["generation"] = json!("3");
         script.present(&mut engine, &legacy)?;
         assert_eq!(script.scroll_store().borrow().len(), 0);

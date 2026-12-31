@@ -131,6 +131,127 @@ pub(crate) enum SearchActionOp {
     LoadMore,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FavoritesActionOp {
+    SwitchTopTab {
+        tab: &'static str,
+    },
+    SelectFolder {
+        scope: &'static str,
+        folder_id: String,
+        replace: bool,
+    },
+    OpenFolderMenu {
+        scope: &'static str,
+        folder_id: String,
+        anchor: Option<[f32; 4]>,
+    },
+    OpenFolderSelectMenu {
+        anchor: Option<[f32; 4]>,
+    },
+    OpenSortMenu {
+        anchor: Option<[f32; 4]>,
+    },
+    SetLocalQuery {
+        query: String,
+    },
+    SetLocalSort {
+        sort: &'static str,
+    },
+    PromptLocalQuery,
+    SetCloudOrder {
+        order: &'static str,
+    },
+    SetCloudKeyword {
+        keyword: String,
+    },
+    PromptCloudKeyword,
+    CreateFolder {
+        scope: &'static str,
+        anchor: Option<[f32; 4]>,
+    },
+    OpenDetailMenu {
+        scope: &'static str,
+        anchor: Option<[f32; 4]>,
+    },
+    PlayAll,
+    EnqueueAll,
+    OpenVideo {
+        index: usize,
+    },
+    RemoveVideo {
+        index: usize,
+    },
+    OpenVideoAuthor {
+        mid: String,
+    },
+    OpenVideoMenu {
+        index: usize,
+        anchor: Option<[f32; 4]>,
+    },
+    PickerToggle {
+        index: usize,
+    },
+    PickerSubmit,
+    PickerCancel,
+    PickerRetry,
+    SelectPgcTarget {
+        tab: &'static str,
+        follow_type: Option<u8>,
+        follow_status: Option<u8>,
+        timeline_type: Option<u8>,
+        date: Option<String>,
+    },
+    OpenSeason {
+        index: usize,
+    },
+    OpenSeasonMenu {
+        index: usize,
+        anchor: Option<[f32; 4]>,
+    },
+    OpenEpisode {
+        index: usize,
+    },
+    LoadMore,
+    Refresh,
+    Back,
+    GoLogin,
+    GoSearch,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HistoryActionOp {
+    SwitchTab { tab: &'static str },
+    SelectBusiness { business: &'static str },
+    SetQuery { query: String },
+    PromptSearch,
+    ClearSearch,
+    ClearLocalHistory,
+    OpenCloudMenu { anchor: Option<[f32; 4]> },
+    ResumeCloudHistory,
+    RetryCloudShadow,
+    OpenItem { index: usize },
+    OpenAuthor { mid: String },
+    RemoveItem { index: usize },
+    OpenItemMenu { index: usize, anchor: Option<[f32; 4]> },
+    LoadMore,
+    GoLogin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WatchLaterActionOp {
+    SwitchTopTab { tab: &'static str },
+    SetFilter { pending: bool },
+    PlayAll,
+    EnqueueAll,
+    OpenCleanMenu { anchor: Option<[f32; 4]> },
+    OpenItem { index: usize },
+    OpenAuthor { mid: String },
+    RemoveItem { index: usize },
+    OpenItemMenu { index: usize, anchor: Option<[f32; 4]> },
+    GoLogin,
+}
+
 /// Strictly validated closed-enum UI intent emitted from TS Signals widgets.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UiIntent {
@@ -142,6 +263,9 @@ pub(crate) enum UiIntent {
     ExtensionAction(ExtensionActionOp),
     FeedAction(FeedActionOp),
     SearchAction(SearchActionOp),
+    FavoritesAction(FavoritesActionOp),
+    HistoryAction(HistoryActionOp),
+    WatchLaterAction(WatchLaterActionOp),
 }
 
 /// Bounded owner-thread queue of validated UI navigation and whitelisted
@@ -1344,7 +1468,470 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
         "extensionAction" => parse_extension_action(obj),
         "feedAction" => parse_feed_action(obj),
         "searchAction" => parse_search_action(obj),
+        "favoritesAction" => parse_favorites_action(obj),
+        "historyAction" => parse_history_action(obj),
+        "watchLaterAction" => parse_watch_later_action(obj),
         _ => Err(format!("InvalidIntent: unsupported intent kind '{kind}'")),
+    }
+}
+
+fn parse_library_top_tab(obj: &Object<'_>) -> Result<&'static str, String> {
+    let raw = req_nonempty_str(obj, "tab", 16)?;
+    match raw.as_str() {
+        "local" => Ok("local"),
+        "cloud" => Ok("cloud"),
+        "later" => Ok("later"),
+        "pgc" => Ok("pgc"),
+        other => Err(format!("InvalidParams: invalid library tab '{other}'")),
+    }
+}
+
+fn parse_folder_scope(obj: &Object<'_>) -> Result<&'static str, String> {
+    let raw = req_nonempty_str(obj, "scope", 16)?;
+    match raw.as_str() {
+        "local" => Ok("local"),
+        "cloud" => Ok("cloud"),
+        other => Err(format!("InvalidParams: invalid folder scope '{other}'")),
+    }
+}
+
+fn parse_decimal_mid(obj: &Object<'_>) -> Result<String, String> {
+    let mid = req_nonempty_str(obj, "mid", 32)?;
+    if !mid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("InvalidParams: mid must be decimal digits".into());
+    }
+    Ok(mid)
+}
+
+fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "switchTopTab" => {
+            check_allowed_keys(obj, "favoritesAction.switchTopTab", &["kind", "op", "tab"])?;
+            let tab = parse_library_top_tab(obj)?;
+            Ok(UiIntent::FavoritesAction(FavoritesActionOp::SwitchTopTab {
+                tab,
+            }))
+        }
+        "selectFolder" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.selectFolder",
+                &["kind", "op", "scope", "folderId", "replace"],
+            )?;
+            let scope = parse_folder_scope(obj)?;
+            let folder_id = req_nonempty_str(obj, "folderId", 128)?;
+            let replace_val: JsValue<'_> = obj
+                .get("replace")
+                .map_err(|e| format!("JsError: {e}"))?;
+            let replace = if replace_val.is_undefined() || replace_val.is_null() {
+                false
+            } else {
+                replace_val
+                    .as_bool()
+                    .ok_or_else(|| "TypeMismatch: replace must be boolean".to_string())?
+            };
+            Ok(UiIntent::FavoritesAction(FavoritesActionOp::SelectFolder {
+                scope,
+                folder_id,
+                replace,
+            }))
+        }
+        "openFolderMenu" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.openFolderMenu",
+                &["kind", "op", "scope", "folderId", "anchor"],
+            )?;
+            let scope = parse_folder_scope(obj)?;
+            let folder_id = req_nonempty_str(obj, "folderId", 128)?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::OpenFolderMenu {
+                    scope,
+                    folder_id,
+                    anchor,
+                },
+            ))
+        }
+        "openFolderSelectMenu" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.openFolderSelectMenu",
+                &["kind", "op", "anchor"],
+            )?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::OpenFolderSelectMenu { anchor },
+            ))
+        }
+        "openSortMenu" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.openSortMenu",
+                &["kind", "op", "anchor"],
+            )?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::FavoritesAction(FavoritesActionOp::OpenSortMenu {
+                anchor,
+            }))
+        }
+        "setLocalQuery" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.setLocalQuery",
+                &["kind", "op", "query"],
+            )?;
+            let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
+            let query = req_str_val(&val, "query", 256)?;
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::SetLocalQuery { query },
+            ))
+        }
+        "setLocalSort" => {
+            check_allowed_keys(obj, "favoritesAction.setLocalSort", &["kind", "op", "sort"])?;
+            let raw = req_nonempty_str(obj, "sort", 16)?;
+            let sort = match raw.as_str() {
+                "added" => "added",
+                "title" => "title",
+                "author" => "author",
+                "duration" => "duration",
+                other => return Err(format!("InvalidParams: invalid local sort '{other}'")),
+            };
+            Ok(UiIntent::FavoritesAction(FavoritesActionOp::SetLocalSort {
+                sort,
+            }))
+        }
+        "setCloudOrder" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.setCloudOrder",
+                &["kind", "op", "order"],
+            )?;
+            let raw = req_nonempty_str(obj, "order", 16)?;
+            let order = match raw.as_str() {
+                "mtime" => "mtime",
+                "view" => "view",
+                "pubtime" => "pubtime",
+                other => return Err(format!("InvalidParams: invalid cloud order '{other}'")),
+            };
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::SetCloudOrder { order },
+            ))
+        }
+        "setCloudKeyword" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.setCloudKeyword",
+                &["kind", "op", "keyword"],
+            )?;
+            let val: JsValue<'_> = obj.get("keyword").map_err(|e| format!("JsError: {e}"))?;
+            let keyword = req_str_val(&val, "keyword", 256)?;
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::SetCloudKeyword { keyword },
+            ))
+        }
+        "createFolder" | "openDetailMenu" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.scopeMenu",
+                &["kind", "op", "scope", "anchor"],
+            )?;
+            let scope = parse_folder_scope(obj)?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            let action = if op == "createFolder" {
+                FavoritesActionOp::CreateFolder { scope, anchor }
+            } else {
+                FavoritesActionOp::OpenDetailMenu { scope, anchor }
+            };
+            Ok(UiIntent::FavoritesAction(action))
+        }
+        "promptLocalQuery" | "promptCloudKeyword" | "playAll" | "enqueueAll" | "pickerSubmit"
+        | "pickerCancel" | "pickerRetry" | "loadMore" | "refresh" | "back" | "goLogin"
+        | "goSearch" => {
+            check_allowed_keys(obj, "favoritesAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "promptLocalQuery" => FavoritesActionOp::PromptLocalQuery,
+                "promptCloudKeyword" => FavoritesActionOp::PromptCloudKeyword,
+                "playAll" => FavoritesActionOp::PlayAll,
+                "enqueueAll" => FavoritesActionOp::EnqueueAll,
+                "pickerSubmit" => FavoritesActionOp::PickerSubmit,
+                "pickerCancel" => FavoritesActionOp::PickerCancel,
+                "pickerRetry" => FavoritesActionOp::PickerRetry,
+                "loadMore" => FavoritesActionOp::LoadMore,
+                "refresh" => FavoritesActionOp::Refresh,
+                "back" => FavoritesActionOp::Back,
+                "goLogin" => FavoritesActionOp::GoLogin,
+                "goSearch" => FavoritesActionOp::GoSearch,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::FavoritesAction(action))
+        }
+        "openVideo" | "removeVideo" | "pickerToggle" | "openSeason" | "openEpisode" => {
+            check_allowed_keys(obj, "favoritesAction.index", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let action = match op.as_str() {
+                "openVideo" => FavoritesActionOp::OpenVideo { index },
+                "removeVideo" => FavoritesActionOp::RemoveVideo { index },
+                "pickerToggle" => FavoritesActionOp::PickerToggle { index },
+                "openSeason" => FavoritesActionOp::OpenSeason { index },
+                "openEpisode" => FavoritesActionOp::OpenEpisode { index },
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::FavoritesAction(action))
+        }
+        "openVideoAuthor" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.openVideoAuthor",
+                &["kind", "op", "mid"],
+            )?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::OpenVideoAuthor { mid },
+            ))
+        }
+        "openVideoMenu" | "openSeasonMenu" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.indexMenu",
+                &["kind", "op", "index", "anchor"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            let action = if op == "openVideoMenu" {
+                FavoritesActionOp::OpenVideoMenu { index, anchor }
+            } else {
+                FavoritesActionOp::OpenSeasonMenu { index, anchor }
+            };
+            Ok(UiIntent::FavoritesAction(action))
+        }
+        "selectPgcTarget" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.selectPgcTarget",
+                &[
+                    "kind",
+                    "op",
+                    "tab",
+                    "followType",
+                    "followStatus",
+                    "timelineType",
+                    "date",
+                ],
+            )?;
+            let raw_tab = req_nonempty_str(obj, "tab", 16)?;
+            let tab = match raw_tab.as_str() {
+                "pgc" => "pgc",
+                "timeline" => "timeline",
+                other => return Err(format!("InvalidParams: invalid pgc target tab '{other}'")),
+            };
+            let opt_u8 = |field: &str, max: u64| -> Result<Option<u8>, String> {
+                let v: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+                if v.is_undefined() || v.is_null() {
+                    return Ok(None);
+                }
+                Ok(Some(parse_nonneg_u64(&v, field, max)? as u8))
+            };
+            let follow_type = opt_u8("followType", 4)?;
+            let follow_status = opt_u8("followStatus", 4)?;
+            let timeline_type = opt_u8("timelineType", 8)?;
+            let date_val: JsValue<'_> = obj.get("date").map_err(|e| format!("JsError: {e}"))?;
+            let date = if date_val.is_undefined() || date_val.is_null() {
+                None
+            } else {
+                Some(req_str_val(&date_val, "date", 32)?)
+            };
+            Ok(UiIntent::FavoritesAction(
+                FavoritesActionOp::SelectPgcTarget {
+                    tab,
+                    follow_type,
+                    follow_status,
+                    timeline_type,
+                    date,
+                },
+            ))
+        }
+        other => Err(format!(
+            "InvalidIntent: unsupported favoritesAction op '{other}'"
+        )),
+    }
+}
+
+fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "switchTab" => {
+            check_allowed_keys(obj, "historyAction.switchTab", &["kind", "op", "tab"])?;
+            let raw = req_nonempty_str(obj, "tab", 16)?;
+            let tab = match raw.as_str() {
+                "local" => "local",
+                "cloud" => "cloud",
+                other => return Err(format!("InvalidParams: invalid history tab '{other}'")),
+            };
+            Ok(UiIntent::HistoryAction(HistoryActionOp::SwitchTab { tab }))
+        }
+        "selectBusiness" => {
+            check_allowed_keys(
+                obj,
+                "historyAction.selectBusiness",
+                &["kind", "op", "business"],
+            )?;
+            let raw = req_nonempty_str(obj, "business", 16)?;
+            let business = match raw.as_str() {
+                "all" => "all",
+                "archive" => "archive",
+                "pgc" => "pgc",
+                "live" => "live",
+                other => return Err(format!("InvalidParams: invalid history business '{other}'")),
+            };
+            Ok(UiIntent::HistoryAction(HistoryActionOp::SelectBusiness {
+                business,
+            }))
+        }
+        "setQuery" => {
+            check_allowed_keys(obj, "historyAction.setQuery", &["kind", "op", "query"])?;
+            let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
+            let query = req_str_val(&val, "query", 256)?;
+            Ok(UiIntent::HistoryAction(HistoryActionOp::SetQuery { query }))
+        }
+        "promptSearch" | "clearSearch" | "clearLocalHistory" | "resumeCloudHistory"
+        | "retryCloudShadow" | "loadMore" | "goLogin" => {
+            check_allowed_keys(obj, "historyAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "promptSearch" => HistoryActionOp::PromptSearch,
+                "clearSearch" => HistoryActionOp::ClearSearch,
+                "clearLocalHistory" => HistoryActionOp::ClearLocalHistory,
+                "resumeCloudHistory" => HistoryActionOp::ResumeCloudHistory,
+                "retryCloudShadow" => HistoryActionOp::RetryCloudShadow,
+                "loadMore" => HistoryActionOp::LoadMore,
+                "goLogin" => HistoryActionOp::GoLogin,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::HistoryAction(action))
+        }
+        "openCloudMenu" => {
+            check_allowed_keys(
+                obj,
+                "historyAction.openCloudMenu",
+                &["kind", "op", "anchor"],
+            )?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::HistoryAction(HistoryActionOp::OpenCloudMenu {
+                anchor,
+            }))
+        }
+        "openItem" | "removeItem" => {
+            check_allowed_keys(obj, "historyAction.index", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let action = if op == "openItem" {
+                HistoryActionOp::OpenItem { index }
+            } else {
+                HistoryActionOp::RemoveItem { index }
+            };
+            Ok(UiIntent::HistoryAction(action))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "historyAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::HistoryAction(HistoryActionOp::OpenAuthor { mid }))
+        }
+        "openItemMenu" => {
+            check_allowed_keys(
+                obj,
+                "historyAction.openItemMenu",
+                &["kind", "op", "index", "anchor"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::HistoryAction(HistoryActionOp::OpenItemMenu {
+                index,
+                anchor,
+            }))
+        }
+        other => Err(format!(
+            "InvalidIntent: unsupported historyAction op '{other}'"
+        )),
+    }
+}
+
+fn parse_watch_later_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "switchTopTab" => {
+            check_allowed_keys(obj, "watchLaterAction.switchTopTab", &["kind", "op", "tab"])?;
+            let tab = parse_library_top_tab(obj)?;
+            Ok(UiIntent::WatchLaterAction(
+                WatchLaterActionOp::SwitchTopTab { tab },
+            ))
+        }
+        "setFilter" => {
+            check_allowed_keys(
+                obj,
+                "watchLaterAction.setFilter",
+                &["kind", "op", "pending"],
+            )?;
+            let val: JsValue<'_> = obj.get("pending").map_err(|e| format!("JsError: {e}"))?;
+            let pending = val
+                .as_bool()
+                .ok_or_else(|| "TypeMismatch: pending must be boolean".to_string())?;
+            Ok(UiIntent::WatchLaterAction(WatchLaterActionOp::SetFilter {
+                pending,
+            }))
+        }
+        "playAll" | "enqueueAll" | "goLogin" => {
+            check_allowed_keys(obj, "watchLaterAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "playAll" => WatchLaterActionOp::PlayAll,
+                "enqueueAll" => WatchLaterActionOp::EnqueueAll,
+                "goLogin" => WatchLaterActionOp::GoLogin,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::WatchLaterAction(action))
+        }
+        "openCleanMenu" => {
+            check_allowed_keys(
+                obj,
+                "watchLaterAction.openCleanMenu",
+                &["kind", "op", "anchor"],
+            )?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::WatchLaterAction(
+                WatchLaterActionOp::OpenCleanMenu { anchor },
+            ))
+        }
+        "openItem" | "removeItem" => {
+            check_allowed_keys(obj, "watchLaterAction.index", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let action = if op == "openItem" {
+                WatchLaterActionOp::OpenItem { index }
+            } else {
+                WatchLaterActionOp::RemoveItem { index }
+            };
+            Ok(UiIntent::WatchLaterAction(action))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "watchLaterAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::WatchLaterAction(WatchLaterActionOp::OpenAuthor {
+                mid,
+            }))
+        }
+        "openItemMenu" => {
+            check_allowed_keys(
+                obj,
+                "watchLaterAction.openItemMenu",
+                &["kind", "op", "index", "anchor"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            Ok(UiIntent::WatchLaterAction(
+                WatchLaterActionOp::OpenItemMenu { index, anchor },
+            ))
+        }
+        other => Err(format!(
+            "InvalidIntent: unsupported watchLaterAction op '{other}'"
+        )),
     }
 }
 
@@ -1679,6 +2266,51 @@ mod tests {
             "__lim_ui_intents.emit({ kind: 'searchAction', op: 'selectTab', tab: 'invalid_tab' })",
             "__lim_ui_intents.emit({ kind: 'searchAction', op: 'toggleFollowUser', index: 0, mid: '', follow: true })",
             "__lim_ui_intents.emit({ kind: 'searchAction', op: 'submit', extra: 1 })",
+        ] {
+            assert!(vm.eval::<()>(bad).is_err(), "must reject: {bad}");
+        }
+        assert_eq!(store.borrow().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_and_validates_m4_library_intents() -> Result<()> {
+        let (vm, store) = setup_runtime()?;
+        vm.eval::<()>(
+            r#"
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'switchTopTab', tab: 'cloud' });
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'selectFolder', scope: 'local', folderId: 'root', replace: true });
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setLocalSort', sort: 'duration' });
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'pickerToggle', index: 1 });
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'selectPgcTarget', tab: 'timeline', timelineType: 4, date: '12-04' });
+            __lim_ui_intents.emit({ kind: 'historyAction', op: 'switchTab', tab: 'cloud' });
+            __lim_ui_intents.emit({ kind: 'historyAction', op: 'selectBusiness', business: 'pgc' });
+            __lim_ui_intents.emit({ kind: 'historyAction', op: 'resumeCloudHistory' });
+            __lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'setFilter', pending: true });
+            __lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'openCleanMenu', anchor: [10, 20, 44, 44] });
+            "#,
+        )?;
+        let drained = store.borrow_mut().take_all();
+        assert_eq!(drained.len(), 10);
+        assert!(matches!(
+            &drained[0],
+            UiIntent::FavoritesAction(FavoritesActionOp::SwitchTopTab { tab: "cloud" })
+        ));
+        assert!(matches!(
+            &drained[5],
+            UiIntent::HistoryAction(HistoryActionOp::SwitchTab { tab: "cloud" })
+        ));
+        assert!(matches!(
+            &drained[8],
+            UiIntent::WatchLaterAction(WatchLaterActionOp::SetFilter { pending: true })
+        ));
+
+        for bad in [
+            "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'switchTopTab', tab: 'bad' })",
+            "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setLocalSort', sort: 'invalid' })",
+            "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'openVideoAuthor', mid: 'abc' })",
+            "__lim_ui_intents.emit({ kind: 'historyAction', op: 'selectBusiness', business: 'bad' })",
+            "__lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'setFilter', pending: 'yes' })",
         ] {
             assert!(vm.eval::<()>(bad).is_err(), "must reject: {bad}");
         }

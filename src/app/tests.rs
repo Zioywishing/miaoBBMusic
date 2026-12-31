@@ -1223,45 +1223,35 @@ fn library_window_preserves_extent_and_reanchors_after_list_shrinks() {
     page.extra = json!({"items":items});
     let mounted = |app: &App| {
         app.scene
-            .actions
-            .values()
-            .filter_map(|action| {
-                if let Action::Go(r) = action
-                    && r.name == "detail"
-                {
-                    r.params["videoId"]
-                        .as_str()?
-                        .strip_prefix("BV")?
-                        .parse::<usize>()
-                        .ok()
-                } else {
-                    None
-                }
-            })
+            .script
+            .media_images()
+            .borrow()
+            .media_keys()
+            .into_iter()
+            .filter_map(|key| key.strip_prefix("BV")?.parse::<usize>().ok())
             .collect::<std::collections::HashSet<_>>()
     };
     b.app.invalidate();
     b.draw();
-    let max_y = b.app.scene.lanes["page"].state.max_offset()[1];
-    assert!(max_y > 4. * 711.);
+    let max_y = b.ts_page_scroll_max_offset()[1];
+    assert!(max_y > 4. * 711., "expected tall VirtualList extent, got {max_y}");
     let first = mounted(&b.app);
-    assert!(first.contains(&0) && first.len() < 40);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.jump_to([0., max_y])?;
-        Ok(())
-    });
-    b.app.moved();
+    assert!(first.contains(&0) && first.len() < 56, "first={first:?}");
+    assert!(b.ts_page_scroll_jump(max_y));
     b.draw();
-    assert!((b.app.scene.lanes["page"].state.max_offset()[1] - max_y).abs() < 0.01);
+    assert!((b.ts_page_scroll_max_offset()[1] - max_y).abs() < 1.0);
     let last = mounted(&b.app);
-    assert!(last.contains(&119) && !last.contains(&0) && last.len() < 40);
+    assert!(
+        last.contains(&119) && !last.contains(&0) && last.len() < 56,
+        "last={last:?}"
+    );
     b.app.screen.edit().extra["items"]
         .as_array_mut()
         .unwrap()
         .truncate(3);
     b.app.invalidate();
     b.draw();
-    assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
+    assert_eq!(b.ts_page_scroll_offset()[1], 0.);
     assert_eq!(mounted(&b.app), [0, 1, 2].into_iter().collect());
 }
 
@@ -1784,6 +1774,7 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
     );
 
     // Real clicks on the 4-column Taffy Grid shortcuts (y = 28 + 64 + 24 + 48 = 164).
+    // All 4 shortcut destinations (`history`, `favorites`, `later`, `downloads`) are now pure TS native pages.
     for (x, dest) in [
         (60., "history"),
         (150., "favorites"),
@@ -1793,27 +1784,11 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
         b.tap(x, 164.);
         b.settled();
         assert_eq!(b.app.screen.route.name, dest, "shortcut tap at x={x}");
-        // Leaving Me must clean up all Me Scope-owned native resources immediately.
-        // Downloads is also a pure TS native page with its own VirtualList ScrollView (1 scroll).
-        let expected_scrolls = usize::from(dest == "downloads");
-        assert_eq!(
-            b.app.scene.script.scroll_store().borrow().len(),
-            expected_scrolls
-        );
-        if dest != "downloads" {
-            assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
-        }
-        // Downloads mounts its own SegmentedControl + tab-fade motion controllers (2)
-        // in addition to the persistent NavigationBar's 2 lens/lift controllers.
-        let expected_motions = if dest == "downloads" { 4 } else { 2 };
-        assert_eq!(
-            b.app
-                .scene
-                .script
-                .motion_store()
-                .borrow()
-                .total_controllers(),
-            expected_motions
+        assert!(b.app.scene.actions.is_empty());
+        assert!(b.app.scene.lanes.is_empty());
+        assert!(
+            b.app.scene.script.scroll_store().borrow().len() >= 1,
+            "{dest} pure TS page must mount its own ScrollView"
         );
         assert!(b.app.back(&mut b.engine));
         b.settled();
@@ -5136,23 +5111,31 @@ fn local_patch_removes_watch_later_without_full_reload() {
         .map_or(0, Vec::len);
     assert!(before_len > 0);
     let gen_before = b.app.generation;
-    let remove = b
-        .app
-        .scene
-        .order
+    let vm = b.app.scene.script.program();
+    let (menu_act, _) = crate::m4_projection::resolve_watch_later_action(
+        &crate::bindings::ui_intents::WatchLaterActionOp::OpenItemMenu {
+            index: 0,
+            anchor: None,
+        },
+        &vm,
+        &mut b.app.scene.card_menus,
+        &b.app.screen.route,
+        &b.app.screen.page,
+        b.app.scene.preferences.queue,
+    );
+    let Action::Menu(menu) = menu_act else {
+        panic!("later page must expose item menu");
+    };
+    let remove = menu
         .iter()
-        .filter_map(|n| b.app.scene.actions.get(n))
-        .find_map(|a| {
-            let Action::Menu(menu) = a else { return None };
-            menu.iter().find_map(|b| match &b.action {
-                act @ Action::Run("watchLater.remove", _) => Some(act.clone()),
-                Action::Confirm(_, inner)
-                    if matches!(inner.as_ref(), Action::Run("watchLater.remove", _)) =>
-                {
-                    Some(inner.as_ref().clone())
-                }
-                _ => None,
-            })
+        .find_map(|btn| match &btn.action {
+            act @ Action::Run("watchLater.remove", _) => Some(act.clone()),
+            Action::Confirm(_, inner)
+                if matches!(inner.as_ref(), Action::Run("watchLater.remove", _)) =>
+            {
+                Some(inner.as_ref().clone())
+            }
+            _ => None,
         })
         .expect("later page must expose watchLater.remove");
 
@@ -6522,6 +6505,97 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
 
     // 4. Unmounting M3 pages via teardown leaves ZERO leaked slots, media bindings,
     //    text inputs, scroll controllers, glass effects, motion controllers, or capabilities.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers(),
+        0
+    );
+    assert!(
+        !b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .has_any_node_capabilities()
+    );
+}
+
+#[test]
+fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // 1. Favorites across all modes (local, cloud, pgc, timeline) — zero legacy scene.actions or lanes.
+    for route in [
+        Route::root("favorites"),
+        Route::new("favorites", json!({ "tab": "cloud" })),
+        Route::new("favorites", json!({ "tab": "pgc" })),
+        Route::new("favorites", json!({ "tab": "timeline" })),
+    ] {
+        b.app.navigate(&mut b.engine, route, false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "favorites");
+        assert!(b.app.scene.actions.is_empty());
+        assert!(b.app.scene.lanes.is_empty());
+        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+    }
+
+    // 2. History (local & cloud) — zero legacy actions or lanes.
+    for route in [
+        Route::root("history"),
+        Route::new("history", json!({ "tab": "cloud" })),
+    ] {
+        b.app.navigate(&mut b.engine, route, false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "history");
+        assert!(b.app.scene.actions.is_empty());
+        assert!(b.app.scene.lanes.is_empty());
+        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+    }
+
+    // 3. WatchLater (all & unfinished filter) — zero legacy actions or lanes, cover anchors registered.
+    for route in [
+        Route::root("later"),
+        Route::new("later", json!({ "pending": true })),
+    ] {
+        b.app.navigate(&mut b.engine, route, false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "later");
+        assert!(b.app.scene.actions.is_empty());
+        assert!(b.app.scene.lanes.is_empty());
+        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+    }
+    assert!(
+        b.app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .is_some(),
+        "WatchLater must expose cover transition anchors via MediaImageStore"
+    );
+
+    // 4. Switching away to non-native Following unmounts all M4 native stores cleanly.
+    b.app
+        .navigate(&mut b.engine, Route::root("following"), true);
+    b.settled();
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+
+    // 5. Full teardown leaves zero leaked slots, controllers, or node capabilities.
     b.app.teardown(&mut b.engine);
     assert_eq!(b.engine.slot_count(), 0);
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);

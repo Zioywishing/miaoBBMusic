@@ -390,6 +390,16 @@ impl MediaImageStore {
         })
     }
 
+    /// Returns all mounted non-empty `media_key` values for diagnostic / test inspection.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn media_keys(&self) -> Vec<String> {
+        self.bindings
+            .values()
+            .filter_map(|b| (!b.media_key.is_empty()).then(|| b.media_key.clone()))
+            .collect()
+    }
+
     /// Returns the first non-empty mounted `media_key` (ordered by binding id)
     /// for diagnostic / test inspection.
     #[cfg(test)]

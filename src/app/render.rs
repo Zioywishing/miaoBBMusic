@@ -138,6 +138,9 @@ fn is_ts_native_route(name: &str) -> bool {
         "home"
             | "ranking"
             | "search"
+            | "favorites"
+            | "history"
+            | "later"
             | "me"
             | "settings"
             | "login"
@@ -318,7 +321,6 @@ fn mount_content(
     } else {
         0.
     };
-    let mut shelf = crate::library_ui::ShelfData::default();
     if !is_ts_native_route(ui.route.name) {
         ui.mounted_lane(plan, height, |ui| {
             let mut range = y;
@@ -331,7 +333,6 @@ fn mount_content(
                     let area = social_ui::Area { x, y, w };
                     range += match row {
                         Row::Gap { height } => *height,
-                        Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
                         Row::Activity => {
                             let dy = fixed_following + plan.spacing;
                             dy + social_ui::following_content(ui, page, x, y + dy, w)
@@ -1537,6 +1538,47 @@ impl App {
                     &mut store,
                 )
             });
+            let favorites_data = (route.name == "favorites").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m4_projection::favorites_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    ui.loading,
+                    ui.pending,
+                    ui.scene.preferences.queue,
+                    self.coarse,
+                    initial_scroll_y,
+                    &mut store,
+                )
+            });
+            let history_data = (route.name == "history").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m4_projection::history_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    ui.loading,
+                    ui.pending,
+                    self.coarse,
+                    initial_scroll_y,
+                    &mut store,
+                )
+            });
+            let watch_later_data = (route.name == "later").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m4_projection::watch_later_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    ui.loading,
+                    ui.pending,
+                    ui.scene.preferences.queue,
+                    self.coarse,
+                    initial_scroll_y,
+                    &mut store,
+                )
+            });
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
@@ -1550,6 +1592,9 @@ impl App {
                     "homeData":home_data,
                     "rankingData":ranking_data,
                     "searchData":search_data,
+                    "favoritesData":favorites_data,
+                    "historyData":history_data,
+                    "watchLaterData":watch_later_data,
                     "settingsData":settings_data,
                     "loginData":login_data,
                     "messagesData":messages_data,
@@ -1558,7 +1603,6 @@ impl App {
                     "pluginDetailData":plugin_detail_data,
                     "community":social_ui::facts(&ui,&page),
                     "stage":crate::watch::stage_facts(&ui),"attached":in_stage,
-                    "library":crate::library_ui::facts(&ui,&page),
                     "pluginId":has_plugin_id,
                     "empty":!page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a|!a.is_empty()),
                     "hasGrid":!page.cards().is_empty(),

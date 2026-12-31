@@ -1,0 +1,1783 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+  type LimChild,
+  type MountedLimApp,
+  type Scope,
+} from '@lim/signals-runtime';
+import {
+  taffy,
+  type Dim,
+  type LimCoreGlobal,
+  type Matrix3,
+  type NodeHandle,
+  type ReactivePictureHandle,
+  type SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { VirtualListController } from '../../components';
+import type {
+  FavoritesCloudProjection,
+  FavoritesFolderItemProjection,
+  FavoritesLocalProjection,
+  FavoritesPgcProjection,
+  FavoritesPgcSeasonItem,
+  FavoritesPickerProjection,
+  FavoritesProjection,
+  FavoritesTimelineEpisodeItem,
+  FavoritesTimelineProjection,
+  LibraryVideoItemProjection,
+  M4PageFrame,
+} from '../../contracts/m4';
+import { observedLayoutCount } from '../../native/layoutMeasure';
+import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
+import type { LimMotionGlobal } from '../../native/motion';
+import {
+  clearScrollOffsetObservers,
+  notifyScrollOffsets,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { DEFAULT_FAVORITES_TOP_TABS, createFavoritesStore } from '../../stores/favorites';
+import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
+import {
+  PGC_TIMELINE_DAY_SKELETON_COUNT,
+  computePgcSeasonColumns,
+  computePgcTimelineColumns,
+} from './pgcView';
+import {
+  FAVORITES_CLOUD_RAIL_WIDTH,
+  FAVORITES_MAX_WIDTH,
+  FAVORITES_PICKER_MAX_WIDTH,
+  FavoritesView,
+  computeFavoritesContentGeometry,
+  computeLocalRailWidth,
+  computeVideoGridColumns,
+  mountFavoritesPage,
+  type FavoritesPageAddress,
+} from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+interface DimLike {
+  readonly tag?: string;
+  readonly value?: number;
+}
+
+function dimLength(dim: Dim | undefined): number | undefined {
+  if (dim === undefined) return undefined;
+  const raw = dim as unknown as DimLike;
+  return raw.tag === 'length' ? raw.value : undefined;
+}
+
+function makeFrame(width: number, height: number): M4PageFrame {
+  const edge = edgeMargin(width);
+  const rail = width > 750 ? 60 + edge : 0;
+  const left = edge + rail;
+  const available = Math.max(1, width - left - edge);
+  const contentWidth = Math.min(available, FAVORITES_MAX_WIDTH);
+  const x = left + (available - contentWidth) * 0.5;
+  const top = 52 + edge;
+  const bottom = width <= 750 ? 84 : 0;
+  return {
+    x,
+    y: top,
+    width: contentWidth,
+    height: Math.max(1, height - top - bottom),
+    top: 24,
+    bottom,
+  };
+}
+
+function makeVideo(
+  index: number,
+  overrides: Partial<LibraryVideoItemProjection> = {},
+): LibraryVideoItemProjection {
+  return {
+    index,
+    id: `BV1fav${index}`,
+    mediaKey: `BV1fav${index}`,
+    coverAsset: `m:${100 + index}`,
+    title: `收藏视频标题 #${index + 1}`,
+    author: `UP主${index + 1}`,
+    authorId: `${20000 + index}`,
+    canOpenAuthor: true,
+    durationText: '12:34',
+    playCountText: '8.5万播放',
+    statusText: '',
+    timeText: '05-12',
+    progress: index === 0 ? 0.45 : null,
+    watched: false,
+    unavailable: false,
+    isLive: false,
+    liveOnline: false,
+    isArticle: false,
+    canOpen: true,
+    hasMenu: true,
+    canRemove: true,
+    dateBucket: 0,
+    ...overrides,
+  };
+}
+
+function makeFolder(
+  id: string,
+  title: string,
+  overrides: Partial<FavoritesFolderItemProjection> = {},
+): FavoritesFolderItemProjection {
+  return {
+    id,
+    title,
+    meta: '12 个视频',
+    countText: '12 个视频',
+    coverAsset: `m:folder-${id}`,
+    active: false,
+    isPrivate: false,
+    subscribed: false,
+    hasMenu: true,
+    ...overrides,
+  };
+}
+
+function makeLocalProjection(
+  overrides: Partial<FavoritesLocalProjection> = {},
+): FavoritesLocalProjection {
+  return {
+    folders: [
+      makeFolder('local-default', '默认收藏夹', { active: true, countText: '3 个视频' }),
+      makeFolder('local-music', '精选音乐', { countText: '8 个视频', coverAsset: '' }),
+    ],
+    activeFolderId: 'local-default',
+    hasFolderParam: true,
+    selectedPath: '默认收藏夹',
+    canCreate: true,
+    canCreateChild: true,
+    hasDetailMenu: true,
+    query: '',
+    sortId: 'added',
+    sortLabel: '默认顺序',
+    sortChoices: [
+      { id: 'added', label: '默认顺序', active: true },
+      { id: 'title', label: '标题', active: false },
+      { id: 'author', label: 'UP 主', active: false },
+      { id: 'duration', label: '时长', active: false },
+    ],
+    childFolders: [
+      { id: 'sub-1', name: 'Rust 教程' },
+      { id: 'sub-2', name: '音频工程' },
+    ],
+    videos: [
+      makeVideo(0, { title: 'Rust 异步引擎实战', author: '系统架构师', canOpenAuthor: false }),
+      makeVideo(1, { title: 'Skia 渲染管线解析', author: '图形研究员', canOpenAuthor: false }),
+      makeVideo(2, {
+        title: '已下架旧视频',
+        unavailable: true,
+        canOpen: false,
+        hasMenu: false,
+        canRemove: true,
+        coverAsset: '',
+      }),
+    ],
+    loading: false,
+    folderLoading: false,
+    emptyText: '这个收藏夹还是空的',
+    canClearQuery: false,
+    ...overrides,
+  };
+}
+
+function makeCloudProjection(
+  overrides: Partial<FavoritesCloudProjection> = {},
+): FavoritesCloudProjection {
+  return {
+    external: false,
+    folders: [
+      makeFolder('1001', '我的默认云端夹', {
+        active: true,
+        isPrivate: false,
+        subscribed: false,
+        countText: '24 个视频',
+      }),
+      makeFolder('1002', '私密灵感库', {
+        isPrivate: true,
+        subscribed: false,
+        countText: '6 个视频',
+      }),
+      makeFolder('2001', '前端大合集', {
+        subscribed: true,
+        countText: '42 个视频',
+        coverAsset: '',
+      }),
+    ],
+    createdCount: 2,
+    subscribedCount: 1,
+    activeFolderId: '1001',
+    hasFolderParam: true,
+    detailTitle: '我的默认云端夹',
+    detailSubtitle: '共 24 个视频',
+    detailIntro: '同步自 B 站云端的高质量技术与纪录片合集',
+    detailPrivate: true,
+    mediaCount: 24,
+    canCreate: true,
+    hasDetailMenu: true,
+    showSearch: true,
+    keyword: '',
+    orders: [
+      { id: 'mtime', label: '最近收藏', active: true },
+      { id: 'view', label: '最多播放', active: false },
+      { id: 'pubtime', label: '最新投稿', active: false },
+    ],
+    videos: [
+      makeVideo(0, {
+        id: 'BV1cloud0',
+        mediaKey: 'BV1cloud0',
+        title: '云端精选一',
+        authorId: '88001',
+      }),
+      makeVideo(1, {
+        id: 'BV1cloud1',
+        mediaKey: 'BV1cloud1',
+        title: '云端精选二',
+        authorId: '88002',
+      }),
+    ],
+    resourcesError: false,
+    loading: false,
+    hasMore: true,
+    emptyText: '这个收藏夹还是空的',
+    footerText: '已加载全部 2 个条目',
+    ...overrides,
+  };
+}
+
+function makePickerProjection(
+  overrides: Partial<FavoritesPickerProjection> = {},
+): FavoritesPickerProjection {
+  return {
+    cloud: true,
+    kind: 'pick',
+    organize: false,
+    title: '收藏到',
+    sourceTitle: '待收藏视频：深入理解响应式信号',
+    submitLabel: '完成',
+    canSubmit: true,
+    canCancel: true,
+    canCreate: true,
+    emptyText: '暂无可用的收藏夹',
+    error: false,
+    loading: false,
+    pending: false,
+    rows: [
+      {
+        index: 0,
+        id: 'pick-1',
+        title: '默认收藏夹',
+        countText: '18 个视频',
+        checked: true,
+        isPrivate: false,
+        disabled: false,
+      },
+      {
+        index: 1,
+        id: 'pick-2',
+        title: '私密收藏夹',
+        countText: '3 个视频',
+        checked: false,
+        isPrivate: true,
+        disabled: false,
+      },
+      {
+        index: 2,
+        id: 'pick-3',
+        title: '已满收藏夹',
+        countText: '999 个视频',
+        checked: false,
+        isPrivate: false,
+        disabled: true,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makePgcSeason(
+  index: number,
+  overrides: Partial<FavoritesPgcSeasonItem> = {},
+): FavoritesPgcSeasonItem {
+  return {
+    index,
+    seasonId: `${40000 + index}`,
+    mediaKey: `ss${40000 + index}`,
+    title: `追番作品第 ${index + 1} 季`,
+    coverAsset: `m:pgc-${index}`,
+    metaText: '番剧 · 全12话 · 在看',
+    progressText: index === 0 ? '看到第 5 话 12:30' : '尚未观看',
+    watched: index === 0,
+    followStatus: 2,
+    ...overrides,
+  };
+}
+
+function makePgcProjection(
+  overrides: Partial<FavoritesPgcProjection> = {},
+): FavoritesPgcProjection {
+  return {
+    kindTabs: [
+      { label: '追番', active: true, tab: 'pgc', followType: 1, followStatus: 0 },
+      { label: '追剧', active: false, tab: 'pgc', followType: 2, followStatus: 0 },
+      { label: '时间表', active: false, tab: 'timeline' },
+    ],
+    statusTabs: [
+      { label: '全部', active: true, tab: 'pgc', followType: 1, followStatus: 0 },
+      { label: '想看', active: false, tab: 'pgc', followType: 1, followStatus: 1 },
+      { label: '在看', active: false, tab: 'pgc', followType: 1, followStatus: 2 },
+      { label: '看过', active: false, tab: 'pgc', followType: 1, followStatus: 3 },
+    ],
+    countText: '共 2 部',
+    loading: false,
+    hasMore: false,
+    notice: null,
+    items: [makePgcSeason(0), makePgcSeason(1)],
+    footerText: '已显示全部 2 部',
+    ...overrides,
+  };
+}
+
+function makeTimelineEpisode(
+  index: number,
+  overrides: Partial<FavoritesTimelineEpisodeItem> = {},
+): FavoritesTimelineEpisodeItem {
+  return {
+    index,
+    mediaKey: index === 0 ? 'ep90001' : 'ss90002',
+    title: `新番排期作品 #${index + 1}`,
+    coverAsset: `m:tl-${index}`,
+    pubTime: index === 0 ? '18:00' : '23:30',
+    stateText: index === 0 ? '更新至 第 8 话' : '第 9 话 · 待开播',
+    published: index === 0,
+    followsText: '128.4 万追番',
+    ...overrides,
+  };
+}
+
+function makeTimelineProjection(
+  overrides: Partial<FavoritesTimelineProjection> = {},
+): FavoritesTimelineProjection {
+  return {
+    kindTabs: [
+      { label: '追番', active: false, tab: 'pgc', followType: 1 },
+      { label: '追剧', active: false, tab: 'pgc', followType: 2 },
+      { label: '时间表', active: true, tab: 'timeline' },
+    ],
+    typeTabs: [
+      { label: '番剧', active: true, tab: 'timeline', timelineType: 1 },
+      { label: '国创', active: false, tab: 'timeline', timelineType: 4 },
+    ],
+    dayTabs: [
+      { label: '周二 12-29', active: false, tab: 'timeline', timelineType: 1, date: '12-29' },
+      { label: '周三 12-30', active: false, tab: 'timeline', timelineType: 1, date: '12-30' },
+      { label: '今天 12-31', active: true, tab: 'timeline', timelineType: 1, date: '12-31' },
+      { label: '周五 01-01', active: false, tab: 'timeline', timelineType: 1, date: '01-01' },
+    ],
+    countText: '当日 2 部',
+    loading: false,
+    emptyText: '当天暂无排期更新',
+    items: [makeTimelineEpisode(0), makeTimelineEpisode(1)],
+    ...overrides,
+  };
+}
+
+function makeProjection(overrides: Partial<FavoritesProjection> = {}): FavoritesProjection {
+  const mode = overrides.mode ?? 'local';
+  const topTabs =
+    overrides.topTabs ??
+    (mode === 'picker'
+      ? DEFAULT_FAVORITES_TOP_TABS.slice(0, 2).map((tab) => ({
+          ...tab,
+          active: tab.id === (overrides.picker?.cloud ? 'cloud' : 'local'),
+        }))
+      : DEFAULT_FAVORITES_TOP_TABS.map((tab) => ({
+          ...tab,
+          active:
+            tab.id ===
+            (mode === 'cloud' ? 'cloud' : mode === 'pgc' || mode === 'timeline' ? 'pgc' : 'local'),
+        })));
+  return {
+    mode,
+    organize: false,
+    topTabs,
+    gate: null,
+    queueVisible: true,
+    loading: false,
+    pending: false,
+    coarse: false,
+    initialScrollY: 0,
+    local: mode === 'local' ? makeLocalProjection() : null,
+    cloud: mode === 'cloud' ? makeCloudProjection() : null,
+    picker: mode === 'picker' ? makePickerProjection() : null,
+    pgc: mode === 'pgc' ? makePgcProjection() : null,
+    timeline: mode === 'timeline' ? makeTimelineProjection() : null,
+    ...overrides,
+  };
+}
+
+interface MediaBindingRecord {
+  readonly node: NodeHandle;
+  readonly assetKey: string;
+  readonly role: string;
+  readonly opts?: MediaImageBindOptions | undefined;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeMediaBindings: Map<number, MediaBindingRecord>;
+  readonly activeCapabilities: Map<NodeHandle, number>;
+  readonly intents: UiIntent[];
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  clickA11y(labelSubstring: string, opts?: { readonly secondary?: boolean }): NodeHandle;
+  walkSubtree(node: NodeHandle): NodeHandle[];
+  assertZeroLeaks(): void;
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): TestHarness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeCapabilities = new Map<NodeHandle, number>();
+  const activeScrolls = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activeMediaBindings = new Map<number, MediaBindingRecord>();
+  const intents: UiIntent[] = [];
+
+  const scrollOffsets = new Map<number, readonly [number, number]>();
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<
+    number,
+    { readonly slot: SlotHandle<'matrix'>; readonly px: number; readonly py: number }
+  >();
+
+  let nextScrollId = 1;
+  let nextElasticId = 1;
+  let nextSpringId = 1;
+  let nextMediaId = 1;
+
+  setTestUiIntentSink((intent) => {
+    intents.push(intent);
+  });
+
+  g.__lim_host_io = {
+    setNodeCapabilities(node, bits) {
+      if (bits > 0) activeCapabilities.set(node, bits);
+      else activeCapabilities.delete(node);
+    },
+    clearNodeCapabilities(node) {
+      activeCapabilities.delete(node);
+    },
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create(_slot, config) {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
+      return id;
+    },
+    setBounds() {},
+    scrollTo(id, offset) {
+      scrollOffsets.set(id, offset);
+    },
+    animateTo(id, target) {
+      scrollOffsets.set(id, target);
+    },
+    cancel() {},
+    offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+      scrollOffsets.delete(id);
+    },
+  };
+
+  function writeElasticMatrix(id: number, sx: number, sy: number, tx: number, ty: number): void {
+    const rec = elasticSlots.get(id);
+    if (!rec) return;
+    const mat: Matrix3 =
+      sx === 1 && sy === 1 && tx === 0 && ty === 0
+        ? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        : [sx, 0, rec.px * (1 - sx) + tx, 0, sy, rec.py * (1 - sy) + ty, 0, 0, 1];
+    mock.core.engine.setSlot(rec.slot, mat);
+  }
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget(id, target) {
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    snapSpring(id, value) {
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot, _energySlot, params) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, {
+        slot: matrixSlot,
+        px: params.pivotX ?? 0,
+        py: params.pivotY ?? 0,
+      });
+      writeElasticMatrix(id, 1, 1, 0, 0);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    impulseElastic() {},
+    snapElastic(id, sx, sy, tx, ty) {
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_media_image = {
+    bind(node, assetKey, role, _imageSlot, _alphaSlot, opts) {
+      const id = nextMediaId++;
+      activeMediaBindings.set(id, { node, assetKey, role, opts });
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update(id, assetKey, role, opts) {
+      const prev = activeMediaBindings.get(id);
+      if (prev === undefined) return false;
+      activeMediaBindings.set(id, { node: prev.node, assetKey, role, opts });
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function walkSubtree(node: NodeHandle): NodeHandle[] {
+    const result: NodeHandle[] = [node];
+    for (const child of mock.core.engine.children(node)) {
+      result.push(...walkSubtree(child));
+    }
+    return result;
+  }
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if (predicate(spec)) matches.push(node);
+    }
+    return matches;
+  }
+
+  function clickA11y(label: string, opts?: { readonly secondary?: boolean }): NodeHandle {
+    const exact = findA11yNodes((spec) => spec.label === label);
+    const matches =
+      exact.length > 0
+        ? exact
+        : findA11yNodes((spec) => typeof spec.label === 'string' && spec.label.includes(label));
+    expect(matches.length).toBeGreaterThan(0);
+    const target = matches[0]!;
+    expect(
+      interactions.dispatchClick(target, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [40, 40],
+        downPos: [40, 40],
+        localPos: [10, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: opts?.secondary === true,
+      }),
+    ).toBe(true);
+    flushAll();
+    return target;
+  }
+
+  function assertZeroLeaks(): void {
+    flushDeferredDisposals();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+    expect(mock.core.engine.slotCount()).toBe(0);
+    expect(mock.liveEffectCount()).toBe(0);
+    expect(mock.liveReactiveCount()).toBe(0);
+    expect(mock.livePictureCount()).toBe(0);
+    expect(activeScrolls.size).toBe(0);
+    expect(activeElastics.size).toBe(0);
+    expect(activeSprings.size).toBe(0);
+    expect(activeMediaBindings.size).toBe(0);
+    expect(activeCapabilities.size).toBe(0);
+    expect(
+      Array.from(a11yNodes.keys()).filter((node) => mock.core.engine.containsNode(node)),
+    ).toHaveLength(0);
+    expect(observedLayoutCount()).toBe(0);
+  }
+
+  function cleanup(): void {
+    setTestUiIntentSink(null);
+    clearScrollOffsetObservers();
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_media_image = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeElastics,
+    activeSprings,
+    activeMediaBindings,
+    activeCapabilities,
+    intents,
+    findA11yNodes,
+    clickA11y,
+    walkSubtree,
+    assertZeroLeaks,
+    cleanup,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+function mountInHarness(h: TestHarness, render: (scope: Scope) => LimChild): MountedLimApp {
+  return mountLimApp(render, { viewport: 1, root: h.root });
+}
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1. Store Unit Tests (`createFavoritesStore`)
+// ---------------------------------------------------------------------------
+
+describe('createFavoritesStore', () => {
+  test('syncs local query/sort optimistically, emits FavoritesActionIntent, and resets on host sync', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore(makeProjection({ mode: 'local' }), (i) => emitted.push(i));
+
+    expect(store.mode()).toBe('local');
+    expect(store.localQuery()).toBe('');
+    expect(store.localSortId()).toBe('added');
+    expect(store.localSortLabel()).toBe('默认顺序');
+
+    store.setLocalQuery('Rust');
+    expect(store.localQuery()).toBe('Rust');
+    expect(store.local()?.canClearQuery).toBe(true);
+    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'setLocalQuery', query: 'Rust' });
+
+    store.setLocalSort('duration');
+    expect(store.localSortId()).toBe('duration');
+    expect(store.localSortLabel()).toBe('时长');
+    expect(store.localSortChoices().find((c) => c.id === 'duration')?.active).toBe(true);
+    expect(emitted[1]).toEqual({ kind: 'favoritesAction', op: 'setLocalSort', sort: 'duration' });
+
+    store.promptLocalQuery();
+    store.openSortMenu([10, 20, 100, 36]);
+    expect(emitted[2]).toEqual({ kind: 'favoritesAction', op: 'promptLocalQuery' });
+    expect(emitted[3]).toEqual({
+      kind: 'favoritesAction',
+      op: 'openSortMenu',
+      anchor: [10, 20, 100, 36],
+    });
+
+    // Host sync clears drafts and adopts authoritative state.
+    store.sync(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({ query: '', sortId: 'title', sortLabel: '标题' }),
+      }),
+    );
+    expect(store.localQuery()).toBe('');
+    expect(store.localSortId()).toBe('title');
+    expect(store.localSortLabel()).toBe('标题');
+  });
+
+  test('syncs cloud order capsules, keyword, and created/subscribed groups', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore(makeProjection({ mode: 'cloud' }), (i) => emitted.push(i));
+
+    expect(store.cloudCreatedFolders().length).toBe(2);
+    expect(store.cloudSubscribedFolders().length).toBe(1);
+    expect(store.cloudOrder()).toBe('mtime');
+
+    store.setCloudOrder('view');
+    expect(store.cloudOrder()).toBe('view');
+    expect(store.cloud()?.orders.find((o) => o.id === 'view')?.active).toBe(true);
+    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'setCloudOrder', order: 'view' });
+
+    // Clicking active order again is a no-op.
+    store.setCloudOrder('view');
+    expect(emitted.length).toBe(1);
+
+    store.setCloudKeyword('纪录片');
+    store.promptCloudKeyword();
+    expect(store.cloudKeyword()).toBe('纪录片');
+    expect(emitted[1]).toEqual({
+      kind: 'favoritesAction',
+      op: 'setCloudKeyword',
+      keyword: '纪录片',
+    });
+    expect(emitted[2]).toEqual({ kind: 'favoritesAction', op: 'promptCloudKeyword' });
+
+    // Load more deduplicates until next host sync.
+    store.loadMore();
+    store.loadMore();
+    expect(emitted.filter((i) => i.kind === 'favoritesAction' && i.op === 'loadMore').length).toBe(
+      1,
+    );
+    store.sync(makeProjection({ mode: 'cloud' }));
+    store.loadMore();
+    expect(emitted.filter((i) => i.kind === 'favoritesAction' && i.op === 'loadMore').length).toBe(
+      2,
+    );
+  });
+
+  test('handles picker optimistic check toggle, pending guard, submit/cancel/retry, and rollback on sync', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore(makeProjection({ mode: 'picker' }), (i) => emitted.push(i));
+
+    expect(store.topTabs().length).toBe(2);
+    expect(store.pickerRows()[1]?.checked).toBe(false);
+
+    // Optimistic toggle
+    store.pickerToggle(1);
+    expect(store.pickerRows()[1]?.checked).toBe(true);
+    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 1 });
+
+    // Disabled row ignores toggle
+    store.pickerToggle(2);
+    expect(store.pickerRows()[2]?.checked).toBe(false);
+    expect(emitted.length).toBe(1);
+
+    store.pickerSubmit();
+    store.pickerCancel();
+    store.pickerRetry();
+    expect(emitted.slice(1)).toEqual([
+      { kind: 'favoritesAction', op: 'pickerSubmit' },
+      { kind: 'favoritesAction', op: 'pickerCancel' },
+      { kind: 'favoritesAction', op: 'pickerRetry' },
+    ]);
+
+    // Pending state blocks duplicate toggle/submit and rollback on sync restores host value.
+    store.sync(
+      makeProjection({
+        mode: 'picker',
+        pending: true,
+        picker: makePickerProjection({ pending: true, submitLabel: '保存中…' }),
+      }),
+    );
+    expect(store.pickerRows()[1]?.checked).toBe(false);
+    const beforePending = emitted.length;
+    store.pickerToggle(1);
+    store.pickerSubmit();
+    store.switchTopTab('local');
+    expect(emitted.length).toBe(beforePending);
+  });
+
+  test('blocks playAll/enqueueAll when all videos are unavailable and dispatches PGC notice actions', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          videos: [makeVideo(0, { unavailable: true, canOpen: false, canRemove: true })],
+        }),
+      }),
+      (i) => emitted.push(i),
+    );
+
+    expect(store.hasPlayableVideos()).toBe(false);
+    store.playAll();
+    store.enqueueAll();
+    store.openVideo(0);
+    expect(emitted.length).toBe(0);
+
+    store.removeVideo(0);
+    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'removeVideo', index: 0 });
+
+    store.sync(
+      makeProjection({
+        mode: 'pgc',
+        pgc: makePgcProjection({
+          notice: {
+            title: '暂无想看的番剧',
+            hint: '可在菜单中调整状态',
+            buttonLabel: '查看全部',
+            actionKind: 'resetStatus',
+            followType: 2,
+          },
+          items: [],
+        }),
+      }),
+    );
+    store.triggerPgcNoticeAction();
+    expect(emitted[1]).toEqual({
+      kind: 'favoritesAction',
+      op: 'selectPgcTarget',
+      tab: 'pgc',
+      followType: 2,
+      followStatus: 0,
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Geometry & Responsive Grid Formula Tests
+// ---------------------------------------------------------------------------
+
+describe('Favorites layout geometry formulas', () => {
+  test('clamps max width to 1248dp, rail to 180-256dp, and computes responsive columns', () => {
+    const desktopGeo = computeFavoritesContentGeometry(1600, {
+      x: 92,
+      y: 84,
+      width: 1476,
+      height: 816,
+      top: 24,
+      bottom: 0,
+    });
+    expect(desktopGeo.contentWidth).toBe(FAVORITES_MAX_WIDTH);
+    expect(computeLocalRailWidth(desktopGeo.contentWidth)).toBe(256);
+    expect(computeLocalRailWidth(600)).toBe(180);
+
+    expect(computeVideoGridColumns(358, 390)).toBe(1);
+    expect(computeVideoGridColumns(960, 1280)).toBe(Math.floor((960 + 16) / 232));
+    expect(computePgcSeasonColumns(640, 680)).toBe(1);
+    expect(computePgcSeasonColumns(1248, 1440)).toBe(Math.floor((1248 + 16) / 320));
+    expect(computePgcTimelineColumns(680)).toBe(1);
+    expect(computePgcTimelineColumns(1024)).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Mode 1: Local Favorites UI Tests
+// ---------------------------------------------------------------------------
+
+describe('FavoritesView — Local mode', () => {
+  test('renders mobile 2-column stacked folder cards and triggers create, select, and folder menu', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({ hasFolderParam: false }),
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 390,
+        height: () => 844,
+        viewportHeight: () => 844,
+        frame: () => makeFrame(390, 844),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Verify 2-column Taffy Grid exists for mobile folder cards
+    const nodes = h.walkSubtree(h.root);
+    const twoColGrid = nodes.find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return st?.display === taffy().Display.Grid && st.gridTemplateColumns?.length === 2;
+    });
+    expect(twoColGrid).toBeDefined();
+
+    // Create button, folder select, folder menu
+    h.clickA11y('新建收藏夹');
+    h.clickA11y('默认收藏夹');
+    h.clickA11y('收藏夹操作 默认收藏夹');
+
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'createFolder', scope: 'local' }),
+    );
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectFolder',
+      scope: 'local',
+      folderId: 'local-default',
+      replace: false,
+    });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({
+        kind: 'favoritesAction',
+        op: 'openFolderMenu',
+        scope: 'local',
+        folderId: 'local-default',
+      }),
+    );
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('renders wide two-column Taffy Grid split, QueueBar, child chips, mediaKey covers, Position.Relative badges, and unavailable remove', () => {
+    const h = setupHarness(1440, 900);
+    activeHarness = h;
+    const store = createFavoritesStore(makeProjection({ mode: 'local' }));
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1440,
+        height: () => 900,
+        viewportHeight: () => 900,
+        frame: () => makeFrame(1440, 900),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Wide split uses Taffy Display.Grid with 2 tracks (left rail + right detail) and independent ScrollViews.
+    const nodes = h.walkSubtree(h.root);
+    const splitGrid = nodes.find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return st?.display === taffy().Display.Grid && st.gridTemplateColumns?.length === 2;
+    });
+    expect(splitGrid).toBeDefined();
+    expect(h.activeScrolls.size).toBeGreaterThanOrEqual(2);
+
+    // Covers expose `role: 'cover'` + `mediaKey` for shared transition anchor!
+    const coverBindings = Array.from(h.activeMediaBindings.values()).filter(
+      (b) => b.role === 'cover' && b.opts?.mediaKey !== undefined,
+    );
+    expect(coverBindings.map((b) => b.opts?.mediaKey)).toEqual(['BV1fav0', 'BV1fav1']);
+
+    // Verify Position.Absolute cover overlays have a Position.Relative parent!
+    for (const binding of coverBindings) {
+      const parent = h.mock.core.engine.parent(binding.node);
+      expect(parent).not.toBeNull();
+      const parentStyle = h.mock.getNodeStyle(parent!);
+      expect(parentStyle?.position).toBe(taffy().Position.Relative);
+    }
+
+    // Trigger interactions: rail select (replace: true), path dropdown, sort dropdown, child chip, QueueBar, video open/menu, unavailable remove
+    h.clickA11y('精选音乐');
+    h.clickA11y('选择收藏夹');
+    h.clickA11y('排序方式');
+    h.clickA11y('Rust 教程');
+    h.clickA11y('播放全部');
+    h.clickA11y('加入队列');
+    h.clickA11y('收藏夹更多操作');
+    h.clickA11y('Rust 异步引擎实战');
+    h.clickA11y('视频更多操作 Rust 异步引擎实战');
+    h.clickA11y('移除失效视频 已下架旧视频');
+
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectFolder',
+      scope: 'local',
+      folderId: 'local-music',
+      replace: true,
+    });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openFolderSelectMenu' }),
+    );
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openSortMenu' }),
+    );
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectFolder',
+      scope: 'local',
+      folderId: 'sub-1',
+      replace: true,
+    });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'playAll' });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'enqueueAll' });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openDetailMenu', scope: 'local' }),
+    );
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'openVideo', index: 0 });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', index: 0 }),
+    );
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'removeVideo', index: 2 });
+
+    // Empty filtered state renders 清除筛选 button
+    store.sync(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          query: '不存在',
+          canClearQuery: true,
+          videos: [],
+          emptyText: '当前收藏夹中没有匹配「不存在」的视频',
+        }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('清除筛选');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'setLocalQuery', query: '' });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('renders mobile detail with 120dp horizontal video cards, loading skeletons, and secondary-click video menu', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({ hasFolderParam: true }),
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 390,
+        height: () => 844,
+        viewportHeight: () => 844,
+        frame: () => makeFrame(390, 844),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Mobile horizontal video cards have 120dp cover width and expose mediaKey
+    const coverBindings = Array.from(h.activeMediaBindings.values()).filter(
+      (b) => b.role === 'cover' && b.opts?.mediaKey !== undefined,
+    );
+    expect(coverBindings.length).toBe(2);
+    expect(coverBindings[0]?.opts?.width).toBe(120);
+
+    // Secondary click (right click) on card opens video menu
+    h.clickA11y('Rust 异步引擎实战', { secondary: true });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', index: 0 }),
+    );
+
+    // Loading state renders skeleton placeholders cleanly
+    store.sync(
+      makeProjection({
+        mode: 'local',
+        loading: true,
+        local: makeLocalProjection({ hasFolderParam: true, folderLoading: true, videos: [] }),
+      }),
+    );
+    flushAll();
+    expect(h.activeMediaBindings.size).toBe(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Mode 2: Cloud Favorites UI Tests
+// ---------------------------------------------------------------------------
+
+describe('FavoritesView — Cloud mode', () => {
+  test('renders unauthenticated gate with top tabs and goLogin button', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'cloud',
+        cloud: null,
+        gate: {
+          icon: 'cloud',
+          title: '未登录 B 站账号',
+          hint: '登录后可同步浏览 B 站云端收藏夹',
+          buttonLabel: '去登录',
+        },
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1024,
+        height: () => 768,
+        viewportHeight: () => 768,
+        frame: () => makeFrame(1024, 768),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    h.clickA11y('去登录');
+    h.clickA11y('本地收藏');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'goLogin' });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'switchTopTab',
+      tab: 'local',
+    });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('renders mobile grouped created/subscribed folder cards, detail back button, and error retry', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ hasFolderParam: false }),
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 390,
+        height: () => 844,
+        viewportHeight: () => 844,
+        frame: () => makeFrame(390, 844),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Both created and subscribed folders appear in mobile groups
+    h.clickA11y('私密灵感库');
+    h.clickA11y('前端大合集');
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectFolder',
+      scope: 'cloud',
+      folderId: '1002',
+      replace: false,
+    });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectFolder',
+      scope: 'cloud',
+      folderId: '2001',
+      replace: false,
+    });
+
+    // Enter mobile detail -> shows 返回收藏夹 button
+    store.sync(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ hasFolderParam: true }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('返回收藏夹');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'back' });
+
+    // Resources error -> shows 重试 button
+    store.sync(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ hasFolderParam: true, resourcesError: true, videos: [] }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('重试');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'refresh' });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('renders wide 264dp cloud rail, order pills, author click, onEndReached loadMore, and external read-only mode', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    let listCtrl: VirtualListController | null = null;
+    const store = createFavoritesStore(makeProjection({ mode: 'cloud' }));
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1280,
+        height: () => 800,
+        viewportHeight: () => 800,
+        frame: () => makeFrame(1280, 800),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+        onListController: (ctrl) => {
+          listCtrl = ctrl;
+        },
+      }),
+    );
+    flushAll();
+
+    // 264dp cloud rail Card exists in split layout
+    const railCard = h.walkSubtree(h.root).find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return dimLength(st?.size?.width) === FAVORITES_CLOUD_RAIL_WIDTH;
+    });
+    expect(railCard).toBeDefined();
+
+    // Order pills, refresh, author open, QueueBar
+    h.clickA11y('最多播放');
+    h.clickA11y('刷新收藏夹');
+    h.clickA11y('打开 UP 主');
+    h.clickA11y('播放全部');
+
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'setCloudOrder',
+      order: 'view',
+    });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'refresh' });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'openVideoAuthor',
+      mid: '88001',
+    });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'playAll' });
+
+    // Scroll to bottom triggers loadMore
+    expect(listCtrl).not.toBeNull();
+    const nativeId = listCtrl!.nativeController()?.id;
+    expect(nativeId).not.toBeNull();
+    notifyScrollOffsets([[nativeId!, 500]]);
+    flushAll();
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'loadMore' });
+
+    // External read-only mode hides the 264dp rail
+    store.sync(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ external: true, canCreate: false, hasDetailMenu: false }),
+      }),
+    );
+    flushAll();
+    const railInExternal = h.walkSubtree(h.root).find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return dimLength(st?.size?.width) === FAVORITES_CLOUD_RAIL_WIDTH;
+    });
+    expect(railInExternal).toBeUndefined();
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Mode 3: Folder Picker UI Tests
+// ---------------------------------------------------------------------------
+
+describe('FavoritesView — Picker mode', () => {
+  test('renders 448dp centered pick card with 2 top tabs, optimistic check toggle, cancel/submit, organize mode, and error retry', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const store = createFavoritesStore(makeProjection({ mode: 'picker' }));
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1024,
+        height: () => 768,
+        viewportHeight: () => 768,
+        frame: () => makeFrame(1024, 768),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Only 2 top tabs in pick mode
+    const tabs = h.findA11yNodes((spec) => spec.role === A11yRole.Tab);
+    expect(tabs.length).toBe(2);
+
+    // 448dp max-width card
+    const pickerCard = h.walkSubtree(h.root).find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return dimLength(st?.size?.width) === FAVORITES_PICKER_MAX_WIDTH;
+    });
+    expect(pickerCard).toBeDefined();
+
+    // Toggle unchecked row -> optimistic selected becomes true
+    const rowNode = h.clickA11y('私密收藏夹');
+    expect(h.a11yNodes.get(rowNode)?.selected).toBe(true);
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 1 });
+
+    h.clickA11y('完成');
+    h.clickA11y('取消');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerSubmit' });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerCancel' });
+
+    // Organize mode (move/copy): hides top tabs & cancel/submit footer
+    store.sync(
+      makeProjection({
+        mode: 'picker',
+        organize: true,
+        picker: makePickerProjection({
+          kind: 'move',
+          organize: true,
+          title: '移动至收藏夹',
+          canCreate: true,
+        }),
+      }),
+    );
+    flushAll();
+    expect(h.findA11yNodes((spec) => spec.role === A11yRole.Tab).length).toBe(0);
+    expect(h.findA11yNodes((spec) => spec.label === '取消').length).toBe(0);
+    h.clickA11y('默认收藏夹');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 0 });
+
+    // Error state with 重试 button
+    store.sync(
+      makeProjection({
+        mode: 'picker',
+        organize: false,
+        picker: makePickerProjection({ error: true, rows: [] }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('重试');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerRetry' });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Mode 4: PGC Follow (`PgcFollowView`) UI Tests
+// ---------------------------------------------------------------------------
+
+describe('FavoritesView — PGC Follow mode', () => {
+  test('renders SegmentedControl, status Tabs, season grid with 3:4 cover mediaKey, more menu, and empty/login notices', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const widthSig = signal(1280);
+    const store = createFavoritesStore(makeProjection({ mode: 'pgc' }));
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: widthSig,
+        height: () => 800,
+        viewportHeight: () => 800,
+        frame: () => makeFrame(widthSig(), 800),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // 3:4 posters expose role 'cover' + mediaKey
+    const coverBindings = Array.from(h.activeMediaBindings.values()).filter(
+      (b) => b.role === 'cover' && b.opts?.mediaKey !== undefined,
+    );
+    expect(coverBindings.map((b) => b.opts?.mediaKey)).toEqual(['ss40000', 'ss40001']);
+
+    // SegmentedControl switch (追剧), status filter (在看), season open & menu
+    h.clickA11y('追剧');
+    h.clickA11y('在看');
+    h.clickA11y('追番作品第 1 季');
+    h.clickA11y('更多操作 追番作品第 1 季');
+
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectPgcTarget',
+      tab: 'pgc',
+      followType: 2,
+      followStatus: 0,
+    });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectPgcTarget',
+      tab: 'pgc',
+      followType: 1,
+      followStatus: 2,
+    });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'openSeason', index: 0 });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openSeasonMenu', index: 0 }),
+    );
+
+    // Compact width (<= 680dp) wraps status tabs to 1-column grid
+    widthSig(600);
+    flushAll();
+    const oneColGrid = h.walkSubtree(h.root).find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return st?.display === taffy().Display.Grid && st.gridTemplateColumns?.length === 1;
+    });
+    expect(oneColGrid).toBeDefined();
+
+    // Unauthenticated / empty notice states
+    store.sync(
+      makeProjection({
+        mode: 'pgc',
+        pgc: makePgcProjection({
+          statusTabs: [],
+          items: [],
+          notice: {
+            title: '未登录 B 站账号',
+            hint: '登录后同步查看你的追番与追剧清单',
+            buttonLabel: '去登录',
+            actionKind: 'login',
+          },
+        }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('去登录');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'goLogin' });
+
+    store.sync(
+      makeProjection({
+        mode: 'pgc',
+        pgc: makePgcProjection({
+          items: [],
+          notice: {
+            title: '还没有追番记录',
+            hint: '可在搜索页一键加入',
+            buttonLabel: '去搜索发现',
+            actionKind: 'search',
+          },
+        }),
+      }),
+    );
+    flushAll();
+    h.clickA11y('去搜索发现');
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'goSearch' });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Mode 5: PGC Timeline (`PgcTimelineView`) UI Tests
+// ---------------------------------------------------------------------------
+
+describe('FavoritesView — PGC Timeline mode', () => {
+  test('renders type tabs, day pills with 今天, 2-col schedule grid with mediaKey, loading 7 skeleton pills, and empty card', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const store = createFavoritesStore(makeProjection({ mode: 'timeline' }));
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1280,
+        height: () => 800,
+        viewportHeight: () => 800,
+        frame: () => makeFrame(1280, 800),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    // Wide timeline grid has 2 columns
+    const twoColGrid = h.walkSubtree(h.root).find((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return st?.display === taffy().Display.Grid && st.gridTemplateColumns?.length === 2;
+    });
+    expect(twoColGrid).toBeDefined();
+
+    // Posters expose cover mediaKey
+    const coverBindings = Array.from(h.activeMediaBindings.values()).filter(
+      (b) => b.role === 'cover' && b.opts?.mediaKey !== undefined,
+    );
+    expect(coverBindings.map((b) => b.opts?.mediaKey)).toEqual(['ep90001', 'ss90002']);
+
+    // Today pill is active
+    const todayNode = h.findA11yNodes(
+      (spec) => spec.role === A11yRole.Tab && spec.label === '今天 12-31',
+    );
+    expect(todayNode.length).toBe(1);
+    expect(h.a11yNodes.get(todayNode[0]!)?.selected).toBe(true);
+
+    // Click 国创, another day, and episode card
+    h.clickA11y('国创');
+    h.clickA11y('周五 01-01');
+    h.clickA11y('新番排期作品 #1');
+
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectPgcTarget',
+      tab: 'timeline',
+      timelineType: 4,
+    });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'selectPgcTarget',
+      tab: 'timeline',
+      timelineType: 1,
+      date: '01-01',
+    });
+    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'openEpisode', index: 0 });
+
+    // Loading state renders 7 rounded skeleton day pills (width 84, height 50)
+    store.sync(
+      makeProjection({
+        mode: 'timeline',
+        timeline: makeTimelineProjection({ dayTabs: [], items: [], loading: true }),
+      }),
+    );
+    flushAll();
+    const skeletonDayPills = h.walkSubtree(h.root).filter((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return dimLength(st?.size?.width) === 84 && dimLength(st?.size?.height) === 50;
+    });
+    expect(skeletonDayPills.length).toBe(PGC_TIMELINE_DAY_SKELETON_COUNT);
+
+    // Empty schedule renders calendar empty card
+    store.sync(
+      makeProjection({
+        mode: 'timeline',
+        timeline: makeTimelineProjection({ items: [], loading: false }),
+      }),
+    );
+    flushAll();
+    expect(h.activeMediaBindings.size).toBe(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Theme (Light/Dark), Phone/Tablet/Desktop Resize, & mountFavoritesPage Zero-Leak Test
+// ---------------------------------------------------------------------------
+
+describe('mountFavoritesPage — themes, responsive breakpoints, mode switching & zero leaks', () => {
+  test('switches light/dark themes, phone/tablet/desktop viewports, and all 5 modes with zero disposal leaks', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+
+    const darkSig = signal(false);
+    const reducedSig = signal(false);
+    const addressSig = signal<FavoritesPageAddress>({
+      route: 'favorites',
+      w: 390,
+      h: 844,
+      viewportHeight: 844,
+      dpr: 2,
+      top: 24,
+      bottom: 84,
+      mini: 0,
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: false,
+      generation: '1',
+      snapshot: {
+        favoritesData: makeProjection({
+          mode: 'local',
+          local: makeLocalProjection({ hasFolderParam: false }),
+        }),
+        frame: makeFrame(390, 844),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '10001',
+      },
+    });
+
+    let mountedSync: ((addr: FavoritesPageAddress) => void) | null = null;
+    activeApp = mountInHarness(h, (scope) => {
+      const mounted = mountFavoritesPage(scope, {
+        address: addressSig,
+        dark: darkSig,
+        reduced: reducedSig,
+        interactions: h.interactions,
+      });
+      mountedSync = mounted.sync;
+      return mounted.node;
+    });
+    flushAll();
+    expect(mountedSync).not.toBeNull();
+
+    const updateAddr = (
+      width: number,
+      height: number,
+      projection: FavoritesProjection,
+      dark: boolean,
+    ) => {
+      darkSig(dark);
+      const next: FavoritesPageAddress = {
+        ...addressSig(),
+        w: width,
+        h: height,
+        viewportHeight: height,
+        systemDark: dark,
+        snapshot: {
+          ...addressSig().snapshot!,
+          favoritesData: projection,
+          frame: makeFrame(width, height),
+        },
+      };
+      addressSig(next);
+      mountedSync!(next);
+      flushAll();
+    };
+
+    const hasSurfacePaint = (hex: string): boolean => {
+      const expected = color4f(hex);
+      return h.walkSubtree(h.root).some((n) => {
+        const vis = h.mock.getNodeVisual(n);
+        return vis?.underlay?.some(
+          (op) =>
+            op.op === 'shape' &&
+            'color' in op.paint &&
+            Array.isArray(op.paint.color) &&
+            Math.abs(op.paint.color[0] - expected[0]) < 1e-4 &&
+            Math.abs(op.paint.color[1] - expected[1]) < 1e-4 &&
+            Math.abs(op.paint.color[2] - expected[2]) < 1e-4,
+        );
+      });
+    };
+
+    // Light -> Dark theme verification on Tablet (1024x768) in local wide mode
+    updateAddr(1024, 768, makeProjection({ mode: 'local' }), true);
+    expect(hasSurfacePaint(DARK_PALETTE.surface)).toBe(true);
+
+    // Switch to Desktop (1440x900) Light theme in cloud mode
+    updateAddr(1440, 900, makeProjection({ mode: 'cloud' }), false);
+    expect(hasSurfacePaint(LIGHT_PALETTE.surface)).toBe(true);
+
+    // Cycle through remaining modes (picker -> pgc -> timeline -> gate) + reducedMotion
+    reducedSig(true);
+    updateAddr(1024, 768, makeProjection({ mode: 'picker' }), true);
+    updateAddr(1280, 800, makeProjection({ mode: 'pgc' }), false);
+    updateAddr(390, 844, makeProjection({ mode: 'timeline' }), true);
+    updateAddr(
+      390,
+      844,
+      makeProjection({
+        mode: 'cloud',
+        cloud: null,
+        gate: {
+          icon: 'cloud',
+          title: '未登录',
+          hint: '请先登录',
+          buttonLabel: '去登录',
+        },
+      }),
+      false,
+    );
+
+    // Unmount Scope -> strictly ZERO resource leaks across every subsystem!
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});

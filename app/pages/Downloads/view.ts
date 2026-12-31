@@ -2127,20 +2127,16 @@ function toDownloadsProjection(address: DownloadsPageAddress): DownloadsProjecti
   if (data !== undefined && data !== null) {
     return data;
   }
-  const legacy = address.snapshot?.library?.downloads;
-  const totalCount = legacy?.count ?? 0;
-  const doneCount = legacy?.done ?? 0;
-  const usageRatio = legacy?.usage ?? 0;
   return {
     ...DEFAULT_DOWNLOADS_PROJECTION,
-    known: legacy?.known ?? false,
+    known: false,
     loading: address.loading,
     tab: normalizeDownloadTab(address.params?.tab),
-    usageRatio,
-    warning: usageRatio >= 0.9,
-    totalCount,
-    doneCount,
-    activeCount: Math.max(0, totalCount - doneCount),
+    usageRatio: 0,
+    warning: false,
+    totalCount: 0,
+    doneCount: 0,
+    activeCount: 0,
     queueVisible: address.queueVisible?.() ?? false,
     coarse: address.coarse === true,
   };

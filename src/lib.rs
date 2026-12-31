@@ -24,7 +24,7 @@ mod controls;
 pub mod desktop;
 mod gallery;
 mod glass;
-mod library_ui;
+mod m4_projection;
 #[cfg(target_os = "android")]
 #[path = "android_playback.rs"]
 mod playback;

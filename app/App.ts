@@ -706,6 +706,28 @@ export const bridge = {
             },
           };
         }
+      } else if (address.route === 'favorites' && snapshot.favoritesData) {
+        const queueVisible = selectors.queueVisible();
+        if (snapshot.favoritesData.queueVisible !== queueVisible) {
+          snapshot = {
+            ...snapshot,
+            favoritesData: {
+              ...snapshot.favoritesData,
+              queueVisible,
+            },
+          };
+        }
+      } else if (address.route === 'later' && snapshot.watchLaterData) {
+        const queueVisible = selectors.queueVisible();
+        if (snapshot.watchLaterData.queueVisible !== queueVisible) {
+          snapshot = {
+            ...snapshot,
+            watchLaterData: {
+              ...snapshot.watchLaterData,
+              queueVisible,
+            },
+          };
+        }
       } else if (address.route === 'search' && snapshot.searchData) {
         const prev = snapshot.searchData;
         const suggestVisible = selectors.suggestVisible(Number(address.generation));

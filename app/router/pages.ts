@@ -11,9 +11,9 @@ import { Comments, model as CommentsModel } from '../pages/Comments';
 import { Image, model as ImageModel } from '../pages/Image';
 import { Downloads, mountDownloadsPage } from '../pages/Downloads';
 import { Messages, model as MessagesModel, mountMessagesPage } from '../pages/Messages';
-import { History } from '../pages/History';
-import { WatchLater } from '../pages/WatchLater';
-import { Favorites, model as FavoritesModel } from '../pages/Favorites';
+import { History, mountHistoryPage } from '../pages/History';
+import { WatchLater, mountWatchLaterPage } from '../pages/WatchLater';
+import { Favorites, model as FavoritesModel, mountFavoritesPage } from '../pages/Favorites';
 import { title } from './titles';
 import type { ShellState } from '../layouts/Shell';
 import { canonical, discussion, type Dest } from './routes';
@@ -131,6 +131,9 @@ export type NativePageRoute =
   | 'home'
   | 'ranking'
   | 'search'
+  | 'favorites'
+  | 'history'
+  | 'later'
   | 'me'
   | 'settings'
   | 'login'
@@ -144,6 +147,9 @@ export function isNativePage(route: string): boolean {
     case 'home':
     case 'ranking':
     case 'search':
+    case 'favorites':
+    case 'history':
+    case 'later':
     case 'me':
     case 'settings':
     case 'login':
@@ -168,6 +174,9 @@ export function resolveNativeRoute(
     case 'home':
     case 'ranking':
     case 'search':
+    case 'favorites':
+    case 'history':
+    case 'later':
     case 'me':
     case 'settings':
     case 'login':
@@ -192,6 +201,12 @@ export function mountNativePage(
       return mountRankingPage(scope, ctx);
     case 'search':
       return mountSearchPage(scope, ctx);
+    case 'favorites':
+      return mountFavoritesPage(scope, ctx);
+    case 'history':
+      return mountHistoryPage(scope, ctx);
+    case 'later':
+      return mountWatchLaterPage(scope, ctx);
     case 'me':
       return mountMePage(scope, ctx);
     case 'settings':

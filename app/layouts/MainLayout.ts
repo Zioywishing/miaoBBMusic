@@ -49,9 +49,7 @@ export function MainLayout(
           ? 'notice.' + row.field
           : row.kind === 'groupList'
             ? 'groups.' + row.widget.part
-            : row.kind === 'shelf'
-              ? row.widget.kind
-              : row.kind;
+            : row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };

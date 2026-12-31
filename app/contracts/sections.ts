@@ -46,15 +46,6 @@ export type LoginInput = {
   pending: boolean;
   loading: boolean;
 };
-export type ShelfKey = 'history.top' | 'favorites.pick' | 'favorites.top';
-export type Tab = {
-  id: string;
-  label: string;
-  resetPicker: boolean;
-  active: boolean;
-  target: 'history' | 'favorites' | 'later';
-  tab?: string | undefined;
-};
 export type FolderFilter = {
   query: string;
   sort: string;
@@ -62,73 +53,6 @@ export type FolderFilter = {
   columns: string[];
   descending: boolean;
   choices: { id: string; label: string; active: boolean }[];
-};
-export type QueueTools = { play: string; enqueue: string } | null;
-export type List =
-  | { kind: 'libraryTabs'; key: ShelfKey; entries: Tab[]; font: number }
-  | {
-      kind: 'folderPicker';
-      cloud: boolean;
-      title: string;
-      mode: 'pick' | 'move' | 'copy' | 'transfer';
-      submit: string;
-      empty: string;
-    }
-  | {
-      kind: 'cloudFolders';
-      queueTools: QueueTools;
-      external: boolean;
-      showSearch: boolean;
-      orders: { id: string; label: string; active: boolean }[];
-    }
-  | import('./subscriptions').SubscriptionSection
-  | { kind: 'localFolders'; filter: FolderFilter; queueTools: QueueTools }
-  | { kind: 'libraryGate'; icon?: string; title?: string; gap: number; hint: string; label: string }
-  | { kind: 'laterFilters'; all: string; unfinished: string; pending: boolean }
-  | {
-      kind: 'watchLater';
-      queueTools: QueueTools;
-      menu: { action: 'all' | 'viewed'; label: string; prompt: string }[];
-      loading: boolean;
-      showQueue: boolean;
-      empty: string;
-      hint: string;
-      reset: string | null;
-    }
-  | {
-      kind: 'historyTools';
-      cloud: boolean;
-      search: boolean;
-      showSearch: boolean;
-      count: string;
-      prompt: string;
-      placeholder: string;
-      erase: string;
-      confirm: string;
-      filters: { id: string; label: string; active: boolean }[];
-      menu: { id: 'retry' | 'erase' | 'pause'; label: string; active?: boolean; prompt?: string }[];
-      paused: boolean;
-      pausedLabel: string;
-      resume: string;
-      banner: string;
-      reset: string;
-    }
-  | {
-      kind: 'historyRows';
-      cloud: boolean;
-      search: boolean;
-      groups: [string, string, string, string];
-      empty: string;
-      reset: string | null;
-      footer: string;
-    };
-export type ShelfRow = {
-  kind: 'shelf';
-  widget: List;
-  maxWidth?: number;
-  motion?: ShelfKey | undefined;
-  gate: boolean;
-  draft: boolean;
 };
 export type DiscussionPart =
   | { kind: 'discussionBar'; box: Box; title: string; menu: boolean }
@@ -281,25 +205,6 @@ export interface Snapshot {
     mid: boolean;
     tag: boolean;
   };
-  library?: {
-    folder?: { mode: string; order: string; count: number; query: boolean };
-    seasons?: import('./subscriptions').SeasonFacts;
-    activity?: {
-      watched: number;
-      pending: boolean;
-      query: boolean;
-      business: string;
-      known: boolean;
-      shadowError: boolean;
-      paused: boolean | null;
-    };
-    downloads?: { count: number; done: number; known: boolean; usage: number };
-    folderId: string;
-    organize: boolean;
-    records: number;
-    missing: boolean;
-    login: boolean;
-  };
   empty: boolean;
   hasGrid: boolean;
   next: boolean;
@@ -309,7 +214,6 @@ export interface Snapshot {
 }
 export type Row =
   | { kind: 'gap'; height: number }
-  | ShelfRow
   | PlayerPart
   | DiscussionPart
   | { kind: 'groupList'; widget: GroupWidget; width: number }

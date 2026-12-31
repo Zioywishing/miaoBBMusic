@@ -123,7 +123,6 @@ pub(crate) enum Row {
     Gap {
         height: f32,
     },
-    Shelf(crate::library_ui::Shelf),
     Activity,
     ProfileHeader {
         moderation: Option<Moderation>,
