@@ -170,6 +170,7 @@ pub(super) struct Pointer {
     target: Option<Target>,
     ts_target: Option<NodeId>,
     ts_drag_target: Option<NodeId>,
+    ts_long_press_target: Option<NodeId>,
     ts_visual_path: Vec<NodeId>,
     ts_pressed: bool,
     ts_vertical: Option<u32>,
@@ -220,7 +221,10 @@ impl Pointer {
 
     pub(super) fn pull_indicator(&self) -> Option<(f32, bool)> {
         let offset = match self.pull {
-            Pull::Active { .. } if self.lane == Some("page") => {
+            Pull::Active { .. }
+                if self.lane == Some("page")
+                    || (self.ts_scroll_id.is_some() && self.ts_scroll_id == self.ts_vertical) =>
+            {
                 let dy = self.last.1 - self.start.1;
                 ((dy - PULL_SLOP) * 0.45).clamp(0., 84.)
             }
@@ -372,6 +376,70 @@ impl App {
                     crate::m2_projection::resolve_download_action(op, &self.screen.page)
                 }
                 UiIntent::ExtensionAction(ref op) => self.extensions.resolve_intent(op),
+                UiIntent::FeedAction(ref op) => {
+                    if let crate::bindings::ui_intents::FeedActionOp::OpenWeeklyMenu {
+                        anchor: Some([ax, ay, aw, ah]),
+                    } = op
+                    {
+                        self.mouse = (ax + aw * 0.5, ay + ah);
+                    }
+                    let program = self.scene.script.program();
+                    crate::m3_projection::resolve_feed_action(
+                        op,
+                        &program,
+                        &self.screen.route,
+                        &self.screen.page,
+                        &self.settings,
+                    )
+                }
+                UiIntent::SearchAction(ref op) => {
+                    use crate::m3_projection::SearchResolution;
+                    let program = self.scene.script.program();
+                    let route = self.search_projection(self.screen.route.clone());
+                    match crate::m3_projection::resolve_search_action(
+                        op,
+                        &program,
+                        &route,
+                        &self.screen.page,
+                        &self.editor.text,
+                        None,
+                    ) {
+                        SearchResolution::Action(a) => a,
+                        SearchResolution::Focus => {
+                            self.focus_search();
+                            continue;
+                        }
+                        SearchResolution::Blur => {
+                            self.blur();
+                            continue;
+                        }
+                        SearchResolution::EditDraft(text) => {
+                            if self.editor.text != text {
+                                self.editor.text = text;
+                                self.editor.cursor = self.editor.text.len();
+                                self.editor.all = false;
+                                self.editor.anchor = None;
+                                self.editor.preedit.clear();
+                                self.edited();
+                            }
+                            continue;
+                        }
+                        SearchResolution::ClearInput => {
+                            self.editor.text.clear();
+                            self.editor.cursor = 0;
+                            self.editor.all = false;
+                            self.editor.anchor = None;
+                            self.editor.preedit.clear();
+                            self.focus_search();
+                            self.edited();
+                            continue;
+                        }
+                        SearchResolution::Submit => {
+                            self.submit(engine);
+                            continue;
+                        }
+                    }
+                }
             };
             if action != Action::None {
                 self.dispatch(engine, action);
@@ -624,7 +692,7 @@ impl App {
         if self.screen.route.name == "search" && self.modal.is_none() {
             self.suggest_at = None;
             self.program_event(json!({"type":"edit","page":self.generation,"text":self.editor.text,
-                "composing":self.editor.composing,"direct":crate::search_ui::is_jump(&self.editor.text)}));
+                "composing":self.editor.composing,"direct":crate::m3_projection::is_jump(&self.editor.text)}));
         }
         self.invalidate()
     }
@@ -643,7 +711,7 @@ impl App {
                 filled
             }
             None if self.screen.route.name == "search" => {
-                match crate::search_ui::submit(
+                match crate::m3_projection::submit(
                     &self.scene.script.program(),
                     &self.search_projection(self.screen.route.clone()),
                     &self.editor.text,
@@ -660,6 +728,27 @@ impl App {
         self.dismiss();
         self.dispatch(engine, action)
     }
+    pub(super) fn focusable_nodes(&self, engine: &UiEngine) -> Vec<NodeId> {
+        if !self.scene.order.is_empty() {
+            return self.scene.order.clone();
+        }
+        let reg = self.scene.script.interaction_registry().borrow();
+        let mut nodes = Vec::new();
+        let mut stack = vec![self.scene.root];
+        while let Some(node) = stack.pop() {
+            if reg
+                .node_capabilities(node)
+                .contains(NodeInteractionCapabilities::CLICK)
+            {
+                nodes.push(node);
+            }
+            if let Ok(children) = engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        nodes
+    }
+
     pub(super) fn reveal_focus(&mut self, engine: &mut UiEngine, lane: &str) {
         let Some(id) = self.focus.and_then(|i| self.scene.order.get(i)).copied() else {
             return;
@@ -810,18 +899,18 @@ impl App {
         }
         match key {
             Key::Tab | Key::ShiftTab => {
-                let n = self.scene.order.len();
+                let nodes = self.focusable_nodes(engine);
+                let n = nodes.len();
                 if n > 0 {
                     let delta = if key == Key::Tab { 1 } else { n - 1 };
                     self.focus = Some(
                         self.focus
                             .map_or(if key == Key::Tab { 0 } else { n - 1 }, |i| (i + delta) % n),
                     );
-                    if let Some(t) = self
-                        .focus
-                        .and_then(|i| self.scene.target(engine, self.scene.order[i]))
+                    if let Some(id) = self.focus.and_then(|i| nodes.get(i)).copied()
+                        && let Some(rect) = self.scene.bounds(engine, id)
                     {
-                        let y = t.rect.center_y();
+                        let y = rect.center_y();
                         if y < 62. || y > self.h - 60. {
                             self.wheel(engine, y - self.h / 2.)
                         }
@@ -830,18 +919,46 @@ impl App {
                 }
             }
             Key::Enter | Key::Space if self.focus.is_some() => {
-                if let Some(a) = self
-                    .focus
-                    .and_then(|i| self.scene.order.get(i))
-                    .and_then(|id| self.scene.actions.get(id))
-                    .cloned()
-                {
-                    // Scrubbing needs a pointer coordinate. With the timeline
-                    // focused, arrows seek and the activation key toggles playback.
-                    if matches!(a, Action::Run("player.scrub", _)) {
-                        self.dispatch(engine, run("player.toggle"))
-                    } else {
-                        self.dispatch(engine, a)
+                if !self.scene.order.is_empty() {
+                    if let Some(a) = self
+                        .focus
+                        .and_then(|i| self.scene.order.get(i))
+                        .and_then(|id| self.scene.actions.get(id))
+                        .cloned()
+                    {
+                        // Scrubbing needs a pointer coordinate. With the timeline
+                        // focused, arrows seek and the activation key toggles playback.
+                        if matches!(a, Action::Run("player.scrub", _)) {
+                            self.dispatch(engine, run("player.toggle"))
+                        } else {
+                            self.dispatch(engine, a)
+                        }
+                    }
+                } else {
+                    let nodes = self.focusable_nodes(engine);
+                    if let Some(id) = self.focus.and_then(|i| nodes.get(i)).copied()
+                        && let Some(rect) = self.scene.bounds(engine, id)
+                    {
+                        let center = [rect.center_x(), rect.center_y()];
+                        let detail = PointerDetail {
+                            pointer_id: 0,
+                            kind: PointerKind::Mouse,
+                            phase: PointerPhase::Up,
+                            viewport_pos: center,
+                            down_pos: Some(center),
+                            local_pos: self.ts_local_point(engine, id, center[0], center[1]),
+                            timestamp_ns: 0,
+                            shift: false,
+                            secondary: false,
+                        };
+                        self.dispatch_ts_interaction(
+                            engine,
+                            &InteractionIntent::Click {
+                                target: Some(id),
+                                visual_path: &[id],
+                                pointer: Some(detail),
+                            },
+                        );
                     }
                 }
             }
@@ -1213,15 +1330,40 @@ impl App {
                     };
                 }
                 if ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::SECONDARY != 0 {
-                    if self.modal.is_none()
-                        && self.active_contact.is_none()
-                        && let Some(target) = self.scene.hit(engine, x, y)
-                        && let Some(action) =
-                            self.scene.context_actions.get(&target.binding_id).cloned()
-                    {
+                    if self.modal.is_none() && self.active_contact.is_none() {
                         self.mouse = (x, y);
-                        self.dispatch(engine, action);
-                        return EventResult::HANDLED_REDRAW;
+                        let hits = self.ts_hit_nodes(engine, x, y);
+                        if let Some((ts_node, _caps, ts_path)) =
+                            self.resolve_ts_target(&hits, NodeInteractionCapabilities::CLICK)
+                        {
+                            let detail = PointerDetail {
+                                pointer_id: ev.pointer,
+                                kind: ev.kind,
+                                phase: PointerPhase::Down,
+                                viewport_pos: [x, y],
+                                down_pos: Some([x, y]),
+                                local_pos: self.ts_local_point(engine, ts_node, x, y),
+                                timestamp_ns: ev.timestamp_ns,
+                                shift: false,
+                                secondary: true,
+                            };
+                            self.dispatch_ts_interaction(
+                                engine,
+                                &InteractionIntent::Click {
+                                    visual_path: &ts_path,
+                                    target: Some(ts_node),
+                                    pointer: Some(detail),
+                                },
+                            );
+                            return EventResult::HANDLED_REDRAW;
+                        }
+                        if let Some(target) = self.scene.hit(engine, x, y)
+                            && let Some(action) =
+                                self.scene.context_actions.get(&target.binding_id).cloned()
+                        {
+                            self.dispatch(engine, action);
+                            return EventResult::HANDLED_REDRAW;
+                        }
                     }
                     return EventResult::IGNORED;
                 }
@@ -1338,6 +1480,12 @@ impl App {
         let ts_drag_target = self
             .resolve_ts_target(&hits, NodeInteractionCapabilities::DRAG)
             .map(|(node, _, _)| node);
+        let ts_long_press_target = if self.modal.is_none() {
+            self.resolve_ts_target(&hits, NodeInteractionCapabilities::LONG_PRESS)
+                .map(|(node, _, _)| node)
+        } else {
+            None
+        };
         let target = if ts_target.is_some() || ts_drag_target.is_some() {
             None
         } else {
@@ -1385,8 +1533,8 @@ impl App {
         } else {
             EdgeZone::default()
         };
-        let pull = match (vertical, self.screen.route.name) {
-            (Some("page"), "home" | "following")
+        let pull = match (vertical, ts_vertical, self.screen.route.name) {
+            (Some("page"), _, "home" | "following")
                 if !edge.top
                     && !self.fetching
                     && self
@@ -1394,6 +1542,19 @@ impl App {
                         .lanes
                         .get("page")
                         .is_some_and(|l| l.state.is_idle() && l.state.offset()[1] <= 0.) =>
+            {
+                Pull::Active { armed: false }
+            }
+            (None, Some(sid), "home")
+                if !edge.top
+                    && !self.fetching
+                    && self
+                        .scene
+                        .script
+                        .scroll_store()
+                        .borrow()
+                        .get(sid)
+                        .is_some_and(|b| b.state.is_idle() && b.state.offset()[1] <= 0.) =>
             {
                 Pull::Active { armed: false }
             }
@@ -1473,18 +1634,25 @@ impl App {
             );
             ts_pressed = true;
         }
+        let ts_long_press_target = ts_long_press_target.filter(|_| !edge.any());
         let pointer = Pointer {
             scope: InputScope::current(self),
             scrub: is_scrub,
             start: (x, y),
             last: (x, y),
             at: now,
-            gesture: gesture::Gesture::down(x, y, now, (video || context.is_some()) && !edge.any()),
+            gesture: gesture::Gesture::down(
+                x,
+                y,
+                now,
+                (video || context.is_some() || ts_long_press_target.is_some()) && !edge.any(),
+            ),
             context,
             down_ns,
             target: target.clone(),
             ts_target,
             ts_drag_target,
+            ts_long_press_target,
             ts_visual_path,
             ts_pressed,
             ts_vertical,
@@ -1854,10 +2022,22 @@ impl App {
                 .saturating_duration_since(p.at)
                 .as_secs_f32()
                 .clamp(0.005, 0.1);
+            let scroll_y = if p.ts_vertical == Some(sid) {
+                let at_top = self
+                    .scene
+                    .script
+                    .scroll_store()
+                    .borrow()
+                    .offset(sid)
+                    .is_ok_and(|o| o[1] <= 0.);
+                p.page_drag_y(y, at_top)
+            } else {
+                p.last.1 - y
+            };
             if let Err(e) = self.scene.script.scroll_store().borrow_mut().drag_by(
                 sid,
                 engine,
-                [p.last.0 - x, p.last.1 - y],
+                [p.last.0 - x, scroll_y],
                 dt,
             ) {
                 self.scene.error = Some(e.into());
@@ -1940,6 +2120,13 @@ impl App {
         }
         if let Some(sid) = p.ts_scroll_id {
             let mut store = self.scene.script.scroll_store().borrow_mut();
+            if p.ts_vertical == Some(sid) {
+                let at_top = store.offset(sid).is_ok_and(|o| o[1] <= 0.);
+                refresh |= p.pull.armed()
+                    && matches!(p.pull, Pull::Active { .. })
+                    && at_top
+                    && y - p.start.1 > PULL_CANCEL;
+            }
             if let Err(e) = store.end_drag(sid) {
                 self.scene.error = Some(e.into());
             } else if store.get(sid).is_some_and(|b| b.state.is_animating()) {
@@ -2153,7 +2340,7 @@ impl App {
     }
     pub(super) fn pointer_hold_deadline(&self) -> Option<Instant> {
         let p = self.pointer.as_ref()?;
-        if p.context.is_some() {
+        if p.context.is_some() || p.ts_long_press_target.is_some() {
             return p.gesture.hold_deadline();
         }
         if p.video
@@ -2173,7 +2360,11 @@ impl App {
     // Input can arrive in a batch before a scheduled wakeup. Advance the same
     // arena with contact-relative time, independent of the render clock's epoch.
     fn poll_context_sample(&mut self, engine: &mut UiEngine, ev: &PointerEvent) {
-        let Some(p) = self.pointer.as_mut().filter(|p| p.context.is_some()) else {
+        let Some(p) = self
+            .pointer
+            .as_mut()
+            .filter(|p| p.context.is_some() || p.ts_long_press_target.is_some())
+        else {
             return;
         };
         if ev.phase == PointerPhase::Up && p.gesture.hold_deadline().is_some() {
@@ -2200,6 +2391,40 @@ impl App {
             return;
         }
         let Some(p) = &mut self.pointer else { return };
+        if let Some(lp_node) = p.ts_long_press_target.take() {
+            let (x, y) = p.start;
+            let pointer_id = p.pointer_id;
+            let pointer_kind = p.pointer_kind;
+            let down_ns = p.down_ns;
+            let still_here = self.modal.is_none()
+                && engine.contains_node(lp_node)
+                && self.ts_hit_nodes(engine, x, y).contains(&lp_node);
+            // Fire LongPress BEFORE pointer_cancel releases the press state;
+            // otherwise VideoCard's onPressChange('cancel') marks the gesture
+            // cancelled and silently drops the immediately following LongPress.
+            if still_here {
+                let detail = PointerDetail {
+                    pointer_id,
+                    kind: pointer_kind,
+                    phase: PointerPhase::Move,
+                    viewport_pos: [x, y],
+                    down_pos: Some([x, y]),
+                    local_pos: self.ts_local_point(engine, lp_node, x, y),
+                    timestamp_ns: down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::LongPress {
+                        target: lp_node,
+                        pointer: detail,
+                    },
+                );
+            }
+            self.pointer_cancel(engine);
+            return;
+        }
         let Some(action) = p.context.take() else {
             return;
         };
@@ -2217,7 +2442,7 @@ impl App {
 
     pub(super) fn poll_input(&mut self, engine: &mut UiEngine, now: Instant) {
         if let Some(p) = &mut self.pointer
-            && p.context.is_some()
+            && (p.context.is_some() || p.ts_long_press_target.is_some())
             && p.gesture.tick(now)
         {
             self.open_context(engine);

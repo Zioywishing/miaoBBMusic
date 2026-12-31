@@ -440,8 +440,7 @@ impl Scene {
         fonts.set_default_font_manager(sk::FontMgr::new(), None);
         let search_body_shift = engine.create_slot(sk::Matrix::new_identity());
         let search_body_alpha = engine.create_slot(1.);
-        let mut script = Script::new_at(clock_origin)?;
-        script.bind_content_motion(search_body_shift, search_body_alpha);
+        let script = Script::new_at(clock_origin)?;
         let preferences = script
             .program()
             .session(&serde_json::json!({"op":"display"}))?;
@@ -1573,7 +1572,10 @@ impl Scene {
                 return Some(found);
             }
         }
-        None
+        self.script
+            .media_images()
+            .borrow()
+            .visible_media(engine, self.viewport, key, viewport)
     }
 
     fn media_at(&mut self, engine: &mut UiEngine, index: usize) -> Option<MediaHit> {

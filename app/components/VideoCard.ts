@@ -59,6 +59,12 @@ export interface VideoCardProps {
   readonly coverAsset: Accessor<string>;
   readonly title: Accessor<string>;
   readonly author: Accessor<string>;
+  /** Optional opaque media ID (`BV...`, `ep...`, `ss...`) exposing the cover node as a shared transition anchor. */
+  readonly mediaKey?: Accessor<string | undefined> | undefined;
+  /** Optional 1-based rank badge shown inline before the title on Ranking charts. */
+  readonly rank?: Accessor<number | null | undefined> | undefined;
+  /** Optional 2-line editorial note rendered below the author row on Ranking charts. */
+  readonly editorialNote?: Accessor<string | null | undefined> | undefined;
   readonly playCount?: Accessor<number | string | null | undefined> | undefined;
   readonly duration?: Accessor<number | string | null | undefined> | undefined;
   readonly publishDate?: Accessor<number | string | null | undefined> | undefined;
@@ -69,13 +75,20 @@ export interface VideoCardProps {
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
   readonly onClick: () => void;
+  readonly onAuthorClick?: (() => void) | undefined;
   readonly onContextMenu?: ((anchor: VideoCardAnchorRect) => void) | undefined;
   readonly style?: MaybeProp<TaffyStyle | undefined> | undefined;
+}
+
+export interface VideoCardHeightOptions {
+  readonly hasEditorialNote?: boolean | undefined;
+  readonly mobile?: boolean | undefined;
 }
 
 const COVER_ASPECT_RATIO = 9 / 16;
 /** Fixed caption block height: 8dp top gap + 2-line 14dp title (~42dp) + 4dp gap + 12dp meta row (18dp). */
 const VIDEO_CARD_CAPTION_HEIGHT = 72;
+const VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT = 38;
 
 const BADGE_SHADE = color4f('#0e0f12b8');
 const BADGE_TEXT_COLOR = color4f('#ffffff');
@@ -156,9 +169,13 @@ export function formatPublishDate(
   return `${yy}-${mm}-${dd}`;
 }
 
-export function computeVideoCardHeight(cardWidth: number): number {
+export function computeVideoCardHeight(
+  cardWidth: number,
+  options?: VideoCardHeightOptions,
+): number {
   const safeWidth = Number.isFinite(cardWidth) ? Math.max(0, cardWidth) : 0;
-  return safeWidth * COVER_ASPECT_RATIO + VIDEO_CARD_CAPTION_HEIGHT;
+  const extra = options?.hasEditorialNote === true ? VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT : 0;
+  return safeWidth * COVER_ASPECT_RATIO + VIDEO_CARD_CAPTION_HEIGHT + extra;
 }
 
 function resolveAnchorRect(
@@ -338,7 +355,25 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     return Number.isFinite(w) ? Math.max(1, w) : 1;
   });
   const coverHeight = computed(() => cardWidth() * COVER_ASPECT_RATIO);
-  const totalHeight = computed(() => computeVideoCardHeight(cardWidth()));
+  const rankNumber = computed<number | null>(() => {
+    const raw = props.rank?.();
+    return raw !== null && raw !== undefined && Number.isFinite(raw) && raw > 0
+      ? Math.floor(raw)
+      : null;
+  });
+  const editorialNoteText = computed(() => {
+    const raw = props.editorialNote?.();
+    return raw !== null && raw !== undefined ? raw.trim() : '';
+  });
+  const mediaKeyText = computed(() => {
+    const raw = props.mediaKey?.();
+    return raw !== null && raw !== undefined ? raw.trim() : '';
+  });
+  const totalHeight = computed(() =>
+    computeVideoCardHeight(cardWidth(), {
+      hasEditorialNote: editorialNoteText().length > 0,
+    }),
+  );
   const isCoarse = computed(() => props.coarse?.() ?? false);
 
   const playCountText = computed(() => {
@@ -522,6 +557,8 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         radius: fixed(RADIUS.cover),
         fit: fixed('cover'),
         backdrop: () => color4f(props.palette().soft),
+        mediaKey: mediaKeyText,
+        mediaTitle: props.title,
       }),
       Show({
         when: progressRatio,
@@ -694,19 +731,57 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         padding: { top: 8 },
         shrink: 0,
       },
-      Text(scope, {
-        text: props.title,
-        fontSize: fixed(TYPOGRAPHY.label),
-        fontWeight: fixed(500),
-        lineHeight: fixed(TYPOGRAPHY.label * TYPOGRAPHY.lineHeightRatio),
-        color: () => color4f(props.palette().ink),
-        maxWidth: cardWidth,
-        maxLines: fixed(2),
-        style: () => ({
-          flexShrink: 0,
-          size: { width: t.Dimension.length(cardWidth()) },
-        }),
-      }),
+      props.rank !== undefined
+        ? Row(
+            scope,
+            {
+              width: cardWidth,
+              align: 'start',
+              gap: 6,
+              shrink: 0,
+            },
+            Show({
+              when: rankNumber,
+              children: (rankScope, rankVal) =>
+                Text(rankScope, {
+                  text: () => pad2(rankVal()),
+                  fontSize: fixed(15),
+                  fontWeight: () => (rankVal() <= 3 ? 650 : 500),
+                  lineHeight: fixed(15 * TYPOGRAPHY.lineHeightRatio),
+                  color: () =>
+                    color4f(rankVal() <= 3 ? props.palette().ink : props.palette().muted),
+                  maxLines: fixed(1),
+                  style: fixed({ flexShrink: 0 }),
+                }),
+            }),
+            Text(scope, {
+              text: props.title,
+              fontSize: fixed(TYPOGRAPHY.label),
+              fontWeight: fixed(500),
+              lineHeight: fixed(TYPOGRAPHY.label * TYPOGRAPHY.lineHeightRatio),
+              color: () => color4f(props.palette().ink),
+              maxWidth: () => (rankNumber() !== null ? Math.max(1, cardWidth() - 26) : cardWidth()),
+              maxLines: fixed(2),
+              style: fixed({
+                flexGrow: 1,
+                flexShrink: 1,
+                minSize: { width: t.Dimension.length(0) },
+              }),
+            }),
+          )
+        : Text(scope, {
+            text: props.title,
+            fontSize: fixed(TYPOGRAPHY.label),
+            fontWeight: fixed(500),
+            lineHeight: fixed(TYPOGRAPHY.label * TYPOGRAPHY.lineHeightRatio),
+            color: () => color4f(props.palette().ink),
+            maxWidth: cardWidth,
+            maxLines: fixed(2),
+            style: () => ({
+              flexShrink: 0,
+              size: { width: t.Dimension.length(cardWidth()) },
+            }),
+          }),
       Row(
         scope,
         {
@@ -715,20 +790,66 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
           gap: 6,
           shrink: 0,
         },
-        Text(scope, {
-          text: props.author,
-          fontSize: fixed(TYPOGRAPHY.micro),
-          fontWeight: fixed(400),
-          lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
-          color: () => color4f(props.palette().muted),
-          maxLines: fixed(1),
-          maxWidth: () => (publishDateText().length === 0 ? cardWidth() : undefined),
-          style: fixed({
-            flexGrow: 1,
-            flexShrink: 1,
-            minSize: { width: t.Dimension.length(0) },
-          }),
-        }),
+        (() => {
+          if (props.onAuthorClick === undefined) {
+            return Text(scope, {
+              text: props.author,
+              fontSize: fixed(TYPOGRAPHY.micro),
+              fontWeight: fixed(400),
+              lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
+              color: () => color4f(props.palette().muted),
+              maxLines: fixed(1),
+              maxWidth: () => (publishDateText().length === 0 ? cardWidth() : undefined),
+              style: fixed({
+                flexGrow: 1,
+                flexShrink: 1,
+                minSize: { width: t.Dimension.length(0) },
+              }),
+            });
+          }
+          const authorClick = props.onAuthorClick;
+          const authorInteractive = useInteractive(scope, props.interactions, {
+            onClick: () => authorClick(),
+            trackHover: true,
+            trackPress: false,
+            pressInScroll: true,
+            a11y: () => ({
+              role: A11yRole.Button,
+              label: props.author(),
+            }),
+          });
+          return LimNode(
+            {
+              style: fixed<TaffyStyle>({
+                display: t.Display.Flex,
+                flexGrow: 1,
+                flexShrink: 1,
+                minSize: { width: t.Dimension.length(0) },
+              }),
+              visual: fixed({ hit: HitMode.Auto }),
+              attach: authorInteractive.attach,
+            },
+            Text(scope, {
+              text: props.author,
+              fontSize: fixed(TYPOGRAPHY.micro),
+              fontWeight: fixed(400),
+              lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
+              color: () =>
+                color4f(
+                  !isCoarse() && authorInteractive.hovered()
+                    ? props.palette().ink
+                    : props.palette().muted,
+                ),
+              maxLines: fixed(1),
+              maxWidth: () => (publishDateText().length === 0 ? cardWidth() : undefined),
+              style: fixed({
+                flexGrow: 1,
+                flexShrink: 1,
+                minSize: { width: t.Dimension.length(0) },
+              }),
+            }),
+          );
+        })(),
         Show({
           when: () => {
             const d = publishDateText();
@@ -748,6 +869,25 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
             }),
         }),
       ),
+      Show({
+        when: () => {
+          const note = editorialNoteText();
+          return note.length > 0 ? note : null;
+        },
+        children: (noteScope, noteText) =>
+          Text(noteScope, {
+            text: noteText,
+            fontSize: fixed(12),
+            fontWeight: fixed(400),
+            lineHeight: fixed(12 * TYPOGRAPHY.lineHeightRatio),
+            color: () => color4f(props.palette().muted),
+            maxWidth: cardWidth,
+            maxLines: fixed(2),
+            style: fixed({
+              flexShrink: 0,
+            }),
+          }),
+      }),
     ),
   );
 }

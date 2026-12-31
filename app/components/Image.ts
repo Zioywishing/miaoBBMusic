@@ -42,6 +42,10 @@ export interface ImageProps {
   readonly radius?: Prop<number | undefined> | undefined;
   readonly fit?: Prop<MediaImageFit | undefined> | undefined;
   readonly backdrop?: Prop<Color4f | null | undefined> | undefined;
+  /** Optional opaque video/media ID exposing this mounted cover node as a shared transition anchor. */
+  readonly mediaKey?: Prop<string | undefined> | undefined;
+  /** Optional display title paired with `mediaKey` for hero poster fallback. */
+  readonly mediaTitle?: Prop<string | undefined> | undefined;
   readonly style?: Prop<TaffyStyle | undefined> | undefined;
 }
 
@@ -56,6 +60,8 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   const radiusVal = () => Math.max(0, readPropOr(props.radius, 0));
   const fitVal = (): MediaImageFit => readPropOr(props.fit, 'cover');
   const backdropVal = (): Color4f | null => readPropOr(props.backdrop, null);
+  const mediaKeyVal = (): string => readPropOr(props.mediaKey, '');
+  const mediaTitleVal = (): string => readPropOr(props.mediaTitle, '');
 
   const pictureSig = signal<ReactivePictureHandle | null>(null);
   let bindingId: number | null = null;
@@ -89,6 +95,8 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
       const w = widthVal();
       const h = heightVal();
       const r = radiusVal();
+      const mk = mediaKeyVal();
+      const mt = mediaTitleVal();
       const res = mediaApi.bind(
         handle,
         assetKeyVal(),
@@ -100,6 +108,8 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
           width: w,
           height: h,
           radius: r,
+          ...(mk.length > 0 ? { mediaKey: mk } : {}),
+          ...(mt.length > 0 ? { mediaTitle: mt } : {}),
         },
       );
       bindingId = res.id;
@@ -120,14 +130,26 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
 
   watch(
     scope,
-    () => [assetKeyVal(), roleVal(), fitVal(), widthVal(), heightVal(), radiusVal()] as const,
-    ([assetKey, role, fit, width, height, radius]) => {
+    () =>
+      [
+        assetKeyVal(),
+        roleVal(),
+        fitVal(),
+        widthVal(),
+        heightVal(),
+        radiusVal(),
+        mediaKeyVal(),
+        mediaTitleVal(),
+      ] as const,
+    ([assetKey, role, fit, width, height, radius, mediaKey, mediaTitle]) => {
       if (bindingId === null) return;
       hostMediaImage()?.update(bindingId, assetKey, role, {
         fit,
         width,
         height,
         radius,
+        ...(mediaKey.length > 0 ? { mediaKey } : {}),
+        ...(mediaTitle.length > 0 ? { mediaTitle } : {}),
       });
     },
     { equals: shallowArrayEqual },

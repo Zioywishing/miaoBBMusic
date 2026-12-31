@@ -209,10 +209,10 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
     assert_eq!(first.next.as_ref().unwrap().params["cursor"], "page-2");
     let second = load(&host, first.next.as_ref().unwrap()).await.unwrap();
     assert_eq!(cards(&second).len(), 6);
-    let day = crate::search_ui::click(first.next.as_ref().unwrap(), "一天内");
+    let day = crate::m3_projection::click_control_for_test(first.next.as_ref().unwrap(), "一天内");
     let narrowed = route(&day);
     assert!(narrowed.params["cursor"].is_null() && narrowed.params["page"].is_null());
-    let reset_action = crate::search_ui::click(narrowed, "重置筛选");
+    let reset_action = crate::m3_projection::click_control_for_test(narrowed, "重置筛选");
     let narrowed = load(&host, narrowed).await.unwrap();
     assert_eq!(cards(&narrowed).len(), 1);
     assert!(narrowed.next.is_none());
@@ -224,9 +224,20 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
         ("影视", "detail"),
         ("直播", "live"),
     ] {
-        let selected = crate::search_ui::click(&query, label);
+        let selected = crate::m3_projection::click_control_for_test(&query, label);
         let section = load(&host, route(&selected)).await.unwrap();
-        let actions = crate::watch::widget_targets(&section, route(&selected));
+        let program = crate::script::Script::new().unwrap().program();
+        let open_action = match crate::m3_projection::resolve_search_action(
+            &crate::bindings::ui_intents::SearchActionOp::OpenResult { index: 0 },
+            &program,
+            route(&selected),
+            &section,
+            s(&query.params["query"]),
+            None,
+        ) {
+            crate::m3_projection::SearchResolution::Action(a) => a,
+            _ => Action::None,
+        };
         let first = &section.extra["items"][0];
         assert!(first.is_object());
         let expected = match target {
@@ -236,23 +247,33 @@ async fn search_restores_history_and_resets_all_page_cursors_on_filters() {
             _ => unreachable!(),
         };
         assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a,Action::Go(r) if r.name==target && r.params==expected)),
-            "{label}"
+            matches!(&open_action, Action::Go(r) if r.name == target && r.params == expected),
+            "{label}: got {open_action:?}"
         );
-        assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a,Action::Go(r) if r.params.get("_search").is_some()))
-        );
+        assert!(!matches!(&open_action, Action::Go(r) if r.params.get("_search").is_some()));
         if target == "space" {
-            let intent = if first["following"] == true || first["isFollowing"] == true {
-                "unfollow"
-            } else {
-                "follow"
+            let following = first["following"] == true || first["isFollowing"] == true;
+            let follow_action = match crate::m3_projection::resolve_search_action(
+                &crate::bindings::ui_intents::SearchActionOp::ToggleFollowUser {
+                    index: 0,
+                    mid: num(&first["mid"]).to_string(),
+                    follow: !following,
+                },
+                &program,
+                route(&selected),
+                &section,
+                s(&query.params["query"]),
+                None,
+            ) {
+                crate::m3_projection::SearchResolution::Action(a) => a,
+                _ => Action::None,
             };
-            assert!(actions.iter().any(|a|matches!(a,Action::Run("video.interact",v) if v["targetMid"]==first["mid"] && v["action"]==intent)));
+            let intent = if following { "unfollow" } else { "follow" };
+            assert!(matches!(
+                follow_action,
+                Action::Run("video.interact", ref v)
+                    if v["targetMid"] == first["mid"] && v["action"] == intent
+            ));
         }
     }
     call(
@@ -733,16 +754,30 @@ async fn hidden_results_keep_source_totals_and_next_page() {
     .unwrap();
     assert_eq!(users.extra["total"], 3);
     assert_eq!(items(&users.extra["items"]).len(), 2);
-    let actions = crate::watch::widget_targets(
-        &users,
+    let program = crate::script::Script::new().unwrap().program();
+    let mut media_images = crate::bindings::media_image::MediaImageStore::new();
+    let projected = crate::m3_projection::search_page_projection(
+        &program,
         &Route::new("search", json!({"query":"现场","tab":"user"})),
+        &users,
+        "现场",
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        None,
+        0.,
+        false,
+        0.,
+        &mut media_images,
     );
-    let visible: Vec<_> = actions
+    let visible: Vec<_> = projected["users"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|a| match a {
-            Action::Go(r) if r.name == "space" => Some(num(&r.params["mid"])),
-            _ => None,
-        })
+        .map(|u| num(&u["mid"]))
         .collect();
     assert_eq!(visible.len(), 2);
     assert!(!visible.contains(&10001));

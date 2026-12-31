@@ -89,6 +89,9 @@ export const ICON_NAMES = [
   'comment',
   'comment-off',
   'qr-code',
+  'cloud',
+  'calendar',
+  'arrow-up-right',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -655,6 +658,20 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
         d: 'M21 16h-3a2 2 0 0 0-2 2v3 M21 21v.01 M12 7v3a2 2 0 0 1-2 2H7 M3 12h.01 M12 3h.01 M12 16v.01 M16 12h1 M21 12v.01 M12 21v-1',
       },
     ],
+  },
+  cloud: {
+    shapes: [{ kind: 'path', d: 'M7 19a5 5 0 0 1-1-9.9A7 7 0 0 1 19.5 11a4 4 0 0 1-.5 8Z' }],
+  },
+  calendar: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M5 4h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M8 2v4 M16 2v4 M3 10h18',
+      },
+    ],
+  },
+  'arrow-up-right': {
+    shapes: [{ kind: 'path', d: 'M7 7h10v10 M7 17 17 7' }],
   },
 };
 

@@ -21,6 +21,8 @@ export interface MediaImageBindOptions {
   readonly width?: number | undefined;
   readonly height?: number | undefined;
   readonly radius?: number | undefined;
+  readonly mediaKey?: string | undefined;
+  readonly mediaTitle?: string | undefined;
 }
 
 export interface MediaImageBindResult {

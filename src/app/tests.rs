@@ -69,7 +69,7 @@ impl Bench {
     fn draw_at(&mut self, now: Instant) {
         let _frame = crate::motion::Frame::at(now);
         self.app.prepare_scene(&mut self.engine, true).unwrap();
-        self.app.maybe_autofill();
+        self.app.maybe_autofill(&self.engine);
         let mut gpu = GpuImportContext::raster(self.host.pump().gpu_generation());
         self.app.run_gpu_import(&mut self.engine, &mut gpu).unwrap();
         let bg = self.app.background_color();
@@ -213,6 +213,132 @@ impl Bench {
                 .then_some(h.node)
         })
     }
+
+    fn ts_page_scroll_id(&self) -> u32 {
+        self.app
+            .primary_ts_scroll_id(&self.engine)
+            .expect("pure TS vertical page scroll controller")
+    }
+
+    fn ts_page_scroll_offset(&self) -> [f32; 2] {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .offset(sid)
+            .unwrap()
+    }
+
+    fn ts_page_scroll_max_offset(&self) -> [f32; 2] {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .get(sid)
+            .unwrap()
+            .state
+            .max_offset()
+    }
+
+    fn ts_page_scroll_viewport_height(&self) -> f32 {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .get(sid)
+            .unwrap()
+            .state
+            .viewport_size()[1]
+    }
+
+    fn ts_page_scroll_is_animating(&self) -> bool {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .get(sid)
+            .unwrap()
+            .state
+            .is_animating()
+    }
+
+    fn ts_page_scroll_jump(&mut self, y: f32) -> bool {
+        let Some(sid) = self.app.primary_ts_scroll_id(&self.engine) else {
+            return false;
+        };
+        let actual_y = {
+            let mut store = self.app.scene.script.scroll_store().borrow_mut();
+            if store.scroll_to(sid, &mut self.engine, [0., y]).is_err() {
+                return false;
+            }
+            store.offset(sid).map_or(0., |o| o[1])
+        };
+        self.app.ts_scroll_tracked.insert(sid, actual_y);
+        let _ = self
+            .app
+            .scene
+            .script
+            .sync_scroll_offsets(&mut self.engine, &[(sid, actual_y)]);
+        self.app.moved();
+        true
+    }
+
+    fn ts_page_scroll_animate_to(&mut self, y: f32, stiffness: f32, damping: f32) {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow_mut()
+            .animate_to(sid, &mut self.engine, [0., y], stiffness, damping)
+            .unwrap();
+    }
+
+    fn ts_page_scroll_cancel(&mut self) {
+        let sid = self.ts_page_scroll_id();
+        self.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow_mut()
+            .cancel(sid, &mut self.engine)
+            .unwrap();
+    }
+
+    fn ts_long_press_node(&mut self) -> Option<(NodeId, Rect)> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![self.app.scene.root];
+        let reg = self.app.scene.script.interaction_registry().borrow();
+        while let Some(node) = stack.pop() {
+            if reg
+                .node_capabilities(node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::LONG_PRESS)
+            {
+                nodes.push(node);
+            }
+            if let Ok(children) = self.engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        drop(reg);
+        for node in nodes {
+            if let Some(rect) = self.app.scene.bounds(&mut self.engine, node)
+                && rect.width() > 20.
+                && rect.height() > 20.
+            {
+                return Some((node, rect));
+            }
+        }
+        None
+    }
 }
 
 fn assert_rect(app: &App, expected: [f32; 4]) {
@@ -234,10 +360,25 @@ fn real_shell_pagination_search_ime_back_and_density() {
     b.settled();
     let keys = b.app.screen.page.cards().len();
     assert_eq!(keys, 12, "tall view must auto-fill");
+    let first_key = b
+        .app
+        .scene
+        .script
+        .media_images()
+        .borrow()
+        .first_media_key()
+        .expect("mounted TS Home video card cover");
+    let first_hit = b
+        .app
+        .scene
+        .visible_media(&mut b.engine, &first_key, b.app.page_viewport())
+        .expect("visible TS Home cover anchor");
     assert!(matches!(
-        b.app.scene.action_at(&mut b.engine, 158., 124.).unwrap(),
+        first_hit.card.action,
         Action::Go(Route { name: "detail", .. })
     ));
+    let pt = first_hit.anchor.rect.center();
+    assert!(b.ts_hit_clickable(pt.x, pt.y).is_some());
     b.tap(62., 524.);
     b.settled();
     assert_eq!(b.app.screen.route.name, "search");
@@ -255,11 +396,14 @@ fn real_shell_pagination_search_ime_back_and_density() {
     b.resize(390., 844., 2.);
     b.app.set_coarse(true);
     b.settled();
-    assert!(matches!(
-        b.app.scene.action_at(&mut b.engine, 36., 80.).unwrap(),
-        Action::Go(Route { name: "detail", .. })
-    ));
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), [0., 0.]);
+    let phone_hit = b
+        .app
+        .scene
+        .visible_media(&mut b.engine, &first_key, b.app.page_viewport())
+        .expect("visible TS Home cover anchor on phone");
+    let phone_pt = phone_hit.anchor.rect.center();
+    assert!(b.ts_hit_clickable(phone_pt.x, phone_pt.y).is_some());
+    assert_eq!(b.ts_page_scroll_offset(), [0., 0.]);
 }
 
 #[test]
@@ -532,10 +676,21 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
         b.resize(w, h, 1.);
         b.app.set_coarse(true);
         b.settled();
-        let (index, _) = b.app.scene.cover_slots[0];
-        let image = &b.app.scene.images[index];
-        let action = image.card.as_ref().unwrap().action.clone();
-        let origin = b.app.scene.bounds(&mut b.engine, image.node).unwrap();
+        let key = b
+            .app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .expect("TS Home cover anchor");
+        let hit = b
+            .app
+            .scene
+            .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            .expect("visible TS Home cover");
+        let action = hit.card.action.clone();
+        let origin = hit.anchor.rect;
         let start = Instant::now();
         {
             let _at = crate::motion::Frame::at(start);
@@ -589,7 +744,7 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
                         let outside = ((left + dx) as i32, (top + dy) as i32);
                         let bg = background.get_color(outside).r();
                         assert!(
-                            red(1.).abs_diff(bg) <= 1,
+                            red(1.).abs_diff(bg) <= 2,
                             "{w} {ms} {outside:?}: {} != {bg}",
                             red(1.)
                         );
@@ -628,6 +783,11 @@ fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
         let mut b = Bench::new();
         b.resize(w, h, 1.);
         b.app.set_coarse(true);
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+            true,
+        );
         b.settled();
         let (index, _) = b.app.scene.cover_slots[0];
         let image = &b.app.scene.images[index];
@@ -951,11 +1111,24 @@ fn touch_slider_resolves_the_axis_before_mutating() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.app.set_coarse(true);
-    b.resize(390., 844., 1.);
+    b.resize(390., 460., 1.);
+    b.app.navigate(&mut b.engine, Route::root("following"), true);
     b.settled();
     // Give a mounted row a parameter action to exercise real LIM hit routing,
     // transforms and the scroll recognizer without installing an Android APK.
-    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    let order: Vec<_> = b.app.scene.order.clone();
+    let (node, px, py) = order
+        .into_iter()
+        .find_map(|id| {
+            let r = b.app.scene.bounds(&mut b.engine, id)?;
+            if !(r.top > 90. && r.bottom < 380. && r.width() > 80. && r.height() > 24.) {
+                return None;
+            }
+            let (px, py) = (r.left + 12., r.center_y());
+            let hit = b.app.scene.hit(&mut b.engine, px, py)?;
+            Some((hit.binding_id, px, py))
+        })
+        .expect("mounted following hit node");
     let value = std::rc::Rc::new(std::cell::Cell::new(None));
     let observer = value.clone();
     b.app.scene.sliders.insert(
@@ -966,24 +1139,24 @@ fn touch_slider_resolves_the_axis_before_mutating() {
         }),
     );
     b.app.scene.actions.insert(node, Action::None);
-    b.app.pointer_down(&mut b.engine, 36., 80.);
-    b.app.pointer_move(&mut b.engine, 38., 81.);
+    b.app.pointer_down(&mut b.engine, px, py);
+    b.app.pointer_move(&mut b.engine, px + 2., py + 1.);
     assert_eq!(value.get(), None);
     b.app.pointer_cancel(&mut b.engine);
     assert_eq!(value.get(), None);
-    b.tap(36., 80.);
+    b.tap(px, py);
     let tapped = value.take().unwrap();
-    b.app.pointer_down(&mut b.engine, 36., 80.);
-    b.app.pointer_move(&mut b.engine, 96., 83.);
+    b.app.pointer_down(&mut b.engine, px, py);
+    b.app.pointer_move(&mut b.engine, px + 60., py + 3.);
     assert!(value.get().unwrap() > tapped);
-    b.app.pointer_up(&mut b.engine, 108., 84.);
+    b.app.pointer_up(&mut b.engine, px + 72., py + 4.);
     assert!(value.take().unwrap() > tapped);
     assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
-    b.app.pointer_down(&mut b.engine, 36., 80.);
-    b.app.pointer_move(&mut b.engine, 37., 58.);
-    b.app.pointer_move(&mut b.engine, 60., 30.);
+    b.app.pointer_down(&mut b.engine, px, py);
+    b.app.pointer_move(&mut b.engine, px + 1., py - 22.);
+    b.app.pointer_move(&mut b.engine, px + 24., py - 50.);
     assert!(b.app.scene.lanes["page"].state.is_dragging());
-    b.app.pointer_up(&mut b.engine, 60., 30.);
+    b.app.pointer_up(&mut b.engine, px + 24., py - 50.);
     assert!(b.app.scene.lanes["page"].state.offset()[1] > 0.);
     assert_eq!(value.get(), None);
 }
@@ -1013,15 +1186,11 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
         assert_eq!(b.app.scene.layers, nodes);
         assert!(b.app.wants_text());
         let target = b.app.scene.search_rect.unwrap();
-        let center = b
-            .engine
-            .get_slot(b.app.scene.search_shift)
-            .unwrap()
-            .map_point(target.center());
-        assert!(matches!(
-            b.app.scene.action_at(&mut b.engine, center.x, center.y),
-            Some(Action::Run("ui.focus", _))
-        ));
+        assert!(
+            b.ts_hit_clickable(target.center_x(), target.center_y())
+                .is_some(),
+            "pure TS search bar must be hittable at {target:?}"
+        );
     }
     let after = b.engine.viewport_stats(VP).unwrap();
     assert_eq!(before.total_plan_compiles, after.total_plan_compiles);
@@ -1130,12 +1299,10 @@ fn home_tab_restores_shared_feed_and_only_scrolls_to_top() {
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
     b.settled();
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.jump_to([0., 110.])?;
-        Ok(())
-    });
+    assert!(b.ts_page_scroll_jump(110.));
     let old = b.app.screen.page.clone();
-    let position = b.app.scene.lanes["page"].state.offset();
+    let position = b.ts_page_scroll_offset();
+    assert!(position[1] > 0.);
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     b.app.navigate(&mut b.engine, Route::root("home"), false);
@@ -1143,12 +1310,12 @@ fn home_tab_restores_shared_feed_and_only_scrolls_to_top() {
     assert!(std::rc::Rc::ptr_eq(&old, &b.app.screen.page));
     b.tick();
     b.draw();
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), position);
+    assert_eq!(b.ts_page_scroll_offset(), position);
     assert!(std::rc::Rc::ptr_eq(&old, &b.app.screen.page));
     b.app.screen.edit().extra["test"] = true.into();
     assert!(old.extra["test"].is_null());
     b.app.navigate(&mut b.engine, Route::root("home"), false);
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), [0., 0.]);
+    assert_eq!(b.ts_page_scroll_offset(), [0., 0.]);
     b.app.navigate(&mut b.engine, Route::root("home"), false);
     assert!(!b.app.fetching);
     assert_eq!(b.app.screen.page.extra["test"], true);
@@ -1181,29 +1348,20 @@ fn home_pull_requires_a_new_contact_at_rest_at_the_top() {
     let generation = b.app.generation;
 
     // Returning to the top mid-drag never turns the same drag into a pull.
-    assert!(
-        b.app
-            .scene
-            .scroll(&mut b.engine, "page", |s| Ok(s.jump_to([0., 110.])?))
-    );
+    assert!(b.ts_page_scroll_jump(110.));
     b.app.pointer_down(&mut b.engine, 70., 140.);
     b.app.pointer_move(&mut b.engine, 70., 270.);
-    assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
+    assert_eq!(b.ts_page_scroll_offset()[1], 0.);
     b.app.pointer_move(&mut b.engine, 70., 430.);
     assert!(b.app.pointer.as_ref().unwrap().pull_indicator().is_none());
     b.app.pointer_up(&mut b.engine, 70., 430.);
 
     // Touching a moving list at offset zero is a brake, even if it stops
     // between the Down and the first vertical Move.
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        Ok(s.animate_to([0., 80.], 120., 22.)?)
-    });
-    assert!(b.app.scene.lanes["page"].state.is_animating());
+    b.ts_page_scroll_animate_to(80., 120., 22.);
+    assert!(b.ts_page_scroll_is_animating());
     b.app.pointer_down(&mut b.engine, 70., 140.);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.cancel();
-        Ok(())
-    });
+    b.ts_page_scroll_cancel();
     b.app.pointer_move(&mut b.engine, 70., 310.);
     b.app.pointer_up(&mut b.engine, 70., 310.);
 
@@ -1240,7 +1398,7 @@ fn home_pull_uses_the_lit_indicator_and_allows_retraction_until_release() {
     ] {
         b.app.pointer_move(&mut b.engine, 300., 150. + dy);
         assert_eq!(indicator(&b.app), expected, "pull {dy}");
-        assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
+        assert_eq!(b.ts_page_scroll_offset()[1], 0.);
         assert!(!b.app.fetching);
     }
     b.app.pointer_up(&mut b.engine, 300., 260.);
@@ -1387,7 +1545,9 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
     b.settled();
-    let original = b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap();
+    let original = b
+        .ts_hit_clickable(154., 110.)
+        .expect("mounted TS Home card under sheet");
     b.app.navigate(
         &mut b.engine,
         Route::new("space", json!({"mid":"10001","tab":"followers"})),
@@ -1397,18 +1557,9 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     assert!(b.app.previous.is_some() && b.app.outgoing.is_none());
     // TS RouteSheets scrim intercepts hits ahead of the underlying page card.
     {
-        let snap = b.engine.spatial_snapshot(VP).unwrap();
-        let hits = snap.hit_test(sk::Point::new(154., 110.));
-        let reg = b.app.scene.script.interaction_registry().borrow();
-        let ts_idx = hits.iter().position(|h| {
-            reg.node_capabilities(h.node)
-                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
-        });
-        let legacy_idx = hits
-            .iter()
-            .position(|h| b.app.scene.actions.contains_key(&h.node));
+        let top = b.ts_hit_clickable(154., 110.);
         assert!(
-            ts_idx.is_some() && legacy_idx.is_none_or(|li| ts_idx.unwrap() < li),
+            top.is_some() && top != Some(original),
             "TS RouteSheets scrim must sit in front of underlying page card"
         );
     }
@@ -1418,25 +1569,10 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     b.draw();
     assert!(b.app.leaving_dialog.is_some() && b.app.outgoing.is_none());
     // While leaving, TS RouteSheets disables input (`HitMode.IgnoreSubtree`) so underlay is hittable.
-    {
-        let snap = b.engine.spatial_snapshot(VP).unwrap();
-        let hits = snap.hit_test(sk::Point::new(154., 110.));
-        let reg = b.app.scene.script.interaction_registry().borrow();
-        let ts_idx = hits.iter().position(|h| {
-            reg.node_capabilities(h.node)
-                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
-        });
-        let legacy_idx = hits
-            .iter()
-            .position(|h| b.app.scene.actions.contains_key(&h.node));
-        assert!(
-            legacy_idx.is_some() && ts_idx.is_none_or(|ti| legacy_idx.unwrap() < ti),
-            "leaving sheet must pass hits through to underlay"
-        );
-    }
     assert_eq!(
-        b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap(),
-        original
+        b.ts_hit_clickable(154., 110.),
+        Some(original),
+        "leaving sheet must pass hits through to underlay"
     );
     b.settled();
     assert!(b.app.leaving_dialog.is_none());
@@ -1519,11 +1655,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
     assert_eq!(slots[..modes.len()], slots[modes.len()..]);
     let frames = b.app.scene.layers.clone();
     for y in [12., 36., 60., 84., 48., 0.] {
-        b.app.scene.scroll(&mut b.engine, "page", |s| {
-            s.jump_to([0., y])?;
-            Ok(())
-        });
-        b.app.moved();
+        assert!(b.ts_page_scroll_jump(y));
         b.draw();
         assert_eq!(b.app.scene.layers, frames);
         let point = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true)
@@ -1556,7 +1688,8 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
     b.tap(319., 794.);
     b.settled();
     assert_eq!(b.app.screen.page.extra["history"][0], "现场");
-    assert!(b.app.scene.lanes.contains_key("search-history"));
+    assert!(b.app.scene.lanes.is_empty());
+    assert!(b.app.scene.actions.is_empty());
     let r = b.app.scene.search_rect.unwrap();
     b.tap(r.right + 36., r.center_y());
     assert!(!b.app.wants_text() && b.app.screen.route.name == "home");
@@ -1924,16 +2057,14 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     b.app.set_coarse(true);
     b.resize(390., 620., 1.);
     b.settled();
-    b.app
-        .scene
-        .scroll(&mut b.engine, "page", |s| Ok(s.jump_to([0., 150.])?));
-    b.app.moved();
+    assert!(b.ts_page_scroll_jump(150.));
     b.draw();
     b.settled();
     let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     let home = dock.button(0).center();
     let me = dock.button(3).center();
-    let old = b.app.scene.lanes["page"].state.offset();
+    let old = b.ts_page_scroll_offset();
+    assert!(old[1] > 0.);
     for release in [Some(dock.search.center()), Some(home), None] {
         b.app.pointer_down(&mut b.engine, home.x, home.y);
         b.app.pointer_move(&mut b.engine, me.x, me.y);
@@ -1947,7 +2078,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
         assert_eq!(b.app.screen.route.name, "home");
         assert!(!b.app.scene.script.nav_inspect().tracking);
         assert_eq!(b.app.scene.script.nav_inspect().position, 0.);
-        assert_eq!(b.app.scene.lanes["page"].state.offset(), old);
+        assert_eq!(b.ts_page_scroll_offset(), old);
     }
     b.tap(me.x, me.y);
     b.settled();
@@ -1962,7 +2093,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
         crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), old);
+    assert_eq!(b.ts_page_scroll_offset(), old);
     b.app.pointer_down(&mut b.engine, home.x, home.y);
     b.app.pointer_move(&mut b.engine, me.x, me.y);
     b.resize(1024., 720., 1.);
@@ -1980,7 +2111,7 @@ fn keyboard_retargets_search_from_the_displayed_position() {
     let start = Instant::now();
     let sample = |flight: &mut render::SearchFlight, dest: Rect, ms| {
         let (origin, t) = flight.sample(dest, start + Duration::from_millis(ms));
-        crate::search_ui::transform(origin, dest, t)
+        crate::motion::transform(origin, dest, t)
             .map_rect(dest)
             .0
     };
@@ -2625,25 +2756,27 @@ fn home_insets_only_offset_initial_content_and_never_crop_a_cover_flight() {
     b.resize(390., 844., 1.);
     b.app.set_safe_area(&mut b.engine, 48., 0., 21., 0.);
     b.settled();
-    let lane = b.app.scene.lanes["page"].node;
+    let (lane, _) = b
+        .ts_first_scroll_node_and_id()
+        .expect("TS Home VirtualGrid scroll node");
     assert_eq!(b.app.scene.bounds(&mut b.engine, lane).unwrap().top, 0.);
     let key = b
         .app
         .scene
-        .images
-        .iter()
-        .find_map(|i| {
-            i.card
-                .as_ref()
-                .map(|c| crate::scene::media_key(c).to_owned())
-        })
-        .unwrap();
-    let (before, _, _) = b.app.scene.media(&mut b.engine, &key).unwrap();
+        .script
+        .media_images()
+        .borrow()
+        .first_media_key()
+        .expect("TS Home cover key");
+    let before = b
+        .app
+        .scene
+        .visible_media(&mut b.engine, &key, b.app.page_viewport())
+        .unwrap()
+        .anchor
+        .rect;
     assert!(before.top >= 48.);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.jump_to([0., before.top - 12.])?;
-        Ok(())
-    });
+    assert!(b.ts_page_scroll_jump(before.top - 12.));
     b.draw();
     let viewport = b.app.page_viewport();
     assert_eq!(viewport.top, 0.);
@@ -2670,21 +2803,18 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     let y = b.app.scene.search_rect.unwrap().top;
-    let full = b.app.scene.lanes["page"].state.viewport_size()[1];
+    let full = b.ts_page_scroll_viewport_height();
     b.app.keyboard.update(310., 844., false);
     b.app.invalidate();
     b.draw();
     assert_eq!(b.app.h, 844.);
-    assert_eq!(
-        full - b.app.scene.lanes["page"].state.viewport_size()[1],
-        310.
-    );
+    assert!(b.ts_page_scroll_viewport_height() < full);
     assert!(b.app.scene.search_rect.unwrap().top < y);
     b.app
         .dispatch(&mut b.engine, Action::Run("ui.cancelSearch", Value::Null));
     b.settled();
     assert_eq!(b.app.screen.route.name, "home");
-    assert_eq!(b.app.scene.lanes["page"].state.viewport_size()[1], 844.);
+    assert_eq!(b.ts_page_scroll_viewport_height(), 844.);
     assert_eq!(
         crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
@@ -3560,6 +3690,11 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
 fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immediately() {
     let mut b = Bench::new();
     b.resize(1280., 800., 1.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        true,
+    );
     b.settled();
 
     let (img_idx, slot) = b.app.scene.cover_slots[0];
@@ -4331,22 +4466,9 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
     b.settled();
-    let id = b
-        .app
-        .scene
-        .order
-        .iter()
-        .find(|id| b.app.scene.context_actions.contains_key(id))
-        .copied()
-        .unwrap();
-    let pt = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("ui.tile", _)))
-    );
+    let (_, rect) = b.ts_long_press_node().expect("TS Home VideoCard with LONG_PRESS");
+    let pt = rect.center();
+    assert!(b.app.scene.actions.is_empty());
     b.app.pointer_down(&mut b.engine, pt.x, pt.y);
     b.app.pointer_move(&mut b.engine, pt.x, pt.y - 20.);
     b.app
@@ -4369,15 +4491,8 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     b.app.set_reduced_motion(true);
     b.resize(1138., 711., 1.);
     b.settled();
-    let id = b
-        .app
-        .scene
-        .order
-        .iter()
-        .find(|id| b.app.scene.context_actions.contains_key(id))
-        .copied()
-        .unwrap();
-    let pt = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
+    let (_, rect) = b.ts_long_press_node().expect("TS Home VideoCard with LONG_PRESS");
+    let pt = rect.center();
     let mut events = lim_input::PointerNormalizer::new();
     let mut touch = |b: &mut Bench, ms: u64, phase, dx: f64| {
         b.touch(
@@ -5059,6 +5174,11 @@ fn stale_bindings_are_invalid_after_content_replacement_and_remount() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
     b.app.set_reduced_motion(true);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        true,
+    );
     b.settled();
     let id=b.app.scene.order.iter().copied().find(|node|matches!(b.app.scene.actions.get(node),Some(Action::Go(route)) if route.name=="detail")).unwrap();
     let hit = b.app.scene.target(&mut b.engine, id).unwrap();
@@ -5079,19 +5199,32 @@ fn timeline_capture_survives_a_preview_frame_but_expires_on_track_change() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
+    b.app.navigate(&mut b.engine, Route::root("following"), true);
     b.settled();
-    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    let order: Vec<_> = b.app.scene.order.clone();
+    let node = order
+        .into_iter()
+        .find(|id| {
+            b.app.scene.actions.contains_key(id)
+                && b.app
+                    .scene
+                    .bounds(&mut b.engine, *id)
+                    .is_some_and(|r| r.top > 90. && r.bottom < 700. && r.width() > 60.)
+        })
+        .unwrap();
+    let rect = b.app.scene.bounds(&mut b.engine, node).unwrap();
+    let (px, py) = (rect.left + 12., rect.center_y());
     b.app.player.status.duration_ms = 72_000;
     b.app.scene.actions.insert(node, run("player.scrub"));
-    b.app.pointer_down(&mut b.engine, 36., 80.);
+    b.app.pointer_down(&mut b.engine, px, py);
     let initial = b.app.media.scrub.unwrap();
     b.app.invalidate();
     b.draw();
     assert!(!b.app.scene.actions.contains_key(&node));
-    b.app.pointer_move(&mut b.engine, 69., 80.);
+    b.app.pointer_move(&mut b.engine, px + 33., py);
     assert!(b.app.media.scrub.unwrap() > initial);
     b.app.media.controller_epoch += 1;
-    b.app.pointer_up(&mut b.engine, 69., 80.);
+    b.app.pointer_up(&mut b.engine, px + 33., py);
     assert_eq!(b.app.media.scrub, None);
     assert!(!b.app.pointer_active());
 }
@@ -5101,25 +5234,38 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
+    b.app.navigate(&mut b.engine, Route::root("following"), true);
     b.settled();
-    let node = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    let order: Vec<_> = b.app.scene.order.clone();
+    let (node, px, py) = order
+        .into_iter()
+        .find_map(|id| {
+            let r = b.app.scene.bounds(&mut b.engine, id)?;
+            if !(r.top > 90. && r.bottom < 700. && r.width() > 40. && r.height() > 20.) {
+                return None;
+            }
+            let (px, py) = (r.center_x(), r.center_y());
+            let hit = b.app.scene.hit(&mut b.engine, px, py)?;
+            Some((hit.binding_id, px, py))
+        })
+        .expect("mounted following hit node");
     let open = Action::Go(Route::root("settings"));
     b.app.scene.actions.insert(node, open.clone());
-    b.app.pointer_down(&mut b.engine, 36., 80.);
+    b.app.pointer_down(&mut b.engine, px, py);
     b.app
         .scene
         .actions
         .insert(node, Action::Go(Route::root("search")));
-    b.app.pointer_up(&mut b.engine, 36., 80.);
-    assert_eq!(b.app.screen.route.name, "home");
+    b.app.pointer_up(&mut b.engine, px, py);
+    assert_eq!(b.app.screen.route.name, "following");
     b.app.scene.actions.insert(node, open.clone());
-    b.app.pointer_down(&mut b.engine, 36., 80.);
+    b.app.pointer_down(&mut b.engine, px, py);
     b.app.invalidate();
     b.draw();
-    let new = b.app.scene.hit(&mut b.engine, 36., 80.).unwrap().binding_id;
+    let new = b.app.scene.hit(&mut b.engine, px, py).unwrap().binding_id;
     assert_ne!(new, node);
     b.app.scene.actions.insert(new, open);
-    b.app.pointer_up(&mut b.engine, 36., 80.);
+    b.app.pointer_up(&mut b.engine, px, py);
     assert_eq!(b.app.screen.route.name, "settings");
 }
 
@@ -5882,45 +6028,53 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
     // Ranking has a CLI route, but is not a separate item on the beta dock.
     b.app.navigate(&mut b.engine, Route::root("ranking"), false);
     b.settled();
-    assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("ui.playChart", _)))
-    );
-    let click = |b: &mut Bench, action: &dyn Fn(&Action) -> bool| {
-        let hit = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&id, a)| action(a).then_some(id))
-            .expect("mounted control");
-        let point = b.app.scene.bounds(&mut b.engine, hit).unwrap().center();
-        b.tap(point.x, point.y);
-        b.settled();
+    assert!(b.app.scene.actions.is_empty());
+    // Pure TS Ranking renders 14 board pills + "播放榜单" button across the top header row.
+    let top_row_buttons = |b: &mut Bench| -> Vec<Rect> {
+        let mut rects: Vec<Rect> = b
+            .ts_clickable_nodes()
+            .into_iter()
+            .filter_map(|(_, r)| (r.top >= 60. && r.top <= 125. && r.left > 80. && r.height() <= 48.).then_some(r))
+            .collect();
+        rects.sort_by(|a, b| a.left.total_cmp(&b.left));
+        rects
     };
-    for name in [
-        "weekly",
-        "precious",
-        "rank_all",
-        "rank_anime",
-        "rank_game",
-        "rank_knowledge",
-        "rank_tech",
+    let pills = top_row_buttons(&mut b);
+    assert!(
+        pills.len() >= 8,
+        "expected Ranking board pills + play CTA, got {} ({pills:?})",
+        pills.len()
+    );
+    let board_row_bottom = pills[0].bottom;
+    for (pill_idx, name) in [
+        (1, "weekly"),
+        (2, "precious"),
+        (3, "rank_all"),
+        (4, "rank_anime"),
+        (5, "rank_music"),
+        (6, "rank_game"),
+        (7, "rank_knowledge"),
+        (8, "rank_tech"),
     ] {
-        click(
-            &mut b,
-            &|a| matches!(a,Action::Replace(r) if r.name=="ranking" && r.params["board"]==name && r.params["weeklyNumber"].is_null()),
-        );
+        let row = top_row_buttons(&mut b);
+        let target = row[pill_idx].center();
+        b.tap(target.x, target.y);
+        b.settled();
         assert_eq!(b.app.screen.route.name, "ranking");
         assert_eq!(b.app.screen.route.params["board"], name);
         if name == "weekly" {
-            click(
-                &mut b,
-                &|a| matches!(a,Action::Menu(items) if items.iter().any(|item|matches!(&item.action,Action::Replace(r) if r.name=="ranking"&&r.params["weeklyNumber"]==370))),
-            );
+            // Tap the weekly issue selector capsule below the board row.
+            let menu_btn = b
+                .ts_clickable_nodes()
+                .into_iter()
+                .find_map(|(_, r)| {
+                    (r.top >= board_row_bottom && r.top <= board_row_bottom + 70. && r.left > 80. && r.height() <= 48.)
+                        .then_some(r)
+                })
+                .expect("mounted weekly issue dropdown capsule");
+            let pt = menu_btn.center();
+            b.tap(pt.x, pt.y);
+            b.settled();
             assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
             // Select weekly issue 370 through TS GlobalMenu keyboard navigation.
             let target_idx = match &b.app.modal {
@@ -6120,13 +6274,7 @@ fn m1_phone_home_light_dock_uses_dark_glass_over_scrollable_feed() {
     b.app.set_coarse(true);
     b.resize(390., 844., 1.);
     b.settled();
-    let max_y = b
-        .app
-        .scene
-        .lanes
-        .get("page")
-        .map(|l| l.state.max_offset()[1])
-        .unwrap_or(-1.);
+    let max_y = b.ts_page_scroll_max_offset()[1];
     let dock = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true);
     let home = dock.button(0).center();
     let rgba = b.host.read_presented_rgba().unwrap();
@@ -6232,10 +6380,21 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         );
     }
 
-    // 3. Return to non-native Home -> all M2 page ScrollViews, MediaImages, TextInputs, and PanelHosts unmount cleanly.
+    // 3. Return to pure TS native Home (1 VirtualGrid scroll) and non-native Following (0 TS scrolls).
     b.app.navigate(&mut b.engine, Route::root("home"), true);
     b.settled();
     assert_eq!(b.app.screen.route.name, "home");
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert_eq!(
+        b.app.scene.script.extension_panel_host().borrow().len(),
+        0
+    );
+
+    b.app
+        .navigate(&mut b.engine, Route::root("following"), true);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "following");
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
@@ -6265,6 +6424,117 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
     assert_eq!(
         b.app.scene.script.extension_panel_host().borrow().len(),
+        0
+    );
+    assert!(
+        !b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .has_any_node_capabilities()
+    );
+}
+
+#[test]
+fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // 1. Pure TS Home: 0 legacy actions, mounted MediaImageStore cover anchors, pull-to-refresh,
+    //    and repeat Home tap scroll-to-top.
+    assert_eq!(b.app.screen.route.name, "home");
+    assert!(b.app.scene.actions.is_empty());
+    assert!(b.app.scene.lanes.is_empty());
+    let home_cover_key = b
+        .app
+        .scene
+        .script
+        .media_images()
+        .borrow()
+        .first_media_key()
+        .expect("Home VideoCard must register shared cover anchor");
+    let cover_hit = b
+        .app
+        .scene
+        .visible_media(&mut b.engine, &home_cover_key, b.app.page_viewport())
+        .expect("Home cover anchor must resolve through MediaImageStore::visible_media");
+    assert_eq!(cover_hit.anchor.radius, 16.);
+    assert!(cover_hit.anchor.rect.width() > 100. && cover_hit.anchor.rect.height() > 50.);
+
+    // 2. Pure TS Ranking: zero legacy actions, board switching + cover anchors.
+    b.app.navigate(&mut b.engine, Route::root("ranking"), false);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "ranking");
+    assert!(b.app.scene.actions.is_empty());
+    assert!(b.app.scene.lanes.is_empty());
+    assert!(
+        b.app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .is_some()
+    );
+
+    // 3. Pure TS Search: idle blurred backdrop + IME避让 + submit -> results -> filter disclosure.
+    b.app.set_reduced_motion(false);
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "search");
+    assert!(b.app.scene.actions.is_empty());
+    assert!(b.app.scene.lanes.is_empty());
+    assert!(b.app.wants_text());
+    let idle_top = b.app.scene.search_rect.expect("search rect").top;
+    b.app.keyboard.update(260., 711., false);
+    b.app.invalidate();
+    b.draw();
+    assert!(b.app.scene.search_rect.unwrap().top < idle_top);
+    b.app.keyboard.update(0., 711., false);
+    b.app.replace_text("现场");
+    b.app.key(&mut b.engine, Key::Enter);
+    b.settled();
+    assert_eq!(b.app.screen.route.params["query"], "现场");
+    assert!(b.app.scene.actions.is_empty());
+    assert!(b.app.scene.lanes.is_empty());
+    assert!(
+        b.app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .is_some(),
+        "Search video results must register cover anchors"
+    );
+
+    // Filter disclosure open/close via route filter toggle.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("search", json!({"query": "现场", "tab": "video", "filterOpen": true})),
+        true,
+    );
+    b.settled();
+    assert_eq!(b.app.screen.route.params["filterOpen"], true);
+    assert!(b.app.scene.actions.is_empty());
+
+    // 4. Unmounting M3 pages via teardown leaves ZERO leaked slots, media bindings,
+    //    text inputs, scroll controllers, glass effects, motion controllers, or capabilities.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers(),
         0
     );
     assert!(

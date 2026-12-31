@@ -917,23 +917,7 @@ impl App {
             self.leaving_search_overlay = if chrome::primary(next) {
                 self.scene
                     .search_rect
-                    .map(|rect| render::LeavingSearchOverlay {
-                        page: self.screen.page.clone(),
-                        parts: self
-                            .scene
-                            .composition
-                            .peek()
-                            .into_iter()
-                            .flat_map(|v| &v.rows)
-                            .filter_map(|row| match row {
-                                crate::bindings::view::Row::Search { widget } => {
-                                    Some(widget.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                        rect,
-                    })
+                    .map(|rect| render::LeavingSearchOverlay { rect })
             } else {
                 None
             };
@@ -1015,6 +999,8 @@ impl App {
                 Ok(())
             }) {
                 self.moved()
+            } else if self.scroll_ts_page_to_top(engine) {
+                // Already scrolled TS page to top; keep existing feed content.
             } else if repeat == "focus" {
                 self.focus_search()
             } else if repeat == "refresh" {
@@ -1023,7 +1009,7 @@ impl App {
             return;
         }
         let _ = self.scene.feedback(engine, None, 1.);
-        let current_offsets = self.scene.offsets();
+        let current_offsets = self.collect_page_offsets(engine);
         self.save_following_cache(&current_offsets);
         if self.screen.route.name == "me"
             && !self.screen.stale
@@ -1143,7 +1129,7 @@ impl App {
                 }
             }
         }
-        self.screen.offsets = self.scene.offsets();
+        self.screen.offsets = self.collect_page_offsets(engine);
         let old = std::mem::replace(&mut self.screen, new);
         self.previous = changes_view.then(|| (old.route.clone(), crate::motion::now()));
         if !replace {

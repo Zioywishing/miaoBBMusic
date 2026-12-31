@@ -253,7 +253,7 @@ impl App {
                     .retained
                     .map_or_else(|| crate::ui::Palette::new(self.system_dark).bg, |v| v.0.bg);
                 let source = page.image_snapshot();
-                *blurred = crate::search_ui::soften_image_with_context(
+                *blurred = super::cover::soften_image_with_context(
                     Some(ctx),
                     source,
                     bg,

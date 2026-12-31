@@ -11,7 +11,7 @@ import { taffy } from '@lim/ui-core';
 import type { TaffyStyle } from '@lim/ui-core';
 import { For, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
 import type { Accessor, LimChild, Prop, Scope } from '@lim/signals-runtime';
-import type { ScrollControllerHandle } from '../native/scroll';
+import { registerScrollOffsetObserver, type ScrollControllerHandle } from '../native/scroll';
 import { SPRING_PRESETS } from '../theme/motion';
 import { Spacer, isReactiveAccessor, resolveMaybeProp } from './Flex';
 import type { MaybeProp, SpacingInput } from './Flex';
@@ -185,6 +185,7 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
 
   const offsetSig = signal(initialY);
   let nativeCtrl: ScrollControllerHandle | null = null;
+  let detachScrollObserver: (() => void) | null = null;
   let notifiedController = false;
   let endReachedFired = false;
 
@@ -301,6 +302,8 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
   };
 
   scope.onCleanup(() => {
+    detachScrollObserver?.();
+    detachScrollObserver = null;
     nativeCtrl = null;
   });
 
@@ -321,7 +324,12 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
       ...(contentStyleProp !== undefined ? { contentStyle: contentStyleProp } : {}),
       ...(props.style !== undefined ? { style: props.style } : {}),
       onScrollController: (ctrl) => {
+        detachScrollObserver?.();
+        detachScrollObserver = null;
         nativeCtrl = ctrl;
+        if (ctrl.id !== null) {
+          detachScrollObserver = registerScrollOffsetObserver(ctrl.id, syncScrollOffset);
+        }
         if (!notifiedController) {
           notifiedController = true;
           props.onController?.(controller);

@@ -40,7 +40,7 @@ fn search_rail_contract_probe() {
     let selected=b.app.tab_cache.key(&b.app.screen.route).unwrap();
     assert_ne!(selected,original);
     let request=|b:&Bench|{
-        let params=crate::search_ui::search_projection(&b.app.screen.route.params);
+        let params=crate::m3_projection::search_projection(&b.app.screen.route.params);
         let plan:Value=b.app.scene.script.program().discovery(&json!({
          "type":"search","params":params,"hasQuery":true,"hasSuggest":false,"link":false,"showHistory":true,"showDiscovery":true})).unwrap();
         assert_eq!(plan["method"],"videos");

@@ -197,7 +197,6 @@ pub struct Script {
     legacy_overlay_closing: bool,
     #[cfg(test)]
     sheet_slots: Option<SheetSlots>,
-    content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
 }
 
 impl Script {
@@ -317,7 +316,6 @@ impl Script {
             legacy_overlay_closing: false,
             #[cfg(test)]
             sheet_slots: None,
-            content_motion: None,
         })
     }
 
@@ -581,12 +579,6 @@ impl Script {
         }
     }
 
-    /// The scene drives these two slots on the compositor clock. Expose them
-    /// as typed engine handles only while mounting the translated content.
-    pub(crate) fn bind_content_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
-        self.content_motion = Some((matrix, alpha));
-    }
-
     /// Update the committed tree without serializing any engine handles.
     pub(crate) fn present(
         &self,
@@ -597,21 +589,9 @@ impl Script {
         let handle = self.vm.engine();
         let data = serde_json::to_vec(input)?;
         self.call(engine, |ctx, app| {
-            let motion = if let Some((matrix, alpha)) = self
-                .content_motion
-                .filter(|_| input["snapshot"]["search"].is_object())
-            {
-                use lim_rquickjs::TypedSlot;
-                let slots = Object::new(ctx.clone())?;
-                slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
-                slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
-                Some(slots)
-            } else {
-                None
-            };
             let output: Object = app
                 .get::<_, Function>("present")?
-                .call((ctx.json_parse(data)?, motion))?;
+                .call((ctx.json_parse(data)?,))?;
             let read = |value| {
                 handle
                     .extract_node_id(&value)
@@ -1050,20 +1030,31 @@ mod tests {
         let (mut script, mut engine, root, mut state) = scene()?;
         state["route"] = json!("search");
         script.update(&mut engine, TEST_VP, root, &state)?;
+        let search_data = |idle: bool, suggest: bool| {
+            json!({
+                "idle": idle, "linkPage": false, "fallback": false, "discovery": idle && !suggest,
+                "query": if idle { "" } else { "词" }, "draft": if suggest { "词" } else { "" },
+                "editing": suggest, "composing": false, "activeTab": "video",
+                "tabs": [{"id": "video", "label": "视频", "active": true}],
+                "filtersOpen": false, "hasActiveFilters": false, "filterRows": [],
+                "resetLabel": "重置筛选", "resetEmptyLabel": "重置筛选条件",
+                "statusText": "", "emptyText": "没有找到相关视频",
+                "loading": false, "pending": false, "hasMore": false,
+                "historyEnabled": true, "showDiscovery": true,
+                "history": ["历史词"], "hot": [{"rank": 1, "keyword": "热搜", "showName": "热搜"}],
+                "suggestions": if suggest { json!(["词条"]) } else { json!([]) },
+                "activeSuggestion": null, "showSuggestions": suggest,
+                "directJump": null, "linkFallback": null, "issues": [],
+                "videos": [], "users": [], "pgc": [], "live": [],
+                "imeHeight": 0, "coarse": false, "initialScrollY": 0
+            })
+        };
         let mut p = json!({"w":390,"h":844,"route":"search","viewportHeight":844,"generation":"1","loading":false,
-          "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"top":0},"search":{"history":true,"hot":true}}});
+          "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"height":844,"top":0,"bottom":0},"searchData":search_data(true, false)}});
         let history = script.present(&mut engine, &p)?;
-        let bar = history.children[0];
-        let group = engine.parent(bar)?.unwrap();
-        assert_eq!(engine.parent(group)?, Some(history.viewport));
-        assert_eq!(engine.parent(history.outlets["cancelSearch"])?, Some(group));
-        assert_ne!(bar, history.outlets["cancelSearch"]);
-        let entries = history.children[2];
-        assert_eq!(history.children.len(), 5);
+        assert!(history.children.is_empty());
+        assert!(!history.outlets.contains_key("cancelSearch"));
         assert!(history.failure.is_none());
-        let stable = engine.slot_count();
-        p["snapshot"]["search"] = json!({"suggest":true,"editing":true,"draft":true});
-        p["failed"] = true.into();
         let owner = script.program();
         let event = |e: Value| -> Result<Value> {
             owner.dispatch_batch::<()>(&e)?;
@@ -1074,34 +1065,33 @@ mod tests {
             200
         );
         event(json!({"type":"due","focused":true,"page":1,"text":"词"}))?;
-        let stale = script.present(&mut engine, &p)?;
-        assert_eq!(stale.children.len(), 2);
-        assert_eq!(stale.children[0], bar);
         let suggestions = event(
             json!({"type":"complete","results":[{"id":1,"Ok":{"term":"词","items":["词条"]}}]}),
         )?;
         assert_eq!(suggestions["suggestions"]["items"], json!(["词条"]));
+        p["snapshot"]["searchData"] = search_data(true, true);
         let suggest = script.present(&mut engine, &p)?;
-        assert_eq!(suggest.children.len(), 3);
-        assert_eq!(bar, suggest.children[0]);
-        assert!(engine.layout(entries).is_err());
-        let card = suggest.failure.unwrap();
+        assert!(suggest.children.is_empty());
+        p["snapshot"]["searchData"] = search_data(false, false);
+        let results = script.present(&mut engine, &p)?;
+        assert!(results.children.is_empty());
+
+        // Legacy scrolling page still mounts RetryCard when failed=true and tears it down cleanly.
+        p["route"] = json!("following");
+        p["failed"] = true.into();
+        let failed_legacy = script.present(&mut engine, &p)?;
+        let card = failed_legacy.failure.unwrap();
         let card_parent = engine.parent(card.button)?.unwrap();
         assert_eq!(engine.parent(card.message)?, Some(card_parent));
-        assert_eq!(engine.parent(card_parent)?, Some(suggest.viewport));
-        assert!(engine.children(card.message)?.is_empty());
-        assert!(!engine.children(card.button)?.is_empty());
+        assert_eq!(engine.parent(card_parent)?, Some(failed_legacy.viewport));
         engine.set_slot(card.offset, skia_safe::Matrix::translate((16., 242.)))?;
         p["failed"] = false.into();
-        p["snapshot"]["search"] = json!({"results":true});
-        let results = script.present(&mut engine, &p)?;
-        assert_eq!(results.children.len(), 5);
-        assert!(results.failure.is_none());
+        let recovered = script.present(&mut engine, &p)?;
+        assert!(recovered.failure.is_none());
         assert!(engine.layout(card_parent).is_err());
-        assert_eq!(engine.slot_count(), stable);
+
         p["route"] = json!("detail");
         let watch = script.present(&mut engine, &p)?;
-        assert!(engine.layout(bar).is_err());
         assert_eq!(watch.children.len(), 2);
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());

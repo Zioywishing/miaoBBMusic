@@ -21,7 +21,6 @@ export interface WidgetTree {
   items: Accessor<readonly { key: string; kind: string; row: Row }[]>;
   widget: (key: string) => LimChild;
   named: (kind: string) => LimChild;
-  transition: (...children: LimChild[]) => LimChild;
   group: (...children: LimChild[]) => LimChild;
   outlet: (key: string) => LimChild;
   lane: (key: string, geometry: Accessor<Box>, children: LimChild) => LimChild;
@@ -169,22 +168,6 @@ export type PlayerPart =
       author: string;
     }
   | { kind: 'roomChat'; box: Box; panel: import('./chat').ChatPanel };
-export type SearchFacts = {
-  filters?: Readonly<Record<string, string | number | boolean>>;
-  results: boolean;
-  literal: boolean;
-  link: boolean;
-  preview: boolean;
-  short: boolean;
-  editing: boolean;
-  draft: boolean;
-  matches: boolean;
-  history: boolean;
-  historyEnabled?: boolean;
-  hot: boolean;
-  suggest: boolean;
-  pending: boolean;
-};
 export type Group =
   | { type: 'controls'; keys: string[] }
   | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
@@ -258,7 +241,12 @@ export interface Snapshot {
   downloadsData?: import('./m2').DownloadsProjection | null | undefined;
   pluginsData?: import('./m2').PluginsCatalogProjection | null | undefined;
   pluginDetailData?: import('./m2').PluginDetailProjection | null | undefined;
-  feed?: import('./feed').FeedInput;
+  homeData?: import('./m3').HomeProjection | null | undefined;
+  rankingData?: import('./m3').RankingProjection | null | undefined;
+  searchData?: import('./m3').SearchProjection | null | undefined;
+  favoritesData?: import('./m4').FavoritesProjection | null | undefined;
+  historyData?: import('./m4').HistoryProjection | null | undefined;
+  watchLaterData?: import('./m4').WatchLaterProjection | null | undefined;
   pluginId?: boolean;
   attached?: boolean;
   bar?: boolean;
@@ -312,7 +300,6 @@ export interface Snapshot {
     missing: boolean;
     login: boolean;
   };
-  search?: SearchFacts;
   empty: boolean;
   hasGrid: boolean;
   next: boolean;
@@ -322,16 +309,6 @@ export interface Snapshot {
 }
 export type Row =
   | { kind: 'gap'; height: number }
-  | {
-      kind: 'tiles';
-      ranked: boolean;
-      gap: number;
-      content: 'grid' | 'pending' | 'empty' | 'next';
-      sentinel: boolean;
-      end: boolean;
-      emptyHeight: number;
-    }
-  | { kind: 'search'; widget: SearchWidget }
   | ShelfRow
   | PlayerPart
   | DiscussionPart
@@ -357,9 +334,6 @@ export type Row =
       gap: number;
     }
   | { kind: 'liveAreas'; strip: AreaStrip }
-  | { kind: 'rankingSummary' }
-  | { kind: 'tileGrid' }
-  | { kind: 'feedEnd'; label: string }
   | {
       kind:
         | 'activity'
@@ -373,32 +347,6 @@ export type Row =
         | 'errors';
     }
   | { kind: 'lightbox'; controls: import('./photo').PhotoControls };
-export type SearchWidget =
-  | {
-      kind: 'searchBar';
-      idle: boolean;
-      height: number;
-      maxWidth: number;
-      leading: number;
-      trailing: number;
-      spacing: number;
-      icon: string;
-    }
-  | { kind: 'searchTabs'; before: number; after: number }
-  | { kind: 'searchSuggestions'; offset: number; minimum: number; maximum: number; margin: number }
-  | {
-      kind: 'searchHistory';
-      heading: string;
-      clear: string;
-      spacing: number;
-      limit: number;
-      clearAction: string;
-      removeAction: string;
-    }
-  | { kind: 'trending'; heading: string; spacing: number; columns: number }
-  | { kind: 'direct'; link: boolean; spacing: number }
-  | { kind: 'searchFailures' | 'searchFilters' | 'searchResults' | 'linkResult' }
-  | { kind: 'linkChoices'; edit: string; keyword: string; prompt: string };
 export type Plan = {
   [template]: PageTemplate;
   title?: string;

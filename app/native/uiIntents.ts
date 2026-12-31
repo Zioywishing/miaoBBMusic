@@ -206,6 +206,234 @@ export type ExtensionActionIntent =
       readonly value: number;
     };
 
+export type AnchorBoxTuple = readonly [x: number, y: number, width: number, height: number];
+
+export type FeedActionIntent =
+  | { readonly kind: 'feedAction'; readonly op: 'openVideo'; readonly index: number }
+  | { readonly kind: 'feedAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'feedAction';
+      readonly op: 'openTileMenu';
+      readonly index: number;
+      readonly anchor: AnchorBoxTuple;
+    }
+  | { readonly kind: 'feedAction'; readonly op: 'selectCategory'; readonly category: string }
+  | { readonly kind: 'feedAction'; readonly op: 'selectBoard'; readonly board: string }
+  | {
+      readonly kind: 'feedAction';
+      readonly op: 'openWeeklyMenu';
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'feedAction';
+      readonly op: 'selectWeeklyIssue';
+      readonly weeklyNumber: number;
+      readonly weeklyName: string;
+    }
+  | { readonly kind: 'feedAction'; readonly op: 'playChart' | 'loadMore' | 'refresh' };
+
+export type SearchActionIntent =
+  | {
+      readonly kind: 'searchAction';
+      readonly op:
+        | 'focus'
+        | 'blur'
+        | 'cancel'
+        | 'submit'
+        | 'clearInput'
+        | 'resetFilters'
+        | 'clearHistory'
+        | 'dismissSuggestions'
+        | 'openDirectJump'
+        | 'editLinkQuery'
+        | 'searchAsKeyword'
+        | 'loadMore';
+    }
+  | { readonly kind: 'searchAction'; readonly op: 'editDraft'; readonly text: string }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'selectTab';
+      readonly tab: 'video' | 'bangumi' | 'ft' | 'live' | 'user';
+    }
+  | { readonly kind: 'searchAction'; readonly op: 'toggleFilters'; readonly open: boolean }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'applyFilter';
+      readonly key: 'order' | 'duration' | 'pubtimeRange' | 'tid' | 'userType';
+      readonly value: string | number;
+    }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'selectKeyword' | 'removeHistory';
+      readonly keyword: string;
+    }
+  | { readonly kind: 'searchAction'; readonly op: 'openResult'; readonly index: number }
+  | { readonly kind: 'searchAction'; readonly op: 'openResultAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'openResultMenu';
+      readonly index: number;
+      readonly anchor: AnchorBoxTuple;
+    }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'toggleFollowUser';
+      readonly index: number;
+      readonly mid: string;
+      readonly follow: boolean;
+    };
+
+export type FavoritesActionIntent =
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'switchTopTab';
+      readonly tab: 'local' | 'cloud' | 'later' | 'pgc';
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'selectFolder';
+      readonly scope: 'local' | 'cloud';
+      readonly folderId: string;
+      readonly replace?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'openFolderMenu';
+      readonly scope: 'local' | 'cloud';
+      readonly folderId: string;
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'openFolderSelectMenu' | 'openSortMenu';
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | { readonly kind: 'favoritesAction'; readonly op: 'setLocalQuery'; readonly query: string }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'setLocalSort';
+      readonly sort: 'added' | 'title' | 'author' | 'duration';
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'setCloudOrder';
+      readonly order: 'mtime' | 'view' | 'pubtime';
+    }
+  | { readonly kind: 'favoritesAction'; readonly op: 'setCloudKeyword'; readonly keyword: string }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'createFolder' | 'openDetailMenu';
+      readonly scope: 'local' | 'cloud';
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op:
+        | 'promptLocalQuery'
+        | 'promptCloudKeyword'
+        | 'playAll'
+        | 'enqueueAll'
+        | 'pickerSubmit'
+        | 'pickerCancel'
+        | 'pickerRetry'
+        | 'loadMore'
+        | 'refresh'
+        | 'back'
+        | 'goLogin'
+        | 'goSearch';
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'openVideo' | 'removeVideo' | 'pickerToggle' | 'openSeason' | 'openEpisode';
+      readonly index: number;
+    }
+  | { readonly kind: 'favoritesAction'; readonly op: 'openVideoAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'openVideoMenu' | 'openSeasonMenu';
+      readonly index: number;
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'selectPgcTarget';
+      readonly tab: 'pgc' | 'timeline';
+      readonly followType?: number | undefined;
+      readonly followStatus?: number | undefined;
+      readonly timelineType?: number | undefined;
+      readonly date?: string | undefined;
+    };
+
+export type HistoryActionIntent =
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'switchTab';
+      readonly tab: 'local' | 'cloud';
+    }
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'selectBusiness';
+      readonly business: 'all' | 'archive' | 'pgc' | 'live';
+    }
+  | { readonly kind: 'historyAction'; readonly op: 'setQuery'; readonly query: string }
+  | {
+      readonly kind: 'historyAction';
+      readonly op:
+        | 'promptSearch'
+        | 'clearSearch'
+        | 'clearLocalHistory'
+        | 'resumeCloudHistory'
+        | 'retryCloudShadow'
+        | 'loadMore'
+        | 'goLogin';
+    }
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'openCloudMenu';
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'openItem' | 'removeItem';
+      readonly index: number;
+    }
+  | { readonly kind: 'historyAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'openItemMenu';
+      readonly index: number;
+      readonly anchor?: AnchorBoxTuple | undefined;
+    };
+
+export type WatchLaterActionIntent =
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'switchTopTab';
+      readonly tab: 'local' | 'cloud' | 'later' | 'pgc';
+    }
+  | { readonly kind: 'watchLaterAction'; readonly op: 'setFilter'; readonly pending: boolean }
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'playAll' | 'enqueueAll' | 'goLogin';
+    }
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'openCleanMenu';
+      readonly anchor?: AnchorBoxTuple | undefined;
+    }
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'openItem' | 'removeItem';
+      readonly index: number;
+    }
+  | { readonly kind: 'watchLaterAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'openItemMenu';
+      readonly index: number;
+      readonly anchor?: AnchorBoxTuple | undefined;
+    };
+
 export type UiIntent =
   | {
       readonly kind: 'go';
@@ -230,7 +458,12 @@ export type UiIntent =
   | LoginActionIntent
   | MessageActionIntent
   | DownloadActionIntent
-  | ExtensionActionIntent;
+  | ExtensionActionIntent
+  | FeedActionIntent
+  | SearchActionIntent
+  | FavoritesActionIntent
+  | HistoryActionIntent
+  | WatchLaterActionIntent;
 
 export interface LimUiIntentsGlobal {
   emit(intent: UiIntent): void;

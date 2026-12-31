@@ -115,8 +115,6 @@ pub(crate) struct Composition {
     pub spacing: f32,
     #[serde(default, rename = "headerHeight")]
     pub header_height: f32,
-    #[serde(rename = "searchControls")]
-    pub search_controls: Option<crate::search_ui::Controls>,
     pub rows: Vec<Row>,
 }
 #[derive(Deserialize, Debug)]
@@ -124,15 +122,6 @@ pub(crate) struct Composition {
 pub(crate) enum Row {
     Gap {
         height: f32,
-    },
-    Tiles(Tiles),
-    RankingSummary,
-    TileGrid,
-    FeedEnd {
-        label: String,
-    },
-    Search {
-        widget: crate::search_ui::Widget,
     },
     Shelf(crate::library_ui::Shelf),
     Activity,
@@ -274,26 +263,6 @@ impl<'de> Deserialize<'de> for Destination {
             .map(Self)
             .map_err(D::Error::custom)
     }
-}
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Tiles {
-    pub play: Option<String>,
-    pub plan: crate::catalog::FeedPlan,
-    pub ranked: bool,
-    pub gap: f32,
-    pub content: Contents,
-    pub sentinel: bool,
-
-    pub empty_height: f32,
-}
-#[derive(Deserialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Contents {
-    Grid,
-    Pending,
-    Empty,
-    Next,
 }
 #[cfg(test)]
 mod tests {

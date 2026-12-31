@@ -41,6 +41,9 @@ struct RenderParams {
 struct MediaImageBinding {
     node: NodeId,
     asset_key: String,
+    media_key: String,
+    media_title: String,
+    radius: f32,
     role: ImageRole,
     fit_contain: bool,
     slot: Slot<Option<sk::Image>>,
@@ -50,6 +53,14 @@ struct MediaImageBinding {
     stage: ImageStage,
     awaiting: bool,
     render_params: Rc<Cell<RenderParams>>,
+}
+
+#[derive(Clone, Debug)]
+struct BindOptions {
+    fit_contain: bool,
+    radius: f32,
+    media_key: String,
+    media_title: String,
 }
 
 /// Owner-thread store of opaque media asset keys and Scope-managed reactive
@@ -299,6 +310,101 @@ impl MediaImageStore {
         out
     }
 
+    /// Resolves the first mounted, viewport-visible TS cover binding matching
+    /// opaque `media_key` so shared cover transitions (`cover-in` / `cover-out`)
+    /// and fixture hit queries anchor seamlessly onto pure TS `<VideoCard>` covers.
+    pub(crate) fn visible_media(
+        &self,
+        engine: &mut UiEngine,
+        viewport_id: ViewportId,
+        key: &str,
+        viewport: Rect,
+    ) -> Option<crate::scene::MediaHit> {
+        if key.is_empty() || self.bindings.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<(u32, NodeId, f32, f32)> = self
+            .bindings
+            .iter()
+            .filter_map(|(&id, b)| {
+                if b.media_key != key || !engine.contains_node(b.node) {
+                    return None;
+                }
+                let layout = engine.layout(b.node).ok()?;
+                let bw = layout.size.width;
+                let bh = layout.size.height;
+                if !bw.is_finite() || !bh.is_finite() || bw <= 0.5 || bh <= 0.5 {
+                    return None;
+                }
+                Some((id, b.node, bw, bh))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable_by_key(|(id, _, _, _)| *id);
+        let matched = {
+            let snapshot = engine.spatial_snapshot(viewport_id).ok()?;
+            candidates.into_iter().find_map(|(id, node, bw, bh)| {
+                let bounds = snapshot
+                    .map_rect(Some(node), None, Rect::from_wh(bw, bh))
+                    .ok()?;
+                if bounds.width() <= 0.5 || bounds.height() <= 0.5 {
+                    return None;
+                }
+                let scale = (bounds.width() / bw).clamp(0.5, 2.0);
+                let mut rect = bounds;
+                if (scale - 1.0).abs() > 0.001 {
+                    let inset = (1.0 - scale.recip()) * 0.5;
+                    rect.inset((bounds.width() * inset, bounds.height() * inset));
+                }
+                viewport.intersects(rect).then_some((id, rect, scale))
+            })
+        };
+        let (id, rect, scale) = matched?;
+        let binding = self.bindings.get(&id)?;
+        let image = engine.get_slot(binding.slot).ok().and_then(|opt| opt.clone());
+        let cover = self
+            .resolve_asset(&binding.asset_key)
+            .unwrap_or_default()
+            .to_owned();
+        let card = crate::model::Card {
+            title: binding.media_title.clone(),
+            meta: String::new(),
+            cover,
+            badge: String::new(),
+            action: crate::model::Action::Go(crate::model::Route::new(
+                "detail",
+                serde_json::json!({ "videoId": key }),
+            )),
+        };
+        Some(crate::scene::MediaHit {
+            decor: None,
+            anchor: crate::scene::CoverAnchor {
+                rect,
+                radius: binding.radius,
+            },
+            scale,
+            image,
+            card,
+        })
+    }
+
+    /// Returns the first non-empty mounted `media_key` (ordered by binding id)
+    /// for diagnostic / test inspection.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn first_media_key(&self) -> Option<String> {
+        let mut ids: Vec<u32> = self
+            .bindings
+            .iter()
+            .filter_map(|(&id, b)| (!b.media_key.is_empty()).then_some(id))
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .find_map(|id| self.bindings.get(&id).map(|b| b.media_key.clone()))
+    }
+
     fn allocate_binding_id(&mut self) -> Result<u32, String> {
         let id = self
             .next_binding_id
@@ -484,12 +590,21 @@ fn parse_role(val: &Value<'_>) -> Result<ImageRole, String> {
     }
 }
 
-fn parse_fit_contain(opts_val: Option<&Value<'_>>, default_contain: bool) -> Result<bool, String> {
+fn parse_bind_options(
+    opts_val: Option<&Value<'_>>,
+    default_contain: bool,
+) -> Result<BindOptions, String> {
+    let mut out = BindOptions {
+        fit_contain: default_contain,
+        radius: 0.0,
+        media_key: String::new(),
+        media_title: String::new(),
+    };
     let Some(val) = opts_val else {
-        return Ok(default_contain);
+        return Ok(out);
     };
     if val.is_undefined() || val.is_null() {
-        return Ok(default_contain);
+        return Ok(out);
     }
     if val.is_array() || val.is_function() {
         return Err(format!(
@@ -504,23 +619,74 @@ fn parse_fit_contain(opts_val: Option<&Value<'_>>, default_contain: bool) -> Res
         ));
     };
     let fit_val: Value<'_> = obj.get("fit").map_err(|e| format!("JsError: {e}"))?;
-    if fit_val.is_undefined() || fit_val.is_null() {
-        return Ok(default_contain);
+    if !fit_val.is_undefined() && !fit_val.is_null() {
+        let Some(s) = fit_val.as_string() else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'opts.fit', got {:?}",
+                fit_val.type_of()
+            ));
+        };
+        let fit = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        out.fit_contain = match fit.as_str() {
+            "cover" => false,
+            "contain" => true,
+            other => {
+                return Err(format!(
+                    "InvalidSpec: unsupported opts.fit '{other}'; expected 'cover' or 'contain'"
+                ));
+            }
+        };
     }
-    let Some(s) = fit_val.as_string() else {
-        return Err(format!(
-            "TypeMismatch: expected string for 'opts.fit', got {:?}",
-            fit_val.type_of()
-        ));
-    };
-    let fit = s.to_string().map_err(|e| format!("JsError: {e}"))?;
-    match fit.as_str() {
-        "cover" => Ok(false),
-        "contain" => Ok(true),
-        other => Err(format!(
-            "InvalidSpec: unsupported opts.fit '{other}'; expected 'cover' or 'contain'"
-        )),
+    let radius_val: Value<'_> = obj.get("radius").map_err(|e| format!("JsError: {e}"))?;
+    if !radius_val.is_undefined() && !radius_val.is_null() {
+        let r = radius_val
+            .as_float()
+            .or_else(|| radius_val.as_int().map(f64::from))
+            .ok_or_else(|| {
+                format!(
+                    "TypeMismatch: expected number for 'opts.radius', got {:?}",
+                    radius_val.type_of()
+                )
+            })?;
+        if !r.is_finite() || !(0.0..=64.0).contains(&r) {
+            return Err("InvalidSpec: opts.radius must be finite in [0, 64]".into());
+        }
+        out.radius = r as f32;
     }
+    let mk_val: Value<'_> = obj.get("mediaKey").map_err(|e| format!("JsError: {e}"))?;
+    if !mk_val.is_undefined() && !mk_val.is_null() {
+        let Some(s) = mk_val.as_string() else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'opts.mediaKey', got {:?}",
+                mk_val.type_of()
+            ));
+        };
+        let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        let trimmed = text.trim();
+        if trimmed.len() > 64 {
+            return Err("InvalidSpec: opts.mediaKey exceeds 64 bytes".into());
+        }
+        if !trimmed.is_empty()
+            && !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err("InvalidSpec: opts.mediaKey contains invalid characters".into());
+        }
+        out.media_key = trimmed.to_owned();
+    }
+    let mt_val: Value<'_> = obj.get("mediaTitle").map_err(|e| format!("JsError: {e}"))?;
+    if !mt_val.is_undefined() && !mt_val.is_null() {
+        let Some(s) = mt_val.as_string() else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'opts.mediaTitle', got {:?}",
+                mt_val.type_of()
+            ));
+        };
+        let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        out.media_title = text.chars().take(256).collect();
+    }
+    Ok(out)
 }
 
 /// Installs the global `__lim_media_image` adapter into QuickJS.
@@ -560,8 +726,9 @@ pub(crate) fn install<'js>(
                     let role = parse_role(role_val).map_err(|m| throw_js(&ctx, m))?;
                     let image_slot = to_js_binding(&ctx, eng.extract_slot_image(image_slot_val))?;
                     let alpha_slot = to_js_binding(&ctx, eng.extract_slot_scalar(alpha_slot_val))?;
-                    let fit_contain = parse_fit_contain(opts_val, role.policy().contain)
+                    let opts = parse_bind_options(opts_val, role.policy().contain)
                         .map_err(|m| throw_js(&ctx, m))?;
+                    let fit_contain = opts.fit_contain;
 
                     to_js_binding(
                         &ctx,
@@ -611,6 +778,9 @@ pub(crate) fn install<'js>(
                         MediaImageBinding {
                             node,
                             asset_key,
+                            media_key: opts.media_key,
+                            media_title: opts.media_title,
+                            radius: opts.radius,
                             role,
                             fit_contain,
                             slot: image_slot,
@@ -646,8 +816,9 @@ pub(crate) fn install<'js>(
                     let asset_key =
                         parse_asset_key(&asset_key_val).map_err(|m| throw_js(&ctx, m))?;
                     let role = parse_role(&role_val).map_err(|m| throw_js(&ctx, m))?;
-                    let fit_contain = parse_fit_contain(opts_val.0.as_ref(), role.policy().contain)
+                    let opts = parse_bind_options(opts_val.0.as_ref(), role.policy().contain)
                         .map_err(|m| throw_js(&ctx, m))?;
+                    let fit_contain = opts.fit_contain;
 
                     let mut guard = st
                         .try_borrow_mut()
@@ -655,6 +826,10 @@ pub(crate) fn install<'js>(
                     let Some(binding) = guard.bindings.get_mut(&id) else {
                         return Ok(false);
                     };
+
+                    binding.media_key = opts.media_key;
+                    binding.media_title = opts.media_title;
+                    binding.radius = opts.radius;
 
                     let asset_changed = binding.asset_key != asset_key;
                     let role_changed = binding.role != role;
@@ -794,6 +969,9 @@ mod tests {
             MediaImageBinding {
                 node: root,
                 asset_key: k1.clone(),
+                media_key: String::new(),
+                media_title: String::new(),
+                radius: 16.0,
                 role: ImageRole::Cover,
                 fit_contain: false,
                 slot,
@@ -1174,6 +1352,82 @@ mod tests {
         store.borrow_mut().clear_bindings();
         assert_eq!(store.borrow().len(), 0);
         assert!(!store.borrow().animating());
+        Ok(())
+    }
+
+    #[test]
+    fn visible_media_resolves_cover_anchor_and_unbind_clears() -> Result<()> {
+        let (handle, vm, store) = setup_runtime()?;
+        let url = "https://i0.hdslb.com/bfs/archive/cover-anchor-test.jpg";
+        let key = store.borrow_mut().register_asset(url);
+
+        let script = format!(
+            r#"(() => {{
+                const e = __lim_core.engine;
+                const t = __lim_core.taffy;
+                const root = e.createViewport(0, {{ width: 400, height: 600 }}, 1);
+                const st = t.Style.default();
+                st.size = {{ width: t.Dimension.length(240), height: t.Dimension.length(135) }};
+                st.margin = {{
+                    left: t.LengthPercentageAuto.length(24),
+                    top: t.LengthPercentageAuto.length(48),
+                    right: t.LengthPercentageAuto.length(0),
+                    bottom: t.LengthPercentageAuto.length(0),
+                }};
+                const node = e.createNode(0, st);
+                e.appendChild(root, node);
+                const imgSlot = e.createSlot('image', null);
+                const alphaSlot = e.createSlot('scalar', 1.0);
+                const bound = __lim_media_image.bind(node, {key:?}, 'cover', imgSlot, alphaSlot, {{
+                    fit: 'cover',
+                    width: 240,
+                    height: 135,
+                    radius: 16,
+                    mediaKey: 'BV1ANCHOR0001',
+                    mediaTitle: 'Shared Cover Anchor',
+                }});
+                globalThis.__anchorTest = {{ bound, imgSlot }};
+                return bound.id > 0;
+            }})()"#
+        );
+        assert!(vm.eval::<bool>(&script)?);
+        let slot_id: u32 = vm.eval("globalThis.__anchorTest.bound.id")?;
+        let img_slot = store.borrow().bindings[&slot_id].slot;
+        let test_img = solid_raster(16, 9, [20, 40, 60, 255]);
+        let hit = handle.with_engine(|engine| {
+            engine.set_slot(img_slot, Some(test_img))?;
+            let _ = engine.spatial_snapshot(ViewportId(0))?;
+            Ok(store.borrow().visible_media(
+                engine,
+                ViewportId(0),
+                "BV1ANCHOR0001",
+                Rect::from_wh(400.0, 600.0),
+            ))
+        })?;
+        let hit = hit.expect("mounted mediaKey must resolve visible_media hit");
+        assert_eq!(hit.anchor.radius, 16.0);
+        assert!((hit.anchor.rect.left - 24.0).abs() < 0.5);
+        assert!((hit.anchor.rect.top - 48.0).abs() < 0.5);
+        assert!((hit.anchor.rect.width() - 240.0).abs() < 0.5);
+        assert!((hit.anchor.rect.height() - 135.0).abs() < 0.5);
+        assert_eq!(hit.card.title, "Shared Cover Anchor");
+        assert_eq!(hit.card.cover, url);
+        assert!(hit.image.is_some());
+        assert_eq!(store.borrow().first_media_key().as_deref(), Some("BV1ANCHOR0001"));
+
+        // Unbinding releases the anchor immediately so no stale cover can match after unmount.
+        let unbound: bool = vm.eval("__lim_media_image.unbind(globalThis.__anchorTest.bound.id)")?;
+        assert!(unbound);
+        let after = handle.with_engine(|engine| {
+            Ok(store.borrow().visible_media(
+                engine,
+                ViewportId(0),
+                "BV1ANCHOR0001",
+                Rect::from_wh(400.0, 600.0),
+            ))
+        })?;
+        assert!(after.is_none());
+        assert_eq!(store.borrow().first_media_key(), None);
         Ok(())
     }
 }

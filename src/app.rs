@@ -471,7 +471,7 @@ impl HostApp for MiaoBiliHostApp {
         app.tick_frame(engine, sample);
         app.prepare_scene(engine, true)
             .map_err(|e| HostError::Window(e.to_string()))?;
-        app.maybe_autofill();
+        app.maybe_autofill(engine);
         app.sync_host_outputs(engine);
         Ok(())
     }
@@ -658,6 +658,7 @@ pub struct App {
     ts_hover: Option<NodeId>,
     ts_scroll_animating: bool,
     ts_scroll_tracked: std::collections::HashMap<u32, f32>,
+    scroll_reset_token: u64,
     focus: Option<usize>,
     editor: Editor,
     suggestions: Value,
@@ -864,6 +865,7 @@ impl App {
             ts_hover: None,
             ts_scroll_animating: false,
             ts_scroll_tracked: std::collections::HashMap::new(),
+            scroll_reset_token: 0,
             focus: None,
             editor: Editor::default(),
             suggestions: Value::Null,
@@ -959,6 +961,66 @@ impl App {
             (self.w * self.dpr).round().max(1.0) as u32,
             (self.h * self.dpr).round().max(1.0) as u32,
         ]
+    }
+
+    pub(super) fn primary_ts_scroll_id(&self, engine: &UiEngine) -> Option<u32> {
+        let store = self.scene.script.scroll_store().borrow();
+        if store.is_empty() {
+            return None;
+        }
+        let mut stack = vec![self.scene.root];
+        while let Some(node) = stack.pop() {
+            if let Some(sid) = store.find_by_node(node)
+                && let Some(binding) = store.get(sid)
+                && matches!(
+                    binding.state.config().axes,
+                    lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
+                )
+            {
+                return Some(sid);
+            }
+            if let Ok(children) = engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        None
+    }
+
+    pub(super) fn collect_page_offsets(&self, engine: &UiEngine) -> Offsets {
+        let mut offsets = self.scene.offsets();
+        if !offsets.contains_key("page")
+            && let Some(sid) = self.primary_ts_scroll_id(engine)
+        {
+            let store = self.scene.script.scroll_store().borrow();
+            if let Ok(offset) = store.offset(sid) {
+                offsets.insert("page", offset);
+            }
+        }
+        offsets
+    }
+
+    pub(super) fn scroll_ts_page_to_top(&mut self, engine: &mut UiEngine) -> bool {
+        let Some(sid) = self.primary_ts_scroll_id(engine) else {
+            return false;
+        };
+        let moved = {
+            let mut store = self.scene.script.scroll_store().borrow_mut();
+            let current_y = store.offset(sid).map_or(0.0, |o| o[1]);
+            if current_y <= 0.5 {
+                false
+            } else {
+                let _ = store.scroll_to(sid, engine, [0.0, 0.0]);
+                true
+            }
+        };
+        if moved {
+            self.scroll_reset_token = self.scroll_reset_token.saturating_add(1);
+            self.ts_scroll_tracked.insert(sid, 0.0);
+            let _ = self.scene.script.sync_scroll_offsets(engine, &[(sid, 0.0)]);
+            self.moved();
+            self.invalidate();
+        }
+        moved
     }
 
     fn instant_for_ns(&mut self, now_ns: u64) -> Instant {
@@ -1836,13 +1898,27 @@ impl App {
         self.dirty
     }
 
-    pub(crate) fn maybe_autofill(&mut self) {
+    pub(crate) fn maybe_autofill(&mut self, engine: &UiEngine) {
         let lane_id = if self.screen.route.name == "space"
             && crate::social_ui::is_drawer(&self.screen.route)
         {
             "space.relations"
         } else {
             "page"
+        };
+        let near_end = if let Some(lane) = self.scene.lanes.get(lane_id) {
+            lane.state.max_offset()[1] - lane.state.offset()[1] < 420.
+        } else if lane_id == "page" {
+            self.primary_ts_scroll_id(engine).is_some_and(|sid| {
+                self.scene
+                    .script
+                    .scroll_store()
+                    .borrow()
+                    .get(sid)
+                    .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
+            })
+        } else {
+            false
         };
         if !self.rebuild
             && self.fills < 2
@@ -1851,11 +1927,7 @@ impl App {
             && !self.appending
             && self.error.is_none()
             && self.modal.is_none()
-            && self
-                .scene
-                .lanes
-                .get(lane_id)
-                .is_some_and(|l| l.state.max_offset()[1] - l.state.offset()[1] < 420.)
+            && near_end
         {
             self.fills += 1;
             self.append();

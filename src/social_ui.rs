@@ -2458,12 +2458,12 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
     if clips.is_empty() {
         if ui.loading {
             return h
-                + (crate::tiles::placeholders(ui, a.x, a.y + h, a.w, 8) - row_gap).max(0.)
+                + (social_tiles::placeholders(ui, a.x, a.y + h, a.w, 8) - row_gap).max(0.)
                 + gap;
         }
         return h + empty(ui, a.down(h), "关注列表暂时没有新的视频投稿");
     }
-    h += (crate::tiles::grid(ui, &clips, a.x, a.y + h, a.w) - row_gap).max(0.);
+    h += (social_tiles::grid(ui, &clips, a.x, a.y + h, a.w) - row_gap).max(0.);
     if page.next.is_none() {
         h += gap * 2. + 1. + 24.;
         a.down(h)
@@ -3140,13 +3140,13 @@ pub(crate) fn profile_clips(
             };
             if clips.is_empty() {
                 return if placeholders > 0 {
-                    (crate::tiles::placeholders(ui, a.x, a.y, a.w, placeholders) - row_gap).max(0.)
+                    (social_tiles::placeholders(ui, a.x, a.y, a.w, placeholders) - row_gap).max(0.)
                         + 18.
                 } else {
                     empty(ui, a, message)
                 };
             }
-            let mut h = (crate::tiles::grid(ui, &clips, a.x, a.y, a.w) - row_gap).max(0.);
+            let mut h = (social_tiles::grid(ui, &clips, a.x, a.y, a.w) - row_gap).max(0.);
             if !footer.is_empty() {
                 h += space_end(ui, a.down(h), footer, gap);
             }
@@ -5929,5 +5929,266 @@ mod tests {
         );
         assert!(!is_drawer(&route));
         assert!(!is_drawer(&Route::new("comments", json!({"oidStr":"1"}))));
+    }
+}
+
+/// Temporary M5 clip grid helper isolated inside `social_ui.rs` (deleted in Wave 4
+/// together with `social_ui.rs` once Following/Space migrate to pure TS).
+mod social_tiles {
+    use crate::model::{Action, Card, Route};
+    use crate::ui::Ui;
+    use chrono::{DateTime, Datelike, Local, NaiveDate};
+    use serde_json::{Value, json};
+    use skia_safe::{
+        Color, FontStyle, Rect,
+        font_style::{Slant, Width},
+        textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextDecoration, TextStyle},
+    };
+    use std::rc::Rc;
+
+    const MOBILE: f32 = crate::chrome_metrics::NARROW;
+    const COVER_RATIO: f32 = 9.0 / 16.0;
+
+    const fn layout_px(dp: f32) -> f32 {
+        (dp * 64.0) as i32 as f32 / 64.0
+    }
+
+    fn ink(ui: &Ui<'_>) -> Color {
+        if ui.p.dark { Color::from_rgb(238, 238, 238) } else { ui.p.ink }
+    }
+
+    fn muted(ui: &Ui<'_>) -> Color {
+        if ui.p.dark { Color::from_rgb(154, 154, 154) } else { ui.p.muted }
+    }
+
+    fn string(v: &Value) -> &str {
+        v.as_str().unwrap_or_default().trim()
+    }
+
+    fn count_label(n: u64) -> String {
+        let (divisor, unit) = match n {
+            100_000_000.. => (100_000_000.0, "亿"),
+            10_000.. => (10_000.0, "万"),
+            _ => return n.to_string(),
+        };
+        let value = n as f64 / divisor;
+        let tenths = (value * 10.0).floor();
+        let rounded = tenths as u64 + u64::from(value.mul_add(10.0, -tenths) >= 0.5);
+        format!("{}.{}{unit}", rounded / 10, rounded % 10)
+    }
+
+    fn text_style(size: f32, leading: f32, weight: i32, color: Color) -> TextStyle {
+        let mut style = TextStyle::new();
+        style
+            .set_font_families(crate::ui::FONT_FAMILIES)
+            .set_locale("zh-CN")
+            .set_font_style(FontStyle::new(weight.into(), Width::NORMAL, Slant::Upright))
+            .set_font_size(size)
+            .set_height(leading)
+            .set_height_override(true)
+            .set_half_leading(true)
+            .set_color(color);
+        style
+    }
+
+    fn baseline_offset(p: &Paragraph, line_height: f32) -> f32 {
+        let (_, metrics) = p.get_font_at(0).metrics();
+        let ascent = (-metrics.ascent).round();
+        let descent = metrics.descent.round();
+        let leading = line_height - ascent - descent;
+        ascent + (leading * 0.5).floor() - p.alphabetic_baseline().round()
+    }
+
+    fn shape_label(ui: &Ui<'_>, text: &str, width: f32, style: &TextStyle) -> Rc<Paragraph> {
+        ui.scene.tile_labels.layout(text, width, style, || {
+            let mut p = ParagraphStyle::new();
+            p.set_text_style(style)
+                .set_max_lines(1)
+                .set_ellipsis("…")
+                .set_apply_rounding_hack(false);
+            ParagraphBuilder::new(&p, ui.fonts.clone()).add_text(text).build()
+        })
+    }
+
+    fn draw_label(ui: &mut Ui<'_>, text: &str, x: f32, y: f32, max_w: f32, h: f32, style: &TextStyle) -> f32 {
+        if text.is_empty() || max_w <= 0. {
+            return 0.;
+        }
+        let natural = shape_label(ui, text, 1e6, style);
+        let w = ((natural.longest_line() * 64.0).ceil() / 64.0).min(max_w);
+        let paragraph = if w < natural.longest_line() { shape_label(ui, text, w, style) } else { natural };
+        let lh = layout_px(style.font_size() * style.height());
+        let dy = (h - lh) * 0.5 + baseline_offset(&paragraph, lh);
+        ui.paint(x, y, w, h, |canvas| paragraph.paint(canvas, (0.0, dy)));
+        w
+    }
+
+    fn grid_layout(viewport: f32, width: f32) -> (usize, f32, f32, f32) {
+        let column_gap = if viewport <= MOBILE { 12. } else { 16. };
+        let max_cols = if viewport <= MOBILE { 2 } else if viewport < 1280. { 4 } else { 5 };
+        let columns = if viewport <= MOBILE && width >= 268. {
+            2
+        } else {
+            (((width + column_gap) / (196. + column_gap)).floor() as usize).clamp(1, max_cols)
+        };
+        let cell = (width - column_gap * (columns - 1) as f32) / columns as f32;
+        let row_gap = if viewport <= MOBILE { 20. } else { 24. };
+        (columns, cell, column_gap, row_gap)
+    }
+
+    fn publication(item: &Value) -> Option<NaiveDate> {
+        let ts = ["pubdate", "pubTs"].iter().find_map(|key| {
+            let v = &item[*key];
+            v.as_i64().or_else(|| string(v).parse().ok()).filter(|&n| n > 0)
+        })?;
+        let seconds = if ts >= 1_000_000_000_000 { ts / 1000 } else { ts };
+        DateTime::from_timestamp(seconds, 0).map(|dt| dt.with_timezone(&Local).date_naive())
+    }
+
+    pub(super) fn grid(ui: &mut Ui<'_>, cards: &[Card], x: f32, y: f32, w: f32) -> f32 {
+        if w <= 0.0 || cards.is_empty() {
+            return 0.0;
+        }
+        let (columns, cell, col_gap, row_gap) = grid_layout(ui.w, w);
+        let year = Local::now().year();
+        let mobile = ui.w <= MOBILE;
+        let title_size = if mobile { 13.44 } else { 14.0 };
+        let title_lead = if mobile { 1.42 } else { 1.45 };
+        let meta_size = if mobile { 11.5 } else { 13.0 };
+        let meta_h = layout_px(if mobile { 12. * 1.4 } else { 13. * 1.4 });
+        let cover_h = layout_px(cell * COVER_RATIO);
+        let mut bottom = y;
+        for chunk in cards.chunks(columns) {
+            let top = if bottom > y { bottom + row_gap } else { y };
+            let mut row_bottom = top + cover_h + 8. + layout_px(title_size * title_lead) * 2. + 4. + meta_h;
+            if !ui.visible_band(top, row_bottom - top) {
+                bottom = row_bottom;
+                continue;
+            }
+            for (col, card) in chunk.iter().enumerate() {
+                let left = x + col as f32 * (cell + col_gap);
+                let cover = Rect::from_xywh(left, top, cell, cover_h);
+                let params = match &card.action {
+                    Action::Go(r) | Action::Replace(r) if r.name == "detail" => &r.params,
+                    _ => &Value::Null,
+                };
+                let item = &params["tile"];
+                let mut decor = crate::scene::CoverDecor {
+                    border: if ui.p.dark { Color::WHITE } else { Color::from_rgb(15, 23, 42) }.with_a(20),
+                    ..Default::default()
+                };
+                let bstyle = text_style(11., 1.35, 550, Color::WHITE);
+                if !card.badge.is_empty() {
+                    let p = shape_label(ui, &card.badge, cell - 12., &bstyle);
+                    let bw = ((p.longest_line() * 64.0).ceil() / 64.0 + 12.).min(cell - 12.);
+                    let bh = layout_px(11. * 1.35) + 4.;
+                    let dy = (bh - layout_px(11. * 1.35)) * 0.5 + baseline_offset(&p, layout_px(11. * 1.35));
+                    decor.right = crate::scene::CoverBadge::new((bw, bh), (6., 6.), 6., Color::from_argb(184, 14, 15, 18), move |c| {
+                        p.paint(c, (6., dy));
+                    });
+                }
+                if let Some(n) = item["playCount"].as_u64() {
+                    let txt = count_label(n);
+                    let p = shape_label(ui, &txt, cell - 30., &bstyle);
+                    let bw = ((p.longest_line() * 64.0).ceil() / 64.0 + 23.).min(cell - 12.);
+                    let bh = layout_px(11. * 1.35) + 4.;
+                    let dy = (bh - layout_px(11. * 1.35)) * 0.5 + baseline_offset(&p, layout_px(11. * 1.35));
+                    decor.left = crate::scene::CoverBadge::new((bw, bh), (6., 6.), 6., Color::from_argb(184, 14, 15, 18), move |c| {
+                        crate::icons::draw(c, "play", 4., (bh - 12.) * 0.5, 12., Color::WHITE);
+                        p.paint(c, (17., dy));
+                    });
+                }
+                ui.decorated_cover(card, cover, 16., decor);
+                let cap_y = cover.bottom + 8.;
+                let tstyle = text_style(title_size, title_lead, 500, ink(ui));
+                let title_p = ui.scene.tile_captions.layout(&card.title, cell, &(mobile, None::<usize>, false, ink(ui), muted(ui)), || {
+                    let mut ps = ParagraphStyle::new();
+                    ps.set_text_style(&tstyle).set_max_lines(2).set_ellipsis("…").set_apply_rounding_hack(false);
+                    ParagraphBuilder::new(&ps, ui.fonts.clone()).add_text(&card.title).build()
+                });
+                let line_h = layout_px(title_size * title_lead);
+                let th = title_p.line_number().min(2) as f32 * line_h;
+                let base = baseline_offset(&title_p, line_h);
+                ui.paint(left, cap_y, cell, th, |c| title_p.paint(c, (0., base)));
+                let my = cap_y + th + 4.;
+                let space_tab = ui.route.name == "space" && matches!(string(&ui.route.params["tab"]), "" | "videos");
+                let selected_up = ui.route.name == "following" && !ui.route.params["hostMid"].is_null() && ui.route.params["hostMid"] != 0;
+                let author = if !item.is_object() { card.meta.as_str() } else if space_tab || selected_up { "" } else { string(&item["creator"]) };
+                let mut avail = cell;
+                if let Some(d) = publication(item) {
+                    let ds = d.format(if d.year() == year { "%m-%d" } else { "%y-%m-%d" }).to_string();
+                    let dstyle = text_style(meta_size, 1.4, 400, muted(ui));
+                    let p = shape_label(ui, &ds, cell, &dstyle);
+                    let dw = ((p.longest_line() * 64.0).ceil() / 64.0).min(cell);
+                    draw_label(ui, &ds, left + cell - dw, my, dw, meta_h, &dstyle);
+                    avail -= dw + 6.;
+                }
+                let mid = item["authorId"].as_u64().or_else(|| string(&item["authorId"]).parse().ok()).filter(|n| *n != 0);
+                if !author.is_empty() && avail > 0. {
+                    let mut astyle = text_style(meta_size, 1.4, 400, muted(ui));
+                    if mid.is_some() && ui.hovered(left, my, avail, meta_h) {
+                        astyle.set_color(ink(ui));
+                        astyle.set_decoration_type(TextDecoration::UNDERLINE);
+                        astyle.set_decoration_color(ink(ui));
+                    }
+                    let aw = draw_label(ui, author, left, my, avail, meta_h, &astyle);
+                    if let Some(mid) = mid {
+                        ui.hit(left, my, aw, meta_h, Action::Go(Route::new("space", json!({"mid": mid}))));
+                    }
+                }
+                row_bottom = row_bottom.max(my + meta_h);
+                if !matches!(card.action, Action::None) {
+                    let video_id = string(&params["videoId"]);
+                    let menu = (!video_id.is_empty()).then(|| {
+                        let bvid = string(&item["bvid"]);
+                        Action::Run("ui.tile", json!({
+                            "videoId": video_id,
+                            "bvid": if bvid.is_empty() { video_id } else { bvid },
+                            "aid": item["aid"],
+                            "partId": if item["partId"].is_null() { &params["partId"] } else { &item["partId"] },
+                            "title": card.title,
+                            "authorName": item["creator"],
+                            "authorId": if item["authorId"].is_null() { &params["authorId"] } else { &item["authorId"] },
+                            "coverUrl": card.cover,
+                            "durationMs": item["durationMs"].as_u64().unwrap_or(0),
+                            "anchorRect": {"left": left, "top": top, "right": left + cell, "bottom": row_bottom, "width": cell, "height": row_bottom - top}
+                        }))
+                    });
+                    ui.context_hit(Rect::from_xywh(left, top, cell, row_bottom - top), card.action.clone(), menu);
+                }
+            }
+            bottom = row_bottom;
+        }
+        (bottom - y) + row_gap
+    }
+
+    pub(super) fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, count: usize) -> f32 {
+        if w <= 0.0 {
+            return 0.0;
+        }
+        let (columns, cell, col_gap, row_gap) = grid_layout(ui.w, w);
+        let cols = columns.max(1);
+        let total = count.max(cols).div_ceil(cols) * cols;
+        let cover_h = layout_px(cell * COVER_RATIO);
+        let caption_h = if ui.w <= MOBILE { 54.0 } else { 58.0 };
+        let mut top = y;
+        let mut bottom = y;
+        for i in 0..total {
+            let col = i % cols;
+            if col == 0 && i != 0 {
+                top = bottom + row_gap;
+            }
+            let left = x + col as f32 * (cell + col_gap);
+            bottom = bottom.max(top + cover_h + 8. + caption_h);
+            if !ui.visible_band(top, bottom - top) {
+                continue;
+            }
+            ui.rect(left, top, cell, cover_h, 16.0, ui.p.soft);
+            let cy = top + cover_h + 8.;
+            ui.rect(left, cy + 2., cell, layout_px(12.8), 6., ui.p.soft);
+            ui.rect(left, cy + 20., layout_px(cell * 0.72), layout_px(12.8), 6., ui.p.soft);
+            ui.rect(left, cy + 39., layout_px(cell * 0.48), layout_px(11.2), 5.5, ui.p.soft);
+        }
+        (bottom - y) + row_gap
     }
 }

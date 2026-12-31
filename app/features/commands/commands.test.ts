@@ -154,7 +154,7 @@ test('all CLI destinations compose, including the dynamic alias and panels', () 
     title: '备份与迁移',
   });
 });
-test('tile states, footer and recent shelf never serialize the card array', () => {
+test('pure TS native discovery and profile pages emit zero legacy Plan.rows', () => {
   const snapshot = {
     empty: false,
     hasGrid: true,
@@ -163,23 +163,12 @@ test('tile states, footer and recent shelf never serialize the card array', () =
     userId: '999999999999999999',
     authenticated: true,
   };
-  expect(compose({ ...shell, snapshot }).rows[0]).toMatchObject({
-    content: 'grid',
-    end: true,
-    sentinel: false,
-    gap: 16,
-  });
-  expect(compose({ ...shell, snapshot, route: 'ranking', w: 751 }).rows[0]).toMatchObject({
-    sentinel: true,
-    gap: 18,
-  });
-  expect(
-    compose({ ...shell, snapshot: { ...snapshot, hasGrid: false, next: true } }).rows[0],
-  ).toMatchObject({ content: 'next' });
-  const me = compose({ ...shell, snapshot, route: 'me', w: 1280 });
-  expect(me.surface).toBe('scroll');
-  expect(me.rows).toEqual([]);
-  expect(me.fade).toBe(true);
+  for (const route of ['home', 'ranking', 'search', 'me'] as const) {
+    const plan = compose({ ...shell, snapshot, route, w: 1280 });
+    expect(plan.surface).toBe('scroll');
+    expect(plan.rows).toEqual([]);
+    expect(plan.fade).toBe(route !== 'search');
+  }
 });
 test('system transport is idempotent and cannot bypass queue or live guards', () => {
   const e = {

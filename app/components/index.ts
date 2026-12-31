@@ -95,4 +95,4 @@ export {
   formatPublishDate,
   computeVideoCardHeight,
 } from './VideoCard';
-export type { VideoCardAnchorRect, VideoCardProps } from './VideoCard';
+export type { VideoCardAnchorRect, VideoCardHeightOptions, VideoCardProps } from './VideoCard';

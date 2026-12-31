@@ -4760,8 +4760,6 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
                 );
             }
         }
-    } else if route.name == "search" {
-        crate::search_ui::measure_results(&mut ui, page);
     } else if route.name == "live" {
         let area = crate::social_ui::Area {
             x: 14.,

@@ -226,6 +226,13 @@ pub(crate) fn transform(from: Rect, to: Rect, t: f32) -> skia_safe::Matrix {
     )
 }
 
+/// Follow the search field's lower edge without scaling the list or its hit targets.
+pub(crate) fn body_transform(from: Rect, current: Rect, to: Rect, t: f32) -> skia_safe::Matrix {
+    let distance = (from.bottom - to.bottom).abs();
+    let trailing = (distance * 0.25).min(48.) * t;
+    skia_safe::Matrix::translate((0., (current.bottom - to.bottom) + trailing * (1. - t)))
+}
+
 /// Rebase at the last displayed sample if an inset or layout changes the
 /// destination. Keep the original time base even on consecutive IME frames.
 pub(crate) struct RectFlight {

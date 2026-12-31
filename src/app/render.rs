@@ -77,8 +77,6 @@ pub(super) struct PendingSearchSoften {
 }
 
 pub(super) struct LeavingSearchOverlay {
-    pub parts: Vec<crate::search_ui::Widget>,
-    pub page: std::rc::Rc<Page>,
     pub rect: Rect,
 }
 
@@ -137,7 +135,16 @@ pub(super) use crate::motion::RectFlight as SearchFlight;
 fn is_ts_native_route(name: &str) -> bool {
     matches!(
         name,
-        "me" | "settings" | "login" | "messages" | "downloads" | "plugins" | "plugin"
+        "home"
+            | "ranking"
+            | "search"
+            | "me"
+            | "settings"
+            | "login"
+            | "messages"
+            | "downloads"
+            | "plugins"
+            | "plugin"
     )
 }
 
@@ -315,8 +322,6 @@ fn mount_content(
     if !is_ts_native_route(ui.route.name) {
         ui.mounted_lane(plan, height, |ui| {
             let mut range = y;
-            let mut field = crate::search_ui::Field::default();
-            let mut feed = crate::tiles::GridState::default();
             if error.is_none() || page.has_projection() {
                 for (row, &node) in plan.rows.iter().zip(&plan.children) {
                     if !matches!(row, Row::Gap { .. }) {
@@ -326,11 +331,6 @@ fn mount_content(
                     let area = social_ui::Area { x, y, w };
                     range += match row {
                         Row::Gap { height } => *height,
-                        Row::Tiles(style) => feed.header(ui, page, x, y, w, style),
-                        Row::RankingSummary => feed.issues(ui, page, x, y, w),
-                        Row::TileGrid => feed.cells(ui, page, x, y, w),
-                        Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
-                        Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
                         Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
                         Row::Activity => {
                             let dy = fixed_following + plan.spacing;
@@ -1119,10 +1119,20 @@ impl App {
             self.coarse,
             keep_sheet,
         );
+        let ts_scrollable = self.primary_ts_scroll_id(engine).is_some_and(|id| {
+            self.scene
+                .script
+                .scroll_store()
+                .borrow()
+                .get(id)
+                .is_some_and(|c| c.state.max_offset()[1] > 0.)
+        });
         let page_scrollable = self.scene.lanes.get("page").map_or_else(
             || {
-                matches!(route.name, "home" | "following")
-                    && (!current.page.cards().is_empty() || !current.page.activity.is_empty())
+                ts_scrollable
+                    || (matches!(route.name, "home" | "following")
+                        && (!current.page.cards().is_empty()
+                            || !current.page.activity.is_empty()))
             },
             |lane| lane.state.max_offset()[1] > 0.,
         );
@@ -1288,20 +1298,29 @@ impl App {
             // are final states. Never let the shell start another automatic flight.
             state["transition"] = json!({"kind": "none", "elapsedMs": 0})
         }
+        let restore_saved_offsets = self.offsets.is_some();
+        let pre_rebuild_offsets = if self.rebuild {
+            Some(
+                self.offsets
+                    .take()
+                    .unwrap_or_else(|| self.collect_page_offsets(engine)),
+            )
+        } else {
+            None
+        };
         let scene = &mut self.scene;
         // Save the outgoing geometry and release native children before a
         // reactive scope can unmount its attachment. Sampling-only frames
         // reuse the committed tree and keep their native children.
-        let offsets = if self.rebuild {
+        let offsets = if let Some(mut offsets) = pre_rebuild_offsets {
             scene.momentum.clear();
-            if self.offsets.is_none() {
+            if !restore_saved_offsets {
                 for (&key, lane) in &scene.lanes {
                     if lane.state.is_dragging() || lane.state.is_animating() {
                         scene.momentum.insert(key, lane.state.clone());
                     }
                 }
             }
-            let mut offsets = self.offsets.take().unwrap_or_else(|| scene.offsets());
             if let Some(base) = backing {
                 for (&key, &value) in &base.offsets {
                     offsets.entry(key).or_insert(value);
@@ -1468,26 +1487,77 @@ impl App {
                     &mut panel_host,
                 )
             });
+            let initial_scroll_y = ui.offsets.get("page").map_or(0.0, |o| o[1]);
+            let home_data = (route.name == "home").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m3_projection::home_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    &settings,
+                    ui.loading,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let ranking_data = (route.name == "ranking").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m3_projection::ranking_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    &settings,
+                    ui.loading,
+                    ui.scene.preferences.queue,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let search_data = (route.name == "search").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m3_projection::search_page_projection(
+                    &ui.scene.script.program(),
+                    &route,
+                    &page,
+                    ui.draft,
+                    ui.editing,
+                    self.editor.composing,
+                    ui.loading,
+                    ui.pending,
+                    ui.scene.preferences.history,
+                    settings["showSearchDiscovery"] == true,
+                    None,
+                    ime,
+                    self.coarse,
+                    initial_scroll_y,
+                    &mut store,
+                )
+            });
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
-                "viewportHeight":if ime>0.{(h-ime.max(sb)).max(1.)}else{h},"h":h,
+                "viewportHeight":if route.name == "search" && ime>0.{(h-ime.max(sb)).max(1.)}else{h},"h":h,
                 "route":route.name,"params":{"roomId":route.params["roomId"],"extension":route.params["extension"],
                     "section":route.params["section"],"tab":route.params["tab"],"pick":!s(&route.params["pick"]).is_empty(),"readOnly":route.params["readOnly"]==true,"subscribed":route.params["subscribed"]==true,
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
                     "me":me,
+                    "homeData":home_data,
+                    "rankingData":ranking_data,
+                    "searchData":search_data,
                     "settingsData":settings_data,
                     "loginData":login_data,
                     "messagesData":messages_data,
                     "downloadsData":downloads_data,
                     "pluginsData":plugins_data,
                     "pluginDetailData":plugin_detail_data,
-                    "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
                     "community":social_ui::facts(&ui,&page),
                     "stage":crate::watch::stage_facts(&ui),"attached":in_stage,
-                    "search":crate::search_ui::facts(&ui,&page),
                     "library":crate::library_ui::facts(&ui,&page),
                     "pluginId":has_plugin_id,
                     "empty":!page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a|!a.is_empty()),
@@ -1648,11 +1718,24 @@ impl App {
                     &mut self.pending_search_soften,
                 );
                 if let Some(leaving) = &self.leaving_search_overlay {
-                    crate::search_ui::render_leaving_idle(
+                    let lr = leaving.rect;
+                    let trailing = Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
+                    let (shift, alpha) = (ui.scene.search_chrome_shift, ui.scene.search_chrome_alpha);
+                    crate::controls::layer(
                         &mut ui,
-                        &leaving.page,
-                        leaving.rect,
-                        &leaving.parts,
+                        Some(shift),
+                        None,
+                        false,
+                        |ui| {
+                            crate::components::glass_icon_button(
+                                ui,
+                                trailing,
+                                "close",
+                                !ui.p.dark,
+                                Some(alpha),
+                                Action::None,
+                            );
+                        },
                     );
                 }
             }
@@ -1661,8 +1744,13 @@ impl App {
                     .scene
                     .lanes
                     .get("page")
-                    .map_or(0., |l| l.state.offset()[1]);
-                ui.scene.search_rect = ui.scene.search_rect.map(|r| r.with_offset((0., -scroll)));
+                    .map_or(initial_scroll_y, |l| l.state.offset()[1]);
+                let idle = s(&route.params["query"]).is_empty()
+                    || (route.params["literal"] != true && page.extra["link"] == true);
+                let base = crate::m3_projection::search_bar_rect(
+                    layout.x, layout.y, layout.w, h, ime, sb, idle,
+                );
+                ui.scene.search_rect = Some(base.with_offset((0., -scroll)));
             }
             let stage = slot;
             if !in_stage {
@@ -2268,7 +2356,7 @@ impl App {
                     field.left - dest.left,
                     field.center_y() - dest.center_y(),
                 ));
-                body_motion = crate::search_ui::body_transform(flight.initial, field, dest, p);
+                body_motion = crate::motion::body_transform(flight.initial, field, dest, p);
                 search_bg_alpha = if self.leaving_search_bg.is_some() {
                     crate::motion::smooth(1. - tp)
                 } else if idle_search {
@@ -2305,7 +2393,7 @@ impl App {
             } else {
                 (origin, dest)
             };
-            crate::search_ui::transform(origin, dest, t)
+            crate::motion::transform(origin, dest, t)
         } else {
             if let Some((_, start)) = &self.previous
                 && self.leaving_search_bg.is_some()
@@ -2441,8 +2529,18 @@ impl App {
         } else {
             None
         };
-        let focus = if !is_composite
-            && let Some(id) = self.focus.and_then(|i| self.scene.order.get(i)).copied()
+        let focus_id = if !is_composite {
+            self.focus.and_then(|i| {
+                if !self.scene.order.is_empty() {
+                    self.scene.order.get(i).copied()
+                } else {
+                    self.focusable_nodes(engine).get(i).copied()
+                }
+            })
+        } else {
+            None
+        };
+        let focus = if let Some(id) = focus_id
             && let Some(rect) = self.scene.bounds(engine, id)
         {
             Some((rect, p.ink))
@@ -2504,7 +2602,7 @@ impl App {
         #[cfg(target_os = "android")]
         self.capture_pending_screenshot(gpu.direct_context_mut());
         if let Some(req) = self.pending_search_soften.take() {
-            let (pic, softened) = match crate::search_ui::soften_with_context(
+            let (pic, softened) = match super::cover::soften_with_context(
                 gpu.direct_context_mut(),
                 &req.source,
                 req.w,

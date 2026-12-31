@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 mod browse;
-#[cfg(test)]
-pub(crate) use browse::DiscoveryCache;
 pub(crate) use browse::{FeedPlan, LoadPlan, ReadResources, feed_input, plan, token};
 mod comments;
 pub(crate) use comments::{CommentQuery, comment_query, discussion_input, id as social_id};

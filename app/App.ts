@@ -589,11 +589,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   return {
     root,
     update,
-    present(
-      input: Parameters<ReturnType<typeof MainLayout>['present']>[0],
-      motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
-    ) {
-      const result = page.present(input, motion);
+    present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
+      const result = page.present(input);
       syncObservedLayouts(viewport, true);
       return result;
     },
@@ -622,18 +619,11 @@ export const bridge = {
     binding?.receive?.(state.snapshot);
     return compose({ ...state, ...binding?.project(), queueVisible: selectors.queueVisible });
   },
-  present(
-    input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchFacts },
-    motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
-  ) {
+  present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchFacts }) {
     if (!app) throw new Error('Missing application mount');
     const { video, ...address } = input;
     const model = video && selectors.presentation();
     const summary = video && selectors.queue();
-    const search = address.snapshot?.search;
-    if (search && address.route === 'search') {
-      search.suggest = search.suggest && selectors.suggestVisible(Number(address.generation));
-    }
     const media =
       video &&
       watchFromFacts(
@@ -716,23 +706,39 @@ export const bridge = {
             },
           };
         }
+      } else if (address.route === 'search' && snapshot.searchData) {
+        const prev = snapshot.searchData;
+        const suggestVisible = selectors.suggestVisible(Number(address.generation));
+        const openOverride = selectors.searchOpen();
+        const nextShowSuggestions = prev.showSuggestions && suggestVisible;
+        const nextFiltersOpen =
+          openOverride !== undefined
+            ? openOverride && prev.filterRows.length > 0
+            : prev.filtersOpen;
+        if (nextShowSuggestions !== prev.showSuggestions || nextFiltersOpen !== prev.filtersOpen) {
+          snapshot = {
+            ...snapshot,
+            searchData: {
+              ...prev,
+              showSuggestions: nextShowSuggestions,
+              filtersOpen: nextFiltersOpen,
+            },
+          };
+        }
       }
     }
-    const page = app.present(
-      {
-        ...address,
-        ...(snapshot !== undefined ? { snapshot } : {}),
-        reading,
-        inbox:
-          address.route === 'messages'
-            ? { counts: unreadCounts, unsupported: unsupportedNotice }
-            : undefined,
-        searchOpen: selectors.searchOpen(),
-        queueVisible: selectors.queueVisible,
-        preferenceValues: prefValues,
-      },
-      motion,
-    );
+    const page = app.present({
+      ...address,
+      ...(snapshot !== undefined ? { snapshot } : {}),
+      reading,
+      inbox:
+        address.route === 'messages'
+          ? { counts: unreadCounts, unsupported: unsupportedNotice }
+          : undefined,
+      searchOpen: selectors.searchOpen(),
+      queueVisible: selectors.queueVisible,
+      preferenceValues: prefValues,
+    });
     return { ...page, media };
   },
   login: loginEvent,

@@ -72,7 +72,7 @@ pub(super) fn identity(route: &Route) -> Value {
     if route.name == "search" {
         params.remove("order");
         params.remove("tab");
-        if let Value::Object(search) = crate::search_ui::search_projection(&route.params) {
+        if let Value::Object(search) = crate::m3_projection::search_projection(&route.params) {
             params.extend(search);
         }
     }
@@ -557,7 +557,7 @@ impl App {
     "sameVideo":!old["videoId"].is_null()&&old["videoId"]==data["videoId"],"samePart":old["partId"]==data["partId"],
     "supplemented":old["supplemented"]==true,"oldRelation":old["detail"]["relation"].is_object(),"newRelation":data["detail"]["relation"].is_object(),
     "missingFolders":data["folders"].is_null()&&old["folders"].is_array(),"waiting":old["auth"]["status"]=="waiting",
-    "completed":data["qrCompleted"]==true,"jump":self.screen.route.name=="search"&&crate::search_ui::is_jump(s(&p["query"])),
+    "completed":data["qrCompleted"]==true,"jump":self.screen.route.name=="search"&&crate::m3_projection::is_jump(s(&p["query"])),
     "seek":p["startMs"].as_u64().is_some(),"room":p["roomId"].as_u64().is_some()}))
     }
 }

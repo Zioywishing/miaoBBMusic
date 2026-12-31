@@ -21,10 +21,10 @@ import { Login, mountLoginPage } from '../pages/Login';
 import { Plugins, mountPluginsPage } from '../pages/Plugins';
 import { Plugin, mountPluginDetailPage } from '../pages/Plugin';
 import { type Plan, type Snapshot } from '../contracts/sections';
-import { Search, model as SearchModel, addressKeys } from '../pages/Search';
+import { Search, model as SearchModel, addressKeys, mountSearchPage } from '../pages/Search';
 import { Me, mountMePage } from '../pages/Me';
-import { Home } from '../pages/Home';
-import { Ranking } from '../pages/Ranking';
+import { Home, mountHomePage } from '../pages/Home';
+import { Ranking, mountRankingPage } from '../pages/Ranking';
 import { Settings, model as SettingsModel, mountSettingsPage } from '../pages/Settings';
 import type { Route } from './routes';
 import type { Controls } from '../composables/useControls';
@@ -128,6 +128,9 @@ export interface MountedNativePage {
 }
 
 export type NativePageRoute =
+  | 'home'
+  | 'ranking'
+  | 'search'
   | 'me'
   | 'settings'
   | 'login'
@@ -138,6 +141,9 @@ export type NativePageRoute =
 
 export function isNativePage(route: string): boolean {
   switch (canonical(route as Dest)) {
+    case 'home':
+    case 'ranking':
+    case 'search':
     case 'me':
     case 'settings':
     case 'login':
@@ -159,6 +165,9 @@ export function resolveNativeRoute(
     return state.snapshot?.pluginId ? 'plugin' : 'plugins';
   }
   switch (name) {
+    case 'home':
+    case 'ranking':
+    case 'search':
     case 'me':
     case 'settings':
     case 'login':
@@ -177,6 +186,12 @@ export function mountNativePage(
   ctx: NativePageContext,
 ): MountedNativePage | null {
   switch (canonical(route as Dest)) {
+    case 'home':
+      return mountHomePage(scope, ctx);
+    case 'ranking':
+      return mountRankingPage(scope, ctx);
+    case 'search':
+      return mountSearchPage(scope, ctx);
     case 'me':
       return mountMePage(scope, ctx);
     case 'settings':
