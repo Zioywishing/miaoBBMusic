@@ -70,6 +70,24 @@
 - **视觉误差策略**：允许从旧 Rust 绝对坐标迁向 Taffy Flex/Grid 带来的 `≤ 1~2 dp` 非结构性细微误差，但**零破版、零重叠、零缺图/缺图标、零主题错色、零热区偏离**；
 - 严格遵守 `tests/test_vm_contract.py` 与 `tests/refactor/ownership.py`，不向 TS 泄露私有本地路径、凭据或开放式泛型方法。
 
+### 5. Wave 3.1 起强制执行的 5 条硬架构红线 + 5 条运行态正确性不变量（一票否决）
+1. **零 Rust 业务/文案回流**：`src/*projection*.rs` 与 `src/bindings/ui_intents.rs` 严禁包含中文 UI 文案、单位/时间/播放量格式化、错误码翻译、Tab 过滤、操作策略、下拉菜单/确认框文案拼装；严禁纯前端 UI 态（展开筛选、输入草稿、隐藏联想、打开选择菜单等）经 `ui_intents` 往返 Rust。Rust 只做 **脱敏 + `assetKey` 租约句柄化 + 权威能力写校验**。
+2. **零时钟逐帧进 JS 与 `SkPicture` 重录**：`app/` 禁止新增时钟驱动的 `.sample(now)` / `ScalarMotion` / 靠 `elapsedMs` 每帧回调 JS 推演动画；`createPicture` 依赖禁止接入高频动画 signal；动画期间禁止 `src/app/render.rs` 回退到全量 JSON 序列化。所有时钟动效走原生 `lim-motion` Slot（`Spring`/`Elastic`/`Hero`/`LiquidLens`/`Tween`/`Clock`），仅在动画结束时通过带运行版本的 `drainSettled()` 单次通知 JS 清理。
+3. **领域状态单源收敛（`createOwners.ts` 唯一图）**：应用级业务领域状态必须统一收口在 `app/createOwners.ts` 单例图（禁止同领域出现新旧双套 Store，如 `downloads`、`settings` 分裂）；页面 `view.ts` 禁止局部 `new` 业务 Domain Store，只允许接收注入的只读 `Accessor<T>` + 公开语义命令，视图内仅保留极薄的临时交互态（勾选集合、折叠开关、输入草稿）。
+4. **布局纯净与反巨石**：浮层/壳层**内部子元素**必须使用 Taffy Flex/Grid，禁止手算子项 `left/width`；禁止绕过 `app/components/` 在页面私造重复按钮/胶囊/锚点测量；新增/重构页面视图严禁堆砌 2,000–4,000 行巨石文件，按功能分区拆分清晰子模块；`SelfRRect` 反哺后禁止新增非必要的 `observeNodeLayout`。
+5. **纯 TS 页脱离旧 `Plan` 胶水 & 通用运行态不变量**：
+   - **一个活动输入目标只有一个权威编辑会话**（桌面 IME 与 Android 原生编辑器全闭环，含 UTF-16 选区/composing/focus/blur/generation 互斥）；
+   - **一次指针序列只有一条合法 `visual_path()` 及统一终止清理**（右键不误触发普通 `Click`，Drag 在确认方向后才抢占 Scroll，全分支释放 `Press`/`Drag` 并传递真实事件时间戳）；
+   - **滚动实际位置以原生物理状态为唯一事实源**（禁止 `animateTo` 提前写 TS offset 导致白屏，边界夹紧/终态必回写，显式主滚动容器身份，扣除动态 Header 偏移）；
+   - **跨语言资源有明确所有者、租约/版本与销毁失败可重试语义**（禁止在销毁成功前提前置空句柄，`MediaImageStore` 保护存活投影租约与清晰度升级，`ExtensionPanel` 清理图片缓存并校验 `(mount, revision)`）；
+   - **所有纯 TS 页面统一承接 `LoadFailure`（首屏/刷新/追加）与重试入口**，不得再依赖旧 `legacyScrolling()` 专属重试卡。
+
+### 6. LIM / LIM-TS 反哺策略（Fix-Upstream-In-Wave）
+- 自 Wave 3.1 起正式解除“禁碰 `lim/`”临时冻结：**后续波次凡遇到缺失的通用底层渲染/布局/动效/滚动/输入原语，必须直接在当前波次内反哺 `lim/`**，严禁再在 MiaoBili 应用层写绕路 hack（也不再因此另开专门清理波次）；
+- **纯净边界**：写入 `lim/` 的代码必须 100% 领域无关，严禁混入任何 MiaoBili 业务命名、文案、主题硬编码或页面逻辑；
+- **必过门禁**：凡触碰 `lim/` 的提交必须同时通过 `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target just check-lim` 与 `just check`；
+- **暂缓边界**：将 MiaoBili L1/L2 组件抽包为 `@lim/signals-primitives` 明确延后至 Wave 5（M6）全量收官后再议，Wave 3.1–5 不做抽包。
+
 ---
 
 ## 三、阶段划分：M0 试点 + M1–M6 全量接力
@@ -136,10 +154,14 @@
   - **严禁并行 Paseo 子 Agent 同时运行 `cargo test` 或 `cargo build`**（避免 4 核 OOM/颠簸）；
   - 子 Agent 仅负责各自互不重叠文件目录内的 TS/Rust 编码，并运行轻量 `bun run typecheck && bun test <本模块>`；
   - 统一由每波总调度 Agent 独占 `CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target` 增量缓存、共享集成文件（`Cargo.toml`、`Cargo.lock`、`src/script.rs`、`src/app.rs`、`src/app/render.rs`、`src/app/input.rs`、`src/bindings/view.rs`、`src/bindings/ui_intents.rs`、`app/layouts/MainLayout.ts`、`app/router/pages.ts`、`app/App.ts`、`app/components/index.ts`），集中执行 `cargo test --locked`、`compare.py` 与 `git commit`。
-- **5 波次高并行路线（严守 M1 → M6 提交顺序）**：
+- **5 波次高并行路线（严守 M1 → M6 提交顺序，Wave 3 后插队 Wave 3.1 清淤与独立终审）**：
   - **Wave 1**：M1 全局壳层与浮层 + 全局二级公共原语（`Switch`/`Tabs`/`Badge`/`Chip`/`SectionHeader`/`EmptyState`/`Text` 省略号）+ `lim-text-input-rquickjs` & `<TextInput>` + `VirtualGrid`/`VirtualList`/`<VideoCard>`（5 路并行 → 提交 M1）
   - **Wave 2**：M2 轻页面集群（`Settings`、`Login`、`Messages`、`Downloads`、`Plugins` & `Plugin`，5 路并行 → 提交 M2）
   - **Wave 3**：M3 发现与搜索（`Home`/`Ranking`/`Search`）+ M4 媒体库（`Favorites`/`History`/`WatchLater`）跨阶段 5 路并行 → 按章程顺序依次收口 **M3 commit**、**M4 commit**，并运行首次 release `examples/perf` 配对基准
-  - **Wave 4**：M5 社区与图文 8 页（`Following`、`Space` & `Collection`、`Groups`、`Dynamic`/`Article`/`Comments`/`Image`，4 路并行 → 提交 M5）
-  - **Wave 5**：M6 播放核心（`VideoDetail`/`Player`、`PlayerControls`、`Drawer`/`TrackPanel`、`Live`，4 路并行）+ 总清场（删除 `WidgetTree`/`Plan.rows`/`src/ui.rs`/`src/components.rs`/`scene.actions`）+ 终验全量 `compare.py` & release `examples/perf` & APK 校验 → 提交 M6
+  - **Wave 3.1（紧急止血、LIM 反哺与全仓含 W3 架构清淤 — 分 3 个干净上下文子波串行推进，完成后经 `codex/gpt-6.3-astra` High 独立只读终审并强暂停等人工拍板）**：
+    - **Wave 3.1-A（正确性止血）**：`TextInput` ↔ `ActiveTextFieldBridge` ↔ 桌面/Android IME 真实闭环；`src/app/input.rs` 真实 `visual_path()`、右键隔离、Drag 方向竞争、全终止分支 `Press` 清理与真实时间戳；`lim-scroll` 完整状态事件契约（实际偏移、边界夹紧、终态回写、销毁清理 `ts_scroll_tracked`）、修复 `animateTo` 提前切窗白屏/动态 Header 偏移/固定行高分支/显式主滚动器；恢复纯 TS 页通用 `LoadFailure` + `RetryState`。
+    - **Wave 3.1-B（LIM 反哺 + 消除逐帧 JS 动画 + 生命周期加固）**：反哺 `SelfRRect`（布局/绘制/裁剪/命中一致）、`lim-ui-core` `PushGroupLayer` `opacity >= 1.0` 跳过无意义 `save_layer`、Taffy `Position` 枚举与 Mock ABI 对齐、`LimText` 原生 ellipsis、`lim-motion` 原生 `Tween` + 带运行版本 `drainSettled()` + 修复 `Clock` 唤醒调度、`InteractionRegistry` 批处理、`PathSpec` SVG / `LinearGradient`；彻底替换 7 壳层/浮层 `.sample(now)` 逐帧 JS 循环、`NavigationBar` 图标拆静态节点 + Slot（0 `SkPicture` 重录）、`NavigationBar`/`MiniPlayer` 内部改 Taffy Flex、解除 `render.rs` 动画期整包 JSON 重序列化；修补 `MediaImageStore` 投影租约/清晰度重评估/裁剪锚点、`ExtensionPanelHostStore` 图片清理与 `(mount, revision)` 校验、8 个业务 native 包装器销毁失败可重试、关键删改 Intent 改稳定 `id` + 统一长度校验、稳定节点焦点与基础 `A11yAction` 路由。
+    - **Wave 3.1-C（全仓含 M0–M4/W3 架构清淤 + 运行态回归 + 二轮 `perf`）**：收敛 `downloads`、`settings` 及已迁页面领域状态归口 `createOwners.ts` 单例图、`MainLayout`/`router/pages` 收紧纯 TS 页脱离旧 `compose()`；`m2/m3/m4_projection.rs` 与 `ui_intents.rs` 彻底去中文文案/去格式化/去过滤策略/去菜单拼装/去纯 UI 态往返；沉降重复原语到 `app/components/` 并合理拆分 2,000–4,000 行巨石视图；补齐运行态一致性与全资源计数回归 + 二轮 release `examples/perf` 配对基准（对比 Wave 3 首轮数据）。
+  - **Wave 4（暂缓，待 Wave 3.1 独立审查确认后启动）**：M5 社区与图文 8 页（`Following`、`Space` & `Collection`、`Groups`、`Dynamic`/`Article`/`Comments`/`Image`，4 路并行 → 提交 M5）
+  - **Wave 5（暂缓）**：M6 播放核心（`VideoDetail`/`Player`、`PlayerControls`、`Drawer`/`TrackPanel`、`Live`，4 路并行）+ 总清场（删除 `WidgetTree`/`Plan.rows`/`src/ui.rs`/`src/components.rs`/`scene.actions`、`src/chrome_metrics.rs`、`src/drawer_extensions.rs`）+ 终验全量 `compare.py` & release `examples/perf` & APK 校验 → 提交 M6
 - **波次换鲜接力**：每一波结束提交 Git 并更新 `docs/ts-ui-migration-progress.md`，由护航协调器复核 6 道门禁后拉起全新干净上下文的下一波总调度接力推进。
