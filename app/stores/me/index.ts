@@ -1,10 +1,20 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { IconName } from '../../components/icons/lucide';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type { MeProjection, MeRecentItem, MeRecentTarget, MeStoreInput } from '../../contracts/me';
 import { emitUiIntent, type UiIntent, type UiIntentParams } from '../../native/uiIntents';
 import { numberKey } from '../../router/routes';
 
 export type { MeProjection, MeRecentItem, MeRecentTarget, MeStoreInput };
+
+export type MeSyncInput = MeStoreInput & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
 
 export interface MeProfileView {
   readonly guest: boolean;
@@ -31,12 +41,16 @@ export interface MeSettingsLinkItem {
 
 export interface MeStore {
   readonly profile: Accessor<MeProfileView>;
+  readonly pending: Accessor<boolean>;
+  readonly hasLoadedData: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly showRecent: Accessor<boolean>;
   readonly recentPending: Accessor<boolean>;
   readonly recentItems: Accessor<readonly MeRecentItem[]>;
   readonly shortcuts: Accessor<readonly MeShortcutItem[]>;
   readonly settingsLinks: Accessor<readonly MeSettingsLinkItem[]>;
-  sync(input: MeStoreInput): void;
+  sync(input: MeSyncInput, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   openProfile(): void;
   openShortcut(dest: MeShortcutDest): void;
   openSettingsLink(dest: MeSettingsLinkDest): void;
@@ -97,7 +111,8 @@ function sameRecentList(a: readonly MeRecentItem[], b: readonly MeRecentItem[]):
 
 export function createMeStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initial?: MeStoreInput,
+  initial?: MeSyncInput,
+  initialLoadFailure?: LoadFailure | null,
 ): MeStore {
   const authenticated = signal(false);
   const userId = signal('0');
@@ -106,6 +121,7 @@ export function createMeStore(
   const name = signal('');
   const avatarAsset = signal('');
   const recent = signal<readonly MeRecentItem[]>(EMPTY_RECENT);
+  const loadFailure = signal<LoadFailure | null>(null);
 
   const profile = computed<MeProfileView>((prev) => {
     const guest = !authenticated();
@@ -137,13 +153,14 @@ export function createMeStore(
     return next;
   });
 
+  const hasLoadedData = computed<boolean>(() => recent().length > 0 || !empty());
   const showRecent = computed<boolean>(() => !empty() || pending());
   const recentPending = computed<boolean>(() => empty() && pending());
   const recentItems = computed<readonly MeRecentItem[]>(() => recent());
   const shortcuts: Accessor<readonly MeShortcutItem[]> = () => ME_SHORTCUTS;
   const settingsLinks: Accessor<readonly MeSettingsLinkItem[]> = () => ME_SETTINGS_LINKS;
 
-  function sync(input: MeStoreInput): void {
+  function sync(input: MeSyncInput, explicitFailure?: LoadFailure | null): void {
     const nextAuth = Boolean(input.authenticated);
     const nextUserId = nextAuth ? numberKey(input.userId) : '0';
     const nextEmpty = Boolean(input.empty);
@@ -151,6 +168,9 @@ export function createMeStore(
     const nextName = input.me?.name ?? '';
     const nextAvatar = input.me?.avatarAsset ?? '';
     const nextRecent = input.me?.recent ?? EMPTY_RECENT;
+    const nextLoadFailure = normalizeLoadFailure(
+      explicitFailure !== undefined ? explicitFailure : input.loadFailure,
+    );
 
     batch(() => {
       if (untrack(authenticated) !== nextAuth) authenticated(nextAuth);
@@ -162,7 +182,19 @@ export function createMeStore(
       if (!sameRecentList(untrack(recent), nextRecent)) {
         recent(nextRecent.length === 0 ? EMPTY_RECENT : nextRecent.slice());
       }
+      if (!sameLoadFailure(untrack(loadFailure), nextLoadFailure)) {
+        loadFailure(nextLoadFailure);
+      }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailure)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
   }
 
   function openProfile(): void {
@@ -215,17 +247,26 @@ export function createMeStore(
   }
 
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (normalized !== null) {
+      loadFailure(normalized);
+    }
   }
 
   return {
     profile,
+    pending,
+    hasLoadedData,
+    loadFailure,
     showRecent,
     recentPending,
     recentItems,
     shortcuts,
     settingsLinks,
     sync,
+    retry,
     openProfile,
     openShortcut,
     openSettingsLink,

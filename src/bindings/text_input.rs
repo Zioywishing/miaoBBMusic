@@ -1,22 +1,28 @@
 //! QuickJS text input adapter and host IME synchronization bridge.
 //!
-//! Delegates `__lim_text_input` installation directly to `lim-text-input-rquickjs`
-//! and provides pure, UTF-16-safe bidirectional synchronization helpers between
-//! `lim_input::ImeState` and `TextInputAdapterStore` with zero echo loops.
+//! Delegates `__lim_text_input` core editing primitives to `lim-text-input-rquickjs`,
+//! augments the global with explicit host focus/blur/detach/programmatic-sync hooks,
+//! and provides UTF-16-safe bidirectional synchronization between `lim_input::ImeState`
+//! and `TextInputAdapterStore` with zero echo loops and strict generation/connection
+//! isolation across routes, accounts, and component lifetimes.
 
 #![forbid(unsafe_code)]
 
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
-use lim_input::{ImeSelection, ImeState, Utf16Range};
-use lim_rquickjs::rquickjs::{self, Ctx};
+use lim_input::{ImeConnectionId, ImeSelection, ImeState, Utf16Range};
+use lim_rquickjs::EngineHandle;
+use lim_rquickjs::rquickjs::{self, Ctx, Exception, Function, Object, Value};
 use lim_text_input::{
     TextAffinity, TextEditAction, TextEditEffects, TextEditingValue, TextInputError, TextRange,
     TextSelection, utf16_len, utf16_range_to_utf8, utf16_to_utf8,
 };
+use lim_ui_core::NodeId;
 
 pub(crate) use lim_text_input_rquickjs::TextInputAdapterStore;
+
+const MAX_PLACEHOLDER_BYTES: usize = 512;
 
 const fn to_input_affinity(affinity: TextAffinity) -> lim_input::TextAffinity {
     match affinity {
@@ -44,48 +50,306 @@ fn value_to_ime_state(val: &TextEditingValue) -> ImeState {
     }
 }
 
-/// Installs the global `__lim_text_input` namespace backed by `store`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn install<'js>(
-    ctx: &Ctx<'js>,
-    store: Rc<RefCell<TextInputAdapterStore>>,
-) -> rquickjs::Result<()> {
-    lim_text_input_rquickjs::install(ctx, store)
+fn throw_js<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> rquickjs::Error {
+    Exception::throw_message(ctx, msg.as_ref())
+}
+
+fn parse_u32(val: &Value<'_>, field: &str) -> std::result::Result<u32, String> {
+    if let Some(i) = val.as_int()
+        && i >= 0
+    {
+        return Ok(i as u32);
+    }
+    if let Some(f) = val.as_float()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= 0.0
+        && f <= f64::from(u32::MAX)
+    {
+        return Ok(f as u32);
+    }
+    Err(format!(
+        "TypeMismatch: expected non-negative integer for '{field}', got {:?}",
+        val.type_of()
+    ))
+}
+
+fn parse_i32_default(obj: &Object<'_>, field: &str, default: i32) -> i32 {
+    let Ok(val) = obj.get::<_, Value<'_>>(field) else {
+        return default;
+    };
+    if let Some(i) = val.as_int() {
+        return i;
+    }
+    if let Some(f) = val.as_float()
+        && f.is_finite()
+    {
+        return f as i64 as i32;
+    }
+    default
+}
+
+fn parse_f32_default(obj: &Object<'_>, field: &str, default: f32) -> f32 {
+    let Ok(val) = obj.get::<_, Value<'_>>(field) else {
+        return default;
+    };
+    if let Some(i) = val.as_int() {
+        return i as f32;
+    }
+    if let Some(f) = val.as_float()
+        && f.is_finite()
+        && f > 0.0
+    {
+        return f as f32;
+    }
+    default
+}
+
+fn parse_string_default(obj: &Object<'_>, field: &str) -> String {
+    let Ok(val) = obj.get::<_, Value<'_>>(field) else {
+        return String::new();
+    };
+    let Some(s) = val.as_string() else {
+        return String::new();
+    };
+    let Ok(text) = s.to_string() else {
+        return String::new();
+    };
+    if text.len() <= MAX_PLACEHOLDER_BYTES {
+        text
+    } else {
+        let mut end = MAX_PLACEHOLDER_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    }
+}
+
+/// Authoritative identity & visual metadata of the single active TS text input target.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActiveTextFieldTarget {
+    pub(crate) controller_id: u32,
+    pub(crate) node_id: NodeId,
+    pub(crate) page_generation: u64,
+    pub(crate) connection_id: Option<ImeConnectionId>,
+    pub(crate) multiline: bool,
+    pub(crate) search: bool,
+    pub(crate) placeholder: String,
+    pub(crate) font_size: f32,
+    pub(crate) ink_argb: i32,
+    pub(crate) muted_argb: i32,
 }
 
 /// Tracks the currently focused TS text input controller for host `HostIo` / `ImeEvent`
-/// routing without coupling `TextInputAdapterStore` to application state.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// and Android native editor routing, keyed by `(controller_id, node_id, page_generation,
+/// connection_id)` with explicit focus/blur/detach and edit-source separation.
+#[derive(Debug, Default)]
 pub(crate) struct ActiveTextFieldBridge {
-    pub(crate) active_controller_id: Option<u32>,
+    active: Option<ActiveTextFieldTarget>,
+    current_page_generation: u64,
+    programmatic_dirty: bool,
+    focus_changed: bool,
+    previous_replaced_id: Option<u32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ActiveTextFieldBridge {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            active_controller_id: None,
+            active: None,
+            current_page_generation: 0,
+            programmatic_dirty: false,
+            focus_changed: false,
+            previous_replaced_id: None,
         }
     }
 
-    pub(crate) fn set_active(&mut self, id: Option<u32>) {
-        self.active_controller_id = id;
+    /// Updates the authoritative page/session generation. If the currently focused TS text
+    /// field belonged to an older generation, it is immediately detached and its old
+    /// `controller_id` is returned so the host can close the stale IME session.
+    pub(crate) fn set_page_generation(&mut self, generation: u64) -> Option<u32> {
+        self.current_page_generation = generation;
+        if let Some(target) = &self.active
+            && target.page_generation != generation
+        {
+            let old_id = target.controller_id;
+            self.active = None;
+            self.programmatic_dirty = false;
+            self.focus_changed = true;
+            return Some(old_id);
+        }
+        None
+    }
+
+    /// Focuses a TS text input target in the current page generation.
+    /// Preserves `connection_id` when updating metadata on the exact same live target
+    /// `(controller_id, node_id, page_generation, multiline, search)` so theme/layout
+    /// updates never recreate an active Android `LimEditText` session.
+    pub(crate) fn focus(
+        &mut self,
+        controller_id: u32,
+        node_id: NodeId,
+        multiline: bool,
+        search: bool,
+        placeholder: String,
+        font_size: f32,
+        ink_argb: i32,
+        muted_argb: i32,
+    ) {
+        if let Some(existing) = &mut self.active
+            && existing.controller_id == controller_id
+            && existing.node_id == node_id
+            && existing.page_generation == self.current_page_generation
+            && existing.multiline == multiline
+            && existing.search == search
+        {
+            let meta_changed = existing.placeholder != placeholder
+                || (existing.font_size - font_size).abs() > 1e-3
+                || existing.ink_argb != ink_argb
+                || existing.muted_argb != muted_argb;
+            existing.placeholder = placeholder;
+            existing.font_size = font_size;
+            existing.ink_argb = ink_argb;
+            existing.muted_argb = muted_argb;
+            if meta_changed {
+                self.focus_changed = true;
+            }
+            return;
+        }
+        if let Some(prev) = self.active.take()
+            && prev.controller_id != controller_id
+        {
+            self.previous_replaced_id = Some(prev.controller_id);
+        }
+        self.active = Some(ActiveTextFieldTarget {
+            controller_id,
+            node_id,
+            page_generation: self.current_page_generation,
+            connection_id: None,
+            multiline,
+            search,
+            placeholder,
+            font_size,
+            ink_argb,
+            muted_argb,
+        });
+        self.programmatic_dirty = true;
+        self.focus_changed = true;
+    }
+
+    /// Blurs the active target only when `controller_id` matches the currently active target.
+    pub(crate) fn blur(&mut self, controller_id: u32) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.controller_id == controller_id)
+        {
+            self.active = None;
+            self.programmatic_dirty = false;
+            self.focus_changed = true;
+            return true;
+        }
+        false
+    }
+
+    /// Detaches either a specific controller (`Some(id)`) or unconditionally (`None`).
+    pub(crate) fn detach(&mut self, controller_id: Option<u32>) -> Option<ActiveTextFieldTarget> {
+        let should_detach = match (controller_id, self.active.as_ref()) {
+            (Some(id), Some(cur)) => cur.controller_id == id,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if should_detach {
+            self.programmatic_dirty = false;
+            self.focus_changed = true;
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
+    /// Marks the active controller as having a programmatic (non-host) edit that must be
+    /// pushed to the platform IME / Android native editor without triggering an echo loop.
+    pub(crate) fn notify_programmatic_sync(&mut self, controller_id: u32) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.controller_id == controller_id)
+        {
+            self.programmatic_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Consumes and returns whether a programmatic edit needs to be pushed to the host IME.
+    pub(crate) fn take_programmatic_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.programmatic_dirty)
+    }
+
+    /// Consumes and returns whether focus/blur/detach/metadata changed since the last sync.
+    pub(crate) fn take_focus_changed(&mut self) -> bool {
+        std::mem::take(&mut self.focus_changed)
+    }
+
+    /// Consumes a previously focused controller ID that was displaced by another TS `TextInput`
+    /// claiming focus, so the host can notify the displaced input to blur cleanly.
+    pub(crate) fn take_replaced_controller(&mut self) -> Option<u32> {
+        self.previous_replaced_id.take()
+    }
+
+    /// Returns the currently active TS text field target if it matches the active generation.
+    #[must_use]
+    pub(crate) fn active_target(&self) -> Option<&ActiveTextFieldTarget> {
+        self.active
+            .as_ref()
+            .filter(|t| t.page_generation == self.current_page_generation)
+    }
+
+    /// Binds or clears the host `ImeConnectionId` on the active target only if both
+    /// `controller_id` and `page_generation` still match.
+    pub(crate) fn set_connection_id(
+        &mut self,
+        controller_id: u32,
+        page_generation: u64,
+        conn: Option<ImeConnectionId>,
+    ) -> bool {
+        if let Some(target) = &mut self.active
+            && target.controller_id == controller_id
+            && target.page_generation == page_generation
+            && page_generation == self.current_page_generation
+        {
+            target.connection_id = conn;
+            return true;
+        }
+        false
+    }
+
+    /// Returns the active target only if it is bound to `conn` and belongs to the current
+    /// `page_generation`, preventing stale connections from mutating a new input box.
+    #[must_use]
+    pub(crate) fn matches_connection(&self, conn: ImeConnectionId) -> Option<&ActiveTextFieldTarget> {
+        self.active_target()
+            .filter(|t| t.connection_id == Some(conn))
     }
 
     #[must_use]
-    pub(crate) const fn active(&self) -> Option<u32> {
-        self.active_controller_id
+    pub(crate) fn active(&self) -> Option<u32> {
+        self.active_target().map(|t| t.controller_id)
     }
 
     pub(crate) fn clear(&mut self) {
-        self.active_controller_id = None;
+        if self.active.take().is_some() {
+            self.focus_changed = true;
+        }
+        self.programmatic_dirty = false;
+        self.previous_replaced_id = None;
     }
 
     #[must_use]
     pub(crate) fn to_ime_state(&self, store: &TextInputAdapterStore) -> Option<ImeState> {
-        to_ime_state(store, self.active_controller_id?)
+        to_ime_state(store, self.active()?)
     }
 
     pub(crate) fn apply_host_ime_state(
@@ -93,7 +357,7 @@ impl ActiveTextFieldBridge {
         store: &mut TextInputAdapterStore,
         state: ImeState,
     ) -> Result<Option<(TextEditEffects, ImeState)>> {
-        let Some(id) = self.active_controller_id else {
+        let Some(id) = self.active() else {
             return Ok(None);
         };
         apply_host_ime_state(store, id, state)
@@ -104,20 +368,182 @@ impl ActiveTextFieldBridge {
         store: &mut TextInputAdapterStore,
         action: TextEditAction,
     ) -> Result<Option<(TextEditEffects, ImeState)>> {
-        let Some(id) = self.active_controller_id else {
+        let Some(id) = self.active() else {
             return Ok(None);
         };
         apply_host_edit_command(store, id, action)
     }
 
     pub(crate) fn cancel_composing(&self, store: &mut TextInputAdapterStore) -> Option<ImeState> {
-        cancel_composing(store, self.active_controller_id?)
+        cancel_composing(store, self.active()?)
     }
+}
+
+/// Installs the global `__lim_text_input` namespace backed by `store` and augments it with
+/// host focus/blur/detach/programmatic-sync hooks backed by `bridge`.
+pub(crate) fn install<'js>(
+    ctx: &Ctx<'js>,
+    engine: EngineHandle,
+    store: Rc<RefCell<TextInputAdapterStore>>,
+    bridge: Rc<RefCell<ActiveTextFieldBridge>>,
+) -> rquickjs::Result<()> {
+    lim_text_input_rquickjs::install(ctx, Rc::clone(&store))?;
+    let ns: Object<'js> = ctx.globals().get("__lim_text_input")?;
+
+    // Wrap destroy(id) so destroying a controller always detaches any active host focus.
+    {
+        let st = Rc::clone(&store);
+        let br = Rc::clone(&bridge);
+        ns.set(
+            "destroy",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    if let Ok(mut b) = br.try_borrow_mut() {
+                        b.detach(Some(id));
+                    }
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextInputAdapterStore"))?;
+                    Ok(guard.destroy(id))
+                },
+            )?,
+        )?;
+    }
+
+    // focus(id, node, options?) -> void
+    {
+        let eng = engine;
+        let st = Rc::clone(&store);
+        let br = Rc::clone(&bridge);
+        ns.set(
+            "focus",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      node_val: Value<'js>,
+                      opts_val: rquickjs::function::Opt<Value<'js>>|
+                      -> rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let node_id = eng
+                        .extract_node_id(&node_val)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    let (ctrl_exists, ctrl_multiline) = {
+                        let guard = st.try_borrow().map_err(|_| {
+                            throw_js(&ctx, "ReentrantBorrow: TextInputAdapterStore")
+                        })?;
+                        match guard.get(id) {
+                            Some(ctrl) => (true, ctrl.config().multiline),
+                            None => (false, false),
+                        }
+                    };
+                    if !ctrl_exists {
+                        return Ok(());
+                    }
+                    let opts_obj = opts_val.0.as_ref().and_then(Value::as_object);
+                    let multiline = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("multiline").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(ctrl_multiline);
+                    let search = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("search").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let placeholder = opts_obj
+                        .map(|o| parse_string_default(o, "placeholder"))
+                        .unwrap_or_default();
+                    let font_size = opts_obj
+                        .map(|o| parse_f32_default(o, "fontSize", 15.0))
+                        .unwrap_or(15.0);
+                    let ink_argb = opts_obj
+                        .map(|o| parse_i32_default(o, "inkArgb", -15_197_665))
+                        .unwrap_or(-15_197_665);
+                    let muted_argb = opts_obj
+                        .map(|o| parse_i32_default(o, "mutedArgb", -9_474_193))
+                        .unwrap_or(-9_474_193);
+                    let mut guard = br.try_borrow_mut().map_err(|_| {
+                        throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
+                    })?;
+                    guard.focus(
+                        id,
+                        node_id,
+                        multiline,
+                        search,
+                        placeholder,
+                        font_size,
+                        ink_argb,
+                        muted_argb,
+                    );
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // blur(id) -> void
+    {
+        let br = Rc::clone(&bridge);
+        ns.set(
+            "blur",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = br.try_borrow_mut().map_err(|_| {
+                        throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
+                    })?;
+                    guard.blur(id);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // detach(id) -> void
+    {
+        let br = Rc::clone(&bridge);
+        ns.set(
+            "detach",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = br.try_borrow_mut().map_err(|_| {
+                        throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
+                    })?;
+                    guard.detach(Some(id));
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // notifyProgrammaticSync(id) -> void
+    {
+        let br = bridge;
+        ns.set(
+            "notifyProgrammaticSync",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = br.try_borrow_mut().map_err(|_| {
+                        throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
+                    })?;
+                    guard.notify_programmatic_sync(id);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Converts the authoritative [`TextEditingValue`] for controller `id` into a UTF-16
 /// [`ImeState`] snapshot preserving selection direction, affinity, and composing range.
-#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn to_ime_state(store: &TextInputAdapterStore, id: u32) -> Option<ImeState> {
     store.value(id).map(value_to_ime_state)
@@ -127,7 +553,6 @@ pub(crate) fn to_ime_state(store: &TextInputAdapterStore, id: u32) -> Option<Ime
 /// `TextEditingController::apply_ime_value`, returning the resulting effects (with
 /// `sync_to_ime == false` unless config sanitization altered the input, preventing echo
 /// loops) and the normalized [`ImeState`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_host_ime_state(
     store: &mut TextInputAdapterStore,
     id: u32,
@@ -164,7 +589,6 @@ pub(crate) fn apply_host_ime_state(
 
 /// Applies a host-originated [`TextEditAction`] to controller `id` and returns the
 /// resulting effects alongside the normalized [`ImeState`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_host_edit_command(
     store: &mut TextInputAdapterStore,
     id: u32,
@@ -183,7 +607,6 @@ pub(crate) fn apply_host_edit_command(
 ///
 /// Returns `Some(normalized_state)` when an active composing range was stripped, or `None`
 /// if the controller does not exist, is read-only, or had no composing range.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cancel_composing(store: &mut TextInputAdapterStore, id: u32) -> Option<ImeState> {
     let ctrl = store.get_mut(id)?;
     if ctrl.config().read_only {
@@ -205,34 +628,68 @@ pub(crate) fn cancel_composing(store: &mut TextInputAdapterStore, id: u32) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
+    use lim_rquickjs::{EnginePhase, LimJsRuntime};
     use lim_text_input::TextDocumentConfig;
-    use lim_ui_core::UiEngine;
+    use lim_ui_core::{UiEngine, ViewportId, skia_safe as sk, taffy};
 
-    fn setup_runtime() -> Result<(LimJsRuntime, Rc<RefCell<TextInputAdapterStore>>)> {
-        let handle = EngineHandle::new(UiEngine::new());
+    fn setup_runtime() -> Result<(
+        LimJsRuntime,
+        EngineHandle,
+        NodeId,
+        Rc<RefCell<TextInputAdapterStore>>,
+        Rc<RefCell<ActiveTextFieldBridge>>,
+    )> {
+        let mut eng = UiEngine::new();
+        let root = eng.create_viewport(
+            ViewportId(0),
+            sk::Size::new(800.0, 600.0),
+            1.0,
+            taffy::Style::default(),
+        )?;
+        let handle = EngineHandle::new(eng);
         let vm = LimJsRuntime::new(handle.clone())?;
         let store = Rc::new(RefCell::new(TextInputAdapterStore::new()));
+        let bridge = Rc::new(RefCell::new(ActiveTextFieldBridge::new()));
         {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
-            vm.with_ctx(|ctx| install(&ctx, Rc::clone(&store)))
-                .map_err(|e| anyhow::anyhow!("install text_input failed: {e}"))?;
+            vm.with_ctx(|ctx| {
+                install(&ctx, handle.clone(), Rc::clone(&store), Rc::clone(&bridge))?;
+                let wrapped = handle.wrap_node_id(&ctx, root)?;
+                ctx.globals().set("__testNode", wrapped)
+            })
+            .map_err(|e| anyhow::anyhow!("install text_input failed: {e}"))?;
         }
-        Ok((vm, store))
+        Ok((vm, handle, root, store, bridge))
     }
 
     #[test]
     fn installs_lim_text_input_global_and_round_trips_js_and_host_state() -> Result<()> {
-        let (vm, store) = setup_runtime()?;
+        let (vm, _handle, root, store, bridge) = setup_runtime()?;
 
         let id: u32 = vm.eval(
             r#"(() => {
                 const id = __lim_text_input.create({ multiline: false, maxUtf16Len: 16 });
                 __lim_text_input.setValue(id, '你好🌱', 4, 1, 'upstream', 1, 4);
+                __lim_text_input.focus(id, __testNode, {
+                    multiline: false,
+                    search: true,
+                    placeholder: '搜索',
+                    fontSize: 15,
+                    inkArgb: -1,
+                    mutedArgb: -2,
+                });
                 return id;
             })()"#,
         )?;
         assert_eq!(store.borrow().len(), 1);
+        {
+            let br = bridge.borrow();
+            let target = br.active_target().expect("active target");
+            assert_eq!(target.controller_id, id);
+            assert_eq!(target.node_id, root);
+            assert!(target.search);
+            assert_eq!(target.placeholder, "搜索");
+        }
 
         let ime = to_ime_state(&store.borrow(), id).expect("controller exists");
         assert_eq!(ime.text, "你好🌱");
@@ -246,15 +703,32 @@ mod tests {
         );
         assert_eq!(ime.composing, Some(Utf16Range::new(1, 4)));
 
+        // Generation change automatically detaches the old field.
+        assert_eq!(bridge.borrow_mut().set_page_generation(2), Some(id));
+        assert!(bridge.borrow().active_target().is_none());
+
+        // Refocus on generation 2, then destroy auto-detaches.
+        vm.eval::<()>(&format!(
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false }});"
+        ))?;
+        assert_eq!(bridge.borrow().active(), Some(id));
         let destroyed: bool = vm.eval(&format!("__lim_text_input.destroy({id})"))?;
         assert!(destroyed);
         assert!(store.borrow().is_empty());
+        assert!(bridge.borrow().active().is_none());
         assert!(to_ime_state(&store.borrow(), id).is_none());
         Ok(())
     }
 
     #[test]
     fn host_ime_sync_prevents_echo_loops_and_sanitizes_single_line_and_max_len() -> Result<()> {
+        let mut eng = UiEngine::new();
+        let node = eng.create_viewport(
+            ViewportId(0),
+            sk::Size::new(400.0, 200.0),
+            1.0,
+            taffy::Style::default(),
+        )?;
         let mut store = TextInputAdapterStore::new();
         let id = store.create(TextDocumentConfig {
             multiline: false,
@@ -267,8 +741,11 @@ mod tests {
         assert_eq!(bridge.active(), None);
         assert!(bridge.to_ime_state(&store).is_none());
 
-        bridge.set_active(Some(id));
+        bridge.focus(id, node, false, true, String::new(), 15.0, -1, -2);
         assert_eq!(bridge.active(), Some(id));
+        assert!(bridge.set_connection_id(id, 0, Some(ImeConnectionId(7))));
+        assert!(bridge.matches_connection(ImeConnectionId(7)).is_some());
+        assert!(bridge.matches_connection(ImeConnectionId(9)).is_none());
 
         // 1. Clean IME composing update must NOT set `sync_to_ime` (zero echo loop).
         let (fx, state) = bridge
@@ -342,10 +819,17 @@ mod tests {
 
     #[test]
     fn host_edit_commands_and_cancel_composing_preserve_utf16_boundaries() -> Result<()> {
+        let mut eng = UiEngine::new();
+        let node = eng.create_viewport(
+            ViewportId(0),
+            sk::Size::new(400.0, 200.0),
+            1.0,
+            taffy::Style::default(),
+        )?;
         let mut store = TextInputAdapterStore::new();
         let id = store.create(TextDocumentConfig::default())?;
         let mut bridge = ActiveTextFieldBridge::new();
-        bridge.set_active(Some(id));
+        bridge.focus(id, node, false, false, String::new(), 14.0, -1, -2);
 
         let (fx, state) = bridge
             .apply_host_edit_command(&mut store, TextEditAction::InsertText("你好🌱".to_owned()))?

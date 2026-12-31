@@ -64,6 +64,9 @@ export type { SectionHeaderProps } from './SectionHeader';
 export { EmptyState } from './EmptyState';
 export type { EmptyStateProps } from './EmptyState';
 
+export { RetryState } from './RetryState';
+export type { RetryStateProps } from './RetryState';
+
 export { Popover, computePopoverPlacement } from './Popover';
 export type {
   RectBox,
@@ -79,10 +82,10 @@ export type { MenuItemSpec, MenuProps, MenuHandle, MenuKey, MenuKind } from './M
 export { ModalSheet } from './ModalSheet';
 export type { ModalSheetVariant, ModalSheetProps, ModalSheetHandle } from './ModalSheet';
 
-export { TextInput } from './TextInput';
+export { TextInput, hexToArgbInt } from './TextInput';
 export type { TextInputProps, TextInputInstance } from './TextInput';
 
-export { VirtualList, computeLinearWindow } from './VirtualList';
+export { VirtualList, computeLinearWindow, computeVirtualSyncThreshold } from './VirtualList';
 export type { VirtualWindow, VirtualListProps, VirtualListController } from './VirtualList';
 
 export { VirtualGrid, computeGridWindow } from './VirtualGrid';

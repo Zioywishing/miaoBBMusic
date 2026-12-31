@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   PluginCatalogItemProjection,
   PluginControllerCommandProjection,
@@ -337,17 +343,26 @@ function sameDetailItem(
 // 1. Plugins Catalog Store
 // ---------------------------------------------------------------------------
 
+export type PluginsCatalogStoreInput = PluginsCatalogProjection & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
+
 export interface PluginsCatalogStore {
   readonly mbx: Accessor<boolean>;
   readonly busy: Accessor<boolean>;
   readonly scanning: Accessor<boolean>;
   readonly error: Accessor<string>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly attached: Accessor<boolean>;
   readonly preview: Accessor<PluginPreviewProjection | null>;
   readonly items: Accessor<readonly PluginCatalogItemProjection[]>;
   readonly showCatalogSection: Accessor<boolean>;
   readonly emptyMessage: Accessor<string>;
-  sync(input: PluginsCatalogProjection | null | undefined): void;
+  sync(
+    input: PluginsCatalogStoreInput | null | undefined,
+    hostLoadFailure?: LoadFailure | null,
+  ): void;
+  retry(phase?: LoadFailurePhase): void;
   importPackage(): void;
   refresh(): void;
   installPreview(): void;
@@ -358,15 +373,34 @@ export interface PluginsCatalogStore {
 
 export function createPluginsCatalogStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initial?: PluginsCatalogProjection | null,
+  initial?: PluginsCatalogStoreInput | null,
+  initialHostLoadFailure?: LoadFailure | null,
 ): PluginsCatalogStore {
   const mbx = signal(false);
   const busy = signal(false);
   const scanning = signal(false);
   const error = signal('');
+  const hostLoadFailureSig = signal<LoadFailure | null>(null);
   const attached = signal(false);
   const preview = signal<PluginPreviewProjection | null>(null);
   const items = signal<readonly PluginCatalogItemProjection[]>(EMPTY_CATALOG_ITEMS);
+
+  const loadFailure = computed<LoadFailure | null>((prev) => {
+    const host = hostLoadFailureSig();
+    if (host !== null) {
+      return prev !== undefined && sameLoadFailure(prev, host) ? prev : host;
+    }
+    const errMsg = error().trim();
+    if (errMsg.length > 0) {
+      const derived: LoadFailure = {
+        phase: items().length === 0 ? 'initial' : 'refresh',
+        message: errMsg,
+        retryable: true,
+      };
+      return prev !== undefined && sameLoadFailure(prev, derived) ? prev : derived;
+    }
+    return null;
+  });
 
   // Aligns with `app/features/plugins/Catalog.ts`: when mbx preview is active and
   // there are no installed items yet, stop after the preview block.
@@ -380,13 +414,22 @@ export function createPluginsCatalogStore(
       : '当前设备尚未提供插件运行环境。',
   );
 
-  function sync(input: PluginsCatalogProjection | null | undefined): void {
+  function sync(
+    input: PluginsCatalogStoreInput | null | undefined,
+    explicitHostFailure?: LoadFailure | null,
+  ): void {
     const next = input ?? EMPTY_PLUGINS_CATALOG;
+    const nextHostFailure = normalizeLoadFailure(
+      explicitHostFailure !== undefined ? explicitHostFailure : input?.loadFailure,
+    );
     batch(() => {
       if (untrack(mbx) !== next.mbx) mbx(next.mbx);
       if (untrack(busy) !== next.busy) busy(next.busy);
       if (untrack(scanning) !== next.scanning) scanning(next.scanning);
       if (untrack(error) !== next.error) error(next.error);
+      if (!sameLoadFailure(untrack(hostLoadFailureSig), nextHostFailure)) {
+        hostLoadFailureSig(nextHostFailure);
+      }
       if (untrack(attached) !== next.attached) attached(next.attached);
       if (!samePreview(untrack(preview), next.preview)) {
         preview(next.preview === null ? null : { ...next.preview });
@@ -395,6 +438,15 @@ export function createPluginsCatalogStore(
         items(next.items.length === 0 ? EMPTY_CATALOG_ITEMS : next.items.slice());
       }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailure)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
   }
 
   function importPackage(): void {
@@ -432,7 +484,12 @@ export function createPluginsCatalogStore(
   }
 
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialHostLoadFailure);
+  } else if (initialHostLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialHostLoadFailure);
+    if (normalized !== null) {
+      hostLoadFailureSig(normalized);
+    }
   }
 
   return {
@@ -440,12 +497,14 @@ export function createPluginsCatalogStore(
     busy,
     scanning,
     error,
+    loadFailure,
     attached,
     preview,
     items,
     showCatalogSection,
     emptyMessage,
     sync,
+    retry,
     importPackage,
     refresh,
     installPreview,

@@ -1298,7 +1298,7 @@ impl Scene {
         self.target(engine, id)
     }
 
-    pub fn bounds(&mut self, engine: &mut UiEngine, id: NodeId) -> Option<Rect> {
+    pub fn bounds(&self, engine: &mut UiEngine, id: NodeId) -> Option<Rect> {
         let size = engine.layout(id).ok()?.size;
         engine
             .spatial_snapshot(self.viewport)

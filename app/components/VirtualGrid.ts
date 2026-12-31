@@ -7,17 +7,18 @@
  * spacers and releasing offscreen item `Scope` trees cleanly.
  */
 
-import { taffy } from '@lim/ui-core';
-import type { TaffyStyle } from '@lim/ui-core';
-import { For, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
+import { HitMode, taffy } from '@lim/ui-core';
+import type { TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
+import { For, LimNode, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
 import type { Accessor, LimChild, Prop, Scope } from '@lim/signals-runtime';
-import { registerScrollOffsetObserver, type ScrollControllerHandle } from '../native/scroll';
+import { observeNodeLayout } from '../native/layoutMeasure';
+import type { ScrollControllerHandle, ScrollStateEvent } from '../native/scroll';
 import { SPRING_PRESETS } from '../theme/motion';
 import { Spacer, isReactiveAccessor, resolveMaybeProp } from './Flex';
 import type { MaybeProp, SpacingInput } from './Flex';
 import { Grid } from './Grid';
 import { ScrollView } from './ScrollView';
-import { computeLinearWindow } from './VirtualList';
+import { computeLinearWindow, computeVirtualSyncThreshold } from './VirtualList';
 
 export interface VirtualGridWindow {
   readonly startRow: number;
@@ -46,6 +47,7 @@ export interface VirtualGridProps<T> {
   readonly columns: Accessor<number>;
   readonly rowHeight: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
+  readonly primary?: boolean | undefined;
   readonly width?: Prop<number | '100%' | undefined> | undefined;
   readonly columnGap?: MaybeProp<number | undefined> | undefined;
   readonly rowGap?: MaybeProp<number | undefined> | undefined;
@@ -172,6 +174,22 @@ function paddingToContentStyle(padding: SpacingInput | undefined): TaffyStyle | 
   };
 }
 
+function extractPaddingTop(padding: SpacingInput | undefined): number {
+  if (padding === undefined) return 0;
+  if (typeof padding === 'number') return sanitizeNonNegative(padding);
+  return sanitizeNonNegative(padding.top);
+}
+
+function buildHeaderWrapperStyle(): TaffyStyleFull {
+  const t = taffy();
+  const st = t.Style.default();
+  st.display = t.Display.Flex;
+  st.flexDirection = t.FlexDirection.Column;
+  st.flexShrink = 0;
+  st.size.width = t.Dimension.percent(1);
+  return st;
+}
+
 export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChild {
   const initialY = sanitizeNonNegative(props.initialOffset);
   const overscanRows =
@@ -184,21 +202,38 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
   );
 
   const offsetSig = signal(initialY);
+  const headerHeightSig = signal(0);
+  let unobserveHeader: (() => void) | null = null;
   let nativeCtrl: ScrollControllerHandle | null = null;
   let detachScrollObserver: (() => void) | null = null;
+  let nativeMaxOffsetY: number | null = null;
   let notifiedController = false;
   let endReachedFired = false;
 
   const safeColumns = computed(() => sanitizeColumns(props.columns()));
   const safeRowHeight = computed(() => sanitizeNonNegative(props.rowHeight()));
   const resolvedRowGap = computed(() => sanitizeNonNegative(resolveMaybeProp(props.rowGap)));
+  const paddingTopAcc = computed(() => extractPaddingTop(resolveMaybeProp(props.padding)));
+  const listOriginY = computed(() => paddingTopAcc() + headerHeightSig());
+
+  const estimatedStride = computed(() => safeRowHeight() + resolvedRowGap());
+  const syncThresholdAcc = computed(() =>
+    computeVirtualSyncThreshold(estimatedStride(), overscanRows),
+  );
 
   const windowAcc = computed<VirtualGridWindow>((prev) => {
+    const scrollTop = offsetSig();
+    const vpH = sanitizeNonNegative(props.viewportHeight());
+    const originY = listOriginY();
+    const localScrollTop = Math.max(0, scrollTop - originY);
+    const visibleEndInList = Math.max(0, scrollTop + vpH - originY);
+    const effectiveVpH = Math.max(0, visibleEndInList - localScrollTop);
+
     const next = computeGridWindow({
       itemCount: props.items().length,
       columns: safeColumns(),
-      scrollTop: offsetSig(),
-      viewportHeight: props.viewportHeight(),
+      scrollTop: localScrollTop,
+      viewportHeight: effectiveVpH,
       rowHeight: safeRowHeight(),
       rowGap: resolvedRowGap(),
       overscanRows,
@@ -231,8 +266,13 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
     () => props.items().length,
     () => {
       endReachedFired = false;
+      nativeMaxOffsetY = null;
     },
   );
+
+  watch(scope, syncThresholdAcc, (nextThreshold) => {
+    nativeCtrl?.setEventThreshold(nextThreshold);
+  });
 
   const checkEndReached = (y: number): void => {
     const cb = props.onEndReached;
@@ -242,9 +282,15 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
       endReachedFired = false;
       return;
     }
-    const win = untrack(() => windowAcc());
-    const vpH = sanitizeNonNegative(untrack(() => props.viewportHeight()));
-    const remaining = Math.max(0, win.totalHeight - (y + vpH));
+    let remaining: number;
+    if (nativeMaxOffsetY !== null) {
+      remaining = Math.max(0, nativeMaxOffsetY - y);
+    } else {
+      const win = untrack(() => windowAcc());
+      const vpH = sanitizeNonNegative(untrack(() => props.viewportHeight()));
+      const originY = untrack(listOriginY);
+      remaining = Math.max(0, originY + win.totalHeight - (y + vpH));
+    }
     if (remaining <= endReachedThreshold) {
       if (!endReachedFired) {
         endReachedFired = true;
@@ -265,14 +311,45 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
     checkEndReached(y);
   };
 
+  const handleScrollEvent = (event: ScrollStateEvent): void => {
+    if (event.content[1] > 0 && Number.isFinite(event.maxOffset[1])) {
+      nativeMaxOffsetY = Math.max(0, event.maxOffset[1]);
+    } else if (event.reason === 'bounds' || event.reason === 'restore') {
+      nativeMaxOffsetY = null;
+    }
+    const y = sanitizeNonNegative(event.offset[1]);
+    const forceSync =
+      event.reason === 'bounds' || event.reason === 'restore' || event.reason === 'jump';
+    const prev = untrack(offsetSig);
+    if (forceSync || y !== prev) {
+      offsetSig(y);
+      if (y !== prev) {
+        props.onScrollOffsetChange?.(y);
+      }
+    }
+    checkEndReached(y);
+  };
+
   const scrollToOffset = (rawY: number, animated = false): void => {
     const y = sanitizeNonNegative(rawY);
+    if (nativeCtrl !== null && nativeCtrl.id !== null) {
+      if (animated) {
+        // Never jump the virtual window ahead of an active native spring animation.
+        nativeCtrl.animateTo([0, y], SCROLL_SPRING_STIFFNESS, SCROLL_SPRING_DAMPING);
+        return;
+      }
+      nativeCtrl.scrollTo([0, y]);
+      syncScrollOffset(sanitizeNonNegative(nativeCtrl.offset()[1]));
+      return;
+    }
     if (nativeCtrl !== null) {
       if (animated) {
         nativeCtrl.animateTo([0, y], SCROLL_SPRING_STIFFNESS, SCROLL_SPRING_DAMPING);
       } else {
         nativeCtrl.scrollTo([0, y]);
       }
+      syncScrollOffset(sanitizeNonNegative(nativeCtrl.offset()[1]));
+      return;
     }
     syncScrollOffset(y);
   };
@@ -289,7 +366,7 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
     const cols = untrack(safeColumns);
     const row = Math.floor(clampedIdx / cols);
     const stride = untrack(safeRowHeight) + untrack(resolvedRowGap);
-    scrollToOffset(row * stride, animated);
+    scrollToOffset(untrack(listOriginY) + row * stride, animated);
   };
 
   const controller: VirtualGridController = {
@@ -302,6 +379,9 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
   };
 
   scope.onCleanup(() => {
+    unobserveHeader?.();
+    unobserveHeader = null;
+    headerHeightSig(0);
     detachScrollObserver?.();
     detachScrollObserver = null;
     nativeCtrl = null;
@@ -314,12 +394,38 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
         ? computed(() => paddingToContentStyle(resolveMaybeProp(props.padding)))
         : fixed(paddingToContentStyle(resolveMaybeProp(props.padding)));
 
+  const headerNode: LimChild =
+    props.header !== undefined
+      ? LimNode(
+          {
+            style: fixed(buildHeaderWrapperStyle()),
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+            onMountNode: (handle) => {
+              unobserveHeader?.();
+              unobserveHeader = observeNodeLayout(handle, (box) => {
+                const nextH = sanitizeNonNegative(box.height);
+                if (untrack(headerHeightSig) !== nextH) {
+                  headerHeightSig(nextH);
+                }
+              });
+            },
+            onUnmountNode: () => {
+              unobserveHeader?.();
+              unobserveHeader = null;
+              headerHeightSig(0);
+            },
+          },
+          props.header(scope),
+        )
+      : null;
+
   return ScrollView(
     scope,
     {
       axes: 'vertical',
       width: props.width ?? fixed('100%'),
       height: props.viewportHeight,
+      ...(props.primary !== undefined ? { primary: props.primary } : {}),
       ...(props.initialOffset !== undefined ? { initialOffset: [0, initialY] as const } : {}),
       ...(contentStyleProp !== undefined ? { contentStyle: contentStyleProp } : {}),
       ...(props.style !== undefined ? { style: props.style } : {}),
@@ -327,16 +433,14 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
         detachScrollObserver?.();
         detachScrollObserver = null;
         nativeCtrl = ctrl;
-        if (ctrl.id !== null) {
-          detachScrollObserver = registerScrollOffsetObserver(ctrl.id, syncScrollOffset);
-        }
+        detachScrollObserver = ctrl.subscribe(handleScrollEvent, untrack(syncThresholdAcc));
         if (!notifiedController) {
           notifiedController = true;
           props.onController?.(controller);
         }
       },
     },
-    props.header !== undefined ? props.header(scope) : null,
+    headerNode,
     Spacer({ height: () => windowAcc().topSpacer }),
     Grid(
       scope,

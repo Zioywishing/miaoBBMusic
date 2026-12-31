@@ -55,6 +55,7 @@ import {
   Flex,
   Grid,
   Icon,
+  RetryState,
   Row,
   ScrollView,
   Skeleton,
@@ -65,6 +66,7 @@ import {
   type VideoCardAnchorRect,
   type VirtualGridController,
 } from '../../components';
+import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
 import type { M3LoadIssue, M3PageFrame } from '../../contracts/m3';
 import type { PageInput } from '../../contracts/sections';
 import { markObservedLayoutsDirty, observeNodeLayout } from '../../native/layoutMeasure';
@@ -123,6 +125,8 @@ export interface FeedGridViewProps {
   readonly reduced: Accessor<boolean>;
   readonly store: FeedStore;
   readonly interactions: InteractionRegistry;
+  readonly loadFailure?: Accessor<LoadFailure | null> | undefined;
+  readonly onRetry?: ((phase: LoadFailurePhase) => void) | undefined;
   readonly enablePullToRefresh?: boolean | undefined;
   readonly pullToRefresh?: PullToRefreshController | undefined;
   readonly onGridController?: ((ctrl: VirtualGridController) => void) | undefined;
@@ -1351,12 +1355,9 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
     lastResetToken = nextToken;
     const ctrl = gridCtrl;
     if (ctrl === null) return;
-    const trackedY = Math.max(
-      untrack(ctrl.offsetY),
-      untrack(scrollOffsetSig),
-      ctrl.nativeController()?.offset()[1] ?? 0,
-    );
-    if (trackedY <= 0) {
+    const trackedY = Math.max(untrack(ctrl.offsetY), untrack(scrollOffsetSig));
+    const currentY = trackedY > 0 ? trackedY : (ctrl.nativeController()?.offset()[1] ?? 0);
+    if (currentY <= 0) {
       return;
     }
     ctrl.scrollToOffset(0, !untrack(props.reduced));
@@ -1594,8 +1595,31 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
     };
   });
 
+  const activeLoadFailure = computed<LoadFailure | null>(() =>
+    props.loadFailure !== undefined ? props.loadFailure() : props.store.loadFailure(),
+  );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'initial' ? failure : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'refresh' ? failure : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'append' ? failure : null;
+  });
+  const triggerRetry = (phase: LoadFailurePhase): void => {
+    if (props.onRetry !== undefined) {
+      props.onRetry(phase);
+    } else {
+      props.store.retry(phase);
+    }
+  };
+
   const gridItems = computed<readonly FeedCardProjection[]>(() =>
-    props.store.mode() === 'grid' ? props.store.cards() : EMPTY_CARDS,
+    initialFailure() === null && props.store.mode() === 'grid' ? props.store.cards() : EMPTY_CARDS,
   );
 
   const rootStyle = computed<TaffyStyle>(() => ({
@@ -1628,11 +1652,15 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       rowGap: () => metrics().rowGap,
       rowHeight: () => metrics().rowHeight,
       overscanRows: 1,
+      primary: true,
       width: props.width,
       viewportHeight: props.viewportHeight,
       padding: gridPadding,
       ...(initialOffsetY > 0 ? { initialOffset: initialOffsetY } : {}),
-      onEndReached: () => props.store.loadMore(),
+      onEndReached: () => {
+        if (untrack(activeLoadFailure)?.phase === 'append') return;
+        props.store.loadMore();
+      },
       onScrollOffsetChange: (y) => {
         scrollOffsetSig(y);
         pull.setScrollState(y);
@@ -1653,7 +1681,30 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
             ? buildRankingHeader(headerScope, props.store)
             : buildHomeHeader(headerScope, props.store),
           Show({
-            when: () => props.store.issues().length > 0,
+            when: refreshFailure,
+            children: (refreshScope) =>
+              Column(
+                refreshScope,
+                {
+                  width: contentWidth,
+                  padding: () => ({ bottom: metrics().sectionGap }),
+                  shrink: 0,
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                RetryState(refreshScope, {
+                  failure: refreshFailure,
+                  onRetry: () => triggerRetry('refresh'),
+                  busy: props.store.loading,
+                  width: contentWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
+          }),
+          Show({
+            when: () => initialFailure() === null && props.store.issues().length > 0,
             children: () =>
               LimNode(
                 {
@@ -1774,12 +1825,26 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
             }),
           },
           Show({
-            when: () => props.store.mode() === 'skeleton',
+            when: initialFailure,
+            children: (retryScope) =>
+              RetryState(retryScope, {
+                failure: initialFailure,
+                onRetry: () => triggerRetry('initial'),
+                busy: props.store.loading,
+                width: contentWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: true,
+              }),
+          }),
+          Show({
+            when: () => initialFailure() === null && props.store.mode() === 'skeleton',
             children: (skelScope) =>
               buildSkeletonGrid(skelScope, metrics, contentWidth, palette, isRanking),
           }),
           Show({
-            when: () => props.store.mode() === 'empty',
+            when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: (emptyScope) =>
               EmptyState(emptyScope, {
                 icon: fixed(isRanking ? 'ranking' : 'home'),
@@ -1792,7 +1857,31 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
               }),
           }),
           Show({
+            when: appendFailure,
+            children: (appendScope) =>
+              Column(
+                appendScope,
+                {
+                  width: contentWidth,
+                  padding: { top: 20, bottom: 8 },
+                  shrink: 0,
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                RetryState(appendScope, {
+                  failure: appendFailure,
+                  onRetry: () => triggerRetry('append'),
+                  busy: props.store.loading,
+                  width: contentWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
+          }),
+          Show({
             when: () => {
+              if (initialFailure() !== null || appendFailure() !== null) return null;
               const text = props.store.footerText();
               return text.length > 0 ? text : null;
             },

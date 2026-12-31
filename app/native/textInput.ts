@@ -7,10 +7,31 @@
  * idempotent destruction, and automatically binds teardown to the owning `Scope`.
  */
 
+import type { NodeHandle } from '@lim/ui-core';
 import type { Scope } from '@lim/signals-runtime';
 
 export type TextAffinity = 'upstream' | 'downstream';
 export type SelectionHandleKind = 'caret' | 'start' | 'end';
+
+export interface TextInputHostFocusOptions {
+  readonly multiline: boolean;
+  readonly search: boolean;
+  readonly placeholder: string;
+  readonly fontSize: number;
+  readonly inkArgb: number;
+  readonly mutedArgb: number;
+}
+
+export type TextInputHostEvent =
+  | { readonly kind: 'imeSync'; readonly controllerId: number }
+  | { readonly kind: 'submit'; readonly controllerId: number }
+  | { readonly kind: 'blur'; readonly controllerId: number };
+
+export interface TextInputHostListener {
+  readonly onHostImeSync: () => void;
+  readonly onHostSubmit: () => void;
+  readonly onHostBlur: () => void;
+}
 
 export interface TextDocumentConfig {
   readonly multiline?: boolean | undefined;
@@ -136,6 +157,10 @@ export interface LimTextInputGlobal {
     viewportW: number,
     contentW: number,
   ): ViewportScrollResult;
+  focus?(id: number, node: NodeHandle, options: TextInputHostFocusOptions): void;
+  blur?(id: number): void;
+  detach?(id: number): void;
+  notifyProgrammaticSync?(id: number): void;
 }
 
 export interface TextInputControllerHandle {
@@ -187,6 +212,10 @@ export interface TextInputControllerHandle {
     viewportW: number,
     contentW: number,
   ): ViewportScrollResult;
+  focusHost(node: NodeHandle, options: TextInputHostFocusOptions): void;
+  blurHost(): void;
+  detachHost(): void;
+  notifyProgrammaticSync(): void;
   destroy(): void;
 }
 
@@ -195,6 +224,42 @@ interface TextInputGlobalScope {
 }
 
 const g = globalThis as unknown as TextInputGlobalScope;
+
+const hostListeners = new Map<number, TextInputHostListener>();
+
+export function registerTextInputHostListener(
+  id: number,
+  listener: TextInputHostListener,
+): () => void {
+  hostListeners.set(id, listener);
+  return () => {
+    if (hostListeners.get(id) === listener) {
+      hostListeners.delete(id);
+    }
+  };
+}
+
+export function dispatchTextInputHostEvent(event: TextInputHostEvent): boolean {
+  const listener = hostListeners.get(event.controllerId);
+  if (listener === undefined) {
+    return false;
+  }
+  switch (event.kind) {
+    case 'imeSync':
+      listener.onHostImeSync();
+      return true;
+    case 'submit':
+      listener.onHostSubmit();
+      return true;
+    case 'blur':
+      listener.onHostBlur();
+      return true;
+  }
+}
+
+export function clearTextInputHostListeners(): void {
+  hostListeners.clear();
+}
 
 export const EMPTY_TEXT_EDIT_EFFECTS: TextEditEffects = Object.freeze({
   textChanged: false,
@@ -1344,6 +1409,18 @@ function createFallbackController(config?: TextDocumentConfig): TextInputControl
       }
       return { changed: false, scrollX };
     },
+    focusHost(): void {
+      // Safe no-op in headless/pure-JS fallback mode.
+    },
+    blurHost(): void {
+      // Safe no-op in headless/pure-JS fallback mode.
+    },
+    detachHost(): void {
+      // Safe no-op in headless/pure-JS fallback mode.
+    },
+    notifyProgrammaticSync(): void {
+      // Safe no-op in headless/pure-JS fallback mode.
+    },
     destroy(): void {
       destroyed = true;
     },
@@ -1359,6 +1436,7 @@ export function createTextInputController(
   if (api !== null) {
     const rawId = api.create(buildNativeConfig(config));
     let destroyed = false;
+    let hostBound = false;
     let lastSnapshot: TextEditingSnapshot = INITIAL_SNAPSHOT;
 
     const handle: TextInputControllerHandle = {
@@ -1439,9 +1517,32 @@ export function createTextInputController(
         if (destroyed) return { changed: false, scrollX: lastSnapshot.scrollX };
         return api.stepAutoScroll(rawId, dtSecs, velocity, viewportW, contentW);
       },
+      focusHost(node, options) {
+        if (destroyed) return;
+        hostBound = true;
+        api.focus?.(rawId, node, options);
+      },
+      blurHost() {
+        if (destroyed) return;
+        api.blur?.(rawId);
+      },
+      detachHost() {
+        if (destroyed) return;
+        hostBound = false;
+        api.detach?.(rawId);
+      },
+      notifyProgrammaticSync() {
+        if (destroyed) return;
+        api.notifyProgrammaticSync?.(rawId);
+      },
       destroy() {
         if (destroyed) return;
         destroyed = true;
+        hostListeners.delete(rawId);
+        if (hostBound) {
+          hostBound = false;
+          api.detach?.(rawId);
+        }
         api.destroy(rawId);
       },
     };

@@ -27,7 +27,15 @@ import type {
 } from '../../contracts/m2';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
-import type { LimScrollGlobal } from '../../native/scroll';
+import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
+import {
+  EMPTY_TEXT_EDIT_EFFECTS,
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type LimTextInputGlobal,
+  type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
+} from '../../native/textInput';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
   createSettingsStore,
@@ -47,6 +55,7 @@ interface TestGlobals {
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -340,8 +349,11 @@ function setupHarness(width = 800, height = 900): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
+    clearTextInputHostListeners();
     interactions.clearAll();
     resetA11yRegistry();
+    g.__lim_text_input = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
     g.__lim_scroll = undefined;
@@ -1583,5 +1595,183 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
       expect(harness.interactions.dispatchClick(stale)).toBeFalse();
     }
     expect(intents).toEqual([]);
+  });
+
+  test('Blocklist keyword TextInput closes the host IME loop (imeAction=done, imeSync, Enter submit, clear sync, blur/detach) and registers primary scroll', () => {
+    const harness = setupHarness(800, 900);
+    activeHarness = harness;
+
+    const focusCalls: Array<{
+      readonly id: number;
+      readonly node: NodeHandle;
+      readonly options: TextInputHostFocusOptions;
+    }> = [];
+    const blurCalls: number[] = [];
+    const detachCalls: number[] = [];
+    const programmaticSyncCalls: number[] = [];
+    const docs = new Map<number, { text: string; rev: number }>();
+    let nextInputId = 1;
+
+    const makeSnap = (id: number): TextEditingSnapshot => {
+      const doc = docs.get(id) ?? { text: '', rev: 0 };
+      return {
+        text: doc.text,
+        selectionBase: doc.text.length,
+        selectionExtent: doc.text.length,
+        affinity: 'downstream',
+        composingStart: null,
+        composingEnd: null,
+        scrollX: 0,
+        canUndo: false,
+        canRedo: false,
+        revision: doc.rev,
+      };
+    };
+
+    g.__lim_text_input = {
+      create() {
+        const id = nextInputId++;
+        docs.set(id, { text: '', rev: 0 });
+        return id;
+      },
+      destroy(id) {
+        return docs.delete(id);
+      },
+      value: makeSnap,
+      setText(id, text) {
+        const doc = docs.get(id);
+        if (!doc) return EMPTY_TEXT_EDIT_EFFECTS;
+        const changed = doc.text !== text;
+        doc.text = text;
+        if (changed) doc.rev++;
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: changed, syncToIme: changed };
+      },
+      setValue(id, text) {
+        return g.__lim_text_input!.setText(id, text);
+      },
+      applyImeValue(id, text) {
+        return g.__lim_text_input!.setText(id, text);
+      },
+      applyAction: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectPosition: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectWord: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginWordSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      clampViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      panViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      autoScrollVelocity: () => 0,
+      stepAutoScroll: () => ({ changed: false, scrollX: 0 }),
+      focus(id, node, options) {
+        focusCalls.push({ id, node, options });
+      },
+      blur(id) {
+        blurCalls.push(id);
+      },
+      detach(id) {
+        detachCalls.push(id);
+      },
+      notifyProgrammaticSync(id) {
+        programmaticSyncCalls.push(id);
+      },
+    };
+
+    const width = signal(800);
+    const height = signal(900);
+    const viewportHeight = signal(900);
+    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const dark = signal(false);
+    const reduced = signal(false);
+    const intents: UiIntent[] = [];
+    let inputCtrl: TextInputInstance | null = null;
+
+    const store = createSettingsStore((i) => intents.push(i), {
+      projection: makeProjection({
+        section: 'blocklist',
+        blocklist: { ready: true, keywords: [], ups: [] },
+      }),
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        SettingsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+          onKeywordInputController: (ctrl) => {
+            inputCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Settings outer ScrollView registers as primary scroll
+    expect(harness.activeScrolls.size).toBe(1);
+    expect(getPrimaryScrollId()).toBe(Array.from(harness.activeScrolls)[0]!);
+
+    expect(inputCtrl).not.toBeNull();
+    const controllerId = inputCtrl!.controller.id!;
+    expect(controllerId).toBe(1);
+
+    // Clicking TextInput focuses host IME with imeAction='done' (search: false, multiline: false)
+    const inputNode = harness.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
+    expect(harness.interactions.dispatchClick(inputNode)).toBeTrue();
+    flushAll();
+    expect(focusCalls).toHaveLength(1);
+    expect(focusCalls[0]!.id).toBe(controllerId);
+    expect(focusCalls[0]!.options.multiline).toBeFalse();
+    expect(focusCalls[0]!.options.search).toBeFalse();
+
+    // Host IME types keyword and fires imeSync -> updates store draftPattern
+    docs.get(controllerId)!.text = '  恶意剧透  ';
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId })).toBeTrue();
+    flushAll();
+    expect(store.draftPattern()).toBe('  恶意剧透  ');
+
+    // Host IME presses Done/Enter -> submits keyword, clears input, and syncs cleared text to host IME
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId })).toBeTrue();
+    flushAll();
+    expect(intents).toEqual([
+      { kind: 'settingsAction', op: 'addBlockKeyword', pattern: '恶意剧透', isRegex: false },
+    ]);
+    expect(store.draftPattern()).toBe('');
+    expect(docs.get(controllerId)!.text).toBe('');
+    expect(programmaticSyncCalls).toEqual([controllerId]);
+
+    // Typing again and clicking the clear button clears draft and syncs to host IME
+    docs.get(controllerId)!.text = '临时屏蔽词';
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId });
+    flushAll();
+    expect(store.draftPattern()).toBe('临时屏蔽词');
+    const clearBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '清除',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(clearBtn)).toBeTrue();
+    flushAll();
+    expect(store.draftPattern()).toBe('');
+    expect(docs.get(controllerId)!.text).toBe('');
+    expect(programmaticSyncCalls).toEqual([controllerId, controllerId]);
+
+    // Host blur transitions cleanly; unmount detaches host IME and clears primary scroll
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId })).toBeTrue();
+    flushAll();
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(detachCalls).toEqual([controllerId]);
+    expect(blurCalls).toEqual([]);
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 });

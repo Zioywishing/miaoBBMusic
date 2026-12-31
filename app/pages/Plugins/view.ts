@@ -10,7 +10,18 @@ import {
 } from '@lim/signals-runtime';
 import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
 import { A11yRole, type InteractionRegistry } from '@lim/signals-widgets';
-import { Button, Card, Column, Icon, Row, ScrollView, Skeleton, Text } from '../../components';
+import {
+  Button,
+  Card,
+  Column,
+  Icon,
+  RetryState,
+  Row,
+  ScrollView,
+  Skeleton,
+  Text,
+} from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { M2PageFrame, PluginsCatalogProjection } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
 import { emitUiIntent } from '../../native/uiIntents';
@@ -95,6 +106,18 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
   const contentWidth = computed(() =>
     Math.min(Math.max(1, props.frame().width), PLUGINS_MAX_CONTENT_WIDTH),
   );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'append' ? f : null;
+  });
 
   const pageContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
@@ -347,23 +370,17 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
           }),
         ),
         Show({
-          when: () => {
-            const err = props.store.error();
-            return err.length > 0 ? err : null;
-          },
-          children: (errScope, errText) =>
-            Text(errScope, {
-              text: errText,
-              fontSize: fixed(13),
-              fontWeight: fixed(400),
-              color: () => color4f(palette().danger),
-              maxLines: fixed(3),
-              style: fixed({
-                padding: {
-                  left: t.LengthPercentage.length(4),
-                  right: t.LengthPercentage.length(4),
-                },
-              }),
+          when: refreshFailure,
+          children: (bannerScope) =>
+            RetryState(bannerScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.scanning,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
             }),
         }),
         Show({
@@ -472,98 +489,127 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
             ),
           fallback: () =>
             Show({
-              when: () => props.store.error().length === 0,
-              children: () =>
+              when: initialFailure,
+              children: (retryScope) =>
+                RetryState(retryScope, {
+                  failure: initialFailure,
+                  onRetry: () => props.store.retry('initial'),
+                  busy: props.store.scanning,
+                  width: contentWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              fallback: () =>
                 Show({
-                  when: props.store.scanning,
-                  children: (skelScope) =>
-                    Column(
-                      skelScope,
-                      {
-                        width: contentWidth,
-                        gap: 8,
-                        shrink: 0,
-                        visual: fixed({ hit: HitMode.IgnoreSubtree }),
-                      },
-                      ...SKELETON_CARD_KEYS.map(() =>
-                        Card(
+                  when: () => props.store.loadFailure() === null,
+                  children: () =>
+                    Show({
+                      when: props.store.scanning,
+                      children: (skelScope) =>
+                        Column(
                           skelScope,
+                          {
+                            width: contentWidth,
+                            gap: 8,
+                            shrink: 0,
+                            visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                          },
+                          ...SKELETON_CARD_KEYS.map(() =>
+                            Card(
+                              skelScope,
+                              {
+                                palette,
+                                width: contentWidth,
+                                height: PLUGINS_ITEM_CARD_HEIGHT,
+                                radius: RADIUS.card,
+                                outlined: true,
+                                padding: { left: 16, right: 16 },
+                                style: fixed({ flexShrink: 0 }),
+                              },
+                              Row(
+                                skelScope,
+                                {
+                                  width: '100%',
+                                  height: '100%',
+                                  align: 'center',
+                                  justify: 'between',
+                                  gap: 12,
+                                },
+                                Column(
+                                  skelScope,
+                                  {
+                                    grow: 1,
+                                    shrink: 1,
+                                    minWidth: 0,
+                                    justify: 'center',
+                                    gap: 10,
+                                  },
+                                  Skeleton(skelScope, {
+                                    width: () =>
+                                      Math.min(Math.max(40, contentWidth() - 130) * 0.56, 180),
+                                    height: fixed(15),
+                                    radius: fixed(6),
+                                    color: () => color4f(palette().soft),
+                                  }),
+                                  Skeleton(skelScope, {
+                                    width: () =>
+                                      Math.min(Math.max(40, contentWidth() - 130) * 0.82, 240),
+                                    height: fixed(12),
+                                    radius: fixed(6),
+                                    color: () => color4f(palette().soft),
+                                  }),
+                                ),
+                                Skeleton(skelScope, {
+                                  width: fixed(52),
+                                  height: fixed(16),
+                                  radius: fixed(8),
+                                  color: () => color4f(palette().soft),
+                                }),
+                              ),
+                            ),
+                          ),
+                        ),
+                      fallback: (emptyScope) =>
+                        Card(
+                          emptyScope,
                           {
                             palette,
                             width: contentWidth,
-                            height: PLUGINS_ITEM_CARD_HEIGHT,
                             radius: RADIUS.card,
                             outlined: true,
-                            padding: { left: 16, right: 16 },
-                            style: fixed({ flexShrink: 0 }),
-                          },
-                          Row(
-                            skelScope,
-                            {
-                              width: '100%',
-                              height: '100%',
-                              align: 'center',
-                              justify: 'between',
-                              gap: 12,
-                            },
-                            Column(
-                              skelScope,
-                              {
-                                grow: 1,
-                                shrink: 1,
-                                minWidth: 0,
-                                justify: 'center',
-                                gap: 10,
-                              },
-                              Skeleton(skelScope, {
-                                width: () =>
-                                  Math.min(Math.max(40, contentWidth() - 130) * 0.56, 180),
-                                height: fixed(15),
-                                radius: fixed(6),
-                                color: () => color4f(palette().soft),
-                              }),
-                              Skeleton(skelScope, {
-                                width: () =>
-                                  Math.min(Math.max(40, contentWidth() - 130) * 0.82, 240),
-                                height: fixed(12),
-                                radius: fixed(6),
-                                color: () => color4f(palette().soft),
-                              }),
-                            ),
-                            Skeleton(skelScope, {
-                              width: fixed(52),
-                              height: fixed(16),
-                              radius: fixed(8),
-                              color: () => color4f(palette().soft),
+                            padding: 16,
+                            style: fixed({
+                              flexShrink: 0,
+                              minSize: { height: t.Dimension.length(PLUGINS_ITEM_CARD_HEIGHT) },
+                              justifyContent: t.JustifyContent.Center,
                             }),
-                          ),
+                          },
+                          Text(emptyScope, {
+                            text: props.store.emptyMessage,
+                            fontSize: fixed(13),
+                            fontWeight: fixed(400),
+                            color: () => color4f(palette().muted),
+                            maxLines: fixed(3),
+                          }),
                         ),
-                      ),
-                    ),
-                  fallback: (emptyScope) =>
-                    Card(
-                      emptyScope,
-                      {
-                        palette,
-                        width: contentWidth,
-                        radius: RADIUS.card,
-                        outlined: true,
-                        padding: 16,
-                        style: fixed({
-                          flexShrink: 0,
-                          minSize: { height: t.Dimension.length(PLUGINS_ITEM_CARD_HEIGHT) },
-                          justifyContent: t.JustifyContent.Center,
-                        }),
-                      },
-                      Text(emptyScope, {
-                        text: props.store.emptyMessage,
-                        fontSize: fixed(13),
-                        fontWeight: fixed(400),
-                        color: () => color4f(palette().muted),
-                        maxLines: fixed(3),
-                      }),
-                    ),
+                    }),
                 }),
+            }),
+        }),
+        Show({
+          when: appendFailure,
+          children: (appendScope) =>
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.scanning,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
             }),
         }),
       ),
@@ -573,6 +619,7 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
     scope,
     {
       axes: 'vertical',
+      primary: true,
       width: props.width,
       height: props.viewportHeight,
       style: fixed({
@@ -591,7 +638,11 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
 
 export function mountPluginsPage(scope: Scope, ctx: PluginsPageContext): MountedPluginsPage {
   const initial = untrack(ctx.address);
-  const store = createPluginsCatalogStore(emitUiIntent, toCatalogProjection(initial));
+  const store = createPluginsCatalogStore(
+    emitUiIntent,
+    toCatalogProjection(initial),
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = PluginsView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -605,7 +656,7 @@ export function mountPluginsPage(scope: Scope, ctx: PluginsPageContext): Mounted
   return {
     node,
     sync(address: PluginsPageAddress) {
-      store.sync(toCatalogProjection(address));
+      store.sync(toCatalogProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

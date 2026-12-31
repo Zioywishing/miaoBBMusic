@@ -249,6 +249,7 @@ function ParamSliderRow(
       if (ev.phase === DragPhase.Cancel) return;
       emitFromLocalX(ev.pointer.localPos?.[0]);
     },
+    dragAxis: 'horizontal',
     trackPress: true,
     trackHover: false,
     a11y: () => {
@@ -1651,6 +1652,7 @@ export function PluginDetailView(scope: Scope, props: PluginDetailViewProps): Li
     scope,
     {
       axes: 'vertical',
+      primary: true,
       width: props.width,
       height: props.viewportHeight,
       style: fixed({

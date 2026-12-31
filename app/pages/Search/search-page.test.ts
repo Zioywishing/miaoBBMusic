@@ -36,6 +36,7 @@ import type {
   VirtualGridController,
   VirtualListController,
 } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   FeedCardProjection,
   M3PageFrame,
@@ -51,7 +52,20 @@ import type { LimLiquidGlassGlobal } from '../../native/glass';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
-import { clearScrollOffsetObservers, type LimScrollGlobal } from '../../native/scroll';
+import {
+  clearPrimaryScrolls,
+  clearScrollOffsetObservers,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import {
+  EMPTY_TEXT_EDIT_EFFECTS,
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type LimTextInputGlobal,
+  type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
+} from '../../native/textInput';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
   DEFAULT_SEARCH_PROJECTION,
@@ -90,6 +104,7 @@ interface TestGlobals {
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
+  __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -635,8 +650,11 @@ function setupHarness(width = 390, height = 844): TestHarness {
   function cleanup(): void {
     setTestUiIntentSink(null);
     clearScrollOffsetObservers();
+    clearPrimaryScrolls();
+    clearTextInputHostListeners();
     interactions.clearAll();
     resetA11yRegistry();
+    g.__lim_text_input = undefined;
     g.__lim_liquid_glass = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
@@ -1733,6 +1751,560 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     expect(h.collectTexts()).toContain('测试搜索视频标题 0');
 
     // Unmount Scope and assert zero leaked nodes, slots, effects, reactives, pictures, clocks, scrolls, media bindings, or layout observers
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Wave 3.1-A: IME search action, primary scroll isolation, VideoCard
+//    context menu isolation, and Search RetryState (initial / refresh / append)
+// ---------------------------------------------------------------------------
+
+const CAP_CLICK_BIT = 1 << 0;
+const CAP_CONTEXT_MENU_BIT = 1 << 7;
+
+describe('Wave 3.1-A: Search IME, primary scroll, right-click isolation & RetryState', () => {
+  test('wires TextInput imeAction="search" with host IME focus/imeSync/submit/blur round-trip', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+
+    const focusCalls: Array<{
+      readonly id: number;
+      readonly node: NodeHandle;
+      readonly options: TextInputHostFocusOptions;
+    }> = [];
+    const blurCalls: number[] = [];
+    const docs = new Map<number, TextEditingSnapshot>();
+    let nextDocId = 1;
+
+    g.__lim_text_input = {
+      create() {
+        const id = nextDocId++;
+        docs.set(id, {
+          text: '',
+          selectionBase: 0,
+          selectionExtent: 0,
+          affinity: 'downstream',
+          composingStart: null,
+          composingEnd: null,
+          scrollX: 0,
+          canUndo: false,
+          canRedo: false,
+          revision: 0,
+        });
+        return id;
+      },
+      destroy(id) {
+        return docs.delete(id);
+      },
+      value(id) {
+        return docs.get(id)!;
+      },
+      setText(id, text) {
+        const prev = docs.get(id)!;
+        docs.set(id, {
+          ...prev,
+          text,
+          selectionBase: text.length,
+          selectionExtent: text.length,
+          composingStart: null,
+          composingEnd: null,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: prev.text !== text,
+          selectionChanged: true,
+        };
+      },
+      setValue(id, text, base, extent, affinity = 'downstream', compStart = null, compEnd = null) {
+        const prev = docs.get(id)!;
+        docs.set(id, {
+          ...prev,
+          text,
+          selectionBase: base,
+          selectionExtent: extent,
+          affinity,
+          composingStart: compStart,
+          composingEnd: compEnd,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: prev.text !== text,
+          selectionChanged: true,
+          composingChanged: true,
+        };
+      },
+      applyImeValue(
+        id,
+        text,
+        base,
+        extent,
+        affinity = 'downstream',
+        compStart = null,
+        compEnd = null,
+      ) {
+        const prev = docs.get(id)!;
+        docs.set(id, {
+          ...prev,
+          text,
+          selectionBase: base,
+          selectionExtent: extent,
+          affinity,
+          composingStart: compStart,
+          composingEnd: compEnd,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: prev.text !== text,
+          selectionChanged: true,
+          composingChanged: true,
+        };
+      },
+      applyAction: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectPosition: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectWord: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginWordSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      clampViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      panViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      autoScrollVelocity: () => 0,
+      stepAutoScroll: () => ({ changed: false, scrollX: 0 }),
+      focus(id, node, options) {
+        focusCalls.push({ id, node, options });
+      },
+      blur(id) {
+        blurCalls.push(id);
+      },
+      detach() {},
+      notifyProgrammaticSync() {},
+    };
+
+    const store = createSearchStore(makeProjection({ idle: true, editing: false }));
+    let inputHandle: TextInputInstance | null = null;
+
+    activeApp = mountLimApp(
+      (scope) =>
+        SearchView(scope, {
+          width: () => 1024,
+          height: () => 768,
+          viewportHeight: () => 768,
+          frame: () => makeFrame(1024, 768, 24),
+          dark: () => false,
+          reduced: () => false,
+          store,
+          interactions: h.interactions,
+          onTextInputController: (ctrl) => {
+            inputHandle = ctrl;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    expect(inputHandle).not.toBeNull();
+    const controllerId = inputHandle!.controller.id!;
+    expect(controllerId).toBeGreaterThan(0);
+
+    // Focusing search TextInput invokes host focus with `search: true` (`imeAction: 'search'`)
+    inputHandle!.focus();
+    flushAll();
+    expect(focusCalls).toHaveLength(1);
+    expect(focusCalls[0]!.options.search).toBe(true);
+    expect(focusCalls[0]!.options.multiline).toBe(false);
+
+    // Host IME composing sync updates draft and emits editDraft
+    docs.set(controllerId, {
+      ...docs.get(controllerId)!,
+      text: 'mihoyo',
+      selectionBase: 6,
+      selectionExtent: 6,
+      composingStart: 0,
+      composingEnd: 6,
+      revision: 2,
+    });
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId })).toBe(true);
+    flushAll();
+    expect(store.draft()).toBe('mihoyo');
+    expect(inputHandle!.snapshot().composingStart).toBe(0);
+    expect(inputHandle!.snapshot().composingEnd).toBe(6);
+    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'editDraft', text: 'mihoyo' });
+
+    // Host IME submit triggers Search submit intent
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId })).toBe(true);
+    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit' });
+
+    // Host blur triggers Search blur intent
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId })).toBe(true);
+    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'blur' });
+    expect(blurCalls).toEqual([]);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('marks only main Search scroll containers as primary and isolates VideoCard context menu capabilities', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+
+    const store = createSearchStore(
+      makeProjection({
+        idle: true,
+        discovery: true,
+        editing: true,
+        draft: '初音',
+        showSuggestions: true,
+        suggestions: ['初音未来', '初音 现场'],
+        history: ['历史一', '历史二'],
+        hot: [{ rank: 1, keyword: '热词', showName: '热词' }],
+      }),
+    );
+
+    let videoCtrl: VirtualGridController | null = null;
+    let listCtrl: VirtualListController | null = null;
+
+    activeApp = mountLimApp(
+      (scope) =>
+        SearchView(scope, {
+          width: () => 1280,
+          height: () => 800,
+          viewportHeight: () => 800,
+          frame: () => makeFrame(1280, 800, 24),
+          dark: () => false,
+          reduced: () => false,
+          store,
+          interactions: h.interactions,
+          onVideoGridController: (ctrl) => {
+            videoCtrl = ctrl;
+          },
+          onResultsListController: (ctrl) => {
+            listCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Idle discovery main ScrollView is primary; SuggestionsCard & SearchHistoryCard nested scrolls are NOT!
+    const idlePrimaryId = getPrimaryScrollId();
+    expect(idlePrimaryId).not.toBeNull();
+    expect(h.activeScrolls.size).toBe(3); // idle main + suggestions + history
+
+    // Dismissing SuggestionsCard must NOT alter getPrimaryScrollId()
+    store.dismissSuggestions();
+    flushAll();
+    expect(getPrimaryScrollId()).toBe(idlePrimaryId);
+
+    // Switch to video results -> VirtualGrid becomes primary; opening FilterPanel horizontal rails must NOT hijack it!
+    const mixedVideos: readonly FeedCardProjection[] = [
+      { ...makeVideos(2)[0]!, canOpenMenu: true },
+      { ...makeVideos(2)[1]!, canOpenMenu: false },
+    ];
+    store.sync(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '测试',
+        draft: '测试',
+        activeTab: 'video',
+        filtersOpen: false,
+        filterRows: makeVideoFilters(),
+        videos: mixedVideos,
+        hasMore: true,
+      }),
+    );
+    flushAll();
+
+    const videoPrimaryId = videoCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(videoPrimaryId);
+
+    store.toggleFilters(true);
+    flushAll();
+    expect(getPrimaryScrollId()).toBe(videoPrimaryId);
+
+    // Verify VideoCard context menu capability isolation on Search video results
+    const vid0Node = h.findA11yNodes((s) => s.label === '测试搜索视频标题 0')[0]!;
+    const vid1Node = h.findA11yNodes((s) => s.label === '测试搜索视频标题 1')[0]!;
+    const author0Node = h.findA11yNodes((s) => s.label === '测试UP主0')[0]!;
+
+    expect(((h.activeCapabilities.get(vid0Node) ?? 0) & CAP_CLICK_BIT) !== 0).toBe(true);
+    expect(((h.activeCapabilities.get(vid0Node) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(true);
+    expect(((h.activeCapabilities.get(vid1Node) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
+    expect(((h.activeCapabilities.get(author0Node) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
+
+    // Primary click on vid0 -> openResult ONLY; right click on vid1 -> ignored
+    h.intents.length = 0;
+    expect(h.interactions.dispatchClick([vid0Node])).toBe(true);
+    expect(h.intents).toEqual([{ kind: 'searchAction', op: 'openResult', index: 0 }]);
+
+    h.intents.length = 0;
+    expect(
+      h.interactions.dispatchClick([vid1Node], {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [100, 200],
+        downPos: [100, 200],
+        localPos: [10, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBe(false);
+    expect(h.intents).toEqual([]);
+
+    // Switch to user tab -> VirtualList becomes primary; SearchUserCard & follow button have NO CAP_CONTEXT_MENU
+    store.sync(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '测试',
+        draft: '测试',
+        activeTab: 'user',
+        users: makeUsers(2),
+        hasMore: false,
+      }),
+    );
+    flushAll();
+    const userPrimaryId = listCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(userPrimaryId);
+
+    const userCard = h.findA11yNodes((s) => s.label === '创作者 0')[0]!;
+    const followBtn = h.findA11yNodes((s) => s.label === '关注 创作者 0')[0]!;
+    expect(((h.activeCapabilities.get(userCard) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
+    expect(((h.activeCapabilities.get(followBtn) ?? 0) & CAP_CONTEXT_MENU_BIT) !== 0).toBe(false);
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(getPrimaryScrollId()).toBeNull();
+    h.assertZeroLeaks();
+  });
+
+  test('renders RetryState on Search initial/refresh/append failures across VirtualGrid & VirtualList, suppresses EmptyState & end footer, and emits typed retry intents', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+
+    const makeAddress = (
+      searchData: SearchProjection,
+      loadFailure: LoadFailure | null = null,
+    ): SearchPageAddress => ({
+      w: 1280,
+      h: 800,
+      dpr: 2,
+      top: 16,
+      bottom: 24,
+      mini: 0,
+      route: 'search',
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: searchData.loading,
+      coarse: false,
+      viewportHeight: 800,
+      failed: loadFailure !== null,
+      loadFailure,
+      generation: '1',
+      chrome: { glassMode: 'liquid', gpu: true },
+      snapshot: {
+        searchData,
+        empty: false,
+        hasGrid: !searchData.idle && searchData.activeTab === 'video',
+        next: searchData.hasMore,
+        pending: searchData.pending,
+        authenticated: true,
+        userId: '100',
+      },
+    });
+
+    // 1) Initial search failure: MUST show RetryState and suppress "没有找到相关视频" EmptyState!
+    const addressSig = signal<SearchPageAddress>(
+      makeAddress(
+        makeProjection({
+          idle: false,
+          discovery: false,
+          query: '量子力学',
+          draft: '量子力学',
+          activeTab: 'video',
+          loading: false,
+          hasMore: false,
+          hasActiveFilters: true,
+          filterRows: makeVideoFilters('click', 1),
+          emptyText: '没有找到相关视频',
+          resetEmptyLabel: '重置筛选条件',
+          videos: [],
+        }),
+        { phase: 'initial', message: '搜索接口请求失败', retryable: true },
+      ),
+    );
+    const darkSig = signal(false);
+    const reducedSig = signal(false);
+    let mountedSync: ((addr: SearchPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountSearchPage(scope, {
+          address: addressSig,
+          dark: darkSig,
+          reduced: reducedSig,
+          interactions: h.interactions,
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    expect(h.collectTexts()).toContain('加载失败');
+    expect(h.collectTexts()).toContain('搜索接口请求失败');
+    expect(h.collectTexts()).not.toContain('没有找到相关视频');
+    expect(h.findA11yNodes((s) => s.label === '重置筛选条件')).toHaveLength(0);
+
+    const initialRetryBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.intents.length = 0;
+    expect(h.interactions.dispatchClick([initialRetryBtn])).toBe(true);
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 2) Refresh failure: shows refresh banner above existing video results
+    const refreshAddr = makeAddress(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '量子力学',
+        draft: '量子力学',
+        activeTab: 'video',
+        loading: false,
+        hasMore: true,
+        statusText: '4 个结果',
+        videos: makeVideos(4),
+      }),
+      { phase: 'refresh', message: '刷新搜索结果超时', retryable: true },
+    );
+    addressSig(refreshAddr);
+    mountedSync!(refreshAddr);
+    flushAll();
+
+    expect(h.collectTexts()).toContain('刷新失败');
+    expect(h.collectTexts()).toContain('刷新搜索结果超时');
+    expect(h.collectTexts()).toContain('测试搜索视频标题 0');
+    const refreshRetryBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.intents.length = 0;
+    expect(h.interactions.dispatchClick([refreshRetryBtn])).toBe(true);
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // 3) Append failure on VirtualGrid (video tab): shows footer RetryState & suppresses SEARCH_END_TEXT
+    const videoAppendAddr = makeAddress(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '量子力学',
+        draft: '量子力学',
+        activeTab: 'video',
+        loading: false,
+        hasMore: false,
+        statusText: '4 个结果',
+        videos: makeVideos(4),
+      }),
+      { phase: 'append', message: '加载更多视频失败', retryable: true },
+    );
+    addressSig(videoAppendAddr);
+    mountedSync!(videoAppendAddr);
+    flushAll();
+
+    expect(h.collectTexts()).toContain('加载更多失败');
+    expect(h.collectTexts()).toContain('加载更多视频失败');
+    expect(h.collectTexts()).not.toContain(SEARCH_END_TEXT);
+    const videoAppendRetryBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.intents.length = 0;
+    expect(h.interactions.dispatchClick([videoAppendRetryBtn])).toBe(true);
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // 4) Append failure on VirtualList (user tab): shows footer RetryState & suppresses SEARCH_END_TEXT
+    const userAppendAddr = makeAddress(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '量子力学',
+        draft: '量子力学',
+        activeTab: 'user',
+        loading: false,
+        hasMore: false,
+        statusText: '2 位 UP 主',
+        users: makeUsers(2),
+      }),
+      { phase: 'append', message: '加载更多 UP 主失败', retryable: true },
+    );
+    addressSig(userAppendAddr);
+    mountedSync!(userAppendAddr);
+    flushAll();
+
+    expect(h.collectTexts()).toContain('加载更多失败');
+    expect(h.collectTexts()).toContain('加载更多 UP 主失败');
+    expect(h.collectTexts()).not.toContain(SEARCH_END_TEXT);
+    const userAppendRetryBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.intents.length = 0;
+    expect(h.interactions.dispatchClick([userAppendRetryBtn])).toBe(true);
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // 5) Clearing loadFailure removes RetryState and restores SEARCH_END_TEXT cleanly
+    const healthyAddr = makeAddress(
+      makeProjection({
+        idle: false,
+        discovery: false,
+        query: '量子力学',
+        draft: '量子力学',
+        activeTab: 'user',
+        loading: false,
+        hasMore: false,
+        statusText: '2 位 UP 主',
+        users: makeUsers(2),
+      }),
+      null,
+    );
+    addressSig(healthyAddr);
+    mountedSync!(healthyAddr);
+    flushAll();
+    expect(h.collectTexts()).not.toContain('加载更多失败');
+    expect(h.collectTexts()).toContain(SEARCH_END_TEXT);
+
+    // Store guard: loadMore refuses to auto-swallow append failure
+    const storeIntents: UiIntent[] = [];
+    const guardedStore = createSearchStore(
+      makeProjection({
+        idle: false,
+        activeTab: 'video',
+        loading: false,
+        hasMore: true,
+        videos: makeVideos(2),
+      }),
+      (intent) => storeIntents.push(intent),
+      { phase: 'append', message: '网络断开', retryable: true },
+    );
+    guardedStore.loadMore();
+    expect(storeIntents).toEqual([]);
+    guardedStore.retry('append');
+    expect(storeIntents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
     activeApp.unmount();
     activeApp = null;
     h.assertZeroLeaks();

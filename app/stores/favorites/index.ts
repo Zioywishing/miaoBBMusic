@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   FavoritesChildFolderChip,
   FavoritesCloudProjection,
@@ -47,6 +53,8 @@ export type {
   LibraryOptionProjection,
   LibraryTopTabProjection,
   LibraryVideoItemProjection,
+  LoadFailure,
+  LoadFailurePhase,
 };
 
 export type FavoritesTopTabId = 'local' | 'cloud' | 'later' | 'pgc';
@@ -136,7 +144,9 @@ export interface FavoritesStore {
   readonly timeline: Accessor<FavoritesTimelineProjection | null>;
   readonly hasPlayableVideos: Accessor<boolean>;
   readonly hasMore: Accessor<boolean>;
-  sync(input: FavoritesProjection): void;
+  readonly loadFailure: Accessor<LoadFailure | null>;
+  sync(input: FavoritesProjection, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   switchTopTab(tab: FavoritesTopTabId): void;
   selectFolder(scope: FavoritesFolderScope, folderId: string, replace?: boolean): void;
   openFolderMenu(scope: FavoritesFolderScope, folderId: string, anchor?: AnchorBoxTuple): void;
@@ -625,6 +635,7 @@ function applyOptimisticPickerRows(
 export function createFavoritesStore(
   initial?: FavoritesProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): FavoritesStore {
   const modeSig = signal<FavoritesMode>('local');
   const organizeSig = signal(false);
@@ -641,6 +652,7 @@ export function createFavoritesStore(
   const rawPickerSig = signal<FavoritesPickerProjection | null>(null);
   const rawPgcSig = signal<FavoritesPgcProjection | null>(null);
   const rawTimelineSig = signal<FavoritesTimelineProjection | null>(null);
+  const loadFailureSig = signal<LoadFailure | null>(normalizeLoadFailure(initialLoadFailure));
 
   // Optimistic local/cloud filter drafts & picker check overrides (cleared on next host sync).
   const localQueryOverrideSig = signal<string | null>(null);
@@ -809,7 +821,9 @@ export function createFavoritesStore(
     return false;
   });
 
-  function sync(input: FavoritesProjection): void {
+  const loadFailure = computed<LoadFailure | null>(() => loadFailureSig());
+
+  function sync(input: FavoritesProjection, rawLoadFailure?: LoadFailure | null): void {
     const nextMode = input.mode;
     const nextOrganize = Boolean(input.organize);
     const nextPickerCloud = input.picker?.cloud === true;
@@ -828,6 +842,7 @@ export function createFavoritesStore(
     const nextPicker = input.picker ?? null;
     const nextPgc = input.pgc ?? null;
     const nextTimeline = input.timeline ?? null;
+    const nextLoadFailure = normalizeLoadFailure(rawLoadFailure);
 
     appendInFlight = false;
 
@@ -855,7 +870,14 @@ export function createFavoritesStore(
       if (!samePicker(untrack(rawPickerSig), nextPicker)) rawPickerSig(nextPicker);
       if (!samePgc(untrack(rawPgcSig), nextPgc)) rawPgcSig(nextPgc);
       if (!sameTimeline(untrack(rawTimelineSig), nextTimeline)) rawTimelineSig(nextTimeline);
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase ? { phase } : {}) });
   }
 
   function switchTopTab(tab: FavoritesTopTabId): void {
@@ -1135,7 +1157,12 @@ export function createFavoritesStore(
   }
 
   function loadMore(): void {
-    if (appendInFlight || untrack(loadingSig) || untrack(pendingSig)) {
+    if (
+      appendInFlight ||
+      untrack(loadingSig) ||
+      untrack(pendingSig) ||
+      untrack(loadFailureSig)?.phase === 'append'
+    ) {
       return;
     }
     const curMode = untrack(modeSig);
@@ -1170,7 +1197,7 @@ export function createFavoritesStore(
   }
 
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
   }
 
   return {
@@ -1200,7 +1227,9 @@ export function createFavoritesStore(
     timeline,
     hasPlayableVideos,
     hasMore,
+    loadFailure,
     sync,
+    retry,
     switchTopTab,
     selectFolder,
     openFolderMenu,

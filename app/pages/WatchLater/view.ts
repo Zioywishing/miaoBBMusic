@@ -36,6 +36,7 @@ import {
   Grid,
   Icon,
   Image,
+  RetryState,
   Row,
   Skeleton,
   Spacer,
@@ -45,6 +46,7 @@ import {
   createTabContentFade,
   type VirtualListController,
 } from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type {
   LibraryGateProjection,
   LibraryVideoItemProjection,
@@ -387,23 +389,21 @@ function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChild {
   let cancelledByScroll = false;
 
   const cardInteractive = useInteractive(scope, props.interactions, {
-    onClick: (handle, pointer) => {
+    onClick: () => {
       const cur = props.item();
-      if (cur.unavailable) {
-        return;
-      }
-      if (pointer?.secondary === true) {
-        if (cur.hasMenu) {
-          props.store.openItemMenu(
-            cur.index,
-            resolveAnchorTuple(handle, pointer, props.cardWidth(), props.rowHeight()),
-          );
-        }
-        return;
-      }
-      if (cur.canOpen) {
+      if (!cur.unavailable && cur.canOpen) {
         props.store.openItem(cur.index);
       }
+    },
+    onContextMenu: (handle, pointer) => {
+      const cur = props.item();
+      if (cur.unavailable || !cur.hasMenu) {
+        return;
+      }
+      props.store.openItemMenu(
+        cur.index,
+        resolveAnchorTuple(handle, pointer, props.cardWidth(), props.rowHeight()),
+      );
     },
     onPressChange: (pressed, detail) => {
       if (pressed) {
@@ -1081,9 +1081,21 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
   const toolbarButtonHeight = computed(() =>
     isSmall() ? 38 : isMobile() || props.store.coarse() ? 42 : 36,
   );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'append' ? f : null;
+  });
 
   const virtualRows = computed<readonly WatchLaterVirtualRow[]>(() => {
-    if (props.store.mode() !== 'items') {
+    if (initialFailure() !== null || props.store.mode() !== 'items') {
       return EMPTY_ROWS;
     }
     return buildWatchLaterRows(props.store.items(), columns());
@@ -1304,7 +1316,7 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
 
   function buildQueueToolbar(_headerScope: Scope): LimChild {
     return Show({
-      when: props.store.showToolbar,
+      when: () => initialFailure() === null && props.store.showToolbar(),
       children: (barScope) =>
         Column(
           barScope,
@@ -1745,7 +1757,8 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
         VirtualList(authScope, {
           items: virtualRows,
           keyOf: (row) => `${isMobile() ? 'm' : 'd'}:${row.key}`,
-          itemHeight: () => rowHeight(),
+          fixedItemHeight: () => rowHeight(),
+          primary: true,
           gap: rowGap,
           viewportHeight: listViewportHeight,
           width: props.width,
@@ -1753,7 +1766,39 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
           initialOffset: untrack(props.store.initialScrollY),
           padding: listPadding,
           onController: props.onListController,
-          header: buildQueueToolbar,
+          header: (headerScope) =>
+            Column(
+              headerScope,
+              {
+                width: contentWidth,
+                shrink: 0,
+                visual: fixed({ hit: HitMode.PassThroughSelf }),
+              },
+              buildQueueToolbar(headerScope),
+              Show({
+                when: refreshFailure,
+                children: (refreshScope) =>
+                  Column(
+                    refreshScope,
+                    {
+                      width: contentWidth,
+                      padding: () => ({ bottom: isMobile() ? 14 : 16 }),
+                      shrink: 0,
+                      visual: fixed({ hit: HitMode.PassThroughSelf }),
+                    },
+                    RetryState(refreshScope, {
+                      failure: refreshFailure,
+                      onRetry: () => props.store.retry('refresh'),
+                      busy: props.store.pending,
+                      width: contentWidth,
+                      palette,
+                      interactions: props.interactions,
+                      reduced: props.reduced,
+                      pressInScroll: true,
+                    }),
+                  ),
+              }),
+            ),
           renderItem: renderVirtualRow,
           footer: (footerScope) =>
             Column(
@@ -1764,12 +1809,49 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
                 visual: fixed({ hit: HitMode.PassThroughSelf }),
               },
               Show({
-                when: props.store.showSkeleton,
+                when: initialFailure,
+                children: (retryScope) =>
+                  RetryState(retryScope, {
+                    failure: initialFailure,
+                    onRetry: () => props.store.retry('initial'),
+                    busy: props.store.pending,
+                    width: contentWidth,
+                    palette,
+                    interactions: props.interactions,
+                    reduced: props.reduced,
+                    pressInScroll: true,
+                  }),
+              }),
+              Show({
+                when: () => initialFailure() === null && props.store.showSkeleton(),
                 children: buildSkeletonCards,
               }),
               Show({
-                when: () => props.store.mode() === 'empty',
+                when: () => initialFailure() === null && props.store.mode() === 'empty',
                 children: buildEmptyCard,
+              }),
+              Show({
+                when: appendFailure,
+                children: (appendScope) =>
+                  Column(
+                    appendScope,
+                    {
+                      width: contentWidth,
+                      padding: { top: 16, bottom: 8 },
+                      shrink: 0,
+                      visual: fixed({ hit: HitMode.PassThroughSelf }),
+                    },
+                    RetryState(appendScope, {
+                      failure: appendFailure,
+                      onRetry: () => props.store.retry('append'),
+                      busy: props.store.pending,
+                      width: contentWidth,
+                      palette,
+                      interactions: props.interactions,
+                      reduced: props.reduced,
+                      pressInScroll: true,
+                    }),
+                  ),
               }),
             ),
         }),
@@ -1880,7 +1962,11 @@ export function mountWatchLaterPage(
   ctx: WatchLaterPageContext,
 ): MountedWatchLaterPage {
   const initial = untrack(ctx.address);
-  const store = createWatchLaterStore(toWatchLaterProjection(initial), emitUiIntent);
+  const store = createWatchLaterStore(
+    toWatchLaterProjection(initial),
+    emitUiIntent,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = WatchLaterView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -1894,7 +1980,7 @@ export function mountWatchLaterPage(
   return {
     node,
     sync(address: WatchLaterPageAddress) {
-      store.sync(toWatchLaterProjection(address));
+      store.sync(toWatchLaterProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

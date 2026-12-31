@@ -200,6 +200,8 @@ impl App {
             }
             Effect::Append => {
                 self.error = None;
+                self.error_phase = None;
+                self.retry = None;
                 self.append()
             }
             Effect::DismissSession => self.report_rejection(true),

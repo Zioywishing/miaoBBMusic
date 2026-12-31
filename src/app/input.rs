@@ -1,6 +1,7 @@
 use super::*;
 use lim_app_interaction::{
-    DragPhase, InteractionIntent, NodeInteractionCapabilities, PointerDetail, PressEndReason,
+    DragAxis, DragPhase, InteractionIntent, NodeInteractionCapabilities, PointerDetail,
+    PressEndReason,
 };
 use lim_host::EventResult;
 use lim_input::{
@@ -170,6 +171,7 @@ pub(super) struct Pointer {
     target: Option<Target>,
     ts_target: Option<NodeId>,
     ts_drag_target: Option<NodeId>,
+    ts_drag_pending: Option<(NodeId, DragAxis)>,
     ts_long_press_target: Option<NodeId>,
     ts_visual_path: Vec<NodeId>,
     ts_pressed: bool,
@@ -188,7 +190,8 @@ pub(super) struct Pointer {
     edge_blocked: bool,
     video: bool,
     context: Option<Action>,
-    down_ns: u64,
+    pub(super) down_ns: u64,
+    pub(super) last_ts_ns: u64,
     video_active: bool,
     boost: Option<f64>,
     time: u64,
@@ -259,6 +262,7 @@ fn fill_input(a: &mut Action, text: &str) {
 }
 impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
+        self.detach_ts_text_input();
         self.close_input_session();
         self.forget_drawer();
         self.close_modal(false);
@@ -295,6 +299,7 @@ impl App {
         self.editor.composing = false;
     }
     pub(super) fn blur(&mut self) {
+        self.detach_ts_text_input();
         self.close_input_session();
         self.editor.active = false;
         self.editor.preedit.clear();
@@ -302,7 +307,7 @@ impl App {
         self.invalidate()
     }
     pub fn wants_text(&self) -> bool {
-        self.editor.active
+        self.editor.active || self.active_ts_text_target().is_some()
     }
     pub fn input_text(&self) -> Option<&str> {
         self.editor.active.then_some(self.editor.text.as_str())
@@ -341,11 +346,15 @@ impl App {
         legacy || ts
     }
 
-    fn flush_ts_intents(&mut self, engine: &mut UiEngine) {
+    pub(super) fn flush_ts_intents(&mut self, engine: &mut UiEngine) {
         use crate::bindings::ui_intents::UiIntent;
         let intents = self.scene.script.take_ui_intents();
         for intent in intents {
             let action = match intent {
+                UiIntent::Retry { phase } => {
+                    self.retry_current_load(phase);
+                    continue;
+                }
                 UiIntent::Action(Action::Run("ui.menu.select", ref idx_val)) => {
                     let resolved = idx_val.as_u64().and_then(|idx| {
                         if let Some(Modal::Menu(items, _)) = &self.modal {
@@ -410,7 +419,9 @@ impl App {
                             continue;
                         }
                         SearchResolution::Blur => {
-                            self.blur();
+                            if !self.blur_ts_text_input(engine) {
+                                self.blur();
+                            }
                             continue;
                         }
                         SearchResolution::EditDraft(text) => {
@@ -497,70 +508,22 @@ impl App {
         }
     }
 
-    pub(super) fn sync_ts_scroll_offset(
-        &mut self,
-        engine: &mut UiEngine,
-        sid: u32,
-        force_small_delta: bool,
-    ) {
-        let current_y = {
-            let store = self.scene.script.scroll_store().borrow();
-            let Ok(offset) = store.offset(sid) else {
-                self.ts_scroll_tracked.remove(&sid);
-                return;
-            };
-            offset[1]
-        };
-        let threshold = if force_small_delta { 24.0 } else { 96.0 };
-        let should_sync = match self.ts_scroll_tracked.get(&sid).copied() {
-            Some(prev) => (current_y - prev).abs() >= threshold || (current_y <= 0.5 && prev > 0.5),
-            None => current_y.abs() > 0.5,
-        };
-        if !should_sync {
-            self.ts_scroll_tracked.entry(sid).or_insert(current_y);
-            return;
-        }
-        self.ts_scroll_tracked.insert(sid, current_y);
-        if let Err(e) = self
+    pub(super) fn flush_ts_scroll_events(&mut self, engine: &mut UiEngine) {
+        let events = self
             .scene
             .script
-            .sync_scroll_offsets(engine, &[(sid, current_y)])
-        {
-            self.scene.error = Some(e);
-        }
-        self.flush_ts_intents(engine);
-    }
-
-    pub(super) fn sync_ts_scroll_offsets_after_step(
-        &mut self,
-        engine: &mut UiEngine,
-        settled: bool,
-    ) {
-        if self.ts_scroll_tracked.is_empty() {
+            .scroll_store()
+            .borrow_mut()
+            .drain_events();
+        if events.is_empty() {
             return;
         }
-        let mut updates = Vec::new();
-        {
-            let store = self.scene.script.scroll_store().borrow();
-            self.ts_scroll_tracked.retain(|&sid, last_y| {
-                let Ok(offset) = store.offset(sid) else {
-                    return false;
-                };
-                let y = offset[1];
-                let delta = (y - *last_y).abs();
-                if delta >= 96.0 || (settled && delta > 0.5) {
-                    *last_y = y;
-                    updates.push((sid, y));
-                }
-                true
-            });
+        match self.scene.script.dispatch_scroll_events(engine, &events) {
+            Ok(true) => self.dirty = true,
+            Ok(false) => {}
+            Err(e) => self.scene.error = Some(e),
         }
-        if !updates.is_empty() {
-            if let Err(e) = self.scene.script.sync_scroll_offsets(engine, &updates) {
-                self.scene.error = Some(e);
-            }
-            self.flush_ts_intents(engine);
-        }
+        self.flush_ts_intents(engine);
     }
 
     fn dispatch_ts_interaction(
@@ -582,37 +545,82 @@ impl App {
         handled
     }
 
-    fn ts_hit_nodes(&self, engine: &mut UiEngine, x: f32, y: f32) -> Vec<NodeId> {
+    pub(super) fn ts_visual_path_at(&self, engine: &mut UiEngine, x: f32, y: f32) -> Vec<NodeId> {
         let Ok(snapshot) = engine.spatial_snapshot(self.scene.viewport) else {
             return Vec::new();
         };
-        snapshot
-            .hit_test(sk::Point::new(x, y))
-            .into_iter()
-            .map(|h| h.node)
-            .collect()
+        let Some(top) = snapshot.hit_test_top(sk::Point::new(x, y)) else {
+            return Vec::new();
+        };
+        let Ok(path) = snapshot.visual_path(top.node) else {
+            return Vec::new();
+        };
+        path.into_iter().rev().collect()
     }
 
     fn resolve_ts_target(
         &self,
-        hits: &[NodeId],
+        visual_path: &[NodeId],
         mask: NodeInteractionCapabilities,
     ) -> Option<(NodeId, NodeInteractionCapabilities, Vec<NodeId>)> {
-        let legacy_idx = hits
+        let legacy_idx = visual_path
             .iter()
             .position(|id| self.scene.actions.contains_key(id));
         let reg = self.scene.script.interaction_registry().borrow();
         if !reg.has_any_node_capabilities() {
             return None;
         }
-        let (ts_idx, node, caps) = hits.iter().enumerate().find_map(|(idx, &nid)| {
+        let (ts_idx, node, caps) = visual_path.iter().enumerate().find_map(|(idx, &nid)| {
             let caps = reg.node_capabilities(nid);
             caps.intersects(mask).then_some((idx, nid, caps))
         })?;
         if legacy_idx.is_some_and(|li| li <= ts_idx) {
             return None;
         }
-        Some((node, caps, hits[ts_idx..].to_vec()))
+        Some((node, caps, visual_path[ts_idx..].to_vec()))
+    }
+
+    fn release_ts_press(
+        &mut self,
+        engine: &mut UiEngine,
+        p: &mut Pointer,
+        x: f32,
+        y: f32,
+        phase: PointerPhase,
+        ts_ns: u64,
+        reason: PressEndReason,
+    ) {
+        if !p.ts_pressed {
+            return;
+        }
+        p.ts_pressed = false;
+        let detail = PointerDetail {
+            pointer_id: p.pointer_id,
+            kind: p.pointer_kind,
+            phase,
+            viewport_pos: [x, y],
+            down_pos: Some([p.start.0, p.start.1]),
+            local_pos: if phase == PointerPhase::Cancel {
+                None
+            } else {
+                p.ts_target
+                    .and_then(|tid| self.ts_local_point(engine, tid, x, y))
+            },
+            timestamp_ns: ts_ns,
+            shift: false,
+            secondary: false,
+        };
+        self.dispatch_ts_interaction(
+            engine,
+            &InteractionIntent::Press {
+                visual_path: &p.ts_visual_path,
+                target: p.ts_target,
+                pressed: false,
+                pointer_id: p.pointer_id,
+                pointer: Some(detail),
+                reason,
+            },
+        );
     }
 
     fn ts_local_point(
@@ -711,12 +719,75 @@ impl App {
         }
     }
     pub fn replace_text(&mut self, t: &str) {
+        if let Some(target) = self.active_ts_text_target() {
+            let normalized = {
+                let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
+                let mut store = self.scene.script.text_input_store().borrow_mut();
+                let _ = bridge.apply_host_edit_command(
+                    &mut store,
+                    lim_text_input::TextEditAction::SelectAll,
+                );
+                let res = bridge
+                    .apply_host_edit_command(
+                        &mut store,
+                        lim_text_input::TextEditAction::InsertText(t.into()),
+                    )
+                    .ok()
+                    .flatten();
+                bridge.notify_programmatic_sync(target.controller_id);
+                res.map(|(_, state)| state)
+            };
+            if let Some(state) = normalized {
+                self.mirror_ts_search_state(&target, &state);
+                self.push_ts_text_state_to_host(&target, state);
+                self.pending_ts_text_host_sync = Some(target.controller_id);
+                self.dirty = true;
+            }
+            return;
+        }
         if self.editor.active {
             self.editor.all = true;
             self.text(t)
         }
     }
+    pub(super) fn text_with_engine(&mut self, engine: &mut UiEngine, t: &str) {
+        if self.active_ts_text_target().is_some() {
+            if let Err(e) =
+                self.apply_ts_edit_action(engine, lim_text_input::TextEditAction::InsertText(t.into()))
+            {
+                self.scene.error = Some(e);
+            }
+            return;
+        }
+        self.text(t);
+    }
     pub fn text(&mut self, t: &str) {
+        if let Some(target) = self.active_ts_text_target() {
+            let applied = {
+                let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
+                let mut store = self.scene.script.text_input_store().borrow_mut();
+                let res = bridge
+                    .apply_host_edit_command(
+                        &mut store,
+                        lim_text_input::TextEditAction::InsertText(t.into()),
+                    )
+                    .ok()
+                    .flatten();
+                if res.is_some() {
+                    bridge.notify_programmatic_sync(target.controller_id);
+                }
+                res
+            };
+            if let Some((effects, state)) = applied
+                && effects.has_any()
+            {
+                self.mirror_ts_search_state(&target, &state);
+                self.push_ts_text_state_to_host(&target, state);
+                self.pending_ts_text_host_sync = Some(target.controller_id);
+                self.dirty = true;
+            }
+            return;
+        }
         if !self.editor.active || self.discussion.sending {
             return;
         }
@@ -861,6 +932,9 @@ impl App {
         if self.discussion.composer.is_some() && key == Key::Enter {
             self.text("\n");
             return true;
+        }
+        if self.active_ts_text_target().is_some() {
+            return self.apply_ts_text_key(engine, key);
         }
         if self.editor.active {
             let e = &mut self.editor;
@@ -1079,7 +1153,7 @@ impl App {
         } else {
             (self.w * 0.5, self.h * 0.5)
         };
-        let hits = self.ts_hit_nodes(engine, x, y);
+        let hits = self.ts_visual_path_at(engine, x, y);
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum WheelTarget {
             Legacy(&'static str),
@@ -1198,10 +1272,8 @@ impl App {
                                 || scroll_delta.consumed[1].abs() > 0.001
                             {
                                 self.moved();
-                                if scroll_delta.consumed[1].abs() > 0.001 {
-                                    self.sync_ts_scroll_offset(engine, sid, true);
-                                }
                             }
+                            self.flush_ts_scroll_events(engine);
                             match axes {
                                 ScrollAxes::Horizontal => {
                                     if used_y_for_h {
@@ -1382,30 +1454,35 @@ impl App {
                 if ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::SECONDARY != 0 {
                     if self.modal.is_none() && self.active_contact.is_none() {
                         self.mouse = (x, y);
-                        let hits = self.ts_hit_nodes(engine, x, y);
-                        if let Some((ts_node, _caps, ts_path)) =
-                            self.resolve_ts_target(&hits, NodeInteractionCapabilities::CLICK)
+                        let visual_path = self.ts_visual_path_at(engine, x, y);
+                        let ts_secondary_mask = NodeInteractionCapabilities::CLICK
+                            .union(NodeInteractionCapabilities::CONTEXT_MENU);
+                        if let Some((ts_node, ts_caps, ts_path)) =
+                            self.resolve_ts_target(&visual_path, ts_secondary_mask)
                         {
-                            let detail = PointerDetail {
-                                pointer_id: ev.pointer,
-                                kind: ev.kind,
-                                phase: PointerPhase::Down,
-                                viewport_pos: [x, y],
-                                down_pos: Some([x, y]),
-                                local_pos: self.ts_local_point(engine, ts_node, x, y),
-                                timestamp_ns: ev.timestamp_ns,
-                                shift: false,
-                                secondary: true,
-                            };
-                            self.dispatch_ts_interaction(
-                                engine,
-                                &InteractionIntent::Click {
-                                    visual_path: &ts_path,
-                                    target: Some(ts_node),
-                                    pointer: Some(detail),
-                                },
-                            );
-                            return EventResult::HANDLED_REDRAW;
+                            if ts_caps.contains(NodeInteractionCapabilities::CONTEXT_MENU) {
+                                let detail = PointerDetail {
+                                    pointer_id: ev.pointer,
+                                    kind: ev.kind,
+                                    phase: PointerPhase::Down,
+                                    viewport_pos: [x, y],
+                                    down_pos: Some([x, y]),
+                                    local_pos: self.ts_local_point(engine, ts_node, x, y),
+                                    timestamp_ns: ev.timestamp_ns,
+                                    shift: false,
+                                    secondary: true,
+                                };
+                                self.dispatch_ts_interaction(
+                                    engine,
+                                    &InteractionIntent::Click {
+                                        visual_path: &ts_path,
+                                        target: Some(ts_node),
+                                        pointer: Some(detail),
+                                    },
+                                );
+                                return EventResult::HANDLED_REDRAW;
+                            }
+                            return EventResult::IGNORED;
                         }
                         if let Some(target) = self.scene.hit(engine, x, y)
                             && let Some(action) =
@@ -1429,7 +1506,7 @@ impl App {
             }
             PointerPhase::Move => {
                 if self.active_contact == Some(contact) {
-                    self.pointer_move(engine, x, y);
+                    self.pointer_move_at(engine, x, y, ev.timestamp_ns);
                     self.poll_context_sample(engine, &ev);
                     EventResult::HANDLED_REDRAW
                 } else {
@@ -1439,7 +1516,7 @@ impl App {
             PointerPhase::Hover => {
                 if self.active_contact.is_none() && ev.kind.supports_hover() {
                     let was_dirty = self.dirty;
-                    self.pointer_move(engine, x, y);
+                    self.pointer_move_at(engine, x, y, ev.timestamp_ns);
                     EventResult {
                         handled: true,
                         needs_redraw: self.dirty || was_dirty,
@@ -1452,7 +1529,7 @@ impl App {
                 if self.active_contact == Some(contact) {
                     self.active_contact = None;
                     self.poll_context_sample(engine, &ev);
-                    self.pointer_up(engine, x, y);
+                    self.pointer_up_at(engine, x, y, ev.timestamp_ns);
                     EventResult::HANDLED_REDRAW
                 } else {
                     EventResult::IGNORED
@@ -1461,7 +1538,7 @@ impl App {
             PointerPhase::Cancel => {
                 if self.active_contact == Some(contact) {
                     self.active_contact = None;
-                    self.pointer_cancel(engine);
+                    self.pointer_cancel_at(engine, ev.timestamp_ns);
                     EventResult::HANDLED_REDRAW
                 } else {
                     EventResult::IGNORED
@@ -1470,7 +1547,7 @@ impl App {
             PointerPhase::Remove => {
                 if self.active_contact == Some(contact) {
                     self.active_contact = None;
-                    self.pointer_cancel(engine);
+                    self.pointer_cancel_at(engine, ev.timestamp_ns);
                     EventResult::HANDLED_REDRAW
                 } else if ev.kind == PointerKind::Mouse && self.active_contact.is_none() {
                     let had_hover = self.hover.take().is_some();
@@ -1516,27 +1593,31 @@ impl App {
         else {
             return;
         };
-        let hits = self.ts_hit_nodes(engine, x, y);
+        let visual_path: Vec<NodeId> = if !hit.hit_path.is_empty() {
+            hit.hit_path.iter().rev().copied().collect()
+        } else {
+            self.ts_visual_path_at(engine, x, y)
+        };
         let ts_mask = NodeInteractionCapabilities::CLICK
             .union(NodeInteractionCapabilities::PRESS)
             .union(NodeInteractionCapabilities::PRESS_MOVE)
             .union(NodeInteractionCapabilities::DRAG)
             .union(NodeInteractionCapabilities::LONG_PRESS);
-        let ts_match = self.resolve_ts_target(&hits, ts_mask);
+        let ts_match = self.resolve_ts_target(&visual_path, ts_mask);
         let (ts_target, ts_caps, ts_visual_path) = match ts_match {
             Some((node, caps, path)) => (Some(node), caps, path),
             None => (None, NodeInteractionCapabilities::NONE, Vec::new()),
         };
-        let ts_drag_target = self
-            .resolve_ts_target(&hits, NodeInteractionCapabilities::DRAG)
+        let raw_ts_drag_target = self
+            .resolve_ts_target(&visual_path, NodeInteractionCapabilities::DRAG)
             .map(|(node, _, _)| node);
         let ts_long_press_target = if self.modal.is_none() {
-            self.resolve_ts_target(&hits, NodeInteractionCapabilities::LONG_PRESS)
+            self.resolve_ts_target(&visual_path, NodeInteractionCapabilities::LONG_PRESS)
                 .map(|(node, _, _)| node)
         } else {
             None
         };
-        let target = if ts_target.is_some() || ts_drag_target.is_some() {
+        let target = if ts_target.is_some() || raw_ts_drag_target.is_some() {
             None
         } else {
             hit.hit_path
@@ -1571,7 +1652,7 @@ impl App {
         };
         let vertical = lane(false);
         let horizontal = lane(true);
-        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(engine, &hits);
+        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(engine, &visual_path);
         let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
         let edge = if self.coarse {
             EdgeZone {
@@ -1631,27 +1712,45 @@ impl App {
             .filter(|_| !edge.any() && self.modal.is_none())
             .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
-        if let Some(drag_tid) = ts_drag_target {
-            let detail = PointerDetail {
-                pointer_id,
-                kind: pointer_kind,
-                phase: PointerPhase::Down,
-                viewport_pos: [x, y],
-                down_pos: Some([x, y]),
-                local_pos: self.ts_local_point(engine, drag_tid, x, y),
-                timestamp_ns: down_ns,
-                shift: false,
-                secondary: false,
+        let (ts_drag_target, ts_drag_pending) = if let Some(drag_tid) = raw_ts_drag_target {
+            let drag_axis = self
+                .scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .node_drag_axis(drag_tid);
+            let competes_with_scroll = match drag_axis {
+                DragAxis::Horizontal => ts_vertical.is_some() || vertical.is_some(),
+                DragAxis::Vertical => ts_horizontal.is_some() || horizontal.is_some(),
+                DragAxis::Any => false,
             };
-            self.dispatch_ts_interaction(
-                engine,
-                &InteractionIntent::Drag {
-                    target: drag_tid,
-                    phase: DragPhase::Down,
-                    pointer: detail,
-                },
-            );
-        }
+            if competes_with_scroll || edge.any() {
+                (None, Some((drag_tid, drag_axis)))
+            } else {
+                let detail = PointerDetail {
+                    pointer_id,
+                    kind: pointer_kind,
+                    phase: PointerPhase::Down,
+                    viewport_pos: [x, y],
+                    down_pos: Some([x, y]),
+                    local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                    timestamp_ns: down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Down,
+                        pointer: detail,
+                    },
+                );
+                (Some(drag_tid), None)
+            }
+        } else {
+            (None, None)
+        };
         let in_scroll = ts_vertical.is_some() || ts_horizontal.is_some();
         let mut ts_pressed = false;
         if let Some(tid) = ts_target
@@ -1699,9 +1798,11 @@ impl App {
             ),
             context,
             down_ns,
+            last_ts_ns: down_ns,
             target: target.clone(),
             ts_target,
             ts_drag_target,
+            ts_drag_pending,
             ts_long_press_target,
             ts_visual_path,
             ts_pressed,
@@ -1735,17 +1836,21 @@ impl App {
         self.dirty = true;
     }
     pub fn pointer_move(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
+        let ts_ns = self.pointer.as_ref().map_or(0, |p| p.last_ts_ns);
+        self.pointer_move_at(engine, x, y, ts_ns);
+    }
+    fn pointer_move_at(&mut self, engine: &mut UiEngine, x: f32, y: f32, ts_ns: u64) {
         if self
             .pointer
             .as_ref()
             .is_some_and(|p| p.scope != InputScope::current(self))
         {
-            self.pointer_cancel(engine);
+            self.pointer_cancel_at(engine, ts_ns);
             return;
         }
         self.mouse = (x, y);
         let Some(mut p) = self.pointer.take() else {
-            let hits = self.ts_hit_nodes(engine, x, y);
+            let hits = self.ts_visual_path_at(engine, x, y);
             let hover_mask =
                 NodeInteractionCapabilities::HOVER.union(NodeInteractionCapabilities::CLICK);
             if !self.coarse
@@ -1763,7 +1868,7 @@ impl App {
                         viewport_pos: [x, y],
                         down_pos: None,
                         local_pos: self.ts_local_point(engine, ts_node, x, y),
-                        timestamp_ns: 0,
+                        timestamp_ns: ts_ns,
                         shift: false,
                         secondary: false,
                     };
@@ -1838,6 +1943,8 @@ impl App {
             return;
         };
         let now = crate::motion::now();
+        p.last_ts_ns = p.last_ts_ns.max(ts_ns);
+        let event_ts_ns = p.last_ts_ns;
         self.scene
             .route(engine, Contact::touch_move(0, sk::Point::new(x, y)));
         if p.edge_blocked {
@@ -1852,6 +1959,15 @@ impl App {
             if axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
                 p.edge_blocked = true;
                 p.ts_drag_target = None;
+                self.release_ts_press(
+                    engine,
+                    &mut p,
+                    x,
+                    y,
+                    PointerPhase::Cancel,
+                    event_ts_ns,
+                    PressEndReason::Cancel,
+                );
                 let detail = PointerDetail {
                     pointer_id: p.pointer_id,
                     kind: p.pointer_kind,
@@ -1859,7 +1975,7 @@ impl App {
                     viewport_pos: [x, y],
                     down_pos: Some([p.start.0, p.start.1]),
                     local_pos: None,
-                    timestamp_ns: p.down_ns,
+                    timestamp_ns: event_ts_ns,
                     shift: false,
                     secondary: false,
                 };
@@ -1879,7 +1995,7 @@ impl App {
                     viewport_pos: [x, y],
                     down_pos: Some([p.start.0, p.start.1]),
                     local_pos: self.ts_local_point(engine, drag_tid, x, y),
-                    timestamp_ns: p.down_ns,
+                    timestamp_ns: event_ts_ns,
                     shift: false,
                     secondary: false,
                 };
@@ -1908,12 +2024,93 @@ impl App {
         let axis = p.gesture.moved(x, y, now);
         if first && axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
             p.edge_blocked = true;
+            p.ts_drag_pending = None;
             p.pull = Pull::Inactive;
+            self.release_ts_press(
+                engine,
+                &mut p,
+                x,
+                y,
+                PointerPhase::Cancel,
+                event_ts_ns,
+                PressEndReason::Cancel,
+            );
             p.last = (x, y);
             p.at = now;
             self.dirty = true;
             self.pointer = Some(p);
             return;
+        }
+        if let Some((drag_tid, drag_axis)) = p.ts_drag_pending {
+            if let Some(axis) = axis {
+                let matches_drag = match (drag_axis, axis) {
+                    (DragAxis::Horizontal, gesture::Axis::Horizontal)
+                    | (DragAxis::Vertical, gesture::Axis::Vertical)
+                    | (DragAxis::Any, _) => true,
+                    _ => false,
+                };
+                p.ts_drag_pending = None;
+                if matches_drag && engine.contains_node(drag_tid) {
+                    p.ts_drag_target = Some(drag_tid);
+                    self.release_ts_press(
+                        engine,
+                        &mut p,
+                        x,
+                        y,
+                        PointerPhase::Cancel,
+                        event_ts_ns,
+                        PressEndReason::Cancel,
+                    );
+                    let down_detail = PointerDetail {
+                        pointer_id: p.pointer_id,
+                        kind: p.pointer_kind,
+                        phase: PointerPhase::Down,
+                        viewport_pos: [p.start.0, p.start.1],
+                        down_pos: Some([p.start.0, p.start.1]),
+                        local_pos: self.ts_local_point(engine, drag_tid, p.start.0, p.start.1),
+                        timestamp_ns: p.down_ns,
+                        shift: false,
+                        secondary: false,
+                    };
+                    self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Drag {
+                            target: drag_tid,
+                            phase: DragPhase::Down,
+                            pointer: down_detail,
+                        },
+                    );
+                    let move_detail = PointerDetail {
+                        pointer_id: p.pointer_id,
+                        kind: p.pointer_kind,
+                        phase: PointerPhase::Move,
+                        viewport_pos: [x, y],
+                        down_pos: Some([p.start.0, p.start.1]),
+                        local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                        timestamp_ns: event_ts_ns,
+                        shift: false,
+                        secondary: false,
+                    };
+                    self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Drag {
+                            target: drag_tid,
+                            phase: DragPhase::Move,
+                            pointer: move_detail,
+                        },
+                    );
+                    self.dirty = true;
+                    p.last = (x, y);
+                    p.at = now;
+                    self.pointer = Some(p);
+                    return;
+                }
+            } else {
+                p.last = (x, y);
+                p.at = now;
+                self.pointer = Some(p);
+                return;
+            }
         }
         if p.defer_slider && axis == Some(gesture::Axis::Horizontal) && p.target.is_some() {
             self.slide(engine, &p, x, y, false);
@@ -1936,6 +2133,15 @@ impl App {
                     s.begin_drag();
                     Ok(())
                 });
+                self.release_ts_press(
+                    engine,
+                    &mut p,
+                    x,
+                    y,
+                    PointerPhase::Move,
+                    event_ts_ns,
+                    PressEndReason::Scroll,
+                );
                 if id == "page" && self.editor.active && self.modal.is_none() {
                     self.blur()
                 }
@@ -1955,61 +2161,27 @@ impl App {
                     {
                         self.scene.error = Some(e.into());
                     }
-                    if p.ts_pressed {
-                        p.ts_pressed = false;
-                        let detail = PointerDetail {
-                            pointer_id: p.pointer_id,
-                            kind: p.pointer_kind,
-                            phase: PointerPhase::Move,
-                            viewport_pos: [x, y],
-                            down_pos: Some([p.start.0, p.start.1]),
-                            local_pos: p
-                                .ts_target
-                                .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
-                            timestamp_ns: p.down_ns,
-                            shift: false,
-                            secondary: false,
-                        };
-                        self.dispatch_ts_interaction(
-                            engine,
-                            &InteractionIntent::Press {
-                                visual_path: &p.ts_visual_path,
-                                target: p.ts_target,
-                                pressed: false,
-                                pointer_id: p.pointer_id,
-                                pointer: Some(detail),
-                                reason: PressEndReason::Scroll,
-                            },
-                        );
-                    }
+                    self.release_ts_press(
+                        engine,
+                        &mut p,
+                        x,
+                        y,
+                        PointerPhase::Move,
+                        event_ts_ns,
+                        PressEndReason::Scroll,
+                    );
                 }
             }
         }
         if p.ts_pressed && p.ts_scroll_id.is_none() && dx.hypot(dy) > 10.0 {
-            p.ts_pressed = false;
-            let detail = PointerDetail {
-                pointer_id: p.pointer_id,
-                kind: p.pointer_kind,
-                phase: PointerPhase::Move,
-                viewport_pos: [x, y],
-                down_pos: Some([p.start.0, p.start.1]),
-                local_pos: p
-                    .ts_target
-                    .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
-                timestamp_ns: p.down_ns,
-                shift: false,
-                secondary: false,
-            };
-            self.dispatch_ts_interaction(
+            self.release_ts_press(
                 engine,
-                &InteractionIntent::Press {
-                    visual_path: &p.ts_visual_path,
-                    target: p.ts_target,
-                    pressed: false,
-                    pointer_id: p.pointer_id,
-                    pointer: Some(detail),
-                    reason: PressEndReason::Slop,
-                },
+                &mut p,
+                x,
+                y,
+                PointerPhase::Move,
+                event_ts_ns,
+                PressEndReason::Slop,
             );
         }
         if let Some(axis) = axis
@@ -2093,34 +2265,59 @@ impl App {
                 self.scene.error = Some(e.into());
             }
             self.moved();
-            self.sync_ts_scroll_offset(engine, sid, false);
+            self.flush_ts_scroll_events(engine);
         }
         p.last = (x, y);
         p.at = now;
         self.pointer = Some(p)
     }
     pub fn pointer_up(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
+        let ts_ns = self.pointer.as_ref().map_or(0, |p| p.last_ts_ns);
+        self.pointer_up_at(engine, x, y, ts_ns);
+    }
+    fn pointer_up_at(&mut self, engine: &mut UiEngine, x: f32, y: f32, ts_ns: u64) {
         if self
             .pointer
             .as_ref()
             .is_some_and(|p| p.scope != InputScope::current(self))
         {
-            self.pointer_cancel(engine);
+            self.pointer_cancel_at(engine, ts_ns);
             return;
         }
         let Some(mut p) = self.pointer.take() else {
             return;
         };
+        p.last_ts_ns = p.last_ts_ns.max(ts_ns);
+        let event_ts_ns = p.last_ts_ns;
         let end = p.gesture.up(x, y, crate::motion::now());
         self.scene
             .route(engine, Contact::touch_up(0, sk::Point::new(x, y)));
         self.mouse = (x, y);
         self.dirty = true;
         if p.edge_blocked {
+            p.ts_drag_pending = None;
+            self.release_ts_press(
+                engine,
+                &mut p,
+                x,
+                y,
+                PointerPhase::Cancel,
+                event_ts_ns,
+                PressEndReason::Cancel,
+            );
             return;
         }
         if let Some(drag_tid) = p.ts_drag_target.take() {
             self.hover = None;
+            self.release_ts_press(
+                engine,
+                &mut p,
+                x,
+                y,
+                PointerPhase::Up,
+                event_ts_ns,
+                PressEndReason::Up,
+            );
             if engine.contains_node(drag_tid) {
                 let detail = PointerDetail {
                     pointer_id: p.pointer_id,
@@ -2129,7 +2326,7 @@ impl App {
                     viewport_pos: [x, y],
                     down_pos: Some([p.start.0, p.start.1]),
                     local_pos: self.ts_local_point(engine, drag_tid, x, y),
-                    timestamp_ns: p.down_ns,
+                    timestamp_ns: event_ts_ns,
                     shift: false,
                     secondary: false,
                 };
@@ -2144,7 +2341,72 @@ impl App {
             }
             return;
         }
+        if let Some((drag_tid, _)) = p.ts_drag_pending.take() {
+            self.release_ts_press(
+                engine,
+                &mut p,
+                x,
+                y,
+                PointerPhase::Up,
+                event_ts_ns,
+                if end == gesture::End::Tap {
+                    PressEndReason::Up
+                } else {
+                    PressEndReason::Cancel
+                },
+            );
+            if end == gesture::End::Tap && engine.contains_node(drag_tid) {
+                let down_detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Down,
+                    viewport_pos: [p.start.0, p.start.1],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: self.ts_local_point(engine, drag_tid, p.start.0, p.start.1),
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Down,
+                        pointer: down_detail,
+                    },
+                );
+                let up_detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Up,
+                    viewport_pos: [x, y],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                    timestamp_ns: event_ts_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Up,
+                        pointer: up_detail,
+                    },
+                );
+            }
+            return;
+        }
         if let Some(speed) = p.boost {
+            self.release_ts_press(
+                engine,
+                &mut p,
+                x,
+                y,
+                PointerPhase::Cancel,
+                event_ts_ns,
+                PressEndReason::Cancel,
+            );
             self.player.set_speed(speed);
             self.media.boost = false;
             self.invalidate();
@@ -2184,39 +2446,21 @@ impl App {
             }
             drop(store);
             self.moved();
-            self.sync_ts_scroll_offset(engine, sid, true);
+            self.flush_ts_scroll_events(engine);
         }
-        if p.ts_pressed {
-            p.ts_pressed = false;
-            let detail = PointerDetail {
-                pointer_id: p.pointer_id,
-                kind: p.pointer_kind,
-                phase: PointerPhase::Up,
-                viewport_pos: [x, y],
-                down_pos: Some([p.start.0, p.start.1]),
-                local_pos: p
-                    .ts_target
-                    .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
-                timestamp_ns: p.down_ns,
-                shift: false,
-                secondary: false,
-            };
-            self.dispatch_ts_interaction(
-                engine,
-                &InteractionIntent::Press {
-                    visual_path: &p.ts_visual_path,
-                    target: p.ts_target,
-                    pressed: false,
-                    pointer_id: p.pointer_id,
-                    pointer: Some(detail),
-                    reason: if end == gesture::End::Tap {
-                        PressEndReason::Up
-                    } else {
-                        PressEndReason::Cancel
-                    },
-                },
-            );
-        }
+        self.release_ts_press(
+            engine,
+            &mut p,
+            x,
+            y,
+            PointerPhase::Up,
+            event_ts_ns,
+            if end == gesture::End::Tap {
+                PressEndReason::Up
+            } else {
+                PressEndReason::Cancel
+            },
+        );
         if refresh
             && end == gesture::End::Drag(gesture::Axis::Vertical)
             && !self.fetching
@@ -2251,10 +2495,10 @@ impl App {
         }
         if let Some(down_tid) = p.ts_target {
             if engine.contains_node(down_tid) {
-                let up_hits = self.ts_hit_nodes(engine, x, y);
-                if let Some((up_node, _caps, up_path)) =
-                    self.resolve_ts_target(&up_hits, NodeInteractionCapabilities::CLICK)
-                    && (up_node == down_tid || up_path.contains(&down_tid))
+                let up_path = self.ts_visual_path_at(engine, x, y);
+                if let Some((up_node, _caps, resolved_up_path)) =
+                    self.resolve_ts_target(&up_path, NodeInteractionCapabilities::CLICK)
+                    && (up_node == down_tid || resolved_up_path.contains(&down_tid))
                 {
                     let detail = PointerDetail {
                         pointer_id: p.pointer_id,
@@ -2263,14 +2507,14 @@ impl App {
                         viewport_pos: [x, y],
                         down_pos: Some([p.start.0, p.start.1]),
                         local_pos: self.ts_local_point(engine, down_tid, x, y),
-                        timestamp_ns: p.down_ns,
+                        timestamp_ns: event_ts_ns,
                         shift: false,
                         secondary: false,
                     };
                     self.dispatch_ts_interaction(
                         engine,
                         &InteractionIntent::Click {
-                            visual_path: &up_path,
+                            visual_path: &resolved_up_path,
                             target: Some(down_tid),
                             pointer: Some(detail),
                         },
@@ -2289,17 +2533,26 @@ impl App {
             {
                 self.dispatch(engine, action)
             }
-        } else if self.editor.active && self.modal.is_none() {
-            self.blur()
+        } else if self.modal.is_none() {
+            if !self.blur_ts_text_input(engine) && self.editor.active {
+                self.blur()
+            }
         }
     }
     pub fn pointer_cancel(&mut self, engine: &mut UiEngine) {
+        let ts_ns = self.pointer.as_ref().map_or(0, |p| p.last_ts_ns);
+        self.pointer_cancel_at(engine, ts_ns);
+    }
+    fn pointer_cancel_at(&mut self, engine: &mut UiEngine, ts_ns: u64) {
         if self.scene.viewer.tracking() {
             self.scene.viewer.cancel(self.reduced);
         }
         if let Some(mut p) = self.pointer.take() {
+            p.last_ts_ns = p.last_ts_ns.max(ts_ns);
+            let event_ts_ns = p.last_ts_ns;
             self.scene.route(engine, Contact::Cancel { pointer_id: 0 });
             p.gesture.cancel();
+            p.ts_drag_pending = None;
             if let Some(drag_tid) = p.ts_drag_target.take()
                 && engine.contains_node(drag_tid)
             {
@@ -2310,7 +2563,7 @@ impl App {
                     viewport_pos: [p.last.0, p.last.1],
                     down_pos: Some([p.start.0, p.start.1]),
                     local_pos: None,
-                    timestamp_ns: p.down_ns,
+                    timestamp_ns: event_ts_ns,
                     shift: false,
                     secondary: false,
                 };
@@ -2339,31 +2592,18 @@ impl App {
                 {
                     self.scene.error = Some(e.into());
                 }
+                self.flush_ts_scroll_events(engine);
             }
-            if p.ts_pressed {
-                let detail = PointerDetail {
-                    pointer_id: p.pointer_id,
-                    kind: p.pointer_kind,
-                    phase: PointerPhase::Cancel,
-                    viewport_pos: [p.last.0, p.last.1],
-                    down_pos: Some([p.start.0, p.start.1]),
-                    local_pos: None,
-                    timestamp_ns: p.down_ns,
-                    shift: false,
-                    secondary: false,
-                };
-                self.dispatch_ts_interaction(
-                    engine,
-                    &InteractionIntent::Press {
-                        visual_path: &p.ts_visual_path,
-                        target: p.ts_target,
-                        pressed: false,
-                        pointer_id: p.pointer_id,
-                        pointer: Some(detail),
-                        reason: PressEndReason::Cancel,
-                    },
-                );
-            }
+            let (lx, ly) = p.last;
+            self.release_ts_press(
+                engine,
+                &mut p,
+                lx,
+                ly,
+                PointerPhase::Cancel,
+                event_ts_ns,
+                PressEndReason::Cancel,
+            );
             if let Some(v) = p.boost {
                 self.player.set_speed(v)
             }
@@ -2427,28 +2667,29 @@ impl App {
         if p.gesture
             .tick_elapsed(ev.timestamp_ns.saturating_sub(p.down_ns))
         {
-            self.open_context(engine);
+            self.open_context_at(engine, ev.timestamp_ns);
         }
     }
 
-    fn open_context(&mut self, engine: &mut UiEngine) {
+    fn open_context_at(&mut self, engine: &mut UiEngine, ts_ns: u64) {
         if self
             .pointer
             .as_ref()
             .is_some_and(|p| p.scope != InputScope::current(self))
         {
-            self.pointer_cancel(engine);
+            self.pointer_cancel_at(engine, ts_ns);
             return;
         }
         let Some(p) = &mut self.pointer else { return };
         if let Some(lp_node) = p.ts_long_press_target.take() {
+            p.last_ts_ns = p.last_ts_ns.max(ts_ns);
+            let event_ts_ns = p.last_ts_ns;
             let (x, y) = p.start;
             let pointer_id = p.pointer_id;
             let pointer_kind = p.pointer_kind;
-            let down_ns = p.down_ns;
             let still_here = self.modal.is_none()
                 && engine.contains_node(lp_node)
-                && self.ts_hit_nodes(engine, x, y).contains(&lp_node);
+                && self.ts_visual_path_at(engine, x, y).contains(&lp_node);
             // Fire LongPress BEFORE pointer_cancel releases the press state;
             // otherwise VideoCard's onPressChange('cancel') marks the gesture
             // cancelled and silently drops the immediately following LongPress.
@@ -2460,7 +2701,7 @@ impl App {
                     viewport_pos: [x, y],
                     down_pos: Some([x, y]),
                     local_pos: self.ts_local_point(engine, lp_node, x, y),
-                    timestamp_ns: down_ns,
+                    timestamp_ns: event_ts_ns,
                     shift: false,
                     secondary: false,
                 };
@@ -2472,7 +2713,7 @@ impl App {
                     },
                 );
             }
-            self.pointer_cancel(engine);
+            self.pointer_cancel_at(engine, event_ts_ns);
             return;
         }
         let Some(action) = p.context.take() else {
@@ -2484,7 +2725,7 @@ impl App {
                 p.target.as_ref().is_some_and(|down| down.same_item(&t))
                     && self.scene.context_actions.get(&t.binding_id) == Some(&action)
             });
-        self.pointer_cancel(engine);
+        self.pointer_cancel_at(engine, ts_ns);
         if still_here {
             self.dispatch(engine, action);
         }
@@ -2495,7 +2736,12 @@ impl App {
             && (p.context.is_some() || p.ts_long_press_target.is_some())
             && p.gesture.tick(now)
         {
-            self.open_context(engine);
+            let ts_ns = p.down_ns.saturating_add(
+                now.saturating_duration_since(p.at)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64,
+            );
+            self.open_context_at(engine, ts_ns);
         }
         if let Some(p) = &mut self.pointer
             && p.video

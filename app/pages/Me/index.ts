@@ -1,6 +1,6 @@
 import { untrack, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
 import type { InteractionRegistry } from '@lim/signals-widgets';
-import type { MeStoreInput } from '../../contracts/me';
+import { normalizeLoadFailure } from '../../contracts/loadFailure';
 import {
   scroll,
   template,
@@ -9,7 +9,7 @@ import {
   type Snapshot,
 } from '../../contracts/sections';
 import { emitUiIntent } from '../../native/uiIntents';
-import { createMeStore } from '../../stores/me';
+import { createMeStore, type MeSyncInput } from '../../stores/me';
 import { MeView, type MeFrame } from './view';
 
 export type MePageAddress = PageInput & {
@@ -30,7 +30,7 @@ export interface MountedMePage {
   readonly sync: (address: MePageAddress) => void;
 }
 
-function toMeStoreInput(address: MePageAddress): MeStoreInput {
+function toMeStoreInput(address: MePageAddress): MeSyncInput {
   const s = address.snapshot;
   return {
     authenticated: s?.authenticated === true,
@@ -38,6 +38,7 @@ function toMeStoreInput(address: MePageAddress): MeStoreInput {
     empty: s?.empty ?? true,
     pending: s?.pending ?? address.loading,
     me: s?.me,
+    loadFailure: normalizeLoadFailure(address.loadFailure),
   };
 }
 

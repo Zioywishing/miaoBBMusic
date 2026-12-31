@@ -52,6 +52,7 @@ import {
   GlassSurface,
   Grid,
   Icon,
+  RetryState,
   Row,
   ScrollView,
   Tabs,
@@ -67,6 +68,11 @@ import {
   type VirtualGridController,
   type VirtualListController,
 } from '../../components';
+import {
+  normalizeLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   M3LoadIssue,
   M3PageFrame,
@@ -167,6 +173,8 @@ export interface SearchViewProps {
   readonly reduced: Accessor<boolean>;
   readonly store: SearchStore;
   readonly interactions: InteractionRegistry;
+  readonly loadFailure?: Accessor<LoadFailure | null> | undefined;
+  readonly onRetry?: ((phase: LoadFailurePhase) => void) | undefined;
   readonly onTextInputController?: ((handle: TextInputInstance) => void) | undefined;
   readonly onVideoGridController?: ((ctrl: VirtualGridController) => void) | undefined;
   readonly onResultsListController?: ((ctrl: VirtualListController) => void) | undefined;
@@ -178,7 +186,15 @@ interface RowSlice<T> {
   readonly items: readonly T[];
 }
 
-type ResultsViewMode = 'empty' | 'skeleton' | 'video' | 'bangumi' | 'ft' | 'live' | 'user';
+type ResultsViewMode =
+  | 'retry'
+  | 'empty'
+  | 'skeleton'
+  | 'video'
+  | 'bangumi'
+  | 'ft'
+  | 'live'
+  | 'user';
 
 function chunkItemsIntoRows<T>(
   items: readonly T[],
@@ -631,6 +647,7 @@ function SearchBarSection(
       TextInput(scope, {
         value: props.store.draft,
         focused: props.store.editing,
+        imeAction: 'search',
         onChange: (text) => props.store.editDraft(text),
         onSubmit: () => props.store.submit(),
         onFocus: () => props.store.focus(),
@@ -1572,7 +1589,10 @@ function ResultsFooter(
   scope: Scope,
   props: {
     readonly store: SearchStore;
+    readonly appendFailure: Accessor<LoadFailure | null>;
+    readonly onRetryAppend: () => void;
     readonly palette: Accessor<ThemePalette>;
+    readonly interactions: InteractionRegistry;
     readonly reduced: Accessor<boolean>;
   },
 ): LimChild {
@@ -1584,10 +1604,24 @@ function ResultsFooter(
       justify: 'center',
       padding: { top: 16, bottom: 16 },
       shrink: 0,
-      visual: fixed({ hit: HitMode.IgnoreSubtree }),
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
     Show({
-      when: () => props.store.loading() && props.store.hasMore(),
+      when: props.appendFailure,
+      children: (failScope) =>
+        RetryState(failScope, {
+          failure: props.appendFailure,
+          onRetry: props.onRetryAppend,
+          busy: props.store.loading,
+          width: fixed('100%'),
+          palette: props.palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+    }),
+    Show({
+      when: () => props.appendFailure() === null && props.store.loading() && props.store.hasMore(),
       children: (loadScope) =>
         Row(
           loadScope,
@@ -1612,7 +1646,7 @@ function ResultsFooter(
         ),
     }),
     Show({
-      when: props.store.showEndFooter,
+      when: () => props.appendFailure() === null && props.store.showEndFooter(),
       children: (endScope) =>
         Text(endScope, {
           text: fixed(SEARCH_END_TEXT),
@@ -1631,6 +1665,28 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const dpr: Accessor<number> = props.dpr ?? (() => 1);
   const glassMode: Accessor<GlassSurfaceMode> = props.glassMode ?? (() => 'liquid');
   const indexedIssues = computed(() => props.store.issues().map((issue, idx) => ({ idx, issue })));
+  const activeLoadFailure = computed<LoadFailure | null>(() =>
+    props.loadFailure !== undefined ? props.loadFailure() : props.store.loadFailure(),
+  );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'initial' ? failure : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'refresh' ? failure : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const failure = activeLoadFailure();
+    return failure !== null && failure.phase === 'append' ? failure : null;
+  });
+  const triggerRetry = (phase: LoadFailurePhase): void => {
+    if (props.onRetry !== undefined) {
+      props.onRetry(phase);
+    } else {
+      props.store.retry(phase);
+    }
+  };
 
   // Avoid double subtraction when the host already trimmed `viewportHeight` for IME, while still
   // responding if a caller only updates `store.imeHeight` without shrinking `viewportHeight`.
@@ -1696,8 +1752,9 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     const directH = props.store.directJump() !== null ? 56 : 0;
     const tabsH = SEARCH_TABS_HEIGHT + 16;
     const filtersH = estimatedFilterPanelHeight();
+    const refreshH = refreshFailure() !== null ? 76 : 0;
     const statusH = props.store.showStatusRow() ? SEARCH_STATUS_ROW_HEIGHT + 8 : 0;
-    const used = frameY + barH + directH + tabsH + filtersH + statusH;
+    const used = frameY + barH + directH + tabsH + filtersH + refreshH + statusH;
     return Math.max(120, effectiveViewportHeight() - used);
   });
 
@@ -1740,6 +1797,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   );
 
   const resultsMode = computed<ResultsViewMode>(() => {
+    if (initialFailure() !== null) return 'retry';
     if (props.store.isEmpty()) return 'empty';
     if (!props.store.hasResults() && props.store.loading()) return 'skeleton';
     return props.store.activeTab();
@@ -1760,6 +1818,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       idleScope,
       {
         axes: 'vertical',
+        primary: true,
         width: props.width,
         height: idleBodyHeight,
         contentStyle: computed(() => ({
@@ -1821,7 +1880,21 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             }),
         }),
         Show({
-          when: () => props.store.issues().length > 0,
+          when: () => initialFailure() ?? refreshFailure(),
+          children: (failScope, failureAcc) =>
+            RetryState(failScope, {
+              failure: failureAcc,
+              onRetry: () => triggerRetry(untrack(failureAcc).phase),
+              busy: props.store.loading,
+              width: barWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+        }),
+        Show({
+          when: () => initialFailure() === null && props.store.issues().length > 0,
           children: (issuesScope) =>
             Column(
               issuesScope,
@@ -1876,7 +1949,40 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       }),
     });
 
+    const handleResultsEndReached = (): void => {
+      if (untrack(activeLoadFailure)?.phase === 'append') return;
+      props.store.loadMore();
+    };
+
     const renderResultsList = (modeScope: Scope, mode: ResultsViewMode): LimChild => {
+      if (mode === 'retry') {
+        return Column(
+          modeScope,
+          {
+            width: props.width,
+            height: resultsViewportHeight,
+            align: 'center',
+            justify: 'center',
+            padding: computed(() => ({
+              left: leftPad(),
+              right: rightPad(),
+              bottom: bottomPad(),
+            })),
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          RetryState(modeScope, {
+            failure: initialFailure,
+            onRetry: () => triggerRetry('initial'),
+            busy: props.store.loading,
+            width: contentWidth,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: false,
+          }),
+        );
+      }
+
       if (mode === 'empty') {
         return Column(
           modeScope,
@@ -1910,6 +2016,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           modeScope,
           {
             axes: 'vertical',
+            primary: true,
             width: props.width,
             height: resultsViewportHeight,
             contentStyle: computed(() => ({
@@ -1938,6 +2045,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           rowHeight: () => videoMetrics().rowHeight,
           columnGap: () => videoMetrics().columnGap,
           rowGap: () => videoMetrics().rowGap,
+          primary: true,
           width: props.width,
           viewportHeight: resultsViewportHeight,
           padding: computed(() => ({
@@ -1946,16 +2054,20 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             bottom: bottomPad(),
           })),
           initialOffset: untrack(props.store.initialScrollY),
-          onEndReached: () => props.store.loadMore(),
+          onEndReached: handleResultsEndReached,
           onController: props.onVideoGridController,
           footer: (footerScope) =>
             ResultsFooter(footerScope, {
               store: props.store,
+              appendFailure,
+              onRetryAppend: () => triggerRetry('append'),
               palette,
+              interactions: props.interactions,
               reduced: props.reduced,
             }),
-          renderItem: (itemScope, card) =>
-            VideoCard(itemScope, {
+          renderItem: (itemScope, card) => {
+            const cardData = untrack(card);
+            return VideoCard(itemScope, {
               width: () => videoMetrics().cardWidth,
               coverAsset: () => card().coverAsset,
               title: () => card().title,
@@ -1980,18 +2092,23 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
                   props.store.openResultAuthor(mid);
                 }
               },
-              onContextMenu: (anchor) => {
-                const c = card();
-                if (c.canOpenMenu) {
-                  props.store.openResultMenu(c.index, [
-                    anchor.x,
-                    anchor.y,
-                    anchor.width,
-                    anchor.height,
-                  ]);
-                }
-              },
-            }),
+              ...(cardData.canOpenMenu
+                ? {
+                    onContextMenu: (anchor) => {
+                      const c = untrack(card);
+                      if (c.canOpenMenu) {
+                        props.store.openResultMenu(c.index, [
+                          anchor.x,
+                          anchor.y,
+                          anchor.width,
+                          anchor.height,
+                        ]);
+                      }
+                    },
+                  }
+                : {}),
+            });
+          },
         });
       }
 
@@ -2001,6 +2118,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           keyOf: (row) => row.key,
           itemHeight: () => estimateSearchUserRowHeight(props.width()),
           gap: () => userMetrics().rowGap,
+          primary: true,
           width: props.width,
           viewportHeight: resultsViewportHeight,
           padding: computed(() => ({
@@ -2009,12 +2127,15 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             bottom: bottomPad(),
           })),
           initialOffset: untrack(props.store.initialScrollY),
-          onEndReached: () => props.store.loadMore(),
+          onEndReached: handleResultsEndReached,
           onController: props.onResultsListController,
           footer: (footerScope) =>
             ResultsFooter(footerScope, {
               store: props.store,
+              appendFailure,
+              onRetryAppend: () => triggerRetry('append'),
               palette,
+              interactions: props.interactions,
               reduced: props.reduced,
             }),
           renderItem: (rowScope, row) =>
@@ -2055,6 +2176,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           keyOf: (row) => row.key,
           itemHeight: () => estimateSearchLiveRowHeight(liveMetrics().cardWidth, props.width()),
           gap: () => liveMetrics().rowGap,
+          primary: true,
           width: props.width,
           viewportHeight: resultsViewportHeight,
           padding: computed(() => ({
@@ -2063,12 +2185,15 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             bottom: bottomPad(),
           })),
           initialOffset: untrack(props.store.initialScrollY),
-          onEndReached: () => props.store.loadMore(),
+          onEndReached: handleResultsEndReached,
           onController: props.onResultsListController,
           footer: (footerScope) =>
             ResultsFooter(footerScope, {
               store: props.store,
+              appendFailure,
+              onRetryAppend: () => triggerRetry('append'),
               palette,
+              interactions: props.interactions,
               reduced: props.reduced,
             }),
           renderItem: (rowScope, row) =>
@@ -2107,6 +2232,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         itemHeight: (row) =>
           estimateSearchPgcRowHeight(row.items, pgcMetrics().cardWidth, props.width()),
         gap: () => pgcMetrics().rowGap,
+        primary: true,
         width: props.width,
         viewportHeight: resultsViewportHeight,
         padding: computed(() => ({
@@ -2115,12 +2241,15 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           bottom: bottomPad(),
         })),
         initialOffset: untrack(props.store.initialScrollY),
-        onEndReached: () => props.store.loadMore(),
+        onEndReached: handleResultsEndReached,
         onController: props.onResultsListController,
         footer: (footerScope) =>
           ResultsFooter(footerScope, {
             store: props.store,
+            appendFailure,
+            onRetryAppend: () => triggerRetry('append'),
             palette,
+            interactions: props.interactions,
             reduced: props.reduced,
           }),
         renderItem: (rowScope, row) =>
@@ -2308,7 +2437,30 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             }),
         }),
         Show({
-          when: () => props.store.issues().length > 0,
+          when: refreshFailure,
+          children: (refreshScope) =>
+            Column(
+              refreshScope,
+              {
+                width: contentWidth,
+                padding: { bottom: 8 },
+                shrink: 0,
+                visual: fixed({ hit: HitMode.PassThroughSelf }),
+              },
+              RetryState(refreshScope, {
+                failure: refreshFailure,
+                onRetry: () => triggerRetry('refresh'),
+                busy: props.store.loading,
+                width: contentWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: false,
+              }),
+            ),
+        }),
+        Show({
+          when: () => initialFailure() === null && props.store.issues().length > 0,
           children: (issuesScope) =>
             Column(
               issuesScope,
@@ -2515,7 +2667,11 @@ function readSearchFrame(address: SearchPageAddress): M3PageFrame {
 
 export function mountSearchPage(scope: Scope, ctx: SearchPageContext): MountedSearchPage {
   const initial = untrack(ctx.address);
-  const store = createSearchStore(toSearchStoreInput(initial), emitUiIntent);
+  const store = createSearchStore(
+    toSearchStoreInput(initial),
+    emitUiIntent,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = SearchView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -2526,12 +2682,14 @@ export function mountSearchPage(scope: Scope, ctx: SearchPageContext): MountedSe
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,
+    loadFailure: store.loadFailure,
+    onRetry: (phase) => store.retry(phase),
     interactions: ctx.interactions,
   });
   return {
     node,
     sync(address: SearchPageAddress) {
-      store.sync(toSearchStoreInput(address));
+      store.sync(toSearchStoreInput(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

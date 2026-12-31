@@ -6,6 +6,7 @@
  */
 
 import { batch, untrack, type Scope } from '@lim/signals-runtime';
+import { normalizeLoadFailure } from '../../contracts/loadFailure';
 import {
   FeedGridView,
   readFeedFrame,
@@ -61,7 +62,11 @@ function toRankingProjection(address: RankingPageAddress): RankingProjection {
 
 export function mountRankingPage(scope: Scope, ctx: RankingPageContext): MountedRankingPage {
   const initial = untrack(ctx.address);
-  const store = createRankingStore(toRankingProjection(initial));
+  const store = createRankingStore(
+    toRankingProjection(initial),
+    undefined,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -70,6 +75,8 @@ export function mountRankingPage(scope: Scope, ctx: RankingPageContext): Mounted
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,
+    loadFailure: store.loadFailure,
+    onRetry: (phase) => store.retry(phase),
     interactions: ctx.interactions,
     enablePullToRefresh: false,
   });
@@ -78,7 +85,7 @@ export function mountRankingPage(scope: Scope, ctx: RankingPageContext): Mounted
     node,
     sync(address: RankingPageAddress): void {
       batch(() => {
-        store.sync(toRankingProjection(address));
+        store.sync(toRankingProjection(address), normalizeLoadFailure(address.loadFailure));
       });
     },
   };

@@ -133,6 +133,7 @@ export interface PageInput {
   reduced: boolean;
   loading: boolean;
   coarse?: boolean;
+  loadFailure?: import('./loadFailure').LoadFailure | null | undefined;
 }
 export type CatalogFacts = {
   mbx: boolean;

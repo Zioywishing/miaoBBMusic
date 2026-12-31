@@ -871,6 +871,7 @@ impl App {
         else {
             return;
         };
+        self.detach_ts_text_input();
         self.close_input_session();
         if let Some(v) = target.get_mut("grid") {
             v.take();
@@ -947,6 +948,7 @@ impl App {
         d.failed = false;
         d.sending = false;
         d.panel.stop();
+        self.detach_ts_text_input();
         self.close_input_session();
         self.editor = Editor::default();
         self.focus = None;

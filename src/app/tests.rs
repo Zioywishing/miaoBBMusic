@@ -274,19 +274,13 @@ impl Bench {
         let Some(sid) = self.app.primary_ts_scroll_id(&self.engine) else {
             return false;
         };
-        let actual_y = {
+        {
             let mut store = self.app.scene.script.scroll_store().borrow_mut();
             if store.scroll_to(sid, &mut self.engine, [0., y]).is_err() {
                 return false;
             }
-            store.offset(sid).map_or(0., |o| o[1])
-        };
-        self.app.ts_scroll_tracked.insert(sid, actual_y);
-        let _ = self
-            .app
-            .scene
-            .script
-            .sync_scroll_offsets(&mut self.engine, &[(sid, actual_y)]);
+        }
+        self.app.flush_ts_scroll_events(&mut self.engine);
         self.app.moved();
         true
     }
@@ -2900,7 +2894,7 @@ fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
     b.app.set_reduced_motion(true);
     b.app.navigate(&mut b.engine, Route::root("search"), true);
     b.app.focus_search();
-    b.app.sync_ime_host(&b.engine);
+    b.app.sync_ime_host(&mut b.engine);
     let conn = b.app.host_io.active_ime_connection().expect("open ime");
 
     // Preedit spanning the entire buffer must NOT be misclassified as select-all.
@@ -2941,7 +2935,7 @@ fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
     assert!(!b.app.editor.all);
     assert_eq!(b.app.editor.anchor, Some(0));
     assert_eq!(b.app.editor.cursor, 5);
-    b.app.sync_ime_host(&b.engine);
+    b.app.sync_ime_host(&mut b.engine);
     assert_eq!(
         b.app
             .host_io
@@ -6618,5 +6612,1058 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
             .interaction_registry()
             .borrow()
             .has_any_node_capabilities()
+    );
+}
+
+fn w31a_pointer_event(
+    kind: lim_input::PointerKind,
+    phase: lim_input::PointerPhase,
+    x: f32,
+    y: f32,
+    buttons: u64,
+    ts_ns: u64,
+    pointer_id: u64,
+) -> lim_input::PointerEvent {
+    lim_input::PointerEvent {
+        view: lim_input::InputViewToken::new(0, 1),
+        timestamp_ns: ts_ns,
+        device: 1,
+        contact: pointer_id,
+        pointer: pointer_id,
+        kind,
+        phase,
+        position: [f64::from(x), f64::from(y)],
+        delta: [0.0, 0.0],
+        buttons,
+        pressure: None,
+        tilt: None,
+        orientation: None,
+        radius: None,
+        signal: lim_input::PointerSignal::None,
+        pan_zoom: None,
+        synthesized: false,
+    }
+}
+
+#[test]
+fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
+    use lim_input::{
+        ImeEvent, ImeSelection, ImeState, TextAffinity as InputAffinity, Utf16Range,
+    };
+    use lim_text_input::TextAffinity;
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Open Search: TS Search <TextInput> claims ActiveTextFieldBridge focus.
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "search");
+    assert!(b.app.wants_text());
+    let search_target = b
+        .app
+        .active_ts_text_target()
+        .expect("Search TS TextInput must claim ActiveTextFieldBridge");
+    assert!(search_target.search);
+    assert_eq!(search_target.page_generation, b.app.generation);
+
+    // Sync host IME -> opens connection bound to (controller_id, node_id, page_generation, conn1).
+    b.app.sync_ime_host(&mut b.engine);
+    let _ = b.app.host_io.take_ime_commands();
+    let conn1 = b
+        .app
+        .host_io
+        .active_ime_connection()
+        .expect("desktop IME connection opened for TS Search TextInput");
+    assert_eq!(
+        b.app
+            .active_ts_text_target()
+            .and_then(|t| t.connection_id),
+        Some(conn1)
+    );
+
+    // 2. CJK + Emoji composing through real App::handle_ime_event.
+    let handled = b
+        .app
+        .handle_ime_event(
+            &mut b.engine,
+            ImeEvent::StateChanged {
+                connection: conn1,
+                state: ImeState {
+                    text: "你好🌱ni".into(),
+                    selection: Some(ImeSelection::collapsed(6)),
+                    composing: Some(Utf16Range::new(4, 6)),
+                },
+            },
+        )
+        .unwrap();
+    assert!(handled);
+    assert_eq!(b.app.input_text(), Some("你好🌱ni"));
+    assert!(b.app.is_composing());
+    {
+        let store = b.app.scene.script.text_input_store().borrow();
+        let val = store
+            .value(search_target.controller_id)
+            .expect("Search controller value");
+        assert_eq!(val.text, "你好🌱ni");
+        assert_eq!((val.selection.base, val.selection.extent), (6, 6));
+        assert_eq!(
+            val.composing.map(|r| (r.start, r.end)),
+            Some((4, 6))
+        );
+    }
+    // Zero echo loop: syncing host IME right after a host-originated update emits no SetState.
+    b.app.sync_ime_host(&mut b.engine);
+    assert!(
+        !b.app
+            .host_io
+            .take_ime_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, HostImeCommand::SetState { .. })),
+        "host-originated IME update must not echo SetState back to OS IME"
+    );
+
+    // 3. Directional UTF-16 selection cursor move during composing.
+    let moved = b
+        .app
+        .handle_ime_event(
+            &mut b.engine,
+            ImeEvent::StateChanged {
+                connection: conn1,
+                state: ImeState {
+                    text: "你好🌱".into(),
+                    selection: Some(ImeSelection::with_affinity(
+                        4,
+                        1,
+                        InputAffinity::Upstream,
+                    )),
+                    composing: Some(Utf16Range::new(1, 4)),
+                },
+            },
+        )
+        .unwrap();
+    assert!(moved);
+    {
+        let store = b.app.scene.script.text_input_store().borrow();
+        let val = store
+            .value(search_target.controller_id)
+            .expect("Search controller value");
+        assert_eq!(val.text, "你好🌱");
+        assert_eq!(val.selection.base, 4);
+        assert_eq!(val.selection.extent, 1);
+        assert_eq!(val.selection.affinity, TextAffinity::Upstream);
+        assert_eq!(val.composing.map(|r| (r.start, r.end)), Some((1, 4)));
+    }
+    let host_state = b
+        .app
+        .host_io
+        .ime_session()
+        .state()
+        .expect("host IME state")
+        .clone();
+    assert_eq!(host_state.text, "你好🌱");
+    assert_eq!(
+        host_state.selection,
+        Some(ImeSelection::with_affinity(4, 1, InputAffinity::Upstream))
+    );
+    assert_eq!(host_state.composing, Some(Utf16Range::new(1, 4)));
+
+    // Verify search_rect anchor no longer subtracts scroll offset on Search results.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("search", json!({ "query": "现场" })),
+        true,
+    );
+    b.settled();
+    let search_rect_top_0 = b.app.scene.search_rect.expect("search rect at y=0").top;
+    let _ = b.ts_page_scroll_jump(240.0);
+    b.app.invalidate();
+    b.draw();
+    let search_rect_top_scrolled = b.app.scene.search_rect.expect("search rect scrolled").top;
+    assert!(
+        (search_rect_top_scrolled - search_rect_top_0).abs() < 0.5,
+        "search_rect must stay pinned to viewport without subtracting scroll ({search_rect_top_0} vs {search_rect_top_scrolled})"
+    );
+
+    // 4. Route switch mid-input -> auto-detach & focus History cloud search TextInput -> old conn1 rejected.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("history", json!({ "tab": "cloud" })),
+        false,
+    );
+    b.settled();
+    assert!(
+        b.app.active_ts_text_target().is_none(),
+        "route change must detach previous active TS TextInput"
+    );
+    assert!(
+        !b.app.scene.script.text_input_store().borrow().is_empty(),
+        "History cloud tab must mount its search TextInput"
+    );
+    // Tap the History search TextInput node to focus it through real pointer routing.
+    let clickables = b.ts_clickable_nodes();
+    for (_, rect) in clickables {
+        if rect.width() >= 120.0 && rect.height() >= 30.0 && rect.height() <= 56.0 {
+            b.tap(rect.center_x(), rect.center_y());
+            b.draw();
+            if b.app.active_ts_text_target().is_some() {
+                break;
+            }
+        }
+    }
+    let hist_target = b
+        .app
+        .active_ts_text_target()
+        .expect("tapping History search TextInput must focus ActiveTextFieldBridge");
+    assert_ne!(hist_target.controller_id, search_target.controller_id);
+    b.app.sync_ime_host(&mut b.engine);
+    let conn2 = b
+        .app
+        .host_io
+        .active_ime_connection()
+        .expect("new IME connection for History TextInput");
+    assert_ne!(conn2, conn1);
+
+    // Stale conn1 from Search MUST NOT mutate History TextInput!
+    let stale_applied = b
+        .app
+        .handle_ime_event(
+            &mut b.engine,
+            ImeEvent::StateChanged {
+                connection: conn1,
+                state: ImeState::from_text_end("STALE_INJECTION"),
+            },
+        )
+        .unwrap();
+    assert!(!stale_applied, "stale connection must be rejected");
+    assert_eq!(b.app.active_input_text().as_deref(), Some(""));
+
+    // Valid conn2 updates History TextInput cleanly.
+    let valid_applied = b
+        .app
+        .handle_ime_event(
+            &mut b.engine,
+            ImeEvent::StateChanged {
+                connection: conn2,
+                state: ImeState::from_text_end("收藏过滤"),
+            },
+        )
+        .unwrap();
+    assert!(valid_applied);
+    assert_eq!(b.app.active_input_text().as_deref(), Some("收藏过滤"));
+
+    // 5. Account switch mid-input -> auto-detach & old conn2 rejected.
+    let prefs = b.app.settings.clone();
+    b.app
+        .observe_session(
+            &mut b.engine,
+            "page",
+            json!({ "status": "authenticated", "user": { "id": 987654321 } }),
+            &prefs,
+            &Value::Null,
+        )
+        .unwrap();
+    assert!(
+        b.app.active_ts_text_target().is_none(),
+        "account switch must detach active TS TextInput"
+    );
+    let after_acct = b
+        .app
+        .handle_ime_event(
+            &mut b.engine,
+            ImeEvent::StateChanged {
+                connection: conn2,
+                state: ImeState::from_text_end("AFTER_ACCOUNT_SWITCH"),
+            },
+        )
+        .unwrap();
+    assert!(
+        !after_acct,
+        "connection from previous account must not edit after account switch"
+    );
+}
+
+#[test]
+fn w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove() {
+    use lim_app_interaction::NodeInteractionCapabilities;
+    use lim_input::{PointerKind, PointerPhase, pointer_buttons};
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Settings: secondary-clicking Switches & plain Buttons must produce zero toggles/mutations/modals.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("settings", json!({ "section": "playback" })),
+        false,
+    );
+    b.settled();
+    let initial_settings = b.app.settings.clone();
+    let settings_clickables = b.ts_clickable_nodes();
+    assert!(
+        settings_clickables.len() >= 4,
+        "Settings playback section must expose interactive Switches and Buttons"
+    );
+    let mut tested_settings_targets = 0usize;
+    for (node, rect) in settings_clickables {
+        if rect.top < 80.0 || rect.bottom > 760.0 {
+            continue;
+        }
+        let caps = b
+            .app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .node_capabilities(node);
+        assert!(
+            !caps.contains(NodeInteractionCapabilities::CONTEXT_MENU),
+            "Settings Switch/Button must not register CONTEXT_MENU"
+        );
+        let ev = w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Down,
+            rect.center_x(),
+            rect.center_y(),
+            pointer_buttons::SECONDARY,
+            10_000_000 + (tested_settings_targets as u64) * 1_000_000,
+            1,
+        );
+        let res = b.app.handle_pointer_event(&mut b.engine, ev);
+        assert!(
+            !res.handled,
+            "secondary click on Switch/Button must be ignored"
+        );
+        tested_settings_targets += 1;
+        if tested_settings_targets >= 8 {
+            break;
+        }
+    }
+    assert!(tested_settings_targets >= 3);
+    assert_eq!(b.app.settings, initial_settings);
+    assert!(b.app.mutation.is_none());
+    assert!(b.app.modal.is_none());
+
+    // 2. WatchLater: secondary-clicking remove / plain action buttons must NOT delete or open menus.
+    b.app.navigate(&mut b.engine, Route::root("later"), false);
+    b.settled();
+    let before_count = b.app.screen.page.extra["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(before_count > 0, "fixture WatchLater must have items");
+    let later_clickables = b.ts_clickable_nodes();
+    let mut tested_plain_later_buttons = 0usize;
+    for (node, rect) in later_clickables {
+        if rect.top < 70.0 || rect.bottom > 760.0 {
+            continue;
+        }
+        let caps = b
+            .app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .node_capabilities(node);
+        if caps.contains(NodeInteractionCapabilities::CONTEXT_MENU) {
+            continue;
+        }
+        let ev = w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Down,
+            rect.center_x(),
+            rect.center_y(),
+            pointer_buttons::SECONDARY,
+            50_000_000 + (tested_plain_later_buttons as u64) * 1_000_000,
+            1,
+        );
+        let res = b.app.handle_pointer_event(&mut b.engine, ev);
+        assert!(
+            !res.handled,
+            "secondary click on WatchLater remove/plain button must be ignored"
+        );
+        tested_plain_later_buttons += 1;
+    }
+    assert!(tested_plain_later_buttons >= 2);
+    let after_count = b.app.screen.page.extra["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(after_count, before_count);
+    assert!(b.app.mutation.is_none());
+    assert!(b.app.modal.is_none());
+
+    // 3. Positive control: secondary click on a VideoCard with CONTEXT_MENU opens context menu.
+    b.app.navigate(&mut b.engine, Route::root("home"), false);
+    b.settled();
+    let ctx_card = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|&(node, rect)| {
+            rect.top > 120.0
+                && rect.bottom < 720.0
+                && b.app
+                    .scene
+                    .script
+                    .interaction_registry()
+                    .borrow()
+                    .node_capabilities(node)
+                    .contains(NodeInteractionCapabilities::CONTEXT_MENU)
+        })
+        .expect("Home VideoCard must expose CONTEXT_MENU capability");
+    let ctx_ev = w31a_pointer_event(
+        PointerKind::Mouse,
+        PointerPhase::Down,
+        ctx_card.1.center_x(),
+        ctx_card.1.top + 24.0,
+        pointer_buttons::SECONDARY,
+        100_000_000,
+        1,
+    );
+    let ctx_res = b.app.handle_pointer_event(&mut b.engine, ctx_ev);
+    assert!(ctx_res.handled);
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+}
+
+#[test]
+fn w31a_p02_plugin_slider_vertical_drag_preserves_param_and_scrolls_list() {
+    use lim_app_interaction::{DragAxis, NodeInteractionCapabilities};
+    use lim_input::{PointerKind, PointerPhase, pointer_buttons};
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 600., 1.);
+    b.settled();
+
+    let params: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "id": format!("gain_{i}"),
+                "label": format!("增益 {i}"),
+                "min": 0.0,
+                "max": 10.0,
+                "step": 0.5
+            })
+        })
+        .collect();
+    let values = vec![5.0_f64; 12];
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("plugin", json!({ "id": "test.slider" })),
+        false,
+    );
+    b.settled();
+    b.app.extensions.update(json!({
+        "mbx": true,
+        "complete": true,
+        "scanned": true,
+        "items": [{
+            "id": "test.slider",
+            "revision": "rev-1",
+            "name": "滑杆测试插件",
+            "author": "Tester",
+            "version": "1.0.0",
+            "enabled": true,
+            "connected": true,
+            "panel": false,
+            "stats": { "ready": true },
+            "values": values,
+            "parameters": params
+        }]
+    }));
+    b.app.invalidate();
+    b.draw();
+    assert_eq!(b.app.screen.route.name, "plugin");
+    assert!(
+        b.ts_page_scroll_max_offset()[1] > 100.0,
+        "Plugin page with 12 sliders must be vertically scrollable"
+    );
+
+    // Find a mounted horizontal slider node (`DRAG` + `DragAxis::Horizontal`).
+    let mut slider_node = None;
+    let mut stack = vec![b.app.scene.root];
+    {
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        while let Some(node) = stack.pop() {
+            if reg
+                .node_capabilities(node)
+                .contains(NodeInteractionCapabilities::DRAG)
+                && reg.node_drag_axis(node) == DragAxis::Horizontal
+            {
+                if let Some(rect) = b.app.scene.bounds(&mut b.engine, node)
+                    && rect.top > 80.0
+                    && rect.bottom < 540.0
+                    && rect.width() > 60.0
+                {
+                    slider_node = Some((node, rect));
+                    break;
+                }
+            }
+            if let Ok(children) = b.engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+    }
+    let (_, slider_rect) = slider_node.expect("Plugin slider must register DragAxis::Horizontal");
+    let sx = slider_rect.center_x();
+    let sy = slider_rect.center_y();
+    let before_values = b.app.extensions.items()[0]["values"].clone();
+    b.app.toast = None;
+
+    // 1. Vertical drag starting directly on the slider must scroll the outer list and leave param untouched.
+    let mut ts = 10_000_000u64;
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Down,
+            sx,
+            sy,
+            pointer_buttons::PRIMARY,
+            ts,
+            1,
+        ),
+    );
+    for dy in [16.0_f32, 48.0, 96.0, 150.0] {
+        ts += 16_000_000;
+        b.app.handle_pointer_event(
+            &mut b.engine,
+            w31a_pointer_event(
+                PointerKind::Touch,
+                PointerPhase::Move,
+                sx,
+                sy - dy,
+                pointer_buttons::PRIMARY,
+                ts,
+                1,
+            ),
+        );
+    }
+    ts += 16_000_000;
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, sx, sy - 150.0, 0, ts, 1),
+    );
+
+    assert!(
+        b.ts_page_scroll_offset()[1] > 40.0,
+        "vertical drag starting on Plugin slider must scroll outer list (got y={})",
+        b.ts_page_scroll_offset()[1]
+    );
+    assert_eq!(
+        b.app.extensions.items()[0]["values"],
+        before_values,
+        "vertical drag must keep slider parameter values untouched"
+    );
+    assert!(
+        b.app.toast.is_none(),
+        "vertical drag must not emit extension.set command"
+    );
+
+    // 2. Horizontal drag on the slider after returning to top must claim Drag without scrolling vertically.
+    b.ts_page_scroll_jump(0.0);
+    b.draw();
+    ts += 50_000_000;
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Down,
+            sx,
+            sy,
+            pointer_buttons::PRIMARY,
+            ts,
+            2,
+        ),
+    );
+    ts += 16_000_000;
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Move,
+            sx + 50.0,
+            sy,
+            pointer_buttons::PRIMARY,
+            ts,
+            2,
+        ),
+    );
+    assert_eq!(
+        b.ts_page_scroll_offset()[1],
+        0.0,
+        "horizontal drag on slider must not scroll vertical list"
+    );
+    assert!(
+        b.app.pointer.is_some(),
+        "horizontal drag should remain tracked until pointer up"
+    );
+    ts += 16_000_000;
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, sx + 50.0, sy, 0, ts, 2),
+    );
+    assert!(b.app.pointer.is_none());
+}
+
+#[test]
+fn w31a_p02_overlay_occluding_sibling_visual_path_isolation() {
+    use lim_app_interaction::NodeInteractionCapabilities;
+    use lim_input::{PointerKind, PointerPhase, pointer_buttons};
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    let (card_node, card_rect) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|&(node, rect)| {
+            rect.top > 120.0
+                && rect.bottom < 700.0
+                && b.app
+                    .scene
+                    .script
+                    .interaction_registry()
+                    .borrow()
+                    .node_capabilities(node)
+                    .contains(NodeInteractionCapabilities::LONG_PRESS)
+        })
+        .expect("visible Home VideoCard");
+    let cx = card_rect.center_x();
+    let cy = card_rect.top + 30.0;
+
+    // Before overlay: legal visual_path includes the VideoCard.
+    assert!(b.app.ts_visual_path_at(&mut b.engine, cx, cy).contains(&card_node));
+
+    // Mount a modal overlay covering the viewport.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new("浮层占位", Action::None)]),
+    );
+    b.draw();
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+
+    // Behind overlay: legal visual_path MUST NOT include the occluded sibling VideoCard!
+    assert!(
+        !b.app.ts_visual_path_at(&mut b.engine, cx, cy).contains(&card_node),
+        "occluded sibling VideoCard must never appear in legal visual_path()"
+    );
+
+    // Click & hold over the occluded card position must not navigate to detail.
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Down,
+            cx,
+            cy,
+            pointer_buttons::PRIMARY,
+            10_000_000,
+            1,
+        ),
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Move,
+            cx,
+            cy,
+            pointer_buttons::PRIMARY,
+            650_000_000,
+            1,
+        ),
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(PointerKind::Touch, PointerPhase::Up, cx, cy, 0, 670_000_000, 1),
+    );
+    assert_eq!(
+        b.app.screen.route.name, "home",
+        "click/long-press on overlay must never bleed through to occluded VideoCard"
+    );
+}
+
+#[test]
+fn w31a_p02_termination_cleanup_and_strictly_increasing_real_timestamps() {
+    use lim_input::{PointerKind, PointerPhase, pointer_buttons};
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.app.set_coarse(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+
+    // 1. Edge-inward cancel during drag/press releases capture cleanly.
+    b.app.set_gesture_insets(0., 36., 0., 36.);
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Down,
+            10.0,
+            300.0,
+            pointer_buttons::PRIMARY,
+            1_000_000_000,
+            1,
+        ),
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Move,
+            64.0,
+            300.0,
+            pointer_buttons::PRIMARY,
+            1_016_000_000,
+            1,
+        ),
+    );
+    assert_eq!(
+        b.app.pointer.as_ref().map(|p| (p.down_ns, p.last_ts_ns)),
+        Some((1_000_000_000, 1_016_000_000)),
+        "Move must track real monotonic timestamp_ns distinct from down_ns"
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Touch,
+            PointerPhase::Up,
+            64.0,
+            300.0,
+            0,
+            1_032_000_000,
+            1,
+        ),
+    );
+    assert!(b.app.pointer.is_none());
+    assert!(b.app.active_contact.is_none());
+
+    // 2. Focus loss / explicit cancel unwinds Press, Drag, and active_contact completely.
+    b.app.set_gesture_insets(0., 0., 0., 0.);
+    let card = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top > 120.0 && r.bottom < 700.0)
+        .expect("visible card");
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Down,
+            card.1.center_x(),
+            card.1.center_y(),
+            pointer_buttons::PRIMARY,
+            2_000_000_000,
+            2,
+        ),
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Move,
+            card.1.center_x() + 2.0,
+            card.1.center_y(),
+            pointer_buttons::PRIMARY,
+            2_020_000_000,
+            2,
+        ),
+    );
+    assert_eq!(
+        b.app.pointer.as_ref().map(|p| (p.down_ns, p.last_ts_ns)),
+        Some((2_000_000_000, 2_020_000_000))
+    );
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Cancel,
+            card.1.center_x() + 2.0,
+            card.1.center_y(),
+            0,
+            2_040_000_000,
+            2,
+        ),
+    );
+    assert!(b.app.pointer.is_none());
+    assert!(b.app.active_contact.is_none());
+
+    // 3. Simulated window focus loss cancels active contact & press/drag state.
+    b.app.handle_pointer_event(
+        &mut b.engine,
+        w31a_pointer_event(
+            PointerKind::Mouse,
+            PointerPhase::Down,
+            card.1.center_x(),
+            card.1.center_y(),
+            pointer_buttons::PRIMARY,
+            3_000_000_000,
+            3,
+        ),
+    );
+    assert!(b.app.pointer.is_some());
+    b.app.active_contact = None;
+    b.app.pointer_cancel(&mut b.engine);
+    b.app.cancel_composition_with_engine(Some(&mut b.engine));
+    assert!(b.app.pointer.is_none());
+    assert!(b.app.active_contact.is_none());
+}
+
+#[test]
+fn w31a_p03_virtual_scroll_midflight_shrink_and_wide_favorites_primary() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 600., 1.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    // 1. Mid-flight animateTo across many rows must never leave a blank viewport.
+    let max_y = b.ts_page_scroll_max_offset()[1];
+    assert!(max_y > 600.0, "Home mobile feed must span multiple screens");
+    let target_y = max_y.min(1800.0);
+    b.ts_page_scroll_animate_to(target_y, 180.0, 26.0);
+    let mut saw_midflight = false;
+    let mut clock = b.app.last_tick;
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _frame = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+        let cur_y = b.ts_page_scroll_offset()[1];
+        if cur_y > 120.0 && b.ts_page_scroll_is_animating() {
+            saw_midflight = true;
+            let visible_cards = b
+                .ts_clickable_nodes()
+                .into_iter()
+                .filter(|(_, r)| r.top < 540.0 && r.bottom > 80.0 && r.height() > 50.0)
+                .count();
+            assert!(
+                visible_cards > 0,
+                "VirtualGrid must keep visible nodes mounted mid-flight at y={cur_y}"
+            );
+        }
+        if !b.ts_page_scroll_is_animating() && (cur_y - target_y).abs() < 2.0 {
+            break;
+        }
+    }
+    assert!(saw_midflight, "animateTo should have stepped mid-flight frames");
+    let settled_sid = b.ts_page_scroll_id();
+    let (slot_y, state_y) = {
+        let store = b.app.scene.script.scroll_store().borrow();
+        let binding = store.get(settled_sid).unwrap();
+        let slot_val = b.engine.get_slot(binding.slot).unwrap();
+        (slot_val[1], binding.state.offset()[1])
+    };
+    assert!((slot_y - state_y).abs() < 0.5);
+    assert!((state_y - target_y).abs() < 2.0);
+
+    // 2. Shrinking content from scrolled bottom clamps Slot, ScrollState, and TS offset to 0 together.
+    b.ts_page_scroll_jump(max_y);
+    b.draw();
+    assert!(b.ts_page_scroll_offset()[1] > 200.0);
+    if let Some(clips) = b.app.screen.edit().clips.as_mut() {
+        clips.truncate(1);
+    }
+    b.app.invalidate();
+    b.draw();
+    let (clamped_slot_y, clamped_state_y) = {
+        let store = b.app.scene.script.scroll_store().borrow();
+        let binding = store.get(b.ts_page_scroll_id()).unwrap();
+        let slot_val = b.engine.get_slot(binding.slot).unwrap();
+        (slot_val[1], binding.state.offset()[1])
+    };
+    assert_eq!(clamped_slot_y, 0.0, "Slot must clamp back to 0 on shrink");
+    assert_eq!(
+        clamped_state_y, 0.0,
+        "ScrollState must clamp back to 0 on shrink"
+    );
+    let visible_after_shrink = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .filter(|(_, r)| r.top < 540.0 && r.bottom > 80.0 && r.height() > 50.0)
+        .count();
+    assert!(
+        visible_after_shrink > 0,
+        "remaining item must remain visible after shrink clamp"
+    );
+
+    // 3. Wide-screen Favorites must select RIGHT detail VirtualList as primary scroll, never left sidebar.
+    b.resize(1280., 800., 1.);
+    b.app
+        .navigate(&mut b.engine, Route::root("favorites"), false);
+    b.settled();
+    assert!(
+        b.app.scene.script.scroll_store().borrow().len() >= 2,
+        "wide-screen Favorites must mount both folder sidebar and detail list ScrollViews"
+    );
+    let fav_primary_sid = b.ts_page_scroll_id();
+    let primary_node = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .get(fav_primary_sid)
+        .and_then(|binding| binding.node)
+        .expect("primary Favorites scroll node");
+    let primary_rect = b
+        .app
+        .scene
+        .bounds(&mut b.engine, primary_node)
+        .expect("primary Favorites scroll bounds");
+    assert!(
+        primary_rect.left > 180.0,
+        "wide-screen Favorites primary scroll must be the right detail pane (left={})",
+        primary_rect.left
+    );
+    if b.ts_page_scroll_max_offset()[1] > 120.0 {
+        let want_y = b.ts_page_scroll_max_offset()[1].min(180.0);
+        assert!(b.ts_page_scroll_jump(want_y));
+        b.draw();
+        let saved = b.app.collect_page_offsets(&b.engine);
+        assert!(
+            (saved.get("page").copied().unwrap_or([0., 0.])[1] - want_y).abs() < 2.0,
+            "collect_page_offsets must save right detail pane scroll offset"
+        );
+        b.app.navigate(&mut b.engine, Route::root("home"), false);
+        b.settled();
+        assert!(b.app.back(&mut b.engine));
+        b.settled();
+        assert!(
+            (b.ts_page_scroll_offset()[1] - want_y).abs() < 2.0,
+            "returning to wide Favorites must restore right detail pane offset (got {})",
+            b.ts_page_scroll_offset()[1]
+        );
+    }
+}
+
+#[test]
+fn w31a_p04_load_failure_initial_search_append_and_retry_recovery() {
+    use crate::bindings::ui_intents::LoadFailurePhase;
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+
+    // 1a. Home initial offline failure (before any initial data arrives) -> RetryState & recovers via click.
+    let home_gen = b.app.generation;
+    b.app.receive(
+        &mut b.engine,
+        Event::Loaded(home_gen, Err("网络不可用".into()), false),
+    );
+    b.draw();
+    let home_failure = b
+        .app
+        .current_load_failure(&b.app.screen.page)
+        .expect("Home initial failure must project loadFailure");
+    assert_eq!(home_failure["phase"], "initial");
+    assert_eq!(home_failure["message"], "网络不可用");
+    assert_eq!(home_failure["retryable"], true);
+    // Tap the mounted <RetryState> primary retry button in the page body.
+    let retry_btn = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top > 120.0 && r.bottom < 700.0 && r.width() >= 60.0 && r.width() <= 240.0)
+        .expect("Home RetryState button must be mounted and clickable");
+    b.tap(retry_btn.1.center_x(), retry_btn.1.center_y());
+    assert!(
+        b.app.error.is_none(),
+        "tapping RetryState button must clear error and trigger real reload"
+    );
+    assert!(b.app.fetching);
+    b.settled();
+    assert!(b.app.error.is_none());
+    assert!(!b.app.screen.page.cards().is_empty());
+
+    // 1b. Home refresh failure (already has cards) -> projects phase="refresh" and recovers on retry.
+    b.app.navigate(&mut b.engine, Route::root("home"), true);
+    let refresh_gen = b.app.generation;
+    b.app.receive(
+        &mut b.engine,
+        Event::Loaded(refresh_gen, Err("刷新超时".into()), false),
+    );
+    b.draw();
+    let refresh_failure = b
+        .app
+        .current_load_failure(&b.app.screen.page)
+        .expect("Home refresh failure must project loadFailure");
+    assert_eq!(refresh_failure["phase"], "refresh");
+    assert_eq!(refresh_failure["message"], "刷新超时");
+    b.app.retry_current_load(Some(LoadFailurePhase::Refresh));
+    assert!(b.app.error.is_none());
+    assert!(b.app.fetching);
+    b.settled();
+    assert!(b.app.error.is_none());
+
+    // 2. Search initial failure -> displays RetryState (not fake EmptyState) & recovers via real retry.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("search", json!({ "query": "断网检索" })),
+        false,
+    );
+    let search_gen = b.app.generation;
+    b.app.receive(
+        &mut b.engine,
+        Event::Loaded(search_gen, Err("搜索服务不可达".into()), false),
+    );
+    b.draw();
+    let search_failure = b
+        .app
+        .current_load_failure(&b.app.screen.page)
+        .expect("Search initial failure must project loadFailure");
+    assert_eq!(search_failure["phase"], "initial");
+    assert_eq!(search_failure["message"], "搜索服务不可达");
+    b.app.retry_current_load(Some(LoadFailurePhase::Initial));
+    assert!(b.app.error.is_none());
+    assert!(b.app.fetching);
+    b.settled();
+    assert!(b.app.error.is_none());
+
+    // 3. Pagination append failure -> shows append LoadFailure, breaks self.error deadlock on retry.
+    let mut b3 = Bench::new();
+    b3.app.set_reduced_motion(true);
+    b3.resize(560., 180., 1.);
+    b3.settled();
+    assert!(
+        b3.app.screen.page.next.is_some(),
+        "fixture Home with viewport shorter than page 1 must keep page.next pending (cards={}, max_y={})",
+        b3.app.screen.page.cards().len(),
+        b3.ts_page_scroll_max_offset()[1]
+    );
+    let before_cards = b3.app.screen.page.cards().len();
+    b3.app.append();
+    let append_gen = b3.app.generation;
+    b3.app.receive(
+        &mut b3.engine,
+        Event::Loaded(append_gen, Err("分页追加失败".into()), true),
+    );
+    b3.draw();
+    let append_failure = b3
+        .app
+        .current_load_failure(&b3.app.screen.page)
+        .expect("Append failure must project loadFailure");
+    assert_eq!(append_failure["phase"], "append");
+    assert_eq!(append_failure["message"], "分页追加失败");
+    assert_eq!(b3.app.screen.page.cards().len(), before_cards);
+
+    // Trigger append retry: must clear self.error & self.error_phase and complete append cleanly.
+    b3.app.retry_current_load(Some(LoadFailurePhase::Append));
+    assert!(
+        b3.app.error.is_none() && b3.app.error_phase.is_none(),
+        "append retry must clear self.error deadlock immediately"
+    );
+    assert!(b3.app.appending);
+    b3.settled();
+    assert!(b3.app.error.is_none());
+    assert!(
+        b3.app.screen.page.cards().len() > before_cards,
+        "append retry must load next page cards"
     );
 }

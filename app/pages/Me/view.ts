@@ -18,11 +18,13 @@ import {
   Grid,
   Icon,
   ListRow,
+  RetryState,
   Row,
   ScrollView,
   Skeleton,
   Text,
 } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type { MeStore } from '../../stores/me';
 import {
   HIT_TARGET_MIN,
@@ -112,6 +114,14 @@ export function MeView(scope: Scope, props: MeViewProps): LimChild {
   const settingsCardHeight = computed(
     () => props.store.settingsLinks().length * ME_SETTINGS_ROW_HEIGHT,
   );
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'refresh' ? f : null;
+  });
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' && !props.store.hasLoadedData() ? f : null;
+  });
 
   const pageContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
@@ -438,6 +448,7 @@ export function MeView(scope: Scope, props: MeViewProps): LimChild {
     scope,
     {
       axes: 'vertical',
+      primary: true,
       width: props.width,
       height: props.viewportHeight,
       style: fixed({
@@ -449,9 +460,37 @@ export function MeView(scope: Scope, props: MeViewProps): LimChild {
       }),
       contentStyle: pageContentStyle,
     },
+    Show({
+      when: refreshFailure,
+      children: (bannerScope) =>
+        RetryState(bannerScope, {
+          failure: refreshFailure,
+          onRetry: () => props.store.retry('refresh'),
+          busy: props.store.pending,
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+    }),
     profileSection,
     shortcutsSection,
-    recentSection,
+    Show({
+      when: initialFailure,
+      fallback: () => recentSection,
+      children: (retryScope) =>
+        RetryState(retryScope, {
+          failure: initialFailure,
+          onRetry: () => props.store.retry('initial'),
+          busy: props.store.pending,
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+    }),
     settingsSection,
   );
 }

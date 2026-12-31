@@ -30,8 +30,9 @@ import {
   TextInputRegistry,
   resetA11yRegistry,
   setLimWidgetsContext,
+  useInteractive,
 } from '../src/index';
-import type { ImeOpenConfig, LimHostIoGlobal } from '../src/index';
+import type { DragAxis, ImeOpenConfig, LimHostIoGlobal } from '../src/index';
 
 interface WidgetTestGlobal {
   __lim_core?: LimCoreGlobal | undefined;
@@ -314,5 +315,125 @@ describe('@lim/signals-widgets standalone contract', () => {
     expect(boundLocalSlot).toBeNull();
     mock.core.engine.destroySlot(ptrSlot);
     mock.core.engine.destroySlot(locSlot);
+  });
+
+  test('InteractionRegistry isolates secondary clicks to onContextMenu and syncs dragAxis lifecycle', () => {
+    const mock = createStrictMockLimCore();
+    g.__lim_core = mock.core;
+    const root = mock.core.engine.createViewport(0, { width: 400, height: 600 }, 1.0);
+    const parent = mock.core.engine.createNode(0, {}, {});
+    const clickOnlyChild = mock.core.engine.createNode(0, {}, {});
+    const sliderNode = mock.core.engine.createNode(0, {}, {});
+    mock.core.engine.appendChild(root, parent);
+    mock.core.engine.appendChild(parent, clickOnlyChild);
+    mock.core.engine.appendChild(root, sliderNode);
+
+    const capsByNode = new Map<string, number>();
+    const axisLog: Array<{ readonly key: string; readonly axis: DragAxis }> = [];
+    g.__lim_host_io = {
+      setNodeCapabilities(node, bits) {
+        capsByNode.set(mock.core.engine.nodeKey(node), bits);
+      },
+      clearNodeCapabilities(node) {
+        capsByNode.set(mock.core.engine.nodeKey(node), 0);
+      },
+      setNodeDragAxis(node, axis) {
+        axisLog.push({ key: mock.core.engine.nodeKey(node), axis });
+      },
+      registerDragTarget() {},
+      unregisterDragTarget() {},
+    };
+
+    const reg = new InteractionRegistry();
+    const events: string[] = [];
+
+    const disposeClickOnly = reg.registerScoped(clickOnlyChild, {
+      onClick: () => events.push('child-click'),
+    });
+
+    const primaryDetail = {
+      pointerId: 1,
+      device: 'mouse' as const,
+      phase: 'up' as const,
+      viewportPos: [100, 120] as const,
+      downPos: [100, 120] as const,
+      localPos: [20, 10] as const,
+      timestampSecs: 1.0,
+      shift: false,
+      secondary: false,
+    };
+    const secondaryDetail = {
+      ...primaryDetail,
+      pointerId: 2,
+      secondary: true,
+    };
+
+    // Secondary click on an onClick-only node MUST return false and never activate onClick.
+    expect(reg.dispatchClick([clickOnlyChild], secondaryDetail, clickOnlyChild)).toBe(false);
+    expect(events).toEqual([]);
+
+    // Primary click on the same node still dispatches normally.
+    expect(reg.dispatchClick([clickOnlyChild], primaryDetail, clickOnlyChild)).toBe(true);
+    expect(events).toEqual(['child-click']);
+
+    // Register onContextMenu on parent -> CAP_CONTEXT_MENU (1 << 7 = 128) synced to host.
+    const disposeParent = reg.registerScoped(parent, {
+      onContextMenu: (_h, ptr) => events.push(`ctx:${ptr.viewportPos[0]},${ptr.secondary}`),
+    });
+    expect(capsByNode.get(mock.core.engine.nodeKey(parent))).toBe(1 << 7);
+
+    // Primary click on onContextMenu-only parent MUST NOT invoke onContextMenu.
+    expect(reg.dispatchClick([parent], primaryDetail, parent)).toBe(false);
+    expect(events).toEqual(['child-click']);
+
+    // Secondary click along [clickOnlyChild, parent] skips child's onClick and hits parent's onContextMenu.
+    expect(reg.dispatchClick([clickOnlyChild, parent], secondaryDetail, clickOnlyChild)).toBe(true);
+    expect(events).toEqual(['child-click', 'ctx:100,true']);
+
+    // Direct target hit on parent also invokes onContextMenu.
+    expect(reg.dispatchClick([clickOnlyChild, parent], secondaryDetail, parent)).toBe(true);
+    expect(events).toEqual(['child-click', 'ctx:100,true', 'ctx:100,true']);
+
+    // useInteractive forwards onContextMenu and dragAxis and resets dragAxis to 'any' on cleanup.
+    const scope = createScope();
+    const interactive = useInteractive(scope, reg, {
+      onContextMenu: (_h, ptr) => events.push(`slider-ctx:${ptr.viewportPos[1]}`),
+      onDrag: () => {},
+      dragAxis: 'horizontal',
+      trackPress: false,
+      trackHover: false,
+    });
+    const detachSlider = interactive.attach(sliderNode);
+    const sliderKey = mock.core.engine.nodeKey(sliderNode);
+    // DRAG(32) | CONTEXT_MENU(128) = 160
+    expect(capsByNode.get(sliderKey)).toBe((1 << 5) | (1 << 7));
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'horizontal' });
+    expect(reg.dispatchClick([sliderNode], secondaryDetail, sliderNode)).toBe(true);
+    expect(events[events.length - 1]).toBe('slider-ctx:120');
+
+    detachSlider?.();
+    expect(capsByNode.get(sliderKey)).toBe(0);
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'any' });
+    scope.dispose();
+
+    // Non-scoped register + unregisterDrag + clearAll also synchronize and clean up dragAxis.
+    reg.register(sliderNode, {
+      onDrag: () => {},
+      dragAxis: 'vertical',
+    });
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'vertical' });
+    reg.unregisterDrag(sliderNode);
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'any' });
+
+    reg.register(sliderNode, {
+      onDrag: () => {},
+      dragAxis: 'horizontal',
+    });
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'horizontal' });
+    reg.clearAll();
+    expect(axisLog[axisLog.length - 1]).toEqual({ key: sliderKey, axis: 'any' });
+
+    disposeParent();
+    disposeClickOnly();
   });
 });

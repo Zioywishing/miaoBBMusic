@@ -23,6 +23,7 @@ import {
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { computeVideoCardHeight, type VirtualGridController } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   FeedCardProjection,
   FeedTabProjection,
@@ -44,7 +45,9 @@ import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMea
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
+  clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
@@ -561,6 +564,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     cleanup() {
       interactions.clearAll();
       clearScrollOffsetObservers();
+      clearPrimaryScrolls();
       resetA11yRegistry();
       setTestUiIntentSink(null);
       g.__lim_core = undefined;
@@ -1870,5 +1874,482 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     activeApp = null;
     flushAll();
     assertZeroLeaks(rankingHarness);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Wave 3.1-A: Right-click isolation, primary scroll & LoadFailure RetryState
+// ---------------------------------------------------------------------------
+
+const CAP_CLICK_BIT = 1 << 0;
+const CAP_CONTEXT_MENU_BIT = 1 << 7;
+
+describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed RetryState', () => {
+  test('isolates VideoCard right-click to onContextMenu, keeps primary clicks/buttons free of CAP_CONTEXT_MENU, and registers primary scroll only on VirtualGrid', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const store = createHomeStore(
+      makeHomeProjection({
+        showCategories: true,
+        activeCategory: 'rcmd',
+        loading: false,
+        hasMore: false,
+        cards: [makeCard(0, { canOpenMenu: true }), makeCard(1, { canOpenMenu: false })],
+      }),
+    );
+
+    let gridCtrl: VirtualGridController | null = null;
+    activeApp = mountLimApp(
+      (scope) =>
+        FeedGridView(scope, {
+          width: () => 1138,
+          height: () => 711,
+          viewportHeight: () => 711,
+          frame: () => makeFeedFrame(1138, 711, false),
+          dark: () => false,
+          reduced: () => false,
+          store,
+          interactions: harness.interactions,
+          onGridController: (ctrl) => {
+            gridCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Main VirtualGrid registers as primary scroll; horizontal FeedPillStrip does NOT hijack it.
+    const primaryId = gridCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(primaryId);
+    expect(harness.activeScrolls.size).toBe(2); // VirtualGrid + horizontal category strip
+
+    // Toggling categories off and on keeps primary scroll bound to the main VirtualGrid.
+    store.sync(
+      makeHomeProjection({
+        showCategories: false,
+        activeCategory: 'rcmd',
+        loading: false,
+        hasMore: false,
+        cards: [makeCard(0, { canOpenMenu: true }), makeCard(1, { canOpenMenu: false })],
+      }),
+    );
+    flushAll();
+    expect(getPrimaryScrollId()).toBe(primaryId);
+
+    store.sync(
+      makeHomeProjection({
+        showCategories: true,
+        activeCategory: 'rcmd',
+        loading: false,
+        hasMore: false,
+        cards: [makeCard(0, { canOpenMenu: true }), makeCard(1, { canOpenMenu: false })],
+      }),
+    );
+    flushAll();
+    expect(getPrimaryScrollId()).toBe(primaryId);
+
+    const card0Btn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '测试视频标题 #0 · 城市漫游实录',
+    )[0]!;
+    const card1Btn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '测试视频标题 #1 · 城市漫游实录',
+    )[0]!;
+    const author0Btn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '创作者0',
+    )[0]!;
+
+    // Card 0 allows context menu -> registers both CAP_CLICK and CAP_CONTEXT_MENU.
+    const card0Caps = harness.activeCapabilities.get(card0Btn) ?? 0;
+    expect((card0Caps & CAP_CLICK_BIT) !== 0).toBeTrue();
+    expect((card0Caps & CAP_CONTEXT_MENU_BIT) !== 0).toBeTrue();
+
+    // Card 1 disallows context menu -> registers CAP_CLICK only, NO CAP_CONTEXT_MENU.
+    const card1Caps = harness.activeCapabilities.get(card1Btn) ?? 0;
+    expect((card1Caps & CAP_CLICK_BIT) !== 0).toBeTrue();
+    expect((card1Caps & CAP_CONTEXT_MENU_BIT) !== 0).toBeFalse();
+
+    // Author link button & hover-more button NEVER register CAP_CONTEXT_MENU.
+    const authorCaps = harness.activeCapabilities.get(author0Btn) ?? 0;
+    expect((authorCaps & CAP_CONTEXT_MENU_BIT) !== 0).toBeFalse();
+
+    harness.interactions.dispatchHover(card0Btn);
+    flushAll();
+    const moreBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '更多操作',
+    )[0]!;
+    const moreCaps = harness.activeCapabilities.get(moreBtn) ?? 0;
+    expect((moreCaps & CAP_CONTEXT_MENU_BIT) !== 0).toBeFalse();
+    harness.interactions.dispatchHover([]);
+    flushAll();
+
+    // Primary click on Card 0 fires openVideo ONLY (never openTileMenu).
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(
+        card0Btn,
+        makePointer({ device: 'mouse', phase: 'up', secondary: false }),
+      ),
+    ).toBeTrue();
+    expect(intents).toEqual([{ kind: 'feedAction', op: 'openVideo', index: 0 }]);
+
+    // Secondary click on Card 0 routes via onContextMenu -> openTileMenu ONLY (never openVideo).
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(
+        card0Btn,
+        makePointer({ device: 'mouse', phase: 'up', secondary: true, viewportPos: [200, 180] }),
+      ),
+    ).toBeTrue();
+    expect(intents).toEqual([
+      {
+        kind: 'feedAction',
+        op: 'openTileMenu',
+        index: 0,
+        anchor: [0, 0, expect.any(Number), expect.any(Number)],
+      },
+    ]);
+
+    // Secondary click on Card 1 (no onContextMenu) returns false and fires NOTHING.
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(
+        card1Btn,
+        makePointer({ device: 'mouse', phase: 'up', secondary: true }),
+      ),
+    ).toBeFalse();
+    expect(intents).toEqual([]);
+
+    // Secondary click on author link alone returns false (never fires openAuthor);
+    // along visual path [author0Btn, card0Btn], bubbles cleanly to card0's onContextMenu!
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(
+        [author0Btn],
+        makePointer({ device: 'mouse', phase: 'up', secondary: true }),
+      ),
+    ).toBeFalse();
+    expect(intents).toEqual([]);
+
+    expect(
+      harness.interactions.dispatchClick(
+        [author0Btn, card0Btn],
+        makePointer({ device: 'mouse', phase: 'up', secondary: true, viewportPos: [150, 260] }),
+      ),
+    ).toBeTrue();
+    expect(intents).toEqual([
+      {
+        kind: 'feedAction',
+        op: 'openTileMenu',
+        index: 0,
+        anchor: [0, 0, expect.any(Number), expect.any(Number)],
+      },
+    ]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+    assertZeroLeaks(harness);
+  });
+
+  test('Home & Ranking mount pages render RetryState for initial/refresh/append failures, suppress EmptyState & end footer, and emit typed retry intents', () => {
+    const makeAddress = (
+      route: 'home' | 'ranking',
+      overrides: {
+        homeData?: HomeProjection | null;
+        rankingData?: RankingProjection | null;
+        loadFailure?: LoadFailure | null;
+      } = {},
+    ): FeedPageAddress => ({
+      w: 1138,
+      h: 711,
+      viewportHeight: 711,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      route,
+      params: {},
+      settings: { themeMode: 'light' },
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: overrides.loadFailure !== null && overrides.loadFailure !== undefined,
+      loadFailure: overrides.loadFailure ?? null,
+      generation: '1',
+      snapshot: {
+        frame: makeFeedFrame(1138, 711, route === 'ranking'),
+        ...(overrides.homeData !== undefined ? { homeData: overrides.homeData } : {}),
+        ...(overrides.rankingData !== undefined ? { rankingData: overrides.rankingData } : {}),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '10086',
+      },
+    });
+
+    // --- 1) Home page initial / refresh / append failure lifecycle ---
+    const homeHarness = setupHarness(1138, 711);
+    activeHarness = homeHarness;
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const homeAddr = signal<FeedPageAddress>(
+      makeAddress('home', {
+        homeData: makeHomeProjection({
+          showCategories: true,
+          cards: [],
+          loading: false,
+          empty: true,
+          hasMore: false,
+          emptyMessage: '当前暂无内容，下拉可刷新',
+        }),
+        loadFailure: { phase: 'initial', message: '首页推荐网络超时', retryable: true },
+      }),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+    let homeSync: ((addr: FeedPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountHomePage(scope, {
+          address: homeAddr,
+          dark,
+          reduced,
+          interactions: homeHarness.interactions,
+        });
+        homeSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: homeHarness.root },
+    );
+    flushAll();
+
+    // Initial failure renders RetryState and SUPPRESSES EmptyState completely
+    expect(homeHarness.getAllTexts()).toContain('加载失败');
+    expect(homeHarness.getAllTexts()).toContain('首页推荐网络超时');
+    expect(homeHarness.getAllTexts()).not.toContain('当前暂无内容，下拉可刷新');
+    expect(
+      homeHarness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新'),
+    ).toHaveLength(0);
+
+    const homeInitialRetry = homeHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    homeHarness.interactions.dispatchClick(homeInitialRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // Refresh failure renders RetryState refresh banner above existing cards
+    const homeRefreshAddr = makeAddress('home', {
+      homeData: makeHomeProjection({
+        showCategories: true,
+        cards: [makeCard(0), makeCard(1)],
+        loading: false,
+        hasMore: true,
+      }),
+      loadFailure: { phase: 'refresh', message: '刷新失败，请检查网络', retryable: true },
+    });
+    homeAddr(homeRefreshAddr);
+    homeSync!(homeRefreshAddr);
+    flushAll();
+
+    expect(homeHarness.getAllTexts()).toContain('刷新失败');
+    expect(homeHarness.getAllTexts()).toContain('刷新失败，请检查网络');
+    expect(homeHarness.getAllTexts()).toContain('测试视频标题 #0 · 城市漫游实录');
+    const homeRefreshRetry = homeHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    homeHarness.interactions.dispatchClick(homeRefreshRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // Append failure renders footer RetryState bar, suppresses "已浏览全部内容", and emits append retry
+    const homeAppendAddr = makeAddress('home', {
+      homeData: makeHomeProjection({
+        showCategories: true,
+        cards: [makeCard(0), makeCard(1)],
+        loading: false,
+        hasMore: false,
+      }),
+      loadFailure: { phase: 'append', message: '翻页请求失败', retryable: true },
+    });
+    homeAddr(homeAppendAddr);
+    homeSync!(homeAppendAddr);
+    flushAll();
+
+    expect(homeHarness.getAllTexts()).toContain('加载更多失败');
+    expect(homeHarness.getAllTexts()).toContain('翻页请求失败');
+    expect(homeHarness.getAllTexts()).not.toContain(FEED_END_FOOTER_TEXT);
+    const homeAppendRetry = homeHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    homeHarness.interactions.dispatchClick(homeAppendRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // Clearing loadFailure removes RetryState and restores FEED_END_FOOTER_TEXT
+    const homeHealthyAddr = makeAddress('home', {
+      homeData: makeHomeProjection({
+        showCategories: true,
+        cards: [makeCard(0), makeCard(1)],
+        loading: false,
+        hasMore: false,
+      }),
+      loadFailure: null,
+    });
+    homeAddr(homeHealthyAddr);
+    homeSync!(homeHealthyAddr);
+    flushAll();
+    expect(homeHarness.getAllTexts()).not.toContain('加载更多失败');
+    expect(homeHarness.getAllTexts()).toContain(FEED_END_FOOTER_TEXT);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    assertZeroLeaks(homeHarness);
+    homeHarness.cleanup();
+    activeHarness = null;
+
+    // --- 2) Ranking page initial / refresh / append failure lifecycle ---
+    const rankHarness = setupHarness(1138, 711);
+    activeHarness = rankHarness;
+    intents.length = 0;
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const rankAddr = signal<FeedPageAddress>(
+      makeAddress('ranking', {
+        rankingData: makeRankingProjection({
+          cards: [],
+          loading: false,
+          empty: true,
+          hasMore: false,
+          emptyMessage: '该榜单暂无数据',
+        }),
+        loadFailure: { phase: 'initial', message: '排行榜加载失败', retryable: true },
+      }),
+    );
+    let rankSync: ((addr: FeedPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountRankingPage(scope, {
+          address: rankAddr,
+          dark,
+          reduced,
+          interactions: rankHarness.interactions,
+        });
+        rankSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: rankHarness.root },
+    );
+    flushAll();
+
+    expect(rankHarness.getAllTexts()).toContain('加载失败');
+    expect(rankHarness.getAllTexts()).toContain('排行榜加载失败');
+    expect(rankHarness.getAllTexts()).not.toContain('该榜单暂无数据');
+    const rankInitialRetry = rankHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    rankHarness.interactions.dispatchClick(rankInitialRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // Ranking refresh failure
+    const rankRefreshAddr = makeAddress('ranking', {
+      rankingData: makeRankingProjection({
+        cards: [makeCard(0, { rank: 1 }), makeCard(1, { rank: 2 })],
+        loading: false,
+        hasMore: true,
+      }),
+      loadFailure: { phase: 'refresh', message: '榜单刷新失败', retryable: true },
+    });
+    rankAddr(rankRefreshAddr);
+    rankSync!(rankRefreshAddr);
+    flushAll();
+    expect(rankHarness.getAllTexts()).toContain('刷新失败');
+    expect(rankHarness.getAllTexts()).toContain('榜单刷新失败');
+    const rankRefreshRetry = rankHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    rankHarness.interactions.dispatchClick(rankRefreshRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // Ranking append failure
+    const rankAppendAddr = makeAddress('ranking', {
+      rankingData: makeRankingProjection({
+        cards: [makeCard(0, { rank: 1 }), makeCard(1, { rank: 2 })],
+        loading: false,
+        hasMore: false,
+      }),
+      loadFailure: { phase: 'append', message: '榜单追加失败', retryable: true },
+    });
+    rankAddr(rankAppendAddr);
+    rankSync!(rankAppendAddr);
+    flushAll();
+    expect(rankHarness.getAllTexts()).toContain('加载更多失败');
+    expect(rankHarness.getAllTexts()).toContain('榜单追加失败');
+    expect(rankHarness.getAllTexts()).not.toContain(FEED_END_FOOTER_TEXT);
+    const rankAppendRetry = rankHarness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    intents.length = 0;
+    rankHarness.interactions.dispatchClick(rankAppendRetry);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    assertZeroLeaks(rankHarness);
+  });
+
+  test('FeedStore loadMore refuses to auto-swallow append failure and retry() emits optional phase', () => {
+    const intents: UiIntent[] = [];
+    const store = createHomeStore(
+      makeHomeProjection({ cards: [makeCard(0)], loading: false, hasMore: true }),
+      (intent) => intents.push(intent),
+      { phase: 'append', message: '追加失败', retryable: true },
+    );
+
+    expect(store.loadFailure()).toEqual({
+      phase: 'append',
+      message: '追加失败',
+      retryable: true,
+    });
+    expect(store.showEndFooter()).toBeFalse();
+    expect(store.footerText()).toBe('');
+
+    // Auto loadMore is guarded while append failure is active.
+    store.loadMore();
+    expect(intents).toEqual([]);
+
+    // Explicit retry emits `{ kind: 'retry' }` or `{ kind: 'retry', phase }`.
+    store.retry();
+    store.retry('initial');
+    store.retry('refresh');
+    store.retry('append');
+    expect(intents).toEqual([
+      { kind: 'retry' },
+      { kind: 'retry', phase: 'initial' },
+      { kind: 'retry', phase: 'refresh' },
+      { kind: 'retry', phase: 'append' },
+    ]);
+
+    // Clearing loadFailure re-enables loadMore.
+    intents.length = 0;
+    store.sync(makeHomeProjection({ cards: [makeCard(0)], loading: false, hasMore: true }), null);
+    expect(store.loadFailure()).toBeNull();
+    store.loadMore();
+    expect(intents).toEqual([{ kind: 'feedAction', op: 'loadMore' }]);
   });
 });

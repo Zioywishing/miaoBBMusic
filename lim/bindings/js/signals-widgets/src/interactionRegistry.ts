@@ -57,6 +57,8 @@ export enum DragPhase {
   Cancel = 'cancel',
 }
 
+export type DragAxis = 'any' | 'horizontal' | 'vertical';
+
 export interface DragMeta {
   readonly device?: PointerDevice | undefined;
   readonly shift?: boolean | undefined;
@@ -125,8 +127,10 @@ export type SelectionGestureHandler = (ev: SelectionGestureEvent) => void;
 
 export interface InteractiveRegistration {
   onClick?: ((handle: NodeHandle, pointer?: PointerDetail | null) => void) | undefined;
+  onContextMenu?: ((handle: NodeHandle, pointer: PointerDetail) => void) | undefined;
   onDrag?: DragHandler | undefined;
   onDragEvent?: DragEventHandler | undefined;
+  dragAxis?: DragAxis | undefined;
   onPressChange?: ((pressed: boolean, detail?: PressDetail | null) => void) | undefined;
   onPressMove?: ((pointer: PointerDetail) => void) | undefined;
   pressInScroll?: boolean | undefined;
@@ -172,6 +176,7 @@ const CAP_PRESS_IN_SCROLL = 1 << 3;
 const CAP_HOVER = 1 << 4;
 const CAP_DRAG = 1 << 5;
 const CAP_LONG_PRESS = 1 << 6;
+const CAP_CONTEXT_MENU = 1 << 7;
 
 // Passive observation bit flags matching Rust `PointerObservationMask` 1:1.
 const OBS_CONTACT = 1 << 0;
@@ -230,14 +235,32 @@ function syncCapabilitiesToHost(handle: NodeHandle, bits: number): void {
   }
 }
 
+function syncDragAxisToHost(handle: NodeHandle, axis: DragAxis): void {
+  const io = hostIo();
+  if (!io) return;
+  try {
+    io.setNodeDragAxis?.(handle, axis);
+  } catch {
+    // Engine handle already torn down during unmount.
+  }
+}
+
 export class InteractionRegistry {
   private readonly handlesByKey = new Map<string, NodeHandle>();
   private readonly actions = new Map<
     string,
     ScopedEntry<(handle: NodeHandle, pointer?: PointerDetail | null) => void>
   >();
+  private readonly contextMenuListeners = new Map<
+    string,
+    ScopedEntry<(handle: NodeHandle, pointer: PointerDetail) => void>
+  >();
   private readonly drags = new Map<string, ScopedEntry<DragHandler>>();
   private readonly dragEvents = new Map<string, ScopedEntry<DragEventHandler>>();
+  private readonly dragAxes = new Map<
+    string,
+    { readonly token: symbol; readonly axis: DragAxis }
+  >();
   private readonly selectionGestures = new Map<string, ScopedEntry<SelectionGestureHandler>>();
   private readonly pressListeners = new Map<
     string,
@@ -292,7 +315,8 @@ export class InteractionRegistry {
     if (this.hoverListeners.has(key)) bits |= CAP_HOVER;
     if (this.drags.has(key) || this.dragEvents.has(key)) bits |= CAP_DRAG;
     if (this.longPressListeners.has(key)) bits |= CAP_LONG_PRESS;
-    if (bits > 0) {
+    if (this.contextMenuListeners.has(key)) bits |= CAP_CONTEXT_MENU;
+    if (bits > 0 || this.dragAxes.has(key)) {
       this.handlesByKey.set(key, resolved);
     } else {
       this.handlesByKey.delete(key);
@@ -345,6 +369,9 @@ export class InteractionRegistry {
     if (reg.onClick) {
       this.actions.set(key, { token, fn: reg.onClick });
     }
+    if (reg.onContextMenu) {
+      this.contextMenuListeners.set(key, { token, fn: reg.onContextMenu });
+    }
     if (reg.onDrag) {
       this.drags.set(key, { token, fn: reg.onDrag });
       hostIo()?.registerDragTarget?.(handle);
@@ -352,6 +379,10 @@ export class InteractionRegistry {
     if (reg.onDragEvent) {
       this.dragEvents.set(key, { token, fn: reg.onDragEvent });
       hostIo()?.registerDragTarget?.(handle);
+    }
+    if (reg.dragAxis !== undefined) {
+      this.dragAxes.set(key, { token, axis: reg.dragAxis });
+      syncDragAxisToHost(handle, reg.dragAxis);
     }
     if (reg.onPressChange) {
       this.pressListeners.set(key, { token, fn: reg.onPressChange });
@@ -376,12 +407,19 @@ export class InteractionRegistry {
       if (this.actions.get(key)?.token === token) {
         this.actions.delete(key);
       }
+      if (this.contextMenuListeners.get(key)?.token === token) {
+        this.contextMenuListeners.delete(key);
+      }
       const hadDrag = this.drags.has(key) || this.dragEvents.has(key);
       if (this.drags.get(key)?.token === token) {
         this.drags.delete(key);
       }
       if (this.dragEvents.get(key)?.token === token) {
         this.dragEvents.delete(key);
+      }
+      if (this.dragAxes.get(key)?.token === token) {
+        this.dragAxes.delete(key);
+        syncDragAxisToHost(handle, 'any');
       }
       if (hadDrag && !this.drags.has(key) && !this.dragEvents.has(key)) {
         try {
@@ -572,6 +610,11 @@ export class InteractionRegistry {
     } else {
       this.actions.delete(key);
     }
+    if (reg.onContextMenu) {
+      this.contextMenuListeners.set(key, { token, fn: reg.onContextMenu });
+    } else {
+      this.contextMenuListeners.delete(key);
+    }
     const hadDrag = this.drags.has(key) || this.dragEvents.has(key);
     if (reg.onDrag) {
       this.drags.set(key, { token, fn: reg.onDrag });
@@ -592,6 +635,14 @@ export class InteractionRegistry {
       } catch {
         // Engine handle already torn down during unmount.
       }
+    }
+    const hadDragAxis = this.dragAxes.has(key);
+    if (reg.dragAxis !== undefined) {
+      this.dragAxes.set(key, { token, axis: reg.dragAxis });
+      syncDragAxisToHost(handle, reg.dragAxis);
+    } else if (hadDragAxis) {
+      this.dragAxes.delete(key);
+      syncDragAxisToHost(handle, 'any');
     }
     if (reg.onPressChange) {
       this.pressListeners.set(key, { token, fn: reg.onPressChange });
@@ -635,6 +686,7 @@ export class InteractionRegistry {
     try {
       const key = nodeKeyOf(handle);
       this.actions.delete(key);
+      this.contextMenuListeners.delete(key);
       this.pressListeners.delete(key);
       this.pressMoveListeners.delete(key);
       this.pressInScrollFlags.delete(key);
@@ -659,6 +711,8 @@ export class InteractionRegistry {
       const key = nodeKeyOf(handle);
       this.drags.delete(key);
       this.dragEvents.delete(key);
+      this.dragAxes.delete(key);
+      syncDragAxisToHost(handle, 'any');
       hostIo()?.unregisterDragTarget?.(handle);
       this.syncNodeCapabilities(key, handle);
     } catch {
@@ -705,8 +759,11 @@ export class InteractionRegistry {
   clearAll(): void {
     this.clearPressed();
     this.clearHover();
-    for (const handle of this.handlesByKey.values()) {
+    for (const [key, handle] of this.handlesByKey) {
       syncCapabilitiesToHost(handle, 0);
+      if (this.dragAxes.has(key)) {
+        syncDragAxisToHost(handle, 'any');
+      }
       try {
         hostIo()?.unregisterDragTarget?.(handle);
       } catch {
@@ -739,8 +796,10 @@ export class InteractionRegistry {
     }
     this.handlesByKey.clear();
     this.actions.clear();
+    this.contextMenuListeners.clear();
     this.drags.clear();
     this.dragEvents.clear();
+    this.dragAxes.clear();
     this.selectionGestures.clear();
     this.pressListeners.clear();
     this.pressMoveListeners.clear();
@@ -864,6 +923,25 @@ export class InteractionRegistry {
     pointer?: PointerDetail | null,
     target?: NodeHandle | null,
   ): boolean {
+    if (pointer?.secondary === true) {
+      if (target) {
+        const entry = this.contextMenuListeners.get(nodeKeyOf(target));
+        if (entry) {
+          entry.fn(target, pointer);
+          return true;
+        }
+      }
+      const path = normalizePath(pathOrHandle);
+      for (let i = 0; i < path.length; i++) {
+        const h = path[i]!;
+        const entry = this.contextMenuListeners.get(nodeKeyOf(h));
+        if (entry) {
+          entry.fn(h, pointer);
+          return true;
+        }
+      }
+      return false;
+    }
     if (target) {
       const entry = this.actions.get(nodeKeyOf(target));
       if (entry) {

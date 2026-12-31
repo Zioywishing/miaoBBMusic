@@ -34,6 +34,7 @@ import {
   Grid,
   Icon,
   Image,
+  RetryState,
   Row,
   ScrollView,
   SegmentedControl,
@@ -47,6 +48,7 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   FavoritesPgcSeasonItem,
   FavoritesPgcTabOption,
@@ -579,10 +581,22 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
     const p = pgcData();
     return p !== null && p.notice === null && p.loading && p.items.length === 0;
   });
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'append' ? f : null;
+  });
 
   const rowSlices = computed<readonly SeasonRowSlice[]>(() => {
     const p = pgcData();
-    if (p === null || p.notice !== null) return [];
+    if (p === null || p.notice !== null || initialFailure() !== null) return [];
     const cols = columns();
     if (p.loading && p.items.length === 0) {
       const rows: SeasonRowSlice[] = [];
@@ -680,21 +694,20 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
     let cancelledByScroll = false;
 
     const interactive = useInteractive(cardScope, props.interactions, {
-      onClick: (handle, pointer) => {
-        if (pointer?.secondary === true) {
-          const box = measured();
-          props.store.openSeasonMenu(
-            item().index,
-            resolveAnchorBoxTuple(
-              handle ?? cardHandle,
-              pointer,
-              box?.width ?? 300,
-              box?.height ?? cardH(),
-            ),
-          );
-          return;
-        }
+      onClick: () => {
         props.store.openSeason(item().index);
+      },
+      onContextMenu: (handle, pointer) => {
+        const box = measured();
+        props.store.openSeasonMenu(
+          item().index,
+          resolveAnchorBoxTuple(
+            handle ?? cardHandle,
+            pointer,
+            box?.width ?? 300,
+            box?.height ?? cardH(),
+          ),
+        );
       },
       onPressChange: (pressed, detail) => {
         if (pressed) {
@@ -996,6 +1009,24 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
             }),
           ),
       }),
+      Show({
+        when: refreshFailure,
+        children: (refreshScope) =>
+          Column(
+            refreshScope,
+            { width: props.contentWidth, padding: { top: 12 }, shrink: 0 },
+            RetryState(refreshScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.pending,
+              width: props.contentWidth,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
     );
   }
 
@@ -1008,7 +1039,21 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
         shrink: 0,
       },
       Show({
-        when: showNotice,
+        when: initialFailure,
+        children: (retryScope) =>
+          RetryState(retryScope, {
+            failure: initialFailure,
+            onRetry: () => props.store.retry('initial'),
+            busy: props.store.pending,
+            width: props.contentWidth,
+            palette: props.palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: true,
+          }),
+      }),
+      Show({
+        when: () => initialFailure() === null && showNotice(),
         children: (noticeScope) =>
           Card(
             noticeScope,
@@ -1034,9 +1079,35 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
           ),
       }),
       Show({
+        when: appendFailure,
+        children: (appendScope) =>
+          Column(
+            appendScope,
+            { width: props.contentWidth, padding: { top: 16, bottom: 12 }, shrink: 0 },
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.pending,
+              width: props.contentWidth,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
+      Show({
         when: () => {
           const p = pgcData();
-          return p !== null && p.notice === null && p.hasMore && p.loading && p.items.length > 0;
+          return (
+            initialFailure() === null &&
+            appendFailure() === null &&
+            p !== null &&
+            p.notice === null &&
+            p.hasMore &&
+            p.loading &&
+            p.items.length > 0
+          );
         },
         children: (moreScope) =>
           Column(
@@ -1054,6 +1125,8 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
         when: () => {
           const p = pgcData();
           return (
+            initialFailure() === null &&
+            appendFailure() === null &&
             p !== null &&
             p.notice === null &&
             !showSkeleton() &&
@@ -1080,7 +1153,8 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
   return VirtualList(scope, {
     items: rowSlices,
     keyOf: (row) => row.key,
-    itemHeight: () => metrics().cardHeight,
+    fixedItemHeight: () => metrics().cardHeight,
+    primary: true,
     viewportHeight: props.viewportHeight,
     width: props.width,
     gap: rowGap,
@@ -1175,10 +1249,22 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
     const tl = timelineData();
     return tl !== null && !tl.loading && tl.items.length === 0;
   });
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'append' ? f : null;
+  });
 
   const rowSlices = computed<readonly TimelineRowSlice[]>(() => {
     const tl = timelineData();
-    if (tl === null) return [];
+    if (tl === null || initialFailure() !== null) return [];
     const cols = columns();
     if (tl.loading && tl.items.length === 0) {
       const rows: TimelineRowSlice[] = [];
@@ -1551,53 +1637,112 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
             }),
           ),
       }),
+      Show({
+        when: refreshFailure,
+        children: (refreshScope) =>
+          Column(
+            refreshScope,
+            { width: props.contentWidth, padding: { top: 12 }, shrink: 0 },
+            RetryState(refreshScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.pending,
+              width: props.contentWidth,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
     );
   }
 
-  function renderTimelineFooter(): LimChild {
-    return Show({
-      when: () => !showSkeleton() && showEmpty(),
-      children: (emptyScope) =>
-        Column(
-          emptyScope,
-          { width: props.contentWidth, align: 'center', padding: { top: 24, bottom: 16 } },
-          Card(
+  function renderTimelineFooter(footerScope: Scope): LimChild {
+    return Column(
+      footerScope,
+      {
+        width: props.contentWidth,
+        align: 'center',
+        shrink: 0,
+      },
+      Show({
+        when: initialFailure,
+        children: (retryScope) =>
+          RetryState(retryScope, {
+            failure: initialFailure,
+            onRetry: () => props.store.retry('initial'),
+            busy: props.store.pending,
+            width: props.contentWidth,
+            palette: props.palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: true,
+          }),
+      }),
+      Show({
+        when: () => initialFailure() === null && !showSkeleton() && showEmpty(),
+        children: (emptyScope) =>
+          Column(
             emptyScope,
-            {
-              palette: props.palette,
-              width: () => Math.min(props.contentWidth(), NOTICE_CARD_MAX_WIDTH),
-              height: fixed(TIMELINE_EMPTY_CARD_HEIGHT),
-              radius: fixed(16),
-              background: () => props.palette().surface,
-              style: fixed({
-                alignItems: t.AlignItems.Center,
-                justifyContent: t.JustifyContent.Center,
-              }),
-            },
-            Column(
+            { width: props.contentWidth, align: 'center', padding: { top: 24, bottom: 16 } },
+            Card(
               emptyScope,
-              { align: 'center', justify: 'center', gap: 12 },
-              Icon(emptyScope, {
-                name: fixed('calendar'),
-                size: fixed(30),
-                color: () => color4f(props.palette().muted),
-              }),
-              Text(emptyScope, {
-                text: () => timelineData()?.emptyText || '当天暂无排期更新',
-                fontSize: fixed(TYPOGRAPHY.caption),
-                color: () => color4f(props.palette().muted),
-                align: fixed('center'),
-              }),
+              {
+                palette: props.palette,
+                width: () => Math.min(props.contentWidth(), NOTICE_CARD_MAX_WIDTH),
+                height: fixed(TIMELINE_EMPTY_CARD_HEIGHT),
+                radius: fixed(16),
+                background: () => props.palette().surface,
+                style: fixed({
+                  alignItems: t.AlignItems.Center,
+                  justifyContent: t.JustifyContent.Center,
+                }),
+              },
+              Column(
+                emptyScope,
+                { align: 'center', justify: 'center', gap: 12 },
+                Icon(emptyScope, {
+                  name: fixed('calendar'),
+                  size: fixed(30),
+                  color: () => color4f(props.palette().muted),
+                }),
+                Text(emptyScope, {
+                  text: () => timelineData()?.emptyText || '当天暂无排期更新',
+                  fontSize: fixed(TYPOGRAPHY.caption),
+                  color: () => color4f(props.palette().muted),
+                  align: fixed('center'),
+                }),
+              ),
             ),
           ),
-        ),
-    });
+      }),
+      Show({
+        when: appendFailure,
+        children: (appendScope) =>
+          Column(
+            appendScope,
+            { width: props.contentWidth, padding: { top: 16, bottom: 12 }, shrink: 0 },
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.pending,
+              width: props.contentWidth,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
+    );
   }
 
   return VirtualList(scope, {
     items: rowSlices,
     keyOf: (row) => row.key,
-    itemHeight: () => metrics().cardHeight,
+    fixedItemHeight: () => metrics().cardHeight,
+    primary: true,
     viewportHeight: props.viewportHeight,
     width: props.width,
     gap: rowGap,

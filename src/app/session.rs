@@ -186,6 +186,7 @@ impl App {
             // Discard previously rendered content as well as its cache key. A
             // delayed login, menu, or text input must not outlive the owner.
             self.pointer_cancel(engine);
+            self.detach_ts_text_input();
             self.release_ime();
             self.focus = None;
             self.hover = None;

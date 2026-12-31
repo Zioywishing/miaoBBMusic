@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   HistoryBusinessId,
   HistoryProjection,
@@ -12,6 +18,8 @@ export type {
   HistoryProjection,
   LibraryGateProjection,
   LibraryVideoItemProjection,
+  LoadFailure,
+  LoadFailurePhase,
 };
 
 export type HistoryTabId = 'local' | 'cloud';
@@ -142,7 +150,9 @@ export interface HistoryStore {
   readonly initialScrollY: Accessor<number>;
   readonly mode: Accessor<HistoryListMode>;
   readonly maxContentWidth: Accessor<number>;
-  sync(input: HistoryProjection | null | undefined): void;
+  readonly loadFailure: Accessor<LoadFailure | null>;
+  sync(input: HistoryProjection | null | undefined, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   switchTab(tab: HistoryTabId): void;
   selectBusiness(business: HistoryBusinessId): void;
   setQuery(query: string): void;
@@ -427,6 +437,7 @@ function sameVideoItems(
 export function createHistoryStore(
   initial?: HistoryProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): HistoryStore {
   const cloudSig = signal<boolean>(DEFAULT_HISTORY_PROJECTION.cloud);
   const gateSig = signal<LibraryGateProjection | null>(DEFAULT_HISTORY_PROJECTION.gate);
@@ -458,6 +469,7 @@ export function createHistoryStore(
   const itemsSig = signal<readonly LibraryVideoItemProjection[]>(DEFAULT_HISTORY_PROJECTION.items);
   const coarseSig = signal<boolean>(DEFAULT_HISTORY_PROJECTION.coarse);
   const initialScrollYSig = signal<number>(DEFAULT_HISTORY_PROJECTION.initialScrollY);
+  const loadFailureSig = signal<LoadFailure | null>(normalizeLoadFailure(initialLoadFailure));
 
   let loadMoreInFlight = false;
 
@@ -501,8 +513,12 @@ export function createHistoryStore(
   const maxContentWidth = computed<number>(() =>
     cloudSig() ? HISTORY_CLOUD_MAX_WIDTH : HISTORY_LOCAL_MAX_WIDTH,
   );
+  const loadFailure = computed<LoadFailure | null>(() => loadFailureSig());
 
-  function sync(input: HistoryProjection | null | undefined): void {
+  function sync(
+    input: HistoryProjection | null | undefined,
+    rawLoadFailure?: LoadFailure | null,
+  ): void {
     const src = input ?? DEFAULT_HISTORY_PROJECTION;
     const nextCloud = Boolean(src.cloud);
     const nextGate: LibraryGateProjection | null =
@@ -542,6 +558,7 @@ export function createHistoryStore(
     const nextItems = src.items.length === 0 ? EMPTY_ITEMS : src.items.slice();
     const nextCoarse = Boolean(src.coarse);
     const nextInitialScrollY = sanitizeScrollY(src.initialScrollY);
+    const nextLoadFailure = normalizeLoadFailure(rawLoadFailure);
 
     loadMoreInFlight = false;
 
@@ -580,7 +597,14 @@ export function createHistoryStore(
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
         initialScrollYSig(nextInitialScrollY);
       }
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase ? { phase } : {}) });
   }
 
   function findItem(index: number): LibraryVideoItemProjection | undefined {
@@ -699,6 +723,7 @@ export function createHistoryStore(
       !untrack(hasMoreSig) ||
       untrack(loadingSig) ||
       untrack(pendingSig) ||
+      untrack(loadFailureSig)?.phase === 'append' ||
       untrack(itemsSig).length === 0
     ) {
       return;
@@ -712,7 +737,7 @@ export function createHistoryStore(
   }
 
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
   }
 
   return {
@@ -746,7 +771,9 @@ export function createHistoryStore(
     initialScrollY,
     mode,
     maxContentWidth,
+    loadFailure,
     sync,
+    retry,
     switchTab,
     selectBusiness,
     setQuery,

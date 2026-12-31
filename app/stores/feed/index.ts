@@ -11,6 +11,12 @@
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import { computeVideoCardHeight } from '../../components/VideoCard';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   FeedCardProjection,
   FeedTabProjection,
@@ -35,6 +41,8 @@ export type {
   FeedCardProjection,
   FeedTabProjection,
   HomeProjection,
+  LoadFailure,
+  LoadFailurePhase,
   M3LoadIssue,
   M3PageFrame,
   RankingProjection,
@@ -677,7 +685,7 @@ function sanitizeAnchorTuple(anchor: AnchorBoxTuple): AnchorBoxTuple {
 // Store Contracts
 // ---------------------------------------------------------------------------
 
-export type FeedContentMode = 'skeleton' | 'empty' | 'grid';
+export type FeedContentMode = 'skeleton' | 'empty' | 'grid' | 'error';
 
 export interface BaseFeedStore {
   readonly cards: Accessor<readonly FeedCardProjection[]>;
@@ -686,6 +694,7 @@ export interface BaseFeedStore {
   readonly hasMore: Accessor<boolean>;
   readonly emptyMessage: Accessor<string>;
   readonly issues: Accessor<readonly M3LoadIssue[]>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly coarse: Accessor<boolean>;
   readonly initialScrollY: Accessor<number>;
   readonly scrollResetToken: Accessor<number>;
@@ -699,6 +708,7 @@ export interface BaseFeedStore {
   openTileMenu(index: number, anchor: AnchorBoxTuple): void;
   loadMore(): void;
   refresh(): void;
+  retry(phase?: LoadFailurePhase): void;
 }
 
 export interface HomeStore extends BaseFeedStore {
@@ -706,7 +716,7 @@ export interface HomeStore extends BaseFeedStore {
   readonly showCategories: Accessor<boolean>;
   readonly activeCategory: Accessor<string>;
   readonly categories: Accessor<readonly FeedTabProjection[]>;
-  sync(input: HomeProjection | null | undefined): void;
+  sync(input: HomeProjection | null | undefined, loadFailure?: LoadFailure | null): void;
   selectCategory(category: string): void;
 }
 
@@ -722,7 +732,7 @@ export interface RankingStore extends BaseFeedStore {
   readonly weeklySummaryMeta: Accessor<string>;
   readonly weeklyIssues: Accessor<readonly WeeklyIssueOption[]>;
   readonly summaryText: Accessor<string>;
-  sync(input: RankingProjection | null | undefined): void;
+  sync(input: RankingProjection | null | undefined, loadFailure?: LoadFailure | null): void;
   selectBoard(board: string): void;
   playChart(): void;
   openWeeklyMenu(anchor?: AnchorBoxTuple): void;
@@ -738,6 +748,7 @@ export type FeedStore = HomeStore | RankingStore;
 export function createHomeStore(
   initial?: HomeProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): HomeStore {
   const showCategoriesSig = signal(false);
   const activeCategorySig = signal('rcmd');
@@ -748,6 +759,7 @@ export function createHomeStore(
   const hasMoreSig = signal(false);
   const emptyMessageSig = signal(HOME_DEFAULT_EMPTY_MESSAGE);
   const issuesSig = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const loadFailureSig = signal<LoadFailure | null>(null);
   const coarseSig = signal(false);
   const initialScrollYSig = signal(0);
   const scrollResetTokenSig = signal(0);
@@ -762,21 +774,28 @@ export function createHomeStore(
   const hasMore: Accessor<boolean> = () => hasMoreSig();
   const emptyMessage: Accessor<string> = () => emptyMessageSig();
   const issues: Accessor<readonly M3LoadIssue[]> = () => issuesSig();
+  const loadFailure: Accessor<LoadFailure | null> = () => loadFailureSig();
   const coarse: Accessor<boolean> = () => coarseSig();
   const initialScrollY: Accessor<number> = () => initialScrollYSig();
   const scrollResetToken: Accessor<number> = () => scrollResetTokenSig();
 
   const mode = computed<FeedContentMode>(() => {
+    if (loadFailureSig()?.phase === 'initial') return 'error';
     if (cardsSig().length > 0) return 'grid';
     return loadingSig() ? 'skeleton' : 'empty';
   });
 
   const showEndFooter = computed<boolean>(
-    () => cardsSig().length > 0 && !hasMoreSig() && !loadingSig(),
+    () =>
+      cardsSig().length > 0 &&
+      !hasMoreSig() &&
+      !loadingSig() &&
+      loadFailureSig()?.phase !== 'append',
   );
 
   const footerText = computed<string>(() => {
     if (cardsSig().length === 0) return '';
+    if (loadFailureSig()?.phase === 'append') return '';
     if (loadingSig() && hasMoreSig()) return FEED_LOADING_MORE_TEXT;
     if (!hasMoreSig()) return FEED_END_FOOTER_TEXT;
     return '';
@@ -785,7 +804,7 @@ export function createHomeStore(
   const hasEditorialNotes = computed<boolean>(() => false);
   const contentTransitionKey = computed<string>(() => activeCategorySig());
 
-  function sync(input: HomeProjection | null | undefined): void {
+  function sync(input: HomeProjection | null | undefined, nextFailure?: LoadFailure | null): void {
     const next = input ?? DEFAULT_HOME_PROJECTION;
     const nextShowCategories = Boolean(next.showCategories);
     const nextActiveCategory =
@@ -802,6 +821,7 @@ export function createHomeStore(
         ? next.emptyMessage
         : HOME_DEFAULT_EMPTY_MESSAGE;
     const nextIssues = next.issues;
+    const normalizedFailure = normalizeLoadFailure(nextFailure);
     const nextCoarse = Boolean(next.coarse);
     const nextInitialScrollY = sanitizeNonNegativeNumber(next.initialScrollY);
     const nextScrollResetToken = sanitizeIntegerToken(next.scrollResetToken);
@@ -827,6 +847,9 @@ export function createHomeStore(
       if (untrack(emptyMessageSig) !== nextEmptyMessage) emptyMessageSig(nextEmptyMessage);
       if (!sameIssues(untrack(issuesSig), nextIssues)) {
         issuesSig(nextIssues.length === 0 ? EMPTY_ISSUES : nextIssues.slice());
+      }
+      if (!sameLoadFailure(untrack(loadFailureSig), normalizedFailure)) {
+        loadFailureSig(normalizedFailure);
       }
       if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
@@ -883,6 +906,7 @@ export function createHomeStore(
       loadMoreInFlight ||
       !untrack(hasMoreSig) ||
       untrack(loadingSig) ||
+      untrack(loadFailureSig)?.phase === 'append' ||
       untrack(cardsSig).length === 0
     ) {
       return;
@@ -898,8 +922,17 @@ export function createHomeStore(
     emitIntent(intent);
   }
 
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase !== undefined ? { phase } : {}) });
+  }
+
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (!sameLoadFailure(untrack(loadFailureSig), normalized)) {
+      loadFailureSig(normalized);
+    }
   }
 
   return {
@@ -913,6 +946,7 @@ export function createHomeStore(
     hasMore,
     emptyMessage,
     issues,
+    loadFailure,
     coarse,
     initialScrollY,
     scrollResetToken,
@@ -928,6 +962,7 @@ export function createHomeStore(
     openTileMenu,
     loadMore,
     refresh,
+    retry,
   };
 }
 
@@ -938,6 +973,7 @@ export function createHomeStore(
 export function createRankingStore(
   initial?: RankingProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): RankingStore {
   const activeBoardSig = signal('popular');
   const boardsSig = signal<readonly FeedTabProjection[]>(EMPTY_TABS);
@@ -955,6 +991,7 @@ export function createRankingStore(
   const hasMoreSig = signal(false);
   const emptyMessageSig = signal(RANKING_DEFAULT_EMPTY_MESSAGE);
   const issuesSig = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const loadFailureSig = signal<LoadFailure | null>(null);
   const coarseSig = signal(false);
   const initialScrollYSig = signal(0);
   const scrollResetTokenSig = signal(0);
@@ -976,21 +1013,28 @@ export function createRankingStore(
   const hasMore: Accessor<boolean> = () => hasMoreSig();
   const emptyMessage: Accessor<string> = () => emptyMessageSig();
   const issues: Accessor<readonly M3LoadIssue[]> = () => issuesSig();
+  const loadFailure: Accessor<LoadFailure | null> = () => loadFailureSig();
   const coarse: Accessor<boolean> = () => coarseSig();
   const initialScrollY: Accessor<number> = () => initialScrollYSig();
   const scrollResetToken: Accessor<number> = () => scrollResetTokenSig();
 
   const mode = computed<FeedContentMode>(() => {
+    if (loadFailureSig()?.phase === 'initial') return 'error';
     if (cardsSig().length > 0) return 'grid';
     return loadingSig() ? 'skeleton' : 'empty';
   });
 
   const showEndFooter = computed<boolean>(
-    () => cardsSig().length > 0 && !hasMoreSig() && !loadingSig(),
+    () =>
+      cardsSig().length > 0 &&
+      !hasMoreSig() &&
+      !loadingSig() &&
+      loadFailureSig()?.phase !== 'append',
   );
 
   const footerText = computed<string>(() => {
     if (cardsSig().length === 0) return '';
+    if (loadFailureSig()?.phase === 'append') return '';
     if (loadingSig() && hasMoreSig()) return FEED_LOADING_MORE_TEXT;
     if (!hasMoreSig()) return FEED_END_FOOTER_TEXT;
     return '';
@@ -1002,7 +1046,10 @@ export function createRankingStore(
 
   const contentTransitionKey = computed<string>(() => activeBoardSig());
 
-  function sync(input: RankingProjection | null | undefined): void {
+  function sync(
+    input: RankingProjection | null | undefined,
+    nextFailure?: LoadFailure | null,
+  ): void {
     const next = input ?? DEFAULT_RANKING_PROJECTION;
     const nextActiveBoard =
       typeof next.activeBoard === 'string' && next.activeBoard.trim().length > 0
@@ -1031,6 +1078,7 @@ export function createRankingStore(
         ? next.emptyMessage
         : RANKING_DEFAULT_EMPTY_MESSAGE;
     const nextIssues = next.issues;
+    const normalizedFailure = normalizeLoadFailure(nextFailure);
     const nextCoarse = Boolean(next.coarse);
     const nextInitialScrollY = sanitizeNonNegativeNumber(next.initialScrollY);
     const nextScrollResetToken = sanitizeIntegerToken(next.scrollResetToken);
@@ -1067,6 +1115,9 @@ export function createRankingStore(
       if (untrack(emptyMessageSig) !== nextEmptyMessage) emptyMessageSig(nextEmptyMessage);
       if (!sameIssues(untrack(issuesSig), nextIssues)) {
         issuesSig(nextIssues.length === 0 ? EMPTY_ISSUES : nextIssues.slice());
+      }
+      if (!sameLoadFailure(untrack(loadFailureSig), normalizedFailure)) {
+        loadFailureSig(normalizedFailure);
       }
       if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
@@ -1156,6 +1207,7 @@ export function createRankingStore(
       loadMoreInFlight ||
       !untrack(hasMoreSig) ||
       untrack(loadingSig) ||
+      untrack(loadFailureSig)?.phase === 'append' ||
       untrack(cardsSig).length === 0
     ) {
       return;
@@ -1171,8 +1223,17 @@ export function createRankingStore(
     emitIntent(intent);
   }
 
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase !== undefined ? { phase } : {}) });
+  }
+
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (!sameLoadFailure(untrack(loadFailureSig), normalized)) {
+      loadFailureSig(normalized);
+    }
   }
 
   return {
@@ -1193,6 +1254,7 @@ export function createRankingStore(
     hasMore,
     emptyMessage,
     issues,
+    loadFailure,
     coarse,
     initialScrollY,
     scrollResetToken,
@@ -1211,6 +1273,7 @@ export function createRankingStore(
     openTileMenu,
     loadMore,
     refresh,
+    retry,
   };
 }
 

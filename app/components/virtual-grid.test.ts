@@ -8,21 +8,39 @@ import type {
 } from '@lim/ui-core';
 import {
   LimNode,
+  createScope,
+  createSlot,
   fixed,
   flushAll,
   flushDeferredDisposals,
   mountLimApp,
   signal,
 } from '@lim/signals-runtime';
+import { SlotKind } from '@lim/ui-core';
 import type { LimTextGlobal, ParagraphSpec, PointerDetail } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
+import { observedLayoutCount, syncObservedLayouts } from '../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../native/mediaImage';
 import type { ElasticCreateParams, LimMotionGlobal } from '../native/motion';
-import type { LimScrollGlobal } from '../native/scroll';
+import {
+  clearPrimaryScrolls,
+  clearScrollStateListeners,
+  createScrollController,
+  dispatchScrollStateEvents,
+  getPrimaryScrollId,
+  setPrimaryScrollReporter,
+} from '../native/scroll';
+import type {
+  LimScrollGlobal,
+  ScrollControllerHandle,
+  ScrollStateEvent,
+  ScrollStateSnapshot,
+} from '../native/scroll';
 import { SCALE } from '../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, RADIUS, color4f } from '../theme/tokens';
 import type { ThemePalette } from '../theme/tokens';
+import { ScrollView } from './ScrollView';
 import {
   VideoCard,
   computeVideoCardHeight,
@@ -33,7 +51,7 @@ import {
 import type { VideoCardAnchorRect } from './VideoCard';
 import { VirtualGrid, computeGridWindow } from './VirtualGrid';
 import type { VirtualGridController } from './VirtualGrid';
-import { VirtualList, computeLinearWindow } from './VirtualList';
+import { VirtualList, computeLinearWindow, computeVirtualSyncThreshold } from './VirtualList';
 import type { VirtualListController } from './VirtualList';
 
 interface TestGlobals {
@@ -225,7 +243,212 @@ function installMockScrollCapture() {
   return { calls, liveIds };
 }
 
+interface NativeScrollMockRecord {
+  offset: readonly [number, number];
+  targetOffset: readonly [number, number];
+  viewport: readonly [number, number];
+  content: readonly [number, number];
+  maxOffset: readonly [number, number];
+  active: boolean;
+  dragging: boolean;
+  animating: boolean;
+  hasBounds: boolean;
+}
+
+function installNativeScrollEventMock() {
+  const records = new Map<number, NativeScrollMockRecord>();
+  const subscribedThresholds = new Map<number, number>();
+  const subscribeCalls: Array<{ readonly id: number; readonly threshold: number }> = [];
+  const thresholdCalls: Array<{ readonly id: number; readonly threshold: number }> = [];
+  const unsubscribeCalls: number[] = [];
+  const animateCalls: Array<{
+    readonly id: number;
+    readonly target: readonly [number, number];
+    readonly stiffness: number;
+    readonly damping: number;
+  }> = [];
+  const scrollToCalls: Array<{ readonly id: number; readonly offset: readonly [number, number] }> =
+    [];
+  let nextId = 1;
+
+  g.__lim_scroll = {
+    create(_slot, cfg) {
+      const id = nextId++;
+      const initial: readonly [number, number] = cfg?.initialOffset
+        ? [cfg.initialOffset[0], cfg.initialOffset[1]]
+        : [0, 0];
+      records.set(id, {
+        offset: initial,
+        targetOffset: initial,
+        viewport: [0, 0],
+        content: [0, 0],
+        maxOffset: [0, 0],
+        active: false,
+        dragging: false,
+        animating: false,
+        hasBounds: false,
+      });
+      return id;
+    },
+    setBounds(id, viewport, content) {
+      const rec = records.get(id);
+      if (!rec) return;
+      rec.hasBounds = true;
+      rec.viewport = [viewport[0], viewport[1]];
+      rec.content = [content[0], content[1]];
+      rec.maxOffset = [
+        Math.max(0, content[0] - viewport[0]),
+        Math.max(0, content[1] - viewport[1]),
+      ];
+      rec.offset = [
+        Math.max(0, Math.min(rec.maxOffset[0], rec.offset[0])),
+        Math.max(0, Math.min(rec.maxOffset[1], rec.offset[1])),
+      ];
+      rec.targetOffset = rec.offset;
+    },
+    scrollTo(id, offset) {
+      scrollToCalls.push({ id, offset: [offset[0], offset[1]] });
+      const rec = records.get(id);
+      if (!rec) return;
+      const clampedX = rec.hasBounds
+        ? Math.max(0, Math.min(rec.maxOffset[0], offset[0]))
+        : Math.max(0, offset[0]);
+      const clampedY = rec.hasBounds
+        ? Math.max(0, Math.min(rec.maxOffset[1], offset[1]))
+        : Math.max(0, offset[1]);
+      rec.offset = [clampedX, clampedY];
+      rec.targetOffset = [clampedX, clampedY];
+      rec.active = false;
+      rec.animating = false;
+    },
+    animateTo(id, target, stiffness, damping) {
+      // Faithfully models Rust ScrollStore: starts spring toward target WITHOUT jumping offset!
+      animateCalls.push({ id, target: [target[0], target[1]], stiffness, damping });
+      const rec = records.get(id);
+      if (!rec) return;
+      rec.targetOffset = [target[0], target[1]];
+      rec.active = true;
+      rec.animating = true;
+    },
+    cancel(id) {
+      const rec = records.get(id);
+      if (!rec) return;
+      rec.targetOffset = rec.offset;
+      rec.active = false;
+      rec.dragging = false;
+      rec.animating = false;
+    },
+    offset(id) {
+      return records.get(id)?.offset ?? [0, 0];
+    },
+    subscribe(id, threshold) {
+      const t = threshold ?? 0;
+      subscribedThresholds.set(id, t);
+      subscribeCalls.push({ id, threshold: t });
+    },
+    unsubscribe(id) {
+      subscribedThresholds.delete(id);
+      unsubscribeCalls.push(id);
+    },
+    setEventThreshold(id, threshold) {
+      subscribedThresholds.set(id, threshold);
+      thresholdCalls.push({ id, threshold });
+    },
+    state(id): ScrollStateSnapshot {
+      const rec = records.get(id);
+      if (!rec) {
+        return {
+          offset: [0, 0],
+          targetOffset: [0, 0],
+          viewport: [0, 0],
+          content: [0, 0],
+          maxOffset: [0, 0],
+          active: false,
+          dragging: false,
+          animating: false,
+        };
+      }
+      return {
+        offset: rec.offset,
+        targetOffset: rec.targetOffset,
+        viewport: rec.viewport,
+        content: rec.content,
+        maxOffset: rec.maxOffset,
+        active: rec.active,
+        dragging: rec.dragging,
+        animating: rec.animating,
+      };
+    },
+    drainEvents() {
+      return [];
+    },
+    destroy(id) {
+      records.delete(id);
+      subscribedThresholds.delete(id);
+    },
+  };
+
+  const emitEvent = (
+    id: number,
+    overrides: Partial<Omit<ScrollStateEvent, 'id'>> & {
+      readonly offset: readonly [number, number];
+      readonly reason: ScrollStateEvent['reason'];
+    },
+  ): void => {
+    const rec = records.get(id);
+    const viewport = overrides.viewport ?? rec?.viewport ?? [0, 0];
+    const content = overrides.content ?? rec?.content ?? [0, 0];
+    const maxOffset =
+      overrides.maxOffset ??
+      (content[1] > 0 || content[0] > 0
+        ? [Math.max(0, content[0] - viewport[0]), Math.max(0, content[1] - viewport[1])]
+        : (rec?.maxOffset ?? [0, 0]));
+    const targetOffset = overrides.targetOffset ?? rec?.targetOffset ?? overrides.offset;
+    const active = overrides.active ?? false;
+    const settled = overrides.settled ?? !active;
+
+    if (rec) {
+      rec.offset = [overrides.offset[0], overrides.offset[1]];
+      rec.targetOffset = [targetOffset[0], targetOffset[1]];
+      rec.viewport = [viewport[0], viewport[1]];
+      rec.content = [content[0], content[1]];
+      rec.maxOffset = [maxOffset[0], maxOffset[1]];
+      rec.active = active;
+      rec.dragging = overrides.reason === 'drag' ? active : false;
+      rec.animating = overrides.reason === 'animation' ? active : false;
+    }
+
+    dispatchScrollStateEvents([
+      {
+        id,
+        offset: [overrides.offset[0], overrides.offset[1]],
+        targetOffset: [targetOffset[0], targetOffset[1]],
+        viewport: [viewport[0], viewport[1]],
+        content: [content[0], content[1]],
+        maxOffset: [maxOffset[0], maxOffset[1]],
+        reason: overrides.reason,
+        active,
+        settled,
+      },
+    ]);
+  };
+
+  return {
+    records,
+    subscribedThresholds,
+    subscribeCalls,
+    thresholdCalls,
+    unsubscribeCalls,
+    animateCalls,
+    scrollToCalls,
+    emitEvent,
+  };
+}
+
 afterEach(() => {
+  clearScrollStateListeners();
+  clearPrimaryScrolls();
+  setPrimaryScrollReporter(null);
   g.__lim_scroll = undefined;
   g.__lim_motion = undefined;
   g.__lim_media_image = undefined;
@@ -362,10 +585,12 @@ describe('VirtualList', () => {
     expect(ctrl.nativeController()?.id).toBe(1);
 
     // Must mount ONLY viewport slice + overscan, never all 2,000 items.
+    // listOriginY = paddingTop (12) + mockLimCore default header layout height (100) = 112.
+    // effectiveVpH = 600 - 112 = 488 -> ceil(488/90) = 6 visible + 2 overscan = 8.
     const initialWin = ctrl.window();
     expect(initialWin.startIndex).toBe(0);
-    expect(initialWin.endIndex).toBe(9); // ceil(600/90)=7 visible + 2 overscan = 9
-    expect(mountedKeys.size).toBe(9);
+    expect(initialWin.endIndex).toBe(8);
+    expect(mountedKeys.size).toBe(8);
     expect(mountedKeys.size).toBeLessThan(30);
 
     // Verify ScrollView content retained flexShrink: 0 alongside padding.
@@ -380,19 +605,20 @@ describe('VirtualList', () => {
     ctrl.syncScrollOffset(9000);
     flushAll();
     expect(offsetChanges).toEqual([9000]);
-    expect(disposedKeys).toHaveLength(9);
+    expect(disposedKeys).toHaveLength(8);
     expect(disposedKeys).toContain('row-0');
-    expect(disposedKeys).toContain('row-8');
+    expect(disposedKeys).toContain('row-7');
     expect(mountedKeys.has('row-0')).toBe(false);
     expect(mountedKeys.has('row-100')).toBe(true);
     expect(mountedKeys.size).toBe(ctrl.window().endIndex - ctrl.window().startIndex);
     expect(endReachedCalls).toBe(0);
 
-    // scrollToIndex updates both native controller and visible slice.
+    // scrollToIndex includes listOriginY (paddingTop 12 + header 100 = 112).
+    const expectedIdx500Y = 112 + 500 * 90;
     ctrl.scrollToIndex(500, true);
     flushAll();
-    expect(scrollCapture.calls).toContain(`animateTo:1:0,${500 * 90}`);
-    expect(ctrl.offsetY()).toBe(500 * 90);
+    expect(scrollCapture.calls).toContain(`animateTo:1:0,${expectedIdx500Y}`);
+    expect(ctrl.offsetY()).toBe(expectedIdx500Y);
     expect(mountedKeys.has('row-500')).toBe(true);
 
     // Scroll near bottom -> triggers deduplicated onEndReached once.
@@ -621,10 +847,10 @@ describe('VirtualGrid', () => {
     expect(ctrl.window().totalRows).toBe(200);
     expect(mounted.size).toBe(20);
 
-    // Jump to item 500 -> row 100 in 5-col grid -> old items disposed!
+    // Jump to item 500 -> row 100 in 5-col grid + listOriginY (paddingTop 16 + header 100 = 116).
     ctrl.scrollToIndex(500);
     flushAll();
-    expect(ctrl.offsetY()).toBe(100 * 240);
+    expect(ctrl.offsetY()).toBe(116 + 100 * 240);
     expect(mounted.has('vid-0')).toBe(false);
     expect(mounted.has('vid-500')).toBe(true);
     expect(disposed).toContain('vid-0');
@@ -965,6 +1191,818 @@ describe('VideoCard formatters and component', () => {
     flushDeferredDisposals();
     expect(mediaCapture.liveIds.size).toBe(0);
     expect(motionCapture.liveElastics.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('P0-03 ScrollStateEvent contract, VirtualList/VirtualGrid correctness & primary scroll stack', () => {
+  test('native animateTo across >40 rows never jumps window ahead (zero white screen) for VirtualList and VirtualGrid', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    // 1. VirtualList crossing 45 rows (4050dp)
+    const listItems = signal(Array.from({ length: 200 }, (_, i) => ({ id: `row-${i}`, idx: i })));
+    const listVpH = signal(540);
+    const listMounted = new Set<string>();
+    let listCtrl: VirtualListController | null = null;
+
+    const listApp = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items: listItems,
+          keyOf: (it) => it.id,
+          fixedItemHeight: 80,
+          gap: 10,
+          overscan: 2,
+          viewportHeight: listVpH,
+          onController: (c) => {
+            listCtrl = c;
+          },
+          renderItem: (itemScope, item) => {
+            const key = item().id;
+            listMounted.add(key);
+            itemScope.onCleanup(() => listMounted.delete(key));
+            return LimNode({
+              style: fixed({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(80) },
+                flexShrink: 0,
+              }),
+            });
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const lCtrl = listCtrl!;
+    const listScrollId = lCtrl.nativeController()!.id!;
+    expect(nativeScroll.subscribedThresholds.get(listScrollId)).toBe(
+      computeVirtualSyncThreshold(90, 2),
+    );
+    expect(lCtrl.offsetY()).toBe(0);
+    expect(listMounted.has('row-0')).toBe(true);
+
+    // Start animated jump across 45 rows (target = 45 * 90 = 4050dp)
+    const listTargetY = 45 * 90;
+    lCtrl.scrollToIndex(45, true);
+    flushAll();
+
+    expect(nativeScroll.animateCalls).toHaveLength(1);
+    expect(nativeScroll.animateCalls[0]!.target).toEqual([0, listTargetY]);
+    // Critical: BEFORE native animation advances, offsetY & visible window MUST stay at 0 (no blank frame!)
+    expect(lCtrl.offsetY()).toBe(0);
+    expect(lCtrl.window().startIndex).toBe(0);
+    expect(listMounted.has('row-0')).toBe(true);
+    expect(listMounted.has('row-45')).toBe(false);
+
+    // Pump native intermediate animation frames across all 45 rows -> visible viewport always 100% mounted
+    const listContentH = lCtrl.window().totalHeight;
+    const listSteps = [360, 720, 1260, 1800, 2340, 2880, 3420, 3870];
+    for (const y of listSteps) {
+      nativeScroll.emitEvent(listScrollId, {
+        offset: [0, y],
+        targetOffset: [0, listTargetY],
+        viewport: [1024, 540],
+        content: [1024, listContentH],
+        reason: 'animation',
+        active: true,
+        settled: false,
+      });
+      flushAll();
+
+      expect(lCtrl.offsetY()).toBe(y);
+      const win = lCtrl.window();
+      const firstVisible = y < 80 ? 0 : Math.floor((y - 80) / 90) + 1;
+      const lastVisible = Math.min(199, Math.ceil((y + 540) / 90) - 1);
+      expect(win.startIndex).toBeLessThanOrEqual(firstVisible);
+      expect(win.endIndex).toBeGreaterThan(lastVisible);
+      for (let idx = firstVisible; idx <= lastVisible; idx++) {
+        expect(listMounted.has(`row-${idx}`)).toBe(true);
+      }
+    }
+
+    // Settled terminal event aligns precisely at row 45
+    nativeScroll.emitEvent(listScrollId, {
+      offset: [0, listTargetY],
+      targetOffset: [0, listTargetY],
+      viewport: [1024, 540],
+      content: [1024, listContentH],
+      reason: 'animation',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(lCtrl.offsetY()).toBe(listTargetY);
+    expect(listMounted.has('row-45')).toBe(true);
+    expect(listMounted.has('row-50')).toBe(true);
+    expect(listMounted.has('row-0')).toBe(false);
+
+    listApp.unmount();
+    flushDeferredDisposals();
+    expect(nativeScroll.subscribedThresholds.size).toBe(0);
+    expect(nativeScroll.records.size).toBe(0);
+
+    // 2. VirtualGrid crossing 45 rows (4 columns -> item 180, target = 45 * 220 = 9900dp)
+    const gridItems = signal(Array.from({ length: 400 }, (_, i) => ({ id: `cell-${i}`, idx: i })));
+    const gridCols = signal(4);
+    const gridRowH = signal(200);
+    const gridVpH = signal(660);
+    const gridMounted = new Set<string>();
+    let gridCtrl: VirtualGridController | null = null;
+
+    const gridApp = mountLimApp(
+      (s) =>
+        VirtualGrid(s, {
+          items: gridItems,
+          keyOf: (it) => it.id,
+          columns: gridCols,
+          rowHeight: gridRowH,
+          rowGap: 20,
+          columnGap: 16,
+          overscanRows: 1,
+          viewportHeight: gridVpH,
+          onController: (c) => {
+            gridCtrl = c;
+          },
+          renderItem: (itemScope, item) => {
+            const key = item().id;
+            gridMounted.add(key);
+            itemScope.onCleanup(() => gridMounted.delete(key));
+            return LimNode({
+              style: () => ({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(gridRowH()) },
+              }),
+            });
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const gCtrl = gridCtrl!;
+    const gridScrollId = gCtrl.nativeController()!.id!;
+    expect(nativeScroll.subscribedThresholds.get(gridScrollId)).toBe(
+      computeVirtualSyncThreshold(220, 1),
+    );
+
+    // Changing rowHeight dynamically updates native sync threshold via setEventThreshold
+    gridRowH(260);
+    flushAll();
+    expect(nativeScroll.subscribedThresholds.get(gridScrollId)).toBe(
+      computeVirtualSyncThreshold(280, 1),
+    );
+    gridRowH(200);
+    flushAll();
+    expect(nativeScroll.subscribedThresholds.get(gridScrollId)).toBe(
+      computeVirtualSyncThreshold(220, 1),
+    );
+
+    const gridTargetY = 45 * 220;
+    gCtrl.scrollToIndex(45 * 4, true);
+    flushAll();
+
+    // Before native animation pushes offsets, VirtualGrid MUST stay at row 0
+    expect(gCtrl.offsetY()).toBe(0);
+    expect(gCtrl.window().startRow).toBe(0);
+    expect(gridMounted.has('cell-0')).toBe(true);
+    expect(gridMounted.has('cell-180')).toBe(false);
+
+    const gridContentH = gCtrl.window().totalHeight;
+    const gridSteps = [880, 1980, 3300, 4840, 6380, 7920, 9240];
+    for (const y of gridSteps) {
+      nativeScroll.emitEvent(gridScrollId, {
+        offset: [0, y],
+        targetOffset: [0, gridTargetY],
+        viewport: [1024, 660],
+        content: [1024, gridContentH],
+        reason: 'animation',
+        active: true,
+        settled: false,
+      });
+      flushAll();
+
+      expect(gCtrl.offsetY()).toBe(y);
+      const win = gCtrl.window();
+      const firstRow = y < 200 ? 0 : Math.floor((y - 200) / 220) + 1;
+      const lastRow = Math.min(99, Math.ceil((y + 660) / 220) - 1);
+      expect(win.startRow).toBeLessThanOrEqual(firstRow);
+      expect(win.endRow).toBeGreaterThan(lastRow);
+      for (let row = firstRow; row <= lastRow; row++) {
+        for (let col = 0; col < 4; col++) {
+          expect(gridMounted.has(`cell-${row * 4 + col}`)).toBe(true);
+        }
+      }
+    }
+
+    nativeScroll.emitEvent(gridScrollId, {
+      offset: [0, gridTargetY],
+      targetOffset: [0, gridTargetY],
+      viewport: [1024, 660],
+      content: [1024, gridContentH],
+      reason: 'animation',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(gCtrl.offsetY()).toBe(gridTargetY);
+    expect(gridMounted.has('cell-180')).toBe(true);
+    expect(gridMounted.has('cell-183')).toBe(true);
+    expect(gridMounted.has('cell-0')).toBe(false);
+
+    gridApp.unmount();
+    flushDeferredDisposals();
+    expect(nativeScroll.subscribedThresholds.size).toBe(0);
+    expect(nativeScroll.records.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('dynamic 240dp header + paddingTop preserves rows 0..2 at 260dp scroll and deducts listOriginY for scrollToIndex and onEndReached', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    let measuredHeaderH = 240;
+    const origLayout = mock.core.engine.layout.bind(mock.core.engine);
+    (mock.core.engine as { layout: typeof mock.core.engine.layout }).layout = (handle) => {
+      const base = origLayout(handle);
+      return { ...base, width: 1024, height: measuredHeaderH };
+    };
+
+    // 1. VirtualList with overscan: 0 so ONLY genuinely visible rows stay mounted
+    const listItems = signal(Array.from({ length: 50 }, (_, i) => ({ id: `hrow-${i}` })));
+    const vpH = signal(400);
+    const listMounted = new Set<string>();
+    let listEndReached = 0;
+    let listCtrl: VirtualListController | null = null;
+    const baseObserved = observedLayoutCount();
+
+    const listApp = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items: listItems,
+          keyOf: (it) => it.id,
+          fixedItemHeight: 80,
+          gap: 10,
+          overscan: 0,
+          padding: { top: 20, bottom: 20 },
+          viewportHeight: vpH,
+          endReachedThreshold: 200,
+          onEndReached: () => {
+            listEndReached++;
+          },
+          onController: (c) => {
+            listCtrl = c;
+          },
+          header: () =>
+            LimNode({
+              style: fixed({ size: { height: t.Dimension.length(240) } }),
+            }),
+          renderItem: (itemScope, item) => {
+            const key = item().id;
+            listMounted.add(key);
+            itemScope.onCleanup(() => listMounted.delete(key));
+            return LimNode({
+              style: fixed({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(80) },
+                flexShrink: 0,
+              }),
+            });
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const lCtrl = listCtrl!;
+    const listScrollId = lCtrl.nativeController()!.id!;
+    expect(observedLayoutCount()).toBe(baseObserved + 1);
+
+    // At scrollTop = 260 (= 20 paddingTop + 240 header), list localScrollTop = 0:
+    // Rows 0, 1, 2 MUST remain in the visible window and mounted!
+    lCtrl.syncScrollOffset(260);
+    flushAll();
+    expect(lCtrl.window().startIndex).toBe(0);
+    expect(lCtrl.window().endIndex).toBeGreaterThanOrEqual(3);
+    expect(listMounted.has('hrow-0')).toBe(true);
+    expect(listMounted.has('hrow-1')).toBe(true);
+    expect(listMounted.has('hrow-2')).toBe(true);
+
+    // scrollToIndex(10) adds listOriginY (260) -> 260 + 10 * 90 = 1160
+    lCtrl.scrollToIndex(10, false);
+    flushAll();
+    expect(lCtrl.offsetY()).toBe(260 + 10 * 90);
+
+    // onEndReached deducts listOriginY (260):
+    // totalHeight = 50*80 + 49*10 = 4490, list bottom = 260 + 4490 = 4750.
+    // At y = 4090: remaining = 4750 - (4090 + 400) = 260 > 200 -> must NOT fire yet!
+    const totalH = lCtrl.window().totalHeight;
+    expect(totalH).toBe(50 * 80 + 49 * 10);
+    lCtrl.syncScrollOffset(260 + totalH - 400 - 260);
+    expect(listEndReached).toBe(0);
+
+    // At y = 4170: remaining = 180 <= 200 -> fires exactly once!
+    lCtrl.syncScrollOffset(260 + totalH - 400 - 180);
+    expect(listEndReached).toBe(1);
+
+    // Dynamic header resize (240 -> 320 -> listOriginY = 340) updates window & scrollToIndex reactively
+    measuredHeaderH = 320;
+    syncObservedLayouts(0, true);
+    lCtrl.syncScrollOffset(340);
+    flushAll();
+    expect(lCtrl.window().startIndex).toBe(0);
+    expect(listMounted.has('hrow-0')).toBe(true);
+    expect(listMounted.has('hrow-2')).toBe(true);
+
+    // Native ScrollStateEvent with real content[1] > 0 & maxOffset takes precedence in checkEndReached
+    listEndReached = 0;
+    nativeScroll.emitEvent(listScrollId, {
+      offset: [0, 3000],
+      viewport: [1024, 400],
+      content: [1024, 5200],
+      maxOffset: [0, 4800],
+      reason: 'drag',
+      active: true,
+      settled: false,
+    });
+    expect(listEndReached).toBe(0); // remaining = 4800 - 3000 = 1800 > 200
+    nativeScroll.emitEvent(listScrollId, {
+      offset: [0, 4650],
+      viewport: [1024, 400],
+      content: [1024, 5200],
+      maxOffset: [0, 4800],
+      reason: 'drag',
+      active: false,
+      settled: true,
+    });
+    expect(listEndReached).toBe(1); // remaining = 4800 - 4650 = 150 <= 200
+
+    listApp.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(baseObserved);
+
+    // 2. VirtualGrid with 240dp header + 20dp paddingTop, overscanRows: 0
+    measuredHeaderH = 240;
+    const gridItems = signal(Array.from({ length: 60 }, (_, i) => ({ id: `hgrid-${i}` })));
+    const gridMounted = new Set<string>();
+    let gridEndReached = 0;
+    let gridCtrl: VirtualGridController | null = null;
+
+    const gridApp = mountLimApp(
+      (s) =>
+        VirtualGrid(s, {
+          items: gridItems,
+          keyOf: (it) => it.id,
+          columns: () => 2,
+          rowHeight: () => 100,
+          rowGap: 10,
+          overscanRows: 0,
+          padding: { top: 20, bottom: 20 },
+          viewportHeight: () => 350,
+          endReachedThreshold: 150,
+          onEndReached: () => {
+            gridEndReached++;
+          },
+          onController: (c) => {
+            gridCtrl = c;
+          },
+          header: () =>
+            LimNode({
+              style: fixed({ size: { height: t.Dimension.length(240) } }),
+            }),
+          renderItem: (itemScope, item) => {
+            const key = item().id;
+            gridMounted.add(key);
+            itemScope.onCleanup(() => gridMounted.delete(key));
+            return LimNode({
+              style: fixed({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(100) },
+              }),
+            });
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const gCtrl = gridCtrl!;
+    expect(observedLayoutCount()).toBe(baseObserved + 1);
+
+    // At 260dp scroll, grid rows 0..2 (items 0..5) remain visible and mounted
+    gCtrl.syncScrollOffset(260);
+    flushAll();
+    expect(gCtrl.window().startRow).toBe(0);
+    expect(gCtrl.window().endRow).toBeGreaterThanOrEqual(3);
+    for (let i = 0; i < 6; i++) {
+      expect(gridMounted.has(`hgrid-${i}`)).toBe(true);
+    }
+
+    // scrollToIndex(10) -> row 5 -> 260 + 5 * 110 = 810
+    gCtrl.scrollToIndex(10, false);
+    flushAll();
+    expect(gCtrl.offsetY()).toBe(260 + 5 * 110);
+
+    // onEndReached deducts listOriginY (260)
+    const gridTotalH = gCtrl.window().totalHeight; // 30*100 + 29*10 = 3290
+    gCtrl.syncScrollOffset(260 + gridTotalH - 350 - 200); // remaining = 200 > 150
+    expect(gridEndReached).toBe(0);
+    gCtrl.syncScrollOffset(260 + gridTotalH - 350 - 120); // remaining = 120 <= 150
+    expect(gridEndReached).toBe(1);
+
+    gridApp.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(baseObserved);
+    assertZeroLeaks(mock);
+  });
+
+  test('VirtualList fixedItemHeight reactive Accessor<number> takes O(1) fixed path and updates dynamic threshold', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    const items = signal(Array.from({ length: 1000 }, (_, i) => ({ id: `f-${i}` })));
+    const rowHeightSig = signal(80);
+    const gapSig = signal(10);
+    const vpH = signal(500);
+    let heightAccessorCalls = 0;
+    let ctrl: VirtualListController | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items,
+          keyOf: (it) => it.id,
+          fixedItemHeight: () => {
+            heightAccessorCalls++;
+            return rowHeightSig();
+          },
+          gap: gapSig,
+          overscan: 2,
+          viewportHeight: vpH,
+          onController: (c) => {
+            ctrl = c;
+          },
+          renderItem: () =>
+            LimNode({
+              style: fixed({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(80) },
+                flexShrink: 0,
+              }),
+            }),
+        }),
+      { viewport: 0, root },
+    );
+
+    const listCtrl = ctrl!;
+    const scrollId = listCtrl.nativeController()!.id!;
+    // O(1) path: called a constant handful of times, NEVER 1,000 times (variable prefix-sum path)!
+    expect(heightAccessorCalls).toBeGreaterThan(0);
+    expect(heightAccessorCalls).toBeLessThan(10);
+    expect(listCtrl.window().totalHeight).toBe(1000 * 80 + 999 * 10);
+    expect(nativeScroll.subscribedThresholds.get(scrollId)).toBe(
+      computeVirtualSyncThreshold(90, 2),
+    );
+
+    // Reactive height & gap update stays O(1) and updates native threshold
+    const callsBeforeUpdate = heightAccessorCalls;
+    rowHeightSig(120);
+    gapSig(16);
+    flushAll();
+
+    expect(heightAccessorCalls - callsBeforeUpdate).toBeLessThan(10);
+    expect(listCtrl.window().totalHeight).toBe(1000 * 120 + 999 * 16);
+    expect(nativeScroll.subscribedThresholds.get(scrollId)).toBe(
+      computeVirtualSyncThreshold(136, 2),
+    );
+    expect(nativeScroll.thresholdCalls[nativeScroll.thresholdCalls.length - 1]).toEqual({
+      id: scrollId,
+      threshold: computeVirtualSyncThreshold(136, 2),
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // Explicit itemHeightOf variable-height path also works cleanly
+    let varCtrl: VirtualListController | null = null;
+    const varItems = signal([
+      { id: 'v0', h: 60 },
+      { id: 'v1', h: 140 },
+      { id: 'v2', h: 90 },
+    ]);
+    const varApp = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items: varItems,
+          keyOf: (it) => it.id,
+          itemHeightOf: (it) => it.h,
+          gap: 10,
+          viewportHeight: vpH,
+          onController: (c) => {
+            varCtrl = c;
+          },
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+      { viewport: 0, root },
+    );
+    expect(varCtrl!.window().totalHeight).toBe(60 + 140 + 90 + 20);
+    varCtrl!.scrollToIndex(2, false);
+    flushAll();
+    expect(varCtrl!.offsetY()).toBe(60 + 10 + 140 + 10);
+
+    varApp.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('bounds/restore clamp events unconditionally sync offsetY back to 0 and fallback mode emits complete ScrollStateEvents', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    // 1. VirtualList bounds/restore clamping & non-animated scrollTo clamping
+    const items = signal(Array.from({ length: 100 }, (_, i) => ({ id: `b-${i}` })));
+    const mounted = new Set<string>();
+    const offsetHistory: number[] = [];
+    let listCtrl: VirtualListController | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items,
+          keyOf: (it) => it.id,
+          fixedItemHeight: 80,
+          gap: 10,
+          overscan: 1,
+          viewportHeight: () => 500,
+          onScrollOffsetChange: (y) => offsetHistory.push(y),
+          onController: (c) => {
+            listCtrl = c;
+          },
+          renderItem: (itemScope, item) => {
+            const key = item().id;
+            mounted.add(key);
+            itemScope.onCleanup(() => mounted.delete(key));
+            return LimNode({
+              style: fixed({
+                size: { width: t.Dimension.percent(1), height: t.Dimension.length(80) },
+                flexShrink: 0,
+              }),
+            });
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const ctrl = listCtrl!;
+    const scrollId = ctrl.nativeController()!.id!;
+    ctrl.nativeController()!.setBounds([400, 500], [400, 8990]);
+
+    // Non-animated scrollTo beyond maxOffset must sync native's clamped offset (8490), NOT 99999!
+    ctrl.scrollToOffset(99_999, false);
+    flushAll();
+    expect(ctrl.offsetY()).toBe(8490);
+    expect(mounted.has('b-0')).toBe(false);
+
+    // Content shrinks -> native reports bounds event clamped to [0, 0]
+    items(items().slice(0, 3));
+    flushAll();
+    nativeScroll.emitEvent(scrollId, {
+      offset: [0, 0],
+      targetOffset: [0, 0],
+      viewport: [400, 500],
+      content: [400, 260],
+      maxOffset: [0, 0],
+      reason: 'bounds',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(ctrl.offsetY()).toBe(0);
+    expect(offsetHistory[offsetHistory.length - 1]).toBe(0);
+    expect(mounted.has('b-0')).toBe(true);
+
+    // Restore event clamped to [0, 0] also resets offsetY unconditionally
+    ctrl.syncScrollOffset(120);
+    expect(ctrl.offsetY()).toBe(120);
+    nativeScroll.emitEvent(scrollId, {
+      offset: [0, 0],
+      targetOffset: [0, 0],
+      viewport: [400, 500],
+      content: [400, 260],
+      maxOffset: [0, 0],
+      reason: 'restore',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(ctrl.offsetY()).toBe(0);
+    expect(ctrl.nativeController()!.state()).toMatchObject({
+      offset: [0, 0],
+      maxOffset: [0, 0],
+      active: false,
+      dragging: false,
+      animating: false,
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // 2. VirtualGrid bounds clamp sync
+    const gItems = signal(Array.from({ length: 80 }, (_, i) => ({ id: `gb-${i}` })));
+    let gridCtrl: VirtualGridController | null = null;
+    const gridApp = mountLimApp(
+      (s) =>
+        VirtualGrid(s, {
+          items: gItems,
+          keyOf: (it) => it.id,
+          columns: () => 4,
+          rowHeight: () => 180,
+          rowGap: 16,
+          overscanRows: 1,
+          viewportHeight: () => 500,
+          onController: (c) => {
+            gridCtrl = c;
+          },
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+      { viewport: 0, root },
+    );
+    const gScrollId = gridCtrl!.nativeController()!.id!;
+    gridCtrl!.syncScrollOffset(2400);
+    expect(gridCtrl!.offsetY()).toBe(2400);
+    gItems(gItems().slice(0, 4));
+    nativeScroll.emitEvent(gScrollId, {
+      offset: [0, 0],
+      targetOffset: [0, 0],
+      viewport: [800, 500],
+      content: [800, 180],
+      maxOffset: [0, 0],
+      reason: 'bounds',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(gridCtrl!.offsetY()).toBe(0);
+    gridApp.unmount();
+    flushDeferredDisposals();
+
+    // 3. Pure JS fallback mode (__lim_scroll absent) emits complete ScrollStateEvents
+    g.__lim_scroll = undefined;
+    const fallbackScope = createScope();
+    const fallbackSlot = createSlot(fallbackScope, SlotKind.Vec2, [0, 0]);
+    const fallbackCtrl = createScrollController(fallbackScope, fallbackSlot.handle, {
+      axes: 'vertical',
+      initialOffset: [0, 500],
+    });
+    const fallbackEvents: ScrollStateEvent[] = [];
+    const unsub = fallbackCtrl.subscribe((ev) => fallbackEvents.push(ev));
+
+    // First setBounds consumes initialOffset -> clamps to 300 and emits 'restore'
+    fallbackCtrl.setBounds([400, 600], [400, 900]);
+    // Second setBounds shrinks content -> clamps to 100 and emits 'bounds'
+    fallbackCtrl.setBounds([400, 600], [400, 700]);
+    // scrollTo -> 'jump', animateTo -> 'animation' (settled: true), cancel -> 'jump'
+    fallbackCtrl.scrollTo([0, 50]);
+    fallbackCtrl.animateTo([0, 80], 320, 30);
+    fallbackCtrl.cancel();
+
+    expect(fallbackEvents.map((e) => e.reason)).toEqual([
+      'restore',
+      'bounds',
+      'jump',
+      'animation',
+      'jump',
+    ]);
+    expect(fallbackEvents[0]).toMatchObject({
+      offset: [0, 300],
+      maxOffset: [0, 300],
+      viewport: [400, 600],
+      content: [400, 900],
+      active: false,
+      settled: true,
+    });
+    expect(fallbackEvents[1]).toMatchObject({ offset: [0, 100], maxOffset: [0, 100] });
+    expect(fallbackEvents[2]).toMatchObject({ offset: [0, 50], settled: true });
+    expect(fallbackEvents[3]).toMatchObject({ offset: [0, 80], settled: true });
+    expect(fallbackCtrl.state()).toEqual({
+      offset: [0, 80],
+      targetOffset: [0, 80],
+      viewport: [400, 600],
+      content: [400, 700],
+      maxOffset: [0, 100],
+      active: false,
+      dragging: false,
+      animating: false,
+    });
+
+    unsub();
+    fallbackCtrl.scrollTo([0, 10]);
+    expect(fallbackEvents).toHaveLength(5);
+    fallbackScope.dispose();
+    assertZeroLeaks(mock);
+  });
+
+  test('explicit primary: true scroll stack reports active primary scroll, ignores non-primary scrolls, and restores on unmount', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+
+    const reported: Array<number | null> = [];
+    setPrimaryScrollReporter((id) => reported.push(id));
+    expect(getPrimaryScrollId()).toBeNull();
+
+    // Non-primary ScrollView (default) does NOT claim primary scroll identity
+    const stateEvents: ScrollStateEvent[] = [];
+    let auxCtrl: ScrollControllerHandle | null = null;
+    const auxApp = mountLimApp(
+      (s) =>
+        ScrollView(s, {
+          height: fixed(300),
+          scrollEventThreshold: 24,
+          onScrollStateChange: (ev) => stateEvents.push(ev),
+          onScrollController: (c) => {
+            auxCtrl = c;
+          },
+        }),
+      { viewport: 0, root },
+    );
+    const auxId = auxCtrl!.id!;
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(reported).toEqual([]);
+    expect(nativeScroll.subscribedThresholds.get(auxId)).toBe(24);
+    nativeScroll.emitEvent(auxId, {
+      offset: [0, 120],
+      viewport: [400, 300],
+      content: [400, 1200],
+      reason: 'wheel',
+      active: false,
+      settled: true,
+    });
+    expect(stateEvents).toHaveLength(1);
+    expect(stateEvents[0]!.offset).toEqual([0, 120]);
+
+    // Mount primary VirtualList -> becomes active primary scroll (idA)
+    let listCtrl: VirtualListController | null = null;
+    const listApp = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items: () => [{ id: '1' }],
+          keyOf: (it) => it.id,
+          fixedItemHeight: 60,
+          viewportHeight: () => 500,
+          primary: true,
+          onController: (c) => {
+            listCtrl = c;
+          },
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+      { viewport: 0, root },
+    );
+    const idA = listCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(idA);
+    expect(reported).toEqual([idA]);
+
+    // Mount stacked primary VirtualGrid -> pushes idB on top
+    let gridCtrl: VirtualGridController | null = null;
+    const gridApp = mountLimApp(
+      (s) =>
+        VirtualGrid(s, {
+          items: () => [{ id: 'g1' }],
+          keyOf: (it) => it.id,
+          columns: () => 2,
+          rowHeight: () => 120,
+          viewportHeight: () => 500,
+          primary: true,
+          onController: (c) => {
+            gridCtrl = c;
+          },
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+      { viewport: 0, root },
+    );
+    const idB = gridCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(idB);
+    expect(reported).toEqual([idA, idB]);
+
+    // Unmount non-primary aux ScrollView -> does not disturb primary stack and unsubscribes cleanly
+    auxApp.unmount();
+    flushDeferredDisposals();
+    expect(nativeScroll.unsubscribeCalls).toContain(auxId);
+    expect(getPrimaryScrollId()).toBe(idB);
+    expect(reported).toEqual([idA, idB]);
+
+    // Unmount stacked primary VirtualGrid -> stack falls back to idA
+    gridApp.unmount();
+    flushDeferredDisposals();
+    expect(getPrimaryScrollId()).toBe(idA);
+    expect(reported).toEqual([idA, idB, idA]);
+
+    // Destroying idA directly via controller also clears primary scroll & listeners
+    listCtrl!.nativeController()!.destroy();
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(reported).toEqual([idA, idB, idA, null]);
+
+    // Unmounting listApp afterwards is idempotent (no duplicate null report)
+    listApp.unmount();
+    flushDeferredDisposals();
+    expect(reported).toEqual([idA, idB, idA, null]);
+    expect(nativeScroll.subscribedThresholds.size).toBe(0);
+    expect(nativeScroll.records.size).toBe(0);
     assertZeroLeaks(mock);
   });
 });

@@ -447,6 +447,7 @@ export type UiIntent =
     }
   | { readonly kind: 'back' }
   | { readonly kind: 'refresh' }
+  | { readonly kind: 'retry'; readonly phase?: 'initial' | 'refresh' | 'append' | undefined }
   | { readonly kind: 'run'; readonly command: UiIntentCommand }
   | { readonly kind: 'menuSelect'; readonly index: number }
   | {

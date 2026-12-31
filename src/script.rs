@@ -15,7 +15,7 @@ use lim_ui_core::{NodeId, Slot, UiEngine, ViewportId, skia_safe::Matrix};
 use serde_json::Value;
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     time::Instant,
@@ -209,8 +209,10 @@ pub struct Script {
     glass_store: Rc<RefCell<LiquidGlassAdapterStore>>,
     interaction_registry: Rc<RefCell<InteractionRegistry>>,
     scroll_store: Rc<RefCell<ScrollStore>>,
+    primary_scroll_id: Rc<Cell<Option<u32>>>,
     motion_store: Rc<RefCell<MotionAdapterStore>>,
     text_input_store: Rc<RefCell<TextInputAdapterStore>>,
+    text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     extension_panel_host: Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
@@ -247,8 +249,12 @@ impl Script {
         let glass_store = Rc::new(RefCell::new(LiquidGlassAdapterStore::new()));
         let interaction_registry = Rc::new(RefCell::new(InteractionRegistry::new()));
         let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
+        let primary_scroll_id = Rc::new(Cell::new(None));
         let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
         let text_input_store = Rc::new(RefCell::new(TextInputAdapterStore::new()));
+        let text_input_bridge = Rc::new(RefCell::new(
+            crate::bindings::text_input::ActiveTextFieldBridge::new(),
+        ));
         let media_images = Rc::new(RefCell::new(
             crate::bindings::media_image::MediaImageStore::new(),
         ));
@@ -275,12 +281,46 @@ impl Script {
                     .set("__limEnsureTextFonts", ensure_fonts)
                     .catch(&ctx)
                     .map_err(|e| anyhow!("set __limEnsureTextFonts: {e}"))?;
+                let primary_scroll_slot = Rc::clone(&primary_scroll_id);
+                let set_primary_scroll = Function::new(
+                    ctx.clone(),
+                    move |val: rquickjs::Value<'_>| {
+                        let next = if val.is_null() || val.is_undefined() {
+                            None
+                        } else if let Some(i) = val.as_int()
+                            && i >= 0
+                        {
+                            Some(i as u32)
+                        } else if let Some(f) = val.as_float()
+                            && f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= 0.0
+                            && f <= f64::from(u32::MAX)
+                        {
+                            Some(f as u32)
+                        } else {
+                            None
+                        };
+                        primary_scroll_slot.set(next);
+                    },
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("create __limSetPrimaryScroll: {e}"))?;
+                ctx.globals()
+                    .set("__limSetPrimaryScroll", set_primary_scroll)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("set __limSetPrimaryScroll: {e}"))?;
                 lim_text_rquickjs::install(&ctx, handle.clone(), texts)
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM text: {e}"))?;
-                crate::bindings::text_input::install(&ctx, Rc::clone(&text_input_store))
-                    .catch(&ctx)
-                    .map_err(|e| anyhow!("install LIM text input: {e}"))?;
+                crate::bindings::text_input::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&text_input_store),
+                    Rc::clone(&text_input_bridge),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM text input: {e}"))?;
                 lim_liquid_glass_rquickjs::install(&ctx, handle.clone(), Rc::clone(&glass_store))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM liquid glass: {e}"))?;
@@ -341,8 +381,10 @@ impl Script {
             glass_store,
             interaction_registry,
             scroll_store,
+            primary_scroll_id,
             motion_store,
             text_input_store,
+            text_input_bridge,
             media_images,
             extension_panel_host,
             ui_intents,
@@ -371,13 +413,22 @@ impl Script {
         &self.scroll_store
     }
 
+    pub(crate) fn primary_scroll_id(&self) -> Option<u32> {
+        self.primary_scroll_id.get()
+    }
+
     pub(crate) fn motion_store(&self) -> &Rc<RefCell<MotionAdapterStore>> {
         &self.motion_store
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn text_input_store(&self) -> &Rc<RefCell<TextInputAdapterStore>> {
         &self.text_input_store
+    }
+
+    pub(crate) fn text_input_bridge(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>> {
+        &self.text_input_bridge
     }
 
     pub(crate) fn interaction_registry(&self) -> &Rc<RefCell<InteractionRegistry>> {
@@ -458,28 +509,40 @@ impl Script {
         self.ui_intents.borrow_mut().take_all()
     }
 
-    pub(crate) fn sync_scroll_offsets(
+    pub(crate) fn dispatch_scroll_events(
         &self,
         engine: &mut UiEngine,
-        updates: &[(u32, f32)],
-    ) -> Result<()> {
-        if updates.is_empty() {
-            return Ok(());
+        events: &[lim_scroll_store::ScrollStateEvent],
+    ) -> Result<bool> {
+        if events.is_empty() {
+            return Ok(false);
         }
-        let payload: Vec<[f64; 2]> = updates
-            .iter()
-            .map(|&(id, y)| [f64::from(id), f64::from(y)])
-            .collect();
-        let data = serde_json::to_vec(&payload)?;
         self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
-                return Ok(());
+                return Ok(false);
             };
-            let Ok(handler) = bridge.get::<_, Function<'_>>("syncScrollOffsets") else {
-                return Ok(());
+            lim_scroll_rquickjs::dispatch_scroll_events_in_ctx(ctx, &bridge, events)
+        })
+    }
+
+    pub(crate) fn dispatch_text_input_host_event(
+        &self,
+        engine: &mut UiEngine,
+        kind: &str,
+        controller_id: u32,
+    ) -> Result<bool> {
+        let kind = kind.to_owned();
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
             };
-            let arg = ctx.json_parse(data)?;
-            handler.call::<_, ()>((arg,))
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dispatchTextInputHostEvent") else {
+                return Ok(false);
+            };
+            let event = Object::new(ctx.clone())?;
+            event.set("kind", kind)?;
+            event.set("controllerId", controller_id)?;
+            handler.call((event,))
         })
     }
 
@@ -971,6 +1034,8 @@ impl Script {
             app.get::<_, Function>("unmount")?.call::<_, ()>(())
         })?;
         self.ui_intents.borrow_mut().clear();
+        self.text_input_bridge.borrow_mut().clear();
+        self.primary_scroll_id.set(None);
         self.animating = false;
         self.nav_inspect = NavInspect::default();
         self.nav_active = false;

@@ -349,14 +349,19 @@ impl App {
                     };
                     self.scene.composition.invalidate();
                 }
+                let prev_generation = self.generation;
                 self.generation = page.generation;
                 self.loading = page.loading;
                 self.fetching = page.fetching;
                 self.appending = page.appending;
+                if self.generation != prev_generation {
+                    self.sync_ts_text_input_generation();
+                }
                 page.current
             }
             Err(e) => {
                 self.error = Some(e.to_string());
+                self.error_phase = Some(crate::bindings::ui_intents::LoadFailurePhase::Initial);
                 self.invalidate();
                 false
             }

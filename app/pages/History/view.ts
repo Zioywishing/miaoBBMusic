@@ -43,6 +43,7 @@ import {
   Grid,
   Icon,
   Image,
+  RetryState,
   Row,
   Skeleton,
   Spacer,
@@ -56,6 +57,7 @@ import {
   type TextInputInstance,
   type VirtualListController,
 } from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type {
   HistoryBusinessId,
   HistoryProjection,
@@ -739,8 +741,21 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
     props.store.clearSearch();
   };
 
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'append' ? f : null;
+  });
+
   const virtualRows = computed<readonly HistoryVirtualRow[]>(() => {
-    if (props.store.mode() !== 'items') {
+    if (initialFailure() !== null || props.store.mode() !== 'items') {
       return EMPTY_VIRTUAL_ROWS;
     }
     return buildHistoryVirtualRows(
@@ -778,6 +793,7 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
       onChange: handleLocalSearchChange,
       onSubmit: handleLocalSearchSubmit,
       onClear: handleSearchClear,
+      imeAction: 'search',
       placeholder: props.store.placeholder,
       leadingIcon: fixed('search'),
       clearable: fixed(true),
@@ -904,6 +920,7 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
       onChange: handleCloudSearchChange,
       onSubmit: handleCloudSearchSubmit,
       onClear: handleSearchClear,
+      imeAction: 'search',
       placeholder: props.store.placeholder,
       leadingIcon: fixed('search'),
       clearable: fixed(true),
@@ -1693,19 +1710,19 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
     let cancelledByScroll = false;
 
     const interactive = useInteractive(cardScope, props.interactions, {
-      onClick: (handle, pointer) => {
+      onClick: () => {
         const cur = item();
-        if (pointer?.secondary === true) {
-          if (!cur.unavailable && cur.hasMenu) {
-            props.store.openItemMenu(
-              cur.index,
-              resolveAnchorTuple(handle, pointer, desktopCardWidth(), coverH() + 95),
-            );
-          }
-          return;
-        }
         if (!cur.unavailable && cur.canOpen) {
           props.store.openItem(cur.index);
+        }
+      },
+      onContextMenu: (handle, pointer) => {
+        const cur = item();
+        if (!cur.unavailable && cur.hasMenu) {
+          props.store.openItemMenu(
+            cur.index,
+            resolveAnchorTuple(handle, pointer, desktopCardWidth(), coverH() + 95),
+          );
         }
       },
       onPressChange: (pressed, detail) => {
@@ -1826,19 +1843,19 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
     let cancelledByScroll = false;
 
     const interactive = useInteractive(cardScope, props.interactions, {
-      onClick: (handle, pointer) => {
+      onClick: () => {
         const cur = item();
-        if (pointer?.secondary === true) {
-          if (!cur.unavailable && cur.hasMenu) {
-            props.store.openItemMenu(
-              cur.index,
-              resolveAnchorTuple(handle, pointer, contentWidth(), 88),
-            );
-          }
-          return;
-        }
         if (!cur.unavailable && cur.canOpen) {
           props.store.openItem(cur.index);
+        }
+      },
+      onContextMenu: (handle, pointer) => {
+        const cur = item();
+        if (!cur.unavailable && cur.hasMenu) {
+          props.store.openItemMenu(
+            cur.index,
+            resolveAnchorTuple(handle, pointer, contentWidth(), 88),
+          );
         }
       },
       onPressChange: (pressed, detail) => {
@@ -2232,7 +2249,11 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
 
   const buildCloudListFooter = (_footerScope: Scope): LimChild =>
     Show({
-      when: () => props.store.mode() === 'items' && props.store.cloud(),
+      when: () =>
+        initialFailure() === null &&
+        appendFailure() === null &&
+        props.store.mode() === 'items' &&
+        props.store.cloud(),
       children: (cloudFooterScope) =>
         Column(
           cloudFooterScope,
@@ -2331,7 +2352,8 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
     VirtualList<HistoryVirtualRow>(listScope, {
       items: virtualRows,
       keyOf: (row) => row.key,
-      itemHeight: (row) => estimateHistoryVirtualRowHeight(row, contentWidth(), props.width()),
+      itemHeightOf: (row) => estimateHistoryVirtualRowHeight(row, contentWidth(), props.width()),
+      primary: true,
       viewportHeight: bodyViewportHeight,
       width: props.width,
       gap: 0,
@@ -2348,12 +2370,42 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         listController = ctrl;
         props.onListController?.(ctrl);
       },
-      header: (_headerScope) =>
-        Show({
-          when: props.store.cloud,
-          fallback: buildLocalToolbar,
-          children: buildCloudToolbar,
-        }),
+      header: (headerScope) =>
+        Column(
+          headerScope,
+          {
+            width: '100%',
+            shrink: 0,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          Show({
+            when: props.store.cloud,
+            fallback: buildLocalToolbar,
+            children: buildCloudToolbar,
+          }),
+          Show({
+            when: refreshFailure,
+            children: (refreshScope) =>
+              Column(
+                refreshScope,
+                {
+                  width: '100%',
+                  padding: () => ({ bottom: isMobile() ? 14 : 16 }),
+                  shrink: 0,
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                RetryState(refreshScope, {
+                  failure: refreshFailure,
+                  onRetry: () => props.store.retry('refresh'),
+                  busy: props.store.pending,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
+          }),
+        ),
       renderItem: renderVirtualRow,
       footer: (footerScope) =>
         Column(
@@ -2364,12 +2416,47 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           Show({
-            when: () => props.store.mode() === 'skeleton',
+            when: initialFailure,
+            children: (retryScope) =>
+              RetryState(retryScope, {
+                failure: initialFailure,
+                onRetry: () => props.store.retry('initial'),
+                busy: props.store.pending,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: true,
+              }),
+          }),
+          Show({
+            when: () => initialFailure() === null && props.store.mode() === 'skeleton',
             children: buildSkeletonView,
           }),
           Show({
-            when: () => props.store.mode() === 'empty',
+            when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: buildEmptyView,
+          }),
+          Show({
+            when: appendFailure,
+            children: (appendScope) =>
+              Column(
+                appendScope,
+                {
+                  width: '100%',
+                  padding: { top: 8, bottom: 8 },
+                  shrink: 0,
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                RetryState(appendScope, {
+                  failure: appendFailure,
+                  onRetry: () => props.store.retry('append'),
+                  busy: props.store.pending,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
           }),
           buildCloudListFooter(footerScope),
         ),
@@ -2557,7 +2644,11 @@ function readHistoryFrame(address: HistoryPageAddress): M4PageFrame {
 
 export function mountHistoryPage(scope: Scope, ctx: HistoryPageContext): MountedHistoryPage {
   const initial = untrack(ctx.address);
-  const store = createHistoryStore(toHistoryProjection(initial), emitUiIntent);
+  const store = createHistoryStore(
+    toHistoryProjection(initial),
+    emitUiIntent,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = HistoryView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -2571,7 +2662,7 @@ export function mountHistoryPage(scope: Scope, ctx: HistoryPageContext): Mounted
   return {
     node,
     sync(address: HistoryPageAddress) {
-      store.sync(toHistoryProjection(address));
+      store.sync(toHistoryProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

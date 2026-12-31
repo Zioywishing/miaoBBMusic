@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   MessageChannelId,
   MessageControlProjection,
@@ -17,7 +23,11 @@ export type {
   MessageUnreadCounts,
 };
 
-export type MessagesListMode = 'skeleton' | 'empty' | 'items';
+export type MessagesStoreInput = MessagesProjection & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
+
+export type MessagesListMode = 'skeleton' | 'error' | 'empty' | 'items';
 
 export interface MessageTabItem {
   readonly id: MessageChannelId;
@@ -38,10 +48,12 @@ export interface MessagesStore {
   readonly appending: Accessor<boolean>;
   readonly hasMore: Accessor<boolean>;
   readonly coarse: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly mode: Accessor<MessagesListMode>;
   readonly footerText: Accessor<string>;
   readonly items: Accessor<readonly MessageItemProjection[]>;
-  sync(input: MessagesProjection): void;
+  sync(input: MessagesStoreInput, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   openLogin(): void;
   selectTab(tab: MessageChannelId): void;
   dismissNotice(): void;
@@ -188,7 +200,8 @@ function applyOptimisticLikes(
 
 export function createMessagesStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initial?: MessagesProjection,
+  initial?: MessagesStoreInput,
+  initialLoadFailure?: LoadFailure | null,
 ): MessagesStore {
   const authenticated = signal(false);
   const activeTab = signal<MessageChannelId>('reply');
@@ -199,6 +212,7 @@ export function createMessagesStore(
   const appending = signal(false);
   const hasMore = signal(false);
   const coarse = signal(false);
+  const loadFailure = signal<LoadFailure | null>(null);
   const rawItems = signal<readonly MessageItemProjection[]>(EMPTY_ITEMS);
   const optimisticLikes = signal<ReadonlyMap<string, boolean>>(EMPTY_OPTIMISTIC_LIKES);
   let appendInFlight = false;
@@ -222,16 +236,18 @@ export function createMessagesStore(
 
   const mode = computed<MessagesListMode>(() => {
     if (items().length > 0) return 'items';
+    if (loadFailure()?.phase === 'initial') return 'error';
     return loading() ? 'skeleton' : 'empty';
   });
 
   const footerText = computed<string>(() => {
     if (appending()) return '正在加载…';
+    if (loadFailure()?.phase === 'append') return '';
     if (!hasMore()) return '已浏览全部消息';
     return '';
   });
 
-  function sync(input: MessagesProjection): void {
+  function sync(input: MessagesStoreInput, explicitFailure?: LoadFailure | null): void {
     const nextAuth = Boolean(input.authenticated);
     const nextTab = channel(input.tab).id;
     const nextCounts = normalizeCounts(input.counts);
@@ -241,6 +257,9 @@ export function createMessagesStore(
     const nextAppending = Boolean(input.appending);
     const nextHasMore = Boolean(input.hasMore);
     const nextCoarse = Boolean(input.coarse);
+    const nextLoadFailure = normalizeLoadFailure(
+      explicitFailure !== undefined ? explicitFailure : input.loadFailure,
+    );
     const nextItems = input.items;
 
     appendInFlight = false;
@@ -258,10 +277,22 @@ export function createMessagesStore(
       if (untrack(appending) !== nextAppending) appending(nextAppending);
       if (untrack(hasMore) !== nextHasMore) hasMore(nextHasMore);
       if (untrack(coarse) !== nextCoarse) coarse(nextCoarse);
+      if (!sameLoadFailure(untrack(loadFailure), nextLoadFailure)) {
+        loadFailure(nextLoadFailure);
+      }
       if (!sameItemList(untrack(rawItems), nextItems)) {
         rawItems(nextItems.length === 0 ? EMPTY_ITEMS : nextItems.slice());
       }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailure)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
   }
 
   function openLogin(): void {
@@ -345,6 +376,7 @@ export function createMessagesStore(
       untrack(loading) ||
       untrack(appending) ||
       untrack(pending) ||
+      untrack(loadFailure)?.phase === 'append' ||
       untrack(rawItems).length === 0
     ) {
       return;
@@ -354,7 +386,12 @@ export function createMessagesStore(
   }
 
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (normalized !== null) {
+      loadFailure(normalized);
+    }
   }
 
   return {
@@ -370,10 +407,12 @@ export function createMessagesStore(
     appending,
     hasMore,
     coarse,
+    loadFailure,
     mode,
     footerText,
     items,
     sync,
+    retry,
     openLogin,
     selectTab,
     dismissNotice,

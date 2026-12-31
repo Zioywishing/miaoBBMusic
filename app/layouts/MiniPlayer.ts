@@ -741,6 +741,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
       };
 
       const mainInteractive = useInteractive(barScope, interactions, {
+        dragAxis: 'horizontal',
         onDragEvent: (ev) => {
           const s = untrack(snap);
           const exiting = untrack(exitingSig);

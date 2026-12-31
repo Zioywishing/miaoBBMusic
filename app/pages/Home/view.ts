@@ -6,6 +6,7 @@
  */
 
 import { batch, untrack, type Scope } from '@lim/signals-runtime';
+import { normalizeLoadFailure } from '../../contracts/loadFailure';
 import {
   FeedGridView,
   readFeedFrame,
@@ -54,7 +55,11 @@ function toHomeProjection(address: HomePageAddress): HomeProjection {
 
 export function mountHomePage(scope: Scope, ctx: HomePageContext): MountedHomePage {
   const initial = untrack(ctx.address);
-  const store = createHomeStore(toHomeProjection(initial));
+  const store = createHomeStore(
+    toHomeProjection(initial),
+    undefined,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -63,6 +68,8 @@ export function mountHomePage(scope: Scope, ctx: HomePageContext): MountedHomePa
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,
+    loadFailure: store.loadFailure,
+    onRetry: (phase) => store.retry(phase),
     interactions: ctx.interactions,
     enablePullToRefresh: true,
   });
@@ -71,7 +78,7 @@ export function mountHomePage(scope: Scope, ctx: HomePageContext): MountedHomePa
     node,
     sync(address: HomePageAddress): void {
       batch(() => {
-        store.sync(toHomeProjection(address));
+        store.sync(toHomeProjection(address), normalizeLoadFailure(address.loadFailure));
       });
     },
   };

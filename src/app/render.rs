@@ -1309,6 +1309,7 @@ impl App {
         } else {
             None
         };
+        let load_failure = self.current_load_failure(backing.unwrap_or(&self.screen).page.as_ref());
         let scene = &mut self.scene;
         // Save the outgoing geometry and release native children before a
         // reactive scope can unmount its attachment. Sampling-only frames
@@ -1582,6 +1583,7 @@ impl App {
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
+                "loadFailure":&load_failure,
                 "viewportHeight":if route.name == "search" && ime>0.{(h-ime.max(sb)).max(1.)}else{h},"h":h,
                 "route":route.name,"params":{"roomId":route.params["roomId"],"extension":route.params["extension"],
                     "section":route.params["section"],"tab":route.params["tab"],"pick":!s(&route.params["pick"]).is_empty(),"readOnly":route.params["readOnly"]==true,"subscribed":route.params["subscribed"]==true,
@@ -1784,17 +1786,12 @@ impl App {
                 }
             }
             if route.name == "search" {
-                let scroll = ui
-                    .scene
-                    .lanes
-                    .get("page")
-                    .map_or(initial_scroll_y, |l| l.state.offset()[1]);
                 let idle = s(&route.params["query"]).is_empty()
                     || (route.params["literal"] != true && page.extra["link"] == true);
                 let base = crate::m3_projection::search_bar_rect(
                     layout.x, layout.y, layout.w, h, ime, sb, idle,
                 );
-                ui.scene.search_rect = Some(base.with_offset((0., -scroll)));
+                ui.scene.search_rect = Some(base);
             }
             let stage = slot;
             if !in_stage {
@@ -2458,15 +2455,18 @@ impl App {
         engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
         if !self.scene.script.scroll_store().borrow().is_empty() {
             let _ = engine.spatial_snapshot(self.scene.viewport)?;
-            if let Err(e) = self
+            match self
                 .scene
                 .script
                 .scroll_store()
                 .borrow_mut()
                 .sync_all_bounds(engine)
             {
-                self.scene.error = Some(e.into());
+                Ok(true) => self.dirty = true,
+                Ok(false) => {}
+                Err(e) => self.scene.error = Some(e.into()),
             }
+            self.flush_ts_scroll_events(engine);
         }
         if self.scan {
             let legacy_scan = self

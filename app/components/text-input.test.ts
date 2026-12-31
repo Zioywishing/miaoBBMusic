@@ -19,14 +19,18 @@ import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/t
 import { createAppInteractions } from '../native/interactions';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
+  clearTextInputHostListeners,
   createTextInputController,
+  dispatchTextInputHostEvent,
   hostTextInput,
+  registerTextInputHostListener,
   type LimTextInputGlobal,
   type TextDocumentConfig,
   type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
 } from '../native/textInput';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, type ThemePalette } from '../theme/tokens';
-import { TextInput, type TextInputInstance } from './TextInput';
+import { TextInput, hexToArgbInt, type TextInputInstance } from './TextInput';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -58,6 +62,7 @@ function collectTree(core: LimCoreGlobal, node: NodeHandle): NodeHandle[] {
 }
 
 afterEach(() => {
+  clearTextInputHostListeners();
   g.__lim_text_input = undefined;
   g.__lim_core = undefined;
 });
@@ -872,6 +877,762 @@ describe('<TextInput>', () => {
     flushDeferredDisposals();
     expect(nativeInst!.controller.id).toBeNull();
     expect(liveNativeIds.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+});
+
+interface MockHostTextInputHarness {
+  readonly api: LimTextInputGlobal;
+  readonly liveIds: Set<number>;
+  readonly eventLog: string[];
+  readonly focusCalls: Array<{
+    readonly id: number;
+    readonly node: NodeHandle;
+    readonly options: TextInputHostFocusOptions;
+  }>;
+  readonly blurCalls: number[];
+  readonly detachCalls: number[];
+  readonly destroyCalls: number[];
+  readonly programmaticSyncCalls: number[];
+  readonly setTextCalls: Array<{ readonly id: number; readonly text: string }>;
+  setHostSnapshot(id: number, patch: Partial<TextEditingSnapshot>): TextEditingSnapshot;
+  getSnapshot(id: number): TextEditingSnapshot;
+}
+
+function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
+  let nextId = startId;
+  const liveIds = new Set<number>();
+  const snapshots = new Map<number, TextEditingSnapshot>();
+  const eventLog: string[] = [];
+  const focusCalls: Array<{
+    readonly id: number;
+    readonly node: NodeHandle;
+    readonly options: TextInputHostFocusOptions;
+  }> = [];
+  const blurCalls: number[] = [];
+  const detachCalls: number[] = [];
+  const destroyCalls: number[] = [];
+  const programmaticSyncCalls: number[] = [];
+  const setTextCalls: Array<{ readonly id: number; readonly text: string }> = [];
+
+  const getSnap = (id: number): TextEditingSnapshot => {
+    const snap = snapshots.get(id);
+    if (snap === undefined) {
+      throw new Error(`unknown controller id ${id}`);
+    }
+    return snap;
+  };
+
+  const api: LimTextInputGlobal = {
+    create() {
+      const id = nextId++;
+      liveIds.add(id);
+      snapshots.set(id, {
+        text: '',
+        selectionBase: 0,
+        selectionExtent: 0,
+        affinity: 'downstream',
+        composingStart: null,
+        composingEnd: null,
+        scrollX: 0,
+        canUndo: false,
+        canRedo: false,
+        revision: 0,
+      });
+      eventLog.push(`create:${id}`);
+      return id;
+    },
+    destroy(id) {
+      if (!liveIds.delete(id)) {
+        throw new Error(`double destroy ${id}`);
+      }
+      destroyCalls.push(id);
+      eventLog.push(`destroy:${id}`);
+      return true;
+    },
+    value(id) {
+      return getSnap(id);
+    },
+    setText(id, text) {
+      const prev = getSnap(id);
+      setTextCalls.push({ id, text });
+      eventLog.push(`setText:${id}:${text}`);
+      const textChanged = prev.text !== text;
+      const selectionChanged =
+        prev.selectionBase !== text.length || prev.selectionExtent !== text.length;
+      const composingChanged = prev.composingStart !== null || prev.composingEnd !== null;
+      snapshots.set(id, {
+        ...prev,
+        text,
+        selectionBase: text.length,
+        selectionExtent: text.length,
+        affinity: 'downstream',
+        composingStart: null,
+        composingEnd: null,
+        revision: prev.revision + 1,
+      });
+      return {
+        ...EMPTY_TEXT_EDIT_EFFECTS,
+        textChanged,
+        selectionChanged,
+        composingChanged,
+        syncToIme: textChanged || selectionChanged || composingChanged,
+      };
+    },
+    setValue(id, text, base, extent, affinity = 'downstream', cStart = null, cEnd = null) {
+      const prev = getSnap(id);
+      snapshots.set(id, {
+        ...prev,
+        text,
+        selectionBase: base,
+        selectionExtent: extent,
+        affinity,
+        composingStart: cStart,
+        composingEnd: cEnd,
+        revision: prev.revision + 1,
+      });
+      return {
+        ...EMPTY_TEXT_EDIT_EFFECTS,
+        textChanged: prev.text !== text,
+        selectionChanged: true,
+        syncToIme: true,
+      };
+    },
+    applyImeValue(id, text, base, extent, affinity = 'downstream', cStart = null, cEnd = null) {
+      const prev = getSnap(id);
+      snapshots.set(id, {
+        ...prev,
+        text,
+        selectionBase: base,
+        selectionExtent: extent,
+        affinity,
+        composingStart: cStart,
+        composingEnd: cEnd,
+        revision: prev.revision + 1,
+      });
+      return {
+        ...EMPTY_TEXT_EDIT_EFFECTS,
+        textChanged: prev.text !== text,
+        selectionChanged: prev.selectionBase !== base || prev.selectionExtent !== extent,
+        composingChanged: prev.composingStart !== cStart || prev.composingEnd !== cEnd,
+        syncToIme: false,
+      };
+    },
+    applyAction(id, action, payload) {
+      const prev = getSnap(id);
+      if (action === 'insertText' && typeof payload === 'string') {
+        const nextText = prev.text + payload;
+        snapshots.set(id, {
+          ...prev,
+          text: nextText,
+          selectionBase: nextText.length,
+          selectionExtent: nextText.length,
+          composingStart: null,
+          composingEnd: null,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: true,
+          selectionChanged: true,
+          syncToIme: true,
+        };
+      }
+      if (action === 'copy') {
+        const lo = Math.min(prev.selectionBase, prev.selectionExtent);
+        const hi = Math.max(prev.selectionBase, prev.selectionExtent);
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          clipboardWrite: lo < hi ? prev.text.slice(lo, hi) : null,
+        };
+      }
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    selectPosition() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    selectWord() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    beginSelectionDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    beginWordSelectionDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    updateSelectionDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    endSelectionDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    beginHandleDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    updateHandleDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    endHandleDrag() {
+      return EMPTY_TEXT_EDIT_EFFECTS;
+    },
+    clampViewportScroll(id, vpW, contentW, caretX, caretW) {
+      const prev = getSnap(id);
+      const maxS = Math.max(0, contentW - vpW);
+      const margin = Math.min(4, vpW * 0.25);
+      let next = Math.max(0, Math.min(maxS, prev.scrollX));
+      if (caretX < next + margin) {
+        next = caretX - margin;
+      } else if (caretX + caretW > next + vpW - margin) {
+        next = caretX + caretW - (vpW - margin);
+      }
+      next = Math.max(0, Math.min(maxS, next));
+      const changed = Math.abs(next - prev.scrollX) > 1e-4;
+      if (changed) {
+        snapshots.set(id, { ...prev, scrollX: next, revision: prev.revision + 1 });
+      }
+      return { changed, scrollX: next };
+    },
+    panViewportScroll(id) {
+      return { changed: false, scrollX: getSnap(id).scrollX };
+    },
+    autoScrollVelocity() {
+      return 0;
+    },
+    stepAutoScroll(id) {
+      return { changed: false, scrollX: getSnap(id).scrollX };
+    },
+    focus(id, node, options) {
+      focusCalls.push({ id, node, options });
+      eventLog.push(`focus:${id}`);
+    },
+    blur(id) {
+      blurCalls.push(id);
+      eventLog.push(`blur:${id}`);
+    },
+    detach(id) {
+      detachCalls.push(id);
+      eventLog.push(`detach:${id}`);
+    },
+    notifyProgrammaticSync(id) {
+      programmaticSyncCalls.push(id);
+      eventLog.push(`sync:${id}`);
+    },
+  };
+
+  return {
+    api,
+    liveIds,
+    eventLog,
+    focusCalls,
+    blurCalls,
+    detachCalls,
+    destroyCalls,
+    programmaticSyncCalls,
+    setTextCalls,
+    setHostSnapshot(id, patch) {
+      const prev = getSnap(id);
+      const next: TextEditingSnapshot = {
+        ...prev,
+        ...patch,
+        revision: patch.revision ?? prev.revision + 1,
+      };
+      snapshots.set(id, next);
+      return next;
+    },
+    getSnapshot: getSnap,
+  };
+}
+
+describe('TextInput host focus/IME bridge', () => {
+  test('hexToArgbInt converts #RRGGBB and #RRGGBBAA to signed 32-bit Android ARGB ints', () => {
+    expect(hexToArgbInt('#ffffff')).toBe(-1);
+    expect(hexToArgbInt('#000000')).toBe(-16777216);
+    expect(hexToArgbInt(LIGHT_PALETTE.ink) >>> 0).toBe(0xff14161a);
+    expect(hexToArgbInt(LIGHT_PALETTE.tertiary) >>> 0).toBe(0xff676d79);
+    expect(hexToArgbInt(DARK_PALETTE.ink) >>> 0).toBe(0xffeeeeee);
+    expect(hexToArgbInt(DARK_PALETTE.tertiary) >>> 0).toBe(0xff878c99);
+    expect(hexToArgbInt('#0f172a12')).toBe(0x120f172a);
+    expect(hexToArgbInt('#07080aad') >>> 0).toBe(0xad07080a);
+    expect(hexToArgbInt('#00000000')).toBe(0);
+  });
+
+  test('controller host methods forward to native API, auto-detach on destroy, and dispatch events safely', () => {
+    const host = createMockHostTextInput(100);
+    g.__lim_text_input = host.api;
+
+    const scope = createScope();
+    const ctrl = createTextInputController(scope);
+    expect(ctrl.id).toBe(100);
+
+    const events: string[] = [];
+    const unregister = registerTextInputHostListener(100, {
+      onHostImeSync: () => events.push('imeSync'),
+      onHostSubmit: () => events.push('submit'),
+      onHostBlur: () => events.push('blur'),
+    });
+
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: 100 })).toBe(true);
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId: 100 })).toBe(true);
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId: 100 })).toBe(true);
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: 999 })).toBe(false);
+    expect(events).toEqual(['imeSync', 'submit', 'blur']);
+
+    const fakeNode = 42 as unknown as NodeHandle;
+    const opts: TextInputHostFocusOptions = {
+      multiline: false,
+      search: true,
+      placeholder: '搜索',
+      fontSize: 15,
+      inkArgb: hexToArgbInt(LIGHT_PALETTE.ink),
+      mutedArgb: hexToArgbInt(LIGHT_PALETTE.tertiary),
+    };
+    ctrl.focusHost(fakeNode, opts);
+    ctrl.notifyProgrammaticSync();
+    ctrl.blurHost();
+
+    // Disposing scope without explicit detachHost still calls detach before destroy and drops stale listener.
+    scope.dispose();
+    expect(host.eventLog).toEqual([
+      'create:100',
+      'focus:100',
+      'sync:100',
+      'blur:100',
+      'detach:100',
+      'destroy:100',
+    ]);
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: 100 })).toBe(false);
+    unregister();
+  });
+
+  test('mount focus -> focus(id, node, opts), blur -> blur(id), unmount -> detach(id) + destroy(id), and stale id isolation', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(1);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    const value1 = signal('');
+    const focused1 = signal(true);
+    const placeholder1 = signal('搜索视频');
+    const fontSize1 = signal(15);
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    let inst1: TextInputInstance | null = null;
+    const changes1: string[] = [];
+
+    const app1 = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: value1,
+          onChange: (v) => {
+            changes1.push(v);
+            value1(v);
+          },
+          focused: focused1,
+          imeAction: 'search',
+          placeholder: placeholder1,
+          fontSize: fontSize1,
+          width: 240,
+          height: 40,
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            inst1 = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const oldId = inst1!.controller.id!;
+    expect(oldId).toBe(1);
+    const container1 = mock.core.engine.children(root)[0]!;
+    const viewport1 = mock.core.engine.children(container1)[0]!;
+
+    // Auto-focused on mount -> focusHost called immediately on viewport mount with exact node & options.
+    expect(host.focusCalls).toHaveLength(1);
+    expect(host.focusCalls[0]).toEqual({
+      id: 1,
+      node: viewport1,
+      options: {
+        multiline: false,
+        search: true,
+        placeholder: '搜索视频',
+        fontSize: 15,
+        inkArgb: hexToArgbInt(LIGHT_PALETTE.ink),
+        mutedArgb: hexToArgbInt(LIGHT_PALETTE.tertiary),
+      },
+    });
+
+    // Theme palette change while focused refreshes host metadata with updated ARGB colors.
+    paletteSig(DARK_PALETTE);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(2);
+    expect(host.focusCalls[1]!.options.inkArgb).toBe(hexToArgbInt(DARK_PALETTE.ink));
+    expect(host.focusCalls[1]!.options.mutedArgb).toBe(hexToArgbInt(DARK_PALETTE.tertiary));
+
+    // Blurring calls blur(id) once; palette changes while blurred do not re-call focus.
+    focused1(false);
+    flushAll();
+    expect(host.blurCalls).toEqual([1]);
+    paletteSig(LIGHT_PALETTE);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(2);
+
+    // Unmounting disposes Scope -> unconditionally calls detach(id) BEFORE destroy(id).
+    app1.unmount();
+    flushDeferredDisposals();
+    expect(host.detachCalls).toEqual([1]);
+    expect(host.destroyCalls).toEqual([1]);
+    expect(host.eventLog.indexOf('detach:1')).toBeLessThan(host.eventLog.indexOf('destroy:1'));
+    expect(inst1!.controller.id).toBeNull();
+    expect(host.liveIds.size).toBe(0);
+    assertZeroLeaks(mock);
+
+    // Mount a brand-new TextInput (id = 2) and verify stale events for id = 1 return false & never affect input 2.
+    const value2 = signal('keep');
+    const changes2: string[] = [];
+    let submits2 = 0;
+    let blurs2 = 0;
+    let inst2: TextInputInstance | null = null;
+
+    const app2 = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: value2,
+          onChange: (v) => {
+            changes2.push(v);
+            value2(v);
+          },
+          onSubmit: () => {
+            submits2++;
+          },
+          onBlur: () => {
+            blurs2++;
+          },
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            inst2 = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(inst2!.controller.id).toBe(2);
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: oldId })).toBe(false);
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId: oldId })).toBe(false);
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId: oldId })).toBe(false);
+    expect(changes1).toEqual([]);
+    expect(changes2).toEqual([]);
+    expect(submits2).toBe(0);
+    expect(blurs2).toBe(0);
+    expect(value2()).toBe('keep');
+
+    app2.unmount();
+    flushDeferredDisposals();
+    expect(host.detachCalls).toEqual([1, 2]);
+    expect(host.destroyCalls).toEqual([1, 2]);
+    assertZeroLeaks(mock);
+  });
+
+  test('host imeSync updates snapshot (CJK + Emoji + composing + directional UTF-16 selection) and controlled onChange with zero programmatic echo', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(10);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    const valueSig = signal('');
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    const changes: string[] = [];
+    let instance: TextInputInstance | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v) => {
+            changes.push(v);
+            valueSig(v);
+          },
+          width: 240,
+          height: 40,
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            instance = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    interactions.bridge.dispatchNodeClick(container);
+    const id = instance!.controller.id!;
+    expect(host.focusCalls).toHaveLength(1);
+    expect(host.programmaticSyncCalls).toEqual([]);
+    const setTextCountBefore = host.setTextCalls.length;
+
+    // Host edits with Chinese + Emoji surrogate pair ('🌱' = 2 UTF-16 units) + composing + backward directional selection.
+    // "你好🌱ni" has UTF-16 length 1 + 1 + 2 + 1 + 1 = 6.
+    host.setHostSnapshot(id, {
+      text: '你好🌱ni',
+      selectionBase: 6,
+      selectionExtent: 2,
+      affinity: 'upstream',
+      composingStart: 4,
+      composingEnd: 6,
+    });
+
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id })).toBe(true);
+    flushAll();
+
+    expect(instance!.snapshot()).toMatchObject({
+      text: '你好🌱ni',
+      selectionBase: 6,
+      selectionExtent: 2,
+      affinity: 'upstream',
+      composingStart: 4,
+      composingEnd: 6,
+    });
+    expect(valueSig()).toBe('你好🌱ni');
+    expect(changes).toEqual(['你好🌱ni']);
+    // Zero echo back to host: neither setText nor notifyProgrammaticSync may fire.
+    expect(host.setTextCalls.length).toBe(setTextCountBefore);
+    expect(host.programmaticSyncCalls).toEqual([]);
+
+    // Selection/composing-only host update refreshes snapshot without spurious onChange or echo.
+    host.setHostSnapshot(id, {
+      text: '你好🌱ni',
+      selectionBase: 4,
+      selectionExtent: 6,
+      affinity: 'downstream',
+      composingStart: 4,
+      composingEnd: 6,
+    });
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id })).toBe(true);
+    flushAll();
+    expect(instance!.snapshot().selectionBase).toBe(4);
+    expect(instance!.snapshot().selectionExtent).toBe(6);
+    expect(changes).toEqual(['你好🌱ni']);
+    expect(host.programmaticSyncCalls).toEqual([]);
+
+    // Direct TS applyIme also suppresses controlled value echo back to setText / notifyProgrammaticSync.
+    instance!.applyIme('你好🌱你', 5, 5, null, null);
+    flushAll();
+    expect(valueSig()).toBe('你好🌱你');
+    expect(changes).toEqual(['你好🌱ni', '你好🌱你']);
+    expect(host.setTextCalls.length).toBe(setTextCountBefore);
+    expect(host.programmaticSyncCalls).toEqual([]);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('programmatic value update and clear button while focused trigger notifyProgrammaticSync once and sync selection + scroll', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(20);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    const valueSig = signal('init');
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    const changes: string[] = [];
+    let clears = 0;
+    let instance: TextInputInstance | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v) => {
+            changes.push(v);
+            valueSig(v);
+          },
+          onClear: () => {
+            clears++;
+          },
+          clearable: true,
+          width: 140,
+          height: 40,
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            instance = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const id = instance!.controller.id!;
+
+    // While unfocused, programmatic value update syncs controller but does NOT notify focused host.
+    valueSig('unfocused-update');
+    flushAll();
+    expect(instance!.snapshot().text).toBe('unfocused-update');
+    expect(host.programmaticSyncCalls).toEqual([]);
+
+    // Focus the input.
+    interactions.bridge.dispatchNodeClick(container);
+    expect(host.focusCalls).toHaveLength(1);
+
+    // 1. External value signal assignment while focused triggers notifyProgrammaticSync exactly once
+    //    and updates selection + horizontal scroll matrix slot.
+    const longText = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    valueSig(longText);
+    flushAll();
+
+    expect(host.programmaticSyncCalls).toEqual([id]);
+    expect(instance!.snapshot().text).toBe(longText);
+    expect(instance!.snapshot().selectionBase).toBe(longText.length);
+    expect(instance!.snapshot().selectionExtent).toBe(longText.length);
+    expect(instance!.snapshot().scrollX).toBeGreaterThan(0);
+
+    const allNodes = collectTree(mock.core, container);
+    const caretNode = allNodes.find((n) => mock.getNodeVisual(n)?.layer?.opacity !== undefined)!;
+    const scrollSlot = mock.getNodeVisual(caretNode)?.transform as SlotHandle<'matrix'>;
+    expect((mock.core.engine.getSlot(scrollSlot) as Matrix3)[2]).toBeLessThan(0);
+
+    // 2. Clicking clear button while focused triggers notifyProgrammaticSync once, resets selection & scroll.
+    const clearBtnNode = mock.core.engine.children(container)[1]!;
+    interactions.bridge.dispatchNodeClick(clearBtnNode);
+    flushAll();
+
+    expect(valueSig()).toBe('');
+    expect(changes).toEqual(['']);
+    expect(clears).toBe(1);
+    expect(host.programmaticSyncCalls).toEqual([id, id]);
+    expect(instance!.snapshot().text).toBe('');
+    expect(instance!.snapshot().selectionBase).toBe(0);
+    expect(instance!.snapshot().selectionExtent).toBe(0);
+    expect(instance!.snapshot().scrollX).toBe(0);
+    expect((mock.core.engine.getSlot(scrollSlot) as Matrix3)[2]).toBe(0);
+
+    // 3. Direct TS applyAction mutating text notifies host once; non-mutating copy does not.
+    instance!.applyAction('insertText', 'abc');
+    flushAll();
+    expect(host.programmaticSyncCalls).toEqual([id, id, id]);
+    instance!.applyAction('copy');
+    flushAll();
+    expect(host.programmaticSyncCalls).toEqual([id, id, id]);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('host submit and blur events invoke onSubmit / onBlur without echoing blurHost back', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(30);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    const valueSig = signal('哔哩哔哩');
+    const readOnlySig = signal(false);
+    const disabledSig = signal(false);
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    const submits: string[] = [];
+    let blurCount = 0;
+    let instance: TextInputInstance | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v) => valueSig(v),
+          onSubmit: (v) => submits.push(v),
+          onBlur: () => {
+            blurCount++;
+          },
+          readOnly: readOnlySig,
+          disabled: disabledSig,
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            instance = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const allNodes = collectTree(mock.core, container);
+    const caretNode = allNodes.find((n) => mock.getNodeVisual(n)?.layer?.opacity !== undefined)!;
+    const caretSlot = mock.getNodeVisual(caretNode)?.layer?.opacity as SlotHandle<'scalar'>;
+    const id = instance!.controller.id!;
+
+    // Focus via container click -> caret active, host focused.
+    interactions.bridge.dispatchNodeClick(container);
+    expect(host.focusCalls).toHaveLength(1);
+    expect(mock.core.engine.getSlot(caretSlot)).toBe(1);
+
+    // Host submit fires onSubmit with current text (ignored when readOnly or disabled).
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId: id })).toBe(true);
+    expect(submits).toEqual(['哔哩哔哩']);
+
+    readOnlySig(true);
+    flushAll();
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId: id })).toBe(true);
+    expect(submits).toEqual(['哔哩哔哩']);
+    readOnlySig(false);
+    flushAll();
+
+    // Host blur updates focus & caret opacity, invokes onBlur once, and MUST NOT echo blurHost().
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId: id })).toBe(true);
+    flushAll();
+    expect(blurCount).toBe(1);
+    expect(mock.core.engine.getSlot(caretSlot)).toBe(0);
+    expect(host.blurCalls).toEqual([]);
+
+    // Repeated host blur when already blurred is a safe no-op (no duplicate onBlur, no blurHost).
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId: id })).toBe(true);
+    flushAll();
+    expect(blurCount).toBe(1);
+    expect(host.blurCalls).toEqual([]);
+
+    // Controlled focused mode also handles host blur without echoing blurHost back.
+    const controlledFocused = signal(true);
+    let controlledBlurs = 0;
+    let controlledInst: TextInputInstance | null = null;
+    const appControlled = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: signal('ctrl'),
+          onChange: () => {},
+          focused: controlledFocused,
+          onBlur: () => {
+            controlledBlurs++;
+            controlledFocused(false);
+          },
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            controlledInst = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const ctrlId = controlledInst!.controller.id!;
+    expect(host.focusCalls.map((c) => c.id)).toContain(ctrlId);
+    expect(dispatchTextInputHostEvent({ kind: 'blur', controllerId: ctrlId })).toBe(true);
+    flushAll();
+    expect(controlledBlurs).toBe(1);
+    expect(controlledFocused()).toBe(false);
+    expect(host.blurCalls).toEqual([]);
+
+    appControlled.unmount();
+    app.unmount();
+    flushDeferredDisposals();
     assertZeroLeaks(mock);
   });
 });

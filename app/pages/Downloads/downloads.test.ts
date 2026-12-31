@@ -21,7 +21,7 @@ import type { VirtualListController } from '../../components';
 import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
 import type { LimMediaImageGlobal, MediaImageRole } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
-import type { LimScrollGlobal } from '../../native/scroll';
+import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
   DOWNLOADS_EMPTY_HINT,
@@ -281,19 +281,27 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     setActionHandler() {},
   };
 
+  const scrollOffsets = new Map<number, readonly [number, number]>();
+
   g.__lim_scroll = {
-    create(_slot, _config) {
+    create(_slot, config) {
       const id = nextScrollId++;
       activeScrolls.add(id);
+      scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
       return id;
     },
     setBounds() {},
-    scrollTo() {},
-    animateTo() {},
+    scrollTo(id, offset) {
+      scrollOffsets.set(id, offset);
+    },
+    animateTo(id, target) {
+      scrollOffsets.set(id, target);
+    },
     cancel() {},
-    offset: () => [0, 0] as const,
+    offset: (id) => scrollOffsets.get(id) ?? [0, 0],
     destroy(id) {
       activeScrolls.delete(id);
+      scrollOffsets.delete(id);
     },
   };
 
@@ -453,6 +461,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_media_image = undefined;
@@ -1328,5 +1337,124 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       '下载中 0',
     ]);
     expect(harness.a11yNodes.get(tabs[1]!)?.selected).toBeTrue();
+  });
+
+  test('renders RetryState for initial, refresh, and append LoadFailure, suppresses fake EmptyState, and registers primary scroll', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      proj: DownloadsProjection,
+      loadFailure: DownloadsPageAddress['loadFailure'] = null,
+    ): DownloadsPageAddress => ({
+      route: 'downloads',
+      w: 1138,
+      h: 711,
+      dpr: 2,
+      top: 52,
+      bottom: 0,
+      mini: 0,
+      viewportHeight: 711,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: '1',
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: proj.loading,
+      coarse: false,
+      snapshot: {
+        empty: proj.items.length === 0,
+        hasGrid: false,
+        next: false,
+        pending: proj.loading,
+        authenticated: true,
+        userId: '1',
+        frame: makeFrame(1138, 711),
+        downloadsData: proj,
+      },
+    });
+
+    // 1. Initial load failure: renders RetryState and suppresses EmptyState
+    const initialAddr = makeAddress(
+      makeProjection({ known: false, loading: false, items: [], totalCount: 0, doneCount: 0 }),
+      { phase: 'initial', message: '读取缓存索引失败', retryable: true },
+    );
+    const address = signal<DownloadsPageAddress>(initialAddr);
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mounted!: ReturnType<typeof mountDownloadsPage>;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        mounted = mountDownloadsPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.activeScrolls.size).toBe(1);
+    expect(getPrimaryScrollId()).toBe(Array.from(harness.activeScrolls)[0]!);
+    expect(harness.hasText('加载失败')).toBeTrue();
+    expect(harness.hasText('读取缓存索引失败')).toBeTrue();
+    expect(harness.hasText('暂无离线缓存')).toBeFalse();
+    expect(harness.hasText(DOWNLOADS_EMPTY_HINT)).toBeFalse();
+
+    harness.clickButton('重试');
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Refresh failure with loaded items: shows top banner while preserving list items
+    const refreshAddr = makeAddress(makeProjection(), {
+      phase: 'refresh',
+      message: '刷新离线列表失败',
+      retryable: true,
+    });
+    address(refreshAddr);
+    mounted.sync(refreshAddr);
+    flushAll();
+
+    expect(harness.hasText('刷新失败')).toBeTrue();
+    expect(harness.hasText('刷新离线列表失败')).toBeTrue();
+    expect(harness.findButton('已完成视频一 · 高清缓存')).toBeDefined();
+
+    harness.clickButton('重试');
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 3. Append failure: renders bottom append RetryState bar
+    const appendAddr = makeAddress(makeProjection(), {
+      phase: 'append',
+      message: '加载更多缓存项失败',
+      retryable: true,
+    });
+    address(appendAddr);
+    mounted.sync(appendAddr);
+    flushAll();
+
+    expect(harness.hasText('加载更多失败')).toBeTrue();
+    expect(harness.hasText('加载更多缓存项失败')).toBeTrue();
+
+    harness.clickButton('重试');
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
   });
 });

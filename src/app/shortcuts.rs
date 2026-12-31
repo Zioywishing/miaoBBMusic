@@ -178,12 +178,17 @@ impl Shortcuts {
         }
     }
 
-    pub(crate) fn ime_position(&self, app: &App, engine: &UiEngine) -> (f32, f32) {
+    pub(crate) fn ime_position(&self, app: &App, engine: &mut UiEngine) -> (f32, f32) {
         if self.palette.is_some()
             && let Some(node) = app.scene.lanes.get("action.menu")
             && let Ok(layout) = engine.layout(node.node)
         {
             return (layout.location.x + 16., layout.location.y + 30.);
+        }
+        if let Some(target) = app.active_ts_text_target()
+            && let Some(rect) = app.scene.bounds(engine, target.node_id)
+        {
+            return (rect.left, rect.bottom.min(app.h - 10.));
         }
         app.ime_position()
     }
@@ -202,13 +207,42 @@ impl Shortcuts {
             }
             return EventResult::IGNORED;
         }
-        if ev.synthesized || app.editor.composing {
+        if ev.synthesized || app.is_composing() {
             return EventResult::IGNORED;
         }
         let repeat = ev.phase == KeyPhase::Repeat;
         let mods = ev.modifiers;
         let ctrl = mods.control() || mods.meta();
         let editing = app.wants_text();
+        if app.active_ts_text_target().is_some() && !mods.alt() {
+            use lim_text_input::TextEditAction;
+            let direct_action = if mods.shift() && !ctrl {
+                match ev.logical {
+                    LogicalKey::ARROW_LEFT => Some(TextEditAction::MoveLeft { select: true }),
+                    LogicalKey::ARROW_RIGHT => Some(TextEditAction::MoveRight { select: true }),
+                    LogicalKey::HOME => Some(TextEditAction::MoveLineStart { select: true }),
+                    LogicalKey::END => Some(TextEditAction::MoveLineEnd { select: true }),
+                    _ => None,
+                }
+            } else if ctrl {
+                match ev.logical.as_char().map(|c| c.to_ascii_lowercase()) {
+                    Some('x') if !mods.shift() => Some(TextEditAction::Cut),
+                    Some('z') if mods.shift() => Some(TextEditAction::Redo),
+                    Some('z') => Some(TextEditAction::Undo),
+                    Some('y') if !mods.shift() => Some(TextEditAction::Redo),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(action) = direct_action {
+                let handled = app.apply_ts_edit_action(engine, action).unwrap_or(false);
+                return EventResult {
+                    handled,
+                    needs_redraw: handled || app.dirty,
+                };
+            }
+        }
         let binding = match binding(&app.scene.script.program(), ev.logical, mods, editing, true) {
             Ok(result) => result,
             Err(error) => {
@@ -236,7 +270,7 @@ impl Shortcuts {
                 && !text.is_empty()
                 && !text.chars().any(char::is_control)
             {
-                app.text(text);
+                app.text_with_engine(engine, text);
                 return EventResult::HANDLED_REDRAW;
             }
         }
@@ -312,13 +346,20 @@ impl Shortcuts {
                 }
             }
             Effect::Copy => {
-                if let Some(text) = app.input_text().map(str::to_owned) {
+                if app.active_ts_text_target().is_some() {
+                    let _ = app.apply_ts_edit_action(engine, lim_text_input::TextEditAction::Copy);
+                } else if let Some(text) = app.active_input_text() {
                     let _ = app.platform.clipboard().write_text(&text);
                 }
             }
             Effect::Paste => {
                 if let Ok(Some(text)) = app.platform.clipboard().read_text() {
-                    app.text(&text);
+                    if app.active_ts_text_target().is_some() {
+                        let _ = app
+                            .apply_ts_edit_action(engine, lim_text_input::TextEditAction::Paste(text));
+                    } else {
+                        app.text(&text);
+                    }
                 }
             }
             Effect::ClosePalette => {
@@ -449,6 +490,7 @@ impl App {
 
     fn open_commands(&mut self, engine: &mut UiEngine) {
         self.set_pip(false);
+        self.detach_ts_text_input();
         self.editor = Editor::input(String::new());
         let buttons = self.command_buttons();
         self.open_shortcut_menu(engine, buttons);

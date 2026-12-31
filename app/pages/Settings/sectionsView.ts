@@ -2307,9 +2307,17 @@ export function SettingsBlocklistSection(scope: Scope, ctx: SettingsSectionRende
               TextInput(readyScope, {
                 value: ctx.store.draftPattern,
                 onChange: (text) => ctx.store.setDraftPattern(text),
-                onSubmit: () => {
+                onSubmit: (submittedText) => {
+                  if (submittedText !== ctx.store.draftPattern()) {
+                    ctx.store.setDraftPattern(submittedText);
+                  }
                   ctx.store.submitBlockKeyword();
                 },
+                onClear: () => {
+                  ctx.store.setDraftPattern('');
+                },
+                imeAction: 'done',
+                clearable: true,
                 placeholder: fixed('输入关键词或正则表达式…'),
                 a11yLabel: fixed('添加屏蔽关键词'),
                 fontSize: fixed(TYPOGRAPHY.caption),

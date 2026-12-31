@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use lim_ui_core::{NodeId, Slot};
 
-use crate::sink::{NodeInteractionCapabilities, PointerObservationMask};
+use crate::sink::{DragAxis, NodeInteractionCapabilities, PointerObservationMask};
 
 /// Per-node local-space pointer uniform binding maintained purely in Rust.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +23,8 @@ pub struct InteractionRegistry {
     text_selection_targets: HashMap<NodeId, bool>,
     /// Explicitly registered custom drag-target nodes (zero script query on PointerDown).
     drag_targets: HashSet<NodeId>,
+    /// Preferred drag arbitration axis per node (`DragAxis::Any` omitted to save memory).
+    drag_axes: HashMap<NodeId, DragAxis>,
     /// Static per-node interaction capabilities mirrored from widget/app registrations.
     node_capabilities: HashMap<NodeId, NodeInteractionCapabilities>,
     /// Subscription bitmask gating passive [`crate::InteractionIntent::Pointer`] emissions.
@@ -159,9 +161,27 @@ impl InteractionRegistry {
         self.drag_targets.insert(node);
     }
 
-    /// Unregisters `node` as a custom drag target.
+    /// Unregisters `node` as a custom drag target and resets its drag axis to [`DragAxis::Any`].
     pub fn unregister_drag_target(&mut self, node: NodeId) {
         self.drag_targets.remove(&node);
+        self.drag_axes.remove(&node);
+    }
+
+    /// Sets the preferred [`DragAxis`] for `node`. Passing [`DragAxis::Any`] removes `node`
+    /// from the axis table.
+    pub fn set_node_drag_axis(&mut self, node: NodeId, axis: DragAxis) {
+        if axis == DragAxis::Any {
+            self.drag_axes.remove(&node);
+        } else {
+            self.drag_axes.insert(node, axis);
+        }
+    }
+
+    /// Returns the preferred [`DragAxis`] registered on `node` (defaults to [`DragAxis::Any`]).
+    #[inline]
+    #[must_use]
+    pub fn node_drag_axis(&self, node: NodeId) -> DragAxis {
+        self.drag_axes.get(&node).copied().unwrap_or(DragAxis::Any)
     }
 
     /// Looks up the deepest explicitly registered drag target along `visual_path`
@@ -288,6 +308,7 @@ impl InteractionRegistry {
         for &nid in removed {
             self.text_selection_targets.remove(&nid);
             self.drag_targets.remove(&nid);
+            self.drag_axes.remove(&nid);
             self.node_capabilities.remove(&nid);
             self.local_pointer_slots.remove(&nid);
             if self.auto_scroll_target == Some(nid) {
@@ -326,6 +347,7 @@ impl InteractionRegistry {
     pub fn clear(&mut self) {
         self.text_selection_targets.clear();
         self.drag_targets.clear();
+        self.drag_axes.clear();
         self.node_capabilities.clear();
         self.pointer_observation_mask = PointerObservationMask::NONE;
         self.auto_scroll_target = None;

@@ -188,6 +188,7 @@ export function SettingsView(scope: Scope, props: SettingsViewProps): LimChild {
     scope,
     {
       axes: 'vertical',
+      primary: true,
       width: props.width,
       height: props.viewportHeight,
       style: fixed({

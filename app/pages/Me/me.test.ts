@@ -19,11 +19,17 @@ import {
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
-import type { LimScrollGlobal } from '../../native/scroll';
-import type { UiIntent } from '../../native/uiIntents';
+import {
+  clearPrimaryScrolls,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+  type ScrollCreateConfig,
+} from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createMeStore, type MeRecentItem } from '../../stores/me';
 import { Button, Card, ListRow } from '../../components';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
+import { mountMePage, type MePageAddress } from './index';
 import {
   ME_RECENT_HEADER_HEIGHT,
   ME_SHORTCUT_CARD_HEIGHT,
@@ -119,6 +125,7 @@ interface TestHarness {
   readonly interactions: InteractionRegistry;
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
+  readonly scrollConfigs: Map<number, ScrollCreateConfig | undefined>;
   readonly activeElastics: Set<number>;
   readonly activeMediaBindings: Set<number>;
   readonly activeCapabilities: Map<NodeHandle, number>;
@@ -141,6 +148,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeCapabilities = new Map<NodeHandle, number>();
   const activeScrolls = new Set<number>();
+  const scrollConfigs = new Map<number, ScrollCreateConfig | undefined>();
   const activeElastics = new Set<number>();
   const activeMediaBindings = new Set<number>();
   const elasticTargets: Array<{
@@ -180,9 +188,10 @@ function setupHarness(width = 390, height = 844): TestHarness {
   };
 
   g.__lim_scroll = {
-    create(_slot, _config) {
+    create(_slot, config) {
       const id = nextScrollId++;
       activeScrolls.add(id);
+      scrollConfigs.set(id, config);
       return id;
     },
     setBounds() {},
@@ -192,6 +201,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     offset: () => [0, 0] as const,
     destroy(id) {
       activeScrolls.delete(id);
+      scrollConfigs.delete(id);
     },
   };
 
@@ -294,6 +304,8 @@ function setupHarness(width = 390, height = 844): TestHarness {
   }
 
   function cleanup(): void {
+    setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_media_image = undefined;
@@ -310,6 +322,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     interactions,
     a11yNodes,
     activeScrolls,
+    scrollConfigs,
     activeElastics,
     activeMediaBindings,
     activeCapabilities,
@@ -941,5 +954,203 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     expect(harness.mock.core.engine.slotCount()).toBe(0);
     expect(harness.mock.livePictureCount()).toBe(0);
     expect(harness.activeCapabilities.size).toBe(0);
+  });
+
+  test('registers only the outer vertical ScrollView as primary scroll (never the horizontal recent shelf)', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+
+    const width = signal(390);
+    const height = signal(844);
+    const viewportHeight = signal(844);
+    const frame = signal<MeFrame>(makeFrame(390, 844));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const store = createMeStore(() => {}, {
+      authenticated: true,
+      userId: '10086',
+      empty: false,
+      pending: false,
+      me: {
+        name: '喵春',
+        avatarAsset: 'asset://avatar/10086',
+        recent: sampleRecentItems(),
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        MeView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.activeScrolls.size).toBe(2);
+    const verticalIds = Array.from(harness.scrollConfigs.entries())
+      .filter(([, cfg]) => cfg?.axes === 'vertical')
+      .map(([id]) => id);
+    const horizontalIds = Array.from(harness.scrollConfigs.entries())
+      .filter(([, cfg]) => cfg?.axes === 'horizontal')
+      .map(([id]) => id);
+    expect(verticalIds).toHaveLength(1);
+    expect(horizontalIds).toHaveLength(1);
+    expect(getPrimaryScrollId()).toBe(verticalIds[0]!);
+    expect(getPrimaryScrollId()).not.toBe(horizontalIds[0]!);
+
+    // Hide and re-mount horizontal recent shelf: primary scroll MUST stay the outer vertical ScrollView
+    store.sync({
+      authenticated: true,
+      userId: '10086',
+      empty: true,
+      pending: false,
+      me: { name: '喵春', avatarAsset: '', recent: [] },
+    });
+    flushAll();
+    expect(harness.activeScrolls.size).toBe(1);
+    expect(getPrimaryScrollId()).toBe(verticalIds[0]!);
+
+    store.sync({
+      authenticated: true,
+      userId: '10086',
+      empty: false,
+      pending: false,
+      me: { name: '喵春', avatarAsset: '', recent: sampleRecentItems() },
+    });
+    flushAll();
+    expect(harness.activeScrolls.size).toBe(2);
+    expect(getPrimaryScrollId()).toBe(verticalIds[0]!);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+  });
+
+  test('mountMePage renders RetryState for initial (empty) and refresh LoadFailure and emits typed retry intents', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (opts: {
+      readonly empty: boolean;
+      readonly recent: readonly MeRecentItem[];
+      readonly loadFailure: MePageAddress['loadFailure'];
+    }): MePageAddress => ({
+      w: 1138,
+      h: 711,
+      viewportHeight: 711,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      route: 'me',
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: opts.loadFailure !== null && opts.loadFailure !== undefined,
+      loadFailure: opts.loadFailure,
+      generation: '1',
+      snapshot: {
+        frame: makeFrame(1138, 711),
+        empty: opts.empty,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '7788',
+        me: {
+          name: '喵春',
+          avatarAsset: 'asset://avatar/7788',
+          recent: opts.recent,
+        },
+      },
+    });
+
+    // 1. Initial failure with no loaded data -> shows RetryState and suppresses recent shelf
+    const initialAddr = makeAddress({
+      empty: true,
+      recent: [],
+      loadFailure: { phase: 'initial', message: '个人主页加载失败', retryable: true },
+    });
+    const addrSig = signal<MePageAddress>(initialAddr);
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mountedRef: ReturnType<typeof mountMePage> | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedRef = mountMePage(scope, {
+          address: addrSig,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '个人主页加载失败')).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '最近观看'),
+    ).toHaveLength(0);
+
+    const initialRetry = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(initialRetry)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Refresh failure with loaded recent items -> shows top banner and preserves recent shelf
+    const refreshAddr = makeAddress({
+      empty: false,
+      recent: sampleRecentItems(),
+      loadFailure: { phase: 'refresh', message: '刷新最近观看失败', retryable: true },
+    });
+    addrSig(refreshAddr);
+    mountedRef!.sync(refreshAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '刷新最近观看失败')).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '最近观看'),
+    ).toHaveLength(1);
+
+    const refreshRetry = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(refreshRetry)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
   });
 });

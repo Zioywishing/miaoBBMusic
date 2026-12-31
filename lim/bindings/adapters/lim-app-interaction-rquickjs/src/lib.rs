@@ -11,14 +11,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lim_app_interaction::{
-    InteractionIntent, InteractionRegistry, NodeInteractionCapabilities, PointerDetail,
+    DragAxis, InteractionIntent, InteractionRegistry, NodeInteractionCapabilities, PointerDetail,
     PointerObservationMask, SelectionGestureKind, TextEditCommand, pointer_kind_to_device_str,
 };
 use lim_host::{TextMenuAction, TextMenuEvent};
 use lim_input::{ImeSelection, PointerKind, TextAffinity, utf16_len};
 use lim_rquickjs::EngineHandle;
 use lim_rquickjs::lim_ui_core::NodeId;
-use lim_rquickjs::rquickjs::function::{Rest, This};
+use lim_rquickjs::rquickjs::function::{Opt, Rest, This};
 use lim_rquickjs::rquickjs::{Array, Ctx, Function, IntoJs, Null, Object, Value};
 
 /// Installs `lim-app-interaction` target/capability/slot registration functions onto
@@ -45,6 +45,7 @@ pub fn install<'js>(
 /// - `unregisterTextSelectionTarget(node) -> void`
 /// - `registerDragTarget(node) -> void`
 /// - `unregisterDragTarget(node) -> void`
+/// - `setNodeDragAxis(node, axisStr) -> void`
 /// - `setNodeCapabilities(node, bits) -> void`
 /// - `clearNodeCapabilities(node) -> void`
 /// - `setPointerObservation(maskBits) -> void`
@@ -117,6 +118,34 @@ pub fn install_into<'js>(
                     reg.borrow_mut().unregister_drag_target(nid);
                 }
             })?,
+        )?;
+    }
+
+    // setNodeDragAxis(node, axisStr) -> void
+    {
+        let reg = Rc::clone(&registry);
+        let eng = engine.clone();
+        target.set(
+            "setNodeDragAxis",
+            Function::new(
+                ctx.clone(),
+                move |node_val: Value<'js>, axis_val: Opt<Value<'js>>| {
+                    if let Ok(nid) = eng.extract_node_id(&node_val) {
+                        let axis = match axis_val
+                            .0
+                            .as_ref()
+                            .and_then(Value::as_string)
+                            .and_then(|s| s.to_string().ok())
+                            .as_deref()
+                        {
+                            Some("horizontal") => DragAxis::Horizontal,
+                            Some("vertical") => DragAxis::Vertical,
+                            _ => DragAxis::Any,
+                        };
+                        reg.borrow_mut().set_node_drag_axis(nid, axis);
+                    }
+                },
+            )?,
         )?;
     }
 
@@ -808,7 +837,8 @@ mod tests {
         js.eval::<()>(
             r#"
             __lim_host_io.registerTextSelectionTarget(__root, true);
-            __lim_host_io.setNodeCapabilities(__root, 1 + 2 + 4 + 32 + 64);
+            __lim_host_io.setNodeCapabilities(__root, 1 + 2 + 4 + 32 + 64 + 128);
+            __lim_host_io.setNodeDragAxis(__root, 'horizontal');
             __lim_host_io.setPointerObservation(1 + 2);
             __lim_host_io.setPointerSlot(__ptrSlot);
             __lim_host_io.registerLocalPointerSlot(__root, __locSlot);
@@ -859,7 +889,28 @@ mod tests {
                 reg.node_capabilities(root)
                     .contains(NodeInteractionCapabilities::LONG_PRESS)
             );
+            assert!(
+                reg.node_capabilities(root)
+                    .contains(NodeInteractionCapabilities::CONTEXT_MENU)
+            );
+            assert_eq!(reg.node_drag_axis(root), DragAxis::Horizontal);
         }
+
+        js.eval::<()>(
+            r#"
+            __lim_host_io.setNodeDragAxis(__root, 'vertical');
+            "#,
+        )
+        .expect("vertical axis");
+        assert_eq!(registry.borrow().node_drag_axis(root), DragAxis::Vertical);
+
+        js.eval::<()>(
+            r#"
+            __lim_host_io.setNodeDragAxis(__root, null);
+            "#,
+        )
+        .expect("reset axis");
+        assert_eq!(registry.borrow().node_drag_axis(root), DragAxis::Any);
 
         let detail = PointerDetail {
             pointer_id: 7,

@@ -22,7 +22,8 @@ import {
   type PointerDetail,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { VirtualListController } from '../../components';
+import { computeVirtualSyncThreshold, type VirtualListController } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   LibraryVideoItemProjection,
   M4PageFrame,
@@ -32,7 +33,9 @@ import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
+  clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
@@ -51,6 +54,7 @@ import {
   edgeMargin,
 } from '../../theme/tokens';
 import {
+  WATCH_LATER_DESKTOP_ROW_GAP,
   WATCH_LATER_GATE_DEFAULT_ACTION,
   WATCH_LATER_GATE_DEFAULT_HINT,
   WATCH_LATER_MAX_WIDTH,
@@ -250,6 +254,7 @@ interface TestHarness {
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeSlots: Set<SlotHandle>;
   readonly activeScrolls: Set<number>;
+  readonly scrollThresholds: Map<number, number>;
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
@@ -315,6 +320,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeCapabilities = new Map<NodeHandle, number>();
   const activeScrolls = new Set<number>();
+  const scrollThresholds = new Map<number, number>();
   const activeElastics = new Set<number>();
   const activeSprings = new Set<number>();
   const activeMediaBindings = new Map<number, MediaBindingRecord>();
@@ -378,9 +384,21 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     },
     cancel() {},
     offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    subscribe(id, threshold) {
+      if (threshold !== undefined) {
+        scrollThresholds.set(id, threshold);
+      }
+    },
+    unsubscribe(id) {
+      scrollThresholds.delete(id);
+    },
+    setEventThreshold(id, threshold) {
+      scrollThresholds.set(id, threshold);
+    },
     destroy(id) {
       activeScrolls.delete(id);
       scrollOffsets.delete(id);
+      scrollThresholds.delete(id);
     },
   };
 
@@ -496,6 +514,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     clearScrollOffsetObservers();
     interactions.clearAll();
     resetA11yRegistry();
@@ -514,6 +533,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     a11yNodes,
     activeSlots,
     activeScrolls,
+    scrollThresholds,
     activeElastics,
     activeSprings,
     activeMediaBindings,
@@ -536,6 +556,7 @@ function assertZeroLeaks(harness: TestHarness): void {
   expect(harness.mock.liveReactiveCount()).toBe(0);
   expect(harness.mock.liveEffectCount()).toBe(0);
   expect(harness.activeScrolls.size).toBe(0);
+  expect(getPrimaryScrollId()).toBeNull();
   expect(harness.activeElastics.size).toBe(0);
   expect(harness.activeSprings.size).toBe(0);
   expect(harness.activeMediaBindings.size).toBe(0);
@@ -680,6 +701,29 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     expect(store.items()).toHaveLength(0);
     expect(store.playableCount()).toBe(0);
     expect(store.showQueue()).toBeFalse();
+    expect(store.loadFailure()).toBeNull();
+
+    // LoadFailure sync normalization + retry intent forwarding
+    intents.length = 0;
+    const failure: LoadFailure = {
+      phase: 'initial',
+      message: '网络连接失败',
+      retryable: true,
+    };
+    store.sync(makeProjection({ items: [] }), failure);
+    expect(store.loadFailure()).toEqual(failure);
+    store.retry();
+    store.retry('initial');
+    store.retry('refresh');
+    store.retry('append');
+    expect(intents).toEqual([
+      { kind: 'retry' },
+      { kind: 'retry', phase: 'initial' },
+      { kind: 'retry', phase: 'refresh' },
+      { kind: 'retry', phase: 'append' },
+    ]);
+    store.sync(makeProjection({ items: [] }), null);
+    expect(store.loadFailure()).toBeNull();
   });
 });
 
@@ -1186,13 +1230,29 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       }
     }
 
-    // Direct 44dp close remove button emits removeItem(1)
+    // Direct 44dp close remove button emits removeItem(1) on left-click only; right-click MUST NOT delete or trigger anything!
     const removeBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '移除 已下架的原视频',
     )[0]!;
     const removeStyle = harness.mock.getNodeStyle(removeBtn);
     expect(dimLength(removeStyle?.size?.width)).toBe(HIT_TARGET_MIN);
     expect(dimLength(removeStyle?.size?.height)).toBe(HIT_TARGET_MIN);
+
+    intents.length = 0;
+    expect(
+      harness.interactions.dispatchClick(removeBtn, makeSecondaryPointer(500, 260)),
+    ).toBeFalse();
+    expect(
+      harness.interactions.dispatchClick([removeBtn, deadCardNode], makeSecondaryPointer(500, 260)),
+    ).toBeTrue();
+    expect(intents).toEqual([]);
+
+    // Right-clicking ordinary action buttons (more menu / clean menu) never fires their onClick!
+    expect(
+      harness.interactions.dispatchClick(moreMenuBtn, makeSecondaryPointer(300, 260)),
+    ).toBeFalse();
+    expect(intents).toEqual([]);
+
     expect(harness.interactions.dispatchClick(removeBtn)).toBeTrue();
     expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'removeItem', index: 1 }]);
 
@@ -1238,8 +1298,16 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     flushAll();
 
     expect(listCtrl).not.toBeNull();
-    // 120 items / 5 cols = 24 rows; viewport 760px mounts only initial window + overscan (far below 120!)
+    // Primary scroll identity + O(1) fixedItemHeight path verification
+    const scrollId = listCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(scrollId);
+    const rowH = estimateWatchLaterRowHeight(1280, frame().width);
+    expect(harness.scrollThresholds.get(scrollId)).toBe(
+      computeVirtualSyncThreshold(rowH + WATCH_LATER_DESKTOP_ROW_GAP, 3),
+    );
+    // 120 items / 5 cols = 24 rows; O(1) linear totalHeight matches 24 * rowH + 23 * gap
     const initialWindow = listCtrl!.window();
+    expect(initialWindow.totalHeight).toBe(24 * rowH + 23 * WATCH_LATER_DESKTOP_ROW_GAP);
     expect(initialWindow.startIndex).toBe(0);
     expect(initialWindow.endIndex).toBeLessThan(12);
     expect(harness.activeMediaBindings.size).toBeLessThan(60);
@@ -1255,8 +1323,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     ).toHaveLength(0);
 
     // Scroll deep into the list via native scroll offset notification
-    const scrollId = listCtrl!.nativeController()!.id!;
-    const rowH = estimateWatchLaterRowHeight(1280, frame().width);
     notifyScrollOffsets([[scrollId, rowH * 18]]);
     flushAll();
 
@@ -1568,5 +1634,177 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     intents.length = 0;
     expect(harness.interactions.dispatchClick(cardB)).toBeFalse();
     expect(intents).toEqual([]);
+  });
+
+  test('uses fixedItemHeight O(1) stride even when empty and renders RetryState for initial/refresh/append load failures', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      proj: WatchLaterProjection,
+      loadFailure: LoadFailure | null = null,
+    ): WatchLaterPageAddress => ({
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      route: 'later',
+      params: {},
+      settings: { themeMode: 'light' },
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: proj.loading,
+      coarse: false,
+      failed: loadFailure !== null,
+      generation: '1',
+      loadFailure,
+      snapshot: {
+        empty: proj.items.length === 0,
+        hasGrid: proj.items.length > 0,
+        next: false,
+        pending: proj.pending,
+        authenticated: true,
+        userId: '10086',
+        frame: makeFrame(1280, 800),
+        watchLaterData: proj,
+      },
+    });
+
+    const address = signal<WatchLaterPageAddress>(
+      makeAddress(
+        makeProjection({
+          items: [],
+          totalCount: 0,
+          emptyText: '稍后再看列表为空',
+        }),
+        {
+          phase: 'initial',
+          message: '无法连接 B 站服务',
+          retryable: true,
+        },
+      ),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mountedSync: ((addr: WatchLaterPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountWatchLaterPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Even with 0 rows, fixedItemHeight computes threshold from rowHeight rather than variable fallback 72dp.
+    const primaryId = getPrimaryScrollId();
+    expect(primaryId).not.toBeNull();
+    const expectedRowH = estimateWatchLaterRowHeight(1280, makeFrame(1280, 800).width);
+    expect(harness.scrollThresholds.get(primaryId!)).toBe(
+      computeVirtualSyncThreshold(expectedRowH + WATCH_LATER_DESKTOP_ROW_GAP, 3),
+    );
+
+    // 1. Initial load failure shows RetryState and suppresses EmptyState ('稍后再看列表为空').
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '无法连接 B 站服务')).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '稍后再看列表为空')).toHaveLength(0);
+
+    const initialRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(initialRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 2. Refresh load failure keeps existing items visible and shows refresh RetryState banner.
+    intents.length = 0;
+    const refreshAddr = makeAddress(
+      makeProjection({
+        items: [makeVideoItem({ index: 0, title: '保留的稍后再看视频' })],
+        totalCount: 1,
+      }),
+      {
+        phase: 'refresh',
+        message: '刷新超时，请稍后重试',
+        retryable: true,
+      },
+    );
+    address(refreshAddr);
+    mountedSync!(refreshAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '保留的稍后再看视频'),
+    ).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '刷新超时，请稍后重试')).toHaveLength(1);
+    const refreshRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(refreshRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // 3. Append load failure keeps items visible and shows append RetryState footer bar.
+    intents.length = 0;
+    const appendAddr = makeAddress(
+      makeProjection({
+        items: [makeVideoItem({ index: 0, title: '保留的稍后再看视频' })],
+        totalCount: 1,
+      }),
+      {
+        phase: 'append',
+        message: '追加分页请求失败',
+        retryable: true,
+      },
+    );
+    address(appendAddr);
+    mountedSync!(appendAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '追加分页请求失败')).toHaveLength(1);
+    const appendRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(appendRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // Clearing loadFailure unmounts RetryState with zero leaks.
+    const okAddr = makeAddress(
+      makeProjection({
+        items: [makeVideoItem({ index: 0, title: '保留的稍后再看视频' })],
+        totalCount: 1,
+      }),
+      null,
+    );
+    address(okAddr);
+    mountedSync!(okAddr);
+    flushAll();
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '重试'),
+    ).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
   });
 });

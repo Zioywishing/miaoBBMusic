@@ -30,7 +30,7 @@ import type {
 } from '../../contracts/m2';
 import type { LimExtensionPanelGlobal } from '../../native/extensionPanel';
 import type { LimMotionGlobal } from '../../native/motion';
-import type { LimScrollGlobal } from '../../native/scroll';
+import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import type { MountedNativePage, NativePageContext } from '../../router/pages';
 import {
@@ -239,6 +239,7 @@ interface TestHarness {
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeCapabilities: Map<NodeHandle, number>;
+  readonly dragAxes: Map<NodeHandle, 'any' | 'horizontal' | 'vertical'>;
   readonly activePanelBindings: Map<number, PanelBindingRecord>;
   readonly panelBindCalls: Array<{ readonly id: number; readonly pluginId: string }>;
   readonly panelUpdateCalls: Array<{ readonly id: number; readonly pluginId: string }>;
@@ -270,6 +271,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
 
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeCapabilities = new Map<NodeHandle, number>();
+  const dragAxes = new Map<NodeHandle, 'any' | 'horizontal' | 'vertical'>();
   const activeScrolls = new Set<number>();
   const activeElastics = new Set<number>();
   const activeSprings = new Set<number>();
@@ -320,6 +322,9 @@ function setupHarness(width = 390, height = 844): TestHarness {
     },
     clearNodeCapabilities(node) {
       activeCapabilities.delete(node);
+    },
+    setNodeDragAxis(node, axis) {
+      dragAxes.set(node, axis);
     },
   };
 
@@ -501,6 +506,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_extension_panel = undefined;
@@ -520,6 +526,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     activeElastics,
     activeSprings,
     activeCapabilities,
+    dragAxes,
     activePanelBindings,
     panelBindCalls,
     panelUpdateCalls,
@@ -1093,6 +1100,139 @@ describe('PluginsView & mountPluginsPage', () => {
     expect(harness.findButtons('超分辨率')).toHaveLength(1);
     expect(harness.findButtons('空间音频')).toHaveLength(0);
   });
+
+  test('unifies host loadFailure and projection.error into RetryState, suppresses fake empty state, and sets primary scroll', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      pluginsData: PluginsCatalogProjection,
+      loadFailure: PluginsPageAddress['loadFailure'] = null,
+    ): PluginsPageAddress => ({
+      w: 1138,
+      h: 711,
+      viewportHeight: 711,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'plugins',
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: pluginsData.scanning,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: 'g1',
+      snapshot: {
+        empty: pluginsData.items.length === 0,
+        hasGrid: false,
+        next: false,
+        pending: pluginsData.scanning,
+        authenticated: true,
+        userId: '1',
+        frame: makeFrame(1138, 711),
+        pluginsData,
+      },
+    });
+
+    // 1. projection.error with empty items normalizes to initial RetryState and suppresses empty notice
+    const initialErrAddr = makeAddress({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '扫描插件目录失败',
+      attached: false,
+      preview: null,
+      items: [],
+    });
+    const addrSig = signal<PluginsPageAddress>(initialErrAddr);
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    let mountedRef: ReturnType<typeof mountPluginsPage> | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedRef = mountPluginsPage(scope, {
+          address: addrSig,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.activeScrolls.size).toBe(1);
+    expect(getPrimaryScrollId()).toBe(Array.from(harness.activeScrolls)[0]!);
+    expect(harness.findLiveTexts((t) => t === '加载失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '扫描插件目录失败')).toHaveLength(1);
+    expect(
+      harness.findLiveTexts((t) => t === '还没有安装插件。可从本机导入音效、视频处理或控制器。'),
+    ).toHaveLength(0);
+
+    harness.interactions.dispatchClick(harness.findButtons('重试')[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. projection.error with installed items normalizes to refresh banner and preserves items
+    const refreshProjErrAddr = makeAddress({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '刷新插件列表失败',
+      attached: false,
+      preview: null,
+      items: [sampleCatalogItem({ id: 'ext.a', name: '均衡器' })],
+    });
+    addrSig(refreshProjErrAddr);
+    mountedRef!.sync(refreshProjErrAddr);
+    flushAll();
+
+    expect(harness.findLiveTexts((t) => t === '刷新失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '刷新插件列表失败')).toHaveLength(1);
+    expect(harness.findButtons('均衡器')).toHaveLength(1);
+    harness.interactions.dispatchClick(harness.findButtons('重试')[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 3. Host loadFailure takes priority over projection.error (including append phase)
+    const hostPriorityAddr = makeAddress(
+      {
+        mbx: true,
+        busy: false,
+        scanning: false,
+        error: '旧的投影错误',
+        attached: false,
+        preview: null,
+        items: [sampleCatalogItem({ id: 'ext.a', name: '均衡器' })],
+      },
+      { phase: 'append', message: '宿主追加失败', retryable: true },
+    );
+    addrSig(hostPriorityAddr);
+    mountedRef!.sync(hostPriorityAddr);
+    flushAll();
+
+    expect(harness.findLiveTexts((t) => t === '加载更多失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '宿主追加失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '旧的投影错误')).toHaveLength(0);
+    harness.interactions.dispatchClick(harness.findButtons('重试')[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1413,6 +1553,9 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     const sliderNode = harness.findA11yNodes(
       (s) => s.role === A11yRole.Slider && s.label === '主增益',
     )[0]!;
+    // Parameter slider must declare horizontal drag axis to arbitrate with vertical ScrollView
+    expect(harness.dragAxes.get(sliderNode)).toBe('horizontal');
+    expect(getPrimaryScrollId()).toBe(Array.from(harness.activeScrolls)[0]!);
     const expectedRailW = PLUGIN_DETAIL_MAX_CONTENT_WIDTH - 20; // 620
     // Click at 20% of 620 = 124 -> quantizes [-12,12] step 3 to 0.25
     harness.interactions.dispatchClick(sliderNode, makePointer(expectedRailW * 0.2));
@@ -1758,6 +1901,8 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     const sliderHitNode = harness.findA11yNodes(
       (s) => s.role === A11yRole.Slider && s.label === 'panel-slider-1',
     )[0]!;
+    // ExtensionPanelSurface slider overlay must declare horizontal drag axis
+    expect(harness.dragAxes.get(sliderHitNode)).toBe('horizontal');
     expect(harness.findA11yNodes((s) => s.label === 'panel-hit-99')).toHaveLength(0);
 
     // Check Absolute positioning of hit overlays

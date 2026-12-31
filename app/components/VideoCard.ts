@@ -413,15 +413,22 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
   let cancelledByScroll = false;
 
   const interactive = useInteractive(scope, props.interactions, {
-    onClick: (handle, pointer) => {
-      if (pointer?.secondary === true) {
-        if (props.onContextMenu !== undefined) {
-          props.onContextMenu(resolveAnchorRect(handle, pointer, cardWidth(), totalHeight()));
-        }
-        return;
-      }
+    onClick: () => {
       props.onClick();
     },
+    ...(props.onContextMenu !== undefined
+      ? {
+          onContextMenu: (handle: NodeHandle, pointer: PointerDetail) => {
+            props.onContextMenu?.(resolveAnchorRect(handle, pointer, cardWidth(), totalHeight()));
+          },
+          onLongPress: (pointer: PointerDetail) => {
+            if (cancelledByScroll) return;
+            props.onContextMenu?.(
+              resolveAnchorRect(cardHandle, pointer, cardWidth(), totalHeight()),
+            );
+          },
+        }
+      : {}),
     onPressChange: (pressed, detail) => {
       if (pressed) {
         cancelledByScroll = false;
@@ -433,16 +440,6 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         cancelledByScroll = true;
       }
     },
-    ...(props.onContextMenu !== undefined
-      ? {
-          onLongPress: (pointer: PointerDetail) => {
-            if (cancelledByScroll) return;
-            props.onContextMenu?.(
-              resolveAnchorRect(cardHandle, pointer, cardWidth(), totalHeight()),
-            );
-          },
-        }
-      : {}),
     trackPress: true,
     trackHover: true,
     pressInScroll: true,

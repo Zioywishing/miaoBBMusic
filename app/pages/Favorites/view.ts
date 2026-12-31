@@ -35,6 +35,7 @@ import {
   Grid,
   Icon,
   Image,
+  RetryState,
   Row,
   ScrollView,
   Skeleton,
@@ -49,6 +50,7 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type {
   FavoritesFolderItemProjection,
   FavoritesMode,
@@ -777,18 +779,18 @@ function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): LimChild 
   let cancelledByScroll = false;
 
   const interactive = useInteractive(scope, props.interactions, {
-    onClick: (handle, pointer) => {
+    onClick: () => {
       const cur = props.item();
-      if (pointer?.secondary === true) {
-        if (!cur.unavailable && cur.hasMenu) {
-          props.onMenu(
-            resolveAnchorBoxTuple(handle ?? cardHandle, pointer, props.cardWidth(), coverHeight()),
-          );
-        }
-        return;
-      }
       if (!cur.unavailable && cur.canOpen) {
         props.onOpen();
+      }
+    },
+    onContextMenu: (handle, pointer) => {
+      const cur = props.item();
+      if (!cur.unavailable && cur.hasMenu) {
+        props.onMenu(
+          resolveAnchorBoxTuple(handle ?? cardHandle, pointer, props.cardWidth(), coverHeight()),
+        );
       }
     },
     onPressChange: (pressed, detail) => {
@@ -1221,6 +1223,11 @@ function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): LimChil
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onSelect(),
+    onContextMenu: (handle, pointer) => {
+      if (props.folder().hasMenu) {
+        props.onMenu(resolveAnchorBoxTuple(handle, pointer, props.cardWidth(), coverH()));
+      }
+    },
     trackPress: true,
     trackHover: true,
     pressInScroll: true,
@@ -1780,6 +1787,18 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
   const topTabItems = computed<readonly TabItem<FavoritesTopTabId>[]>(() =>
     props.store.topTabs().map((tab) => ({ id: tab.id, label: tab.label })),
   );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f?.phase === 'append' ? f : null;
+  });
 
   const branchKey = computed<FavoritesBranchKey>(() => {
     if (props.store.gate() !== null) return 'gate';
@@ -1851,6 +1870,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       branchScope,
       {
         axes: 'vertical',
+        primary: true,
         width: props.width,
         height: props.viewportHeight,
         contentStyle: () => {
@@ -1916,9 +1936,15 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       const l = localData();
       return l !== null && (l.folderLoading || (l.loading && l.videos.length === 0));
     });
-    const rows = computed(() =>
-      buildVideoRowSlices(localData()?.videos ?? [], isDetailLoading(), videoCols(), 'local-vid'),
-    );
+    const rows = computed(() => {
+      if (initialFailure() !== null) return [];
+      return buildVideoRowSlices(
+        localData()?.videos ?? [],
+        isDetailLoading(),
+        videoCols(),
+        'local-vid',
+      );
+    });
 
     function renderToolbarCard(headerScope: Scope): LimChild {
       const tiny = computed(() => props.width() <= FAVORITES_SMALL_BREAKPOINT);
@@ -2050,6 +2076,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
                   onChange: (val) => props.store.setLocalQuery(val),
                   onSubmit: (val) => props.store.setLocalQuery(val),
                   onClear: () => props.store.setLocalQuery(''),
+                  imeAction: 'search',
                   placeholder: fixed('搜收藏夹…'),
                   leadingIcon: fixed('search'),
                   clearable: fixed(true),
@@ -2129,7 +2156,8 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
     return VirtualList(paneScope, {
       items: rows,
       keyOf: (row) => row.key,
-      itemHeight: () => computeVideoRowHeight(opts.paneWidth(), props.width()),
+      fixedItemHeight: () => computeVideoRowHeight(opts.paneWidth(), props.width()),
+      primary: true,
       viewportHeight: opts.listHeight,
       width: opts.listWidth,
       gap: videoRowGap,
@@ -2147,9 +2175,35 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             shrink: 0,
           },
           opts.includeTopTabs ? renderTopTabs() : null,
-          renderToolbarCard(headerScope),
-          renderFilterBar(),
-          renderChildFolderChips(),
+          Show({
+            when: () => initialFailure() === null,
+            children: (hdrScope) =>
+              Column(
+                hdrScope,
+                {
+                  width: opts.paneWidth,
+                  gap: () => (isMobile() ? 16 : 20),
+                  shrink: 0,
+                },
+                renderToolbarCard(hdrScope),
+                renderFilterBar(),
+                renderChildFolderChips(),
+              ),
+          }),
+          Show({
+            when: refreshFailure,
+            children: (refreshScope) =>
+              RetryState(refreshScope, {
+                failure: refreshFailure,
+                onRetry: () => props.store.retry('refresh'),
+                busy: props.store.pending,
+                width: opts.paneWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: true,
+              }),
+          }),
         ),
       renderItem: (rowScope, row) =>
         Grid(
@@ -2186,42 +2240,79 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
               }),
           }),
         ),
-      footer: () =>
-        Show({
-          when: () => {
-            const l = localData();
-            if (l === null || isDetailLoading() || l.videos.length > 0) return false;
-            return l.canClearQuery || l.childFolders.length === 0;
-          },
-          children: (emptyScope) =>
-            Card(
-              emptyScope,
-              {
-                palette,
+      footer: (footerScope) =>
+        Column(
+          footerScope,
+          { width: opts.paneWidth, align: 'center', shrink: 0 },
+          Show({
+            when: initialFailure,
+            children: (retryScope) =>
+              RetryState(retryScope, {
+                failure: initialFailure,
+                onRetry: () => props.store.retry('initial'),
+                busy: props.store.pending,
                 width: opts.paneWidth,
-                radius: fixed(16),
-                background: () => palette().surface,
-                style: fixed({ flexShrink: 0 }),
-              },
-              EmptyState(emptyScope, {
-                icon: fixed('favorites'),
-                title: () =>
-                  localData()?.emptyText ||
-                  (props.store.localQuery().length > 0
-                    ? `当前收藏夹中没有匹配「${props.store.localQuery()}」的视频`
-                    : '这个收藏夹还是空的'),
-                actionLabel: () => (localData()?.canClearQuery ? '清除筛选' : undefined),
-                onAction: () => {
-                  if (localData()?.canClearQuery) {
-                    props.store.setLocalQuery('');
-                  }
-                },
                 palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
+                pressInScroll: true,
               }),
-            ),
-        }),
+          }),
+          Show({
+            when: () => {
+              if (initialFailure() !== null) return false;
+              const l = localData();
+              if (l === null || isDetailLoading() || l.videos.length > 0) return false;
+              return l.canClearQuery || l.childFolders.length === 0;
+            },
+            children: (emptyScope) =>
+              Card(
+                emptyScope,
+                {
+                  palette,
+                  width: opts.paneWidth,
+                  radius: fixed(16),
+                  background: () => palette().surface,
+                  style: fixed({ flexShrink: 0 }),
+                },
+                EmptyState(emptyScope, {
+                  icon: fixed('favorites'),
+                  title: () =>
+                    localData()?.emptyText ||
+                    (props.store.localQuery().length > 0
+                      ? `当前收藏夹中没有匹配「${props.store.localQuery()}」的视频`
+                      : '这个收藏夹还是空的'),
+                  actionLabel: () => (localData()?.canClearQuery ? '清除筛选' : undefined),
+                  onAction: () => {
+                    if (localData()?.canClearQuery) {
+                      props.store.setLocalQuery('');
+                    }
+                  },
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                }),
+              ),
+          }),
+          Show({
+            when: appendFailure,
+            children: (appendScope) =>
+              Column(
+                appendScope,
+                { width: opts.paneWidth, padding: { top: 16, bottom: 8 }, shrink: 0 },
+                RetryState(appendScope, {
+                  failure: appendFailure,
+                  onRetry: () => props.store.retry('append'),
+                  busy: props.store.pending,
+                  width: opts.paneWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
+          }),
+        ),
     });
   }
 
@@ -2236,6 +2327,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       branchScope,
       {
         axes: 'vertical',
+        primary: true,
         width: props.width,
         height: props.viewportHeight,
         contentStyle: () => {
@@ -2252,59 +2344,116 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       },
       renderTopTabs(),
       Show({
-        when: () =>
-          (localData()?.folders.length ?? 0) === 0 &&
-          (localData()?.loading === true || props.store.loading()),
-        fallback: (readyScope) =>
+        when: refreshFailure,
+        children: (refreshScope) =>
           Column(
-            readyScope,
-            { width: contentWidth, gap: 12, shrink: 0 },
-            Row(
-              readyScope,
-              { width: contentWidth, height: HIT_TARGET_MIN, align: 'center', justify: 'between' },
-              Text(readyScope, {
-                text: fixed('我的收藏夹'),
-                fontSize: fixed(15),
-                fontWeight: fixed(600),
-                color: () => color4f(palette().ink),
-                maxLines: fixed(1),
-              }),
-              Show({
-                when: () => localData()?.canCreate === true,
-                children: (plusScope) =>
-                  RoundIconButton(plusScope, {
-                    icon: 'plus',
-                    iconSize: 19,
-                    size: fixed(HIT_TARGET_MIN),
-                    a11yLabel: fixed('新建收藏夹'),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    onClick: (anchor) => props.store.createFolder('local', anchor),
-                  }),
-              }),
-            ),
-            Grid(
-              readyScope,
-              { columns: 2, columnGap: 12, rowGap: 20, width: contentWidth },
-              For({
-                each: () => localData()?.folders ?? [],
-                key: (folder) => folder.id,
-                children: (cardScope, folder) =>
-                  StackedFolderCard(cardScope, {
-                    folder,
-                    cardWidth: cardW,
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    onSelect: () => props.store.selectFolder('local', folder().id, false),
-                    onMenu: (anchor) => props.store.openFolderMenu('local', folder().id, anchor),
-                  }),
-              }),
-            ),
+            refreshScope,
+            { width: contentWidth, padding: { bottom: 16 }, shrink: 0 },
+            RetryState(refreshScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.pending,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
           ),
-        children: (skelScope) =>
-          StackedFolderSkeletonGrid(skelScope, '我的收藏夹', contentWidth, palette),
+      }),
+      Show({
+        when: initialFailure,
+        fallback: () =>
+          Show({
+            when: () =>
+              (localData()?.folders.length ?? 0) === 0 &&
+              (localData()?.loading === true || props.store.loading()),
+            fallback: (readyScope) =>
+              Column(
+                readyScope,
+                { width: contentWidth, gap: 12, shrink: 0 },
+                Row(
+                  readyScope,
+                  {
+                    width: contentWidth,
+                    height: HIT_TARGET_MIN,
+                    align: 'center',
+                    justify: 'between',
+                  },
+                  Text(readyScope, {
+                    text: fixed('我的收藏夹'),
+                    fontSize: fixed(15),
+                    fontWeight: fixed(600),
+                    color: () => color4f(palette().ink),
+                    maxLines: fixed(1),
+                  }),
+                  Show({
+                    when: () => localData()?.canCreate === true,
+                    children: (plusScope) =>
+                      RoundIconButton(plusScope, {
+                        icon: 'plus',
+                        iconSize: 19,
+                        size: fixed(HIT_TARGET_MIN),
+                        a11yLabel: fixed('新建收藏夹'),
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        onClick: (anchor) => props.store.createFolder('local', anchor),
+                      }),
+                  }),
+                ),
+                Grid(
+                  readyScope,
+                  { columns: 2, columnGap: 12, rowGap: 20, width: contentWidth },
+                  For({
+                    each: () => localData()?.folders ?? [],
+                    key: (folder) => folder.id,
+                    children: (cardScope, folder) =>
+                      StackedFolderCard(cardScope, {
+                        folder,
+                        cardWidth: cardW,
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        onSelect: () => props.store.selectFolder('local', folder().id, false),
+                        onMenu: (anchor) =>
+                          props.store.openFolderMenu('local', folder().id, anchor),
+                      }),
+                  }),
+                ),
+              ),
+            children: (skelScope) =>
+              StackedFolderSkeletonGrid(skelScope, '我的收藏夹', contentWidth, palette),
+          }),
+        children: (retryScope) =>
+          RetryState(retryScope, {
+            failure: initialFailure,
+            onRetry: () => props.store.retry('initial'),
+            busy: props.store.pending,
+            width: contentWidth,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: true,
+          }),
+      }),
+      Show({
+        when: appendFailure,
+        children: (appendScope) =>
+          Column(
+            appendScope,
+            { width: contentWidth, padding: { top: 16, bottom: 8 }, shrink: 0 },
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.pending,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
       }),
     );
   }
@@ -2324,16 +2473,17 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
         () => folder().active || folder().id === localData()?.activeFolderId,
       );
       const interactive = useInteractive(rowScope, props.interactions, {
-        onClick: (handle, pointer) => {
-          if (pointer?.secondary === true && folder().hasMenu) {
+        onClick: () => {
+          props.store.selectFolder('local', folder().id, true);
+        },
+        onContextMenu: (handle, pointer) => {
+          if (folder().hasMenu) {
             props.store.openFolderMenu(
               'local',
               folder().id,
               resolveAnchorBoxTuple(handle, pointer, railW(), 60),
             );
-            return;
           }
-          props.store.selectFolder('local', folder().id, true);
         },
         trackPress: true,
         trackHover: true,
@@ -2595,7 +2745,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
 
     const rows = computed(() => {
       const c = cloudData();
-      if (c === null || c.resourcesError) return [];
+      if (c === null || c.resourcesError || initialFailure() !== null) return [];
       return buildVideoRowSlices(c.videos, isInitialLoading(), videoCols(), 'cloud-vid');
     });
 
@@ -2774,6 +2924,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
                       onChange: (kw) => props.store.setCloudKeyword(kw),
                       onSubmit: (kw) => props.store.setCloudKeyword(kw),
                       onClear: () => props.store.setCloudKeyword(''),
+                      imeAction: 'search',
                       placeholder: fixed('搜收藏夹…'),
                       leadingIcon: fixed('search'),
                       clearable: fixed(true),
@@ -2824,7 +2975,8 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
     return VirtualList(paneScope, {
       items: rows,
       keyOf: (row) => row.key,
-      itemHeight: () => computeVideoRowHeight(opts.paneWidth(), props.width()),
+      fixedItemHeight: () => computeVideoRowHeight(opts.paneWidth(), props.width()),
+      primary: true,
       viewportHeight: opts.listHeight,
       width: opts.listWidth,
       gap: videoRowGap,
@@ -2870,7 +3022,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
               ),
           }),
           Show({
-            when: () => cloudData()?.resourcesError !== true,
+            when: () => cloudData()?.resourcesError !== true && initialFailure() === null,
             children: (detailHdrScope) =>
               Column(
                 detailHdrScope,
@@ -2878,6 +3030,20 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
                 renderCloudHeaderCard(detailHdrScope),
                 renderCloudOrderAndSearch(),
               ),
+          }),
+          Show({
+            when: refreshFailure,
+            children: (refreshScope) =>
+              RetryState(refreshScope, {
+                failure: refreshFailure,
+                onRetry: () => props.store.retry('refresh'),
+                busy: props.store.pending,
+                width: opts.paneWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: true,
+              }),
           }),
         ),
       renderItem: (rowScope, row) =>
@@ -2928,7 +3094,21 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
           footerScope,
           { width: opts.paneWidth, align: 'center', shrink: 0 },
           Show({
-            when: () => cloudData()?.resourcesError === true,
+            when: initialFailure,
+            children: (retryScope) =>
+              RetryState(retryScope, {
+                failure: initialFailure,
+                onRetry: () => props.store.retry('initial'),
+                busy: props.store.pending,
+                width: opts.paneWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: true,
+              }),
+          }),
+          Show({
+            when: () => initialFailure() === null && cloudData()?.resourcesError === true,
             children: (errScope) =>
               Card(
                 errScope,
@@ -2952,7 +3132,13 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
           Show({
             when: () => {
               const c = cloudData();
-              return c !== null && !c.resourcesError && !c.loading && c.videos.length === 0;
+              return (
+                initialFailure() === null &&
+                c !== null &&
+                !c.resourcesError &&
+                !c.loading &&
+                c.videos.length === 0
+              );
             },
             children: (emptyScope) =>
               Card(
@@ -2985,10 +3171,34 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
               ),
           }),
           Show({
+            when: appendFailure,
+            children: (appendScope) =>
+              Column(
+                appendScope,
+                { width: opts.paneWidth, padding: { top: 16, bottom: 8 }, shrink: 0 },
+                RetryState(appendScope, {
+                  failure: appendFailure,
+                  onRetry: () => props.store.retry('append'),
+                  busy: props.store.pending,
+                  width: opts.paneWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+              ),
+          }),
+          Show({
             when: () => {
               const c = cloudData();
               return (
-                c !== null && !c.resourcesError && c.hasMore && c.loading && c.videos.length > 0
+                initialFailure() === null &&
+                appendFailure() === null &&
+                c !== null &&
+                !c.resourcesError &&
+                c.hasMore &&
+                c.loading &&
+                c.videos.length > 0
               );
             },
             children: (moreScope) =>
@@ -3007,6 +3217,8 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             when: () => {
               const c = cloudData();
               return (
+                initialFailure() === null &&
+                appendFailure() === null &&
                 c !== null &&
                 !c.resourcesError &&
                 !c.hasMore &&
@@ -3042,6 +3254,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       branchScope,
       {
         axes: 'vertical',
+        primary: true,
         width: props.width,
         height: props.viewportHeight,
         contentStyle: () => {
@@ -3058,112 +3271,95 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       },
       renderTopTabs(),
       Show({
-        when: () =>
-          (cloudData()?.folders.length ?? 0) === 0 &&
-          (cloudData()?.loading === true || props.store.loading()),
+        when: refreshFailure,
+        children: (refreshScope) =>
+          Column(
+            refreshScope,
+            { width: contentWidth, padding: { bottom: 16 }, shrink: 0 },
+            RetryState(refreshScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.pending,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
+      Show({
+        when: initialFailure,
         fallback: () =>
           Show({
-            when: () => (cloudData()?.folders.length ?? 0) > 0,
-            fallback: (emptyScope) =>
-              Card(
-                emptyScope,
-                {
-                  palette,
-                  width: contentWidth,
-                  radius: fixed(16),
-                  background: () => palette().surface,
-                },
-                EmptyState(emptyScope, {
-                  icon: fixed('cloud'),
-                  title: fixed('还没有创建 B 站收藏夹'),
-                  actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
-                  onAction: () => props.store.createFolder('cloud'),
-                  palette,
-                  interactions: props.interactions,
-                  reduced: props.reduced,
-                }),
-              ),
-            children: (groupsScope) =>
-              Column(
-                groupsScope,
-                { width: contentWidth, gap: 24, shrink: 0 },
-                // Group 1: 我创建的
-                Column(
-                  groupsScope,
-                  { width: contentWidth, gap: 12, shrink: 0 },
-                  Row(
-                    groupsScope,
+            when: () =>
+              (cloudData()?.folders.length ?? 0) === 0 &&
+              (cloudData()?.loading === true || props.store.loading()),
+            fallback: () =>
+              Show({
+                when: () => (cloudData()?.folders.length ?? 0) > 0,
+                fallback: (emptyScope) =>
+                  Card(
+                    emptyScope,
                     {
+                      palette,
                       width: contentWidth,
-                      height: HIT_TARGET_MIN,
-                      align: 'center',
-                      justify: 'between',
+                      radius: fixed(16),
+                      background: () => palette().surface,
                     },
-                    Text(groupsScope, {
-                      text: fixed('我创建的'),
-                      fontSize: fixed(15),
-                      fontWeight: fixed(600),
-                      color: () => color4f(palette().ink),
-                      maxLines: fixed(1),
-                    }),
-                    Show({
-                      when: () => cloudData()?.canCreate === true,
-                      children: (plusScope) =>
-                        RoundIconButton(plusScope, {
-                          icon: 'plus',
-                          iconSize: 19,
-                          size: fixed(HIT_TARGET_MIN),
-                          a11yLabel: fixed('新建云端收藏夹'),
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                          onClick: (anchor) => props.store.createFolder('cloud', anchor),
-                        }),
+                    EmptyState(emptyScope, {
+                      icon: fixed('cloud'),
+                      title: fixed('还没有创建 B 站收藏夹'),
+                      actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
+                      onAction: () => props.store.createFolder('cloud'),
+                      palette,
+                      interactions: props.interactions,
+                      reduced: props.reduced,
                     }),
                   ),
-                  Grid(
+                children: (groupsScope) =>
+                  Column(
                     groupsScope,
-                    { columns: 2, columnGap: 12, rowGap: 20, width: contentWidth },
-                    For({
-                      each: props.store.cloudCreatedFolders,
-                      key: (folder) => folder.id,
-                      children: (cardScope, folder) =>
-                        StackedFolderCard(cardScope, {
-                          folder,
-                          cardWidth: cardW,
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                          onSelect: () => props.store.selectFolder('cloud', folder().id, false),
-                          onMenu: (anchor) =>
-                            props.store.openFolderMenu('cloud', folder().id, anchor),
-                        }),
-                    }),
-                  ),
-                ),
-                // Group 2: 我订阅的
-                Show({
-                  when: () => props.store.cloudSubscribedFolders().length > 0,
-                  children: (subScope) =>
+                    { width: contentWidth, gap: 24, shrink: 0 },
+                    // Group 1: 我创建的
                     Column(
-                      subScope,
+                      groupsScope,
                       { width: contentWidth, gap: 12, shrink: 0 },
                       Row(
-                        subScope,
-                        { width: contentWidth, height: HIT_TARGET_MIN, align: 'center' },
-                        Text(subScope, {
-                          text: fixed('我订阅的'),
+                        groupsScope,
+                        {
+                          width: contentWidth,
+                          height: HIT_TARGET_MIN,
+                          align: 'center',
+                          justify: 'between',
+                        },
+                        Text(groupsScope, {
+                          text: fixed('我创建的'),
                           fontSize: fixed(15),
                           fontWeight: fixed(600),
                           color: () => color4f(palette().ink),
                           maxLines: fixed(1),
                         }),
+                        Show({
+                          when: () => cloudData()?.canCreate === true,
+                          children: (plusScope) =>
+                            RoundIconButton(plusScope, {
+                              icon: 'plus',
+                              iconSize: 19,
+                              size: fixed(HIT_TARGET_MIN),
+                              a11yLabel: fixed('新建云端收藏夹'),
+                              palette,
+                              interactions: props.interactions,
+                              reduced: props.reduced,
+                              onClick: (anchor) => props.store.createFolder('cloud', anchor),
+                            }),
+                        }),
                       ),
                       Grid(
-                        subScope,
+                        groupsScope,
                         { columns: 2, columnGap: 12, rowGap: 20, width: contentWidth },
                         For({
-                          each: props.store.cloudSubscribedFolders,
+                          each: props.store.cloudCreatedFolders,
                           key: (folder) => folder.id,
                           children: (cardScope, folder) =>
                             StackedFolderCard(cardScope, {
@@ -3179,11 +3375,80 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
                         }),
                       ),
                     ),
-                }),
-              ),
+                    // Group 2: 我订阅的
+                    Show({
+                      when: () => props.store.cloudSubscribedFolders().length > 0,
+                      children: (subScope) =>
+                        Column(
+                          subScope,
+                          { width: contentWidth, gap: 12, shrink: 0 },
+                          Row(
+                            subScope,
+                            { width: contentWidth, height: HIT_TARGET_MIN, align: 'center' },
+                            Text(subScope, {
+                              text: fixed('我订阅的'),
+                              fontSize: fixed(15),
+                              fontWeight: fixed(600),
+                              color: () => color4f(palette().ink),
+                              maxLines: fixed(1),
+                            }),
+                          ),
+                          Grid(
+                            subScope,
+                            { columns: 2, columnGap: 12, rowGap: 20, width: contentWidth },
+                            For({
+                              each: props.store.cloudSubscribedFolders,
+                              key: (folder) => folder.id,
+                              children: (cardScope, folder) =>
+                                StackedFolderCard(cardScope, {
+                                  folder,
+                                  cardWidth: cardW,
+                                  palette,
+                                  interactions: props.interactions,
+                                  reduced: props.reduced,
+                                  onSelect: () =>
+                                    props.store.selectFolder('cloud', folder().id, false),
+                                  onMenu: (anchor) =>
+                                    props.store.openFolderMenu('cloud', folder().id, anchor),
+                                }),
+                            }),
+                          ),
+                        ),
+                    }),
+                  ),
+              }),
+            children: (skelScope) =>
+              StackedFolderSkeletonGrid(skelScope, '我创建的', contentWidth, palette),
           }),
-        children: (skelScope) =>
-          StackedFolderSkeletonGrid(skelScope, '我创建的', contentWidth, palette),
+        children: (retryScope) =>
+          RetryState(retryScope, {
+            failure: initialFailure,
+            onRetry: () => props.store.retry('initial'),
+            busy: props.store.pending,
+            width: contentWidth,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: true,
+          }),
+      }),
+      Show({
+        when: appendFailure,
+        children: (appendScope) =>
+          Column(
+            appendScope,
+            { width: contentWidth, padding: { top: 16, bottom: 8 }, shrink: 0 },
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.pending,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
       }),
     );
   }
@@ -3205,16 +3470,17 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
         () => folder().active || folder().id === cloudData()?.activeFolderId,
       );
       const interactive = useInteractive(rowScope, props.interactions, {
-        onClick: (handle, pointer) => {
-          if (pointer?.secondary === true && folder().hasMenu) {
+        onClick: () => {
+          props.store.selectFolder('cloud', folder().id, true);
+        },
+        onContextMenu: (handle, pointer) => {
+          if (folder().hasMenu) {
             props.store.openFolderMenu(
               'cloud',
               folder().id,
               resolveAnchorBoxTuple(handle, pointer, railInnerW, 56),
             );
-            return;
           }
-          props.store.selectFolder('cloud', folder().id, true);
         },
         trackPress: true,
         trackHover: true,
@@ -3565,22 +3831,85 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             }),
           ),
         children: (emptyScope) =>
-          Card(
+          ScrollView(
             emptyScope,
             {
-              palette,
+              axes: 'vertical',
+              primary: true,
               width: contentWidth,
-              radius: fixed(16),
-              background: () => palette().surface,
+              height: splitBodyHeight,
+              contentStyle: () => ({
+                padding: { bottom: t.LengthPercentage.length(geometry().paddingBottom) },
+              }),
             },
-            EmptyState(emptyScope, {
-              icon: fixed('cloud'),
-              title: fixed('还没有创建 B 站收藏夹'),
-              actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
-              onAction: () => props.store.createFolder('cloud'),
-              palette,
-              interactions: props.interactions,
-              reduced: props.reduced,
+            Show({
+              when: refreshFailure,
+              children: (refreshScope) =>
+                Column(
+                  refreshScope,
+                  { width: contentWidth, padding: { bottom: 16 }, shrink: 0 },
+                  RetryState(refreshScope, {
+                    failure: refreshFailure,
+                    onRetry: () => props.store.retry('refresh'),
+                    busy: props.store.pending,
+                    width: contentWidth,
+                    palette,
+                    interactions: props.interactions,
+                    reduced: props.reduced,
+                    pressInScroll: true,
+                  }),
+                ),
+            }),
+            Show({
+              when: initialFailure,
+              fallback: (cardScope) =>
+                Card(
+                  cardScope,
+                  {
+                    palette,
+                    width: contentWidth,
+                    radius: fixed(16),
+                    background: () => palette().surface,
+                  },
+                  EmptyState(cardScope, {
+                    icon: fixed('cloud'),
+                    title: fixed('还没有创建 B 站收藏夹'),
+                    actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
+                    onAction: () => props.store.createFolder('cloud'),
+                    palette,
+                    interactions: props.interactions,
+                    reduced: props.reduced,
+                  }),
+                ),
+              children: (retryScope) =>
+                RetryState(retryScope, {
+                  failure: initialFailure,
+                  onRetry: () => props.store.retry('initial'),
+                  busy: props.store.pending,
+                  width: contentWidth,
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: true,
+                }),
+            }),
+            Show({
+              when: appendFailure,
+              children: (appendScope) =>
+                Column(
+                  appendScope,
+                  { width: contentWidth, padding: { top: 16, bottom: 8 }, shrink: 0 },
+                  RetryState(appendScope, {
+                    failure: appendFailure,
+                    onRetry: () => props.store.retry('append'),
+                    busy: props.store.pending,
+                    width: contentWidth,
+                    palette,
+                    interactions: props.interactions,
+                    reduced: props.reduced,
+                    pressInScroll: true,
+                  }),
+                ),
             }),
           ),
       }),
@@ -3606,6 +3935,7 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
       branchScope,
       {
         axes: 'vertical',
+        primary: true,
         width: props.width,
         height: props.viewportHeight,
         contentStyle: () => {
@@ -3621,214 +3951,254 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
         },
       },
       renderTopTabs(),
-      Column(
-        branchScope,
-        { width: contentWidth, align: 'center', shrink: 0 },
-        Card(
-          branchScope,
-          {
-            palette,
-            width: cardW,
-            radius: fixed(16),
-            background: () => palette().surface,
-            padding: fixed({ top: 12, right: 16, bottom: 14, left: 16 }),
-          },
-          Row(
-            branchScope,
-            { width: innerW, minHeight: 36, align: 'center', justify: 'between', gap: 8 },
-            Text(branchScope, {
-              text: () => pickerData()?.title || '收藏到',
-              fontSize: fixed(16),
-              fontWeight: fixed(600),
-              color: () => color4f(palette().ink),
-              maxLines: fixed(1),
-              ellipsis: fixed(true),
-              a11yRole: fixed(A11yRole.Heading),
-              a11yLevel: fixed(2),
-              style: fixed({
-                flexGrow: 1,
-                flexShrink: 1,
-                minSize: { width: t.Dimension.length(0) },
-              }),
-            }),
-            Show({
-              when: () => pickerData()?.canCreate === true,
-              children: (plusScope) =>
-                RoundIconButton(plusScope, {
-                  icon: 'plus',
-                  iconSize: 17.6,
-                  size: fixed(36),
-                  a11yLabel: fixed('新建收藏夹'),
-                  color: () => color4f(palette().muted),
-                  palette,
-                  interactions: props.interactions,
-                  reduced: props.reduced,
-                  onClick: (anchor) =>
-                    props.store.createFolder(isCloudPicker() ? 'cloud' : 'local', anchor),
-                }),
+      Show({
+        when: refreshFailure,
+        children: (refreshScope) =>
+          Column(
+            refreshScope,
+            { width: contentWidth, align: 'center', padding: { bottom: 16 }, shrink: 0 },
+            RetryState(refreshScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.pending,
+              width: cardW,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
             }),
           ),
-          Show({
-            when: () => (pickerData()?.sourceTitle.length ?? 0) > 0,
-            children: (srcScope) =>
-              Column(
-                srcScope,
-                { width: innerW, padding: { top: 4, bottom: 8 } },
-                Text(srcScope, {
-                  text: () => pickerData()?.sourceTitle ?? '',
-                  fontSize: fixed(12.48),
-                  color: () => color4f(palette().muted),
+      }),
+      Show({
+        when: initialFailure,
+        fallback: (pickerCardScope) =>
+          Column(
+            pickerCardScope,
+            { width: contentWidth, align: 'center', shrink: 0 },
+            Card(
+              pickerCardScope,
+              {
+                palette,
+                width: cardW,
+                radius: fixed(16),
+                background: () => palette().surface,
+                padding: fixed({ top: 12, right: 16, bottom: 14, left: 16 }),
+              },
+              Row(
+                pickerCardScope,
+                { width: innerW, minHeight: 36, align: 'center', justify: 'between', gap: 8 },
+                Text(pickerCardScope, {
+                  text: () => pickerData()?.title || '收藏到',
+                  fontSize: fixed(16),
+                  fontWeight: fixed(600),
+                  color: () => color4f(palette().ink),
                   maxLines: fixed(1),
                   ellipsis: fixed(true),
+                  a11yRole: fixed(A11yRole.Heading),
+                  a11yLevel: fixed(2),
+                  style: fixed({
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    minSize: { width: t.Dimension.length(0) },
+                  }),
+                }),
+                Show({
+                  when: () => pickerData()?.canCreate === true,
+                  children: (plusScope) =>
+                    RoundIconButton(plusScope, {
+                      icon: 'plus',
+                      iconSize: 17.6,
+                      size: fixed(36),
+                      a11yLabel: fixed('新建收藏夹'),
+                      color: () => color4f(palette().muted),
+                      palette,
+                      interactions: props.interactions,
+                      reduced: props.reduced,
+                      onClick: (anchor) =>
+                        props.store.createFolder(isCloudPicker() ? 'cloud' : 'local', anchor),
+                    }),
                 }),
               ),
-          }),
-          Spacer({ height: 6 }),
-          // Loading / Error / Empty / Rows
-          Show({
-            when: isPickerLoading,
-            fallback: () =>
               Show({
-                when: () => props.store.pickerRows().length > 0,
-                fallback: () =>
-                  Show({
-                    when: () => pickerData()?.error === true,
-                    fallback: (emptyScope) =>
-                      Row(
-                        emptyScope,
-                        {
-                          width: innerW,
-                          height: HIT_TARGET_MIN,
-                          align: 'center',
-                          justify: 'center',
-                        },
-                        Text(emptyScope, {
-                          text: () => pickerData()?.emptyText || '暂无可用的收藏夹',
-                          fontSize: fixed(13),
-                          color: () => color4f(palette().muted),
-                          align: fixed('center'),
-                        }),
-                      ),
-                    children: (errScope) =>
-                      Row(
-                        errScope,
-                        {
-                          width: innerW,
-                          minHeight: HIT_TARGET_MIN,
-                          align: 'center',
-                          justify: 'between',
-                          gap: 12,
-                        },
-                        Text(errScope, {
-                          text: fixed('云端收藏夹加载失败'),
-                          fontSize: fixed(13),
-                          color: () => color4f(palette().muted),
-                          maxLines: fixed(1),
-                        }),
-                        Button(errScope, {
-                          variant: 'secondary',
-                          label: fixed('重试'),
-                          minHitHeight: 36,
-                          disabled: isPickerPending,
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                          onClick: () => props.store.pickerRetry(),
-                        }),
-                      ),
-                  }),
-                children: (rowsScope) =>
+                when: () => (pickerData()?.sourceTitle.length ?? 0) > 0,
+                children: (srcScope) =>
                   Column(
-                    rowsScope,
-                    { width: innerW, gap: () => (isOrganize() ? 0 : 3), shrink: 0 },
-                    For({
-                      each: props.store.pickerRows,
-                      key: (row) => row.id,
-                      children: (rScope, row) =>
-                        PickerRowView(rScope, {
-                          row,
-                          organize: isOrganize,
-                          cloud: isCloudPicker,
-                          pending: isPickerPending,
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                          onToggle: () => props.store.pickerToggle(row().index),
-                        }),
+                    srcScope,
+                    { width: innerW, padding: { top: 4, bottom: 8 } },
+                    Text(srcScope, {
+                      text: () => pickerData()?.sourceTitle ?? '',
+                      fontSize: fixed(12.48),
+                      color: () => color4f(palette().muted),
+                      maxLines: fixed(1),
+                      ellipsis: fixed(true),
                     }),
                   ),
               }),
-            children: (skelScope) =>
-              Column(
-                skelScope,
-                { width: innerW, gap: 3, shrink: 0 },
-                For({
-                  each: () => FOLDER_SKELETON_INDICES,
-                  key: (idx) => idx,
-                  children: (rScope, idx) =>
-                    Row(
-                      rScope,
-                      {
-                        width: innerW,
-                        height: HIT_TARGET_MIN,
-                        align: 'center',
-                        gap: 10,
-                        padding: { left: 10, right: 12 },
-                      },
-                      Skeleton(rScope, {
-                        width: fixed(18),
-                        height: fixed(18),
-                        radius: fixed(5),
-                        color: () => color4f(palette().soft),
+              Spacer({ height: 6 }),
+              // Loading / Error / Empty / Rows
+              Show({
+                when: isPickerLoading,
+                fallback: () =>
+                  Show({
+                    when: () => props.store.pickerRows().length > 0,
+                    fallback: () =>
+                      Show({
+                        when: () => pickerData()?.error === true,
+                        fallback: (emptyScope) =>
+                          Row(
+                            emptyScope,
+                            {
+                              width: innerW,
+                              height: HIT_TARGET_MIN,
+                              align: 'center',
+                              justify: 'center',
+                            },
+                            Text(emptyScope, {
+                              text: () => pickerData()?.emptyText || '暂无可用的收藏夹',
+                              fontSize: fixed(13),
+                              color: () => color4f(palette().muted),
+                              align: fixed('center'),
+                            }),
+                          ),
+                        children: (errScope) =>
+                          Row(
+                            errScope,
+                            {
+                              width: innerW,
+                              minHeight: HIT_TARGET_MIN,
+                              align: 'center',
+                              justify: 'between',
+                              gap: 12,
+                            },
+                            Text(errScope, {
+                              text: fixed('云端收藏夹加载失败'),
+                              fontSize: fixed(13),
+                              color: () => color4f(palette().muted),
+                              maxLines: fixed(1),
+                            }),
+                            Button(errScope, {
+                              variant: 'secondary',
+                              label: fixed('重试'),
+                              minHitHeight: 36,
+                              disabled: isPickerPending,
+                              palette,
+                              interactions: props.interactions,
+                              reduced: props.reduced,
+                              onClick: () => props.store.pickerRetry(),
+                            }),
+                          ),
                       }),
-                      Skeleton(rScope, {
-                        width: () =>
-                          Math.max(40, (innerW() - 84) * (PICKER_SKELETON_RATIOS[idx()] ?? 0.6)),
-                        height: fixed(14),
-                        radius: fixed(6),
-                        color: () => color4f(palette().soft),
+                    children: (rowsScope) =>
+                      Column(
+                        rowsScope,
+                        { width: innerW, gap: () => (isOrganize() ? 0 : 3), shrink: 0 },
+                        For({
+                          each: props.store.pickerRows,
+                          key: (row) => row.id,
+                          children: (rScope, row) =>
+                            PickerRowView(rScope, {
+                              row,
+                              organize: isOrganize,
+                              cloud: isCloudPicker,
+                              pending: isPickerPending,
+                              palette,
+                              interactions: props.interactions,
+                              reduced: props.reduced,
+                              onToggle: () => props.store.pickerToggle(row().index),
+                            }),
+                        }),
+                      ),
+                  }),
+                children: (skelScope) =>
+                  Column(
+                    skelScope,
+                    { width: innerW, gap: 3, shrink: 0 },
+                    For({
+                      each: () => FOLDER_SKELETON_INDICES,
+                      key: (idx) => idx,
+                      children: (rScope, idx) =>
+                        Row(
+                          rScope,
+                          {
+                            width: innerW,
+                            height: HIT_TARGET_MIN,
+                            align: 'center',
+                            gap: 10,
+                            padding: { left: 10, right: 12 },
+                          },
+                          Skeleton(rScope, {
+                            width: fixed(18),
+                            height: fixed(18),
+                            radius: fixed(5),
+                            color: () => color4f(palette().soft),
+                          }),
+                          Skeleton(rScope, {
+                            width: () =>
+                              Math.max(
+                                40,
+                                (innerW() - 84) * (PICKER_SKELETON_RATIOS[idx()] ?? 0.6),
+                              ),
+                            height: fixed(14),
+                            radius: fixed(6),
+                            color: () => color4f(palette().soft),
+                          }),
+                        ),
+                    }),
+                  ),
+              }),
+              // Footer: Cancel + Submit (non-organize pick mode)
+              Show({
+                when: () => !isOrganize(),
+                children: (footerScope) =>
+                  Column(
+                    footerScope,
+                    { width: innerW, padding: { top: 10 }, gap: 13.6, shrink: 0 },
+                    buildHorizontalDivider(palette),
+                    Row(
+                      footerScope,
+                      { width: innerW, align: 'center', justify: 'end', gap: 8 },
+                      Button(footerScope, {
+                        variant: 'secondary',
+                        label: fixed('取消'),
+                        minHitHeight: untrack(ctlHeight),
+                        disabled: () => pickerData()?.canCancel === false,
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        onClick: () => props.store.pickerCancel(),
+                      }),
+                      Button(footerScope, {
+                        variant: 'primary',
+                        label: () =>
+                          pickerData()?.submitLabel || (isPickerPending() ? '保存中…' : '完成'),
+                        minHitHeight: untrack(ctlHeight),
+                        disabled: () => pickerData()?.canSubmit === false || isPickerPending(),
+                        palette,
+                        interactions: props.interactions,
+                        reduced: props.reduced,
+                        onClick: () => props.store.pickerSubmit(),
                       }),
                     ),
-                }),
-              ),
-          }),
-          // Footer: Cancel + Submit (non-organize pick mode)
-          Show({
-            when: () => !isOrganize(),
-            children: (footerScope) =>
-              Column(
-                footerScope,
-                { width: innerW, padding: { top: 10 }, gap: 13.6, shrink: 0 },
-                buildHorizontalDivider(palette),
-                Row(
-                  footerScope,
-                  { width: innerW, align: 'center', justify: 'end', gap: 8 },
-                  Button(footerScope, {
-                    variant: 'secondary',
-                    label: fixed('取消'),
-                    minHitHeight: untrack(ctlHeight),
-                    disabled: () => pickerData()?.canCancel === false,
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    onClick: () => props.store.pickerCancel(),
-                  }),
-                  Button(footerScope, {
-                    variant: 'primary',
-                    label: () =>
-                      pickerData()?.submitLabel || (isPickerPending() ? '保存中…' : '完成'),
-                    minHitHeight: untrack(ctlHeight),
-                    disabled: () => pickerData()?.canSubmit === false || isPickerPending(),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    onClick: () => props.store.pickerSubmit(),
-                  }),
-                ),
-              ),
-          }),
-        ),
-      ),
+                  ),
+              }),
+            ),
+          ),
+        children: (retryScope) =>
+          Column(
+            retryScope,
+            { width: contentWidth, align: 'center', shrink: 0 },
+            RetryState(retryScope, {
+              failure: initialFailure,
+              onRetry: () => props.store.retry('initial'),
+              busy: props.store.pending,
+              width: cardW,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+          ),
+      }),
     );
   }
 
@@ -3998,7 +4368,11 @@ function readFavoritesFrame(address: FavoritesPageAddress): M4PageFrame {
 
 export function mountFavoritesPage(scope: Scope, ctx: FavoritesPageContext): MountedFavoritesPage {
   const initial = untrack(ctx.address);
-  const store = createFavoritesStore(toFavoritesProjection(initial), emitUiIntent);
+  const store = createFavoritesStore(
+    toFavoritesProjection(initial),
+    emitUiIntent,
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = FavoritesView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -4012,7 +4386,7 @@ export function mountFavoritesPage(scope: Scope, ctx: FavoritesPageContext): Mou
   return {
     node,
     sync(address: FavoritesPageAddress) {
-      store.sync(toFavoritesProjection(address));
+      store.sync(toFavoritesProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

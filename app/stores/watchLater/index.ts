@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   LibraryGateProjection,
   LibraryTopTabProjection,
@@ -16,6 +22,8 @@ export type {
   LibraryGateProjection,
   LibraryTopTabProjection,
   LibraryVideoItemProjection,
+  LoadFailure,
+  LoadFailurePhase,
   WatchLaterProjection,
 };
 
@@ -98,7 +106,9 @@ export interface WatchLaterStore {
   readonly showSkeleton: Accessor<boolean>;
   readonly coarse: Accessor<boolean>;
   readonly initialScrollY: Accessor<number>;
-  sync(input?: WatchLaterProjection | null): void;
+  readonly loadFailure: Accessor<LoadFailure | null>;
+  sync(input?: WatchLaterProjection | null, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   switchTopTab(tab: WatchLaterTopTabId): void;
   setFilter(filterPending: boolean): void;
   playAll(): void;
@@ -244,6 +254,7 @@ export function buildWatchLaterRows(
 export function createWatchLaterStore(
   initial?: WatchLaterProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): WatchLaterStore {
   const gateSig = signal<LibraryGateProjection | null>(DEFAULT_WATCH_LATER_PROJECTION.gate);
   const topTabsSig = signal<readonly LibraryTopTabProjection[]>(
@@ -265,6 +276,7 @@ export function createWatchLaterStore(
   const itemsSig = signal<readonly LibraryVideoItemProjection[]>(EMPTY_ITEMS);
   const coarseSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.coarse);
   const initialScrollYSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.initialScrollY);
+  const loadFailureSig = signal<LoadFailure | null>(normalizeLoadFailure(initialLoadFailure));
 
   const gate = computed<LibraryGateProjection | null>(() => gateSig());
   const requiresLogin = computed<boolean>(() => gateSig() !== null);
@@ -297,6 +309,7 @@ export function createWatchLaterStore(
   const items = computed<readonly LibraryVideoItemProjection[]>(() => itemsSig());
   const coarse = computed<boolean>(() => coarseSig());
   const initialScrollY = computed<number>(() => initialScrollYSig());
+  const loadFailure = computed<LoadFailure | null>(() => loadFailureSig());
 
   const playableCount = computed<number>(() => {
     const list = itemsSig();
@@ -327,7 +340,7 @@ export function createWatchLaterStore(
     emitIntent(intent);
   }
 
-  function sync(input?: WatchLaterProjection | null): void {
+  function sync(input?: WatchLaterProjection | null, rawLoadFailure?: LoadFailure | null): void {
     const src = input ?? DEFAULT_WATCH_LATER_PROJECTION;
     const nextGate: LibraryGateProjection | null =
       src.gate !== null
@@ -355,6 +368,7 @@ export function createWatchLaterStore(
     const nextItems = src.items.length === 0 ? EMPTY_ITEMS : src.items.slice();
     const nextCoarse = Boolean(src.coarse);
     const nextInitialScrollY = sanitizeScrollY(src.initialScrollY);
+    const nextLoadFailure = normalizeLoadFailure(rawLoadFailure);
 
     batch(() => {
       if (!sameGate(untrack(gateSig), nextGate)) gateSig(nextGate);
@@ -379,7 +393,14 @@ export function createWatchLaterStore(
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
         initialScrollYSig(nextInitialScrollY);
       }
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
     });
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase ? { phase } : {}) });
   }
 
   function findItem(index: number): LibraryVideoItemProjection | undefined {
@@ -472,7 +493,7 @@ export function createWatchLaterStore(
   }
 
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
   }
 
   return {
@@ -504,7 +525,9 @@ export function createWatchLaterStore(
     showSkeleton,
     coarse,
     initialScrollY,
+    loadFailure,
     sync,
+    retry,
     switchTopTab,
     setFilter,
     playAll,

@@ -244,6 +244,7 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
                 if (ev.phase === DragPhase.Cancel) return;
                 emitFromLocalX(ev.pointer.localPos?.[0]);
               },
+              dragAxis: 'horizontal',
               trackPress: true,
               trackHover: false,
               a11y: () => {

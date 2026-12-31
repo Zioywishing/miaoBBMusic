@@ -540,6 +540,7 @@ export interface LimHostIoGlobal {
   unregisterTextSelectionTarget?(node: NodeHandle): void;
   registerDragTarget?(node: NodeHandle): void;
   unregisterDragTarget?(node: NodeHandle): void;
+  setNodeDragAxis?(node: NodeHandle, axis: 'any' | 'horizontal' | 'vertical'): void;
   setNodeCapabilities?(node: NodeHandle, bits: number): void;
   clearNodeCapabilities?(node: NodeHandle): void;
   setPointerObservation?(maskBits: number): void;

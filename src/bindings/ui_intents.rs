@@ -252,10 +252,19 @@ pub(crate) enum WatchLaterActionOp {
     GoLogin,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LoadFailurePhase {
+    Initial,
+    Refresh,
+    Append,
+}
+
 /// Strictly validated closed-enum UI intent emitted from TS Signals widgets.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UiIntent {
     Action(Action),
+    Retry { phase: Option<LoadFailurePhase> },
     SettingsAction(SettingsActionOp),
     LoginAction(LoginActionOp),
     MessageAction(MessageActionOp),
@@ -1425,6 +1434,26 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(obj, "refresh", &["kind"])?;
             Ok(UiIntent::Action(Action::Refresh))
         }
+        "retry" => {
+            check_allowed_keys(obj, "retry", &["kind", "phase"])?;
+            let phase_val: JsValue<'_> = obj.get("phase").map_err(|e| format!("JsError: {e}"))?;
+            let phase = if phase_val.is_undefined() || phase_val.is_null() {
+                None
+            } else {
+                let raw = req_str_val(&phase_val, "phase", 16)?;
+                match raw.as_str() {
+                    "initial" => Some(LoadFailurePhase::Initial),
+                    "refresh" => Some(LoadFailurePhase::Refresh),
+                    "append" => Some(LoadFailurePhase::Append),
+                    other => {
+                        return Err(format!(
+                            "InvalidParams: unsupported retry phase '{other}'"
+                        ));
+                    }
+                }
+            };
+            Ok(UiIntent::Retry { phase })
+        }
         "run" => {
             check_allowed_keys(obj, "run", &["kind", "command"])?;
             let cmd_val: JsValue<'_> = obj.get("command").map_err(|e| format!("JsError: {e}"))?;
@@ -2288,10 +2317,33 @@ mod tests {
             __lim_ui_intents.emit({ kind: 'historyAction', op: 'resumeCloudHistory' });
             __lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'setFilter', pending: true });
             __lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'openCleanMenu', anchor: [10, 20, 44, 44] });
+            __lim_ui_intents.emit({ kind: 'retry' });
+            __lim_ui_intents.emit({ kind: 'retry', phase: 'initial' });
+            __lim_ui_intents.emit({ kind: 'retry', phase: 'refresh' });
+            __lim_ui_intents.emit({ kind: 'retry', phase: 'append' });
             "#,
         )?;
         let drained = store.borrow_mut().take_all();
-        assert_eq!(drained.len(), 10);
+        assert_eq!(drained.len(), 14);
+        assert!(matches!(drained[10], UiIntent::Retry { phase: None }));
+        assert!(matches!(
+            drained[11],
+            UiIntent::Retry {
+                phase: Some(LoadFailurePhase::Initial)
+            }
+        ));
+        assert!(matches!(
+            drained[12],
+            UiIntent::Retry {
+                phase: Some(LoadFailurePhase::Refresh)
+            }
+        ));
+        assert!(matches!(
+            drained[13],
+            UiIntent::Retry {
+                phase: Some(LoadFailurePhase::Append)
+            }
+        ));
         assert!(matches!(
             &drained[0],
             UiIntent::FavoritesAction(FavoritesActionOp::SwitchTopTab { tab: "cloud" })

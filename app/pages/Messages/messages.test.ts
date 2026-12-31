@@ -29,7 +29,9 @@ import type {
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
+  clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
@@ -417,6 +419,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     clearScrollOffsetObservers();
     interactions.clearAll();
     resetA11yRegistry();
@@ -1549,5 +1552,152 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     intents.length = 0;
     expect(harness.interactions.dispatchClick(actorBtn)).toBeFalse();
     expect(intents).toEqual([]);
+  });
+
+  test('renders RetryState for initial, refresh, and append LoadFailure, suppresses fake empty/end states, and sets primary scroll', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      messagesData: MessagesProjection,
+      loadFailure: MessagesPageAddress['loadFailure'] = null,
+    ): MessagesPageAddress => ({
+      w: 1138,
+      h: 711,
+      viewportHeight: 711,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      route: 'messages',
+      params: { tab: messagesData.tab },
+      settings: { themeMode: 'light' },
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: messagesData.loading,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: '1',
+      snapshot: {
+        frame: makeFrame(1138, 711),
+        messagesData,
+        empty: messagesData.items.length === 0,
+        hasGrid: false,
+        next: messagesData.hasMore,
+        pending: messagesData.loading,
+        authenticated: messagesData.authenticated,
+        userId: '10086',
+      },
+    });
+
+    // 1. Initial load failure: shows RetryState, suppresses EmptyState, click emits retry('initial')
+    const initialAddr = makeAddress(
+      makeProjection({ authenticated: true, tab: 'reply', loading: false, items: [] }),
+      { phase: 'initial', message: '消息加载超时', retryable: true },
+    );
+    const address = signal<MessagesPageAddress>(initialAddr);
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mountedSync: ((addr: MessagesPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountMessagesPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '消息加载超时')).toHaveLength(1);
+    // Fake EmptyState must be suppressed!
+    expect(harness.findA11yNodes((s) => s.label === '暂无回复消息')).toHaveLength(0);
+
+    const initialRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(initialRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Refresh failure with loaded items: shows top banner, keeps items, marks VirtualList primary
+    const refreshAddr = makeAddress(
+      makeProjection({
+        authenticated: true,
+        tab: 'reply',
+        hasMore: true,
+        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+      }),
+      { phase: 'refresh', message: '刷新消息失败', retryable: true },
+    );
+    address(refreshAddr);
+    mountedSync!(refreshAddr);
+    flushAll();
+
+    expect(harness.activeScrolls.size).toBe(1);
+    expect(getPrimaryScrollId()).toBe(Array.from(harness.activeScrolls)[0]!);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '刷新消息失败')).toHaveLength(1);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '已加载消息'),
+    ).toHaveLength(1);
+
+    const refreshRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(refreshRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 3. Append failure: shows footer RetryState bar, suppresses '已浏览全部消息', click emits retry('append')
+    const appendAddr = makeAddress(
+      makeProjection({
+        authenticated: true,
+        tab: 'reply',
+        hasMore: false,
+        appending: false,
+        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+      }),
+      { phase: 'append', message: '加载更多消息失败', retryable: true },
+    );
+    address(appendAddr);
+    mountedSync!(appendAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
+    ).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '加载更多消息失败')).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '已浏览全部消息')).toHaveLength(0);
+
+    const appendRetryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(appendRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // Unmount clears primary scroll and leaks zero resources
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
   });
 });

@@ -414,7 +414,7 @@ impl HostApp for MiaoBiliHostApp {
                 app.shortcuts = shortcuts;
                 app.active_contact = None;
                 app.pointer_cancel(engine);
-                app.cancel_composition();
+                app.cancel_composition_with_engine(Some(engine));
                 EventResult {
                     handled: true,
                     needs_redraw: app.dirty,
@@ -609,6 +609,7 @@ pub struct App {
     toast_ticket: u64,
     closing_notice: Option<Notice>,
     error: Option<String>,
+    error_phase: Option<crate::bindings::ui_intents::LoadFailurePhase>,
     retry: Option<Action>,
     toast: Option<(String, Instant)>,
     modal: Option<Modal>,
@@ -657,11 +658,11 @@ pub struct App {
     hover: Option<Target>,
     ts_hover: Option<NodeId>,
     ts_scroll_animating: bool,
-    ts_scroll_tracked: std::collections::HashMap<u32, f32>,
-    cached_primary_scroll: std::cell::Cell<Option<(NodeId, u32)>>,
     scroll_reset_token: u64,
     focus: Option<usize>,
     editor: Editor,
+    pending_ts_text_host_sync: Option<u32>,
+    pending_ts_text_blur: Option<u32>,
     suggestions: Value,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
@@ -823,6 +824,7 @@ impl App {
             toast_ticket: 0,
             closing_notice: None,
             error: None,
+            error_phase: None,
             retry: None,
             toast: None,
             modal: None,
@@ -865,11 +867,11 @@ impl App {
             hover: None,
             ts_hover: None,
             ts_scroll_animating: false,
-            ts_scroll_tracked: std::collections::HashMap::new(),
-            cached_primary_scroll: std::cell::Cell::new(None),
             scroll_reset_token: 0,
             focus: None,
             editor: Editor::default(),
+            pending_ts_text_host_sync: None,
+            pending_ts_text_blur: None,
             suggestions: Value::Null,
             suggest_at: None,
             safe: [0.; 4],
@@ -966,41 +968,17 @@ impl App {
     }
 
     pub(super) fn primary_ts_scroll_id(&self, engine: &UiEngine) -> Option<u32> {
+        let sid = self.scene.script.primary_scroll_id()?;
         let store = self.scene.script.scroll_store().borrow();
-        if store.is_empty() {
-            self.cached_primary_scroll.set(None);
+        let binding = store.get(sid)?;
+        if !engine.contains_node(binding.node?) {
             return None;
         }
-        if let Some((node, sid)) = self.cached_primary_scroll.get()
-            && engine.contains_node(node)
-            && store.find_by_node(node) == Some(sid)
-            && store.get(sid).is_some_and(|binding| {
-                matches!(
-                    binding.state.config().axes,
-                    lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
-                )
-            })
-        {
-            return Some(sid);
-        }
-        let mut stack = vec![self.scene.root];
-        while let Some(node) = stack.pop() {
-            if let Some(sid) = store.find_by_node(node)
-                && let Some(binding) = store.get(sid)
-                && matches!(
-                    binding.state.config().axes,
-                    lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
-                )
-            {
-                self.cached_primary_scroll.set(Some((node, sid)));
-                return Some(sid);
-            }
-            if let Ok(children) = engine.children(node) {
-                stack.extend(children.iter().rev().copied());
-            }
-        }
-        self.cached_primary_scroll.set(None);
-        None
+        matches!(
+            binding.state.config().axes,
+            lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
+        )
+        .then_some(sid)
     }
 
     pub(super) fn collect_page_offsets(&self, engine: &UiEngine) -> Offsets {
@@ -1032,8 +1010,7 @@ impl App {
         };
         if moved {
             self.scroll_reset_token = self.scroll_reset_token.saturating_add(1);
-            self.ts_scroll_tracked.insert(sid, 0.0);
-            let _ = self.scene.script.sync_scroll_offsets(engine, &[(sid, 0.0)]);
+            self.flush_ts_scroll_events(engine);
             self.moved();
             self.invalidate();
         }
@@ -1286,9 +1263,13 @@ impl App {
                 comp_start,
                 comp_end,
             } => {
-                if let Ok(Some(correction)) =
-                    self.editable_snapshot(id, text, [base, extent], [comp_start, comp_end])
-                {
+                if let Ok(Some(correction)) = self.editable_snapshot_with_engine(
+                    Some(engine),
+                    id,
+                    text,
+                    [base, extent],
+                    [comp_start, comp_end],
+                ) {
                     self.platform.push_command(PlatformCommand::CorrectEditor {
                         id,
                         revision,
@@ -1301,7 +1282,9 @@ impl App {
                 }
                 self.dirty
             }
-            PlatformEvent::EditorFocus { id, focused } => self.platform_editor_focus(id, focused),
+            PlatformEvent::EditorFocus { id, focused } => {
+                self.platform_editor_focus(engine, id, focused)
+            }
             PlatformEvent::ImageMemoryPressure(pressure) => {
                 self.images.set_pressure(pressure);
                 false
@@ -1591,7 +1574,7 @@ impl App {
             || self.pip
             || self.modal.is_some()
             || self.discussion.thread.is_some()
-            || self.editor.active
+            || self.wants_text()
             || !self.retained_pages.is_empty()
     }
     pub(crate) fn animated(&self) -> bool {
@@ -1851,8 +1834,8 @@ impl App {
         self.ts_scroll_animating = ts_scroll_active;
         if ts_scroll_active || was_ts_scrolling {
             self.moved();
-            self.sync_ts_scroll_offsets_after_step(engine, !ts_scroll_active);
         }
+        self.flush_ts_scroll_events(engine);
         match self
             .scene
             .script

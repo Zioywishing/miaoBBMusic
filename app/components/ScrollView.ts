@@ -11,8 +11,8 @@ import { ClipScope, HitMode, SlotKind, taffy } from '@lim/ui-core';
 import type { NodeHandle, TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
 import { LimNode, computed, createSlot, fixed, readProp } from '@lim/signals-runtime';
 import type { LimChild, NodeAttachment, Prop, Scope } from '@lim/signals-runtime';
-import { createScrollController } from '../native/scroll';
-import type { ScrollControllerHandle } from '../native/scroll';
+import { createScrollController, registerPrimaryScroll } from '../native/scroll';
+import type { ScrollControllerHandle, ScrollStateEvent } from '../native/scroll';
 import { isReactiveAccessor, mergeTaffyStyle, toTaffyDim } from './Flex';
 
 export interface ScrollViewProps {
@@ -20,6 +20,9 @@ export interface ScrollViewProps {
   readonly width?: Prop<number | '100%' | undefined> | undefined;
   readonly height?: Prop<number | '100%' | undefined> | undefined;
   readonly initialOffset?: readonly [number, number] | undefined;
+  readonly primary?: boolean | undefined;
+  readonly onScrollStateChange?: ((event: ScrollStateEvent) => void) | undefined;
+  readonly scrollEventThreshold?: number | undefined;
   readonly contentStyle?: Prop<TaffyStyle | undefined> | undefined;
   readonly style?: Prop<TaffyStyle | undefined> | undefined;
   readonly onScrollController?: ((ctrl: ScrollControllerHandle) => void) | undefined;
@@ -109,9 +112,19 @@ export function ScrollView(
       physics: { inertia: { deceleration: 5.0, minVelocity: 10.0 } },
       ...(props.initialOffset !== undefined ? { initialOffset: props.initialOffset } : {}),
     });
+
+    const unregisterPrimary =
+      props.primary === true && ctrl.id !== null ? registerPrimaryScroll(ctrl.id) : null;
+    const unsubscribeState =
+      props.onScrollStateChange !== undefined
+        ? ctrl.subscribe(props.onScrollStateChange, props.scrollEventThreshold)
+        : null;
+
     props.onScrollController?.(ctrl);
 
     return () => {
+      unsubscribeState?.();
+      unregisterPrimary?.();
       ctrl.destroy();
     };
   };

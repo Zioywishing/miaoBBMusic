@@ -26,7 +26,8 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { VirtualListController } from '../../components';
+import { computeVirtualSyncThreshold, type VirtualListController } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   FavoritesCloudProjection,
   FavoritesFolderItemProjection,
@@ -44,10 +45,20 @@ import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
+  clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
+import {
+  EMPTY_TEXT_EDIT_EFFECTS,
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type LimTextInputGlobal,
+  type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
+} from '../../native/textInput';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { DEFAULT_FAVORITES_TOP_TABS, createFavoritesStore } from '../../stores/favorites';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
@@ -64,6 +75,7 @@ import {
   computeFavoritesContentGeometry,
   computeLocalRailWidth,
   computeVideoGridColumns,
+  computeVideoRowHeight,
   mountFavoritesPage,
   type FavoritesPageAddress,
 } from './view';
@@ -75,6 +87,7 @@ interface TestGlobals {
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -454,6 +467,7 @@ interface TestHarness {
   readonly interactions: InteractionRegistry;
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
+  readonly scrollThresholds: Map<number, number>;
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
@@ -474,6 +488,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeCapabilities = new Map<NodeHandle, number>();
   const activeScrolls = new Set<number>();
+  const scrollThresholds = new Map<number, number>();
   const activeElastics = new Set<number>();
   const activeSprings = new Set<number>();
   const activeMediaBindings = new Map<number, MediaBindingRecord>();
@@ -536,9 +551,21 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     },
     cancel() {},
     offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    subscribe(id, threshold) {
+      if (threshold !== undefined) {
+        scrollThresholds.set(id, threshold);
+      }
+    },
+    unsubscribe(id) {
+      scrollThresholds.delete(id);
+    },
+    setEventThreshold(id, threshold) {
+      scrollThresholds.set(id, threshold);
+    },
     destroy(id) {
       activeScrolls.delete(id);
       scrollOffsets.delete(id);
+      scrollThresholds.delete(id);
     },
   };
 
@@ -681,6 +708,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     expect(mock.liveReactiveCount()).toBe(0);
     expect(mock.livePictureCount()).toBe(0);
     expect(activeScrolls.size).toBe(0);
+    expect(getPrimaryScrollId()).toBeNull();
     expect(activeElastics.size).toBe(0);
     expect(activeSprings.size).toBe(0);
     expect(activeMediaBindings.size).toBe(0);
@@ -693,9 +721,12 @@ function setupHarness(width = 1280, height = 800): TestHarness {
 
   function cleanup(): void {
     setTestUiIntentSink(null);
+    clearPrimaryScrolls();
     clearScrollOffsetObservers();
+    clearTextInputHostListeners();
     interactions.clearAll();
     resetA11yRegistry();
+    g.__lim_text_input = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
     g.__lim_scroll = undefined;
@@ -710,6 +741,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     interactions,
     a11yNodes,
     activeScrolls,
+    scrollThresholds,
     activeElastics,
     activeSprings,
     activeMediaBindings,
@@ -913,6 +945,30 @@ describe('createFavoritesStore', () => {
       followType: 2,
       followStatus: 0,
     });
+
+    // LoadFailure sync normalization + retry phase intents + append failure loadMore guard
+    emitted.length = 0;
+    const appendErr: LoadFailure = {
+      phase: 'append',
+      message: '追加收藏页失败',
+      retryable: true,
+    };
+    store.sync(makeProjection({ mode: 'cloud' }), appendErr);
+    expect(store.loadFailure()).toEqual(appendErr);
+    store.loadMore();
+    expect(emitted).toEqual([]);
+    store.retry();
+    store.retry('initial');
+    store.retry('refresh');
+    store.retry('append');
+    expect(emitted).toEqual([
+      { kind: 'retry' },
+      { kind: 'retry', phase: 'initial' },
+      { kind: 'retry', phase: 'refresh' },
+      { kind: 'retry', phase: 'append' },
+    ]);
+    store.sync(makeProjection({ mode: 'cloud' }), null);
+    expect(store.loadFailure()).toBeNull();
   });
 });
 
@@ -1775,7 +1831,433 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       false,
     );
 
-    // Unmount Scope -> strictly ZERO resource leaks across every subsystem!
+    // Full unmount -> strictly ZERO resource leaks across every subsystem!
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('wide Favorites sets getPrimaryScrollId() to right detail VirtualList (never left folder rail) and uses O(1) fixedItemHeight', () => {
+    const h = setupHarness(1440, 900);
+    activeHarness = h;
+    let detailCtrl: VirtualListController | null = null;
+
+    // 1. Wide Local Split: left rail starts loading (no rail ScrollView yet), then loads folders!
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'local',
+        loading: true,
+        local: makeLocalProjection({
+          folders: [],
+          videos: [],
+          loading: true,
+          folderLoading: false,
+        }),
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1440,
+        height: () => 900,
+        viewportHeight: () => 900,
+        frame: () => makeFrame(1440, 900),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+        onListController: (ctrl) => {
+          detailCtrl = ctrl;
+        },
+      }),
+    );
+    flushAll();
+
+    expect(detailCtrl).not.toBeNull();
+    const localDetailScrollId = detailCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(localDetailScrollId);
+
+    // Verify O(1) fixedItemHeight stride even when local video list is empty!
+    const geo = computeFavoritesContentGeometry(1440, makeFrame(1440, 900));
+    const localRailW = computeLocalRailWidth(geo.contentWidth);
+    const localDetailW = Math.max(240, geo.contentWidth - localRailW - 24);
+    const expectedLocalRowH = computeVideoRowHeight(localDetailW, 1440);
+    expect(h.scrollThresholds.get(localDetailScrollId)).toBe(
+      computeVirtualSyncThreshold(expectedLocalRowH + 21.6, 3),
+    );
+
+    // Populate folders so left rail ScrollView mounts AFTER right detail VirtualList!
+    store.sync(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          videos: Array.from({ length: 40 }, (_, i) => makeVideo(i)),
+        }),
+      }),
+    );
+    flushAll();
+
+    expect(h.activeScrolls.size).toBe(2);
+    const localRailIds = Array.from(h.activeScrolls).filter((id) => id !== localDetailScrollId);
+    expect(localRailIds).toHaveLength(1);
+    expect(getPrimaryScrollId()).toBe(localDetailScrollId);
+    expect(getPrimaryScrollId()).not.toBe(localRailIds[0]);
+
+    // Right-click on local rail folder row uses onContextMenu (never breaks left-click).
+    h.intents.length = 0;
+    h.clickA11y('精选音乐', { secondary: true });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({
+        kind: 'favoritesAction',
+        op: 'openFolderMenu',
+        scope: 'local',
+        folderId: 'local-music',
+      }),
+    );
+
+    // 2. Wide Cloud Split: left 264dp rail ScrollView MUST NOT steal primary scroll ID from right detail VirtualList!
+    detailCtrl = null;
+    store.sync(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({
+          videos: Array.from({ length: 30 }, (_, i) => makeVideo(i)),
+        }),
+      }),
+    );
+    flushAll();
+
+    expect(detailCtrl).not.toBeNull();
+    const cloudDetailScrollId = detailCtrl!.nativeController()!.id!;
+    expect(h.activeScrolls.size).toBe(2);
+    const cloudRailIds = Array.from(h.activeScrolls).filter((id) => id !== cloudDetailScrollId);
+    expect(cloudRailIds).toHaveLength(1);
+    expect(getPrimaryScrollId()).toBe(cloudDetailScrollId);
+    expect(getPrimaryScrollId()).not.toBe(cloudRailIds[0]);
+
+    const cloudDetailW = Math.max(240, geo.contentWidth - FAVORITES_CLOUD_RAIL_WIDTH - 24);
+    const expectedCloudRowH = computeVideoRowHeight(cloudDetailW, 1440);
+    expect(h.scrollThresholds.get(cloudDetailScrollId)).toBe(
+      computeVirtualSyncThreshold(expectedCloudRowH + 21.6, 3),
+    );
+
+    // Right-click on cloud rail folder row uses onContextMenu; right-click on video more/remove buttons is a zero-trigger no-op!
+    h.intents.length = 0;
+    h.clickA11y('私密灵感库', { secondary: true });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({
+        kind: 'favoritesAction',
+        op: 'openFolderMenu',
+        scope: 'cloud',
+        folderId: '1002',
+      }),
+    );
+
+    const moreBtn = h.findA11yNodes(
+      (s) =>
+        s.role === A11yRole.Button &&
+        typeof s.label === 'string' &&
+        s.label.startsWith('视频更多操作'),
+    )[0]!;
+    h.intents.length = 0;
+    expect(
+      h.interactions.dispatchClick(moreBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [50, 50],
+        downPos: [50, 50],
+        localPos: [5, 5],
+        timestampSecs: 1,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBe(false);
+    expect(h.intents).toEqual([]);
+
+    // 3. PGC Timeline: horizontal day strip ScrollView MUST NOT steal primary scroll ID from main VirtualList!
+    detailCtrl = null;
+    store.sync(makeProjection({ mode: 'timeline' }));
+    flushAll();
+    expect(detailCtrl).not.toBeNull();
+    const timelineScrollId = detailCtrl!.nativeController()!.id!;
+    expect(h.activeScrolls.size).toBe(2);
+    expect(getPrimaryScrollId()).toBe(timelineScrollId);
+
+    // 4. PGC Follow: right-click season card uses onContextMenu; right-click more button is a no-op!
+    detailCtrl = null;
+    store.sync(makeProjection({ mode: 'pgc' }));
+    flushAll();
+    expect(detailCtrl).not.toBeNull();
+    expect(getPrimaryScrollId()).toBe(detailCtrl!.nativeController()!.id!);
+    h.intents.length = 0;
+    h.clickA11y('追番作品第 1 季', { secondary: true });
+    expect(h.intents).toContainEqual(
+      expect.objectContaining({ kind: 'favoritesAction', op: 'openSeasonMenu', index: 0 }),
+    );
+    const pgcMoreBtn = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '更多操作 追番作品第 1 季',
+    )[0]!;
+    h.intents.length = 0;
+    expect(
+      h.interactions.dispatchClick(pgcMoreBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [50, 50],
+        downPos: [50, 50],
+        localPos: [5, 5],
+        timestampSecs: 1,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBe(false);
+    expect(h.intents).toEqual([]);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('focuses host IME with search action on local/cloud search inputs and renders RetryState for initial/refresh/append load failures', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+
+    const focusCalls: { readonly id: number; readonly opts: TextInputHostFocusOptions }[] = [];
+    const docs = new Map<number, string>();
+    let nextInputId = 1;
+    const makeSnap = (text: string): TextEditingSnapshot => ({
+      text,
+      selectionBase: text.length,
+      selectionExtent: text.length,
+      affinity: 'downstream',
+      composingStart: null,
+      composingEnd: null,
+      scrollX: 0,
+      canUndo: false,
+      canRedo: false,
+      revision: 1,
+    });
+    g.__lim_text_input = {
+      create: () => {
+        const id = nextInputId++;
+        docs.set(id, '');
+        return id;
+      },
+      destroy: (id) => docs.delete(id),
+      value: (id) => makeSnap(docs.get(id) ?? ''),
+      setText: (id, text) => {
+        const changed = (docs.get(id) ?? '') !== text;
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: changed };
+      },
+      setValue: (id, text) => {
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: true };
+      },
+      applyImeValue: (id, text) => {
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: true };
+      },
+      applyAction: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectPosition: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectWord: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginWordSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      clampViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      panViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      autoScrollVelocity: () => 0,
+      stepAutoScroll: () => ({ changed: false, scrollX: 0 }),
+      focus: (id, _node, opts) => {
+        focusCalls.push({ id, opts });
+      },
+      blur: () => {},
+      detach: () => {},
+      notifyProgrammaticSync: () => {},
+    };
+
+    const makeAddress = (
+      proj: FavoritesProjection,
+      loadFailure: LoadFailure | null = null,
+    ): FavoritesPageAddress => ({
+      route: 'favorites',
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 24,
+      bottom: 0,
+      mini: 0,
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: proj.loading,
+      failed: loadFailure !== null,
+      generation: '1',
+      loadFailure,
+      snapshot: {
+        favoritesData: proj,
+        frame: makeFrame(1280, 800),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: proj.pending,
+        authenticated: true,
+        userId: '10001',
+      },
+    });
+
+    const darkSig = signal(false);
+    const reducedSig = signal(false);
+    const addressSig = signal<FavoritesPageAddress>(makeAddress(makeProjection({ mode: 'local' })));
+    let mountedSync: ((addr: FavoritesPageAddress) => void) | null = null;
+
+    activeApp = mountInHarness(h, (scope) => {
+      const mounted = mountFavoritesPage(scope, {
+        address: addressSig,
+        dark: darkSig,
+        reduced: reducedSig,
+        interactions: h.interactions,
+      });
+      mountedSync = mounted.sync;
+      return mounted.node;
+    });
+    flushAll();
+
+    const syncPage = (proj: FavoritesProjection, loadFailure: LoadFailure | null = null) => {
+      const next = makeAddress(proj, loadFailure);
+      addressSig(next);
+      mountedSync!(next);
+      flushAll();
+    };
+
+    // 1. Local filter TextInput focuses host IME with search: true and emits setLocalQuery.
+    const localSearch = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
+    h.interactions.dispatchClick(localSearch);
+    flushAll();
+    expect(focusCalls.length).toBeGreaterThanOrEqual(1);
+    expect(focusCalls[focusCalls.length - 1]!.opts.search).toBe(true);
+    const localInputId = focusCalls[focusCalls.length - 1]!.id;
+    docs.set(localInputId, 'Skia');
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: localInputId });
+    dispatchTextInputHostEvent({ kind: 'submit', controllerId: localInputId });
+    flushAll();
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'setLocalQuery',
+      query: 'Skia',
+    });
+
+    // 2. Local initial failure shows RetryState and suppresses EmptyState ('这个收藏夹还是空的').
+    h.intents.length = 0;
+    syncPage(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          videos: [],
+          childFolders: [],
+          emptyText: '这个收藏夹还是空的',
+        }),
+      }),
+      { phase: 'initial', message: '本地收藏夹读取失败', retryable: true },
+    );
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '本地收藏夹读取失败')).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '这个收藏夹还是空的')).toHaveLength(0);
+    h.clickA11y('重试');
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 3. Cloud wide split initial failure when no folders exist suppresses '还没有创建 B 站收藏夹'!
+    h.intents.length = 0;
+    syncPage(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ folders: [], activeFolderId: '', videos: [] }),
+      }),
+      { phase: 'initial', message: '断网无法加载云端收藏夹', retryable: true },
+    );
+    expect(getPrimaryScrollId()).not.toBeNull();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '还没有创建 B 站收藏夹')).toHaveLength(0);
+    h.clickA11y('重试');
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 4. Cloud search input focuses host IME with search: true + refresh failure banner keeps videos visible!
+    h.intents.length = 0;
+    syncPage(makeProjection({ mode: 'cloud' }), {
+      phase: 'refresh',
+      message: '收藏夹刷新失败',
+      retryable: true,
+    });
+    const cloudSearch = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
+    h.interactions.dispatchClick(cloudSearch);
+    flushAll();
+    expect(focusCalls[focusCalls.length - 1]!.opts.search).toBe(true);
+    const cloudInputId = focusCalls[focusCalls.length - 1]!.id;
+    docs.set(cloudInputId, '前端');
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: cloudInputId });
+    dispatchTextInputHostEvent({ kind: 'submit', controllerId: cloudInputId });
+    flushAll();
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'setCloudKeyword',
+      keyword: '前端',
+    });
+
+    h.intents.length = 0;
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '云端精选一'),
+    ).toHaveLength(1);
+    h.clickA11y('重试');
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // 5. Cloud append failure shows footer RetryState and suppresses end-of-list footerText ('已浏览全部内容')!
+    h.intents.length = 0;
+    syncPage(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({ hasMore: false, footerText: '已浏览全部内容' }),
+      }),
+      { phase: 'append', message: '追加云端收藏视频失败', retryable: true },
+    );
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
+    ).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '追加云端收藏视频失败')).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '已浏览全部内容')).toHaveLength(0);
+    h.clickA11y('重试');
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // 6. PGC append failure suppresses PGC footerText and emits retry('append').
+    h.intents.length = 0;
+    syncPage(
+      makeProjection({
+        mode: 'pgc',
+        pgc: makePgcProjection({ hasMore: false, footerText: '已显示全部 2 部' }),
+      }),
+      { phase: 'append', message: '追加追番列表失败', retryable: true },
+    );
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
+    ).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.label === '已显示全部 2 部')).toHaveLength(0);
+    h.clickA11y('重试');
+    expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
     activeApp.unmount();
     activeApp = null;
     h.assertZeroLeaks();

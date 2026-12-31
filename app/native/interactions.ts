@@ -8,7 +8,18 @@
 import { batch, flushAll } from '@lim/signals-runtime';
 import { InteractionRegistry } from '@lim/signals-widgets';
 import type { StandardInteractionBridge } from '@lim/signals-widgets';
-import { clearScrollOffsetObservers, notifyScrollOffsets } from './scroll';
+import {
+  clearPrimaryScrolls,
+  clearScrollStateListeners,
+  dispatchScrollStateEvents,
+  setPrimaryScrollReporter,
+  type ScrollStateEvent,
+} from './scroll';
+import {
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type TextInputHostEvent,
+} from './textInput';
 
 export type ShellMenuKey =
   | 'Up'
@@ -35,11 +46,13 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
-  syncScrollOffsets(updates: readonly (readonly [number, number])[]): void;
+  dispatchScrollEvents(events: readonly ScrollStateEvent[]): void;
+  dispatchTextInputHostEvent(event: TextInputHostEvent): boolean;
 }
 
 interface InteractionsGlobalScope {
   __lim_interactions?: AppInteractionBridge | undefined;
+  __limSetPrimaryScroll?: ((id: number | null) => void) | undefined;
 }
 
 const g = globalThis as unknown as InteractionsGlobalScope;
@@ -96,9 +109,13 @@ export function createAppInteractions(): AppInteractions {
       runBatched(() => handler(scrollable));
       return navInspectReader !== null ? navInspectReader() : null;
     },
-    syncScrollOffsets(updates: readonly (readonly [number, number])[]): void {
-      if (!Array.isArray(updates) || updates.length === 0) return;
-      runBatched(() => notifyScrollOffsets(updates));
+    dispatchScrollEvents(events: readonly ScrollStateEvent[]): void {
+      if (!Array.isArray(events) || events.length === 0) return;
+      runBatched(() => dispatchScrollStateEvents(events));
+    },
+    dispatchTextInputHostEvent(event: TextInputHostEvent): boolean {
+      if (!event || typeof event !== 'object') return false;
+      return runBatched(() => dispatchTextInputHostEvent(event));
     },
   };
 
@@ -116,6 +133,9 @@ export function createAppInteractions(): AppInteractions {
     },
     installGlobal(): () => void {
       g.__lim_interactions = bridge;
+      setPrimaryScrollReporter((id) => {
+        g.__limSetPrimaryScroll?.(id);
+      });
       let uninstalled = false;
       return () => {
         if (uninstalled) return;
@@ -126,8 +146,11 @@ export function createAppInteractions(): AppInteractions {
         if (g.__lim_interactions === bridge) {
           g.__lim_interactions = undefined;
         }
+        setPrimaryScrollReporter(null);
+        clearPrimaryScrolls();
         registry.clearAll();
-        clearScrollOffsetObservers();
+        clearScrollStateListeners();
+        clearTextInputHostListeners();
       };
     },
   };

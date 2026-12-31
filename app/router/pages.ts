@@ -112,6 +112,7 @@ export { relationsHeading } from '../pages/Space';
 export type NativePageAddress = ShellState & {
   readonly viewportHeight: number;
   readonly failed: boolean;
+  readonly loadFailure?: import('../contracts/loadFailure').LoadFailure | null | undefined;
   readonly generation: string;
 };
 

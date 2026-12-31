@@ -12,7 +12,12 @@ import { compose, mountNativePage, resolveNativeRoute } from '../router/pages';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import type { ShellState } from './Shell';
 
-type Address = ShellState & { viewportHeight: number; failed: boolean; generation: string };
+type Address = ShellState & {
+  viewportHeight: number;
+  failed: boolean;
+  loadFailure?: import('../contracts/loadFailure').LoadFailure | null | undefined;
+  generation: string;
+};
 
 // A committed section owns exactly one empty attachment. Never cache a VM
 // handle beyond its scope or reuse another screen's native binding.

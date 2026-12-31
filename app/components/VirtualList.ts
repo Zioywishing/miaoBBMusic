@@ -7,11 +7,12 @@
  * scroll out of the active window.
  */
 
-import { taffy } from '@lim/ui-core';
-import type { TaffyStyle } from '@lim/ui-core';
-import { For, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
+import { HitMode, taffy } from '@lim/ui-core';
+import type { TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
+import { For, LimNode, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
 import type { Accessor, LimChild, Prop, Scope } from '@lim/signals-runtime';
-import { registerScrollOffsetObserver, type ScrollControllerHandle } from '../native/scroll';
+import { observeNodeLayout } from '../native/layoutMeasure';
+import type { ScrollControllerHandle, ScrollStateEvent } from '../native/scroll';
 import { SPRING_PRESETS } from '../theme/motion';
 import { Column, Spacer, isReactiveAccessor, resolveMaybeProp } from './Flex';
 import type { MaybeProp, SpacingInput } from './Flex';
@@ -37,8 +38,11 @@ export interface ComputeLinearWindowOptions {
 export interface VirtualListProps<T> {
   readonly items: Accessor<readonly T[]>;
   readonly keyOf: (item: T, index: number) => string | number;
-  readonly itemHeight: number | ((item: T, index: number) => number);
+  readonly fixedItemHeight?: number | Accessor<number> | undefined;
+  readonly itemHeightOf?: ((item: T, index: number) => number) | undefined;
+  readonly itemHeight?: number | ((item: T, index: number) => number) | undefined;
   readonly viewportHeight: Accessor<number>;
+  readonly primary?: boolean | undefined;
   readonly width?: Prop<number | '100%' | undefined> | undefined;
   readonly gap?: MaybeProp<number | undefined> | undefined;
   readonly overscan?: number | undefined;
@@ -71,6 +75,7 @@ interface VirtualSliceItem<T> {
 
 const DEFAULT_OVERSCAN = 3;
 const DEFAULT_END_REACHED_THRESHOLD = 420;
+const DEFAULT_VARIABLE_ITEM_HEIGHT = 72;
 const SCROLL_SPRING_STIFFNESS = SPRING_PRESETS.standard.stiffness;
 const SCROLL_SPRING_DAMPING = SPRING_PRESETS.standard.damping;
 
@@ -82,6 +87,31 @@ function sanitizeNonNegative(value: number | undefined, fallback = 0): number {
 function sanitizeCount(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.max(0, Math.floor(value));
+}
+
+export function computeVirtualSyncThreshold(stride: number, overscan: number): number {
+  const safeOverscan = Number.isFinite(overscan) ? Math.max(0, Math.floor(overscan)) : 0;
+  if (safeOverscan === 0) return 16;
+  const safeStride = sanitizeNonNegative(stride);
+  const raw = safeOverscan * safeStride * 0.4;
+  const upper = Math.max(24, safeOverscan * safeStride * 0.5);
+  return Math.max(16, Math.min(upper, raw));
+}
+
+function extractPaddingTop(padding: SpacingInput | undefined): number {
+  if (padding === undefined) return 0;
+  if (typeof padding === 'number') return sanitizeNonNegative(padding);
+  return sanitizeNonNegative(padding.top);
+}
+
+function buildHeaderWrapperStyle(): TaffyStyleFull {
+  const t = taffy();
+  const st = t.Style.default();
+  st.display = t.Display.Flex;
+  st.flexDirection = t.FlexDirection.Column;
+  st.flexShrink = 0;
+  st.size.width = t.Dimension.percent(1);
+  return st;
 }
 
 function buildPrefixOffsets(
@@ -282,36 +312,98 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
   );
 
   const offsetSig = signal(initialY);
+  const headerHeightSig = signal(0);
+  let unobserveHeader: (() => void) | null = null;
   let nativeCtrl: ScrollControllerHandle | null = null;
   let detachScrollObserver: (() => void) | null = null;
+  let nativeMaxOffsetY: number | null = null;
   let notifiedController = false;
   let endReachedFired = false;
 
   const resolvedGap = computed(() => sanitizeNonNegative(resolveMaybeProp(props.gap)));
+  const paddingTopAcc = computed(() => extractPaddingTop(resolveMaybeProp(props.padding)));
+  const listOriginY = computed(() => paddingTopAcc() + headerHeightSig());
+
+  const usesFixedHeight =
+    props.fixedItemHeight !== undefined ||
+    (props.itemHeightOf === undefined && typeof props.itemHeight !== 'function');
+
+  const fixedHeightAcc: Accessor<number> | null = usesFixedHeight
+    ? computed(() => {
+        if (props.fixedItemHeight !== undefined) {
+          return sanitizeNonNegative(
+            typeof props.fixedItemHeight === 'function'
+              ? props.fixedItemHeight()
+              : props.fixedItemHeight,
+          );
+        }
+        return sanitizeNonNegative(
+          typeof props.itemHeight === 'number' ? props.itemHeight : undefined,
+        );
+      })
+    : null;
+
+  const variableHeightFn = usesFixedHeight
+    ? null
+    : (props.itemHeightOf ?? (props.itemHeight as (item: T, index: number) => number));
 
   const variableOffsets =
-    typeof props.itemHeight === 'function'
+    variableHeightFn !== null
       ? computed(() => {
           const list = props.items();
-          const fn = props.itemHeight as (item: T, index: number) => number;
-          return buildPrefixOffsets(list.length, (idx) => fn(list[idx]!, idx), resolvedGap());
+          return buildPrefixOffsets(
+            list.length,
+            (idx) => variableHeightFn(list[idx]!, idx),
+            resolvedGap(),
+          );
         })
       : null;
+
+  const estimatedStride = computed(() => {
+    const gap = resolvedGap();
+    if (fixedHeightAcc !== null) {
+      return fixedHeightAcc() + gap;
+    }
+    if (variableOffsets !== null) {
+      const offsets = variableOffsets();
+      const count = offsets.length - 1;
+      if (count > 0) {
+        const total = offsets[count]!;
+        if (total > 0) {
+          return (total + gap) / count;
+        }
+      }
+    }
+    return DEFAULT_VARIABLE_ITEM_HEIGHT + gap;
+  });
+
+  const syncThresholdAcc = computed(() => computeVirtualSyncThreshold(estimatedStride(), overscan));
 
   const windowAcc = computed<VirtualWindow>((prev) => {
     const list = props.items();
     const gap = resolvedGap();
-    const vpH = props.viewportHeight();
+    const vpH = sanitizeNonNegative(props.viewportHeight());
     const scrollTop = offsetSig();
+    const originY = listOriginY();
+    const localScrollTop = Math.max(0, scrollTop - originY);
+    const visibleEndInList = Math.max(0, scrollTop + vpH - originY);
+    const effectiveVpH = Math.max(0, visibleEndInList - localScrollTop);
 
     const next =
       variableOffsets !== null
-        ? computeWindowFromOffsets(variableOffsets(), list.length, scrollTop, vpH, gap, overscan)
+        ? computeWindowFromOffsets(
+            variableOffsets(),
+            list.length,
+            localScrollTop,
+            effectiveVpH,
+            gap,
+            overscan,
+          )
         : computeLinearWindow({
             itemCount: list.length,
-            scrollTop,
-            viewportHeight: vpH,
-            itemHeight: props.itemHeight as number,
+            scrollTop: localScrollTop,
+            viewportHeight: effectiveVpH,
+            itemHeight: fixedHeightAcc!(),
             gap,
             overscan,
           });
@@ -339,14 +431,20 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     return slice;
   });
 
-  // Reset end-reached deduplication whenever the backing list length changes.
+  // Reset end-reached deduplication and stale native maxOffset whenever list length changes.
   watch(
     scope,
     () => props.items().length,
     () => {
       endReachedFired = false;
+      nativeMaxOffsetY = null;
     },
   );
+
+  // Dynamically adjust native scroll sync threshold when row stride changes.
+  watch(scope, syncThresholdAcc, (nextThreshold) => {
+    nativeCtrl?.setEventThreshold(nextThreshold);
+  });
 
   const checkEndReached = (y: number): void => {
     const cb = props.onEndReached;
@@ -356,9 +454,15 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
       endReachedFired = false;
       return;
     }
-    const win = untrack(() => windowAcc());
-    const vpH = sanitizeNonNegative(untrack(() => props.viewportHeight()));
-    const remaining = Math.max(0, win.totalHeight - (y + vpH));
+    let remaining: number;
+    if (nativeMaxOffsetY !== null) {
+      remaining = Math.max(0, nativeMaxOffsetY - y);
+    } else {
+      const win = untrack(() => windowAcc());
+      const vpH = sanitizeNonNegative(untrack(() => props.viewportHeight()));
+      const originY = untrack(listOriginY);
+      remaining = Math.max(0, originY + win.totalHeight - (y + vpH));
+    }
     if (remaining <= endReachedThreshold) {
       if (!endReachedFired) {
         endReachedFired = true;
@@ -379,14 +483,45 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     checkEndReached(y);
   };
 
+  const handleScrollEvent = (event: ScrollStateEvent): void => {
+    if (event.content[1] > 0 && Number.isFinite(event.maxOffset[1])) {
+      nativeMaxOffsetY = Math.max(0, event.maxOffset[1]);
+    } else if (event.reason === 'bounds' || event.reason === 'restore') {
+      nativeMaxOffsetY = null;
+    }
+    const y = sanitizeNonNegative(event.offset[1]);
+    const forceSync =
+      event.reason === 'bounds' || event.reason === 'restore' || event.reason === 'jump';
+    const prev = untrack(offsetSig);
+    if (forceSync || y !== prev) {
+      offsetSig(y);
+      if (y !== prev) {
+        props.onScrollOffsetChange?.(y);
+      }
+    }
+    checkEndReached(y);
+  };
+
   const scrollToOffset = (rawY: number, animated = false): void => {
     const y = sanitizeNonNegative(rawY);
+    if (nativeCtrl !== null && nativeCtrl.id !== null) {
+      if (animated) {
+        // Never jump the virtual window ahead of an active native spring animation.
+        nativeCtrl.animateTo([0, y], SCROLL_SPRING_STIFFNESS, SCROLL_SPRING_DAMPING);
+        return;
+      }
+      nativeCtrl.scrollTo([0, y]);
+      syncScrollOffset(sanitizeNonNegative(nativeCtrl.offset()[1]));
+      return;
+    }
     if (nativeCtrl !== null) {
       if (animated) {
         nativeCtrl.animateTo([0, y], SCROLL_SPRING_STIFFNESS, SCROLL_SPRING_DAMPING);
       } else {
         nativeCtrl.scrollTo([0, y]);
       }
+      syncScrollOffset(sanitizeNonNegative(nativeCtrl.offset()[1]));
+      return;
     }
     syncScrollOffset(y);
   };
@@ -400,16 +535,16 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     const clampedIdx = Number.isFinite(index)
       ? Math.max(0, Math.min(list.length - 1, Math.floor(index)))
       : 0;
-    let targetY = 0;
+    let itemOffsetInList = 0;
     if (variableOffsets !== null) {
       const offsets = untrack(variableOffsets);
-      targetY = offsets[clampedIdx] ?? 0;
+      itemOffsetInList = offsets[clampedIdx] ?? 0;
     } else {
-      const h = sanitizeNonNegative(props.itemHeight as number);
+      const h = untrack(fixedHeightAcc!);
       const gap = untrack(resolvedGap);
-      targetY = clampedIdx * (h + gap);
+      itemOffsetInList = clampedIdx * (h + gap);
     }
-    scrollToOffset(targetY, animated);
+    scrollToOffset(untrack(listOriginY) + itemOffsetInList, animated);
   };
 
   const controller: VirtualListController = {
@@ -422,6 +557,9 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
   };
 
   scope.onCleanup(() => {
+    unobserveHeader?.();
+    unobserveHeader = null;
+    headerHeightSig(0);
     detachScrollObserver?.();
     detachScrollObserver = null;
     nativeCtrl = null;
@@ -434,12 +572,38 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
         ? computed(() => paddingToContentStyle(resolveMaybeProp(props.padding)))
         : fixed(paddingToContentStyle(resolveMaybeProp(props.padding)));
 
+  const headerNode: LimChild =
+    props.header !== undefined
+      ? LimNode(
+          {
+            style: fixed(buildHeaderWrapperStyle()),
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+            onMountNode: (handle) => {
+              unobserveHeader?.();
+              unobserveHeader = observeNodeLayout(handle, (box) => {
+                const nextH = sanitizeNonNegative(box.height);
+                if (untrack(headerHeightSig) !== nextH) {
+                  headerHeightSig(nextH);
+                }
+              });
+            },
+            onUnmountNode: () => {
+              unobserveHeader?.();
+              unobserveHeader = null;
+              headerHeightSig(0);
+            },
+          },
+          props.header(scope),
+        )
+      : null;
+
   return ScrollView(
     scope,
     {
       axes: 'vertical',
       width: props.width ?? fixed('100%'),
       height: props.viewportHeight,
+      ...(props.primary !== undefined ? { primary: props.primary } : {}),
       ...(props.initialOffset !== undefined ? { initialOffset: [0, initialY] as const } : {}),
       ...(contentStyleProp !== undefined ? { contentStyle: contentStyleProp } : {}),
       ...(props.style !== undefined ? { style: props.style } : {}),
@@ -447,16 +611,14 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
         detachScrollObserver?.();
         detachScrollObserver = null;
         nativeCtrl = ctrl;
-        if (ctrl.id !== null) {
-          detachScrollObserver = registerScrollOffsetObserver(ctrl.id, syncScrollOffset);
-        }
+        detachScrollObserver = ctrl.subscribe(handleScrollEvent, untrack(syncThresholdAcc));
         if (!notifiedController) {
           notifiedController = true;
           props.onController?.(controller);
         }
       },
     },
-    props.header !== undefined ? props.header(scope) : null,
+    headerNode,
     Spacer({ height: () => windowAcc().topSpacer }),
     Column(
       scope,

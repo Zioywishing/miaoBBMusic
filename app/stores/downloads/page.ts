@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   DownloadItemProjection,
   DownloadsProjection,
@@ -7,6 +13,10 @@ import type {
 import { emitUiIntent, type UiIntent } from '../../native/uiIntents';
 
 export type { DownloadItemProjection, DownloadsProjection, DownloadTabId };
+
+export type DownloadsPageStoreInput = DownloadsProjection & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
 
 export const DOWNLOAD_QUOTA_PRESETS = [1, 2, 5, 10, 20] as const;
 export type DownloadQuotaGb = (typeof DOWNLOAD_QUOTA_PRESETS)[number];
@@ -42,6 +52,7 @@ export interface DownloadsPageStore {
   readonly activeCount: Accessor<number>;
   readonly queueVisible: Accessor<boolean>;
   readonly coarse: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly items: Accessor<readonly DownloadItemProjection[]>;
   readonly visibleItems: Accessor<readonly DownloadItemProjection[]>;
   readonly tabs: Accessor<readonly DownloadTabEntry[]>;
@@ -57,7 +68,8 @@ export interface DownloadsPageStore {
   readonly selectedCount: Accessor<number>;
   readonly allSelected: Accessor<boolean>;
   isSelected(id: string): boolean;
-  sync(input: DownloadsProjection): void;
+  sync(input: DownloadsPageStoreInput, loadFailure?: LoadFailure | null): void;
+  retry(phase?: LoadFailurePhase): void;
   toggleQuotaExpanded(): void;
   setQuotaExpanded(open: boolean): void;
   selectQuota(quotaGb: DownloadQuotaGb): void;
@@ -193,7 +205,8 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 
 export function createDownloadsPageStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
-  initial?: DownloadsProjection,
+  initial?: DownloadsPageStoreInput,
+  initialLoadFailure?: LoadFailure | null,
 ): DownloadsPageStore {
   const knownSig = signal(DEFAULT_DOWNLOADS_PROJECTION.known);
   const loadingSig = signal(DEFAULT_DOWNLOADS_PROJECTION.loading);
@@ -209,6 +222,7 @@ export function createDownloadsPageStore(
   const activeCountSig = signal(DEFAULT_DOWNLOADS_PROJECTION.activeCount);
   const queueVisibleSig = signal(DEFAULT_DOWNLOADS_PROJECTION.queueVisible);
   const coarseSig = signal(DEFAULT_DOWNLOADS_PROJECTION.coarse);
+  const loadFailureSig = signal<LoadFailure | null>(null);
   const itemsSig = signal<readonly DownloadItemProjection[]>(EMPTY_ITEMS);
 
   // Page-local interactive state.
@@ -216,7 +230,9 @@ export function createDownloadsPageStore(
   const batchModeSig = signal(false);
   const selectedIdsSig = signal<readonly string[]>(EMPTY_IDS);
 
-  const showSkeleton = computed<boolean>(() => loadingSig() && !knownSig());
+  const showSkeleton = computed<boolean>(
+    () => loadingSig() && !knownSig() && loadFailureSig()?.phase !== 'initial',
+  );
 
   const usageRatio = computed<number>(() => clampRatio(rawUsageRatioSig()));
 
@@ -431,7 +447,7 @@ export function createDownloadsPageStore(
     }
   }
 
-  function sync(input: DownloadsProjection): void {
+  function sync(input: DownloadsPageStoreInput, explicitFailure?: LoadFailure | null): void {
     const nextKnown = Boolean(input.known);
     const nextLoading = Boolean(input.loading);
     const nextTab = normalizeDownloadTab(input.tab);
@@ -446,6 +462,9 @@ export function createDownloadsPageStore(
     const nextActiveCount = sanitizeCount(input.activeCount);
     const nextQueueVisible = Boolean(input.queueVisible);
     const nextCoarse = Boolean(input.coarse);
+    const nextLoadFailure = normalizeLoadFailure(
+      explicitFailure !== undefined ? explicitFailure : input.loadFailure,
+    );
     const nextItems = input.items.length === 0 ? EMPTY_ITEMS : input.items.slice();
     const prevTab = untrack(tabSig);
 
@@ -464,11 +483,14 @@ export function createDownloadsPageStore(
       if (untrack(activeCountSig) !== nextActiveCount) activeCountSig(nextActiveCount);
       if (untrack(queueVisibleSig) !== nextQueueVisible) queueVisibleSig(nextQueueVisible);
       if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
       if (!sameDownloadList(untrack(itemsSig), nextItems)) {
         itemsSig(nextItems);
       }
 
-      const nextSkeleton = nextLoading && !nextKnown;
+      const nextSkeleton = nextLoading && !nextKnown && nextLoadFailure?.phase !== 'initial';
       const nextVisibleIds = nextItems.filter((item) => item.visible).map((item) => item.id);
 
       if (nextSkeleton) {
@@ -491,8 +513,22 @@ export function createDownloadsPageStore(
     });
   }
 
+  function retry(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailureSig)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
+  }
+
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (normalized !== null) {
+      loadFailureSig(normalized);
+    }
   }
 
   return {
@@ -512,6 +548,7 @@ export function createDownloadsPageStore(
     activeCount: activeCountSig,
     queueVisible: queueVisibleSig,
     coarse: coarseSig,
+    loadFailure: loadFailureSig,
     items: itemsSig,
     visibleItems,
     tabs,
@@ -528,6 +565,7 @@ export function createDownloadsPageStore(
     allSelected,
     isSelected,
     sync,
+    retry,
     toggleQuotaExpanded,
     setQuotaExpanded,
     selectQuota,

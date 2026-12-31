@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::App;
+use lim_ui_core::UiEngine;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -17,9 +18,23 @@ enum Focus {
 }
 
 impl App {
-    pub(super) fn platform_editor_focus(&mut self, id: u64, focused: bool) -> bool {
+    pub(super) fn platform_editor_focus(
+        &mut self,
+        engine: &mut UiEngine,
+        id: u64,
+        focused: bool,
+    ) -> bool {
+        let conn = lim_input::ImeConnectionId(id);
         // A late callback must never affect the replacement editable.
-        if self.host_io.active_ime_connection() != Some(lim_input::ImeConnectionId(id)) {
+        if self.host_io.active_ime_connection() != Some(conn) {
+            return false;
+        }
+        if let Some(target) = self.active_ts_text_target()
+            && target.connection_id == Some(conn)
+        {
+            if !focused {
+                return self.blur_ts_text_input(engine);
+            }
             return false;
         }
         let event = json!({
@@ -156,7 +171,7 @@ mod presentation {
                 auto_rotate: app.settings["autoRotateFullscreen"].as_bool(),
                 locked: app.media.locked,
                 modal: app.modal.is_some(),
-                editing: app.editor.active,
+                editing: app.wants_text(),
                 audio_only: status.audio_only,
                 paused: status.paused,
                 ended: status.ended,
@@ -245,19 +260,15 @@ mod presentation {
                     });
                 }
 
-                let field = editor_frame(engine, app)?;
+                let frame = editor_frame(engine, app)?;
+                let field = frame.as_ref().map(|item| item.snapshot);
                 let prev_editor = self.editor.replace(field.unwrap_or_default());
                 let prev_active = prev_editor.filter(|e| e.id != 0);
                 let rescale =
                     prev_window.is_some_and(|w| (w.density - window.density).abs() > 1e-4);
                 let created = field.map(|f| f.id) != prev_active.map(|f| f.id);
-                let caret = if field.is_some_and(|f| f.comment) && created {
-                    app.editor
-                        .text
-                        .get(..app.editor.cursor)
-                        .unwrap_or(&app.editor.text)
-                        .encode_utf16()
-                        .count() as i32
+                let caret = if let Some(item) = frame.as_ref().filter(|_| created) {
+                    item.caret_utf16
                 } else {
                     0
                 };
@@ -266,11 +277,8 @@ mod presentation {
                 // rescales the matching LimEditText before attaching comment emote ImageSpans.
                 if prev_active != field || (rescale && field.is_some()) {
                     let f = field.unwrap_or_default();
-                    let (initial, hint) = if field.is_some() && created {
-                        (
-                            Some(app.editor.text.clone()),
-                            app.scene.field.as_ref().map(|field| field.4.clone()),
-                        )
+                    let (initial, hint) = if let Some(item) = frame.as_ref().filter(|_| created) {
+                        (Some(item.initial_text.clone()), Some(item.hint.clone()))
                     } else {
                         (None, None)
                     };
@@ -291,6 +299,21 @@ mod presentation {
                         grid: f.grid,
                         sending: f.sending,
                         caret,
+                    });
+                }
+
+                if let Some(item) = frame.as_ref()
+                    && !created
+                    && let Some(sync) = item.programmatic_sync.as_ref()
+                {
+                    out.push(PlatformCommand::CorrectEditor {
+                        id: item.snapshot.id,
+                        revision: 0,
+                        text: sync.text.clone(),
+                        base: sync.base,
+                        extent: sync.extent,
+                        comp_start: sync.comp_start,
+                        comp_end: sync.comp_end,
                     });
                 }
 
@@ -417,11 +440,107 @@ mod presentation {
         sending: bool,
     }
 
-    fn editor_frame(engine: &mut UiEngine, app: &mut App) -> Result<Option<EditorSnapshot>> {
-        let Some((node, size, ink, muted, _)) = app.scene.field else {
+    struct ProgrammaticEditorSync {
+        text: String,
+        base: i32,
+        extent: i32,
+        comp_start: i32,
+        comp_end: i32,
+    }
+
+    struct ResolvedEditorFrame {
+        snapshot: EditorSnapshot,
+        initial_text: String,
+        hint: String,
+        caret_utf16: i32,
+        programmatic_sync: Option<ProgrammaticEditorSync>,
+    }
+
+    fn editor_frame(engine: &mut UiEngine, app: &mut App) -> Result<Option<ResolvedEditorFrame>> {
+        if let Some(target) = app.active_ts_text_target() {
+            if !engine.contains_node(target.node_id) {
+                app.detach_ts_text_input();
+                app.close_input_session();
+                return Ok(None);
+            }
+            let Some(mut rect) = app.scene.bounds(engine, target.node_id) else {
+                app.detach_ts_text_input();
+                app.close_input_session();
+                return Ok(None);
+            };
+            let prog_dirty = app
+                .scene
+                .script
+                .text_input_bridge()
+                .borrow_mut()
+                .take_programmatic_dirty();
+            let (id, search, multiline) = app.input_connection()?;
+            let size_on_page = engine.layout(target.node_id)?.size;
+            rect = sk::Rect::from_xywh(
+                if search {
+                    rect.left
+                } else {
+                    rect.center_x() - size_on_page.width * 0.5
+                },
+                rect.center_y() - size_on_page.height * 0.5,
+                size_on_page.width,
+                size_on_page.height,
+            );
+            let value = app
+                .scene
+                .script
+                .text_input_store()
+                .borrow()
+                .value(target.controller_id)
+                .cloned();
+            let (initial_text, caret_utf16, programmatic_sync) = match value {
+                Some(val) => {
+                    let sync = prog_dirty.then(|| ProgrammaticEditorSync {
+                        text: val.text.clone(),
+                        base: val.selection.base as i32,
+                        extent: val.selection.extent as i32,
+                        comp_start: val.composing.map_or(-1, |r| r.start as i32),
+                        comp_end: val.composing.map_or(-1, |r| r.end as i32),
+                    });
+                    (val.text, val.selection.extent as i32, sync)
+                }
+                None => (String::new(), 0, None),
+            };
+            return Ok(Some(ResolvedEditorFrame {
+                snapshot: EditorSnapshot {
+                    id,
+                    bounds: [rect.left, rect.top, rect.width(), rect.height()],
+                    top: if search {
+                        app.retained.map_or(0., |(_, top)| top)
+                    } else {
+                        0.
+                    },
+                    size: target.font_size,
+                    alpha: if search && app.previous.is_some() {
+                        app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
+                    } else {
+                        1.
+                    },
+                    ink: target.ink_argb,
+                    muted: target.muted_argb,
+                    active: true,
+                    search,
+                    multiline,
+                    comment: false,
+                    grid: false,
+                    sending: false,
+                },
+                initial_text,
+                hint: target.placeholder,
+                caret_utf16,
+                programmatic_sync,
+            }));
+        }
+        let Some((node, size, ink, muted, ref hint)) = app.scene.field else {
             app.close_input_session();
             return Ok(None);
         };
+        let hint = hint.clone();
         let mut rect = app
             .scene
             .bounds(engine, node)
@@ -439,28 +558,45 @@ mod presentation {
             size_on_page.height,
         );
         let argb = |c: sk::Color| i32::from_be_bytes([c.a(), c.r(), c.g(), c.b()]);
-        Ok(Some(EditorSnapshot {
-            id,
-            bounds: [rect.left, rect.top, rect.width(), rect.height()],
-            top: if search {
-                app.retained.map_or(0., |(_, top)| top)
-            } else {
-                0.
+        let comment = app.discussion.composer.is_some();
+        let caret_utf16 = if comment {
+            app.editor
+                .text
+                .get(..app.editor.cursor)
+                .unwrap_or(&app.editor.text)
+                .encode_utf16()
+                .count() as i32
+        } else {
+            0
+        };
+        Ok(Some(ResolvedEditorFrame {
+            snapshot: EditorSnapshot {
+                id,
+                bounds: [rect.left, rect.top, rect.width(), rect.height()],
+                top: if search {
+                    app.retained.map_or(0., |(_, top)| top)
+                } else {
+                    0.
+                },
+                size,
+                alpha: if search && app.previous.is_some() {
+                    app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
+                } else {
+                    1.
+                },
+                ink: argb(ink),
+                muted: argb(muted),
+                active: app.wants_text(),
+                search,
+                multiline,
+                comment,
+                grid: app.discussion.grid,
+                sending: app.discussion.sending,
             },
-            size,
-            alpha: if search && app.previous.is_some() {
-                app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
-            } else {
-                1.
-            },
-            ink: argb(ink),
-            muted: argb(muted),
-            active: app.wants_text(),
-            search,
-            multiline,
-            comment: app.discussion.composer.is_some(),
-            grid: app.discussion.grid,
-            sending: app.discussion.sending,
+            initial_text: app.editor.text.clone(),
+            hint,
+            caret_utf16,
+            programmatic_sync: None,
         }))
     }
 }

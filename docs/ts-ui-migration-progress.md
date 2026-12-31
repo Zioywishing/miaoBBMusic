@@ -14,7 +14,8 @@
 | **Wave 1** | **M1** 全局壳层与浮层 + L2 公共原语 + `<TextInput>` + `VirtualGrid/List` + `<VideoCard>` | ✅ 已通过门禁 | `59d24ee` | 整删 `src/chrome.rs`（-425）、`src/chrome/navigation.rs`（-757）、`src/menu_ui.rs`（-1,122）、`src/app/popup.rs`（-397）；去绘制 `src/glass.rs`（-784）、`src/controls.rs` 迷你栏（-466）、`src/app/overlay_motion.rs`（-262）、`src/app/render.rs` 弹窗与菜单（-187） |
 | **Wave 2** | **M2** `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` | ✅ 已通过门禁 | `e8da631` | 整删 `src/settings_ui.rs`（-3,225）、`ActionList.ts`（-123）、`Guest.ts`（-99）；清零 `src/library_ui.rs` 消息/下载 UI（-1,383）；清除 `src/extensions.rs` 主页面绘制（仅保留 `drawer=true` 临时抽屉兜底于 `src/drawer_extensions.rs` 供 M6 随 `src/drawer.rs` 整删）；删全部 15 个 M2 `Row`、`Header::Messages`、`WidgetTree.position` / `Mounted.positions` |
 | **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` + 首次 release `perf` 对标 | ✅ 已通过门禁 | `5275a43`（M3）<br>`1db45fc`（M4）<br>`d2987d0`（perf） | 整删 `src/tiles.rs`（-1,346）、`src/search_ui.rs`（-2,942）、`src/library_ui.rs`（-4,829，**合计清场 9,117 行旧 Rust UI**）；删 11 个旧 TS 胶水/单测文件、`WidgetTree.transition`、全部 M3/M4 `Row` / `ShelfRow` / `List` / `ShelfKey` / `QueueTools` / `Snapshot.library`、`Ui::{search_input,image_layer}`、`Route::fixture_address` |
-| **Wave 4** | **M5** 社区与图文 8 页 | 🟡 即将启动 | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
+| **Wave 3.1-A** | **正确性止血专项**（P0-01~P0-04 + LIM 通用反哺 + 7 项运行态回归） | ✅ 已通过门禁 | 本提交 | 接通 TS `TextInput` ↔ `ActiveTextFieldBridge` ↔ 桌面/Android IME 全闭环；修复 `visual_path()` 隔离/右键隔离/Drag-Scroll 轴向竞争/终止清理与真实时间戳；反哺 `lim-scroll` 完整事件与 `lim-app-interaction` `CONTEXT_MENU`/`DragAxis`，删除 `App.ts_scroll_tracked` 与 DFS 主滚轴猜测；全量 10 个纯 TS 页恢复 `LoadFailure` + `<RetryState>` 重试链 |
+| **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动（Wave 3.1-B/C 后） | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
 | **Wave 5** | **M6** 播放核心 + 总清场 + 终验 | ⬜ 待启动 | — | 目标：`src/watch.rs`（UI）、`src/drawer.rs`、`src/controls.rs`、`src/tracks/panel.rs`、`src/ui.rs`、`src/components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
 
 ---
@@ -172,6 +173,61 @@
   - `2560x1600`：`stage_ms = 151.4 / 95.1 / 94.9 ms`，`completed_320ms = 4 / 6 / 6`，`draw_p50_ms = 54.62 / 45.03 / 44.76 ms`，`draw_p95_ms = 50.01–50.58 ms`（**优于 `0.4.0` 的 `4 / 5 / 5` 帧与 `57.05 / 56.26 / 48.42 ms`**）。
   - `780x1688`：`stage_ms = 81.3 / 48.9 / 48.0 ms`，`completed_320ms = 9 / 18 / 19`，`draw_p50_ms = 27.92 / 11.51 / 10.57 ms`（**全部 3 轮均优于 `0.4.0` 的 `8 / 17 / 16` 帧与 `30.41 / 11.49 / 11.29 ms`**）。
 - **边界守恒**：零新增 `WidgetTree` / `Plan.rows` / `outlet` / `position` / `transition`，零触碰 `lim/`、`src/core/`、`src/host/`、`tests/host_driver.rs`。
+
+---
+
+## Wave 3.1-A（正确性止血专项）已交付资产清单
+
+> **范围严格锁定在 4 个 P0 实锤正确性硬伤闭环**（不越界进入 Wave 3.1-B `SelfRRect`/7 壳层动画/`MediaImageStore` 或 Wave 3.1-C Store 收敛/拆巨石，不重写 M5 旧评论编辑器）。
+
+### 1. 四大 P0 交付与修改文件索引
+
+#### P0-01：TS `TextInput` ↔ `ActiveTextFieldBridge` ↔ 桌面/Android IME 真实闭环
+- **原生宿主闭环**（[src/bindings/text_input.rs](../src/bindings/text_input.rs)、[src/script.rs](../src/script.rs)、[src/app/ime.rs](../src/app/ime.rs)、[src/app/platform_view.rs](../src/app/platform_view.rs)、[src/app/shortcuts.rs](../src/app/shortcuts.rs)、[src/app.rs](../src/app.rs)、[src/app/render.rs](../src/app/render.rs)、[src/app/navigation.rs](../src/app/navigation.rs)、[src/app/router.rs](../src/app/router.rs)、[src/app/session.rs](../src/app/session.rs)、[src/app/discussion.rs](../src/app/discussion.rs)、[src/app/commands.rs](../src/app/commands.rs)）：
+  - 移除 `ActiveTextFieldBridge` 与 `text_input_store()` 的全部 `#[allow(dead_code)]`，建立统一活动编辑目标 `(controller_id, node_id, page_generation, connection_id)`，完整承载 UTF-16 方向性 `selection`、`composing`、`affinity`、`focus`/`blur`/`detach` 与来源区分标记（宿主编辑不触发 `SetState`/`CorrectEditor` 双向回声，程序化赋值精准推回 OS IME 与 Android `CorrectEditor`）。
+  - 接通桌面 `App::handle_ime_event` / `App::handle_key_event` / `sync_ime_host` 与 Android `PlatformView::collect` / `editor_frame` / `platform_editor_focus`，使活动 TS `<TextInput>` 拥有可定位的原生节点几何与持久 IME 会话，并与暂留的旧评论编辑器 / `Modal::Input` / 命令面板互斥仲裁。
+  - 修复 `src/app/render.rs` `search_rect` 误减 `-scroll` 导致的搜索栏 IME 锚点漂移；切页、切账号、打开旧编辑器或组件卸载时自动 `detach`，杜绝旧连接写入新输入框。
+- **TS 组件与业务页面接线**（[app/native/textInput.ts](../app/native/textInput.ts)、[app/components/TextInput.ts](../app/components/TextInput.ts)、[app/pages/Search/view.ts](../app/pages/Search/view.ts)、[app/pages/Favorites/view.ts](../app/pages/Favorites/view.ts)、[app/pages/History/view.ts](../app/pages/History/view.ts)、[app/pages/Settings/sectionsView.ts](../app/pages/Settings/sectionsView.ts)）：
+  - `Search`、`Favorites`（本地/云端搜索框）、`History` 搜索框、`Settings` 屏蔽关键词编辑器（`imeAction: 'done'`）全部接入真实宿主焦点、IME 同步与卸载自动 `detach`。
+
+#### P0-02：`src/app/input.rs` 真实 `visual_path()`、右键隔离、Drag/Scroll 竞争与终止清理
+- **100% 领域无关 LIM 反哺**（[lim/crates/lim-app-interaction/src/lib.rs](../lim/crates/lim-app-interaction/src/lib.rs)、[lim/crates/lim-app-interaction/src/registry.rs](../lim/crates/lim-app-interaction/src/registry.rs)、[lim/crates/lim-app-interaction/src/sink.rs](../lim/crates/lim-app-interaction/src/sink.rs)、[lim/bindings/adapters/lim-app-interaction-rquickjs/src/lib.rs](../lim/bindings/adapters/lim-app-interaction-rquickjs/src/lib.rs)、[lim/bindings/js/signals-widgets/src/host.ts](../lim/bindings/js/signals-widgets/src/host.ts)、[lim/bindings/js/signals-widgets/src/interactionRegistry.ts](../lim/bindings/js/signals-widgets/src/interactionRegistry.ts)、[lim/bindings/js/signals-widgets/src/useInteractive.ts](../lim/bindings/js/signals-widgets/src/useInteractive.ts)）：
+  - 新增 `NodeInteractionCapabilities::CONTEXT_MENU`（`1 << 7`）、`DragAxis::{Any, Horizontal, Vertical}` 及 `onContextMenu` / `dragAxis` 原语；`InteractionRegistry::dispatchClick` 严格隔离右键仅派发至 `onContextMenu`。
+- **宿主输入路由修复**（[src/app/input.rs](../src/app/input.rs)、[app/native/interactions.ts](../app/native/interactions.ts)、[app/components/VideoCard.ts](../app/components/VideoCard.ts)、[app/pages/Plugin/view.ts](../app/pages/Plugin/view.ts)、[app/pages/Plugin/ExtensionPanelSurface.ts](../app/pages/Plugin/ExtensionPanelSurface.ts)、[app/layouts/MiniPlayer.ts](../app/layouts/MiniPlayer.ts)、[app/pages/WatchLater/view.ts](../app/pages/WatchLater/view.ts)、[app/pages/Favorites/view.ts](../app/pages/Favorites/view.ts)、[app/pages/History/view.ts](../app/pages/History/view.ts)）：
+  - `ts_visual_path_at` 改为基于 `snapshot.hit_test_top` + `snapshot.visual_path(top.node)` 构造合法视觉祖先路径，Click / Drag / LongPress / Scroll / Hover / 右键共用合法路径（被浮层遮挡的兄弟节点永不命中/穿透）。
+  - 鼠标右键（`SECONDARY`）严格仅在最深命中交互节点显式声明 `CONTEXT_MENU` 时派发，点击 `Switch` / 普通 `Button` / `WatchLater` 移除按钮零误激活；保留 `open_context` 先 `LongPress` 再 `pointer_cancel` 顺序。
+  - `DragAxis::Horizontal` 滑杆（`Plugin/view.ts`、`ExtensionPanelSurface.ts`、`MiniPlayer.ts`）与纵向 `ScrollView` 共存时延后授予 `Drag` 独占权，竖向滑动参数保持原值且列表正常滚动。
+  - 统一 `release_ts_press` 覆盖 Drag、Edge 取消、Cancel、失焦等全部终止路径；Move / Up / Cancel / LongPress 均传递真实单调递增 `ev.timestamp_ns`（不再复用 `p.down_ns`）。
+
+#### P0-03：反哺 `lim-scroll` 完整状态事件契约 + 修复虚拟滚动白屏/漂移/主滚动器
+- **100% 领域无关 LIM 反哺**（[lim/plugins/portable/lim-scroll-store/src/lib.rs](../lim/plugins/portable/lim-scroll-store/src/lib.rs)、[lim/bindings/adapters/lim-scroll-rquickjs/src/lib.rs](../lim/bindings/adapters/lim-scroll-rquickjs/src/lib.rs)）：
+  - 新增 `ScrollChangeReason`（`drag`/`wheel`/`animation`/`jump`/`bounds`/`restore`）、`ScrollStateEvent`、`ScrollStateSnapshot`、`subscribe`/`unsubscribe`/`set_event_threshold`/`state_snapshot`/`drain_events` 与 `dispatch_scroll_events_in_ctx`；保证实际偏移与目标偏移分离、动画/夹紧终态必发事件、销毁自动清理、`sync_all_bounds()` 布局夹紧同步更新 `Slot` 与事件状态（含缩容归零）。
+- **删除 `App.ts_scroll_tracked` 与 DFS 主滚轴猜测**（[src/app.rs](../src/app.rs)、[src/app/input.rs](../src/app/input.rs)、[src/app/render.rs](../src/app/render.rs)、[src/script.rs](../src/script.rs)、[app/native/scroll.ts](../app/native/scroll.ts)、[app/components/ScrollView.ts](../app/components/ScrollView.ts)）：
+  - `render.rs` 不再丢弃 `sync_all_bounds` 返回值，统一经 `flush_ts_scroll_events` 推送原生状态事件；`ScrollView(primary: true)` 经 `__limSetPrimaryScroll` 显式宣告主滚动容器（彻底修复宽屏 `Favorites` 误选左侧文件夹栏的问题）。
+- **修复 `VirtualList.ts` 与 `VirtualGrid.ts`**（[app/components/VirtualList.ts](../app/components/VirtualList.ts)、[app/components/VirtualGrid.ts](../app/components/VirtualGrid.ts)、[app/pages/WatchLater/view.ts](../app/pages/WatchLater/view.ts)、[app/pages/Favorites/view.ts](../app/pages/Favorites/view.ts)、[app/pages/Favorites/pgcView.ts](../app/pages/Favorites/pgcView.ts)、[app/features/videoFeed/FeedGridView.ts](../app/features/videoFeed/FeedGridView.ts)、[app/pages/Search/view.ts](../app/pages/Search/view.ts)、[app/pages/History/view.ts](../app/pages/History/view.ts)、[app/pages/Messages/view.ts](../app/pages/Messages/view.ts)、[app/pages/Downloads/view.ts](../app/pages/Downloads/view.ts)、[app/pages/Plugins/view.ts](../app/pages/Plugins/view.ts)、[app/pages/Plugin/view.ts](../app/pages/Plugin/view.ts)、[app/pages/Me/view.ts](../app/pages/Me/view.ts)、[app/pages/Settings/view.ts](../app/pages/Settings/view.ts)、[app/pages/Login/view.ts](../app/pages/Login/view.ts)）：
+  - 删除 `animateTo()` 后立刻 `syncScrollOffset(y)` 的跨行白屏 Bug；动态阈值 `computeVirtualSyncThreshold(stride, overscan)` 替代写死 `96dp`；通过 `observeNodeLayout` 扣除动态 `header` 与顶部 `padding` 起点统一坐标系；`VirtualList` 明确区分 `fixedItemHeight`（O(1)）与 `itemHeightOf`（变高），`WatchLater` 与 `Favorites` 均切回固定行高路径。
+
+#### P0-04：恢复 10 个纯 TS 页面通用加载失败与重试链
+- **共享契约、纯 UI 组件与封闭重试意图**（[app/contracts/loadFailure.ts](../app/contracts/loadFailure.ts)、[app/components/RetryState.ts](../app/components/RetryState.ts)、[app/components/index.ts](../app/components/index.ts)、[app/contracts/sections.ts](../app/contracts/sections.ts)、[app/native/uiIntents.ts](../app/native/uiIntents.ts)、[app/router/pages.ts](../app/router/pages.ts)、[app/layouts/MainLayout.ts](../app/layouts/MainLayout.ts)、[src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs)、[src/app/navigation.rs](../src/app/navigation.rs)、[src/app/render.rs](../src/app/render.rs)）：
+  - 新增 `LoadFailure = { phase: 'initial' | 'refresh' | 'append'; message: string; retryable: boolean }`、零业务依赖纯 UI `<RetryState>` 与受限意图 `UiIntent::Retry { phase }`；解除 `self.error` 阻断 `append()` / 恢复的死锁。
+  - 全量接入全部 10 个已迁纯 TS 页面（`Home`、`Ranking`、`Search`、`Favorites`、`History`、`WatchLater`、`Messages`、`Downloads`、`Plugins`、`Me`）及对应 Store。
+
+### 2. 新增真实运行态回归测试与单测资产
+- **Rust 真实运行态回归（[src/app/tests.rs](../src/app/tests.rs) 7 项 `w31a_*` 全绿）**：
+  1. `w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation`：中文 + Emoji 组合态、composing 期间 UTF-16 选区与 `Upstream` affinity、零回声、搜索栏 `search_rect` 滚动不漂移、切页/切账号自动 `detach` 拒收旧连接。
+  2. `w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove`：右键点击 `Settings` `Switch`/按钮与 `WatchLater` 移除按钮零误操作，右键点击声明 `CONTEXT_MENU` 的 `VideoCard` 正常弹出菜单。
+  3. `w31a_p02_plugin_slider_vertical_drag_preserves_param_and_scrolls_list`：从 `Plugin` 水平滑杆竖向拖动参数不变且外层列表滚动，横向拖动抢占 `Drag` 不滚列表。
+  4. `w31a_p02_overlay_occluding_sibling_visual_path_isolation`：浮层遮挡底层 `VideoCard` 时合法 `visual_path()` 隔离，点击与长按均不穿透。
+  5. `w31a_p02_termination_cleanup_and_strictly_increasing_real_timestamps`：Edge 取消、Cancel、窗口失焦统一释放 Press/Drag/Capture，`Move`/`Up` 保留真实递增时间戳。
+  6. `w31a_p03_virtual_scroll_midflight_shrink_and_wide_favorites_primary`：`VirtualGrid` 跨行 `animateTo` 中途持续保活可见节点无白屏；缩容后 `Slot`/`ScrollState`/TS 三方归零一致；宽屏 `Favorites` 显式选中并保存/恢复右侧主列表。
+  7. `w31a_p04_load_failure_initial_search_append_and_retry_recovery`：首页首屏断网（真实点击 `<RetryState>` 按钮恢复）、刷新失败、搜索失败、分页追加失败（解除 `self.error` 死锁并成功翻页）全链路闭环。
+- **LIM 与 TS 单元测试新增**：`lim-scroll-store` / `lim-scroll-rquickjs` / `lim-app-interaction` / `@lim/signals-widgets` 新增契约单测；TS 新增 [app/components/retry-state.test.ts](../app/components/retry-state.test.ts) 并扩充 `text-input.test.ts`、`virtual-grid.test.ts` 及全部 10 个页面测试（TS 总计 `456 pass / 0 fail`）。
+
+### 3. Wave 3.1-A 门禁与视觉验收摘要
+- **`just check-lim`**：0 警告、0 失败（`lim` Rust workspace 测试 + `lim-ui-core --features profiling,ganesh` + clippy `-D warnings` + rustdoc `-D warnings` + `lim/bindings/js` 36/36 全绿，且 `lim/` 零 MiaoBili 业务词/逻辑）。
+- **`just check`**：0 警告、0 失败（`tsc --noEmit`、`oxlint` 291 文件、`oxfmt --check` 288 文件、`ownership.py --check`、`bun test ./app` 456 pass / 38,553 assertions、`unittest discover tests` 43 OK、`cargo test --locked --workspace --features fixtures` 449 lib + 2 bin + 12 `host_driver` + 全工作区 crate、MBX 测试全绿）。
+- **代表性视觉比对**：`tests/compare.py --cases home,search-empty,search-results,favorites,settings,downloads`（× 3 视口共 18 项，输出至未提交的 `artifacts/ts-ui-w31a/compare`）0 error 完成，经人工目视抽检 `home` / `search-empty` / `search-results` / `favorites` / `settings` / `downloads`（桌面与手机视口）确认零视觉回归。
+- **边界守恒**：零触碰 `src/core/`、`src/host/`、`tests/host_driver.rs` 及参考仓 `miaoBBMusic`；未提前越界 Wave 3.1-B/C 或重写 M5 旧评论编辑器。
 
 ---
 

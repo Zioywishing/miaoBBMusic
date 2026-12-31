@@ -112,6 +112,31 @@ impl DragPhase {
     }
 }
 
+/// Preferred gesture arbitration axis for a registered custom drag target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DragAxis {
+    /// Claims drags along any direction (default).
+    #[default]
+    Any,
+    /// Claims primarily horizontal drags, allowing vertical gestures to defer to scrolling.
+    Horizontal,
+    /// Claims primarily vertical drags, allowing horizontal gestures to defer to scrolling.
+    Vertical,
+}
+
+impl DragAxis {
+    /// Stable lowercase wire name for script bridges.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
 /// Normalized pointer device label shared across semantic, drag, text-selection, and passive
 /// pointer intents (`"mouse"`, `"touch"`, or `"stylus"`).
 #[inline]
@@ -307,6 +332,8 @@ impl NodeInteractionCapabilities {
     pub const DRAG: Self = Self(1 << 5);
     /// Node handles general-purpose widget long-press (`onLongPress`).
     pub const LONG_PRESS: Self = Self(1 << 6);
+    /// Node handles secondary-button context menu invocations (`onContextMenu`).
+    pub const CONTEXT_MENU: Self = Self(1 << 7);
 
     const ALL_BITS: u8 = Self::CLICK.0
         | Self::PRESS.0
@@ -314,7 +341,8 @@ impl NodeInteractionCapabilities {
         | Self::PRESS_IN_SCROLL.0
         | Self::HOVER.0
         | Self::DRAG.0
-        | Self::LONG_PRESS.0;
+        | Self::LONG_PRESS.0
+        | Self::CONTEXT_MENU.0;
 
     /// Creates capabilities from raw wire bits, masking off unknown bits.
     #[inline]

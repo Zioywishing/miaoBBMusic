@@ -20,6 +20,7 @@ import {
   EmptyState,
   Icon,
   Image,
+  RetryState,
   Row,
   Skeleton,
   Tabs,
@@ -28,6 +29,7 @@ import {
   createTabContentFade,
   type VirtualListController,
 } from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type {
   M2PageFrame,
   MessageControlProjection,
@@ -264,6 +266,34 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
   const isTouchControls = computed(
     () => props.width() <= MESSAGES_MOBILE_BREAKPOINT || props.store.coarse(),
   );
+
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'append' ? f : null;
+  });
+
+  const renderRefreshBanner = (bannerScope: Scope): LimChild =>
+    RetryState(bannerScope, {
+      failure: refreshFailure,
+      onRetry: () => props.store.retry('refresh'),
+      busy: () => props.store.loading() || props.store.pending(),
+      width: contentWidth,
+      palette,
+      interactions: props.interactions,
+      reduced: props.reduced,
+      pressInScroll: true,
+      style: fixed({
+        margin: { bottom: t.LengthPercentageAuto.length(12) },
+      }),
+    });
 
   const renderUnsupportedNotice = (noticeScope: Scope): LimChild =>
     Card(
@@ -814,6 +844,46 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
     );
   };
 
+  const renderErrorState = (errorScope: Scope): LimChild =>
+    Column(
+      errorScope,
+      {
+        width: props.width,
+        height: listViewportHeight,
+        padding: computed(() => ({
+          top: LIST_TOP_SPACING,
+          left: leftPad(),
+          right: rightPad(),
+          bottom: bottomPad(),
+        })),
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      Show({
+        when: props.store.unsupportedNotice,
+        children: renderUnsupportedNotice,
+      }),
+      Column(
+        errorScope,
+        {
+          width: '100%',
+          grow: 1,
+          align: 'center',
+          justify: 'center',
+          visual: fixed({ hit: HitMode.PassThroughSelf }),
+        },
+        RetryState(errorScope, {
+          failure: initialFailure,
+          onRetry: () => props.store.retry('initial'),
+          busy: () => props.store.loading() || props.store.pending(),
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: false,
+        }),
+      ),
+    );
+
   const renderEmptyState = (emptyScope: Scope): LimChild =>
     Column(
       emptyScope,
@@ -828,6 +898,10 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
         })),
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
+      Show({
+        when: refreshFailure,
+        children: renderRefreshBanner,
+      }),
       Show({
         when: props.store.unsupportedNotice,
         children: renderUnsupportedNotice,
@@ -868,6 +942,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       itemHeight: (item, idx) =>
         estimateMessageRowHeight(item, idx, contentWidth(), props.width(), props.store.coarse()),
       viewportHeight: listViewportHeight,
+      primary: true,
       width: props.width,
       overscan: 3,
       padding: computed(() => ({
@@ -881,35 +956,65 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
         listController = ctrl;
         props.onListController?.(ctrl);
       },
-      header: (_headerScope) =>
-        Show({
-          when: props.store.unsupportedNotice,
-          children: renderUnsupportedNotice,
-        }),
+      header: (headerScope) =>
+        Column(
+          headerScope,
+          {
+            width: '100%',
+            shrink: 0,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          Show({
+            when: refreshFailure,
+            children: renderRefreshBanner,
+          }),
+          Show({
+            when: props.store.unsupportedNotice,
+            children: renderUnsupportedNotice,
+          }),
+        ),
       footer: (_footerScope) =>
         Show({
-          when: () => props.store.footerText().length > 0,
-          children: (textScope) =>
-            Row(
-              textScope,
-              {
-                width: '100%',
-                height: FOOTER_HEIGHT,
-                align: 'center',
-                justify: 'center',
-                padding: { top: 16, bottom: 12 },
-                shrink: 0,
-                visual: fixed({ hit: HitMode.IgnoreSubtree }),
-              },
-              Text(textScope, {
-                text: props.store.footerText,
-                fontSize: fixed(TYPOGRAPHY.micro),
-                fontWeight: fixed(400),
-                color: () => color4f(palette().muted),
-                align: fixed('center'),
-                maxLines: fixed(1),
+          when: appendFailure,
+          children: (appendScope) =>
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: () => props.store.appending() || props.store.pending(),
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+              style: fixed({
+                margin: { top: t.LengthPercentageAuto.length(12) },
               }),
-            ),
+            }),
+          fallback: () =>
+            Show({
+              when: () => props.store.footerText().length > 0,
+              children: (textScope) =>
+                Row(
+                  textScope,
+                  {
+                    width: '100%',
+                    height: FOOTER_HEIGHT,
+                    align: 'center',
+                    justify: 'center',
+                    padding: { top: 16, bottom: 12 },
+                    shrink: 0,
+                    visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                  },
+                  Text(textScope, {
+                    text: props.store.footerText,
+                    fontSize: fixed(TYPOGRAPHY.micro),
+                    fontWeight: fixed(400),
+                    color: () => color4f(palette().muted),
+                    align: fixed('center'),
+                    maxLines: fixed(1),
+                  }),
+                ),
+            }),
         }),
       renderItem: renderMessageRow,
     });
@@ -1006,6 +1111,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
           children: (modeScope, modeAccessor) => {
             const current = untrack(modeAccessor);
             if (current === 'skeleton') return renderSkeletonState(modeScope);
+            if (current === 'error') return renderErrorState(modeScope);
             if (current === 'empty') return renderEmptyState(modeScope);
             return renderItemsState(modeScope);
           },
@@ -1110,7 +1216,11 @@ function readMessagesFrame(address: MessagesPageAddress): M2PageFrame {
 
 export function mountMessagesPage(scope: Scope, ctx: MessagesPageContext): MountedMessagesPage {
   const initial = untrack(ctx.address);
-  const store = createMessagesStore(emitUiIntent, toMessagesStoreInput(initial));
+  const store = createMessagesStore(
+    emitUiIntent,
+    toMessagesStoreInput(initial),
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = MessagesView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -1124,7 +1234,7 @@ export function mountMessagesPage(scope: Scope, ctx: MessagesPageContext): Mount
   return {
     node,
     sync(address: MessagesPageAddress) {
-      store.sync(toMessagesStoreInput(address));
+      store.sync(toMessagesStoreInput(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

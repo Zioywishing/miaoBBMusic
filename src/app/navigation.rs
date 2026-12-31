@@ -177,6 +177,11 @@ impl App {
             Ok(request) => request,
             Err(error) => {
                 self.error = Some(error.to_string());
+                self.error_phase = Some(if retain {
+                    crate::bindings::ui_intents::LoadFailurePhase::Refresh
+                } else {
+                    crate::bindings::ui_intents::LoadFailurePhase::Initial
+                });
                 self.retry = Some(Action::Refresh);
                 self.invalidate();
                 return;
@@ -192,6 +197,9 @@ impl App {
             }
         }
         if matches!(options.source, Source::Extension) {
+            self.error = None;
+            self.error_phase = None;
+            self.retry = None;
             self.load_extension_page(&route);
             self.invalidate();
             return;
@@ -200,6 +208,7 @@ impl App {
             return;
         }
         self.error = None;
+        self.error_phase = None;
         self.refresh = None;
         self.retry = None;
         self.invalidate();
@@ -207,6 +216,12 @@ impl App {
         if let Err(e) = self.start_read() {
             self.page_event("resolved", false);
             self.error = Some(e.to_string());
+            self.error_phase = Some(if retain {
+                crate::bindings::ui_intents::LoadFailurePhase::Refresh
+            } else {
+                crate::bindings::ui_intents::LoadFailurePhase::Initial
+            });
+            self.retry = Some(Action::Refresh);
             return;
         }
         let revision = self.session_read.clone();
@@ -252,6 +267,9 @@ impl App {
         if !self.page_event("append", false) {
             return;
         }
+        self.error = None;
+        self.error_phase = None;
+        self.retry = None;
         self.invalidate();
         let (host, send, id) = (self.host.clone(), self.tx.clone(), self.generation);
         let program = self.scene.script.program();
@@ -284,6 +302,7 @@ impl App {
             }
         }
         self.error = None;
+        self.error_phase = None;
         self.refresh = None;
     }
     pub(super) fn supplement(&mut self) {
@@ -422,6 +441,9 @@ impl App {
                 }
                 match result {
                     Ok(mut page) => {
+                        self.error = None;
+                        self.error_phase = None;
+                        self.retry = None;
                         self.refresh = plan.refresh.as_ref().and_then(|ms| {
                             crate::motion::now()
                                 .checked_add(Duration::from_millis(ms.parse().ok()?))
@@ -560,11 +582,19 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        self.retry = Some(if plan.retry.as_deref() == Some("append") {
+                        let is_append = append || plan.retry.as_deref() == Some("append");
+                        self.retry = Some(if is_append {
                             run("ui.append")
                         } else {
                             Action::Refresh
                         });
+                        let phase = if is_append {
+                            crate::bindings::ui_intents::LoadFailurePhase::Append
+                        } else if plan.initial {
+                            crate::bindings::ui_intents::LoadFailurePhase::Initial
+                        } else {
+                            crate::bindings::ui_intents::LoadFailurePhase::Refresh
+                        };
                         if plan.initial {
                             self.screen.page = Page {
                                 failure: Some(error.clone()),
@@ -573,6 +603,7 @@ impl App {
                             .into();
                         }
                         self.error = Some(error);
+                        self.error_phase = Some(phase);
                     }
                 }
                 self.invalidate()
@@ -1183,7 +1214,7 @@ impl App {
         use router::Back;
         let response=self.scene.script.program().navigation::<Back>(&json!({
             "op":"back","extension":matches!(&self.modal, Some(Modal::Drawer(t)) if t=="extension"),
-            "modal":self.modal.is_some(),"editing":self.editor.active,"pip":self.pip,"fullscreen":self.fullscreen(),
+            "modal":self.modal.is_some(),"editing":self.wants_text(),"pip":self.pip,"fullscreen":self.fullscreen(),
             "locked":self.media.locked,"thread":self.discussion.thread.is_some(),"image":self.screen.route.name=="image"
         }));
         let prev = match response {
@@ -1201,7 +1232,9 @@ impl App {
                 return true;
             }
             Ok(Back::Blur) => {
-                self.blur();
+                if !self.blur_ts_text_input(engine) {
+                    self.blur();
+                }
                 return true;
             }
             Ok(Back::Dock) => {
@@ -1330,6 +1363,79 @@ impl App {
         }
         true
     }
+    pub(super) fn current_load_failure(&self, page: &Page) -> Option<Value> {
+        use crate::bindings::ui_intents::LoadFailurePhase;
+        if let Some(message) = self.error.as_deref().filter(|m| !m.trim().is_empty()) {
+            let phase = self.error_phase.unwrap_or_else(|| match &self.retry {
+                Some(Action::Run("ui.append", _)) => LoadFailurePhase::Append,
+                _ if page.failure.is_some() => LoadFailurePhase::Initial,
+                _ => LoadFailurePhase::Refresh,
+            });
+            let retryable = self.retry.is_some()
+                || matches!(
+                    phase,
+                    LoadFailurePhase::Initial | LoadFailurePhase::Refresh
+                );
+            return Some(json!({
+                "phase": phase,
+                "message": message,
+                "retryable": retryable,
+            }));
+        }
+        if !self.loading
+            && !self.fetching
+            && let Some(message) = page.failure.as_deref().filter(|m| !m.trim().is_empty())
+        {
+            return Some(json!({
+                "phase": LoadFailurePhase::Initial,
+                "message": message,
+                "retryable": true,
+            }));
+        }
+        None
+    }
+
+    pub(super) fn retry_current_load(
+        &mut self,
+        requested_phase: Option<crate::bindings::ui_intents::LoadFailurePhase>,
+    ) {
+        use crate::bindings::ui_intents::LoadFailurePhase;
+        if self.fetching || self.appending {
+            return;
+        }
+        let was_append_retry = matches!(self.retry, Some(Action::Run("ui.append", _)));
+        let phase = requested_phase.or(self.error_phase).unwrap_or_else(|| {
+            if was_append_retry {
+                LoadFailurePhase::Append
+            } else if self.screen.page.failure.is_some() || !self.screen.page.has_projection() {
+                LoadFailurePhase::Initial
+            } else {
+                LoadFailurePhase::Refresh
+            }
+        });
+        self.error = None;
+        self.error_phase = None;
+        self.retry = None;
+        if matches!(self.screen.route.name, "plugins" | "plugin") {
+            self.extensions_changed();
+            self.invalidate();
+            return;
+        }
+        match phase {
+            LoadFailurePhase::Append if self.screen.page.next.is_some() => {
+                self.append();
+            }
+            LoadFailurePhase::Initial => {
+                self.images.retry_failed();
+                self.tab_cache.invalidate_prefix(self.screen.route.name);
+                self.load(false);
+            }
+            LoadFailurePhase::Refresh | LoadFailurePhase::Append => {
+                self.refresh_page();
+            }
+        }
+    }
+
     pub(super) fn refresh_page(&mut self) {
         let plan = self
             .scene
@@ -1419,6 +1525,8 @@ impl App {
                     }
                     Retry::Retry => {
                         self.error = None;
+                        self.error_phase = None;
+                        self.retry = None;
                         self.append();
                     }
                 }
@@ -1644,6 +1752,7 @@ impl App {
                     self.return_to_drawer();
                     return;
                 }
+                self.detach_ts_text_input();
                 self.close_input_session();
                 self.editor = Editor::input(initial);
                 self.open_prompt(Modal::Input(label, *submit))
@@ -1746,6 +1855,7 @@ impl App {
         self.hover = None;
         self.retry = None;
         self.error = None;
+        self.error_phase = None;
         if let Some(key) = new_key.as_deref()
             && let Some((page, mut offsets)) = self.tab_cache.get(key)
         {

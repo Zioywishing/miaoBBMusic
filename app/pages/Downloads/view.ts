@@ -36,6 +36,7 @@ import {
   Flex,
   Icon,
   Image,
+  RetryState,
   Row,
   SegmentedControl,
   Skeleton,
@@ -46,6 +47,7 @@ import {
   type SpacingInput,
   type VirtualListController,
 } from '../../components';
+import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
 import { observeNodeLayout } from '../../native/layoutMeasure';
@@ -702,6 +704,21 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
 
   // Shared 160 ms fade-in slot synchronized with 3-tab SegmentedControl switches.
   const contentFadeSlot = createTabContentFade(scope, props.store.tab, props.reduced);
+
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' && props.store.visibleItems().length === 0
+      ? f
+      : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'append' ? f : null;
+  });
 
   const listItems = computed<readonly DownloadItemProjection[]>(() =>
     props.store.showSkeleton() ? EMPTY_LIST : props.store.visibleItems(),
@@ -2072,6 +2089,7 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
     keyOf: (item) => item.id,
     itemHeight: (item) => computeDownloadItemHeight(props.width(), props.store.coarse(), item),
     viewportHeight: props.viewportHeight,
+    primary: true,
     width: props.width,
     overscan: 3,
     padding: pagePadding,
@@ -2092,6 +2110,20 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
           padding: { bottom: 18 },
           shrink: 0,
         },
+        Show({
+          when: refreshFailure,
+          children: (bannerScope) =>
+            RetryState(bannerScope, {
+              failure: refreshFailure,
+              onRetry: () => props.store.retry('refresh'),
+              busy: props.store.loading,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+        }),
         buildStorageSummaryCard(headerScope),
         buildFilterToolbar(),
       ),
@@ -2111,12 +2143,46 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
           }),
         },
         Show({
-          when: props.store.showSkeleton,
+          when: initialFailure,
+          children: (retryScope) =>
+            RetryState(retryScope, {
+              failure: initialFailure,
+              onRetry: () => props.store.retry('initial'),
+              busy: props.store.loading,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+            }),
+        }),
+        Show({
+          when: () => initialFailure() === null && props.store.showSkeleton(),
           children: buildSkeletonCard,
         }),
         Show({
-          when: () => !props.store.showSkeleton() && props.store.visibleItems().length === 0,
+          when: () =>
+            initialFailure() === null &&
+            !props.store.showSkeleton() &&
+            props.store.visibleItems().length === 0,
           children: buildEmptyCard,
+        }),
+        Show({
+          when: appendFailure,
+          children: (appendScope) =>
+            RetryState(appendScope, {
+              failure: appendFailure,
+              onRetry: () => props.store.retry('append'),
+              busy: props.store.loading,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+              style: fixed({
+                margin: { top: t.LengthPercentageAuto.length(12) },
+              }),
+            }),
         }),
       ),
   });
@@ -2167,7 +2233,11 @@ function readDownloadsFrame(address: DownloadsPageAddress): M2PageFrame {
 
 export function mountDownloadsPage(scope: Scope, ctx: DownloadsPageContext): MountedDownloadsPage {
   const initial = untrack(ctx.address);
-  const store = createDownloadsPageStore(emitUiIntent, toDownloadsProjection(initial));
+  const store = createDownloadsPageStore(
+    emitUiIntent,
+    toDownloadsProjection(initial),
+    normalizeLoadFailure(initial.loadFailure),
+  );
   const node = DownloadsView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -2181,7 +2251,7 @@ export function mountDownloadsPage(scope: Scope, ctx: DownloadsPageContext): Mou
   return {
     node,
     sync(address: DownloadsPageAddress) {
-      store.sync(toDownloadsProjection(address));
+      store.sync(toDownloadsProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

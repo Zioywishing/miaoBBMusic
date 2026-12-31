@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   FeedCardProjection,
   M3LoadIssue,
@@ -21,6 +27,8 @@ import { DURATION } from '../../theme/motion';
 
 export type {
   FeedCardProjection,
+  LoadFailure,
+  LoadFailurePhase,
   M3LoadIssue,
   M3PageFrame,
   SearchDirectJumpProjection,
@@ -145,6 +153,7 @@ export interface SearchStore {
   readonly directJump: Accessor<SearchDirectJumpProjection | null>;
   readonly linkFallback: Accessor<SearchLinkFallbackProjection | null>;
   readonly issues: Accessor<readonly M3LoadIssue[]>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly videos: Accessor<readonly FeedCardProjection[]>;
   readonly users: Accessor<readonly SearchUserItemProjection[]>;
   readonly pgc: Accessor<readonly SearchPgcItemProjection[]>;
@@ -159,7 +168,7 @@ export interface SearchStore {
   readonly showEndFooter: Accessor<boolean>;
   readonly optimisticFollowCount: Accessor<number>;
 
-  sync(input: SearchProjection | null | undefined): void;
+  sync(input: SearchProjection | null | undefined, loadFailure?: LoadFailure | null): void;
   editDraft(text: string): void;
   focus(): void;
   blur(): void;
@@ -182,6 +191,7 @@ export interface SearchStore {
   openResultMenu(index: number, anchor: AnchorBoxTuple): void;
   toggleFollowUser(index: number, mid: string, follow?: boolean): void;
   loadMore(): void;
+  retry(phase?: LoadFailurePhase): void;
 }
 
 /**
@@ -550,6 +560,7 @@ function applyOptimisticFollow(
 export function createSearchStore(
   initial?: SearchProjection | null,
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  initialLoadFailure?: LoadFailure | null,
 ): SearchStore {
   const rawIdle = signal<boolean>(DEFAULT_SEARCH_PROJECTION.idle);
   const rawLinkPage = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkPage);
@@ -585,6 +596,7 @@ export function createSearchStore(
   const rawDirectJump = signal<SearchDirectJumpProjection | null>(null);
   const rawLinkFallback = signal<SearchLinkFallbackProjection | null>(null);
   const rawIssues = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const rawLoadFailure = signal<LoadFailure | null>(null);
   const rawVideos = signal<readonly FeedCardProjection[]>(EMPTY_VIDEOS);
   const rawUsers = signal<readonly SearchUserItemProjection[]>(EMPTY_USERS);
   const rawPgc = signal<readonly SearchPgcItemProjection[]>(EMPTY_PGC);
@@ -640,6 +652,7 @@ export function createSearchStore(
   const directJump = computed<SearchDirectJumpProjection | null>(() => rawDirectJump());
   const linkFallback = computed<SearchLinkFallbackProjection | null>(() => rawLinkFallback());
   const issues = computed<readonly M3LoadIssue[]>(() => rawIssues());
+  const loadFailure = computed<LoadFailure | null>(() => rawLoadFailure());
   const videos = computed<readonly FeedCardProjection[]>(() => rawVideos());
   const users = computed<readonly SearchUserItemProjection[]>(() =>
     applyOptimisticFollow(rawUsers(), optimisticFollow()),
@@ -677,15 +690,25 @@ export function createSearchStore(
     }
   });
   const hasResults = computed<boolean>(() => currentResultCount() > 0);
-  const showStatusRow = computed<boolean>(() => !idle() && (loading() || hasResults()));
-  const isEmpty = computed<boolean>(() => !idle() && !loading() && !hasResults() && !hasMore());
+  const showStatusRow = computed<boolean>(
+    () => !idle() && rawLoadFailure()?.phase !== 'initial' && (loading() || hasResults()),
+  );
+  const isEmpty = computed<boolean>(
+    () =>
+      !idle() && !loading() && !hasResults() && !hasMore() && rawLoadFailure()?.phase !== 'initial',
+  );
   const showEndFooter = computed<boolean>(
-    () => !idle() && !loading() && hasResults() && !hasMore(),
+    () =>
+      !idle() && !loading() && hasResults() && !hasMore() && rawLoadFailure()?.phase !== 'append',
   );
   const optimisticFollowCount = computed<number>(() => optimisticFollow().size);
 
-  function sync(input: SearchProjection | null | undefined): void {
+  function sync(
+    input: SearchProjection | null | undefined,
+    nextFailure?: LoadFailure | null,
+  ): void {
     const next = input ?? DEFAULT_SEARCH_PROJECTION;
+    const normalizedFailure = normalizeLoadFailure(nextFailure);
     const nextTab = normalizeSearchTab(next.activeTab);
     const nextTabs = normalizeTabs(next.tabs, nextTab);
     const nextActiveSuggestion =
@@ -768,6 +791,9 @@ export function createSearchStore(
       }
       if (!sameIssues(untrack(rawIssues), next.issues)) {
         rawIssues(next.issues.length === 0 ? EMPTY_ISSUES : next.issues.slice());
+      }
+      if (!sameLoadFailure(untrack(rawLoadFailure), normalizedFailure)) {
+        rawLoadFailure(normalizedFailure);
       }
       if (!sameVideos(untrack(rawVideos), next.videos)) {
         rawVideos(next.videos.length === 0 ? EMPTY_VIDEOS : next.videos.slice());
@@ -934,6 +960,7 @@ export function createSearchStore(
       !untrack(hasMore) ||
       untrack(loading) ||
       untrack(pending) ||
+      untrack(rawLoadFailure)?.phase === 'append' ||
       untrack(currentResultCount) === 0
     ) {
       return;
@@ -942,8 +969,17 @@ export function createSearchStore(
     emitIntent({ kind: 'searchAction', op: 'loadMore' });
   }
 
+  function retry(phase?: LoadFailurePhase): void {
+    emitIntent({ kind: 'retry', ...(phase !== undefined ? { phase } : {}) });
+  }
+
   if (initial !== undefined && initial !== null) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (!sameLoadFailure(untrack(rawLoadFailure), normalized)) {
+      rawLoadFailure(normalized);
+    }
   }
 
   return {
@@ -982,6 +1018,7 @@ export function createSearchStore(
     directJump,
     linkFallback,
     issues,
+    loadFailure,
     videos,
     users,
     pgc,
@@ -1018,5 +1055,6 @@ export function createSearchStore(
     openResultMenu,
     toggleFollowUser,
     loadMore,
+    retry,
   };
 }

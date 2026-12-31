@@ -21,9 +21,11 @@ import {
   type LimA11yGlobal,
   type LimA11yNodeSpec,
   type LimHostIoGlobal,
+  type PointerDetail,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { TextInputInstance, VirtualListController } from '../../components';
+import type { LoadFailure } from '../../contracts/loadFailure';
 import type {
   HistoryProjection,
   LibraryVideoItemProjection,
@@ -33,10 +35,20 @@ import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
+  clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
 } from '../../native/scroll';
+import {
+  EMPTY_TEXT_EDIT_EFFECTS,
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type LimTextInputGlobal,
+  type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
+} from '../../native/textInput';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
   DEFAULT_HISTORY_GROUP_LABELS,
@@ -70,9 +82,24 @@ interface TestGlobals {
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
+
+function makeSecondaryPointer(x = 80, y = 80): PointerDetail {
+  return {
+    pointerId: 1,
+    device: 'mouse',
+    phase: 'up',
+    viewportPos: [x, y],
+    downPos: [x, y],
+    localPos: [8, 8],
+    timestampSecs: 1,
+    shift: false,
+    secondary: true,
+  };
+}
 
 interface DimLike {
   readonly tag?: string;
@@ -429,9 +456,12 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     collectTexts,
     cleanup() {
       setTestUiIntentSink(null);
+      clearPrimaryScrolls();
       clearScrollOffsetObservers();
+      clearTextInputHostListeners();
       interactions.clearAll();
       resetA11yRegistry();
+      g.__lim_text_input = undefined;
       g.__lim_media_image = undefined;
       g.__lim_motion = undefined;
       g.__lim_scroll = undefined;
@@ -451,6 +481,7 @@ function assertZeroLeaks(h: TestHarness): void {
   expect(h.mock.liveReactiveCount()).toBe(0);
   expect(h.mock.livePictureCount()).toBe(0);
   expect(h.activeScrolls.size).toBe(0);
+  expect(getPrimaryScrollId()).toBeNull();
   expect(h.activeSprings.size).toBe(0);
   expect(h.activeElastics.size).toBe(0);
   expect(h.activeMediaBindings.size).toBe(0);
@@ -673,6 +704,38 @@ describe('History store and virtual row slicer', () => {
     );
     store.loadMore();
     expect(intents).toEqual([{ kind: 'historyAction', op: 'loadMore' }]);
+
+    // LoadFailure sync + retry + append failure suppresses duplicate auto loadMore.
+    intents.length = 0;
+    const appendErr: LoadFailure = {
+      phase: 'append',
+      message: '分页加载失败',
+      retryable: true,
+    };
+    store.sync(
+      makeProjection({
+        cloud: true,
+        hasMore: true,
+        loading: false,
+        items,
+      }),
+      appendErr,
+    );
+    expect(store.loadFailure()).toEqual(appendErr);
+    store.loadMore();
+    expect(intents).toEqual([]);
+    store.retry();
+    store.retry('initial');
+    store.retry('refresh');
+    store.retry('append');
+    expect(intents).toEqual([
+      { kind: 'retry' },
+      { kind: 'retry', phase: 'initial' },
+      { kind: 'retry', phase: 'refresh' },
+      { kind: 'retry', phase: 'append' },
+    ]);
+    store.sync(makeProjection({ cloud: true, hasMore: true, items }), null);
+    expect(store.loadFailure()).toBeNull();
   });
 });
 
@@ -1115,6 +1178,7 @@ describe('HistoryView mounted UI and interactions', () => {
 
     // Scroll deep into the list via native scroll offset notification -> window advances and triggers loadMore.
     const scrollId = listCtrl!.nativeController()!.id!;
+    expect(getPrimaryScrollId()).toBe(scrollId);
     notifyScrollOffsets([[scrollId, initialWin.totalHeight]]);
     flushAll();
 
@@ -1325,11 +1389,16 @@ describe('HistoryView mounted UI and interactions', () => {
     )[0]!;
     h.interactions.dispatchClick(moreBtn);
 
-    // Click unavailable remove (close) button -> removeItem(3).
+    // Click unavailable remove (close) button -> removeItem(3); right-click MUST NOT remove or fire onClick!
     const removeBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '移除失效记录',
     )[0]!;
+    expect(h.interactions.dispatchClick(removeBtn, makeSecondaryPointer())).toBeFalse();
+    expect(h.interactions.dispatchClick(moreBtn, makeSecondaryPointer())).toBeFalse();
     h.interactions.dispatchClick(removeBtn);
+
+    // Right-click on normal desktop card opens item menu via onContextMenu.
+    expect(h.interactions.dispatchClick(videoCard, makeSecondaryPointer(240, 180))).toBeTrue();
 
     expect(intents).toEqual([
       { kind: 'historyAction', op: 'openItem', index: 0 },
@@ -1342,12 +1411,22 @@ describe('HistoryView mounted UI and interactions', () => {
         anchor: [0, 0, 100, 100],
       },
       { kind: 'historyAction', op: 'removeItem', index: 3 },
+      {
+        kind: 'historyAction',
+        op: 'openItemMenu',
+        index: 0,
+        anchor: [0, 0, 100, 100],
+      },
     ]);
 
-    // Mobile layout (390dp): horizontal cards keep 44x44 touch menu & remove actions.
+    // Mobile layout (390dp): horizontal cards keep 44x44 touch menu & remove actions and support onContextMenu.
     intents.length = 0;
     width(390);
     flushAll();
+    const mobileCard = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '普通视频条目',
+    )[0]!;
+    expect(h.interactions.dispatchClick(mobileCard, makeSecondaryPointer(120, 220))).toBeTrue();
     const mobileMoreBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '更多操作',
     )[0]!;
@@ -1357,8 +1436,15 @@ describe('HistoryView mounted UI and interactions', () => {
     const mobileRemoveBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '移除失效记录',
     )[0]!;
+    expect(h.interactions.dispatchClick(mobileRemoveBtn, makeSecondaryPointer())).toBeFalse();
     h.interactions.dispatchClick(mobileRemoveBtn);
     expect(intents).toEqual([
+      {
+        kind: 'historyAction',
+        op: 'openItemMenu',
+        index: 0,
+        anchor: [0, 0, 100, 100],
+      },
       {
         kind: 'historyAction',
         op: 'openItemMenu',
@@ -1626,6 +1712,226 @@ describe('HistoryView mounted UI and interactions', () => {
     expect(h.collectTexts(h.root)).toContain(HISTORY_GATE_DEFAULT_HINT);
 
     // Full unmount -> strict zero-leak verification!
+    app.unmount();
+    activeApps.pop();
+    assertZeroLeaks(h);
+  });
+
+  test('focuses host IME with search action on local/cloud search inputs and handles RetryState for initial/refresh/append failures', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const focusCalls: { readonly id: number; readonly opts: TextInputHostFocusOptions }[] = [];
+    const docs = new Map<number, string>();
+    let nextInputId = 1;
+    const makeSnap = (text: string): TextEditingSnapshot => ({
+      text,
+      selectionBase: text.length,
+      selectionExtent: text.length,
+      affinity: 'downstream',
+      composingStart: null,
+      composingEnd: null,
+      scrollX: 0,
+      canUndo: false,
+      canRedo: false,
+      revision: 1,
+    });
+    g.__lim_text_input = {
+      create: () => {
+        const id = nextInputId++;
+        docs.set(id, '');
+        return id;
+      },
+      destroy: (id) => docs.delete(id),
+      value: (id) => makeSnap(docs.get(id) ?? ''),
+      setText: (id, text) => {
+        const changed = (docs.get(id) ?? '') !== text;
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: changed };
+      },
+      setValue: (id, text) => {
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: true };
+      },
+      applyImeValue: (id, text) => {
+        docs.set(id, text);
+        return { ...EMPTY_TEXT_EDIT_EFFECTS, textChanged: true };
+      },
+      applyAction: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectPosition: () => EMPTY_TEXT_EDIT_EFFECTS,
+      selectWord: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginWordSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endSelectionDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      beginHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      updateHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      endHandleDrag: () => EMPTY_TEXT_EDIT_EFFECTS,
+      clampViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      panViewportScroll: () => ({ changed: false, scrollX: 0 }),
+      autoScrollVelocity: () => 0,
+      stepAutoScroll: () => ({ changed: false, scrollX: 0 }),
+      focus: (id, _node, opts) => {
+        focusCalls.push({ id, opts });
+      },
+      blur: () => {},
+      detach: () => {},
+      notifyProgrammaticSync: () => {},
+    };
+
+    const makeAddress = (
+      proj: HistoryProjection,
+      loadFailure: LoadFailure | null = null,
+    ): HistoryPageAddress => ({
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'history',
+      params: { tab: proj.cloud ? 'cloud' : 'local' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: proj.loading,
+      failed: loadFailure !== null,
+      generation: '1',
+      loadFailure,
+      snapshot: {
+        empty: proj.items.length === 0,
+        hasGrid: proj.items.length > 0,
+        next: proj.hasMore,
+        pending: proj.pending,
+        authenticated: true,
+        userId: '42',
+        frame: makeFrame(1280, 800),
+        historyData: proj,
+      },
+    });
+
+    const address = signal<HistoryPageAddress>(
+      makeAddress(
+        makeProjection({
+          cloud: false,
+          showSearch: true,
+          emptyText: '还没有观看历史',
+          items: [],
+        }),
+        { phase: 'initial', message: '历史记录加载失败', retryable: true },
+      ),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mountedSync: ((addr: HistoryPageAddress) => void) | null = null;
+
+    const app = mountLimApp(
+      (scope) => {
+        const mounted = mountHistoryPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: h.interactions,
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: h.root },
+    );
+    activeApps.push(app);
+    flushAll();
+
+    // 1. Local search input focuses host IME with search: true and handles host sync/submit.
+    const localInput = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
+    h.interactions.dispatchClick(localInput);
+    flushAll();
+    expect(focusCalls.length).toBeGreaterThanOrEqual(1);
+    expect(focusCalls[focusCalls.length - 1]!.opts.search).toBe(true);
+    const localInputId = focusCalls[focusCalls.length - 1]!.id;
+    docs.set(localInputId, '鬼畜');
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: localInputId });
+    dispatchTextInputHostEvent({ kind: 'submit', controllerId: localInputId });
+    flushAll();
+    expect(intents).toContainEqual({ kind: 'historyAction', op: 'setQuery', query: '鬼畜' });
+
+    // 2. Initial failure renders RetryState and suppresses EmptyState ('还没有观看历史').
+    intents.length = 0;
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(h.collectTexts(h.root)).toContain('历史记录加载失败');
+    expect(h.collectTexts(h.root)).not.toContain('还没有观看历史');
+    const retryInitial = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.interactions.dispatchClick(retryInitial);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 3. Cloud tab: refresh failure keeps items + shows refresh RetryState banner; cloud search uses search IME action.
+    intents.length = 0;
+    const refreshAddr = makeAddress(
+      makeProjection({
+        cloud: true,
+        items: [makeHistoryItem({ index: 0, title: '云端保留条目' })],
+      }),
+      { phase: 'refresh', message: '云端刷新异常', retryable: true },
+    );
+    address(refreshAddr);
+    mountedSync!(refreshAddr);
+    flushAll();
+
+    const cloudInput = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
+    h.interactions.dispatchClick(cloudInput);
+    flushAll();
+    expect(focusCalls[focusCalls.length - 1]!.opts.search).toBe(true);
+    const cloudInputId = focusCalls[focusCalls.length - 1]!.id;
+    docs.set(cloudInputId, '纪录片');
+    dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: cloudInputId });
+    dispatchTextInputHostEvent({ kind: 'submit', controllerId: cloudInputId });
+    flushAll();
+    expect(intents).toContainEqual({ kind: 'historyAction', op: 'setQuery', query: '纪录片' });
+
+    intents.length = 0;
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(h.collectTexts(h.root)).toContain('云端保留条目');
+    const retryRefresh = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.interactions.dispatchClick(retryRefresh);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+
+    // 4. Append failure in cloud mode renders RetryState footer bar and suppresses end-of-list footer text!
+    intents.length = 0;
+    const appendAddr = makeAddress(
+      makeProjection({
+        cloud: true,
+        hasMore: false,
+        footerText: '已显示全部云端历史',
+        items: [makeHistoryItem({ index: 0, title: '云端保留条目' })],
+      }),
+      { phase: 'append', message: '加载下一页历史失败', retryable: true },
+    );
+    address(appendAddr);
+    mountedSync!(appendAddr);
+    flushAll();
+
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Heading && s.label === '加载更多失败'),
+    ).toHaveLength(1);
+    expect(h.collectTexts(h.root)).toContain('加载下一页历史失败');
+    expect(h.collectTexts(h.root)).not.toContain('已显示全部云端历史');
+    const retryAppend = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    h.interactions.dispatchClick(retryAppend);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
     app.unmount();
     activeApps.pop();
     assertZeroLeaks(h);

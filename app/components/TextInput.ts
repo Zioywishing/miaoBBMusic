@@ -42,11 +42,13 @@ import { observeNodeLayout } from '../native/layoutMeasure';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
   createTextInputController,
+  registerTextInputHostListener,
   type TextAffinity,
   type TextEditActionName,
   type TextEditEffects,
   type TextEditingSnapshot,
   type TextInputControllerHandle,
+  type TextInputHostFocusOptions,
 } from '../native/textInput';
 import { TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
 import {
@@ -70,6 +72,7 @@ export interface TextInputProps {
   readonly onBlur?: (() => void) | undefined;
   readonly onSubmit?: ((value: string) => void) | undefined;
   readonly onClear?: (() => void) | undefined;
+  readonly imeAction?: 'done' | 'search' | undefined;
   readonly multiline?: boolean | undefined;
   readonly readOnly?: MaybeProp<boolean | undefined> | undefined;
   readonly disabled?: MaybeProp<boolean | undefined> | undefined;
@@ -301,6 +304,51 @@ function buildAbsFillStyle(): TaffyStyleFull {
   return st;
 }
 
+/**
+ * Converts a CSS-style `#RRGGBB` / `#RRGGBBAA` (or `#RGB` / `#RGBA`) hex color
+ * into a signed 32-bit ARGB integer (`0xAARRGGBB | 0`) matching Android `Color` / `LimEditText`.
+ */
+export function hexToArgbInt(hex: string): number {
+  const raw = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (!/^[0-9a-fA-F]+$/.test(raw)) {
+    return 0xff000000 | 0;
+  }
+  if (raw.length === 6) {
+    const rgb = Number.parseInt(raw, 16);
+    return 0xff000000 | (rgb & 0xffffff) | 0;
+  }
+  if (raw.length === 8) {
+    const r = Number.parseInt(raw.slice(0, 2), 16);
+    const g = Number.parseInt(raw.slice(2, 4), 16);
+    const b = Number.parseInt(raw.slice(4, 6), 16);
+    const a = Number.parseInt(raw.slice(6, 8), 16);
+    return ((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff) | 0;
+  }
+  if (raw.length === 3 || raw.length === 4) {
+    const r = Number.parseInt(raw.charAt(0) + raw.charAt(0), 16);
+    const g = Number.parseInt(raw.charAt(1) + raw.charAt(1), 16);
+    const b = Number.parseInt(raw.charAt(2) + raw.charAt(2), 16);
+    const a = raw.length === 4 ? Number.parseInt(raw.charAt(3) + raw.charAt(3), 16) : 0xff;
+    return ((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff) | 0;
+  }
+  return 0xff000000 | 0;
+}
+
+function hostFocusOptionsEqual(
+  a: TextInputHostFocusOptions | null,
+  b: TextInputHostFocusOptions,
+): boolean {
+  return (
+    a !== null &&
+    a.multiline === b.multiline &&
+    a.search === b.search &&
+    a.placeholder === b.placeholder &&
+    a.fontSize === b.fontSize &&
+    a.inkArgb === b.inkArgb &&
+    a.mutedArgb === b.mutedArgb
+  );
+}
+
 export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const t = taffy();
   const variant = props.variant ?? 'filled';
@@ -410,6 +458,95 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     caretOpacitySlot.set(props.reduced() || caretBlinkVisible() ? 1 : 0);
   };
 
+  let viewportHandle: NodeHandle | null = null;
+  let hostFocused = false;
+  let hostDetached = false;
+  let syncSource: 'none' | 'host' | 'programmatic' = 'none';
+  let lastHostFocusOpts: TextInputHostFocusOptions | null = null;
+  let unregisterHostListener: (() => void) | undefined;
+
+  const buildHostFocusOptions = (): TextInputHostFocusOptions => {
+    const palette = props.palette();
+    return {
+      multiline,
+      search: props.imeAction === 'search',
+      placeholder: resolveMaybeProp(props.placeholder) ?? '',
+      fontSize: resolvedFontSize(),
+      inkArgb: hexToArgbInt(palette.ink),
+      mutedArgb: hexToArgbInt(palette.tertiary),
+    };
+  };
+
+  const syncHostFocus = (): void => {
+    if (viewportHandle === null || controller.id === null || isDisabled()) return;
+    const opts = untrack(buildHostFocusOptions);
+    if (hostFocused && hostFocusOptionsEqual(lastHostFocusOpts, opts)) {
+      return;
+    }
+    hostDetached = false;
+    hostFocused = true;
+    lastHostFocusOpts = opts;
+    controller.focusHost(viewportHandle, opts);
+  };
+
+  const blurHostNow = (): void => {
+    if (!hostFocused) return;
+    hostFocused = false;
+    lastHostFocusOpts = null;
+    controller.blurHost();
+  };
+
+  const detachHostNow = (): void => {
+    hostFocused = false;
+    lastHostFocusOpts = null;
+    unregisterHostListener?.();
+    unregisterHostListener = undefined;
+    if (!hostDetached) {
+      hostDetached = true;
+      controller.detachHost();
+    }
+  };
+
+  if (controller.id !== null) {
+    unregisterHostListener = registerTextInputHostListener(controller.id, {
+      onHostImeSync: () => {
+        const prevSource = syncSource;
+        syncSource = 'host';
+        try {
+          const prevText = untrack(snapshot).text;
+          const next = refreshSnapshotAndScroll(true);
+          if (next.text !== prevText) {
+            props.onChange(next.text);
+          }
+        } finally {
+          syncSource = prevSource;
+        }
+      },
+      onHostSubmit: () => {
+        if (!isReadOnly() && !isDisabled()) {
+          props.onSubmit?.(untrack(snapshot).text);
+        }
+      },
+      onHostBlur: () => {
+        const wasFocused = untrack(isFocused);
+        hostFocused = false;
+        lastHostFocusOpts = null;
+        if (props.focused === undefined) {
+          internalFocused(false);
+        }
+        caretBlinkVisible(false);
+        syncCaretOpacity();
+        if (wasFocused) {
+          props.onBlur?.();
+        }
+      },
+    });
+  }
+
+  scope.onCleanup(() => {
+    detachHostNow();
+  });
+
   // Keep caretOpacitySlot synced with focus, selection, blink, and reducedMotion.
   watch(
     scope,
@@ -428,10 +565,35 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     { equals: shallowArrayEqual },
   );
 
-  // Reset caret blink visibility whenever focus state transitions.
+  // Sync caret blink visibility and host focus/blur whenever focus state transitions.
   watch(scope, isFocused, (focused) => {
     caretBlinkVisible(focused);
+    if (focused) {
+      syncHostFocus();
+    } else {
+      blurHostNow();
+    }
   });
+
+  // Refresh host editor metadata (theme palette / placeholder / fontSize) while focused.
+  watch(
+    scope,
+    () => {
+      const palette = props.palette();
+      return [
+        resolveMaybeProp(props.placeholder) ?? '',
+        resolvedFontSize(),
+        palette.ink,
+        palette.tertiary,
+      ] as const;
+    },
+    () => {
+      if (hostFocused && untrack(isFocused)) {
+        syncHostFocus();
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
 
   // Keep scrollMatrixSlot synced if scrollX changes directly on controller snapshot.
   watch(
@@ -446,8 +608,19 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   watch(scope, props.value, (nextValue) => {
     const cur = untrack(snapshot);
     if (nextValue === cur.text) return;
-    controller.setText(nextValue);
-    refreshSnapshotAndScroll(true);
+    const prevSource = syncSource;
+    if (prevSource !== 'host') {
+      syncSource = 'programmatic';
+    }
+    try {
+      controller.setText(nextValue);
+      refreshSnapshotAndScroll(true);
+      if (prevSource !== 'host' && hostFocused) {
+        controller.notifyProgrammaticSync();
+      }
+    } finally {
+      syncSource = prevSource;
+    }
   });
 
   // Initial caret opacity sync (e.g., if mounted already focused).
@@ -466,6 +639,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
     caretBlinkVisible(true);
     syncCaretOpacity();
+    if (untrack(isFocused) && !hostFocused) {
+      syncHostFocus();
+    }
     if (!wasFocused) {
       props.onFocus?.();
     }
@@ -478,6 +654,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
     caretBlinkVisible(false);
     syncCaretOpacity();
+    if (!untrack(isFocused) && hostFocused) {
+      blurHostNow();
+    }
     if (wasFocused) {
       props.onBlur?.();
     }
@@ -497,7 +676,13 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     const fx = controller.applyImeValue(text, base, extent, affinity, composingStart, composingEnd);
     const next = refreshSnapshotAndScroll(true);
     if (fx.textChanged) {
-      props.onChange(next.text);
+      const prevSource = syncSource;
+      syncSource = 'host';
+      try {
+        props.onChange(next.text);
+      } finally {
+        syncSource = prevSource;
+      }
     }
     return fx;
   };
@@ -520,8 +705,19 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     if (ro && !READ_ONLY_ALLOWED_ACTIONS.has(action)) {
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
+    const prev = untrack(snapshot).text;
     const fx = controller.applyAction(action, payload);
     const next = refreshSnapshotAndScroll(true);
+    const changed = fx.textChanged || next.text !== prev || (!ro && fx.syncToIme);
+    if (!ro && changed && hostFocused && syncSource !== 'host') {
+      const prevSource = syncSource;
+      syncSource = 'programmatic';
+      try {
+        controller.notifyProgrammaticSync();
+      } finally {
+        syncSource = prevSource;
+      }
+    }
     if (fx.textChanged) {
       props.onChange(next.text);
     }
@@ -536,8 +732,19 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const handleClear = (): void => {
     if (isReadOnly() || isDisabled()) return;
     const prev = untrack(snapshot).text;
-    controller.setText('');
-    refreshSnapshotAndScroll(true);
+    const fx = controller.setText('');
+    const next = refreshSnapshotAndScroll(true);
+    const changed =
+      fx.textChanged || fx.selectionChanged || fx.composingChanged || next.text !== prev;
+    if (changed && hostFocused && syncSource !== 'host') {
+      const prevSource = syncSource;
+      syncSource = 'programmatic';
+      try {
+        controller.notifyProgrammaticSync();
+      } finally {
+        syncSource = prevSource;
+      }
+    }
     if (prev.length > 0) {
       props.onChange('');
     }
@@ -910,6 +1117,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   let unobserveViewport: (() => void) | undefined;
   const onMountViewport = (handle: NodeHandle): void => {
+    viewportHandle = handle;
+    hostDetached = false;
     unobserveViewport?.();
     unobserveViewport = observeNodeLayout(handle, (box) => {
       const prev = viewportBox();
@@ -921,6 +1130,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         viewportBox(box);
       }
     });
+    if (untrack(isFocused)) {
+      syncHostFocus();
+    }
   };
 
   return LimNode(
@@ -963,6 +1175,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
           unobserveViewport?.();
           unobserveViewport = undefined;
           viewportBox(null);
+          viewportHandle = null;
+          detachHostNow();
         },
       },
       // 1. Selection highlight layer (below text, zero reflow).
