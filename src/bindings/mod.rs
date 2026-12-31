@@ -8,9 +8,11 @@ use lim_rquickjs::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
+pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
 mod tasks;
+pub(crate) mod ui_intents;
 pub(crate) mod view;
 pub(crate) mod routes {
     use anyhow::{Result, bail};

@@ -19,6 +19,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1670,6 +1689,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "lim-a11y"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "lim-ui-core",
+]
+
+[[package]]
+name = "lim-app-interaction"
+version = "0.1.0"
+dependencies = [
+ "lim-a11y",
+ "lim-gestures",
+ "lim-host",
+ "lim-input",
+ "lim-input-router",
+ "lim-scroll",
+ "lim-scroll-store",
+ "lim-ui-core",
+]
+
+[[package]]
+name = "lim-app-interaction-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-app-interaction",
+ "lim-host",
+ "lim-input",
+ "lim-rquickjs",
+]
+
+[[package]]
 name = "lim-clipboard"
 version = "0.1.0"
 dependencies = [
@@ -1708,6 +1760,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "core-graphics-types 0.2.0",
+ "lim-a11y",
  "lim-input",
  "lim-ui-core",
  "metal",
@@ -1762,6 +1815,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lim-liquid-glass-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-liquid-glass",
+ "lim-rquickjs",
+ "slotmap",
+]
+
+[[package]]
+name = "lim-motion"
+version = "0.1.0"
+
+[[package]]
+name = "lim-motion-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-motion",
+ "lim-rquickjs",
+]
+
+[[package]]
 name = "lim-rquickjs"
 version = "0.1.0"
 dependencies = [
@@ -1776,6 +1850,23 @@ dependencies = [
 name = "lim-scroll"
 version = "0.1.0"
 dependencies = [
+ "lim-ui-core",
+]
+
+[[package]]
+name = "lim-scroll-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-rquickjs",
+ "lim-scroll",
+ "lim-scroll-store",
+]
+
+[[package]]
+name = "lim-scroll-store"
+version = "0.1.0"
+dependencies = [
+ "lim-scroll",
  "lim-ui-core",
 ]
 
@@ -1995,6 +2086,8 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "libloading",
+ "lim-app-interaction",
+ "lim-app-interaction-rquickjs",
  "lim-clipboard",
  "lim-codecs-android",
  "lim-gestures",
@@ -2004,8 +2097,13 @@ dependencies = [
  "lim-input",
  "lim-input-router",
  "lim-liquid-glass",
+ "lim-liquid-glass-rquickjs",
+ "lim-motion",
+ "lim-motion-rquickjs",
  "lim-rquickjs",
  "lim-scroll",
+ "lim-scroll-rquickjs",
+ "lim-scroll-store",
  "lim-text",
  "lim-text-input",
  "lim-text-rquickjs",

@@ -8,7 +8,8 @@ import { LimNode, fixed } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import { screen } from '../theme/layout';
 import { template, type WidgetTree } from '../contracts/sections';
-import { compose } from '../router/pages';
+import { compose, isNativePage, mountNativePage } from '../router/pages';
+import type { InteractionRegistry } from '@lim/signals-widgets';
 import type { ShellState } from './Shell';
 
 type Motion = { matrix: SlotHandle<'matrix'>; alpha: SlotHandle<'scalar'> };
@@ -19,20 +20,29 @@ type Address = ShellState & { viewportHeight: number; failed: boolean; generatio
 export function MainLayout(
   scope: Scope,
   dark: () => boolean,
+  reduced: () => boolean,
   binding: () => import('../contracts/sections').BoundPage | undefined,
+  interactions: InteractionRegistry,
 ) {
   let entrance: Motion | null | undefined;
+  let activeNativeSync: ((input: Address) => void) | undefined;
   const address = signal<Address | null>(null);
   // Navigation can switch owners before the outgoing tree has been captured.
   // Observe only the binding committed with this address under the engine lease.
   const committed = signal<ReturnType<typeof binding>>(undefined);
+  const nativeRoute = computed(() => {
+    const r = address()?.route;
+    return r !== undefined && isNativePage(r) ? r : null;
+  });
   const plan = computed(() => {
     const value = address();
     return value ? compose({ ...value, ...committed()?.project() }) : null;
   });
   const scrolling = computed(() => plan()?.surface === 'scroll');
+  const legacyScrolling = computed(() => nativeRoute() === null && scrolling());
   const rows = computed(() => {
     const current = address();
+    if (nativeRoute() !== null) return [];
     const seen = new Map<string, number>();
     return (plan()?.rows ?? []).map((row) => {
       const type =
@@ -72,7 +82,7 @@ export function MainLayout(
   let viewport: NodeHandle;
   let retry: ReturnType<typeof RetryCard> | undefined;
   const failure = Show({
-    when: () => scrolling() && address()?.failed,
+    when: () => legacyScrolling() && address()?.failed,
     children: (s) => {
       const card = RetryCard(s, {
         width: () => address()?.snapshot?.frame?.width ?? 1,
@@ -90,7 +100,7 @@ export function MainLayout(
     },
   });
   const page = Show({
-    when: () => address()?.route,
+    when: () => (nativeRoute() === null ? address()?.route : false),
     keyed: true,
     children: (scope) => {
       const tree: WidgetTree = {
@@ -168,10 +178,29 @@ export function MainLayout(
       });
     },
   });
+  const nativePage = Show({
+    when: nativeRoute,
+    keyed: true,
+    children: (owner, route) => {
+      const mountedPage = mountNativePage(owner, route(), {
+        address: () => address()!,
+        dark,
+        reduced,
+        interactions,
+      });
+      if (!mountedPage) return null;
+      const sync = mountedPage.sync;
+      activeNativeSync = sync;
+      owner.onCleanup(() => {
+        if (activeNativeSync === sync) activeNativeSync = undefined;
+      });
+      return mountedPage.node;
+    },
+  });
   const body = VirtualList(scope, {
     children: page,
     height: () => address()?.viewportHeight ?? 1,
-    scrolling,
+    scrolling: legacyScrolling,
     capture: (node) => {
       viewport = node;
     },
@@ -194,6 +223,7 @@ export function MainLayout(
   const nodes = [
     part('backdrop'),
     body.node,
+    nativePage,
     Show({ when: scrolling, children: () => part('header') }),
     back,
     Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
@@ -206,6 +236,9 @@ export function MainLayout(
       incoming?.receive?.(input.snapshot);
       committed(incoming);
       address(input);
+      if (isNativePage(input.route)) {
+        activeNativeSync?.(input);
+      }
     });
     flushAll();
     const view = plan();

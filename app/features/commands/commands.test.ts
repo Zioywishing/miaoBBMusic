@@ -164,9 +164,10 @@ test('tile states, footer and recent shelf never serialize the card array', () =
   expect(
     compose({ ...shell, snapshot: { ...snapshot, hasGrid: false, next: true } }).rows[0],
   ).toMatchObject({ content: 'next' });
-  const rows = compose({ ...shell, snapshot, route: 'me', w: 1280 }).rows;
-  expect(rows[1]).toMatchObject({ kind: 'profile', mid: snapshot.userId });
-  expect(rows).toContainEqual({ kind: 'recent', columns: 5, pending: false });
+  const me = compose({ ...shell, snapshot, route: 'me', w: 1280 });
+  expect(me.surface).toBe('scroll');
+  expect(me.rows).toEqual([]);
+  expect(me.fade).toBe(true);
 });
 test('system transport is idempotent and cannot bypass queue or live guards', () => {
   const e = {

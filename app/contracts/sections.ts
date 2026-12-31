@@ -234,7 +234,6 @@ export type SearchFacts = {
 export type Group =
   | { type: 'controls'; keys: string[] }
   | { type: 'appearance' | 'shortcuts' | 'diagnostics' | 'blocklist' | 'hub' };
-import type { Dest } from '../router/routes';
 export interface PageInput {
   room?: import('./chat').RoomView;
   queueVisible?: Accessor<boolean>;
@@ -298,6 +297,7 @@ export type CatalogPart =
   | { kind: 'failure' | 'skeleton' | 'installed' }
   | { kind: 'empty'; label: string };
 export interface Snapshot {
+  me?: import('./me').MeProjection | null | undefined;
   feed?: import('./feed').FeedInput;
   catalog?: CatalogFacts;
   account?: {
@@ -371,11 +371,7 @@ export interface Snapshot {
   authenticated: boolean;
   userId: string;
 }
-export type Link = { dest: Dest; label: string };
 export type Row =
-  | { kind: 'profile'; guest: boolean; title: string; caption: string; height: number; mid: string }
-  | { kind: 'shortcuts' | 'links'; items: Link[]; height: number; rowHeight: number }
-  | { kind: 'recent'; pending: boolean; columns: number }
   | { kind: 'gap'; height: number }
   | {
       kind: 'tiles';

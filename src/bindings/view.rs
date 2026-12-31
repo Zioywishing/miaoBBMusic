@@ -126,19 +126,6 @@ pub(crate) struct Composition {
 #[derive(Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Row {
-    Profile(Profile),
-    Shortcuts {
-        height: f32,
-        items: [Link; 4],
-    },
-    Links {
-        height: f32,
-        items: Vec<Link>,
-    },
-    Recent {
-        pending: bool,
-        columns: f32,
-    },
     Gap {
         height: f32,
     },
@@ -332,14 +319,6 @@ impl<'de> Deserialize<'de> for Destination {
             .map(Self)
             .map_err(D::Error::custom)
     }
-}
-#[derive(Deserialize, Debug)]
-pub(crate) struct Profile {
-    pub guest: bool,
-    pub title: String,
-    pub caption: String,
-    pub height: f32,
-    pub mid: String,
 }
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]

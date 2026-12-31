@@ -1433,6 +1433,9 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
     b.tap(243., 794.);
     b.settled();
     assert_eq!(b.app.screen.route.name, "me");
+    // Pure TS Signals Me page must not register any legacy scene.actions rows
+    // or legacy page scroll lanes.
+    assert!(!b.app.scene.lanes.contains_key("page"));
     for name in [
         "history",
         "favorites",
@@ -1442,24 +1445,20 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
         "settings",
     ] {
         assert!(
-            b.app
+            !b.app
                 .scene
                 .actions
                 .values()
-                .any(|a| matches!(a, Action::Go(r) if r.name == name))
+                .any(|a| matches!(a, Action::Go(r) if r.name == name)),
+            "Me route must not register legacy scene.actions for {name}"
         );
     }
-    let id = b
-        .app
-        .scene
-        .order
-        .iter()
-        .find(|node| matches!(b.app.scene.actions.get(node), Some(Action::Go(r)) if r.name == "settings"))
-        .copied()
-        .unwrap();
-    let pt = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
-    b.tap(pt.x, pt.y);
+    // Tap the rendered TS Settings row in the settings Card
+    // (fresh fixture DB has empty watch history, so showRecent == false:
+    //  top=28 + profile 64 + gap 24 + shortcuts 96 + gap 24 + plugins 60 = 296..356).
+    b.tap(195., 326.);
     b.settled();
+    assert_eq!(b.app.screen.route.name, "settings");
     assert!(
         !b.app
             .scene
@@ -1481,7 +1480,224 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
     b.settled();
     assert!(b.app.screen.route.params["section"].is_null());
     assert!(b.app.back(&mut b.engine));
+    b.settled();
     assert_eq!(b.app.screen.route.name, "me");
+}
+
+#[test]
+fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    // Enter Me via floating bottom navigation dock (legacy chrome above TS page).
+    b.tap(243., 794.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "me");
+    // Fresh fixture DB has empty watch history, so only the outer vertical Me ScrollView is mounted.
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+    assert!(
+        b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .has_any_node_capabilities()
+    );
+
+    // Real clicks on the 4-column Taffy Grid shortcuts (y = 28 + 64 + 24 + 48 = 164).
+    for (x, dest) in [
+        (60., "history"),
+        (150., "favorites"),
+        (240., "later"),
+        (330., "downloads"),
+    ] {
+        b.tap(x, 164.);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, dest, "shortcut tap at x={x}");
+        // Leaving Me must clean up all Me Scope-owned native resources immediately.
+        assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+        assert_eq!(
+            b.app
+                .scene
+                .script
+                .motion_store()
+                .borrow()
+                .total_controllers(),
+            0
+        );
+        assert!(
+            !b.app
+                .scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .has_any_node_capabilities()
+        );
+        assert!(b.app.back(&mut b.engine));
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "me");
+    }
+
+    // Real click on Profile row: guest session navigates to login (y = 28 + 32 = 60).
+    b.tap(195., 60.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "login");
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "me");
+
+    // Authenticated session navigates Profile row to space with mid.
+    b.app.auth = json!({"status": "authenticated", "user": {"id": 12345, "name": "喵春"}});
+    b.app.invalidate();
+    b.draw();
+    b.tap(195., 60.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "space");
+    assert_eq!(b.app.screen.route.params["mid"], 12345);
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "me");
+
+    // Real click on Plugins row (no recent shelf -> y = 236..296, center = 266).
+    b.tap(195., 266.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "plugins");
+    assert!(b.app.back(&mut b.engine));
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "me");
+
+    // Populate 6 recent items and shrink viewport height to exercise both
+    // horizontal recent shelf ScrollStore and vertical page ScrollStore.
+    let items: Vec<Value> = (0..6)
+        .map(|i| {
+            json!({
+                "id": format!("recent-{i}"),
+                "title": format!("最近观看视频 {i}"),
+                "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef",
+                "positionMs": 15000,
+                "durationMs": 60000,
+                "_library": {
+                    "target": {
+                        "type": "detail",
+                        "video": format!("BV1FIXTURE00{i}"),
+                        "start": 15000
+                    }
+                }
+            })
+        })
+        .collect();
+    b.app.screen.edit().extra = json!({"recent": items});
+    b.app.invalidate();
+    b.resize(390., 460., 1.);
+    b.draw();
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 2);
+    assert!(b.app.scene.script.media_images().borrow().len() >= 6);
+    assert!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers()
+            >= 6
+    );
+
+    // Hover + press a CoverCard under reducedMotion: zero active spring animations.
+    b.app.pointer_move(&mut b.engine, 90., 310.);
+    assert!(b.app.pointer_active());
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_animations()
+    );
+    b.app.pointer_down(&mut b.engine, 90., 310.);
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_animations()
+    );
+    b.app.pointer_cancel(&mut b.engine);
+
+    // Wheel over horizontal recent shelf scrolls horizontal ScrollStore controller.
+    b.app.pointer_move(&mut b.engine, 120., 320.);
+    b.app.wheel(&mut b.engine, 120.);
+    let h_offset = {
+        let hits = b
+            .engine
+            .spatial_snapshot(VP)
+            .unwrap()
+            .hit_test(sk::Point::new(120., 320.));
+        let store = b.app.scene.script.scroll_store().borrow();
+        hits.iter()
+            .find_map(|h| {
+                let id = store.find_by_node(h.node)?;
+                let binding = store.get(id)?;
+                (binding.state.config().axes == lim_scroll::ScrollAxes::Horizontal)
+                    .then(|| binding.state.offset()[0])
+            })
+            .expect("horizontal recent ScrollView")
+    };
+    assert!(
+        h_offset > 0.,
+        "horizontal shelf offset must advance: {h_offset}"
+    );
+
+    // Wheel over top profile area scrolls vertical page ScrollStore controller.
+    b.app.pointer_move(&mut b.engine, 195., 60.);
+    b.app.wheel(&mut b.engine, 140.);
+    let v_offset = {
+        let hits = b
+            .engine
+            .spatial_snapshot(VP)
+            .unwrap()
+            .hit_test(sk::Point::new(195., 60.));
+        let store = b.app.scene.script.scroll_store().borrow();
+        hits.iter()
+            .find_map(|h| {
+                let id = store.find_by_node(h.node)?;
+                let binding = store.get(id)?;
+                (binding.state.config().axes == lim_scroll::ScrollAxes::Vertical)
+                    .then(|| binding.state.offset()[1])
+            })
+            .expect("vertical Me ScrollView")
+    };
+    assert!(
+        v_offset > 0.,
+        "vertical Me scroll offset must advance: {v_offset}"
+    );
+
+    // Scroll back to top and tap the first recent CoverCard -> opens detail.
+    b.app.wheel(&mut b.engine, -300.);
+    b.app.pointer_move(&mut b.engine, 120., 320.);
+    b.app.wheel(&mut b.engine, -300.);
+    b.draw();
+    b.tap(90., 310.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "detail");
+    assert_eq!(b.app.screen.route.params["videoId"], "BV1FIXTURE000");
+
+    // Full teardown must drop all TS native resources cleanly.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers(),
+        0
+    );
 }
 
 #[test]

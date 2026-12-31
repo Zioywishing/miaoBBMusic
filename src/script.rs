@@ -3,8 +3,12 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, anyhow, ensure};
+use lim_app_interaction::{InteractionIntent, InteractionRegistry};
+use lim_liquid_glass_rquickjs::LiquidGlassAdapterStore;
+use lim_motion_rquickjs::MotionAdapterStore;
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
+use lim_scroll_store::ScrollStore;
 use lim_text_rquickjs::TextAdapterStore;
 use lim_ui_core::{NodeId, Slot, UiEngine, ViewportId, skia_safe::Matrix};
 use serde_json::Value;
@@ -150,6 +154,13 @@ impl Motion {
 pub struct Script {
     vm: Rc<LimJsRuntime>,
     pub(crate) port: crate::bindings::Port,
+    #[cfg_attr(not(test), allow(dead_code))]
+    glass_store: Rc<RefCell<LiquidGlassAdapterStore>>,
+    interaction_registry: Rc<RefCell<InteractionRegistry>>,
+    scroll_store: Rc<RefCell<ScrollStore>>,
+    motion_store: Rc<RefCell<MotionAdapterStore>>,
+    media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
+    ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
     content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
@@ -167,13 +178,49 @@ impl Script {
         let handle = EngineHandle::new(UiEngine::new());
         let vm = Rc::new(LimJsRuntime::new(handle.clone())?);
         let port = crate::bindings::install(&vm)?;
+        let glass_store = Rc::new(RefCell::new(LiquidGlassAdapterStore::new()));
+        let interaction_registry = Rc::new(RefCell::new(InteractionRegistry::new()));
+        let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
+        let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
+        let media_images = Rc::new(RefCell::new(
+            crate::bindings::media_image::MediaImageStore::new(),
+        ));
+        let ui_intents = Rc::new(RefCell::new(
+            crate::bindings::ui_intents::UiIntentStore::new(),
+        ));
         {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
             vm.with_ctx(|ctx| {
                 let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
                 lim_text_rquickjs::install(&ctx, handle.clone(), texts)
                     .catch(&ctx)
-                    .map_err(|e| anyhow!("install LIM text: {e}"))
+                    .map_err(|e| anyhow!("install LIM text: {e}"))?;
+                lim_liquid_glass_rquickjs::install(&ctx, handle.clone(), Rc::clone(&glass_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM liquid glass: {e}"))?;
+                lim_app_interaction_rquickjs::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&interaction_registry),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM interaction: {e}"))?;
+                lim_scroll_rquickjs::install(&ctx, handle.clone(), Rc::clone(&scroll_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM scroll: {e}"))?;
+                lim_motion_rquickjs::install(&ctx, handle.clone(), Rc::clone(&motion_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM motion: {e}"))?;
+                crate::bindings::media_image::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&media_images),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM media image: {e}"))?;
+                crate::bindings::ui_intents::install(&ctx, Rc::clone(&ui_intents))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM UI intents: {e}"))
             })?;
         }
         {
@@ -198,11 +245,61 @@ impl Script {
         Ok(Self {
             vm,
             port,
+            glass_store,
+            interaction_registry,
+            scroll_store,
+            motion_store,
+            media_images,
+            ui_intents,
             clock,
             animating: false,
             content_motion: None,
             banner_motion: None,
             mounted: false,
+        })
+    }
+
+    pub(crate) fn scroll_store(&self) -> &Rc<RefCell<ScrollStore>> {
+        &self.scroll_store
+    }
+
+    pub(crate) fn motion_store(&self) -> &Rc<RefCell<MotionAdapterStore>> {
+        &self.motion_store
+    }
+
+    pub(crate) fn interaction_registry(&self) -> &Rc<RefCell<InteractionRegistry>> {
+        &self.interaction_registry
+    }
+
+    pub(crate) fn media_images(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::media_image::MediaImageStore>> {
+        &self.media_images
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glass_store(&self) -> &Rc<RefCell<LiquidGlassAdapterStore>> {
+        &self.glass_store
+    }
+
+    pub(crate) fn take_ui_intents(&self) -> Vec<crate::model::Action> {
+        self.ui_intents.borrow_mut().take_all()
+    }
+
+    pub(crate) fn dispatch_interaction(
+        &self,
+        engine: &mut UiEngine,
+        intent: &InteractionIntent<'_>,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let outcome = lim_app_interaction_rquickjs::dispatch_standard_intent_in_ctx(
+                ctx, &bridge, &handle, intent,
+            )?;
+            Ok(outcome.is_some_and(|o| o.handled))
         })
     }
 
@@ -567,6 +664,7 @@ impl Script {
         self.call(engine, |_, app| {
             app.get::<_, Function>("unmount")?.call::<_, ()>(())
         })?;
+        self.ui_intents.borrow_mut().clear();
         self.animating = false;
         self.mounted = false;
         Ok(())
@@ -995,6 +1093,164 @@ mod tests {
             before.body
         );
         script.unmount(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn me_recent_shelf_skeleton_matches_loaded_height_for_zero_jump_and_cleans_up() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        state["route"] = json!("me");
+        state["top"] = json!(0);
+        state["bottom"] = json!(0);
+        state["mini"] = json!(0);
+
+        for width in [390.0_f32, 1024.0, 1360.0] {
+            state["w"] = json!(width);
+            state["h"] = json!(844);
+            let layout = script.update(&mut engine, TEST_VP, root, &state)?;
+            let frame = json!({
+                "x": layout.x,
+                "y": layout.y,
+                "width": layout.w,
+                "height": layout.h,
+                "top": 0,
+                "bottom": 0
+            });
+            let present_me = |script: &Script,
+                              engine: &mut UiEngine,
+                              loading: bool,
+                              recent: Value|
+             -> Result<f32> {
+                let empty = !recent.as_array().is_some_and(|a| !a.is_empty());
+                let input = json!({
+                    "w": width,
+                    "h": 844,
+                    "dpr": 1,
+                    "top": 0,
+                    "bottom": 0,
+                    "mini": 0,
+                    "route": "me",
+                    "params": null,
+                    "settings": {"themeMode": "light"},
+                    "systemDark": false,
+                    "fullscreen": false,
+                    "reduced": false,
+                    "loading": loading,
+                    "viewportHeight": 844,
+                    "generation": "1",
+                    "failed": false,
+                    "snapshot": {
+                        "bar": false,
+                        "frame": frame,
+                        "me": {
+                            "name": "喵春",
+                            "avatarAsset": "",
+                            "recent": recent
+                        },
+                        "empty": empty,
+                        "hasGrid": false,
+                        "next": false,
+                        "pending": loading,
+                        "authenticated": true,
+                        "userId": "1"
+                    }
+                });
+                let mounted = script.present(engine, &input)?;
+                assert!(mounted.view.rows.is_empty());
+                assert!(mounted.children.is_empty());
+                let snapshot = engine.spatial_snapshot(TEST_VP)?;
+                // Find the outer vertical TS ScrollView registered in ScrollStore.
+                let hits = snapshot.hit_test(sk::Point::new(width * 0.5, 422.0));
+                let scroll_node = {
+                    let store = script.scroll_store().borrow();
+                    hits.iter()
+                        .rev()
+                        .find_map(|h| {
+                            let id = store.find_by_node(h.node)?;
+                            let b = store.get(id)?;
+                            (b.state.config().axes == lim_scroll::ScrollAxes::Vertical)
+                                .then_some(h.node)
+                        })
+                        .expect("vertical Me ScrollView must be mounted")
+                };
+                let content_node = engine.children(scroll_node)?[0];
+                Ok(engine.layout(content_node)?.size.height)
+            };
+
+            let loading_h = present_me(&script, &mut engine, true, json!([]))?;
+            assert!(loading_h > 300.0);
+            let loaded_h = present_me(
+                &script,
+                &mut engine,
+                false,
+                json!([{
+                    "id": "r1",
+                    "title": "最近观看测试",
+                    "coverAsset": "",
+                    "positionMs": 10000,
+                    "durationMs": 60000,
+                    "target": {"kind": "detail", "videoId": "BV1", "startMs": 0}
+                }]),
+            )?;
+            assert!(
+                (loading_h - loaded_h).abs() < 0.01,
+                "Me hub height jumped at width {width}: loading={loading_h}, loaded={loaded_h}"
+            );
+            assert!(script.scroll_store().borrow().len() >= 2);
+            assert!(script.motion_store().borrow().total_controllers() >= 1);
+            assert!(script.media_images().borrow().len() >= 1);
+            assert!(
+                script
+                    .interaction_registry()
+                    .borrow()
+                    .has_any_node_capabilities()
+            );
+        }
+
+        // Navigate away from Me and verify its Scope disposes every native resource cleanly.
+        let away = json!({
+            "w": 390,
+            "h": 844,
+            "dpr": 1,
+            "top": 0,
+            "bottom": 0,
+            "mini": 0,
+            "route": "settings",
+            "params": null,
+            "settings": {"themeMode": "light"},
+            "systemDark": false,
+            "fullscreen": false,
+            "reduced": false,
+            "loading": false,
+            "viewportHeight": 844,
+            "generation": "2",
+            "failed": false,
+            "snapshot": {
+                "bar": true,
+                "frame": {"x": 16, "y": 68, "width": 358, "height": 776, "top": 0, "bottom": 0},
+                "empty": true,
+                "hasGrid": false,
+                "next": false,
+                "pending": false,
+                "authenticated": true,
+                "userId": "1"
+            }
+        });
+        script.present(&mut engine, &away)?;
+        assert_eq!(script.media_images().borrow().len(), 0);
+        assert_eq!(script.scroll_store().borrow().len(), 0);
+        assert_eq!(script.motion_store().borrow().total_controllers(), 0);
+        assert!(
+            !script
+                .interaction_registry()
+                .borrow()
+                .has_any_node_capabilities()
+        );
+        assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
+
+        script.unmount(&mut engine)?;
+        assert!(engine.children(root)?.is_empty());
+        assert_eq!(engine.slot_count(), 0);
         Ok(())
     }
 }

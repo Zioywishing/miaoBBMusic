@@ -18,13 +18,18 @@ use serde_json::Value;
 use skia_safe::{self as sk, Color, Rect};
 use std::rc::Rc;
 
-// Linux Fontconfig expands the generic sans-serif alias into hundreds of
-// faces per weight. Keep named families first and leave missing glyphs to
-// SkParagraph's normal platform fallback. Android resolves aliases directly.
+// Linux Fontconfig expands unknown or generic family names into hundreds of
+// faces per weight. Only list platform-relevant named families on Linux and
+// leave missing glyphs to SkParagraph's normal platform fallback. Android
+// resolves aliases directly.
 pub const FONT_FAMILIES: &[&str] = &[
+    #[cfg(not(target_os = "linux"))]
     "PingFang SC",
+    #[cfg(not(target_os = "linux"))]
     "HarmonyOS Sans SC",
+    #[cfg(not(target_os = "linux"))]
     "Hiragino Sans GB",
+    #[cfg(not(target_os = "linux"))]
     "Microsoft YaHei",
     "Noto Sans CJK SC",
     "Noto Sans SC",

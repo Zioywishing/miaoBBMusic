@@ -22,7 +22,7 @@ import { Plugins } from '../pages/Plugins';
 import { Plugin } from '../pages/Plugin';
 import { type Plan, type Snapshot } from '../contracts/sections';
 import { Search, model as SearchModel, addressKeys } from '../pages/Search';
-import { Me } from '../pages/Me';
+import { Me, mountMePage } from '../pages/Me';
 import { Home } from '../pages/Home';
 import { Ranking } from '../pages/Ranking';
 import { Settings, model as SettingsModel } from '../pages/Settings';
@@ -108,3 +108,36 @@ export function compose(state: ShellState) {
 }
 
 export { relationsHeading } from '../pages/Space';
+
+export type NativePageAddress = ShellState & {
+  readonly viewportHeight: number;
+  readonly failed: boolean;
+  readonly generation: string;
+};
+
+export interface NativePageContext {
+  readonly address: import('@lim/signals-runtime').Accessor<NativePageAddress>;
+  readonly dark: import('@lim/signals-runtime').Accessor<boolean>;
+  readonly reduced: import('@lim/signals-runtime').Accessor<boolean>;
+  readonly interactions: import('@lim/signals-widgets').InteractionRegistry;
+}
+
+export interface MountedNativePage {
+  readonly node: import('@lim/signals-runtime').LimChild;
+  readonly sync: (address: NativePageAddress) => void;
+}
+
+export function isNativePage(route: string): boolean {
+  return canonical(route as Dest) === 'me';
+}
+
+export function mountNativePage(
+  scope: import('@lim/signals-runtime').Scope,
+  route: string,
+  ctx: NativePageContext,
+): MountedNativePage | null {
+  if (canonical(route as Dest) === 'me') {
+    return mountMePage(scope, ctx);
+  }
+  return null;
+}

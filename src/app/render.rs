@@ -131,6 +131,48 @@ impl Animation {
 }
 pub(super) use crate::motion::RectFlight as SearchFlight;
 
+fn is_ts_native_route(name: &str) -> bool {
+    name == "me"
+}
+
+fn me_facts(
+    auth: &Value,
+    page: &Page,
+    media_images: &mut crate::bindings::media_image::MediaImageStore,
+) -> Value {
+    let guest = auth["status"] != "authenticated";
+    let user = &auth["user"];
+    let name = if guest {
+        String::new()
+    } else {
+        s(&user["name"]).to_owned()
+    };
+    let avatar_asset = if guest {
+        String::new()
+    } else {
+        media_images.register_asset(s(&user["avatarResourceId"]))
+    };
+    let recent: Vec<Value> = crate::library::me_recent_items(page)
+        .into_iter()
+        .map(|item| {
+            let cover_asset = media_images.register_asset(&item.cover_url);
+            json!({
+                "id": item.id,
+                "title": item.title,
+                "coverAsset": cover_asset,
+                "positionMs": item.position_ms,
+                "durationMs": item.duration_ms,
+                "target": item.target,
+            })
+        })
+        .collect();
+    json!({
+        "name": name,
+        "avatarAsset": avatar_asset,
+        "recent": recent,
+    })
+}
+
 fn mount_content(
     ui: &mut Ui<'_>,
     layout: &Layout,
@@ -272,246 +314,243 @@ fn mount_content(
         0.
     };
     let mut shelf = crate::library_ui::ShelfData::default();
-    ui.mounted_lane(plan, height, |ui| {
-        let mut range = y;
-        let mut field = crate::search_ui::Field::default();
-        let mut feed = crate::tiles::GridState::default();
-        if error.is_none() || page.has_projection() {
-            for (row, &node) in plan.rows.iter().zip(&plan.children) {
-                if !matches!(
-                    row,
-                    Row::Links { .. }
-                        | Row::Shortcuts { .. }
-                        | Row::SettingsLinks { .. }
-                        | Row::AccountLinks { .. }
-                        | Row::MessageGate(_)
-                        | Row::Gap { .. }
-                ) {
-                    ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
-                }
-                let y = range;
-                let area = social_ui::Area { x, y, w };
-                range += match row {
-                    Row::Gap { height } => *height,
-                    Row::Profile(style) => crate::me::profile(ui, style, x, y, w),
-                    Row::Links { items, height } => {
-                        crate::me::bind_navigation(ui, plan, "links", items, x, y, w);
-                        *height
+    if !is_ts_native_route(ui.route.name) {
+        ui.mounted_lane(plan, height, |ui| {
+            let mut range = y;
+            let mut field = crate::search_ui::Field::default();
+            let mut feed = crate::tiles::GridState::default();
+            if error.is_none() || page.has_projection() {
+                for (row, &node) in plan.rows.iter().zip(&plan.children) {
+                    if !matches!(
+                        row,
+                        Row::SettingsLinks { .. }
+                            | Row::AccountLinks { .. }
+                            | Row::MessageGate(_)
+                            | Row::Gap { .. }
+                    ) {
+                        ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
                     }
-                    Row::Shortcuts { items, height } => {
-                        crate::me::bind_navigation(ui, plan, "shortcuts", items, x, y, w);
-                        *height
-                    }
-                    Row::Recent { pending, columns } => {
-                        crate::me::recent(ui, page, x, y, w, *pending, *columns)
-                    }
-                    Row::Tiles(style) => feed.header(ui, page, x, y, w, style),
-                    Row::RankingSummary => feed.issues(ui, page, x, y, w),
-                    Row::TileGrid => feed.cells(ui, page, x, y, w),
-                    Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
-                    Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
-                    Row::MessageGate(view) => view.place(ui, plan, x, y, w),
-                    Row::MessageNotice { text } => {
-                        crate::library_ui::message_notice(ui, text, x, y, w)
-                    }
-                    Row::Inbox(view) => {
-                        crate::library_ui::messages_content(ui, page, view, x, y, w)
-                    }
-                    Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
-                    Row::Extensions { width } => {
-                        let width = w.min(*width);
-                        let mut top = y;
-                        for part in &plan.catalog {
-                            let Some(&parent) = plan.outlets.get(part.slot()) else {
-                                ui.scene.error =
-                                    Some(anyhow::anyhow!("catalog component detached"));
-                                break;
-                            };
-                            ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
-                            top += extensions.package_widget(
-                                ui,
-                                part,
-                                x + (w - width) * 0.5,
-                                top,
-                                width,
-                                false,
-                            );
+                    let y = range;
+                    let area = social_ui::Area { x, y, w };
+                    range += match row {
+                        Row::Gap { height } => *height,
+                        Row::Tiles(style) => feed.header(ui, page, x, y, w, style),
+                        Row::RankingSummary => feed.issues(ui, page, x, y, w),
+                        Row::TileGrid => feed.cells(ui, page, x, y, w),
+                        Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
+                        Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
+                        Row::MessageGate(view) => view.place(ui, plan, x, y, w),
+                        Row::MessageNotice { text } => {
+                            crate::library_ui::message_notice(ui, text, x, y, w)
                         }
-                        top - y + 4.
-                    }
-                    Row::PackageSection { width, part } => {
-                        let width = w.min(*width);
-                        extensions.package_part(
-                            ui,
-                            s(&ui.route.params["id"]),
-                            part,
-                            [x + (w - width) * 0.5, y, width],
-                            dpr,
-                            audible,
-                        )
-                    }
-                    Row::SettingControls { controls, keys } => {
-                        if controls.len() != keys.len() {
-                            ui.scene.error = Some(anyhow::anyhow!("settings binding mismatch"));
-                            0.
-                        } else {
-                            crate::settings_ui::preference_group(
-                                Some((keys, plan)),
+                        Row::Inbox(view) => {
+                            crate::library_ui::messages_content(ui, page, view, x, y, w)
+                        }
+                        Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
+                        Row::Extensions { width } => {
+                            let width = w.min(*width);
+                            let mut top = y;
+                            for part in &plan.catalog {
+                                let Some(&parent) = plan.outlets.get(part.slot()) else {
+                                    ui.scene.error =
+                                        Some(anyhow::anyhow!("catalog component detached"));
+                                    break;
+                                };
+                                ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
+                                top += extensions.package_widget(
+                                    ui,
+                                    part,
+                                    x + (w - width) * 0.5,
+                                    top,
+                                    width,
+                                    false,
+                                );
+                            }
+                            top - y + 4.
+                        }
+                        Row::PackageSection { width, part } => {
+                            let width = w.min(*width);
+                            extensions.package_part(
                                 ui,
-                                controls,
-                                x,
-                                y,
-                                w,
+                                s(&ui.route.params["id"]),
+                                part,
+                                [x + (w - width) * 0.5, y, width],
+                                dpr,
+                                audible,
                             )
                         }
-                    }
-                    Row::AppearanceChooser { choices } => {
-                        crate::settings_ui::appearance(ui, choices, x, y, w)
-                    }
-                    Row::KeyboardHelp { shortcuts } => {
-                        crate::settings_ui::shortcuts(ui, shortcuts, x, y, w, true)
-                    }
-                    Row::Diagnostics => crate::settings_ui::diagnostics(ui, page, x, y, w, true),
-                    Row::Blocklist => {
-                        crate::settings_ui::blocklist(ui, &page.extra["blocklist"], x, y, w, true)
-                    }
-                    Row::SettingsAccount { account } => {
-                        crate::settings_ui::account_card(ui, page, account, x, y, w)
-                    }
-                    Row::SettingsLinks {
-                        group,
-                        height,
-                        items,
-                    } => {
-                        crate::settings_ui::bind_links(ui, plan, group, items, [x, y, w]);
-                        *height
-                    }
-                    Row::QrCard(card) => {
-                        crate::settings_ui::qr_card(ui, page, Some(plan), card, [x, y, w])
-                    }
-                    Row::AccountBadge(badge) => {
-                        crate::settings_ui::account_badge(ui, page, badge, [x, y, w])
-                    }
-                    Row::AccountLinks {
-                        links,
-                        width,
-                        row_height,
-                    } => {
-                        crate::settings_ui::bind_account_links(
+                        Row::SettingControls { controls, keys } => {
+                            if controls.len() != keys.len() {
+                                ui.scene.error = Some(anyhow::anyhow!("settings binding mismatch"));
+                                0.
+                            } else {
+                                crate::settings_ui::preference_group(
+                                    Some((keys, plan)),
+                                    ui,
+                                    controls,
+                                    x,
+                                    y,
+                                    w,
+                                )
+                            }
+                        }
+                        Row::AppearanceChooser { choices } => {
+                            crate::settings_ui::appearance(ui, choices, x, y, w)
+                        }
+                        Row::KeyboardHelp { shortcuts } => {
+                            crate::settings_ui::shortcuts(ui, shortcuts, x, y, w, true)
+                        }
+                        Row::Diagnostics => {
+                            crate::settings_ui::diagnostics(ui, page, x, y, w, true)
+                        }
+                        Row::Blocklist => crate::settings_ui::blocklist(
                             ui,
-                            plan,
+                            &page.extra["blocklist"],
+                            x,
+                            y,
+                            w,
+                            true,
+                        ),
+                        Row::SettingsAccount { account } => {
+                            crate::settings_ui::account_card(ui, page, account, x, y, w)
+                        }
+                        Row::SettingsLinks {
+                            group,
+                            height,
+                            items,
+                        } => {
+                            crate::settings_ui::bind_links(ui, plan, group, items, [x, y, w]);
+                            *height
+                        }
+                        Row::QrCard(card) => {
+                            crate::settings_ui::qr_card(ui, page, Some(plan), card, [x, y, w])
+                        }
+                        Row::AccountBadge(badge) => {
+                            crate::settings_ui::account_badge(ui, page, badge, [x, y, w])
+                        }
+                        Row::AccountLinks {
                             links,
-                            [x, y, w],
-                            *width,
-                            *row_height,
-                        );
-                        links.len() as f32 * row_height
-                    }
-                    Row::AccountLogout(button) => {
-                        crate::settings_ui::account_logout(ui, page, button, [x, y, w])
-                    }
-                    Row::Activity => {
-                        let dy = fixed_following + plan.spacing;
-                        dy + social_ui::following_content(ui, page, x, y + dy, w)
-                    }
-                    Row::ProfileHeader { moderation } => {
-                        social_ui::profile_header(ui, page, area, moderation.as_ref())
-                    }
-                    Row::ProfileTabs => social_ui::profile_tabs(ui, area),
-                    Row::ProfileNotice {
-                        field,
-                        title,
-                        retry,
-                    } => social_ui::profile_notice(ui, page, area, *field, title, retry),
-                    Row::ProfileLogin => social_ui::profile_login(ui, area),
-                    Row::ProfileOrder { placeholder, label } => {
-                        social_ui::profile_order(ui, area, placeholder, label)
-                    }
-                    Row::ProfilePrivacy { title, hint } => {
-                        social_ui::profile_privacy(ui, area, title, hint)
-                    }
-                    Row::ProfilePosts { empty } => social_ui::profile_posts(ui, page, area, empty),
-                    Row::ProfileFolders {
-                        favorites,
-                        empty,
-                        pending,
-                        footer,
-                    } => social_ui::profile_folders(
-                        ui, page, area, *favorites, empty, *pending, footer,
-                    ),
-                    Row::ProfileClips {
-                        order,
-                        placeholders,
-                        empty,
-                        footer,
-                        gap,
-                    } => social_ui::profile_clips(
-                        ui,
-                        page,
-                        area,
-                        *order,
-                        *placeholders,
-                        empty,
-                        footer,
-                        *gap,
-                    ),
-                    Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
-                    Row::Relations => social_ui::relations(ui, page, area),
-                    Row::Errors => social_ui::error_blocks(ui, page, area),
-                    Row::GroupList { widget, width } => {
-                        social_ui::group_widget(ui, page, area, *width, widget, Some(plan))
-                    }
-                    Row::FeedGate => social_ui::login_prompt(ui, area, false),
-                    Row::LiveTabs => social_ui::live_tabs(ui, area),
-                    Row::LiveRooms => social_ui::live_rooms(ui, page, area),
-                    Row::LiveAreas { strip } => {
-                        let mut height = 0.;
-                        crate::tabs::route_body(ui, "live.tabs", |ui| {
-                            height = social_ui::areas(ui, page, area, strip)
-                        });
-                        height
-                    }
-                    Row::LiveGate => {
-                        let mut height = 0.;
-                        crate::tabs::route_body(ui, "live.tabs", |ui| {
-                            height = social_ui::login_prompt(ui, area, true)
-                        });
-                        height
-                    }
-                    Row::Lightbox { controls } => social_ui::lightbox(ui, area, controls),
-                    _ => {
-                        ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
-                        0.
-                    }
-                };
+                            width,
+                            row_height,
+                        } => {
+                            crate::settings_ui::bind_account_links(
+                                ui,
+                                plan,
+                                links,
+                                [x, y, w],
+                                *width,
+                                *row_height,
+                            );
+                            links.len() as f32 * row_height
+                        }
+                        Row::AccountLogout(button) => {
+                            crate::settings_ui::account_logout(ui, page, button, [x, y, w])
+                        }
+                        Row::Activity => {
+                            let dy = fixed_following + plan.spacing;
+                            dy + social_ui::following_content(ui, page, x, y + dy, w)
+                        }
+                        Row::ProfileHeader { moderation } => {
+                            social_ui::profile_header(ui, page, area, moderation.as_ref())
+                        }
+                        Row::ProfileTabs => social_ui::profile_tabs(ui, area),
+                        Row::ProfileNotice {
+                            field,
+                            title,
+                            retry,
+                        } => social_ui::profile_notice(ui, page, area, *field, title, retry),
+                        Row::ProfileLogin => social_ui::profile_login(ui, area),
+                        Row::ProfileOrder { placeholder, label } => {
+                            social_ui::profile_order(ui, area, placeholder, label)
+                        }
+                        Row::ProfilePrivacy { title, hint } => {
+                            social_ui::profile_privacy(ui, area, title, hint)
+                        }
+                        Row::ProfilePosts { empty } => {
+                            social_ui::profile_posts(ui, page, area, empty)
+                        }
+                        Row::ProfileFolders {
+                            favorites,
+                            empty,
+                            pending,
+                            footer,
+                        } => social_ui::profile_folders(
+                            ui, page, area, *favorites, empty, *pending, footer,
+                        ),
+                        Row::ProfileClips {
+                            order,
+                            placeholders,
+                            empty,
+                            footer,
+                            gap,
+                        } => social_ui::profile_clips(
+                            ui,
+                            page,
+                            area,
+                            *order,
+                            *placeholders,
+                            empty,
+                            footer,
+                            *gap,
+                        ),
+                        Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
+                        Row::Relations => social_ui::relations(ui, page, area),
+                        Row::Errors => social_ui::error_blocks(ui, page, area),
+                        Row::GroupList { widget, width } => {
+                            social_ui::group_widget(ui, page, area, *width, widget, Some(plan))
+                        }
+                        Row::FeedGate => social_ui::login_prompt(ui, area, false),
+                        Row::LiveTabs => social_ui::live_tabs(ui, area),
+                        Row::LiveRooms => social_ui::live_rooms(ui, page, area),
+                        Row::LiveAreas { strip } => {
+                            let mut height = 0.;
+                            crate::tabs::route_body(ui, "live.tabs", |ui| {
+                                height = social_ui::areas(ui, page, area, strip)
+                            });
+                            height
+                        }
+                        Row::LiveGate => {
+                            let mut height = 0.;
+                            crate::tabs::route_body(ui, "live.tabs", |ui| {
+                                height = social_ui::login_prompt(ui, area, true)
+                            });
+                            height
+                        }
+                        Row::Lightbox { controls } => social_ui::lightbox(ui, area, controls),
+                        _ => {
+                            ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
+                            0.
+                        }
+                    };
+                }
             }
-        }
-        if let Some((message, action)) = error
-            && let Some(card) = &plan.failure
-        {
-            let bw = w.min(448.);
-            let left = x + (w - bw) * 0.5;
-            let by = if range > y {
-                range + 12.
-            } else {
-                y + (height * 0.22).min(128.)
-            };
-            if let Err(e) = ui
-                .engine
-                .set_slot(card.offset, sk::Matrix::translate((left, by)))
+            if let Some((message, action)) = error
+                && let Some(card) = &plan.failure
             {
-                ui.scene.error = Some(e.into());
+                let bw = w.min(448.);
+                let left = x + (w - bw) * 0.5;
+                let by = if range > y {
+                    range + 12.
+                } else {
+                    y + (height * 0.22).min(128.)
+                };
+                if let Err(e) = ui
+                    .engine
+                    .set_slot(card.offset, sk::Matrix::translate((left, by)))
+                {
+                    ui.scene.error = Some(e.into());
+                }
+                ui.parent = ui
+                    .scene
+                    .layer(ui.engine, card.message, (bw - 36.).max(1.), 44.);
+                ui.text(message, 0., 0., bw - 36., 13., false, ui.p.muted, 2);
+                ui.scene.actions.insert(card.button, action);
+                ui.scene.order.push(card.button);
+                range = by + 148.;
             }
-            ui.parent = ui
-                .scene
-                .layer(ui.engine, card.message, (bw - 36.).max(1.), 44.);
-            ui.text(message, 0., 0., bw - 36., 13., false, ui.p.muted, 2);
-            ui.scene.actions.insert(card.button, action);
-            ui.scene.order.push(card.button);
-            range = by + 148.;
-        }
-        range + bottom + chrome::edge(ui.w)
-    });
+            range + bottom + chrome::edge(ui.w)
+        });
+    }
     if let Some(node) = plan.header {
         let dependencies = json!([
             ui.w,
@@ -1563,6 +1602,10 @@ impl App {
             } else {
                 Value::Null
             };
+            let me = (route.name == "me").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                me_facts(ui.auth, &page, &mut store)
+            });
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
@@ -1572,6 +1615,7 @@ impl App {
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
+                    "me":me,
                     "extension":(route.name=="plugin").then(||self.extensions.package_facts(s(&route.params["id"]),playing&&!self.player.status.paused&&!self.player.status.ended)),
                     "catalog":(route.name=="plugins"||route.name=="plugin").then(||self.extensions.catalog_facts(playing&&!self.player.status.ended)),
                     "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
@@ -2506,12 +2550,34 @@ impl App {
         engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
         engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
         engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
+        if !self.scene.script.scroll_store().borrow().is_empty() {
+            let _ = engine.spatial_snapshot(self.scene.viewport)?;
+            if let Err(e) = self
+                .scene
+                .script
+                .scroll_store()
+                .borrow_mut()
+                .sync_all_bounds(engine)
+            {
+                self.scene.error = Some(e.into());
+            }
+        }
         if self.scan {
-            let scan = self
+            let legacy_scan = self
                 .scene
                 .visible_images(engine, &mut self.images, w, h, self.dpr);
+            let ts_scan = self.scene.script.media_images().borrow_mut().scan_visible(
+                engine,
+                self.scene.viewport,
+                &mut self.images,
+                w,
+                h,
+                self.dpr,
+                self.reduced,
+            );
             self.images.finish_remount();
-            scan?;
+            legacy_scan?;
+            ts_scan?;
             self.scan = false;
         }
         if self.media.transition.is_none() {

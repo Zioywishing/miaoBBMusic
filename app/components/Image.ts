@@ -1,0 +1,169 @@
+/**
+ * Native media image surface primitive (`Image`) bound to `globalThis.__lim_media_image`.
+ *
+ * Owns `Slot<Image>` and `Slot<Scalar>` (alpha fade) inside `scope`, binds the Rust media
+ * decoder/cache pipeline on mount, updates on `assetKey`/`role`/`fit` changes, and disposes
+ * deterministically in `unbind -> removeNode -> destroyPicture -> destroySlot` order.
+ */
+
+import { ClipScope, HitMode, NodeShapeKind, SlotKind, skia, taffy } from '@lim/ui-core';
+import type {
+  Color4f,
+  NodeHandle,
+  NodeShape,
+  ReactivePictureHandle,
+  TaffyStyle,
+  TaffyStyleFull,
+  VisualSpec,
+} from '@lim/ui-core';
+import {
+  LimNode,
+  NativeResourcePhase,
+  computed,
+  createSlot,
+  deferDisposePicture,
+  readProp,
+  readPropOr,
+  shallowArrayEqual,
+  signal,
+  watch,
+} from '@lim/signals-runtime';
+import type { LimChild, NodeAttachment, Prop, Scope } from '@lim/signals-runtime';
+import { autoBounds, makeVisual, pictureOp, rrectShape, shapeOp } from '@lim/signals-widgets';
+import { hostMediaImage } from '../native/mediaImage';
+import type { MediaImageFit, MediaImageRole } from '../native/mediaImage';
+import { mergeTaffyStyle } from './Flex';
+
+export interface ImageProps {
+  readonly assetKey: Prop<string>;
+  readonly role?: Prop<MediaImageRole | undefined> | undefined;
+  readonly width: Prop<number>;
+  readonly height: Prop<number>;
+  readonly radius?: Prop<number | undefined> | undefined;
+  readonly fit?: Prop<MediaImageFit | undefined> | undefined;
+  readonly backdrop?: Prop<Color4f | null | undefined> | undefined;
+  readonly style?: Prop<TaffyStyle | undefined> | undefined;
+}
+
+export function Image(scope: Scope, props: ImageProps): LimChild {
+  const imageSlot = createSlot(scope, SlotKind.Image, null);
+  const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
+
+  const assetKeyVal = () => readProp(props.assetKey);
+  const roleVal = (): MediaImageRole => readPropOr(props.role, 'photo');
+  const widthVal = () => Math.max(0, readProp(props.width));
+  const heightVal = () => Math.max(0, readProp(props.height));
+  const radiusVal = () => Math.max(0, readPropOr(props.radius, 0));
+  const fitVal = (): MediaImageFit => readPropOr(props.fit, 'cover');
+  const backdropVal = (): Color4f | null => readPropOr(props.backdrop, null);
+
+  const pictureSig = signal<ReactivePictureHandle | null>(null);
+  let bindingId: number | null = null;
+  let boundPicture: ReactivePictureHandle | null = null;
+
+  const releaseBinding = (): void => {
+    if (bindingId !== null) {
+      const id = bindingId;
+      bindingId = null;
+      hostMediaImage()?.unbind(id);
+    }
+  };
+
+  // Phase 2 (`Picture`): destroy the reactive picture strictly AFTER `removeNode` (Phase 1b)
+  // and strictly BEFORE `destroySlot` (Phase 3) so `SlotInUse` / `PictureInUse` can never trigger.
+  scope.onResourceDispose(NativeResourcePhase.Picture, () => {
+    if (boundPicture !== null) {
+      const pic = boundPicture;
+      boundPicture = null;
+      skia().destroyPicture(pic);
+    }
+  });
+
+  scope.onCleanup(() => {
+    releaseBinding();
+  });
+
+  const attachImage: NodeAttachment = (handle: NodeHandle) => {
+    const mediaApi = hostMediaImage();
+    if (mediaApi !== null) {
+      const w = widthVal();
+      const h = heightVal();
+      const r = radiusVal();
+      const res = mediaApi.bind(
+        handle,
+        assetKeyVal(),
+        roleVal(),
+        imageSlot.handle,
+        alphaSlot.handle,
+        {
+          fit: fitVal(),
+          width: w,
+          height: h,
+          radius: r,
+        },
+      );
+      bindingId = res.id;
+      boundPicture = res.picture;
+      pictureSig(res.picture);
+    }
+
+    return () => {
+      releaseBinding();
+      if (boundPicture !== null && !scope.closing && !scope.disposed) {
+        const pic = boundPicture;
+        boundPicture = null;
+        pictureSig(null);
+        deferDisposePicture(pic);
+      }
+    };
+  };
+
+  watch(
+    scope,
+    () => [assetKeyVal(), roleVal(), fitVal(), widthVal(), heightVal(), radiusVal()] as const,
+    ([assetKey, role, fit, width, height, radius]) => {
+      if (bindingId === null) return;
+      hostMediaImage()?.update(bindingId, assetKey, role, {
+        fit,
+        width,
+        height,
+        radius,
+      });
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  const effectiveStyle = computed<TaffyStyleFull>(() => {
+    const t = taffy();
+    const st = t.Style.default();
+    mergeTaffyStyle(st, readProp(props.style));
+    st.flexShrink = 0;
+    st.size.width = t.Dimension.length(widthVal());
+    st.size.height = t.Dimension.length(heightVal());
+    return st;
+  });
+
+  const effectiveVisual = computed<VisualSpec>(() => {
+    const w = widthVal();
+    const h = heightVal();
+    const rawR = radiusVal();
+    const r = Math.min(rawR, w * 0.5, h * 0.5);
+    const shape: NodeShape = r > 0 ? rrectShape(w, h, r) : { kind: NodeShapeKind.SelfBox };
+    const bg = backdropVal();
+    const pic = pictureSig();
+
+    return makeVisual({
+      shape,
+      clip: ClipScope.Content,
+      hit: HitMode.IgnoreSubtree,
+      ...(bg !== null ? { underlay: [shapeOp({ color: bg }, { bounds: autoBounds() })] } : {}),
+      ...(pic !== null ? { content: [pictureOp(pic, { bounds: autoBounds() })] } : {}),
+    });
+  });
+
+  return LimNode({
+    style: effectiveStyle,
+    visual: effectiveVisual,
+    attach: attachImage,
+  });
+}

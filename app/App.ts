@@ -19,6 +19,7 @@ import { commandEvent } from './features/commands';
 import { compose } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
+import { createAppInteractions } from './native/interactions';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
 import { Capabilities } from './services/reads';
@@ -213,6 +214,8 @@ function mount(
   slots?: BannerMotion | null,
 ) {
   const ui = createShell(initial, touch);
+  const interactions = createAppInteractions();
+  const uninstallInteractions = interactions.installGlobal();
   const toast = Toast(ui);
   const banner = SessionBanner(ui, slots);
   let dialog!: ReturnType<typeof Dialog>;
@@ -228,7 +231,7 @@ function mount(
       labels: ['取消', '确定'],
       placeholder: '请输入',
     });
-    page = MainLayout(scope, ui.dark, selectors.pageBinding);
+    page = MainLayout(scope, ui.dark, ui.reduced, selectors.pageBinding, interactions.registry);
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -399,7 +402,10 @@ function mount(
     update,
     present: page.present,
     viewportChanged: ui.viewportChanged,
-    unmount: app.unmount,
+    unmount() {
+      app.unmount();
+      uninstallInteractions();
+    },
   };
 }
 

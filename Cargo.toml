@@ -40,6 +40,13 @@ lim-clipboard = { path = "lim/plugins/platform/lim-clipboard" }
 lim-rquickjs = { path = "lim/bindings/lim-rquickjs" }
 lim-host-rquickjs = { path = "lim/bindings/adapters/lim-host-rquickjs" }
 lim-text-rquickjs = { path = "lim/bindings/adapters/lim-text-rquickjs" }
+lim-app-interaction = { path = "lim/crates/lim-app-interaction" }
+lim-app-interaction-rquickjs = { path = "lim/bindings/adapters/lim-app-interaction-rquickjs" }
+lim-scroll-store = { path = "lim/plugins/portable/lim-scroll-store" }
+lim-scroll-rquickjs = { path = "lim/bindings/adapters/lim-scroll-rquickjs" }
+lim-motion = { path = "lim/plugins/portable/lim-motion" }
+lim-motion-rquickjs = { path = "lim/bindings/adapters/lim-motion-rquickjs" }
+lim-liquid-glass-rquickjs = { path = "lim/bindings/adapters/lim-liquid-glass-rquickjs" }
 lim-text = { path = "lim/plugins/portable/lim-text" }
 lim-text-input = { path = "lim/plugins/portable/lim-text-input" }
 lim-scroll = { path = "lim/plugins/portable/lim-scroll" }
@@ -100,6 +107,18 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.lim-text-rquickjs]
+opt-level = 2
+
+[profile.dev.package.lim-app-interaction-rquickjs]
+opt-level = 2
+
+[profile.dev.package.lim-scroll-rquickjs]
+opt-level = 2
+
+[profile.dev.package.lim-motion-rquickjs]
+opt-level = 2
+
+[profile.dev.package.lim-liquid-glass-rquickjs]
 opt-level = 2
 
 [profile.release]

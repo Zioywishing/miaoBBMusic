@@ -464,6 +464,24 @@ impl Images {
                 }
             }
         }
+        for (url, role, tier, stage, image) in
+            scene.script.media_images().borrow().retain_entries(engine)
+        {
+            if role.policy().is_qr || !stage.has_visual() {
+                continue;
+            }
+            if let Some(source) = Source::parse(url.trim(), false) {
+                let (asset, _) = self.resolve_asset(url.trim(), source);
+                let replace = self
+                    .remount
+                    .get(&asset)
+                    .is_none_or(|old| (tier, stage) > (old.tier, old.stage));
+                if replace {
+                    self.remount
+                        .insert(asset, ResolvedImage { tier, stage, image });
+                }
+            }
+        }
     }
 
     pub fn finish_remount(&mut self) {
@@ -559,12 +577,9 @@ impl Images {
     /// Backwards-compatible single-stage request (used by tests & direct callers).
     #[allow(dead_code)]
     pub fn request(&mut self, url: &str, qr: bool) -> Option<sk::Image> {
-        let role = if qr {
-            ImageRole::Qr
-        } else {
-            ImageRole::Viewer
-        };
-        let resolved = self.request_progressive(url, role, ImageTier::Original, ImageStage::Empty)?;
+        let role = if qr { ImageRole::Qr } else { ImageRole::Viewer };
+        let resolved =
+            self.request_progressive(url, role, ImageTier::Original, ImageStage::Empty)?;
         resolved.stage.is_full().then_some(resolved.image)
     }
 
@@ -736,12 +751,9 @@ impl Images {
             && !has_preview
             && target_tier > ImageTier::Small
             && let Some(canon) = canonical_url.as_deref()
-            && self.resolver.supports_variant(
-                canon,
-                ImageTier::Lqip,
-                ImageFormatPref::Jpeg,
-                false,
-            )
+            && self
+                .resolver
+                .supports_variant(canon, ImageTier::Lqip, ImageFormatPref::Jpeg, false)
         {
             let lqip_key = VariantKey {
                 asset,
@@ -1112,7 +1124,8 @@ async fn fetch_image_bytes(
     }
 
     let request_url = if tier != ImageTier::Original
-        && canonical_url.is_some_and(|c| resolver.supports_variant(c, tier, fmt, preserve_animation))
+        && canonical_url
+            .is_some_and(|c| resolver.supports_variant(c, tier, fmt, preserve_animation))
     {
         let sep = if raw_url.contains('?') { '&' } else { '?' };
         let anim = u8::from(preserve_animation);
@@ -1485,10 +1498,11 @@ mod tests {
         );
         assert!(images.jobs.is_empty());
         assert_eq!(images.remount.len(), 1);
-        assert!(!images.remount.contains_key(&AssetKey::Local(Source {
-            qr: true,
-            ..source
-        })));
+        assert!(
+            !images
+                .remount
+                .contains_key(&AssetKey::Local(Source { qr: true, ..source }))
+        );
         assert!(!images.remount.contains_key(&AssetKey::Local(Source {
             port: 12346,
             ..source
@@ -1640,14 +1654,10 @@ mod tests {
             urls.push(url);
         }
         assert!(drain(&mut images).await);
-        assert!(
-            !images
-                .keys
-                .contains_key(&VariantKey {
-                    asset: AssetKey::Local(Source::parse(&urls[0], true).unwrap()),
-                    tier: ImageTier::Original,
-                })
-        );
+        assert!(!images.keys.contains_key(&VariantKey {
+            asset: AssetKey::Local(Source::parse(&urls[0], true).unwrap()),
+            tier: ImageTier::Original,
+        }));
         let qr = images.request(&urls[1], true).unwrap();
         assert_eq!(qr.width(), qr.height());
         assert!(qr.width() >= 320);
@@ -1914,7 +1924,12 @@ mod tests {
 
         // Viewer requesting Original gets the cached Medium frame immediately as an Lqip relay!
         let relayed = images
-            .request_progressive(url, ImageRole::Viewer, ImageTier::Original, ImageStage::Empty)
+            .request_progressive(
+                url,
+                ImageRole::Viewer,
+                ImageTier::Original,
+                ImageStage::Empty,
+            )
             .expect("should relay cached medium tier");
         assert_eq!(relayed.stage, ImageStage::Lqip);
         assert_eq!(relayed.image.unique_id(), medium_id);
@@ -1945,7 +1960,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_change_aborts_inflight_jobs_and_clears_failed_without_panicking() -> Result<()> {
+    async fn network_change_aborts_inflight_jobs_and_clears_failed_without_panicking() -> Result<()>
+    {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let _server = tokio::spawn(async move {

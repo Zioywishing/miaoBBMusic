@@ -1,9 +1,13 @@
 use super::*;
+use lim_app_interaction::{
+    InteractionIntent, NodeInteractionCapabilities, PointerDetail, PressEndReason,
+};
 use lim_host::EventResult;
 use lim_input::{
     PointerEvent, PointerKind, PointerPhase, PointerSignal, ScrollUnit, pointer_buttons,
 };
 use lim_input_router::{HitTestEntry, PointerEvent as Contact};
+use lim_scroll::ScrollAxes;
 use lim_ui_core::UiEngine;
 use skia_safe::Contains;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -164,6 +168,14 @@ pub(super) struct Pointer {
     gesture: gesture::Gesture,
     at: Instant,
     target: Option<Target>,
+    ts_target: Option<NodeId>,
+    ts_visual_path: Vec<NodeId>,
+    ts_pressed: bool,
+    ts_vertical: Option<u32>,
+    ts_horizontal: Option<u32>,
+    ts_scroll_id: Option<u32>,
+    pointer_id: u64,
+    pointer_kind: PointerKind,
     mapping: Option<(HitTestEntry, f32)>,
     defer_slider: bool,
     vertical: Option<&'static str>,
@@ -247,6 +259,7 @@ impl App {
         self.forget_drawer();
         self.close_modal(false);
         self.pointer_cancel(engine);
+        self.clear_ts_hover(engine);
         self.focus = None;
         self.hover = None;
         self.editor = Editor::from_route(&self.screen.route);
@@ -308,11 +321,141 @@ impl App {
         ((self.w / 2. - 260.).max(26.), y)
     }
     pub fn pointer_active(&self) -> bool {
-        self.hover.as_ref().is_some_and(|h| {
+        let legacy = self.hover.as_ref().is_some_and(|h| {
             self.scene
                 .bound(h)
                 .is_some_and(|action| *action != Action::None || h.slider.is_some())
-        })
+        });
+        let ts = self.ts_hover.is_some_and(|node| {
+            self.scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .node_capabilities(node)
+                .contains(NodeInteractionCapabilities::CLICK)
+        });
+        legacy || ts
+    }
+
+    fn flush_ts_intents(&mut self, engine: &mut UiEngine) {
+        let intents = self.scene.script.take_ui_intents();
+        for action in intents {
+            self.dispatch(engine, action);
+        }
+    }
+
+    fn dispatch_ts_interaction(
+        &mut self,
+        engine: &mut UiEngine,
+        intent: &InteractionIntent<'_>,
+    ) -> bool {
+        let handled = match self.scene.script.dispatch_interaction(engine, intent) {
+            Ok(h) => h,
+            Err(e) => {
+                self.scene.error = Some(e);
+                false
+            }
+        };
+        if handled {
+            self.dirty = true;
+        }
+        self.flush_ts_intents(engine);
+        handled
+    }
+
+    fn ts_hit_nodes(&self, engine: &mut UiEngine, x: f32, y: f32) -> Vec<NodeId> {
+        let Ok(snapshot) = engine.spatial_snapshot(self.scene.viewport) else {
+            return Vec::new();
+        };
+        snapshot
+            .hit_test(sk::Point::new(x, y))
+            .into_iter()
+            .map(|h| h.node)
+            .collect()
+    }
+
+    fn resolve_ts_target(
+        &self,
+        hits: &[NodeId],
+        mask: NodeInteractionCapabilities,
+    ) -> Option<(NodeId, NodeInteractionCapabilities, Vec<NodeId>)> {
+        if self.modal.is_some() {
+            return None;
+        }
+        let legacy_idx = hits
+            .iter()
+            .position(|id| self.scene.actions.contains_key(id));
+        let reg = self.scene.script.interaction_registry().borrow();
+        if !reg.has_any_node_capabilities() {
+            return None;
+        }
+        let (ts_idx, node, caps) = hits.iter().enumerate().find_map(|(idx, &nid)| {
+            let caps = reg.node_capabilities(nid);
+            caps.intersects(mask).then_some((idx, nid, caps))
+        })?;
+        if legacy_idx.is_some_and(|li| li <= ts_idx) {
+            return None;
+        }
+        Some((node, caps, hits[ts_idx..].to_vec()))
+    }
+
+    fn ts_local_point(
+        &self,
+        engine: &mut UiEngine,
+        node: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<[f32; 2]> {
+        engine
+            .spatial_snapshot(self.scene.viewport)
+            .ok()?
+            .map_point(None, Some(node), sk::Point::new(x, y))
+            .ok()
+            .map(|p| [p.x, p.y])
+    }
+
+    fn ts_scroll_candidates(&self, hits: &[NodeId]) -> (Option<u32>, Option<u32>) {
+        if self.modal.is_some() || self.screen.route.name == "image" {
+            return (None, None);
+        }
+        let store = self.scene.script.scroll_store().borrow();
+        if store.is_empty() {
+            return (None, None);
+        }
+        let mut vert = None;
+        let mut horiz = None;
+        for &nid in hits {
+            if let Some(sid) = store.find_by_node(nid)
+                && let Some(binding) = store.get(sid)
+            {
+                let axes = binding.state.config().axes;
+                if vert.is_none() && matches!(axes, ScrollAxes::Vertical | ScrollAxes::Both) {
+                    vert = Some(sid);
+                }
+                if horiz.is_none() && matches!(axes, ScrollAxes::Horizontal | ScrollAxes::Both) {
+                    horiz = Some(sid);
+                }
+                if vert.is_some() && horiz.is_some() {
+                    break;
+                }
+            }
+        }
+        (vert, horiz)
+    }
+
+    fn clear_ts_hover(&mut self, engine: &mut UiEngine) -> bool {
+        if self.ts_hover.take().is_some() {
+            self.dispatch_ts_interaction(
+                engine,
+                &InteractionIntent::Hover {
+                    visual_path: &[],
+                    pointer: None,
+                },
+            );
+            true
+        } else {
+            false
+        }
     }
     pub fn preedit(&mut self, t: &str) {
         if self.editor.active {
@@ -640,43 +783,147 @@ impl App {
         }
     }
     pub fn wheel(&mut self, engine: &mut UiEngine, dy: f32) {
-        let (x, y) = self.mouse;
-        let Some(hit) = self
-            .scene
-            .route(engine, Contact::hover(1, sk::Point::new(x, y)))
-        else {
-            return;
+        self.wheel_xy(engine, 0., dy);
+    }
+
+    fn wheel_xy(&mut self, engine: &mut UiEngine, dx: f32, dy: f32) {
+        let (x, y) = if self.mouse.0 >= 0. && self.mouse.1 >= 0. {
+            self.mouse
+        } else {
+            (self.w * 0.5, self.h * 0.5)
         };
-        let mut lanes: Vec<_> =
-            hit.hit_path
-                .iter()
-                .rev()
-                .filter_map(|node| {
-                    self.scene.lanes.iter().find_map(|(&id, l)| {
-                        (l.node == *node && self.allowed_lane(id)).then_some(id)
-                    })
-                })
-                .collect();
-        if lanes.is_empty() && self.allowed_lane("page") {
-            lanes.push("page")
+        let hits = self.ts_hit_nodes(engine, x, y);
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WheelTarget {
+            Legacy(&'static str),
+            Ts(u32),
         }
-        let mut remainder = dy;
-        for id in lanes {
-            if remainder.abs() < 0.001 {
+        let mut targets = Vec::new();
+        {
+            let store = self.scene.script.scroll_store().borrow();
+            let allow_ts = self.modal.is_none() && self.screen.route.name != "image";
+            for &node in &hits {
+                if let Some((&id, _)) = self
+                    .scene
+                    .lanes
+                    .iter()
+                    .find(|&(&id, ref l)| l.node == node && self.allowed_lane(id))
+                {
+                    let candidate = WheelTarget::Legacy(id);
+                    if !targets.contains(&candidate) {
+                        targets.push(candidate);
+                    }
+                } else if allow_ts && let Some(sid) = store.find_by_node(node) {
+                    let candidate = WheelTarget::Ts(sid);
+                    if !targets.contains(&candidate) {
+                        targets.push(candidate);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() && self.allowed_lane("page") && self.scene.lanes.contains_key("page")
+        {
+            targets.push(WheelTarget::Legacy("page"));
+        }
+        let mut rem_x = dx;
+        let mut rem_y = dy;
+        for target in targets {
+            if rem_x.abs() < 0.001 && rem_y.abs() < 0.001 {
                 break;
             }
-            let Some(l) = self.scene.lanes.get(id) else {
-                continue;
-            };
-            let axis = usize::from(!l.horizontal);
-            let mut delta = [0., 0.];
-            delta[axis] = remainder;
-            if self.scene.scroll(engine, id, |state| {
-                let (_, rest) = state.apply_wheel_with_remainder(delta)?;
-                remainder = rest[axis];
-                Ok(())
-            }) {
-                self.moved()
+            match target {
+                WheelTarget::Legacy(id) => {
+                    let Some(horizontal) = self.scene.lanes.get(id).map(|l| l.horizontal) else {
+                        continue;
+                    };
+                    let axis = usize::from(!horizontal);
+                    let input = if horizontal && rem_x.abs() >= 0.001 {
+                        rem_x
+                    } else {
+                        rem_y
+                    };
+                    if input.abs() < 0.001 {
+                        continue;
+                    }
+                    let mut delta = [0., 0.];
+                    delta[axis] = input;
+                    let mut out_rem = input;
+                    if self.scene.scroll(engine, id, |state| {
+                        let (_, rest) = state.apply_wheel_with_remainder(delta)?;
+                        out_rem = rest[axis];
+                        Ok(())
+                    }) {
+                        self.moved();
+                    }
+                    if horizontal && rem_x.abs() >= 0.001 {
+                        rem_x = out_rem;
+                    } else {
+                        rem_y = out_rem;
+                    }
+                }
+                WheelTarget::Ts(sid) => {
+                    let Some(axes) = self
+                        .scene
+                        .script
+                        .scroll_store()
+                        .borrow()
+                        .get(sid)
+                        .map(|b| b.state.config().axes)
+                    else {
+                        continue;
+                    };
+                    let (delta, used_y_for_h) = match axes {
+                        ScrollAxes::Horizontal => {
+                            if rem_x.abs() >= 0.001 {
+                                ([rem_x, 0.], false)
+                            } else if rem_y.abs() >= 0.001 {
+                                ([rem_y, 0.], true)
+                            } else {
+                                continue;
+                            }
+                        }
+                        ScrollAxes::Vertical => {
+                            if rem_y.abs() >= 0.001 {
+                                ([0., rem_y], false)
+                            } else {
+                                continue;
+                            }
+                        }
+                        ScrollAxes::Both => ([rem_x, rem_y], false),
+                    };
+                    let res = self
+                        .scene
+                        .script
+                        .scroll_store()
+                        .borrow_mut()
+                        .apply_wheel(sid, engine, delta);
+                    match res {
+                        Ok(scroll_delta) => {
+                            if scroll_delta.consumed[0].abs() > 0.001
+                                || scroll_delta.consumed[1].abs() > 0.001
+                            {
+                                self.moved();
+                            }
+                            match axes {
+                                ScrollAxes::Horizontal => {
+                                    if used_y_for_h {
+                                        rem_y = scroll_delta.remainder[0];
+                                    } else {
+                                        rem_x = scroll_delta.remainder[0];
+                                    }
+                                }
+                                ScrollAxes::Vertical => {
+                                    rem_y = scroll_delta.remainder[1];
+                                }
+                                ScrollAxes::Both => {
+                                    rem_x = scroll_delta.remainder[0];
+                                    rem_y = scroll_delta.remainder[1];
+                                }
+                            }
+                        }
+                        Err(e) => self.scene.error = Some(e.into()),
+                    }
+                }
             }
         }
     }
@@ -805,13 +1052,18 @@ impl App {
         let (x, y) = (ev.position[0] as f32, ev.position[1] as f32);
         if let PointerSignal::Scroll { delta, unit } = ev.signal {
             self.mouse = (x, y);
-            let dy = match unit {
-                ScrollUnit::Line => delta[1] as f32 * 48.0,
-                ScrollUnit::Page => delta[1] as f32 * self.h * 0.8,
-                ScrollUnit::LogicalPixel | ScrollUnit::PhysicalPixel => delta[1] as f32,
+            let (dx, dy) = match unit {
+                ScrollUnit::Line => (delta[0] as f32 * 48.0, delta[1] as f32 * 48.0),
+                ScrollUnit::Page => (
+                    delta[0] as f32 * self.w * 0.8,
+                    delta[1] as f32 * self.h * 0.8,
+                ),
+                ScrollUnit::LogicalPixel | ScrollUnit::PhysicalPixel => {
+                    (delta[0] as f32, delta[1] as f32)
+                }
             };
-            if dy != 0.0 {
-                self.wheel(engine, dy);
+            if dx != 0.0 || dy != 0.0 {
+                self.wheel_xy(engine, dx, dy);
                 return EventResult::HANDLED_REDRAW;
             }
             return EventResult::IGNORED;
@@ -849,7 +1101,7 @@ impl App {
                     return EventResult::IGNORED;
                 }
                 self.active_contact = Some(contact);
-                self.pointer_down_at(engine, x, y, ev.timestamp_ns);
+                self.pointer_down_at(engine, x, y, ev.timestamp_ns, ev.pointer, ev.kind);
                 EventResult::HANDLED_REDRAW
             }
             PointerPhase::Move => {
@@ -899,8 +1151,9 @@ impl App {
                     EventResult::HANDLED_REDRAW
                 } else if ev.kind == PointerKind::Mouse && self.active_contact.is_none() {
                     let had_hover = self.hover.take().is_some();
+                    let had_ts_hover = self.clear_ts_hover(engine);
                     self.mouse = (-1., -1.);
-                    if had_hover {
+                    if had_hover || had_ts_hover {
                         self.dirty = true;
                         EventResult::REDRAW
                     } else {
@@ -915,9 +1168,22 @@ impl App {
     }
     #[cfg(test)]
     pub fn pointer_down(&mut self, engine: &mut UiEngine, x: f32, y: f32) {
-        self.pointer_down_at(engine, x, y, 0);
+        let kind = if self.coarse {
+            PointerKind::Touch
+        } else {
+            PointerKind::Mouse
+        };
+        self.pointer_down_at(engine, x, y, 0, 1, kind);
     }
-    fn pointer_down_at(&mut self, engine: &mut UiEngine, x: f32, y: f32, down_ns: u64) {
+    fn pointer_down_at(
+        &mut self,
+        engine: &mut UiEngine,
+        x: f32,
+        y: f32,
+        down_ns: u64,
+        pointer_id: u64,
+        pointer_kind: PointerKind,
+    ) {
         self.pointer_cancel(engine);
         self.mouse = (x, y);
         self.focus = None;
@@ -927,14 +1193,28 @@ impl App {
         else {
             return;
         };
-        let target = hit
-            .hit_path
-            .iter()
-            .rev()
-            .find(|id| self.scene.actions.contains_key(id))
-            .copied()
-            .and_then(|node| self.scene.target(engine, node))
-            .or_else(|| self.scene.hit(engine, x, y));
+        let hits = self.ts_hit_nodes(engine, x, y);
+        let ts_mask = NodeInteractionCapabilities::CLICK
+            .union(NodeInteractionCapabilities::PRESS)
+            .union(NodeInteractionCapabilities::PRESS_MOVE)
+            .union(NodeInteractionCapabilities::DRAG)
+            .union(NodeInteractionCapabilities::LONG_PRESS);
+        let ts_match = self.resolve_ts_target(&hits, ts_mask);
+        let (ts_target, ts_caps, ts_visual_path) = match ts_match {
+            Some((node, caps, path)) => (Some(node), caps, path),
+            None => (None, NodeInteractionCapabilities::NONE, Vec::new()),
+        };
+        let target = if ts_target.is_some() {
+            None
+        } else {
+            hit.hit_path
+                .iter()
+                .rev()
+                .find(|id| self.scene.actions.contains_key(id))
+                .copied()
+                .and_then(|node| self.scene.target(engine, node))
+                .or_else(|| self.scene.hit(engine, x, y))
+        };
         // Keep the sequence-start transform even if a scrub redraws the
         // controls. Re-reading moving screen bounds would move the thumb.
         let mapping = target.as_ref().and_then(|target| {
@@ -959,6 +1239,7 @@ impl App {
         };
         let vertical = lane(false);
         let horizontal = lane(true);
+        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(&hits);
         let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
         let edge = if self.coarse {
             EdgeZone {
@@ -1013,6 +1294,38 @@ impl App {
             .filter(|_| !edge.any() && self.modal.is_none())
             .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
+        let in_scroll = ts_vertical.is_some() || ts_horizontal.is_some();
+        let mut ts_pressed = false;
+        if let Some(tid) = ts_target
+            && ts_caps.contains(NodeInteractionCapabilities::PRESS)
+            && (!self.coarse
+                || !in_scroll
+                || ts_caps.contains(NodeInteractionCapabilities::PRESS_IN_SCROLL))
+        {
+            let detail = PointerDetail {
+                pointer_id,
+                kind: pointer_kind,
+                phase: PointerPhase::Down,
+                viewport_pos: [x, y],
+                down_pos: Some([x, y]),
+                local_pos: self.ts_local_point(engine, tid, x, y),
+                timestamp_ns: down_ns,
+                shift: false,
+                secondary: false,
+            };
+            self.dispatch_ts_interaction(
+                engine,
+                &InteractionIntent::Press {
+                    visual_path: &ts_visual_path,
+                    target: Some(tid),
+                    pressed: true,
+                    pointer_id,
+                    pointer: Some(detail),
+                    reason: PressEndReason::Down,
+                },
+            );
+            ts_pressed = true;
+        }
         let pointer = Pointer {
             scope: InputScope::current(self),
             scrub: is_scrub,
@@ -1023,6 +1336,14 @@ impl App {
             context,
             down_ns,
             target: target.clone(),
+            ts_target,
+            ts_visual_path,
+            ts_pressed,
+            ts_vertical,
+            ts_horizontal,
+            ts_scroll_id: None,
+            pointer_id,
+            pointer_kind,
             mapping,
             defer_slider,
             vertical,
@@ -1069,6 +1390,39 @@ impl App {
         }
         self.mouse = (x, y);
         let Some(mut p) = self.pointer.take() else {
+            let hits = self.ts_hit_nodes(engine, x, y);
+            let hover_mask =
+                NodeInteractionCapabilities::HOVER.union(NodeInteractionCapabilities::CLICK);
+            if !self.coarse
+                && let Some((ts_node, _caps, ts_path)) = self.resolve_ts_target(&hits, hover_mask)
+            {
+                if self.hover.take().is_some() {
+                    self.dirty = true;
+                }
+                if self.ts_hover != Some(ts_node) {
+                    self.ts_hover = Some(ts_node);
+                    let detail = PointerDetail {
+                        pointer_id: 0,
+                        kind: PointerKind::Mouse,
+                        phase: PointerPhase::Hover,
+                        viewport_pos: [x, y],
+                        down_pos: None,
+                        local_pos: self.ts_local_point(engine, ts_node, x, y),
+                        timestamp_ns: 0,
+                        shift: false,
+                        secondary: false,
+                    };
+                    self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Hover {
+                            visual_path: &ts_path,
+                            pointer: Some(detail),
+                        },
+                    );
+                }
+                return;
+            }
+            self.clear_ts_hover(engine);
             let target = self.scene.hit(engine, x, y);
             if self.hover.as_ref().map(|t| t.binding_id) != target.as_ref().map(|t| t.binding_id) {
                 let picker = self.screen.route.name == "favorites"
@@ -1222,7 +1576,78 @@ impl App {
                 if id == "page" && self.editor.active && self.modal.is_none() {
                     self.blur()
                 }
+            } else {
+                p.ts_scroll_id = if axis == gesture::Axis::Horizontal {
+                    p.ts_horizontal
+                } else {
+                    p.ts_vertical
+                };
+                if let Some(sid) = p.ts_scroll_id {
+                    if let Err(e) = self
+                        .scene
+                        .script
+                        .scroll_store()
+                        .borrow_mut()
+                        .begin_drag(sid)
+                    {
+                        self.scene.error = Some(e.into());
+                    }
+                    if p.ts_pressed {
+                        p.ts_pressed = false;
+                        let detail = PointerDetail {
+                            pointer_id: p.pointer_id,
+                            kind: p.pointer_kind,
+                            phase: PointerPhase::Move,
+                            viewport_pos: [x, y],
+                            down_pos: Some([p.start.0, p.start.1]),
+                            local_pos: p
+                                .ts_target
+                                .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
+                            timestamp_ns: p.down_ns,
+                            shift: false,
+                            secondary: false,
+                        };
+                        self.dispatch_ts_interaction(
+                            engine,
+                            &InteractionIntent::Press {
+                                visual_path: &p.ts_visual_path,
+                                target: p.ts_target,
+                                pressed: false,
+                                pointer_id: p.pointer_id,
+                                pointer: Some(detail),
+                                reason: PressEndReason::Scroll,
+                            },
+                        );
+                    }
+                }
             }
+        }
+        if p.ts_pressed && p.ts_scroll_id.is_none() && dx.hypot(dy) > 10.0 {
+            p.ts_pressed = false;
+            let detail = PointerDetail {
+                pointer_id: p.pointer_id,
+                kind: p.pointer_kind,
+                phase: PointerPhase::Move,
+                viewport_pos: [x, y],
+                down_pos: Some([p.start.0, p.start.1]),
+                local_pos: p
+                    .ts_target
+                    .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
+                timestamp_ns: p.down_ns,
+                shift: false,
+                secondary: false,
+            };
+            self.dispatch_ts_interaction(
+                engine,
+                &InteractionIntent::Press {
+                    visual_path: &p.ts_visual_path,
+                    target: p.ts_target,
+                    pressed: false,
+                    pointer_id: p.pointer_id,
+                    pointer: Some(detail),
+                    reason: PressEndReason::Slop,
+                },
+            );
         }
         if let Some(axis) = axis
             && p.video
@@ -1279,6 +1704,20 @@ impl App {
                 Ok(())
             });
             self.moved()
+        } else if let Some(sid) = p.ts_scroll_id {
+            let dt = now
+                .saturating_duration_since(p.at)
+                .as_secs_f32()
+                .clamp(0.005, 0.1);
+            if let Err(e) = self.scene.script.scroll_store().borrow_mut().drag_by(
+                sid,
+                engine,
+                [p.last.0 - x, p.last.1 - y],
+                dt,
+            ) {
+                self.scene.error = Some(e.into());
+            }
+            self.moved();
         }
         p.last = (x, y);
         p.at = now;
@@ -1363,6 +1802,47 @@ impl App {
             });
             self.moved();
         }
+        if let Some(sid) = p.ts_scroll_id {
+            let mut store = self.scene.script.scroll_store().borrow_mut();
+            if let Err(e) = store.end_drag(sid) {
+                self.scene.error = Some(e.into());
+            } else if store.get(sid).is_some_and(|b| b.state.is_animating()) {
+                self.ts_scroll_animating = true;
+            }
+            drop(store);
+            self.moved();
+        }
+        if p.ts_pressed {
+            p.ts_pressed = false;
+            let detail = PointerDetail {
+                pointer_id: p.pointer_id,
+                kind: p.pointer_kind,
+                phase: PointerPhase::Up,
+                viewport_pos: [x, y],
+                down_pos: Some([p.start.0, p.start.1]),
+                local_pos: p
+                    .ts_target
+                    .and_then(|tid| self.ts_local_point(engine, tid, x, y)),
+                timestamp_ns: p.down_ns,
+                shift: false,
+                secondary: false,
+            };
+            self.dispatch_ts_interaction(
+                engine,
+                &InteractionIntent::Press {
+                    visual_path: &p.ts_visual_path,
+                    target: p.ts_target,
+                    pressed: false,
+                    pointer_id: p.pointer_id,
+                    pointer: Some(detail),
+                    reason: if end == gesture::End::Tap {
+                        PressEndReason::Up
+                    } else {
+                        PressEndReason::Cancel
+                    },
+                },
+            );
+        }
         if refresh
             && end == gesture::End::Drag(gesture::Axis::Vertical)
             && !self.fetching
@@ -1395,6 +1875,36 @@ impl App {
         if end != gesture::End::Tap {
             return;
         }
+        if let Some(down_tid) = p.ts_target {
+            if engine.contains_node(down_tid) {
+                let up_hits = self.ts_hit_nodes(engine, x, y);
+                if let Some((up_node, _caps, up_path)) =
+                    self.resolve_ts_target(&up_hits, NodeInteractionCapabilities::CLICK)
+                    && (up_node == down_tid || up_path.contains(&down_tid))
+                {
+                    let detail = PointerDetail {
+                        pointer_id: p.pointer_id,
+                        kind: p.pointer_kind,
+                        phase: PointerPhase::Up,
+                        viewport_pos: [x, y],
+                        down_pos: Some([p.start.0, p.start.1]),
+                        local_pos: self.ts_local_point(engine, down_tid, x, y),
+                        timestamp_ns: p.down_ns,
+                        shift: false,
+                        secondary: false,
+                    };
+                    self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Click {
+                            visual_path: &up_path,
+                            target: Some(down_tid),
+                            pointer: Some(detail),
+                        },
+                    );
+                }
+            }
+            return;
+        }
         if let Some(t) = p.target {
             if !t.rect.contains(sk::Point::new(x, y)) {
                 return;
@@ -1425,6 +1935,41 @@ impl App {
                     s.cancel();
                     Ok(())
                 });
+            }
+            if let Some(sid) = p.ts_scroll_id {
+                if let Err(e) = self
+                    .scene
+                    .script
+                    .scroll_store()
+                    .borrow_mut()
+                    .cancel(sid, engine)
+                {
+                    self.scene.error = Some(e.into());
+                }
+            }
+            if p.ts_pressed {
+                let detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Cancel,
+                    viewport_pos: [p.last.0, p.last.1],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: None,
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Press {
+                        visual_path: &p.ts_visual_path,
+                        target: p.ts_target,
+                        pressed: false,
+                        pointer_id: p.pointer_id,
+                        pointer: Some(detail),
+                        reason: PressEndReason::Cancel,
+                    },
+                );
             }
             if let Some(v) = p.boost {
                 self.player.set_speed(v)

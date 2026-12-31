@@ -11,7 +11,7 @@ use crate::bindings::Controller;
 use controller::{BATCH, decide, project};
 mod account;
 mod activity;
-pub(crate) use activity::{ActivityBinding, activity_rows, recent_cards};
+pub(crate) use activity::{ActivityBinding, activity_rows, me_recent_items};
 mod messages;
 pub(crate) use messages::MessageBinding;
 mod favorites;

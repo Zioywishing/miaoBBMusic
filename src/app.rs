@@ -433,9 +433,10 @@ impl HostApp for MiaoBiliHostApp {
                 app.on_gpu_context_lost();
                 EventResult::REDRAW
             }
-            HostEvent::TextMenu(_) | HostEvent::PredictiveBack(_) | HostEvent::CloseRequested => {
-                EventResult::IGNORED
-            }
+            HostEvent::TextMenu(_)
+            | HostEvent::PredictiveBack(_)
+            | HostEvent::A11yAction(_)
+            | HostEvent::CloseRequested => EventResult::IGNORED,
         };
         app.sync_host_outputs(engine);
         Ok(result)
@@ -657,6 +658,8 @@ pub struct App {
     pointer: Option<Pointer>,
     mouse: (f32, f32),
     hover: Option<Target>,
+    ts_hover: Option<NodeId>,
+    ts_scroll_animating: bool,
     focus: Option<usize>,
     editor: Editor,
     suggestions: Value,
@@ -862,6 +865,8 @@ impl App {
             pointer: None,
             mouse: (-1., -1.),
             hover: None,
+            ts_hover: None,
+            ts_scroll_animating: false,
             focus: None,
             editor: Editor::default(),
             suggestions: Value::Null,
@@ -1436,6 +1441,14 @@ impl App {
             && !self.appending
             && self.extras.is_none()
             && !self.scene.script.animating()
+            && !self.ts_scroll_animating
+            && !self
+                .scene
+                .script
+                .motion_store()
+                .borrow()
+                .has_active_animations()
+            && !self.scene.script.media_images().borrow().animating()
             && self.media.transition.is_none()
             && !self.images.pending()
             && !self.scene.images_animating()
@@ -1515,6 +1528,14 @@ impl App {
             || self.scene.clock.active()
             || self.overlays.active()
             || self.scene.script.animating()
+            || self.ts_scroll_animating
+            || self
+                .scene
+                .script
+                .motion_store()
+                .borrow()
+                .has_active_animations()
+            || self.scene.script.media_images().borrow().animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
             || self.scene.images_animating()
             || self.media.transition.is_some()
@@ -1742,8 +1763,48 @@ impl App {
         if self.scene.animate(engine, dt) {
             self.moved()
         }
+        let ts_scroll_active = match self
+            .scene
+            .script
+            .scroll_store()
+            .borrow_mut()
+            .step_all(engine, dt)
+        {
+            Ok(active) => active,
+            Err(e) => {
+                self.scene.error = Some(e.into());
+                false
+            }
+        };
+        let was_ts_scrolling = self.ts_scroll_animating;
+        self.ts_scroll_animating = ts_scroll_active;
+        if ts_scroll_active || was_ts_scrolling {
+            self.moved();
+        }
+        match self
+            .scene
+            .script
+            .motion_store()
+            .borrow_mut()
+            .step_all_detailed(engine, dt)
+        {
+            Ok(report) if report.wants_next_frame() => self.dirty = true,
+            Ok(_) => {}
+            Err(e) => self.scene.error = Some(e.into()),
+        }
         if self.scene.animate_images(engine, sample) {
             self.dirty = true;
+        }
+        match self
+            .scene
+            .script
+            .media_images()
+            .borrow_mut()
+            .animate(engine, sample, self.reduced)
+        {
+            Ok(true) => self.dirty = true,
+            Ok(false) => {}
+            Err(e) => self.scene.error = Some(e),
         }
         if self.navigation.active() || self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true
