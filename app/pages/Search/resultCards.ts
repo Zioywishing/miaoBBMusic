@@ -38,7 +38,7 @@ import {
   Text,
   computeVideoCardHeight,
 } from '../../components';
-import type { SearchTabId } from '../../contracts/m3';
+import type { SearchTabId } from '../../contracts/search';
 import { createTactileScale } from '../../native/motion';
 import type {
   SearchLiveItemView,

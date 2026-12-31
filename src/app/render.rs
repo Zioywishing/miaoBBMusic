@@ -80,10 +80,11 @@ pub(super) struct LeavingSearchOverlay {
     pub rect: Rect,
 }
 
-/// Stable Signals state between structural changes. Clock-only frames move
-/// existing layers in LIM without rebuilding Taffy nodes, captions or hits.
+/// Stable transition playback between structural changes. Intermediate frames
+/// sample motion and drive LIM `Slot`s directly in Rust without re-entering
+/// QuickJS or reserializing shell state JSON.
 pub(super) struct Animation {
-    state: Value,
+    playback: super::transition_motion::TransitionPlayback,
     decor: Option<Rc<crate::scene::CoverDecor>>,
     composite: Option<super::cover::CompositeDraw>,
     pub(super) start: Instant,
@@ -91,42 +92,31 @@ pub(super) struct Animation {
 }
 impl Animation {
     /// Save the last presented sample, then unmask the detail page before
-    /// freeze_page. Never bake the flying poster or blended feed into a pop.
+    /// freeze_page without JSON serialization. Never bake the flying poster
+    /// or blended feed into a pop.
     pub(super) fn interrupt_cover(
         &mut self,
         engine: &mut UiEngine,
         scene: &mut Scene,
-    ) -> Option<Value> {
-        if self.motion.kind != "cover-in" || self.motion.image.is_none() {
-            return None;
-        }
-        self.state["transition"] = json!({"kind": "none", "elapsedMs": 0});
-        scene
-            .script
-            .update(engine, scene.viewport, scene.root, &self.state)
-            .ok()?;
+    ) -> Option<super::transition_motion::CoverResume> {
+        let resume = super::transition_motion::CoverResume::from_motion(&self.motion)?;
+        scene.script.clear_transition_mask(engine).ok()?;
         if let Some(composite) = &self.composite {
             composite.set_frame(None);
         }
-        let m = &self.motion;
-        Some(json!({
-            "rect": m.rect, "image": m.image, "radius": m.radius, "alpha": m.alpha,
-            "decorAlpha": m.decor_alpha, "decorScale": m.decor_scale,
-            "back": m.back, "incomingAlpha": m.incoming_alpha, "outgoingAlpha": m.outgoing_alpha,
-            "incomingFrameAlpha": m.incoming_frame_alpha, "outgoingFrameAlpha": m.outgoing_frame_alpha,
-        }))
+        Some(resume)
     }
 
     fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
         let elapsed_ms = crate::motion::elapsed(&self.start).as_secs_f64() * 1000.;
-        self.state["transition"]["elapsedMs"] = json!(elapsed_ms);
-        if !self.state["sheetElapsedMs"].is_null() {
-            self.state["sheetElapsedMs"] = json!(elapsed_ms);
+        self.motion = self.playback.sample(elapsed_ms);
+        if let (Some(page_slots), Some(sheet_slots)) = (
+            scene.script.page_transition_slots(),
+            scene.script.sheet_slots(),
+        ) {
+            self.playback
+                .apply_slots(engine, &self.motion, &page_slots, &sheet_slots, elapsed_ms)?;
         }
-        self.motion = scene
-            .script
-            .update(engine, scene.viewport, scene.root, &self.state)?
-            .motion;
         Ok(())
     }
 }
@@ -149,44 +139,6 @@ fn is_ts_native_route(name: &str) -> bool {
             | "plugins"
             | "plugin"
     )
-}
-
-fn me_facts(
-    auth: &Value,
-    page: &Page,
-    media_images: &mut crate::bindings::media_image::MediaImageStore,
-) -> Value {
-    let guest = auth["status"] != "authenticated";
-    let user = &auth["user"];
-    let name = if guest {
-        String::new()
-    } else {
-        s(&user["name"]).to_owned()
-    };
-    let avatar_asset = if guest {
-        String::new()
-    } else {
-        media_images.register_asset(s(&user["avatarResourceId"]))
-    };
-    let recent: Vec<Value> = crate::library::me_recent_items(page)
-        .into_iter()
-        .map(|item| {
-            let cover_asset = media_images.register_asset(&item.cover_url);
-            json!({
-                "id": item.id,
-                "title": item.title,
-                "coverAsset": cover_asset,
-                "positionMs": item.position_ms,
-                "durationMs": item.duration_ms,
-                "target": item.target,
-            })
-        })
-        .collect();
-    json!({
-        "name": name,
-        "avatarAsset": avatar_asset,
-        "recent": recent,
-    })
 }
 
 fn mount_content(
@@ -839,10 +791,11 @@ impl App {
             if let Some(a) = &mut self.animation
                 && a.motion.kind == "cover-in"
             {
-                a.state["transition"]["toLive"] = (self.player.status.video_ready
-                    && !self.player.status.paused
-                    && self.media.frame.is_some())
-                .into();
+                a.playback.set_to_live(
+                    self.player.status.video_ready
+                        && !self.player.status.paused
+                        && self.media.frame.is_some(),
+                );
             }
         }
         if (!self.rebuild || keep_cover)
@@ -879,7 +832,7 @@ impl App {
         } else if self.platform.uses_native_editor()
             && self.screen.route.name == "search"
             && s(&self.screen.route.params["query"]).is_empty()
-            && self.editor.active
+            && self.wants_text()
             && self.search_flight.is_some()
             && self.keyboard.last > 0.
         {
@@ -1374,7 +1327,7 @@ impl App {
             scene.show_field = self.platform.uses_native_editor()
                 && !drawer
                 && !has_active_modal
-                && (self.previous.is_none() || self.editor.active);
+                && (self.previous.is_none() || active_wants_text);
             let parent = layout.body;
             let fonts = scene.fonts.clone();
             let editor = &self.editor;
@@ -1422,7 +1375,7 @@ impl App {
                 .begin_lease_scope("page");
             let me = (route.name == "me").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                me_facts(ui.auth, &page, &mut store)
+                crate::projections::me::me_projection(ui.auth, &page, &mut store)
             });
             if route.name == "settings" && page.extra["diagnostics"].is_object() {
                 // Do not put service state or the author's task results in diagnostics.
@@ -1444,7 +1397,7 @@ impl App {
                 } else {
                     self.extensions.items()
                 };
-                crate::m2_projection::settings_projection(
+                crate::projections::settings::settings_projection(
                     &route,
                     ui.auth,
                     ui.settings,
@@ -1458,7 +1411,7 @@ impl App {
             });
             let login_data = (route.name == "login").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m2_projection::login_projection(
+                crate::projections::account::login_projection(
                     ui.auth,
                     ui.settings,
                     &page,
@@ -1469,7 +1422,7 @@ impl App {
             });
             let messages_data = (route.name == "messages").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m2_projection::messages_projection(
+                crate::projections::messages::messages_projection(
                     &route,
                     ui.auth,
                     &page,
@@ -1483,7 +1436,7 @@ impl App {
             });
             let downloads_data = (route.name == "downloads").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m2_projection::downloads_projection(
+                crate::projections::downloads::downloads_projection(
                     &route,
                     &page,
                     ui.loading,
@@ -1520,7 +1473,7 @@ impl App {
             let initial_scroll_y = ui.offsets.get("page").map_or(0.0, |o| o[1]);
             let home_data = (route.name == "home").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m3_projection::home_projection(
+                crate::projections::feed::home_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1534,7 +1487,7 @@ impl App {
             });
             let ranking_data = (route.name == "ranking").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m3_projection::ranking_projection(
+                crate::projections::feed::ranking_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1549,7 +1502,7 @@ impl App {
             let search_data = (route.name == "search").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
                 let search_draft = active_ts_input_text.as_deref().unwrap_or(ui.draft);
-                crate::m3_projection::search_page_projection(
+                crate::projections::search::search_page_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1568,7 +1521,7 @@ impl App {
             });
             let favorites_data = (route.name == "favorites").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m4_projection::favorites_projection(
+                crate::projections::favorites::favorites_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1581,7 +1534,7 @@ impl App {
             });
             let history_data = (route.name == "history").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m4_projection::history_projection(
+                crate::projections::history::history_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1594,7 +1547,7 @@ impl App {
             });
             let watch_later_data = (route.name == "later").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::m4_projection::watch_later_projection(
+                crate::projections::watch_later::watch_later_projection(
                     &ui.scene.script.program(),
                     &route,
                     &page,
@@ -1814,7 +1767,7 @@ impl App {
             if route.name == "search" {
                 let idle = s(&route.params["query"]).is_empty()
                     || (route.params["literal"] != true && page.extra["link"] == true);
-                let base = crate::m3_projection::search_bar_rect(
+                let base = crate::projections::search::search_bar_rect(
                     layout.x, layout.y, layout.w, h, ime, sb, idle,
                 );
                 ui.scene.search_rect = Some(base);
@@ -1831,6 +1784,18 @@ impl App {
             let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
             let mut fallback = false;
             let mut live_source = None;
+            let mut cover_params: Option<(
+                bool,
+                [f32; 4],
+                [f32; 4],
+                [f32; 2],
+                f32,
+                f32,
+                f32,
+                bool,
+                bool,
+                Option<super::transition_motion::CoverResume>,
+            )> = None;
             if let Some(transition) = transition {
                 clock = Some(match transition {
                     Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
@@ -1862,9 +1827,7 @@ impl App {
                                 decor = card_decor.clone();
                                 (*scale, snapshot.clone(), false, None)
                             }
-                            CoverSource::Stage { live, resume } => {
-                                (1., None, *live, resume.as_ref())
-                            }
+                            CoverSource::Stage { live, resume } => (1., None, *live, *resume),
                         };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
                         let to = if reverse {
@@ -1953,6 +1916,24 @@ impl App {
                                 "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.
                             })
                         } else {
+                            let to_anchor = to.expect("checked non-fallback");
+                            let from_player = self.previous.as_ref().map_or(
+                                reverse && route.name == "player",
+                                |(prev, _)| prev.name == "player",
+                            );
+                            let to_player = !reverse && route.name == "player";
+                            cover_params = Some((
+                                reverse,
+                                xywh(from.rect),
+                                xywh(to_anchor.rect),
+                                [img.width() as f32, img.height() as f32],
+                                scale,
+                                from.radius,
+                                to_anchor.radius,
+                                from_player || from_live,
+                                to_player || live_target,
+                                resume,
+                            ));
                             json!({
                                 "kind": if reverse { "cover-out" } else { "cover-in" },
                                 "key": key,
@@ -1962,9 +1943,9 @@ impl App {
                                 "from": xywh(from.rect),
                                 "fromScale": scale,
                                 "fromRadius": from.radius,
-                                "to": to.map(|a| xywh(a.rect)),
-                                "toRadius": to.map(|a| a.radius),
-                                "resume": resume,
+                                "to": xywh(to_anchor.rect),
+                                "toRadius": to_anchor.radius,
+                                "resume": resume.as_ref().map(super::transition_motion::CoverResume::to_json),
                                 "image": [img.width(), img.height()]
                             })
                         }
@@ -2006,14 +1987,84 @@ impl App {
                 .get("page")
                 .map_or(page_scrollable, |lane| lane.state.max_offset()[1] > 0.);
             if post_page_scrollable != page_scrollable {
-                state["chrome"]["pageScrollable"] = json!(post_page_scrollable);
                 ui.scene
                     .script
                     .sync_page_scrollable(ui.engine, post_page_scrollable)?;
             }
+            let transition_spec = match motion.kind.as_str() {
+                "fullscreen-in" => match self.media.transition.as_ref() {
+                    Some(Transition::Full { from, .. }) => {
+                        super::transition_motion::TransitionKindSpec::Fullscreen {
+                            back: false,
+                            from: *from,
+                            to: [0., 0., w, h],
+                            w,
+                            h,
+                        }
+                    }
+                    _ => super::transition_motion::TransitionKindSpec::None,
+                },
+                "fullscreen-out" => match (self.media.transition.as_ref(), stage) {
+                    (Some(Transition::Full { from, .. }), Some(to)) => {
+                        super::transition_motion::TransitionKindSpec::Fullscreen {
+                            back: true,
+                            from: *from,
+                            to,
+                            w,
+                            h,
+                        }
+                    }
+                    _ => super::transition_motion::TransitionKindSpec::None,
+                },
+                "cover-in" | "cover-out" => match cover_params {
+                    Some((
+                        reverse,
+                        from,
+                        to,
+                        image,
+                        from_scale,
+                        from_radius,
+                        to_radius,
+                        from_live,
+                        to_live,
+                        resume,
+                    )) => super::transition_motion::TransitionKindSpec::Cover {
+                        reverse,
+                        back: motion.back,
+                        from,
+                        to,
+                        image,
+                        from_scale,
+                        from_radius,
+                        to_radius,
+                        from_live,
+                        to_live,
+                        clip_top: ui.scene.script.transition_clip_top(),
+                        w,
+                        h,
+                        resume,
+                    },
+                    None => super::transition_motion::TransitionKindSpec::None,
+                },
+                "page" => super::transition_motion::TransitionKindSpec::Page {
+                    back: motion.back,
+                    direction: ui.scene.script.transition_direction(),
+                },
+                _ => super::transition_motion::TransitionKindSpec::None,
+            };
+            let sheet_meta = ui
+                .scene
+                .script
+                .sheet_motion_meta()
+                .filter(|s| s.has_enter || s.has_leave);
+            let playback = super::transition_motion::TransitionPlayback {
+                spec: transition_spec,
+                composite_cover: flat,
+                sheets: sheet_meta,
+            };
             self.animation = clock.map(|start| Animation {
+                playback,
                 decor,
-                state,
                 start,
                 motion: motion.clone(),
                 composite: composite_handle.clone(),
@@ -2728,6 +2779,7 @@ impl App {
                 self.composite_failed = true;
                 if let Some(anim) = self.animation.as_mut() {
                     anim.composite = None;
+                    anim.playback.composite_cover = false;
                 }
                 self.invalidate();
             }

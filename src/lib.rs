@@ -24,7 +24,6 @@ mod controls;
 pub mod desktop;
 mod gallery;
 mod glass;
-mod m4_projection;
 #[cfg(target_os = "android")]
 #[path = "android_playback.rs"]
 mod playback;
@@ -44,9 +43,8 @@ mod extension_controller;
 mod extension_panel;
 mod extensions;
 mod live_chat;
-mod m2_projection;
-mod m3_projection;
 mod plugin_support;
+mod projections;
 mod social_ui;
 mod tile_menu;
 

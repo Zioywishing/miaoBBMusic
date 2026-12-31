@@ -1615,6 +1615,7 @@ impl App {
             None|Some(commands::Dismiss::Keep)=>return,
             Some(commands::Dismiss::Modal)=>{}
         }
+        self.detach_ts_text_input();
         self.close_input_session();
         self.close_modal(true);
         self.editor = Editor::from_route(&self.screen.route);

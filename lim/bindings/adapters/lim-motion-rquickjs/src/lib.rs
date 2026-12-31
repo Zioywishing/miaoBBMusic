@@ -363,14 +363,27 @@ pub enum TweenPayload {
     },
 }
 
+/// Repeat policy for a [`TweenController`] run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TweenRepeat {
+    /// Run once from `from` to `to`, settle at `target`, and emit a [`SettledEvent`].
+    #[default]
+    None,
+    /// Loop continuously from `from` to `to` modulo `duration_secs` without settling.
+    Loop,
+}
+
 /// 120Hz pure-Rust fixed-duration eased tween controller writing directly into a typed
 /// `lim-ui-core` `Slot` (`f32`, `[f32; 4]`, or [`sk::Matrix`]) with zero JS re-entry per frame.
 ///
-/// Synchronous completion paths (`reducedMotion: true`, `durationSecs <= 0`, start already within
-/// `1e-5` of target, `snap*Tween`, or `cancelTween`) immediately write the final value, mark the
-/// controller inactive (`is_active() == false`), and do **not** enqueue a [`SettledEvent`].
-/// Asynchronous non-zero runs enqueue `SettledEvent { controller_id, run_id }` once elapsed time
-/// reaches `duration_secs`.
+/// Supports optional start delay (`delaySecs`) and continuous looping (`repeat: 'loop'`).
+/// Synchronous completion paths (`reducedMotion: true`, `durationSecs <= 0` with zero delay,
+/// start already within `1e-5` of target, `snap*Tween`, or `cancelTween`) immediately write
+/// the final value, mark the controller inactive (`is_active() == false`), and do **not**
+/// enqueue a [`SettledEvent`]. Asynchronous non-looping runs enqueue
+/// `SettledEvent { controller_id, run_id }` once elapsed time reaches `duration_secs`.
+/// Looping runs ([`TweenRepeat::Loop`]) remain active as continuous clocks (`clocks_active`)
+/// after any initial delay and never emit a [`SettledEvent`].
 #[derive(Debug, Clone)]
 pub struct TweenController {
     /// Typed slot payload and endpoints.
@@ -380,6 +393,8 @@ pub struct TweenController {
     /// Run duration in seconds (`>= 0.0`).
     pub duration_secs: f32,
     elapsed_secs: f32,
+    delay_remaining_secs: f32,
+    repeat: TweenRepeat,
     run_id: u64,
     active: bool,
 }
@@ -401,6 +416,26 @@ impl TweenController {
     #[must_use]
     pub const fn elapsed_secs(&self) -> f32 {
         self.elapsed_secs
+    }
+
+    /// Returns remaining start delay in seconds before interpolation begins.
+    #[must_use]
+    pub const fn delay_remaining_secs(&self) -> f32 {
+        self.delay_remaining_secs
+    }
+
+    /// Returns the repeat policy of the current run.
+    #[must_use]
+    pub const fn repeat(&self) -> TweenRepeat {
+        self.repeat
+    }
+
+    fn is_active_clock(&self) -> bool {
+        self.active && self.repeat == TweenRepeat::Loop && self.delay_remaining_secs <= 0.0
+    }
+
+    fn is_active_animation(&self) -> bool {
+        self.active && !self.is_active_clock()
     }
 
     fn sample_at(&mut self, eased: f32) -> Result<(), MotionError> {
@@ -512,9 +547,10 @@ pub struct SettledEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MotionStepReport {
     /// `true` if at least one finite animation controller (spring, liquid lens, hero transition,
-    /// elastic transform, or tween) is still actively moving after this step.
+    /// elastic transform, or non-looping/delayed tween) is still actively moving after this step.
     pub animations_active: bool,
-    /// `true` if at least one continuous clock controller is currently running.
+    /// `true` if at least one continuous clock controller (or looping tween after its delay) is
+    /// currently running.
     pub clocks_active: bool,
     /// `true` if at least one slot value was updated during this step.
     pub changed: bool,
@@ -703,7 +739,35 @@ impl MotionAdapterStore {
             if !tween.active {
                 continue;
             }
-            let next_elapsed = tween.elapsed_secs + dt;
+            let mut step_dt = dt;
+            if tween.delay_remaining_secs > 0.0 {
+                if step_dt < tween.delay_remaining_secs {
+                    tween.delay_remaining_secs -= step_dt;
+                    animations_active = true;
+                    continue;
+                }
+                step_dt -= tween.delay_remaining_secs;
+                tween.delay_remaining_secs = 0.0;
+            }
+
+            if tween.repeat == TweenRepeat::Loop && tween.duration_secs > 0.0 {
+                let next_elapsed = tween.elapsed_secs + step_dt;
+                if !next_elapsed.is_finite() {
+                    return Err(MotionError::InvalidState(
+                        "tween elapsed time overflowed f32",
+                    ));
+                }
+                let wrapped = next_elapsed % tween.duration_secs;
+                tween.elapsed_secs = wrapped;
+                let t = (wrapped / tween.duration_secs).clamp(0.0, 1.0);
+                let eased = evaluate_curve(tween.curve, t);
+                tween.sample_at(eased)?;
+                clocks_active = true;
+                changed |= tween.sync_slot(engine)?;
+                continue;
+            }
+
+            let next_elapsed = tween.elapsed_secs + step_dt;
             if !next_elapsed.is_finite() {
                 return Err(MotionError::InvalidState(
                     "tween elapsed time overflowed f32",
@@ -769,21 +833,26 @@ impl MotionAdapterStore {
         !self.settled_events.is_empty()
     }
 
-    /// Returns `true` if any finite animation controller (spring, lens, hero, elastic, or tween)
-    /// is currently active (independent of continuous clocks).
+    /// Returns `true` if any finite animation controller (spring, lens, hero, elastic, or
+    /// non-looping/delayed tween) is currently active (independent of continuous clocks).
     #[must_use]
     pub fn has_active_animations(&self) -> bool {
         self.springs.values().any(|c| c.active)
             || self.lenses.values().any(|c| c.active)
             || self.heroes.values().any(|c| c.active)
             || self.elastics.values().any(|c| c.active)
-            || self.tweens.values().any(|c| c.active)
+            || self
+                .tweens
+                .values()
+                .any(TweenController::is_active_animation)
     }
 
-    /// Returns `true` if at least one continuous clock controller is currently running.
+    /// Returns `true` if at least one continuous clock controller (or looping tween after its
+    /// initial delay) is currently running.
     #[must_use]
     pub fn has_active_clocks(&self) -> bool {
         self.clocks.values().any(|c| c.running)
+            || self.tweens.values().any(TweenController::is_active_clock)
     }
 
     /// Returns `true` if any finite animation, continuous clock, or pending settled completion
@@ -1167,6 +1236,61 @@ fn get_opt_bool(obj: &Object<'_>, field: &str, default: bool) -> Result<bool, St
         return Ok(default);
     }
     require_bool(&val, field)
+}
+
+fn get_opt_repeat(obj: &Object<'_>, field: &str) -> Result<TweenRepeat, String> {
+    let val: Value<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(TweenRepeat::None);
+    }
+    let Some(s) = val.as_string() else {
+        return Err(format!(
+            "InvalidSpec: expected 'none' or 'loop' for '{field}', got {:?}",
+            val.type_of()
+        ));
+    };
+    let name = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+    match name.as_str() {
+        "none" => Ok(TweenRepeat::None),
+        "loop" => Ok(TweenRepeat::Loop),
+        other => Err(format!(
+            "InvalidSpec: unsupported tween repeat '{other}'; expected 'none' or 'loop'"
+        )),
+    }
+}
+
+struct TweenCommonStartOpts {
+    duration_opt: Option<f32>,
+    curve_opt: Option<TweenCurve>,
+    delay_secs: f32,
+    repeat: TweenRepeat,
+    reduced: bool,
+}
+
+fn parse_tween_common_start_opts(
+    opts: Option<&Object<'_>>,
+) -> Result<TweenCommonStartOpts, String> {
+    let Some(obj) = opts else {
+        return Ok(TweenCommonStartOpts {
+            duration_opt: None,
+            curve_opt: None,
+            delay_secs: 0.0,
+            repeat: TweenRepeat::None,
+            reduced: false,
+        });
+    };
+    let duration_opt = get_opt_non_neg_f32(obj, "durationSecs")?;
+    let curve_opt = get_opt_curve(obj, "curve")?;
+    let raw_delay = get_opt_non_neg_f32(obj, "delaySecs")?.unwrap_or(0.0);
+    let repeat = get_opt_repeat(obj, "repeat")?;
+    let reduced = get_opt_bool(obj, "reducedMotion", false)?;
+    Ok(TweenCommonStartOpts {
+        duration_opt,
+        curve_opt,
+        delay_secs: if raw_delay <= 0.0 { 0.0 } else { raw_delay },
+        repeat,
+        reduced,
+    })
 }
 
 /// Converts a [`SettledEvent`] into its JS object representation `{ controllerId, runId }`.
@@ -2339,6 +2463,8 @@ pub fn install<'js>(
                             curve,
                             duration_secs,
                             elapsed_secs: 0.0,
+                            delay_remaining_secs: 0.0,
+                            repeat: TweenRepeat::None,
                             run_id: 0,
                             active: false,
                         },
@@ -2401,6 +2527,8 @@ pub fn install<'js>(
                             curve,
                             duration_secs,
                             elapsed_secs: 0.0,
+                            delay_remaining_secs: 0.0,
+                            repeat: TweenRepeat::None,
                             run_id: 0,
                             active: false,
                         },
@@ -2474,6 +2602,8 @@ pub fn install<'js>(
                             curve,
                             duration_secs,
                             elapsed_secs: 0.0,
+                            delay_remaining_secs: 0.0,
+                            repeat: TweenRepeat::None,
                             run_id: 0,
                             active: false,
                         },
@@ -2501,30 +2631,18 @@ pub fn install<'js>(
                     let target = require_f32(&target_val, "target").map_err(|m| throw_js(&ctx, m))?;
                     let opts = opt_object(&opts_val.0, "startScalarTween opts")
                         .map_err(|m| throw_js(&ctx, m))?;
-                    let duration_opt = match opts {
-                        Some(obj) => get_opt_non_neg_f32(obj, "durationSecs")
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
-                    let curve_opt = match opts {
-                        Some(obj) => get_opt_curve(obj, "curve").map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
+                    let common =
+                        parse_tween_common_start_opts(opts).map_err(|m| throw_js(&ctx, m))?;
                     let from_opt = match opts {
                         Some(obj) => get_opt_f32_some(obj, "from").map_err(|m| throw_js(&ctx, m))?,
                         None => None,
-                    };
-                    let reduced = match opts {
-                        Some(obj) => get_opt_bool(obj, "reducedMotion", false)
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => false,
                     };
 
                     let (run_id, sync_target) = {
                         let mut guard = st
                             .try_borrow_mut()
                             .map_err(|_| throw_js(&ctx, "ReentrantBorrow: MotionAdapterStore"))?;
-                        match guard.tweens.get(&id) {
+                        let effective_duration = match guard.tweens.get(&id) {
                             None => {
                                 return Err(throw_js(
                                     &ctx,
@@ -2537,17 +2655,21 @@ pub fn install<'js>(
                                     format!("TypeMismatch: tween id {id} is not a scalar tween"),
                                 ));
                             }
-                            Some(_) => {}
+                            Some(t) => common.duration_opt.unwrap_or(t.duration_secs),
+                        };
+                        if common.repeat == TweenRepeat::Loop && effective_duration <= 0.0 {
+                            return Err(throw_js(
+                                &ctx,
+                                "InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'",
+                            ));
                         }
                         let run_id = guard.allocate_run_id().map_err(|m| throw_js(&ctx, m))?;
                         guard.clear_settled_for(id);
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
-                        if let Some(d) = duration_opt {
-                            tween.duration_secs = d;
-                        }
-                        if let Some(c) = curve_opt {
+                        tween.duration_secs = effective_duration;
+                        if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
                         tween.elapsed_secs = 0.0;
@@ -2566,19 +2688,23 @@ pub fn install<'js>(
                             ));
                         };
                         let start_val = from_opt.unwrap_or(*current);
-                        let sync_immediately = reduced
-                            || tween.duration_secs <= 0.0
+                        let sync_immediately = common.reduced
+                            || (tween.duration_secs <= 0.0 && common.delay_secs <= 0.0)
                             || scalar_close(start_val, target);
                         let sync_target = if sync_immediately {
                             *from = target;
                             *to = target;
                             *current = target;
+                            tween.delay_remaining_secs = 0.0;
+                            tween.repeat = TweenRepeat::None;
                             tween.active = false;
                             Some((*slot, target))
                         } else {
                             *from = start_val;
                             *to = target;
                             *current = start_val;
+                            tween.delay_remaining_secs = common.delay_secs;
+                            tween.repeat = common.repeat;
                             tween.active = true;
                             from_opt.map(|v| (*slot, v))
                         };
@@ -2614,30 +2740,18 @@ pub fn install<'js>(
                     let target = parse_vec4(&target_val, "target").map_err(|m| throw_js(&ctx, m))?;
                     let opts = opt_object(&opts_val.0, "startVec4Tween opts")
                         .map_err(|m| throw_js(&ctx, m))?;
-                    let duration_opt = match opts {
-                        Some(obj) => get_opt_non_neg_f32(obj, "durationSecs")
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
-                    let curve_opt = match opts {
-                        Some(obj) => get_opt_curve(obj, "curve").map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
+                    let common =
+                        parse_tween_common_start_opts(opts).map_err(|m| throw_js(&ctx, m))?;
                     let from_opt = match opts {
                         Some(obj) => get_opt_vec4(obj, "from").map_err(|m| throw_js(&ctx, m))?,
                         None => None,
-                    };
-                    let reduced = match opts {
-                        Some(obj) => get_opt_bool(obj, "reducedMotion", false)
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => false,
                     };
 
                     let (run_id, sync_target) = {
                         let mut guard = st
                             .try_borrow_mut()
                             .map_err(|_| throw_js(&ctx, "ReentrantBorrow: MotionAdapterStore"))?;
-                        match guard.tweens.get(&id) {
+                        let effective_duration = match guard.tweens.get(&id) {
                             None => {
                                 return Err(throw_js(
                                     &ctx,
@@ -2650,17 +2764,21 @@ pub fn install<'js>(
                                     format!("TypeMismatch: tween id {id} is not a vec4 tween"),
                                 ));
                             }
-                            Some(_) => {}
+                            Some(t) => common.duration_opt.unwrap_or(t.duration_secs),
+                        };
+                        if common.repeat == TweenRepeat::Loop && effective_duration <= 0.0 {
+                            return Err(throw_js(
+                                &ctx,
+                                "InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'",
+                            ));
                         }
                         let run_id = guard.allocate_run_id().map_err(|m| throw_js(&ctx, m))?;
                         guard.clear_settled_for(id);
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
-                        if let Some(d) = duration_opt {
-                            tween.duration_secs = d;
-                        }
-                        if let Some(c) = curve_opt {
+                        tween.duration_secs = effective_duration;
+                        if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
                         tween.elapsed_secs = 0.0;
@@ -2679,19 +2797,23 @@ pub fn install<'js>(
                             ));
                         };
                         let start_val = from_opt.unwrap_or(*current);
-                        let sync_immediately = reduced
-                            || tween.duration_secs <= 0.0
+                        let sync_immediately = common.reduced
+                            || (tween.duration_secs <= 0.0 && common.delay_secs <= 0.0)
                             || vec4_close(start_val, target);
                         let sync_target = if sync_immediately {
                             *from = target;
                             *to = target;
                             *current = target;
+                            tween.delay_remaining_secs = 0.0;
+                            tween.repeat = TweenRepeat::None;
                             tween.active = false;
                             Some((*slot, target))
                         } else {
                             *from = start_val;
                             *to = target;
                             *current = start_val;
+                            tween.delay_remaining_secs = common.delay_secs;
+                            tween.repeat = common.repeat;
                             tween.active = true;
                             from_opt.map(|v| (*slot, v))
                         };
@@ -2727,15 +2849,8 @@ pub fn install<'js>(
                     let target = parse_vec4(&target_val, "target").map_err(|m| throw_js(&ctx, m))?;
                     let opts = opt_object(&opts_val.0, "startMatrixTween opts")
                         .map_err(|m| throw_js(&ctx, m))?;
-                    let duration_opt = match opts {
-                        Some(obj) => get_opt_non_neg_f32(obj, "durationSecs")
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
-                    let curve_opt = match opts {
-                        Some(obj) => get_opt_curve(obj, "curve").map_err(|m| throw_js(&ctx, m))?,
-                        None => None,
-                    };
+                    let common =
+                        parse_tween_common_start_opts(opts).map_err(|m| throw_js(&ctx, m))?;
                     let pivot_opt = match opts {
                         Some(obj) => get_opt_vec2(obj, "pivot").map_err(|m| throw_js(&ctx, m))?,
                         None => None,
@@ -2744,17 +2859,12 @@ pub fn install<'js>(
                         Some(obj) => get_opt_vec4(obj, "from").map_err(|m| throw_js(&ctx, m))?,
                         None => None,
                     };
-                    let reduced = match opts {
-                        Some(obj) => get_opt_bool(obj, "reducedMotion", false)
-                            .map_err(|m| throw_js(&ctx, m))?,
-                        None => false,
-                    };
 
                     let (run_id, sync_target) = {
                         let mut guard = st
                             .try_borrow_mut()
                             .map_err(|_| throw_js(&ctx, "ReentrantBorrow: MotionAdapterStore"))?;
-                        match guard.tweens.get(&id) {
+                        let effective_duration = match guard.tweens.get(&id) {
                             None => {
                                 return Err(throw_js(
                                     &ctx,
@@ -2767,17 +2877,21 @@ pub fn install<'js>(
                                     format!("TypeMismatch: tween id {id} is not a matrix tween"),
                                 ));
                             }
-                            Some(_) => {}
+                            Some(t) => common.duration_opt.unwrap_or(t.duration_secs),
+                        };
+                        if common.repeat == TweenRepeat::Loop && effective_duration <= 0.0 {
+                            return Err(throw_js(
+                                &ctx,
+                                "InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'",
+                            ));
                         }
                         let run_id = guard.allocate_run_id().map_err(|m| throw_js(&ctx, m))?;
                         guard.clear_settled_for(id);
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
-                        if let Some(d) = duration_opt {
-                            tween.duration_secs = d;
-                        }
-                        if let Some(c) = curve_opt {
+                        tween.duration_secs = effective_duration;
+                        if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
                         tween.elapsed_secs = 0.0;
@@ -2800,19 +2914,23 @@ pub fn install<'js>(
                             *pivot = p;
                         }
                         let start_val = from_opt.unwrap_or(*current);
-                        let sync_immediately = reduced
-                            || tween.duration_secs <= 0.0
+                        let sync_immediately = common.reduced
+                            || (tween.duration_secs <= 0.0 && common.delay_secs <= 0.0)
                             || vec4_close(start_val, target);
                         let sync_target = if sync_immediately {
                             *from = target;
                             *to = target;
                             *current = target;
+                            tween.delay_remaining_secs = 0.0;
+                            tween.repeat = TweenRepeat::None;
                             tween.active = false;
                             Some((*slot, compose_pivot_matrix(*pivot, target)))
                         } else {
                             *from = start_val;
                             *to = target;
                             *current = start_val;
+                            tween.delay_remaining_secs = common.delay_secs;
+                            tween.repeat = common.repeat;
                             tween.active = true;
                             if from_opt.is_some() || pivot_opt.is_some() {
                                 Some((*slot, compose_pivot_matrix(*pivot, start_val)))
@@ -2874,6 +2992,8 @@ pub fn install<'js>(
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
                         tween.elapsed_secs = 0.0;
+                        tween.delay_remaining_secs = 0.0;
+                        tween.repeat = TweenRepeat::None;
                         tween.run_id = run_id;
                         tween.active = false;
                         let TweenPayload::Scalar {
@@ -2938,6 +3058,8 @@ pub fn install<'js>(
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
                         tween.elapsed_secs = 0.0;
+                        tween.delay_remaining_secs = 0.0;
+                        tween.repeat = TweenRepeat::None;
                         tween.run_id = run_id;
                         tween.active = false;
                         let TweenPayload::Vec4 {
@@ -3008,6 +3130,8 @@ pub fn install<'js>(
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
                         tween.elapsed_secs = 0.0;
+                        tween.delay_remaining_secs = 0.0;
+                        tween.repeat = TweenRepeat::None;
                         tween.run_id = run_id;
                         tween.active = false;
                         let TweenPayload::Matrix {
@@ -3109,6 +3233,8 @@ pub fn install<'js>(
                     if let Some(tween) = guard.tweens.get_mut(&id) {
                         tween.active = false;
                         tween.elapsed_secs = 0.0;
+                        tween.delay_remaining_secs = 0.0;
+                        tween.repeat = TweenRepeat::None;
                         tween.run_id = run_id;
                         tween.freeze_at_current();
                     }
@@ -3823,6 +3949,239 @@ mod tests {
         .expect("resume and destroy clock");
         assert!(!store.borrow().has_active_clocks());
         assert!(!store.borrow().wants_next_frame());
+        assert_eq!(store.borrow().total_controllers(), 0);
+    }
+
+    #[test]
+    fn tween_delay_repeat_loop_and_reduced_motion_semantics() {
+        let (engine, rt, store) = setup();
+
+        let ids: Vec<u32> = rt
+            .eval(
+                r#"
+                const e = __lim_core.engine;
+                const m = __lim_motion;
+
+                const sSlot = e.createSlot('scalar', 5);
+                const vSlot = e.createSlot('vec4', [0, 0, 0, 0]);
+                const mSlot = e.createSlot('matrix', __lim_core.skia.Matrix.identity());
+                globalThis.__delayLoopSlots = { sSlot, vSlot, mSlot };
+
+                const sId = m.createScalarTween(sSlot, { initial: 5, curve: 'linear', durationSecs: 0.5 });
+                const vId = m.createVec4Tween(vSlot, { initial: [0, 0, 0, 0], curve: 'linear', durationSecs: 0.5 });
+                const mId = m.createMatrixTween(mSlot, { initial: [1, 1, 0, 0], curve: 'linear', durationSecs: 0.5 });
+
+                // Validation: negative/non-finite delaySecs, unknown repeat, and loop with durationSecs <= 0 throw InvalidSpec.
+                const expectInvalid = (fn, label) => {
+                    let caught = false;
+                    try {
+                        fn();
+                    } catch (err) {
+                        caught = String(err.message).includes('InvalidSpec');
+                    }
+                    if (!caught) throw new Error(`expected InvalidSpec for ${label}`);
+                };
+                expectInvalid(() => m.startScalarTween(sId, 100, { delaySecs: -0.1 }), 'negative delaySecs');
+                expectInvalid(() => m.startScalarTween(sId, 100, { delaySecs: Number.NaN }), 'NaN delaySecs');
+                expectInvalid(() => m.startScalarTween(sId, 100, { delaySecs: Number.POSITIVE_INFINITY }), 'Inf delaySecs');
+                expectInvalid(() => m.startScalarTween(sId, 100, { repeat: 'pingpong' }), 'invalid repeat string');
+                expectInvalid(() => m.startScalarTween(sId, 100, { repeat: 42 }), 'non-string repeat');
+                expectInvalid(() => m.startScalarTween(sId, 100, { durationSecs: 0, repeat: 'loop' }), 'loop with zero duration');
+
+                [sId, vId, mId];
+                "#,
+            )
+            .expect("setup delay/loop validation");
+
+        let (s_id, v_id, m_id) = (ids[0], ids[1], ids[2]);
+
+        // 1. delaySecs holds `from` during delay, carries excess dt smoothly across boundary, then settles.
+        let run_delay = rt
+            .eval::<f64>(&format!(
+                "__lim_motion.startScalarTween({s_id}, 100, {{ from: 20, delaySecs: 0.25, durationSecs: 0.5, curve: 'linear' }});"
+            ))
+            .expect("start delayed scalar") as u64;
+
+        let init_slot: f64 = rt
+            .eval("__lim_core.engine.getSlot(globalThis.__delayLoopSlots.sSlot)")
+            .expect("slot after start");
+        assert!((init_slot - 20.0).abs() < 1e-5);
+        assert!(store.borrow().has_active_animations());
+        assert!(!store.borrow().has_active_clocks());
+
+        // Step inside delay: elapsed stays 0, slot stays at `from` (20), animations_active = true, no settled.
+        let r_wait = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.125).expect("step")))
+            .expect("step inside delay");
+        assert!(r_wait.animations_active);
+        assert!(!r_wait.clocks_active);
+        assert!(!r_wait.has_settled_events);
+        assert!(store.borrow().tween(s_id).unwrap().elapsed_secs().abs() < 1e-6);
+        assert!((store.borrow().tween(s_id).unwrap().delay_remaining_secs() - 0.125).abs() < 1e-6);
+        let during_delay_slot: f64 = rt
+            .eval("__lim_core.engine.getSlot(globalThis.__delayLoopSlots.sSlot)")
+            .expect("slot during delay");
+        assert!((during_delay_slot - 20.0).abs() < 1e-5);
+
+        // Single dt=0.25 crosses remaining delay (0.125) and immediately applies 0.125 to elapsed (t=0.25 -> 40).
+        let r_cross = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.25).expect("step")))
+            .expect("step crossing delay");
+        assert!(r_cross.animations_active);
+        assert!(!r_cross.clocks_active);
+        assert!(r_cross.changed);
+        assert!(!r_cross.has_settled_events);
+        assert!(
+            store
+                .borrow()
+                .tween(s_id)
+                .unwrap()
+                .delay_remaining_secs()
+                .abs()
+                < 1e-6
+        );
+        assert!((store.borrow().tween(s_id).unwrap().elapsed_secs() - 0.125).abs() < 1e-6);
+        let after_cross: f64 = rt
+            .eval(&format!("__lim_motion.getScalarTween({s_id})"))
+            .expect("after cross");
+        assert!((after_cross - 40.0).abs() < 1e-4, "got {after_cross}");
+
+        // Finish remaining 0.375s -> settles to 100 and emits SettledEvent.
+        let r_done = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.375).expect("step")))
+            .expect("step finish");
+        assert!(!r_done.animations_active);
+        assert!(!r_done.clocks_active);
+        assert!(r_done.has_settled_events);
+        assert_eq!(
+            store.borrow_mut().drain_settled(),
+            vec![SettledEvent {
+                controller_id: s_id,
+                run_id: run_delay,
+            }]
+        );
+
+        // 2. Cancel during delay stops immediately without emitting SettledEvent.
+        rt.eval::<()>(&format!(
+            "__lim_motion.startScalarTween({s_id}, 0, {{ from: 80, delaySecs: 0.25, durationSecs: 0.5, curve: 'linear' }});"
+        ))
+        .expect("start delayed for cancel");
+        let _ = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.125).expect("step")))
+            .expect("step partial delay");
+        rt.eval::<()>(&format!("__lim_motion.cancelTween({s_id});"))
+            .expect("cancel during delay");
+        assert!(!store.borrow().is_controller_active(s_id));
+        assert!(!store.borrow().has_active_animations());
+        assert!(!store.borrow().has_pending_settled());
+        let r_after_cancel = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.5).expect("step")))
+            .expect("step after cancel");
+        assert!(!r_after_cancel.animations_active);
+        assert!(!r_after_cancel.clocks_active);
+        assert!(!r_after_cancel.has_settled_events);
+        let frozen_val: f64 = rt
+            .eval(&format!("__lim_motion.getScalarTween({s_id})"))
+            .expect("frozen val");
+        assert!((frozen_val - 80.0).abs() < 1e-5);
+
+        // 3. repeat: 'loop' cycles modulo duration_secs, classifies as clocks_active (never animations_active
+        //    after delay), emits zero SettledEvents, and drops cleanly to idle on cancel/destroy.
+        rt.eval::<()>(&format!(
+            r#"
+            __lim_motion.startScalarTween({s_id}, 100, {{ from: 0, delaySecs: 0.125, durationSecs: 0.5, curve: 'linear', repeat: 'loop' }});
+            __lim_motion.startVec4Tween({v_id}, [100, 0, 0, 0], {{ from: [0, 0, 0, 0], durationSecs: 0.5, curve: 'linear', repeat: 'loop' }});
+            "#
+        ))
+        .expect("start looping tweens");
+        assert!(store.borrow().has_active_animations());
+        assert!(store.borrow().has_active_clocks());
+
+        // Advance 0.25s: s_id crosses 0.125s delay -> elapsed=0.125 (val=25) and enters loop clock;
+        // v_id advances to elapsed=0.25 (val[0]=50). Neither should count as animations_active.
+        let r_loop1 = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.25).expect("step")))
+            .expect("step loop 1");
+        assert!(!r_loop1.animations_active);
+        assert!(r_loop1.clocks_active);
+        assert!(r_loop1.changed);
+        assert!(!r_loop1.has_settled_events);
+        assert!(!store.borrow().has_active_animations());
+        assert!(store.borrow().has_active_clocks());
+        assert_eq!(
+            store.borrow().tween(s_id).unwrap().repeat(),
+            TweenRepeat::Loop
+        );
+        let s_v1: f64 = rt
+            .eval(&format!("__lim_motion.getScalarTween({s_id})"))
+            .expect("s_v1");
+        assert!((s_v1 - 25.0).abs() < 1e-4, "got {s_v1}");
+
+        // Advance 0.5s + 0.125s (wraps past duration=0.5): s_id elapsed=(0.125+0.625)%0.5=0.25 -> 50.
+        let r_loop2 = engine
+            .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.625).expect("step")))
+            .expect("step loop 2");
+        assert!(!r_loop2.animations_active);
+        assert!(r_loop2.clocks_active);
+        assert!(!r_loop2.has_settled_events);
+        let s_v2: f64 = rt
+            .eval(&format!("__lim_motion.getScalarTween({s_id})"))
+            .expect("s_v2");
+        assert!((s_v2 - 50.0).abs() < 1e-4, "got {s_v2}");
+        assert!(store.borrow_mut().drain_settled().is_empty());
+
+        // Cancel scalar loop and destroy vec4 loop -> immediately idle!
+        rt.eval::<()>(&format!(
+            r#"
+            __lim_motion.cancelTween({s_id});
+            __lim_motion.destroyTween({v_id});
+            "#
+        ))
+        .expect("stop looping tweens");
+        assert!(!store.borrow().has_active_clocks());
+        assert!(!store.borrow().has_active_animations());
+        assert!(!store.borrow().wants_next_frame());
+
+        // 4. reducedMotion: true skips both delaySecs and repeat: 'loop', snapping directly to target.
+        let reduced_ok: bool = rt
+            .eval(&format!(
+                r#"
+                __lim_motion.startScalarTween({s_id}, 42, {{
+                    from: 0,
+                    delaySecs: 0.5,
+                    durationSecs: 0.5,
+                    repeat: 'loop',
+                    reducedMotion: true,
+                }});
+                __lim_motion.startMatrixTween({m_id}, [1, 1, 24, 12], {{
+                    from: [1, 1, 0, 0],
+                    delaySecs: 0.5,
+                    durationSecs: 0.5,
+                    repeat: 'loop',
+                    reducedMotion: true,
+                }});
+                const sVal = __lim_motion.getScalarTween({s_id});
+                const mVal = __lim_motion.getMatrixTween({m_id});
+                !__lim_motion.isActive({s_id})
+                    && !__lim_motion.isActive({m_id})
+                    && !__lim_motion.hasActiveAnimations()
+                    && !__lim_motion.hasActiveClocks()
+                    && !__lim_motion.hasPendingSettled()
+                    && Math.abs(sVal - 42) < 1e-4
+                    && Math.abs(mVal[2] - 24) < 1e-4
+                    && Math.abs(mVal[3] - 12) < 1e-4;
+                "#
+            ))
+            .expect("reducedMotion skip delay and loop");
+        assert!(reduced_ok);
+
+        rt.eval::<()>(&format!(
+            r#"
+            __lim_motion.destroyTween({s_id});
+            __lim_motion.destroyTween({m_id});
+            "#
+        ))
+        .expect("cleanup delay/loop tweens");
         assert_eq!(store.borrow().total_controllers(), 0);
     }
 }

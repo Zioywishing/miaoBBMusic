@@ -23,11 +23,10 @@ import type {
   FeedCardProjection,
   FeedTabProjection,
   HomeProjection,
-  M3LoadIssue,
-  M3PageFrame,
   RankingProjection,
   WeeklyIssueOption,
-} from '../../contracts/m3';
+} from '../../contracts/feed';
+import type { LoadIssue, PageFrame } from '../../contracts/page';
 import {
   emitUiIntent,
   type AnchorBoxTuple,
@@ -54,8 +53,8 @@ export type {
   HomeProjection,
   LoadFailure,
   LoadFailurePhase,
-  M3LoadIssue,
-  M3PageFrame,
+  LoadIssue,
+  PageFrame,
   RankingProjection,
   WeeklyIssueOption,
 };
@@ -115,7 +114,7 @@ export const DEFAULT_RANKING_BOARDS: readonly (readonly [string, string])[] = Ob
 
 const EMPTY_TABS: readonly FeedTabProjection[] = Object.freeze([]);
 const EMPTY_CARDS: readonly FeedCardProjection[] = Object.freeze([]);
-const EMPTY_ISSUES: readonly M3LoadIssue[] = Object.freeze([]);
+const EMPTY_ISSUES: readonly LoadIssue[] = Object.freeze([]);
 const EMPTY_WEEKLY_ISSUES: readonly WeeklyIssueOption[] = Object.freeze([]);
 const DEFAULT_MENU_ANCHOR: AnchorBoxTuple = Object.freeze([0, 0, 0, 0]);
 
@@ -637,7 +636,7 @@ function sameTab(a: FeedTabProjection, b: FeedTabProjection): boolean {
   return a.id === b.id && a.label === b.label && a.active === b.active;
 }
 
-function sameIssue(a: M3LoadIssue, b: M3LoadIssue): boolean {
+function sameIssue(a: LoadIssue, b: LoadIssue): boolean {
   return a.label === b.label && a.detail === b.detail;
 }
 
@@ -695,7 +694,7 @@ export interface BaseFeedStore {
   readonly empty: Accessor<boolean>;
   readonly hasMore: Accessor<boolean>;
   readonly emptyMessage: Accessor<string>;
-  readonly issues: Accessor<readonly M3LoadIssue[]>;
+  readonly issues: Accessor<readonly LoadIssue[]>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly coarse: Accessor<boolean>;
   readonly initialScrollY: Accessor<number>;
@@ -804,7 +803,7 @@ export function createHomeStore(
   const emptySig = signal(false);
   const hasMoreSig = signal(false);
   const emptyMessageSig = signal(HOME_DEFAULT_EMPTY_MESSAGE);
-  const issuesSig = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const issuesSig = signal<readonly LoadIssue[]>(EMPTY_ISSUES);
   const loadFailureSig = signal<LoadFailure | null>(null);
   const coarseSig = signal(false);
   const initialScrollYSig = signal(0);
@@ -819,7 +818,7 @@ export function createHomeStore(
   const empty: Accessor<boolean> = () => emptySig();
   const hasMore: Accessor<boolean> = () => hasMoreSig();
   const emptyMessage: Accessor<string> = () => emptyMessageSig();
-  const issues: Accessor<readonly M3LoadIssue[]> = () => issuesSig();
+  const issues: Accessor<readonly LoadIssue[]> = () => issuesSig();
   const loadFailure: Accessor<LoadFailure | null> = () => loadFailureSig();
   const coarse: Accessor<boolean> = () => coarseSig();
   const initialScrollY: Accessor<number> = () => initialScrollYSig();
@@ -1066,7 +1065,7 @@ export function createRankingStore(
   const emptySig = signal(false);
   const hasMoreSig = signal(false);
   const emptyMessageSig = signal(RANKING_DEFAULT_EMPTY_MESSAGE);
-  const issuesSig = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const issuesSig = signal<readonly LoadIssue[]>(EMPTY_ISSUES);
   const loadFailureSig = signal<LoadFailure | null>(null);
   const coarseSig = signal(false);
   const initialScrollYSig = signal(0);
@@ -1084,7 +1083,7 @@ export function createRankingStore(
   const empty: Accessor<boolean> = () => emptySig();
   const hasMore: Accessor<boolean> = () => hasMoreSig();
   const emptyMessage: Accessor<string> = () => emptyMessageSig();
-  const issues: Accessor<readonly M3LoadIssue[]> = () => issuesSig();
+  const issues: Accessor<readonly LoadIssue[]> = () => issuesSig();
   const loadFailure: Accessor<LoadFailure | null> = () => loadFailureSig();
   const coarse: Accessor<boolean> = () => coarseSig();
   const initialScrollY: Accessor<number> = () => initialScrollYSig();

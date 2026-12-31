@@ -24,11 +24,9 @@ import {
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { computeVirtualSyncThreshold, type VirtualListController } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type {
-  LibraryVideoItemProjection,
-  M4PageFrame,
-  WatchLaterProjection,
-} from '../../contracts/m4';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
+import type { PageFrame } from '../../contracts/page';
+import type { WatchLaterProjection } from '../../contracts/watchLater';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
@@ -46,7 +44,6 @@ import {
   computeWatchLaterColumns,
   createWatchLaterStore,
   formatWatchLaterVideoItem,
-  isWatchLaterItemWatched,
 } from '../../stores/watchLater';
 import { createTsOverlayStore } from '../../stores/overlay';
 import {
@@ -96,7 +93,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number, maxContent?: number): M4PageFrame {
+function makeFrame(width: number, height: number, maxContent?: number): PageFrame {
   const edge = edgeMargin(width);
   const available = Math.max(1, width - edge * 2);
   const limit = maxContent ?? WATCH_LATER_MAX_WIDTH;
@@ -118,6 +115,8 @@ function makeVideoItem(
   overrides: Partial<LibraryVideoItemProjection> = {},
 ): LibraryVideoItemProjection {
   const index = overrides.index ?? 0;
+  const unavailable = overrides.unavailable ?? false;
+  const canOpen = overrides.canOpen ?? true;
   return {
     index,
     id: `BV1TEST${String(index).padStart(4, '0')}`,
@@ -136,9 +135,11 @@ function makeVideoItem(
     badge: '',
     showTitle: '',
     watched: false,
-    unavailable: false,
+    unavailable,
     liveOnline: false,
-    canOpen: true,
+    canOpen,
+    canPlay: !unavailable && canOpen,
+    canOrganize: false,
     hasMenu: true,
     canRemove: true,
     ...overrides,
@@ -173,15 +174,12 @@ function makeUnavailableItem(
 function makeProjection(overrides: Partial<WatchLaterProjection> = {}): WatchLaterProjection {
   const items = overrides.items ?? [];
   const totalCount = overrides.totalCount ?? items.length;
-  const watchedCount =
-    overrides.watchedCount ?? items.filter((item) => isWatchLaterItemWatched(item)).length;
   return {
     authRequired: false,
     loading: false,
     pending: false,
     filterPending: false,
     totalCount,
-    watchedCount,
     items,
     coarse: false,
     initialScrollY: 0,
@@ -628,7 +626,6 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
           }),
         ],
         totalCount: 3,
-        watchedCount: 0,
       }),
     );
 
@@ -654,7 +651,6 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     store.enqueueAll();
     store.openItem('BV1OPEN0000');
     store.openAuthor('10000');
-    store.openItemMenu('BV1OPEN0000', [100, 200, 36, 36]);
     store.removeItem('BV1DEAD0001');
     store.goLogin();
 
@@ -665,14 +661,46 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
       { kind: 'watchLaterAction', op: 'enqueueAll' },
       { kind: 'watchLaterAction', op: 'openItem', id: 'BV1OPEN0000' },
       { kind: 'watchLaterAction', op: 'openAuthor', mid: '10000' },
-      {
-        kind: 'watchLaterAction',
-        op: 'openItemMenu',
-        id: 'BV1OPEN0000',
-        anchor: [100, 200, 36, 36],
-      },
       { kind: 'watchLaterAction', op: 'removeItem', id: 'BV1DEAD0001' },
       { kind: 'watchLaterAction', op: 'goLogin' },
+    ]);
+
+    // Pure-TS card menu via TsOverlayStore (WatchLater omits 加入稍后再看; remove is direct; block requires confirm)
+    intents.length = 0;
+    store.openItemMenu('BV1OPEN0000', [100, 200, 36, 36]);
+    const cardMenu = overlay.active();
+    expect(cardMenu?.kind).toBe('menu');
+    if (cardMenu?.kind === 'menu') {
+      expect(cardMenu.anchor).toEqual({ x: 100, y: 200, width: 36, height: 36 });
+      expect(cardMenu.items.map((it) => it.label)).toEqual([
+        '下一个播放',
+        '加入播放队列',
+        '前往 UP 主空间',
+        '屏蔽此 UP 主',
+        '移出稍后再看',
+      ]);
+    }
+    expect(intents.filter((i) => i.kind === 'watchLaterAction')).toEqual([]);
+    expect(overlay.selectMenu(0)).toBeTrue();
+    store.openItemMenu('BV1OPEN0000');
+    expect(overlay.selectMenu(1)).toBeTrue();
+    store.openItemMenu('BV1OPEN0000');
+    expect(overlay.selectMenu(3)).toBeTrue();
+    const blockConfirm = overlay.active();
+    expect(blockConfirm?.kind).toBe('confirm');
+    if (blockConfirm?.kind === 'confirm') {
+      expect(blockConfirm.message).toBe('屏蔽「UP主0」？');
+      expect(blockConfirm.danger).toBeTrue();
+    }
+    expect(overlay.confirmActive()).toBeTrue();
+    store.openItemMenu('BV1OPEN0000');
+    expect(overlay.selectMenu(4)).toBeTrue();
+    expect(overlay.activeKind()).toBeNull();
+    expect(intents.filter((i) => i.kind === 'watchLaterAction')).toEqual([
+      { kind: 'watchLaterAction', op: 'queueNext', id: 'BV1OPEN0000' },
+      { kind: 'watchLaterAction', op: 'enqueue', id: 'BV1OPEN0000' },
+      { kind: 'watchLaterAction', op: 'blockAuthor', id: 'BV1OPEN0000' },
+      { kind: 'watchLaterAction', op: 'removeItem', id: 'BV1OPEN0000' },
     ]);
 
     // Clean menu opens via TsOverlayStore -> confirm -> clearViewed / clearAll
@@ -699,19 +727,22 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     expect(overlay.confirmActive()).toBeTrue();
     expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'clearAll' }]);
 
-    // filterPending filters watched items cleanly in TS
+    // filterPending filters watched items cleanly in TS and preserves full-list watchedCount & positionMs
     store.sync(
       makeProjection({
         items: [
-          makeVideoItem({ index: 0, id: 'BV1KEEP', durationMs: 100_000, positionMs: 20_000 }),
+          makeVideoItem({ index: 0, id: 'BV1KEEP', durationMs: 300_000, positionMs: 90_000 }),
           makeVideoItem({ index: 1, id: 'BV1DONE', durationMs: 100_000, positionMs: 95_000 }),
         ],
         totalCount: 2,
-        watchedCount: 1,
         filterPending: true,
       }),
     );
+    expect(store.watchedCount()).toBe(1);
+    expect(store.unfinishedCount()).toBe(1);
     expect(store.items().map((it) => it.id)).toEqual(['BV1KEEP']);
+    expect(store.items()[0]?.statusText).toBe('看到 01:30');
+    expect(store.items()[0]?.progress).toBeCloseTo(0.3, 4);
 
     // Blocked intents: unavailable openItem/openItemMenu, empty id, blank author
     intents.length = 0;
@@ -726,7 +757,6 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
       makeProjection({
         items: [makeUnavailableItem({ index: 0, id: 'BV1DEAD0000' })],
         totalCount: 1,
-        watchedCount: 0,
       }),
     );
     expect(store.playableCount()).toBe(0);
@@ -896,7 +926,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       makeProjection({
         items,
         totalCount: 3,
-        watchedCount: 1,
         filterPending: false,
       }),
     );
@@ -939,9 +968,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     harness.elasticEvents.length = 0;
     store.sync(
       makeProjection({
-        items: [items[0]!, items[2]!],
+        items,
         totalCount: 3,
-        watchedCount: 1,
         filterPending: true,
       }),
     );
@@ -961,7 +989,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       makeProjection({
         items,
         totalCount: 3,
-        watchedCount: 1,
         filterPending: false,
       }),
     );
@@ -1037,7 +1064,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         loading: false,
         items: [makeVideoItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
         totalCount: 2,
-        watchedCount: 0,
       }),
     );
     flushAll();
@@ -1082,7 +1108,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         loading: false,
         items: [makeUnavailableItem({ index: 0 }), makeUnavailableItem({ index: 1 })],
         totalCount: 2,
-        watchedCount: 0,
       }),
     );
     flushAll();
@@ -1102,7 +1127,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
         loading: false,
         items: [makeVideoItem({ index: 0 })],
         totalCount: 1,
-        watchedCount: 0,
       }),
     );
     flushAll();
@@ -1158,12 +1182,13 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       title: '已下架的原视频',
     });
 
+    const emit = (intent: UiIntent) => intents.push(intent);
+    const overlay = createTsOverlayStore(emit);
     const store = createWatchLaterStore(
-      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
+      { emitIntent: emit, queueVisible: () => true, overlay },
       makeProjection({
         items: [normalItem, unavailableItem],
         totalCount: 2,
-        watchedCount: 0,
       }),
     );
 
@@ -1191,7 +1216,7 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(bindings[0]!.opts?.mediaKey).toBe('BV1GOOD0001');
     expect(bindings[0]!.opts?.mediaTitle).toBe('高清 4K 风景纪录片');
 
-    // 2. Normal item interactions: openItem, openAuthor, openItemMenu (button + right-click + long-press)
+    // 2. Normal item interactions: openItem, openAuthor, pure-TS openItemMenu (button + right-click + long-press)
     const normalCardNode = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '高清 4K 风景纪录片',
     )[0]!;
@@ -1209,29 +1234,23 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       (s) => s.role === A11yRole.Button && s.label === '更多操作 高清 4K 风景纪录片',
     )[0]!;
     expect(harness.interactions.dispatchClick(moreMenuBtn)).toBeTrue();
-    expect(intents[2]).toMatchObject({
-      kind: 'watchLaterAction',
-      op: 'openItemMenu',
-      id: 'BV1GOOD0001',
-    });
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
 
-    // Secondary click (right-click) opens item menu with resolved anchor box
+    // Secondary click (right-click) opens pure-TS item menu with resolved anchor box
     intents.length = 0;
     expect(
       harness.interactions.dispatchClick(normalCardNode, makeSecondaryPointer(320, 260)),
     ).toBeTrue();
-    expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({
-      kind: 'watchLaterAction',
-      op: 'openItemMenu',
-      id: 'BV1GOOD0001',
-    });
-    if (intents[0]?.kind === 'watchLaterAction' && intents[0].op === 'openItemMenu') {
-      expect(intents[0].anchor).toHaveLength(4);
-      expect(intents[0].anchor![2]).toBeGreaterThan(0);
+    const rightClickMenu = overlay.active();
+    expect(rightClickMenu?.kind).toBe('menu');
+    if (rightClickMenu?.kind === 'menu') {
+      expect(rightClickMenu.anchor.width).toBeGreaterThan(0);
     }
+    expect(intents.filter((i) => i.kind === 'watchLaterAction')).toEqual([]);
+    overlay.dismiss(true);
 
-    // Long-press opens item menu; scroll-cancelled press suppresses long-press
+    // Long-press opens pure-TS item menu; scroll-cancelled press suppresses long-press
     intents.length = 0;
     const touchPointer = makeSecondaryPointer(320, 260);
     harness.interactions.dispatchPress(normalCardNode, true, 1, {
@@ -1241,12 +1260,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       target: normalCardNode,
     });
     expect(harness.interactions.dispatchLongPress(normalCardNode, touchPointer)).toBeTrue();
-    expect(intents).toHaveLength(1);
-    expect(intents[0]).toMatchObject({
-      kind: 'watchLaterAction',
-      op: 'openItemMenu',
-      id: 'BV1GOOD0001',
-    });
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
 
     intents.length = 0;
     harness.interactions.dispatchPress(normalCardNode, false, 1, {
@@ -1256,7 +1271,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       target: normalCardNode,
     });
     harness.interactions.dispatchLongPress(normalCardNode, touchPointer);
-    expect(intents).toEqual([]);
+    expect(overlay.activeKind()).toBeNull();
+    expect(intents.filter((i) => i.kind === 'watchLaterAction')).toEqual([]);
 
     // Duration & watch status texts rendered
     expect(harness.findA11yNodes((s) => s.label === '18:45')).toHaveLength(1);
@@ -1441,9 +1457,8 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     const store = createWatchLaterStore(
       { emitIntent: (intent) => intents.push(intent), queueVisible: () => true },
       makeProjection({
-        items: [],
+        items: Array.from({ length: 4 }, (_, i) => makeVideoItem({ index: i, watched: true })),
         totalCount: 4,
-        watchedCount: 4,
         filterPending: true,
       }),
     );
@@ -1485,7 +1500,6 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       makeProjection({
         items: [],
         totalCount: 0,
-        watchedCount: 0,
         filterPending: false,
       }),
     );

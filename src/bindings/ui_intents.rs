@@ -140,8 +140,8 @@ pub(crate) enum ExtensionActionOp {
     PanelHit {
         id: String,
         hit_index: usize,
-        mount: Option<String>,
-        revision: Option<u64>,
+        mount: String,
+        revision: u64,
     },
     PanelSlider {
         id: String,
@@ -169,7 +169,7 @@ pub(crate) enum FeedActionOp {
 pub(crate) enum SearchActionOp {
     Cancel,
     SyncQueryForSuggest { query: String },
-    Submit { query: String },
+    Submit { query: String, accept_suggestion: bool },
     SelectTab { tab: &'static str },
     ApplyFilter { key: &'static str, value: JsonValue },
     ResetFilters,
@@ -256,9 +256,21 @@ pub(crate) enum FavoritesActionOp {
     OpenVideoAuthor {
         mid: String,
     },
-    OpenVideoMenu {
+    QueueNext {
         id: String,
-        anchor: Option<[f32; 4]>,
+    },
+    Enqueue {
+        id: String,
+    },
+    AddWatchLater {
+        id: String,
+    },
+    BlockAuthor {
+        id: String,
+    },
+    OrganizeVideo {
+        id: String,
+        mode: &'static str,
     },
     PickerToggle {
         id: String,
@@ -307,7 +319,10 @@ pub(crate) enum HistoryActionOp {
     OpenItem { id: String },
     OpenAuthor { mid: String },
     RemoveItem { id: String },
-    OpenItemMenu { id: String, anchor: Option<[f32; 4]> },
+    QueueNext { id: String },
+    Enqueue { id: String },
+    AddWatchLater { id: String },
+    BlockAuthor { id: String },
     LoadMore,
     GoLogin,
 }
@@ -323,7 +338,9 @@ pub(crate) enum WatchLaterActionOp {
     OpenItem { id: String },
     OpenAuthor { mid: String },
     RemoveItem { id: String },
-    OpenItemMenu { id: String, anchor: Option<[f32; 4]> },
+    QueueNext { id: String },
+    Enqueue { id: String },
+    BlockAuthor { id: String },
     GoLogin,
 }
 
@@ -819,14 +836,6 @@ fn parse_anchor_tuple(val: &JsValue<'_>, field: &str) -> Result<[f32; 4], String
     Ok(out)
 }
 
-fn parse_opt_anchor_tuple(obj: &Object<'_>, field: &str) -> Result<Option<[f32; 4]>, String> {
-    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    parse_anchor_tuple(&val, field).map(Some)
-}
-
 fn req_token_str(obj: &Object<'_>, field: &str, max_bytes: usize) -> Result<String, String> {
     let text = req_nonempty_str(obj, field, max_bytes)?;
     if !text
@@ -1055,17 +1064,30 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             };
             Ok(UiIntent::SearchAction(parsed))
         }
-        "syncQueryForSuggest" | "submit" | "openDirectJump" => {
+        "syncQueryForSuggest" | "openDirectJump" => {
             check_allowed_keys(obj, "searchAction.query", &["kind", "op", "query"])?;
             let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
             let query = req_user_text_val(&val, "query", MAX_EDIT_DRAFT_CHARS)?;
-            let parsed = match op.as_str() {
-                "syncQueryForSuggest" => SearchActionOp::SyncQueryForSuggest { query },
-                "submit" => SearchActionOp::Submit { query },
-                "openDirectJump" => SearchActionOp::OpenDirectJump { query },
-                _ => unreachable!(),
+            let parsed = if op == "syncQueryForSuggest" {
+                SearchActionOp::SyncQueryForSuggest { query }
+            } else {
+                SearchActionOp::OpenDirectJump { query }
             };
             Ok(UiIntent::SearchAction(parsed))
+        }
+        "submit" => {
+            check_allowed_keys(
+                obj,
+                "searchAction.submit",
+                &["kind", "op", "query", "acceptSuggestion"],
+            )?;
+            let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
+            let query = req_user_text_val(&val, "query", MAX_EDIT_DRAFT_CHARS)?;
+            let accept_suggestion = opt_bool(obj, "acceptSuggestion")?.unwrap_or(false);
+            Ok(UiIntent::SearchAction(SearchActionOp::Submit {
+                query,
+                accept_suggestion,
+            }))
         }
         "selectTab" => {
             check_allowed_keys(obj, "searchAction.selectTab", &["kind", "op", "tab"])?;
@@ -1558,8 +1580,9 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let hit_index = req_usize(obj, "hitIndex", 64)?;
-            let mount = opt_nonempty_unicode_str(obj, "mount", 64)?;
-            let revision = opt_u64(obj, "revision", MAX_JS_SAFE_INTEGER)?;
+            let mount = req_nonempty_unicode_id(obj, "mount", 64)?;
+            let revision = opt_u64(obj, "revision", MAX_JS_SAFE_INTEGER)?
+                .ok_or_else(|| "InvalidParams: missing required 'revision'".to_owned())?;
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::PanelHit {
                 id,
                 hit_index,
@@ -1977,27 +2000,39 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             };
             Ok(UiIntent::FavoritesAction(action))
         }
-        "openVideo" | "removeVideo" | "pickerToggle" => {
+        "openVideo" | "removeVideo" | "pickerToggle" | "queueNext" | "enqueue"
+        | "addWatchLater" | "blockAuthor" => {
             check_allowed_keys(obj, "favoritesAction.id", &["kind", "op", "id"])?;
             let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
             let action = match op.as_str() {
                 "openVideo" => FavoritesActionOp::OpenVideo { id },
                 "removeVideo" => FavoritesActionOp::RemoveVideo { id },
                 "pickerToggle" => FavoritesActionOp::PickerToggle { id },
+                "queueNext" => FavoritesActionOp::QueueNext { id },
+                "enqueue" => FavoritesActionOp::Enqueue { id },
+                "addWatchLater" => FavoritesActionOp::AddWatchLater { id },
+                "blockAuthor" => FavoritesActionOp::BlockAuthor { id },
                 _ => unreachable!(),
             };
             Ok(UiIntent::FavoritesAction(action))
         }
-        "openVideoMenu" => {
+        "organizeVideo" => {
             check_allowed_keys(
                 obj,
-                "favoritesAction.openVideoMenu",
-                &["kind", "op", "id", "anchor"],
+                "favoritesAction.organizeVideo",
+                &["kind", "op", "id", "mode"],
             )?;
             let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
-            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
+            let raw_mode = req_nonempty_str(obj, "mode", 16)?;
+            let mode = match raw_mode.as_str() {
+                "move" => "move",
+                "copy" => "copy",
+                other => {
+                    return Err(format!("InvalidParams: invalid organize mode '{other}'").into());
+                }
+            };
             Ok(UiIntent::FavoritesAction(
-                FavoritesActionOp::OpenVideoMenu { id, anchor },
+                FavoritesActionOp::OrganizeVideo { id, mode },
             ))
         }
         "openVideoAuthor" => {
@@ -2169,13 +2204,17 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             };
             Ok(UiIntent::HistoryAction(action))
         }
-        "openItem" | "removeItem" => {
+        "openItem" | "removeItem" | "queueNext" | "enqueue" | "addWatchLater" | "blockAuthor" => {
             check_allowed_keys(obj, "historyAction.id", &["kind", "op", "id"])?;
             let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
-            let action = if op == "openItem" {
-                HistoryActionOp::OpenItem { id }
-            } else {
-                HistoryActionOp::RemoveItem { id }
+            let action = match op.as_str() {
+                "openItem" => HistoryActionOp::OpenItem { id },
+                "removeItem" => HistoryActionOp::RemoveItem { id },
+                "queueNext" => HistoryActionOp::QueueNext { id },
+                "enqueue" => HistoryActionOp::Enqueue { id },
+                "addWatchLater" => HistoryActionOp::AddWatchLater { id },
+                "blockAuthor" => HistoryActionOp::BlockAuthor { id },
+                _ => unreachable!(),
             };
             Ok(UiIntent::HistoryAction(action))
         }
@@ -2183,19 +2222,6 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             check_allowed_keys(obj, "historyAction.openAuthor", &["kind", "op", "mid"])?;
             let mid = parse_decimal_mid(obj)?;
             Ok(UiIntent::HistoryAction(HistoryActionOp::OpenAuthor { mid }))
-        }
-        "openItemMenu" => {
-            check_allowed_keys(
-                obj,
-                "historyAction.openItemMenu",
-                &["kind", "op", "id", "anchor"],
-            )?;
-            let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
-            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
-            Ok(UiIntent::HistoryAction(HistoryActionOp::OpenItemMenu {
-                id,
-                anchor,
-            }))
         }
         other => Err(format!("InvalidIntent: unsupported historyAction op '{other}'").into()),
     }
@@ -2234,13 +2260,16 @@ fn parse_watch_later_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             };
             Ok(UiIntent::WatchLaterAction(action))
         }
-        "openItem" | "removeItem" => {
+        "openItem" | "removeItem" | "queueNext" | "enqueue" | "blockAuthor" => {
             check_allowed_keys(obj, "watchLaterAction.id", &["kind", "op", "id"])?;
             let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
-            let action = if op == "openItem" {
-                WatchLaterActionOp::OpenItem { id }
-            } else {
-                WatchLaterActionOp::RemoveItem { id }
+            let action = match op.as_str() {
+                "openItem" => WatchLaterActionOp::OpenItem { id },
+                "removeItem" => WatchLaterActionOp::RemoveItem { id },
+                "queueNext" => WatchLaterActionOp::QueueNext { id },
+                "enqueue" => WatchLaterActionOp::Enqueue { id },
+                "blockAuthor" => WatchLaterActionOp::BlockAuthor { id },
+                _ => unreachable!(),
             };
             Ok(UiIntent::WatchLaterAction(action))
         }
@@ -2250,18 +2279,6 @@ fn parse_watch_later_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             Ok(UiIntent::WatchLaterAction(WatchLaterActionOp::OpenAuthor {
                 mid,
             }))
-        }
-        "openItemMenu" => {
-            check_allowed_keys(
-                obj,
-                "watchLaterAction.openItemMenu",
-                &["kind", "op", "id", "anchor"],
-            )?;
-            let id = req_nonempty_unicode_id(obj, "id", MAX_SHORT_ID_LEN)?;
-            let anchor = parse_opt_anchor_tuple(obj, "anchor")?;
-            Ok(UiIntent::WatchLaterAction(
-                WatchLaterActionOp::OpenItemMenu { id, anchor },
-            ))
         }
         other => Err(format!(
             "InvalidIntent: unsupported watchLaterAction op '{other}'"
@@ -2584,13 +2601,50 @@ mod tests {
         ));
         assert!(matches!(
             &drained[8],
-            UiIntent::SearchAction(SearchActionOp::Submit { query }) if query == "concert"
+            UiIntent::SearchAction(SearchActionOp::Submit { query, accept_suggestion: false }) if query == "concert"
         ));
         Ok(())
     }
 
     #[test]
-    fn accepts_and_validates_m4_library_intents() -> Result<()> {
+    fn panel_hit_requires_nonempty_mount_and_revision() -> Result<()> {
+        let (vm, store) = setup_runtime()?;
+        assert!(
+            vm.eval::<()>(
+                r#"__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'ext.eq', hitIndex: 0 });"#
+            )
+            .is_err()
+        );
+        assert!(
+            vm.eval::<()>(
+                r#"__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'ext.eq', hitIndex: 0, mount: 'm1' });"#
+            )
+            .is_err()
+        );
+        assert!(
+            vm.eval::<()>(
+                r#"__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'ext.eq', hitIndex: 0, revision: 1 });"#
+            )
+            .is_err()
+        );
+        vm.eval::<()>(
+            r#"__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'ext.eq', hitIndex: 1, mount: 'm1', revision: 2 });"#,
+        )?;
+        let drained = store.borrow_mut().take_all();
+        assert_eq!(
+            drained,
+            vec![UiIntent::ExtensionAction(ExtensionActionOp::PanelHit {
+                id: "ext.eq".into(),
+                hit_index: 1,
+                mount: "m1".into(),
+                revision: 2,
+            })]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_and_validates_library_intents() -> Result<()> {
         let (vm, store) = setup_runtime()?;
         vm.eval::<()>(
             r#"

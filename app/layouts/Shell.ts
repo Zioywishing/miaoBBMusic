@@ -523,29 +523,7 @@ export function createShell(initial: ShellState, _touch: boolean) {
   const shift = computed(() => animation().incomingDx);
   const loading = computed(() => state().loading && !state().fullscreen);
   const reduced = computed(() => state().reduced);
-  const initialLoading = Boolean(initial.loading && !initial.fullscreen && initial.reduced);
-  const loadingVisible = signal(initialLoading);
-  const loadingAlpha = signal(initialLoading ? 1 : 0);
-  const loadingPhase = signal(0);
-  const loadMoving = signal(false);
-  let loadStartedAt: number | undefined;
-  let loadBarOrigin: number | undefined;
-  let loadFadeStart: number | undefined;
-  let loadFadeFrom = initialLoading ? 1 : 0;
-  let loadFadeTarget = initialLoading ? 1 : 0;
-
-  const initialToast = initial.toast?.trim() || false;
-  const toastDisplay = signal<string | false>(initialToast);
-  const toastAlpha = signal(initialToast ? 1 : 0);
-  const toastDy = signal(0);
-  const toastMoving = signal(false);
-  let toastStart: number | undefined;
-  let toastFrom = initialToast ? 1 : 0;
-  let toastTarget = initialToast ? 1 : 0;
-
-  const animating = computed(
-    () => animation() !== still || (!reduced() && (loading() || loadMoving() || toastMoving())),
-  );
+  const animating = computed(() => animation() !== still);
   let origin: Origin | undefined;
   let automaticStart: number | undefined;
   let cancelled = false;
@@ -553,6 +531,28 @@ export function createShell(initial: ShellState, _touch: boolean) {
   function viewportChanged(next: ShellState) {
     const before = state();
     return before.w !== next.w || before.h !== next.h || before.dpr !== next.dpr;
+  }
+
+  function clearTransition(): void {
+    batch(() => {
+      cancelled = true;
+      automaticStart = undefined;
+      origin = undefined;
+      animation(still);
+      const cur = state();
+      if (cur.transition || cur.compositeCover) {
+        state({ ...cur, transition: null, compositeCover: false });
+      }
+    });
+  }
+
+  function transitionDirection(): number {
+    return animation().back ? -1 : (origin?.direction ?? 1);
+  }
+
+  function transitionClipTop(): number {
+    const top = state().top;
+    return Math.max(0, Math.min(top, origin?.top ?? top));
   }
 
   function update(next: ShellState, now: number) {
@@ -611,141 +611,14 @@ export function createShell(initial: ShellState, _touch: boolean) {
         );
         if (automaticStart === undefined) origin = undefined;
       }
-
-      // Top loading bar: 120 ms debounce delay, zero-anchored phase, 120 ms fade-in/out.
-      const wantLoad = next.loading && !next.fullscreen;
-      const period = motion.duration * motion.loadingCycles;
-      if (next.reduced) {
-        loadStartedAt = undefined;
-        loadBarOrigin = undefined;
-        loadFadeStart = undefined;
-        loadFadeFrom = wantLoad ? 1 : 0;
-        loadFadeTarget = loadFadeFrom;
-        loadingVisible(wantLoad);
-        loadingAlpha(loadFadeTarget);
-        loadingPhase(0);
-        loadMoving(false);
-      } else if (wantLoad) {
-        if (loadStartedAt === undefined) {
-          loadStartedAt = now;
-          if (loadingAlpha() > 0) {
-            loadFadeStart = now;
-            loadFadeFrom = loadingAlpha();
-            loadFadeTarget = 1;
-            loadBarOrigin ??= now;
-          }
-        }
-        if (loadBarOrigin !== undefined || now - loadStartedAt >= motion.micro) {
-          if (loadBarOrigin === undefined) {
-            loadBarOrigin = loadStartedAt + motion.micro;
-            loadFadeStart = loadBarOrigin;
-            loadFadeFrom = 0;
-            loadFadeTarget = 1;
-          }
-          const fadeElapsed = Math.max(0, now - (loadFadeStart ?? loadBarOrigin));
-          const a =
-            loadFadeStart === undefined || fadeElapsed >= motion.micro
-              ? 1
-              : mix(loadFadeFrom, 1, ease(fadeElapsed / motion.micro));
-          if (fadeElapsed >= motion.micro) loadFadeStart = undefined;
-          loadingVisible(true);
-          loadingAlpha(a);
-          loadingPhase(Math.max(0, (now - loadBarOrigin) % period) / period);
-          loadMoving(true);
-        } else {
-          loadingVisible(false);
-          loadingAlpha(0);
-          loadingPhase(0);
-          loadMoving(true);
-        }
-      } else {
-        loadStartedAt = undefined;
-        if (loadingVisible() && loadFadeTarget !== 0) {
-          loadFadeStart = now;
-          loadFadeFrom = loadingAlpha();
-          loadFadeTarget = 0;
-        }
-        if (loadFadeStart !== undefined && loadFadeTarget === 0) {
-          const fadeElapsed = Math.max(0, now - loadFadeStart);
-          if (fadeElapsed >= motion.micro) {
-            loadFadeStart = undefined;
-            loadBarOrigin = undefined;
-            loadingVisible(false);
-            loadingAlpha(0);
-            loadingPhase(0);
-            loadMoving(false);
-          } else {
-            const a = mix(loadFadeFrom, 0, ease(fadeElapsed / motion.micro));
-            loadingVisible(true);
-            loadingAlpha(a);
-            loadingPhase(
-              loadBarOrigin !== undefined
-                ? Math.max(0, (now - loadBarOrigin) % period) / period
-                : 0,
-            );
-            loadMoving(true);
-          }
-        } else {
-          loadBarOrigin = undefined;
-          loadingVisible(false);
-          loadingAlpha(0);
-          loadingPhase(0);
-          loadMoving(false);
-        }
-      }
-
-      // Toast: 120 ms fade + +8 -> 0 dp vertical enter/exit animation.
-      const rawToast = next.toast?.trim() || false;
-      if (next.reduced) {
-        toastStart = undefined;
-        toastTarget = rawToast ? 1 : 0;
-        toastFrom = toastTarget;
-        toastDisplay(rawToast);
-        toastAlpha(toastTarget);
-        toastDy(0);
-        toastMoving(false);
-      } else {
-        if (rawToast) {
-          const wasHidden = !toastDisplay();
-          toastDisplay(rawToast);
-          if (toastTarget !== 1 || wasHidden) {
-            toastFrom = toastAlpha();
-            toastTarget = 1;
-            toastStart = now;
-          }
-        } else if (toastDisplay() && toastTarget !== 0) {
-          toastFrom = toastAlpha();
-          toastTarget = 0;
-          toastStart = now;
-        }
-        if (toastStart !== undefined) {
-          const elapsed = Math.max(0, now - toastStart);
-          if (elapsed >= motion.micro) {
-            toastStart = undefined;
-            toastAlpha(toastTarget);
-            toastDy(8 * (1 - toastTarget));
-            if (toastTarget === 0) toastDisplay(false);
-            toastMoving(false);
-          } else {
-            const a = mix(toastFrom, toastTarget, ease(elapsed / motion.micro));
-            toastAlpha(a);
-            toastDy(8 * (1 - a));
-            toastMoving(true);
-          }
-        } else {
-          if (!rawToast) {
-            toastDisplay(false);
-            toastAlpha(0);
-            toastDy(8);
-          }
-          toastMoving(false);
-        }
-      }
     });
   }
 
   return {
     update,
+    clearTransition,
+    transitionDirection,
+    transitionClipTop,
     viewportChanged,
     dialog: computed(() => state().dialog),
     frame,
@@ -760,18 +633,12 @@ export function createShell(initial: ShellState, _touch: boolean) {
     reduced,
     animating,
     loading,
-    loadingVisible,
-    loadingAlpha,
-    loadingPhase,
     width: computed(() => state().w),
     height: computed(() => state().h),
     coarse: computed(() => state().coarse === true),
     top: computed(() => state().top),
     bottom: computed(() => state().bottom + state().mini),
     toast: computed(() => state().toast?.trim() || false),
-    toastDisplay,
-    toastAlpha,
-    toastDy,
   };
 }
 

@@ -45,7 +45,7 @@ import {
   type VirtualListController,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type { M4PageFrame } from '../../contracts/m4';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import { measureAnchorBox } from '../../native/measureAnchor';
 import { createTactileScale } from '../../native/motion';
@@ -135,7 +135,7 @@ export interface VideoRowSlice {
 
 export function computeFavoritesContentGeometry(
   width: number,
-  frame: M4PageFrame,
+  frame: PageFrame,
 ): FavoritesContentGeometry {
   const contentWidth = Math.max(1, Math.min(frame.width, FAVORITES_MAX_WIDTH));
   const paddingLeft = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);
@@ -193,7 +193,7 @@ export function resolveInnerBorderColor(palette: ThemePalette): Color4f {
   return palette.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
 }
 
-export function readFavoritesFrame(address: PageInput): M4PageFrame {
+export function readFavoritesFrame(address: PageInput): PageFrame {
   const f = address.snapshot?.frame;
   if (f !== undefined) {
     return {
@@ -497,7 +497,8 @@ export function QueueBarView(_scope: Scope, props: QueueBarProps): LimChild {
             IconActionButton(menuScope, {
               icon: fixed('more'),
               iconSize: fixed(17.6),
-              size: props.ctlHeight,
+              size: fixed(HIT_TARGET_MIN),
+              visualSize: props.ctlHeight,
               tone: fixed('ghost'),
               label: fixed('收藏夹更多操作'),
               palette: props.palette,
@@ -621,7 +622,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
   const coverRadius = computed(() => (isMobile() ? 8 : 12));
   const progressRatio = computed<number | null>(() => props.item().progress);
   const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
-  const actionBtnSize = computed(() => (touchControls() ? HIT_TARGET_MIN : 30));
+  const actionBtnVisualSize = computed(() => (touchControls() ? HIT_TARGET_MIN : 30));
 
   let cardHandle: NodeHandle | null = null;
   let cancelledByScroll = false;
@@ -868,7 +869,8 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           IconActionButton(rmScope, {
             icon: fixed('close'),
             iconSize: fixed(15.2),
-            size: actionBtnSize,
+            size: fixed(HIT_TARGET_MIN),
+            visualSize: actionBtnVisualSize,
             tone: fixed('ghost'),
             label: () => `移除失效视频 ${props.item().title}`,
             palette: props.palette,
@@ -884,7 +886,8 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           IconActionButton(menuScope, {
             icon: fixed('more'),
             iconSize: fixed(16),
-            size: actionBtnSize,
+            size: fixed(HIT_TARGET_MIN),
+            visualSize: actionBtnVisualSize,
             tone: fixed('ghost'),
             label: () => `视频更多操作 ${props.item().title}`,
             palette: props.palette,

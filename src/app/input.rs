@@ -299,6 +299,8 @@ impl App {
     pub(super) fn cancel_suggestions(&mut self) {
         self.suggest_at = None;
         self.search_suggest_query.clear();
+        self.search_suggest_composing = false;
+        self.search_suggest_synced = false;
         self.program_event(json!({"type":"blur"}));
     }
     pub(super) fn close_input_session(&mut self) {
@@ -321,6 +323,9 @@ impl App {
         self.editor.active || self.active_ts_text_target().is_some()
     }
     pub fn input_text(&self) -> Option<&str> {
+        if self.active_ts_text_target().is_some() {
+            return Some(self.ts_input_text_cache.as_deref().unwrap_or(""));
+        }
         self.editor.active.then_some(self.editor.text.as_str())
     }
     pub fn ime_position(&self) -> (f32, f32) {
@@ -381,44 +386,44 @@ impl App {
                 }
                 UiIntent::Action(action) => action,
                 UiIntent::SettingsAction(ref op) => {
-                    crate::m2_projection::resolve_settings_action(op, &self.screen.page)
+                    crate::projections::settings::resolve_settings_action(op, &self.screen.page)
                 }
                 UiIntent::LoginAction(ref op) => {
-                    crate::m2_projection::resolve_login_action(op, &self.screen.page)
+                    crate::projections::account::resolve_login_action(op, &self.screen.page)
                 }
                 UiIntent::MessageAction(ref op) => {
-                    crate::m2_projection::resolve_message_action(op, &self.screen.page)
+                    crate::projections::messages::resolve_message_action(op, &self.screen.page)
                 }
                 UiIntent::DownloadAction(ref op) => {
-                    crate::m2_projection::resolve_download_action(op, &self.screen.page)
+                    crate::projections::downloads::resolve_download_action(op, &self.screen.page)
                 }
                 UiIntent::ExtensionAction(ref op) => self.extensions.resolve_intent(op),
                 UiIntent::FeedAction(ref op) => {
-                    crate::m3_projection::resolve_feed_action(op, &self.screen.page)
+                    crate::projections::feed::resolve_feed_action(op, &self.screen.page)
                 }
                 UiIntent::SearchAction(ref op) => {
-                    use crate::m3_projection::SearchResolution;
+                    use crate::projections::search::SearchResolution;
                     let program = self.scene.script.program();
                     let route = self.search_projection(self.screen.route.clone());
-                    match crate::m3_projection::resolve_search_action(
+                    match crate::projections::search::resolve_search_action(
                         op,
                         &program,
                         &route,
                         &self.screen.page,
                     ) {
-                        SearchResolution::Action(a) => a,
-                        SearchResolution::SyncSuggest(query) => {
-                            self.search_suggest_query = query.clone();
-                            if self.screen.route.name == "search" && !self.has_active_modal() {
-                                self.suggest_at = None;
-                                self.program_event(json!({
-                                    "type": "edit",
-                                    "page": self.generation,
-                                    "text": query,
-                                    "composing": self.is_composing(),
-                                    "direct": crate::m3_projection::is_jump(&query),
-                                }));
+                        SearchResolution::Action(a) => {
+                            if matches!(
+                                op,
+                                crate::bindings::ui_intents::SearchActionOp::Submit { .. }
+                            ) && a != Action::None
+                            {
+                                self.suggestions = Value::Null;
+                                self.search_suggest_synced = false;
                             }
+                            a
+                        }
+                        SearchResolution::SyncSuggest(query) => {
+                            self.emit_search_suggest_edit(&query, self.is_composing());
                             continue;
                         }
                     }
@@ -427,51 +432,36 @@ impl App {
                     let pending = self.mutation.is_some() && self.optimistic.is_none();
                     let queue = self.scene.preferences.queue;
                     let vm = self.scene.script.program();
-                    let (act, anchor) = crate::m4_projection::resolve_favorites_action(
+                    crate::projections::favorites::resolve_favorites_action(
                         &op,
                         &vm,
-                        &mut self.scene.card_menus,
                         &self.screen.route,
                         &self.screen.page,
                         pending,
                         queue,
-                    );
-                    if let Some([ax, ay, aw, ah]) = anchor {
-                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
-                    }
-                    act
+                    )
                 }
                 UiIntent::HistoryAction(op) => {
                     let queue = self.scene.preferences.queue;
                     let vm = self.scene.script.program();
-                    let (act, anchor) = crate::m4_projection::resolve_history_action(
+                    crate::projections::history::resolve_history_action(
                         &op,
                         &vm,
-                        &mut self.scene.card_menus,
                         &self.screen.route,
                         &self.screen.page,
                         queue,
-                    );
-                    if let Some([ax, ay, aw, ah]) = anchor {
-                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
-                    }
-                    act
+                    )
                 }
                 UiIntent::WatchLaterAction(op) => {
                     let queue = self.scene.preferences.queue;
                     let vm = self.scene.script.program();
-                    let (act, anchor) = crate::m4_projection::resolve_watch_later_action(
+                    crate::projections::watch_later::resolve_watch_later_action(
                         &op,
                         &vm,
-                        &mut self.scene.card_menus,
                         &self.screen.route,
                         &self.screen.page,
                         queue,
-                    );
-                    if let Some([ax, ay, aw, ah]) = anchor {
-                        self.mouse = (ax + aw * 0.5, ay + ah * 0.5);
-                    }
-                    act
+                    )
                 }
             };
             if action != Action::None {
@@ -514,6 +504,14 @@ impl App {
             self.dirty = true;
         }
         self.flush_ts_intents(engine);
+        if self.has_active_modal()
+            && self.active_ts_text_target().is_some()
+            && !self.ts_text_target_in_active_modal(engine)
+        {
+            self.blur_ts_text_input(engine);
+        }
+        self.flush_pending_ts_text_events(engine);
+        self.flush_ts_programmatic_sync(engine);
         handled
     }
 
@@ -738,7 +736,7 @@ impl App {
                 res.map(|(_, state)| state)
             };
             if let Some(state) = normalized {
-                self.mirror_ts_search_state(&target, &state);
+                self.notify_ts_search_text_change(&target, &state);
                 self.push_ts_text_state_to_host(&target, state);
                 self.pending_ts_text_host_sync = Some(target.controller_id);
                 self.dirty = true;
@@ -751,6 +749,13 @@ impl App {
         }
     }
     pub(super) fn text_with_engine(&mut self, engine: &mut UiEngine, t: &str) {
+        if self.has_active_modal()
+            && self.active_ts_text_target().is_some()
+            && !self.ts_text_target_in_active_modal(engine)
+        {
+            self.blur_ts_text_input(engine);
+            return;
+        }
         if self.active_ts_text_target().is_some() {
             if let Err(e) =
                 self.apply_ts_edit_action(engine, lim_text_input::TextEditAction::InsertText(t.into()))
@@ -759,9 +764,19 @@ impl App {
             }
             return;
         }
+        if self.has_active_modal() && !(self.editor.active && self.modal.is_some()) {
+            return;
+        }
         self.text(t);
     }
     pub fn text(&mut self, t: &str) {
+        let legacy_modal_editor = self.editor.active && self.modal.is_some();
+        if self.has_active_modal()
+            && !legacy_modal_editor
+            && self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input)
+        {
+            return;
+        }
         if let Some(target) = self.active_ts_text_target() {
             let applied = {
                 let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
@@ -781,7 +796,7 @@ impl App {
             if let Some((effects, state)) = applied
                 && effects.has_any()
             {
-                self.mirror_ts_search_state(&target, &state);
+                self.notify_ts_search_text_change(&target, &state);
                 self.push_ts_text_state_to_host(&target, state);
                 self.pending_ts_text_host_sync = Some(target.controller_id);
                 self.dirty = true;
@@ -810,12 +825,8 @@ impl App {
         self.edited()
     }
     pub(super) fn edited(&mut self) {
-        if self.screen.route.name == "search" && !self.has_active_modal() {
-            self.suggest_at = None;
-            self.search_suggest_query.clone_from(&self.editor.text);
-            self.program_event(json!({"type":"edit","page":self.generation,"text":self.editor.text,
-                "composing":self.editor.composing,"direct":crate::m3_projection::is_jump(&self.editor.text)}));
-        }
+        let text = self.editor.text.clone();
+        self.emit_search_suggest_edit(&text, self.editor.composing);
         self.invalidate()
     }
     pub(super) fn submit(&mut self, engine: &mut UiEngine) {
@@ -833,7 +844,7 @@ impl App {
                 filled
             }
             None if self.screen.route.name == "search" => {
-                match crate::m3_projection::submit(
+                match crate::projections::search::submit(
                     &self.scene.script.program(),
                     &self.search_projection(self.screen.route.clone()),
                     &self.editor.text,
@@ -1360,10 +1371,36 @@ impl App {
             self.text("\n");
             return true;
         }
-        if self.active_ts_text_target().is_some() {
+        if self.has_active_modal() {
+            if self.active_ts_text_target().is_some()
+                && !self.ts_text_target_in_active_modal(engine)
+            {
+                self.blur_ts_text_input(engine);
+            }
+            if self.menu_key(engine, key) {
+                return true;
+            }
+            if (matches!(self.modal, Some(Modal::Menu(..)))
+                || self.scene.script.ts_overlay_kind()
+                    == Some(crate::script::TsOverlayKind::Menu))
+                && matches!(
+                    key,
+                    Key::Left
+                        | Key::Right
+                        | Key::Backspace
+                        | Key::Delete
+                        | Key::SelectAll
+                )
+            {
+                return true;
+            }
+        }
+        if self.active_ts_text_target().is_some()
+            && (!self.has_active_modal() || self.ts_text_target_in_active_modal(engine))
+        {
             return self.apply_ts_text_key(engine, key);
         }
-        if self.editor.active {
+        if self.editor.active && (!self.has_active_modal() || self.modal.is_some()) {
             let e = &mut self.editor;
             if !matches!(key, Key::Backspace | Key::Delete) {
                 e.anchor = None;
@@ -1438,15 +1475,6 @@ impl App {
                 _ => return false,
             }
             self.invalidate();
-            return true;
-        }
-        if self.menu_key(engine, key) {
-            return true;
-        }
-        if (matches!(self.modal, Some(Modal::Menu(..)))
-            || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Menu))
-            && matches!(key, Key::Left | Key::Right)
-        {
             return true;
         }
         match key {
@@ -2633,7 +2661,7 @@ impl App {
                     event_ts_ns,
                     PressEndReason::Scroll,
                 );
-                if id == "page" && self.editor.active && !self.has_active_modal() {
+                if id == "page" && self.wants_text() && !self.has_active_modal() {
                     self.blur()
                 }
             } else {

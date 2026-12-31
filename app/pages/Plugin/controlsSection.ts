@@ -22,7 +22,7 @@ import {
   type InteractionRegistry,
 } from '@lim/signals-widgets';
 import { Button, Chip, Column, PillButton, Row, Skeleton, Switch, Text } from '../../components';
-import type { PluginParamProjection } from '../../contracts/m2';
+import type { PluginParamProjection } from '../../contracts/plugins';
 import { clampUnit } from '../../stores/plugins';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 import { ExtensionPanelSurface } from './ExtensionPanelSurface';
@@ -316,7 +316,7 @@ export function PluginControlsSection(scope: Scope, props: PluginControlsSection
           children: (readyPanelScope) =>
             ExtensionPanelSurface(readyPanelScope, {
               pluginId: () => item().id,
-              mount: () => item().panel?.mount,
+              mount: () => item().panel?.mount ?? '',
               width: contentWidth,
               height: () => item().panel?.height ?? 0,
               revision: () => item().panel?.revision ?? 0,

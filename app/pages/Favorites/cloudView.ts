@@ -1040,7 +1040,13 @@ export function CloudWideSplitBranch(
             },
             Row(
               splitScope,
-              { width: railInnerW, height: 32, align: 'center', justify: 'between', gap: 4 },
+              {
+                width: railInnerW,
+                height: HIT_TARGET_MIN,
+                align: 'center',
+                justify: 'between',
+                gap: 4,
+              },
               Text(splitScope, {
                 text: () =>
                   `我的收藏夹 (${cloudData()?.createdCount ?? props.store.cloudCreatedFolders().length})`,
@@ -1056,14 +1062,15 @@ export function CloudWideSplitBranch(
               }),
               Row(
                 splitScope,
-                { align: 'center', gap: 4, shrink: 0 },
+                { align: 'center', gap: 0, shrink: 0 },
                 Show({
                   when: () => cloudData()?.canCreate === true,
                   children: (plusScope) =>
                     IconActionButton(plusScope, {
                       icon: fixed('plus'),
                       iconSize: fixed(14.72),
-                      size: fixed(32),
+                      size: fixed(HIT_TARGET_MIN),
+                      visualSize: fixed(32),
                       tone: fixed('ghost'),
                       label: fixed('新建云端收藏夹'),
                       palette: props.palette,
@@ -1076,7 +1083,8 @@ export function CloudWideSplitBranch(
                 IconActionButton(splitScope, {
                   icon: fixed('refresh'),
                   iconSize: fixed(14.72),
-                  size: fixed(32),
+                  size: fixed(HIT_TARGET_MIN),
+                  visualSize: fixed(32),
                   tone: fixed('ghost'),
                   label: fixed('刷新收藏夹'),
                   palette: props.palette,

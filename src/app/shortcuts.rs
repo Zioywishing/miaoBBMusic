@@ -613,7 +613,7 @@ impl App {
         let query = draft.to_lowercase();
         let mut items = vec![Button::new(self.command_heading(), Action::None)];
         let vm = self.scene.script.program();
-        let jump = match crate::m3_projection::palette_jump(&vm, draft) {
+        let jump = match crate::projections::search::palette_jump(&vm, draft) {
             Ok(action) => action,
             Err(e) => {
                 items.push(Button::new(e.to_string(), Action::None));
@@ -1028,7 +1028,7 @@ mod tests {
         assert_eq!(app.screen.route.params["query"], "测试音乐");
         assert!(!app.wants_text() && app.modal.is_none());
         let jump = |input: &str| {
-            crate::m3_projection::palette_jump(&app.scene.script.program(), input).unwrap()
+            crate::projections::search::palette_jump(&app.scene.script.program(), input).unwrap()
         };
         assert!(
             matches!(jump("BV1xx411c7mD"), Some(Action::Go(r)) if r.name == "detail" && r.params["videoId"] == "BV1xx411c7mD")

@@ -1,4 +1,4 @@
-import type { M4PageFrame } from '../../contracts/m4';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import {
   DEFAULT_HISTORY_GROUP_LABELS,
@@ -50,7 +50,7 @@ export interface HistoryLayoutMetrics {
 }
 
 export function computeHistoryLayoutMetrics(
-  frame: M4PageFrame,
+  frame: PageFrame,
   width: number,
   viewportHeight: number,
   maxContentWidth: number,
@@ -96,7 +96,7 @@ export function estimateHistoryVirtualRowHeight(
   return Math.ceil(coverH + 95 + HISTORY_DESKTOP_ROW_GAP);
 }
 
-export function readHistoryFrame(address: PageInput): M4PageFrame {
+export function readHistoryFrame(address: PageInput): PageFrame {
   const f = address.snapshot?.frame;
   if (f !== undefined) {
     return {

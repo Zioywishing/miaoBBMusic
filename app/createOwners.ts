@@ -143,7 +143,7 @@ export function createOwners(api: Capabilities) {
     },
   });
   const favoritesStore = createFavoritesStore({ emitIntent: emitUiIntent, queueVisible, overlay });
-  const history = createHistoryStore({ emitIntent: emitUiIntent, overlay });
+  const history = createHistoryStore({ emitIntent: emitUiIntent, queueVisible, overlay });
   const watchLater = createWatchLaterStore({ emitIntent: emitUiIntent, queueVisible, overlay });
   const stores: DomainStores = {
     chrome,

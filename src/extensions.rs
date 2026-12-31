@@ -1171,7 +1171,7 @@ impl Extensions {
                 hit_index,
                 mount,
                 revision,
-            } => self.resolve_panel_hit_checked(id, *hit_index, mount.as_deref(), *revision),
+            } => self.resolve_panel_hit_checked(id, *hit_index, mount.as_str(), *revision),
             ExtensionActionOp::PanelSlider {
                 id,
                 hit_index,
@@ -1195,9 +1195,12 @@ impl Extensions {
         &self,
         id: &str,
         hit_index: usize,
-        mount: Option<&str>,
-        revision: Option<u64>,
+        mount: &str,
+        revision: u64,
     ) -> Action {
+        if mount.is_empty() {
+            return Action::None;
+        }
         let Some(item) = find(&self.state, id) else {
             return Action::None;
         };
@@ -1211,14 +1214,7 @@ impl Extensions {
         if !same(item, &session.key) {
             return Action::None;
         }
-        if let Some(expected_mount) = mount
-            && expected_mount != session.mount
-        {
-            return Action::None;
-        }
-        if let Some(expected_rev) = revision
-            && expected_rev != session.revision
-        {
+        if mount != session.mount || revision != session.revision {
             return Action::None;
         }
         let Some(hit) = session.frame.as_ref().and_then(|f| f.hits.get(hit_index)) else {
@@ -1659,16 +1655,20 @@ mod tests {
 
         // Valid (mount1, rev1) hit triggers runA.
         assert!(matches!(
-            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1)),
+            ext.resolve_panel_hit_checked("plugin.a", 1, &mount1, rev1),
             Action::Run("extension.run", arg) if arg["task"] == "runA" && arg["mount"] == "1"
         ));
-        // Wrong mount or wrong revision is strictly rejected.
+        // Empty mount, wrong mount, or wrong revision is strictly rejected.
         assert_eq!(
-            ext.resolve_panel_hit_checked("plugin.a", 1, Some("999"), Some(rev1)),
+            ext.resolve_panel_hit_checked("plugin.a", 1, "", rev1),
             Action::None
         );
         assert_eq!(
-            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1 + 1)),
+            ext.resolve_panel_hit_checked("plugin.a", 1, "999", rev1),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_panel_hit_checked("plugin.a", 1, &mount1, rev1 + 1),
             Action::None
         );
 
@@ -1681,16 +1681,16 @@ mod tests {
 
         // Stale panelHit carrying rev1 is strictly rejected even though hit_index 0 is now clickable.
         assert_eq!(
-            ext.resolve_panel_hit_checked("plugin.a", 0, Some(&mount1), Some(rev1)),
+            ext.resolve_panel_hit_checked("plugin.a", 0, &mount1, rev1),
             Action::None
         );
         assert_eq!(
-            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1)),
+            ext.resolve_panel_hit_checked("plugin.a", 1, &mount1, rev1),
             Action::None
         );
         // Fresh (mount1, rev2) click on hit_index 0 triggers runB.
         assert!(matches!(
-            ext.resolve_panel_hit_checked("plugin.a", 0, Some(&mount1), Some(2)),
+            ext.resolve_panel_hit_checked("plugin.a", 0, &mount1, 2),
             Action::Run("extension.run", arg) if arg["task"] == "runB" && arg["mount"] == "1"
         ));
 
@@ -1731,8 +1731,26 @@ mod tests {
             ext.resolve_intent(&ExtensionActionOp::PanelHit {
                 id: "plugin.a".into(),
                 hit_index: 0,
-                mount: Some(mount1.clone()),
-                revision: Some(1),
+                mount: String::new(),
+                revision: 1,
+            }),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::PanelHit {
+                id: "plugin.a".into(),
+                hit_index: 0,
+                mount: mount1.clone(),
+                revision: 1,
+            }),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::PanelHit {
+                id: "plugin.a".into(),
+                hit_index: 0,
+                mount: "2".into(),
+                revision: 99,
             }),
             Action::None
         );
@@ -1740,8 +1758,8 @@ mod tests {
             ext.resolve_intent(&ExtensionActionOp::PanelHit {
                 id: "plugin.a".into(),
                 hit_index: 0,
-                mount: Some("2".into()),
-                revision: Some(1),
+                mount: "2".into(),
+                revision: 1,
             }),
             Action::Run("extension.run", arg) if arg["task"] == "runB" && arg["mount"] == "2"
         ));

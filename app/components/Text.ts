@@ -14,7 +14,7 @@ import type { Color4f, TaffyStyle, TaffyStyleFull, VisualSpec } from '@lim/ui-co
 import { LimNode, computed, fixed } from '@lim/signals-runtime';
 import type { LimChild, Prop, Scope } from '@lim/signals-runtime';
 import { LimText, TextAlign } from '@lim/signals-widgets';
-import type { LimTextA11yRole } from '@lim/signals-widgets';
+import type { LimTextA11yRole, LimTextHandle } from '@lim/signals-widgets';
 import { ensureTextFonts } from '../native/fonts';
 import { TYPOGRAPHY } from '../theme/tokens';
 import {
@@ -45,6 +45,7 @@ export interface TextProps {
   readonly a11yRole?: MaybeProp<LimTextA11yRole | undefined> | undefined;
   readonly a11yLevel?: MaybeProp<number | undefined> | undefined;
   readonly a11yHidden?: MaybeProp<boolean | undefined> | undefined;
+  readonly onParagraphReady?: ((ref: LimTextHandle) => void) | undefined;
 }
 
 const DEFAULT_FONT_SIZE = TYPOGRAPHY.label;
@@ -141,6 +142,7 @@ export function Text(scope: Scope, props: TextProps): LimChild {
       ...(a11yRoleProp !== undefined ? { a11yRole: a11yRoleProp } : {}),
       ...(a11yLevelProp !== undefined ? { a11yLevel: a11yLevelProp } : {}),
       ...(a11yHiddenProp !== undefined ? { a11yHidden: a11yHiddenProp } : {}),
+      ...(props.onParagraphReady !== undefined ? { onParagraphReady: props.onParagraphReady } : {}),
     });
   }
 
@@ -233,6 +235,7 @@ export function Text(scope: Scope, props: TextProps): LimChild {
       ...(a11yRoleProp !== undefined ? { a11yRole: a11yRoleProp } : {}),
       ...(a11yLevelProp !== undefined ? { a11yLevel: a11yLevelProp } : {}),
       ...(a11yHiddenProp !== undefined ? { a11yHidden: a11yHiddenProp } : {}),
+      ...(props.onParagraphReady !== undefined ? { onParagraphReady: props.onParagraphReady } : {}),
     }),
   );
 }

@@ -52,12 +52,12 @@ import {
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
-import type { PluginPanelHitProjection } from '../../contracts/m2';
+import type { PluginPanelHitProjection } from '../../contracts/plugins';
 import { hostExtensionPanel } from '../../native/extensionPanel';
 
 export interface ExtensionPanelSurfaceProps {
   readonly pluginId: Prop<string>;
-  readonly mount?: Prop<string | undefined> | undefined;
+  readonly mount: Prop<string>;
   readonly width: Prop<number>;
   readonly height: Prop<number>;
   readonly revision: Prop<number>;
@@ -109,7 +109,7 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
 
   const pluginIdVal = (): string => readProp(props.pluginId);
   const mountVal = (): string => {
-    const raw = props.mount !== undefined ? readProp(props.mount) : undefined;
+    const raw = readProp(props.mount);
     return typeof raw === 'string' ? raw : '';
   };
   const widthVal = (): number => Math.max(0, readProp(props.width));
@@ -325,7 +325,10 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
           const clickInteractive = useInteractive(hitScope, props.interactions, {
             onClick: () => {
               const cur = untrack(hit);
-              props.onHit(cur.hitIndex, untrack(mountVal), untrack(revisionVal));
+              const curMount = untrack(mountVal).trim();
+              const rawRev = untrack(() => readProp(props.revision));
+              if (curMount.length === 0 || !Number.isSafeInteger(rawRev) || rawRev < 0) return;
+              props.onHit(cur.hitIndex, curMount, rawRev);
             },
             trackPress: true,
             trackHover: false,

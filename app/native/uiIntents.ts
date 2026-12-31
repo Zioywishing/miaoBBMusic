@@ -195,8 +195,8 @@ export type ExtensionActionIntent =
       readonly op: 'panelHit';
       readonly id: string;
       readonly hitIndex: number;
-      readonly mount?: string | undefined;
-      readonly revision?: number | undefined;
+      readonly mount: string;
+      readonly revision: number;
     }
   | {
       readonly kind: 'extensionAction';
@@ -236,8 +236,14 @@ export type SearchActionIntent =
     }
   | {
       readonly kind: 'searchAction';
-      readonly op: 'syncQueryForSuggest' | 'submit' | 'openDirectJump';
+      readonly op: 'syncQueryForSuggest' | 'openDirectJump';
       readonly query: string;
+    }
+  | {
+      readonly kind: 'searchAction';
+      readonly op: 'submit';
+      readonly query: string;
+      readonly acceptSuggestion?: boolean | undefined;
     }
   | {
       readonly kind: 'searchAction';
@@ -364,14 +370,21 @@ export type FavoritesActionIntent =
     }
   | {
       readonly kind: 'favoritesAction';
-      readonly op: 'openVideo' | 'removeVideo' | 'pickerToggle';
+      readonly op:
+        | 'openVideo'
+        | 'removeVideo'
+        | 'pickerToggle'
+        | 'queueNext'
+        | 'enqueue'
+        | 'addWatchLater'
+        | 'blockAuthor';
       readonly id: string;
     }
   | {
       readonly kind: 'favoritesAction';
-      readonly op: 'openVideoMenu';
+      readonly op: 'organizeVideo';
       readonly id: string;
-      readonly anchor?: AnchorBoxTuple | undefined;
+      readonly mode: 'move' | 'copy';
     }
   | { readonly kind: 'favoritesAction'; readonly op: 'openVideoAuthor'; readonly mid: string }
   | {
@@ -426,16 +439,16 @@ export type HistoryActionIntent =
     }
   | {
       readonly kind: 'historyAction';
-      readonly op: 'openItem' | 'removeItem';
+      readonly op:
+        | 'openItem'
+        | 'removeItem'
+        | 'queueNext'
+        | 'enqueue'
+        | 'addWatchLater'
+        | 'blockAuthor';
       readonly id: string;
     }
-  | { readonly kind: 'historyAction'; readonly op: 'openAuthor'; readonly mid: string }
-  | {
-      readonly kind: 'historyAction';
-      readonly op: 'openItemMenu';
-      readonly id: string;
-      readonly anchor?: AnchorBoxTuple | undefined;
-    };
+  | { readonly kind: 'historyAction'; readonly op: 'openAuthor'; readonly mid: string };
 
 export type WatchLaterActionIntent =
   | {
@@ -450,16 +463,10 @@ export type WatchLaterActionIntent =
     }
   | {
       readonly kind: 'watchLaterAction';
-      readonly op: 'openItem' | 'removeItem';
+      readonly op: 'openItem' | 'removeItem' | 'queueNext' | 'enqueue' | 'blockAuthor';
       readonly id: string;
     }
-  | { readonly kind: 'watchLaterAction'; readonly op: 'openAuthor'; readonly mid: string }
-  | {
-      readonly kind: 'watchLaterAction';
-      readonly op: 'openItemMenu';
-      readonly id: string;
-      readonly anchor?: AnchorBoxTuple | undefined;
-    };
+  | { readonly kind: 'watchLaterAction'; readonly op: 'openAuthor'; readonly mid: string };
 
 export type UiIntent =
   | {

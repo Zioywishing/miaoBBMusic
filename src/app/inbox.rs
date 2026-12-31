@@ -118,6 +118,8 @@ impl App {
         self.scene.discussion_plan = Default::default();
         self.suggest_at = None;
         self.search_suggest_query.clear();
+        self.search_suggest_composing = false;
+        self.search_suggest_synced = false;
         self.drain_effects();
         self.read_at = crate::motion::now();
     }

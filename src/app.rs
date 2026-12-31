@@ -34,6 +34,7 @@ mod render;
 mod router;
 pub(crate) mod session;
 pub(crate) mod shortcuts;
+pub(crate) mod transition_motion;
 mod update;
 mod writes;
 
@@ -701,7 +702,10 @@ pub struct App {
     editor: Editor,
     pending_ts_text_host_sync: Option<u32>,
     pending_ts_text_blur: Option<u32>,
+    ts_input_text_cache: Option<String>,
     search_suggest_query: String,
+    search_suggest_composing: bool,
+    search_suggest_synced: bool,
     suggestions: Value,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
@@ -913,7 +917,10 @@ impl App {
             editor: Editor::default(),
             pending_ts_text_host_sync: None,
             pending_ts_text_blur: None,
+            ts_input_text_cache: None,
             search_suggest_query: String::new(),
+            search_suggest_composing: false,
+            search_suggest_synced: false,
             suggestions: Value::Null,
             suggest_at: None,
             safe: [0.; 4],

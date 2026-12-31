@@ -28,7 +28,7 @@ import type {
   PluginRoutingProjection,
   PluginTaskProjection,
   PluginsCatalogProjection,
-} from '../../contracts/m2';
+} from '../../contracts/plugins';
 import {
   UI_INTENT_LIMITS,
   countUnicodeChars,
@@ -752,10 +752,15 @@ export interface PluginDetailStoreDeps {
   readonly overlay?: TsOverlayStore | undefined;
 }
 
+export type PluginDetailStoreInput = PluginDetailProjection & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
+
 export interface PluginDetailStore {
   readonly pluginId: Accessor<string>;
   readonly present: Accessor<boolean>;
   readonly loading: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly mbx: Accessor<boolean>;
   readonly item: Accessor<PluginDetailItemProjection | null>;
   readonly activeItem: Accessor<PluginDetailItemProjection | null>;
@@ -768,8 +773,12 @@ export interface PluginDetailStore {
   readonly routingView: Accessor<DerivedPluginRouting | null>;
   readonly toggleButtonLabel: Accessor<string>;
   readonly removeButtonLabel: Accessor<string>;
-  sync(input: PluginDetailProjection | null | undefined): void;
+  sync(
+    input: PluginDetailStoreInput | null | undefined,
+    hostLoadFailure?: LoadFailure | null,
+  ): void;
   reset(): void;
+  retryLoad(phase?: LoadFailurePhase): void;
   refresh(): void;
   toggleEnabled(): void;
   removePlugin(): void;
@@ -780,7 +789,7 @@ export interface PluginDetailStore {
   reloadPlugin(): void;
   triggerControllerJob(): void;
   runControllerCommand(actionKey: string): void;
-  panelHit(hitIndex: number, mount?: string, revision?: number): void;
+  panelHit(hitIndex: number, mount: string, revision: number): void;
   panelSlider(hitIndex: number, value: number, mount?: string, paramIndex?: number): void;
   setPreset(presetIndex: number, presetLabel?: string): void;
   setParam(index: number, normalizedValue: number, paramId?: string): void;
@@ -794,7 +803,8 @@ export interface PluginDetailStore {
 
 export function createPluginDetailStore(
   deps?: PluginDetailStoreDeps | UiIntentEmitter | undefined,
-  initial?: PluginDetailProjection | null | undefined,
+  initial?: PluginDetailStoreInput | null | undefined,
+  initialHostLoadFailure?: LoadFailure | null | undefined,
 ): PluginDetailStore {
   const emitIntent: UiIntentEmitter =
     typeof deps === 'function' ? deps : (deps?.emitIntent ?? emitUiIntent);
@@ -804,6 +814,7 @@ export function createPluginDetailStore(
   const pluginId = signal('');
   const present = signal(false);
   const loading = signal(true);
+  const loadFailureSig = signal<LoadFailure | null>(null);
   const mbx = signal(false);
   const item = signal<PluginDetailItemProjection | null>(null);
 
@@ -854,12 +865,21 @@ export function createPluginDetailStore(
     return cur === null ? '' : resolveRemoveButtonLabel(cur);
   });
 
-  function sync(input: PluginDetailProjection | null | undefined): void {
+  function sync(
+    input: PluginDetailStoreInput | null | undefined,
+    explicitHostFailure?: LoadFailure | null,
+  ): void {
     const next = input ?? EMPTY_PLUGIN_DETAIL;
+    const nextLoadFailure = normalizeLoadFailure(
+      explicitHostFailure !== undefined ? explicitHostFailure : input?.loadFailure,
+    );
     batch(() => {
       if (untrack(pluginId) !== next.pluginId) pluginId(next.pluginId);
       if (untrack(present) !== next.present) present(next.present);
       if (untrack(loading) !== next.loading) loading(next.loading);
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
       if (untrack(mbx) !== next.mbx) mbx(next.mbx);
       if (!sameDetailItem(untrack(item), next.item)) {
         item(next.item);
@@ -868,7 +888,16 @@ export function createPluginDetailStore(
   }
 
   function reset(): void {
-    sync(EMPTY_PLUGIN_DETAIL);
+    sync(EMPTY_PLUGIN_DETAIL, null);
+  }
+
+  function retryLoad(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailureSig)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
   }
 
   function refresh(): void {
@@ -1023,27 +1052,26 @@ export function createPluginDetailStore(
     });
   }
 
-  function panelHit(hitIndex: number, mount?: string, revision?: number): void {
+  function panelHit(hitIndex: number, mount: string, revision: number): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
-    const panel = cur.panel;
-    const resolvedMount = mount !== undefined && mount.length > 0 ? mount : readPanelMount(panel);
-    const resolvedRevision =
-      revision !== undefined && Number.isFinite(revision) && revision >= 0
-        ? Math.floor(revision)
-        : panel !== null &&
-            panel.state === 'ready' &&
-            Number.isFinite(panel.revision) &&
-            panel.revision >= 0
-          ? Math.floor(panel.revision)
-          : undefined;
+    const trimmedMount = typeof mount === 'string' ? mount.trim() : '';
+    if (
+      trimmedMount.length === 0 ||
+      !Number.isSafeInteger(revision) ||
+      revision < 0 ||
+      !Number.isSafeInteger(hitIndex) ||
+      hitIndex < 0
+    ) {
+      return;
+    }
     emitIntent({
       kind: 'extensionAction',
       op: 'panelHit',
       id: cur.id,
       hitIndex,
-      ...(resolvedMount !== undefined ? { mount: resolvedMount } : {}),
-      ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
+      mount: trimmedMount,
+      revision,
     });
   }
 
@@ -1319,13 +1347,19 @@ export function createPluginDetailStore(
   }
 
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialHostLoadFailure);
+  } else if (initialHostLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialHostLoadFailure);
+    if (normalized !== null) {
+      loadFailureSig(normalized);
+    }
   }
 
   return {
     pluginId,
     present,
     loading,
+    loadFailure: loadFailureSig,
     mbx,
     item,
     activeItem,
@@ -1340,6 +1374,7 @@ export function createPluginDetailStore(
     removeButtonLabel,
     sync,
     reset,
+    retryLoad,
     refresh,
     toggleEnabled,
     removePlugin,

@@ -5,10 +5,9 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
+import type { FeedCardProjection } from '../../contracts/feed';
+import type { LoadIssue, PageFrame } from '../../contracts/page';
 import type {
-  FeedCardProjection,
-  M3LoadIssue,
-  M3PageFrame,
   SearchDirectJumpKind,
   SearchDirectJumpProjection,
   SearchFilterKey,
@@ -16,13 +15,14 @@ import type {
   SearchFilterRowProjection,
   SearchHotItemProjection,
   SearchLinkFallbackProjection,
+  SearchLinkTargetProjection,
   SearchLiveItemProjection,
   SearchPgcItemProjection,
   SearchProjection,
   SearchTabId,
   SearchTabProjection,
   SearchUserItemProjection,
-} from '../../contracts/m3';
+} from '../../contracts/search';
 import {
   UI_INTENT_LIMITS,
   clampUnicodeChars,
@@ -44,8 +44,8 @@ export type {
   FeedCardProjection,
   LoadFailure,
   LoadFailurePhase,
-  M3LoadIssue,
-  M3PageFrame,
+  LoadIssue,
+  PageFrame,
   SearchDirectJumpKind,
   SearchDirectJumpProjection,
   SearchFilterKey,
@@ -53,6 +53,7 @@ export type {
   SearchFilterRowProjection,
   SearchHotItemProjection,
   SearchLinkFallbackProjection,
+  SearchLinkTargetProjection,
   SearchLiveItemProjection,
   SearchPgcItemProjection,
   SearchProjection,
@@ -80,6 +81,8 @@ export interface SearchFilterDisclosureState {
 }
 
 export interface SearchDirectJumpView extends SearchDirectJumpProjection {
+  readonly busy: boolean;
+  readonly error: string | null;
   readonly title: string;
   readonly meta: string;
   readonly badge: string;
@@ -144,18 +147,20 @@ export const DEFAULT_SEARCH_TABS: readonly SearchTabProjection[] = Object.freeze
 const EMPTY_FILTER_ROWS: readonly SearchFilterRowProjection[] = Object.freeze([]);
 const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
 const EMPTY_HOT: readonly SearchHotItemProjection[] = Object.freeze([]);
-const EMPTY_ISSUES: readonly M3LoadIssue[] = Object.freeze([]);
+const EMPTY_ISSUES: readonly LoadIssue[] = Object.freeze([]);
 const EMPTY_VIDEOS: readonly FeedCardProjection[] = Object.freeze([]);
 const EMPTY_USERS: readonly SearchUserItemProjection[] = Object.freeze([]);
+const EMPTY_USER_VIEWS: readonly SearchUserItemView[] = Object.freeze([]);
 const EMPTY_PGC: readonly SearchPgcItemProjection[] = Object.freeze([]);
+const EMPTY_PGC_VIEWS: readonly SearchPgcItemView[] = Object.freeze([]);
 const EMPTY_LIVE: readonly SearchLiveItemProjection[] = Object.freeze([]);
+const EMPTY_LIVE_VIEWS: readonly SearchLiveItemView[] = Object.freeze([]);
 const EMPTY_OPTIMISTIC_FOLLOW: ReadonlyMap<string, boolean> = new Map();
 
 export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
-  idle: true,
-  linkPage: false,
-  fallback: false,
-  discovery: true,
+  literal: false,
+  linkFlag: false,
+  resultTab: '',
   query: '',
   draft: '',
   editing: false,
@@ -183,7 +188,7 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
   suggestions: EMPTY_STRINGS,
   activeSuggestion: null,
   directJump: null,
-  linkFallback: null,
+  linkTarget: null,
   issues: EMPTY_ISSUES,
   videos: EMPTY_VIDEOS,
   users: EMPTY_USERS,
@@ -236,7 +241,7 @@ export interface SearchStore {
   readonly showSubmitButton: Accessor<boolean>;
   readonly directJump: Accessor<SearchDirectJumpView | null>;
   readonly linkFallback: Accessor<SearchLinkFallbackView | null>;
-  readonly issues: Accessor<readonly M3LoadIssue[]>;
+  readonly issues: Accessor<readonly LoadIssue[]>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly videos: Accessor<readonly FeedCardProjection[]>;
   readonly users: Accessor<readonly SearchUserItemView[]>;
@@ -259,6 +264,7 @@ export interface SearchStore {
   ): void;
   reset(): void;
   setDraft(text: string): void;
+  syncDraftFromHost(text: string): void;
   focus(): void;
   blur(): void;
   cancel(): void;
@@ -284,8 +290,7 @@ export interface SearchStore {
 }
 
 /**
- * Computes the idle vertical offset above the centered search bar.
- * Matches `src/m3_projection.rs::idle_padding`:
+ * Computes the idle vertical offset above the centered search bar:
  * `clamp(viewportHeight * 0.24 - topInset, 0, max(0, viewportHeight - topInset - 344))`.
  */
 export function computeSearchIdlePadding(viewportHeight: number, topInset: number): number {
@@ -313,6 +318,21 @@ export function normalizeSearchTab(raw: unknown): SearchTabId {
   }
 }
 
+function normalizeResultTab(raw: unknown): SearchTabId | '' {
+  switch (raw) {
+    case 'video':
+    case 'bangumi':
+    case 'ft':
+    case 'live':
+    case 'user':
+      return raw;
+    case 'users':
+      return 'user';
+    default:
+      return '';
+  }
+}
+
 function formatPgcYear(pubtime: number): string {
   if (!Number.isFinite(pubtime) || pubtime <= 0) return '';
   const ms = pubtime < 1_000_000_000_000 ? pubtime * 1000 : pubtime;
@@ -321,15 +341,22 @@ function formatPgcYear(pubtime: number): string {
   return String(year);
 }
 
-/** Formats structured direct-jump metadata into Chinese display copy matching `m3_projection.rs`. */
-export function formatSearchDirectJump(jump: SearchDirectJumpProjection): SearchDirectJumpView {
+/** Formats structured direct-jump metadata into Chinese display copy for search direct-jump cards. */
+export function formatSearchDirectJump(
+  jump: SearchDirectJumpProjection,
+  state?: { readonly busy?: boolean | undefined; readonly error?: string | null | undefined },
+): SearchDirectJumpView {
+  const busy = state?.busy === true;
+  const error = state?.error ?? null;
   const hostPath = `${jump.displayHost}${jump.displayPath}`;
   const defaultBadge = jump.direct ? 'Enter 直达' : '点击直达';
 
   if (jump.kind === 'short') {
-    if (jump.busy) {
+    if (busy) {
       return {
         ...jump,
+        busy,
+        error,
         title: '正在解析 B 站短链…',
         meta: hostPath,
         badge: '解析中',
@@ -338,10 +365,12 @@ export function formatSearchDirectJump(jump: SearchDirectJumpProjection): Search
     }
     return {
       ...jump,
+      busy,
+      error,
       title: hostPath.length > 0 ? `解析并打开 B 站短链 ${hostPath}` : '解析并打开 B 站短链',
       meta: hostPath,
       badge: defaultBadge,
-      buttonLabel: jump.error !== null && jump.error.trim().length > 0 ? '重试' : '打开短链',
+      buttonLabel: error !== null && error.trim().length > 0 ? '重试' : '打开短链',
     };
   }
 
@@ -349,6 +378,8 @@ export function formatSearchDirectJump(jump: SearchDirectJumpProjection): Search
     const id = jump.targetId.trim();
     return {
       ...jump,
+      busy,
+      error,
       title: id.length > 0 ? `进入直播间 ${id}` : '进入直播间',
       meta: id,
       badge: defaultBadge,
@@ -372,6 +403,8 @@ export function formatSearchDirectJump(jump: SearchDirectJumpProjection): Search
   const baseTitle = id.length > 0 ? `${verb} ${id}` : verb;
   return {
     ...jump,
+    busy,
+    error,
     title: meta.length > 0 ? `${baseTitle}（${meta}）` : baseTitle,
     meta,
     badge: defaultBadge,
@@ -499,26 +532,20 @@ function sameDirectJump(
     a.displayPath === b.displayPath &&
     a.part === b.part &&
     a.startSecs === b.startSecs &&
-    a.busy === b.busy &&
-    a.error === b.error &&
     a.direct === b.direct
   );
 }
 
-function sameLinkFallback(
-  a: SearchLinkFallbackProjection | null,
-  b: SearchLinkFallbackProjection | null,
+function sameLinkTarget(
+  a: SearchLinkTargetProjection | null,
+  b: SearchLinkTargetProjection | null,
 ): boolean {
   if (a === b) return true;
   if (a === null || b === null) return false;
-  return (
-    a.query === b.query &&
-    a.resolvedTitle === b.resolvedTitle &&
-    a.canOpenTarget === b.canOpenTarget
-  );
+  return a.title === b.title && a.canOpenTarget === b.canOpenTarget;
 }
 
-function sameIssue(a: M3LoadIssue, b: M3LoadIssue): boolean {
+function sameIssue(a: LoadIssue, b: LoadIssue): boolean {
   return a.label === b.label && a.detail === b.detail;
 }
 
@@ -627,7 +654,13 @@ function parseGeneration(generation: number | string | null | undefined): number
 
 function isSearchProjectionCandidate(value: unknown): value is SearchProjection {
   if (value === null || typeof value !== 'object') return false;
-  return 'activeTab' in value || 'idle' in value || 'query' in value || 'filterRows' in value;
+  return (
+    'activeTab' in value ||
+    'literal' in value ||
+    'resultTab' in value ||
+    'query' in value ||
+    'filterRows' in value
+  );
 }
 
 interface ResolvedCreateArgs {
@@ -691,10 +724,11 @@ export function createSearchStore(
   const emitIntent = resolved.emitIntent;
   const suggestVisibleFn = resolved.suggestVisible;
 
-  const rawIdle = signal<boolean>(DEFAULT_SEARCH_PROJECTION.idle);
-  const rawLinkPage = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkPage);
-  const rawFallback = signal<boolean>(DEFAULT_SEARCH_PROJECTION.fallback);
-  const rawDiscovery = signal<boolean>(DEFAULT_SEARCH_PROJECTION.discovery);
+  const rawLiteral = signal<boolean>(DEFAULT_SEARCH_PROJECTION.literal);
+  const rawLinkFlag = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkFlag);
+  const rawResultTab = signal<SearchTabId | ''>(
+    normalizeResultTab(DEFAULT_SEARCH_PROJECTION.resultTab),
+  );
   const rawQuery = signal<string>(DEFAULT_SEARCH_PROJECTION.query);
   const draftSig = signal<string>(DEFAULT_SEARCH_PROJECTION.draft);
   const editingSig = signal<boolean>(DEFAULT_SEARCH_PROJECTION.editing);
@@ -724,8 +758,8 @@ export function createSearchStore(
   const rawActiveSuggestion = signal<number | null>(null);
   const suggestionsDismissedSig = signal<boolean>(false);
   const rawDirectJump = signal<SearchDirectJumpProjection | null>(null);
-  const rawLinkFallback = signal<SearchLinkFallbackProjection | null>(null);
-  const rawIssues = signal<readonly M3LoadIssue[]>(EMPTY_ISSUES);
+  const rawLinkTarget = signal<SearchLinkTargetProjection | null>(null);
+  const rawIssues = signal<readonly LoadIssue[]>(EMPTY_ISSUES);
   const rawLoadFailure = signal<LoadFailure | null>(null);
   const rawVideos = signal<readonly FeedCardProjection[]>(EMPTY_VIDEOS);
   const rawUsers = signal<readonly SearchUserItemProjection[]>(EMPTY_USERS);
@@ -746,10 +780,19 @@ export function createSearchStore(
   let lastSuggestSyncedQuery: string | null = null;
   let loadMoreInFlight = false;
 
-  const idle = computed<boolean>(() => rawIdle());
-  const linkPage = computed<boolean>(() => rawLinkPage());
-  const fallback = computed<boolean>(() => rawFallback());
-  const discovery = computed<boolean>(() => rawDiscovery());
+  const linkPage = computed<boolean>(() => {
+    const q = rawQuery();
+    if (rawLiteral() || q.length === 0) return false;
+    if (rawLinkFlag()) return true;
+    return rawLoading() && rawDirectJump()?.kind === 'short' && draftSig().trim() === q;
+  });
+  const idle = computed<boolean>(() => rawQuery().length === 0 || linkPage());
+  const fallback = computed<boolean>(
+    () => idle() && linkPage() && rawDirectJump() === null && draftSig().trim() === rawQuery(),
+  );
+  const discovery = computed<boolean>(
+    () => idle() && !fallback() && draftSig().trim().length === 0 && rawDirectJump() === null,
+  );
   const query = computed<string>(() => rawQuery());
   const draft = computed<string>(() => draftSig());
   const editing = computed<boolean>(() => editingSig());
@@ -818,27 +861,40 @@ export function createSearchStore(
   const history = computed<readonly string[]>(() => rawHistory());
   const hot = computed<readonly SearchHotItemProjection[]>(() => rawHot());
   const suggestions = computed<readonly string[]>(() => rawSuggestions());
-  const activeSuggestion = computed<number | null>(() => rawActiveSuggestion());
+  const activeSuggestion = computed<number | null>(() =>
+    suggestionsDismissedSig() ? null : rawActiveSuggestion(),
+  );
   const suggestionsDismissed = computed<boolean>(() => suggestionsDismissedSig());
 
   const directJump = computed<SearchDirectJumpView | null>(() => {
     const raw = rawDirectJump();
-    return raw !== null ? formatSearchDirectJump(raw) : null;
+    if (raw === null) return null;
+    const isLinkPage = linkPage();
+    const busy = raw.kind === 'short' && isLinkPage && rawLoading();
+    const error = isLinkPage ? (rawIssues()[0]?.detail ?? null) : null;
+    return formatSearchDirectJump(raw, { busy, error });
   });
   const linkFallback = computed<SearchLinkFallbackView | null>(() => {
-    const raw = rawLinkFallback();
-    if (raw === null) return null;
+    if (!fallback()) return null;
+    const target = rawLinkTarget();
+    if (target === null) return null;
     return {
-      ...raw,
+      query: rawQuery(),
+      resolvedTitle: target.title,
+      canOpenTarget: target.canOpenTarget,
       editLabel: SEARCH_LINK_EDIT_LABEL,
       keywordLabel: SEARCH_LINK_KEYWORD_LABEL,
     };
   });
 
-  const issues = computed<readonly M3LoadIssue[]>(() => rawIssues());
+  const issues = computed<readonly LoadIssue[]>(() => rawIssues());
   const loadFailure = computed<LoadFailure | null>(() => rawLoadFailure());
-  const videos = computed<readonly FeedCardProjection[]>(() => rawVideos());
+  const tabMatches = computed<boolean>(() => !idle() && activeTab() === rawResultTab());
+  const videos = computed<readonly FeedCardProjection[]>(() =>
+    tabMatches() && activeTab() === 'video' ? rawVideos() : EMPTY_VIDEOS,
+  );
   const users = computed<readonly SearchUserItemView[]>(() => {
+    if (!tabMatches() || activeTab() !== 'user') return EMPTY_USER_VIEWS;
     const list = rawUsers();
     const overrides = optimisticFollow();
     const off = followOffLabel();
@@ -852,8 +908,15 @@ export function createSearchStore(
       return formatSearchUser(effective, off, on);
     });
   });
-  const pgc = computed<readonly SearchPgcItemView[]>(() => rawPgc().map(formatSearchPgc));
-  const live = computed<readonly SearchLiveItemView[]>(() => rawLive().map(formatSearchLive));
+  const pgc = computed<readonly SearchPgcItemView[]>(() => {
+    if (!tabMatches()) return EMPTY_PGC_VIEWS;
+    const tab = activeTab();
+    if (tab !== 'bangumi' && tab !== 'ft') return EMPTY_PGC_VIEWS;
+    return rawPgc().map(formatSearchPgc);
+  });
+  const live = computed<readonly SearchLiveItemView[]>(() =>
+    tabMatches() && activeTab() === 'live' ? rawLive().map(formatSearchLive) : EMPTY_LIVE_VIEWS,
+  );
   const imeHeight = computed<number>(() => rawImeHeight());
   const coarse = computed<boolean>(() => rawCoarse());
   const initialScrollY = computed<number>(() => rawInitialScrollY());
@@ -877,9 +940,10 @@ export function createSearchStore(
   const showSubmitButton = computed<boolean>(() => editing() && draft().trim().length > 0);
 
   const currentResultCount = computed<number>(() => {
+    if (!tabMatches()) return 0;
     switch (activeTab()) {
       case 'video':
-        return videos().length;
+        return rawVideos().length;
       case 'user':
         return rawUsers().length;
       case 'bangumi':
@@ -925,10 +989,30 @@ export function createSearchStore(
     const nextGen = parseGeneration(generation);
 
     const prevTab = untrack(rawActiveTab);
-    const nextIdle = Boolean(next.idle);
+    const nextLiteral = Boolean(next.literal);
+    const nextLinkFlag = Boolean(next.linkFlag);
+    const nextResultTab = normalizeResultTab(next.resultTab);
+    const nextLoading = Boolean(next.loading);
+    const nextDirectJump = next.directJump ?? null;
+    const nextLinkTarget = next.linkTarget ?? null;
     const nextProjectionEditing = Boolean(next.editing);
     const routeQueryChanged = !hasSynced || next.query !== lastSyncedQuery;
     const tabChanged = hasSynced && nextTab !== prevTab;
+    const effectiveDraft = !hasSynced
+      ? next.draft.length > 0
+        ? next.draft
+        : next.query
+      : routeQueryChanged
+        ? next.query
+        : !untrack(editingSig) && !localDraftDirty && next.draft !== lastSyncedProjectionDraft
+          ? next.draft
+          : untrack(draftSig);
+    const nextLinkPage =
+      !nextLiteral &&
+      next.query.length > 0 &&
+      (nextLinkFlag ||
+        (nextLoading && nextDirectJump?.kind === 'short' && effectiveDraft.trim() === next.query));
+    const nextIdle = next.query.length === 0 || nextLinkPage;
     const idleChanged = !hasSynced || nextIdle !== lastSyncedIdle;
     const projectionEditingChanged =
       !hasSynced || nextProjectionEditing !== lastSyncedProjectionEditing;
@@ -950,12 +1034,10 @@ export function createSearchStore(
       // - Route query change (history/hot click, submit, navigation) adopts the new route query.
       // - During normal redraws with unchanged query, never clobber an active/dirty TS draft.
       if (!hasSynced) {
-        const initialDraft = next.draft.length > 0 ? next.draft : next.query;
-        if (untrack(draftSig) !== initialDraft) draftSig(initialDraft);
+        if (untrack(draftSig) !== effectiveDraft) draftSig(effectiveDraft);
         localDraftDirty = false;
       } else if (routeQueryChanged) {
-        const nextDraft = next.query;
-        if (untrack(draftSig) !== nextDraft) draftSig(nextDraft);
+        if (untrack(draftSig) !== effectiveDraft) draftSig(effectiveDraft);
         localDraftDirty = false;
         lastSuggestSyncedQuery = null;
         if (untrack(suggestionsDismissedSig)) suggestionsDismissedSig(false);
@@ -984,10 +1066,9 @@ export function createSearchStore(
         optimisticFollow(nextFollow);
       }
 
-      if (untrack(rawIdle) !== nextIdle) rawIdle(nextIdle);
-      if (untrack(rawLinkPage) !== Boolean(next.linkPage)) rawLinkPage(Boolean(next.linkPage));
-      if (untrack(rawFallback) !== Boolean(next.fallback)) rawFallback(Boolean(next.fallback));
-      if (untrack(rawDiscovery) !== Boolean(next.discovery)) rawDiscovery(Boolean(next.discovery));
+      if (untrack(rawLiteral) !== nextLiteral) rawLiteral(nextLiteral);
+      if (untrack(rawLinkFlag) !== nextLinkFlag) rawLinkFlag(nextLinkFlag);
+      if (untrack(rawResultTab) !== nextResultTab) rawResultTab(nextResultTab);
       if (untrack(rawQuery) !== next.query) rawQuery(next.query);
       if (untrack(rawComposing) !== Boolean(next.composing)) rawComposing(Boolean(next.composing));
       if (untrack(rawActiveTab) !== nextTab) rawActiveTab(nextTab);
@@ -1015,7 +1096,7 @@ export function createSearchStore(
       if (untrack(rawFollowOnLabel) !== next.followOnLabel) {
         rawFollowOnLabel(next.followOnLabel);
       }
-      if (untrack(rawLoading) !== Boolean(next.loading)) rawLoading(Boolean(next.loading));
+      if (untrack(rawLoading) !== nextLoading) rawLoading(nextLoading);
       if (untrack(rawPending) !== Boolean(next.pending)) rawPending(Boolean(next.pending));
       if (untrack(rawHasMore) !== Boolean(next.hasMore)) rawHasMore(Boolean(next.hasMore));
       if (untrack(rawHistoryEnabled) !== Boolean(next.historyEnabled)) {
@@ -1036,11 +1117,11 @@ export function createSearchStore(
       if (untrack(rawActiveSuggestion) !== nextActiveSuggestion) {
         rawActiveSuggestion(nextActiveSuggestion);
       }
-      if (!sameDirectJump(untrack(rawDirectJump), next.directJump)) {
-        rawDirectJump(next.directJump);
+      if (!sameDirectJump(untrack(rawDirectJump), nextDirectJump)) {
+        rawDirectJump(nextDirectJump);
       }
-      if (!sameLinkFallback(untrack(rawLinkFallback), next.linkFallback)) {
-        rawLinkFallback(next.linkFallback);
+      if (!sameLinkTarget(untrack(rawLinkTarget), nextLinkTarget)) {
+        rawLinkTarget(nextLinkTarget);
       }
       if (!sameArrayBy(untrack(rawIssues), next.issues, sameIssue)) {
         rawIssues(next.issues.length === 0 ? EMPTY_ISSUES : next.issues.slice());
@@ -1083,10 +1164,9 @@ export function createSearchStore(
     loadMoreInFlight = false;
 
     batch(() => {
-      rawIdle(DEFAULT_SEARCH_PROJECTION.idle);
-      rawLinkPage(DEFAULT_SEARCH_PROJECTION.linkPage);
-      rawFallback(DEFAULT_SEARCH_PROJECTION.fallback);
-      rawDiscovery(DEFAULT_SEARCH_PROJECTION.discovery);
+      rawLiteral(DEFAULT_SEARCH_PROJECTION.literal);
+      rawLinkFlag(DEFAULT_SEARCH_PROJECTION.linkFlag);
+      rawResultTab('');
       rawQuery(DEFAULT_SEARCH_PROJECTION.query);
       draftSig(DEFAULT_SEARCH_PROJECTION.draft);
       editingSig(DEFAULT_SEARCH_PROJECTION.editing);
@@ -1116,7 +1196,7 @@ export function createSearchStore(
       rawActiveSuggestion(null);
       suggestionsDismissedSig(false);
       rawDirectJump(null);
-      rawLinkFallback(null);
+      rawLinkTarget(null);
       rawIssues(EMPTY_ISSUES);
       rawLoadFailure(null);
       rawVideos(EMPTY_VIDEOS);
@@ -1165,6 +1245,19 @@ export function createSearchStore(
     }
   }
 
+  function syncDraftFromHost(text: string): void {
+    const bounded = clampUnicodeChars(text, UI_INTENT_LIMITS.editDraft);
+    localDraftDirty = true;
+    batch(() => {
+      if (untrack(draftSig) !== bounded) {
+        draftSig(bounded);
+      }
+      if (untrack(suggestionsDismissedSig)) {
+        suggestionsDismissedSig(false);
+      }
+    });
+  }
+
   function focus(): void {
     batch(() => {
       if (!untrack(editingSig)) editingSig(true);
@@ -1185,11 +1278,13 @@ export function createSearchStore(
   function submit(overrideQuery?: string): void {
     const raw = overrideQuery !== undefined ? overrideQuery : untrack(draftSig);
     const bounded = clampUnicodeChars(raw, UI_INTENT_LIMITS.editDraft);
+    const acceptSuggestion =
+      overrideQuery === undefined && untrack(showSuggestions) && untrack(activeSuggestion) !== null;
     if (overrideQuery !== undefined && untrack(draftSig) !== bounded) {
       draftSig(bounded);
     }
     localDraftDirty = false;
-    emitIntent({ kind: 'searchAction', op: 'submit', query: bounded });
+    emitIntent({ kind: 'searchAction', op: 'submit', query: bounded, acceptSuggestion });
   }
 
   function clearInput(): void {
@@ -1262,26 +1357,31 @@ export function createSearchStore(
   }
 
   function dismissSuggestions(): void {
-    if (!untrack(suggestionsDismissedSig)) {
-      suggestionsDismissedSig(true);
-    }
+    batch(() => {
+      if (!untrack(suggestionsDismissedSig)) {
+        suggestionsDismissedSig(true);
+      }
+      if (untrack(rawActiveSuggestion) !== null) {
+        rawActiveSuggestion(null);
+      }
+    });
   }
 
   function openDirectJump(overrideQuery?: string): void {
-    const jump = untrack(rawDirectJump);
+    const jump = untrack(directJump);
     if (jump !== null && jump.busy) return;
     const raw =
       overrideQuery !== undefined
         ? overrideQuery
         : untrack(draftSig).trim().length > 0
           ? untrack(draftSig)
-          : (untrack(rawLinkFallback)?.query ?? untrack(rawQuery));
+          : (untrack(linkFallback)?.query ?? untrack(rawQuery));
     const bounded = clampUnicodeChars(raw, UI_INTENT_LIMITS.editDraft);
     emitIntent({ kind: 'searchAction', op: 'openDirectJump', query: bounded });
   }
 
   function editLinkQuery(): void {
-    const target = untrack(rawLinkFallback)?.query || untrack(rawQuery);
+    const target = untrack(linkFallback)?.query || untrack(rawQuery);
     const bounded = clampUnicodeChars(target, UI_INTENT_LIMITS.editDraft);
     localDraftDirty = true;
     batch(() => {
@@ -1425,6 +1525,7 @@ export function createSearchStore(
     sync,
     reset,
     setDraft,
+    syncDraftFromHost,
     focus,
     blur,
     cancel,

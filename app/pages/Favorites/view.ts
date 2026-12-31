@@ -16,7 +16,8 @@ import {
   type VirtualListController,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type { FavoritesMode, FavoritesProjection, M4PageFrame } from '../../contracts/m4';
+import type { FavoritesMode, FavoritesProjection } from '../../contracts/favorites';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -114,7 +115,7 @@ export interface FavoritesViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M4PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: FavoritesStore;

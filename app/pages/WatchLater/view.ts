@@ -21,7 +21,8 @@ import {
   type VirtualListController,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type { M4PageFrame, WatchLaterProjection } from '../../contracts/m4';
+import type { PageFrame } from '../../contracts/page';
+import type { WatchLaterProjection } from '../../contracts/watchLater';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -106,7 +107,7 @@ export interface WatchLaterViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M4PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: WatchLaterStore;
@@ -562,14 +563,13 @@ export function toWatchLaterProjection(address: WatchLaterPageAddress): WatchLat
     pending: snap?.pending === true,
     filterPending,
     totalCount: 0,
-    watchedCount: 0,
     items: [],
     coarse: address.coarse === true,
     initialScrollY: 0,
   };
 }
 
-export function readWatchLaterFrame(address: WatchLaterPageAddress): M4PageFrame {
+export function readWatchLaterFrame(address: WatchLaterPageAddress): PageFrame {
   const f = address.snapshot?.frame;
   if (f !== undefined) {
     return {

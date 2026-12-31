@@ -39,7 +39,7 @@ import {
   type DownloadItemView,
   type DownloadsPageStore,
 } from '../../stores/downloads';
-import { TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
+import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 
 export const DOWNLOADS_CARD_RADIUS = 16;
 export const DOWNLOADS_MOBILE_BREAKPOINT = 600;
@@ -222,11 +222,11 @@ export function renderDownloadRow(
 
   const estimatedActionsWidth = computed(() => {
     if (ctx.store.batchMode()) return 0;
-    const c = ctlHeight();
+    const hitW = Math.max(HIT_TARGET_MIN, ctlHeight());
     const g = actionGap();
-    if (completed()) return c;
-    if (failed()) return c + g + 78;
-    return c * 2 + g;
+    if (completed()) return hitW;
+    if (failed()) return hitW + g + 78;
+    return hitW * 2 + g;
   });
 
   const copyMaxWidth = computed(() => {
@@ -530,7 +530,8 @@ export function renderDownloadRow(
                   IconActionButton(activeCtrlScope, {
                     icon: () => (paused() ? 'play' : 'pause'),
                     label: () => `${paused() ? '继续' : '暂停'} ${item().title}`,
-                    size: ctlHeight,
+                    size: fixed(HIT_TARGET_MIN),
+                    visualSize: ctlHeight,
                     iconSize: fixed(16),
                     tone: fixed('ghost'),
                     palette: ctx.palette,
@@ -566,7 +567,8 @@ export function renderDownloadRow(
               IconActionButton(incompleteScope, {
                 icon: fixed('close'),
                 label: () => `${item().removeKind === 'remove' ? '删除' : '取消'} ${item().title}`,
-                size: ctlHeight,
+                size: fixed(HIT_TARGET_MIN),
+                visualSize: ctlHeight,
                 iconSize: fixed(16),
                 tone: fixed('ghost'),
                 palette: ctx.palette,
@@ -580,7 +582,8 @@ export function renderDownloadRow(
               IconActionButton(doneActScope, {
                 icon: fixed('trash'),
                 label: () => `删除 ${item().title}`,
-                size: ctlHeight,
+                size: fixed(HIT_TARGET_MIN),
+                visualSize: ctlHeight,
                 iconSize: fixed(16),
                 tone: fixed('ghost'),
                 palette: ctx.palette,
@@ -749,7 +752,7 @@ export function buildSkeletonCard(
   const copyW = computed(() => {
     const inner = Math.max(80, props.contentWidth() - padX() * 2);
     if (isSmall()) return Math.max(40, inner - thumbW() - 10);
-    return Math.max(40, inner - thumbW() - 14 - ctlHeight() - 12);
+    return Math.max(40, inner - thumbW() - 14 - Math.max(HIT_TARGET_MIN, ctlHeight()) - 12);
   });
 
   return Card(

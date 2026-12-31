@@ -21,7 +21,8 @@ import {
   type VirtualListController,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type { DownloadsProjection, M2PageFrame } from '../../contracts/m2';
+import type { DownloadsProjection } from '../../contracts/downloads';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -78,7 +79,7 @@ export interface DownloadsViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: DownloadsPageStore;
@@ -96,7 +97,7 @@ export interface DownloadsContentGeometry {
 
 export function computeDownloadsContentGeometry(
   width: number,
-  frame: M2PageFrame,
+  frame: PageFrame,
 ): DownloadsContentGeometry {
   const contentWidth = Math.max(1, Math.min(frame.width, DOWNLOADS_MAX_WIDTH));
   const paddingLeft = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);

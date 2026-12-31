@@ -21,11 +21,11 @@ import {
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { VirtualListController } from '../../components';
 import type {
-  M2PageFrame,
   MessageControlProjection,
   MessageItemProjection,
   MessagesProjection,
-} from '../../contracts/m2';
+} from '../../contracts/messages';
+import type { PageFrame } from '../../contracts/page';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
@@ -75,7 +75,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number, maxContent?: number): M2PageFrame {
+function makeFrame(width: number, height: number, maxContent?: number): PageFrame {
   const edge = edgeMargin(width);
   const rail = width > 750 ? 60 + edge : 0;
   const left = edge + rail;
@@ -787,7 +787,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const width = signal(390);
     const height = signal(844);
     const viewportHeight = signal(844);
-    const frame = signal<M2PageFrame>(makeFrame(390, 844));
+    const frame = signal<PageFrame>(makeFrame(390, 844));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -851,7 +851,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const height = signal(800);
     const viewportHeight = signal(800);
     // Deliberately pass frame wider than 976 to verify maxWidth 976 clamping
-    const frame = signal<M2PageFrame>({
+    const frame = signal<PageFrame>({
       x: 100,
       y: 32,
       width: 1160,
@@ -1016,7 +1016,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const width = signal(760);
     const height = signal(800);
     const viewportHeight = signal(800);
-    const frame = signal<M2PageFrame>(makeFrame(760, 800));
+    const frame = signal<PageFrame>(makeFrame(760, 800));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1082,7 +1082,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const width = signal(390);
     const height = signal(844);
     const viewportHeight = signal(844);
-    const frame = signal<M2PageFrame>(makeFrame(390, 844));
+    const frame = signal<PageFrame>(makeFrame(390, 844));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1208,7 +1208,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const width = signal(390);
     const height = signal(720);
     const viewportHeight = signal(720);
-    const frame = signal<M2PageFrame>(makeFrame(390, 720));
+    const frame = signal<PageFrame>(makeFrame(390, 720));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1335,7 +1335,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const width = signal(760);
     const height = signal(800);
     const viewportHeight = signal(800);
-    const frame = signal<M2PageFrame>(makeFrame(760, 800));
+    const frame = signal<PageFrame>(makeFrame(760, 800));
     const dark = signal(false);
     const reduced = signal(false);
 

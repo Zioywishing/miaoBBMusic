@@ -172,7 +172,6 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
 
   const isUnavailable = computed(() => props.item().unavailable);
   const isOpenable = computed(() => !props.item().unavailable && props.item().canOpen);
-  const isTouch = computed(() => props.mobile() || props.coarse());
   const coverRadius = computed(() => (props.mobile() ? 8 : RADIUS.thumb));
   const progressRatio = computed(() => props.item().progress);
   const durationText = computed(() =>
@@ -193,12 +192,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
     return cur.hasMenu ? 'menu' : null;
   });
 
-  const actionButtonSize = computed(() => {
-    const kind = actionKind();
-    if (kind === null) return 0;
-    if (kind === 'remove') return HIT_TARGET_MIN;
-    return isTouch() ? HIT_TARGET_MIN : 36;
-  });
+  const actionButtonSize = computed(() => (actionKind() !== null ? HIT_TARGET_MIN : 0));
 
   const mobileGap = computed(() => (props.small() ? 10 : 12));
   const captionWidth = computed(() => {
@@ -476,7 +470,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
 
       return IconActionButton(btnScope, {
         icon: fixed('more'),
-        size: actionButtonSize,
+        size: fixed(HIT_TARGET_MIN),
         visualSize: fixed(30),
         iconSize: fixed(16),
         tone: fixed('ghost'),

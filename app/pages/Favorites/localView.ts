@@ -138,7 +138,7 @@ export function LocalDetailPane(
                 trailingIcon: fixed('down'),
                 variant: fixed('soft'),
                 height: props.ctlHeight,
-                maxWidth: () => Math.max(96, innerW() - 48),
+                maxWidth: () => Math.max(96, innerW() - (HIT_TARGET_MIN + 8)),
                 style: () => (wrapToolbar() ? { flexGrow: 1 } : undefined),
                 palette: props.palette,
                 interactions: props.interactions,
@@ -152,7 +152,8 @@ export function LocalDetailPane(
                   IconActionButton(plusScope, {
                     icon: fixed('plus'),
                     iconSize: fixed(17.6),
-                    size: props.ctlHeight,
+                    size: fixed(HIT_TARGET_MIN),
+                    visualSize: props.ctlHeight,
                     tone: fixed('ghost'),
                     label: fixed('新建子收藏夹'),
                     palette: props.palette,

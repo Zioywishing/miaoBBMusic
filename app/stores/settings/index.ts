@@ -1,4 +1,10 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
 import type {
   SettingsBlockKeyword,
   SettingsBlockUp,
@@ -6,7 +12,7 @@ import type {
   SettingsDiagnosticsPlugin,
   SettingsDiagnosticsProjection,
   SettingsProjection,
-} from '../../contracts/m2';
+} from '../../contracts/settings';
 import { logoutPrompt } from '../../features/account/logout';
 import { livePreferences } from '../../features/playback/quality';
 import {
@@ -91,6 +97,7 @@ export interface SettingsStoreInput {
   readonly fallbackCoarse?: boolean | undefined;
   readonly fallbackMediaCacheBytes?: number | null | undefined;
   readonly fallbackRulesCount?: number | null | undefined;
+  readonly loadFailure?: LoadFailure | null | undefined;
 }
 
 export interface SettingsAccountView {
@@ -138,6 +145,7 @@ export interface SettingsStore {
   readonly account: Accessor<SettingsAccountView>;
   readonly pending: Accessor<boolean>;
   readonly loading: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly coarse: Accessor<boolean>;
   readonly values: Accessor<Readonly<Record<string, string | number | boolean | null>>>;
   readonly mediaCacheBytes: Accessor<number | null>;
@@ -165,6 +173,7 @@ export interface SettingsStore {
   readonly canAddUp: Accessor<boolean>;
   sync(input: SettingsStoreInput): void;
   reset(): void;
+  retryLoad(phase?: LoadFailurePhase): void;
   openAccount(): void;
   logout(): void;
   openHubLink(target: SettingsHubLinkTarget): void;
@@ -648,6 +657,7 @@ export class Settings {
     const avatarAssetSig = signal('');
     const pendingSig = signal(false);
     const loadingSig = signal(false);
+    const loadFailureSig = signal<LoadFailure | null>(null);
     const coarseSig = signal(false);
     const forceDarkSig = signal(false);
     const mediaCacheBytesSig = signal<number | null>(null);
@@ -881,6 +891,7 @@ export class Settings {
       const nextRules = p !== null ? p.rulesCount : (input.fallbackRulesCount ?? null);
       const nextDiagnostics = p !== null ? p.diagnostics : null;
       const nextBlocklist = p !== null ? p.blocklist : null;
+      const nextLoadFailure = normalizeLoadFailure(input.loadFailure);
 
       const sectionChanged = untrack(sectionSig) !== nextSection;
 
@@ -900,6 +911,9 @@ export class Settings {
         if (untrack(avatarAssetSig) !== nextAvatar) avatarAssetSig(nextAvatar);
         if (untrack(pendingSig) !== nextPending) pendingSig(nextPending);
         if (untrack(loadingSig) !== nextLoading) loadingSig(nextLoading);
+        if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+          loadFailureSig(nextLoadFailure);
+        }
         if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
         if (untrack(forceDarkSig) !== nextForceDark) forceDarkSig(nextForceDark);
         if (untrack(mediaCacheBytesSig) !== nextMediaCacheBytes) {
@@ -924,6 +938,7 @@ export class Settings {
         if (untrack(avatarAssetSig) !== '') avatarAssetSig('');
         if (untrack(pendingSig)) pendingSig(false);
         if (untrack(loadingSig)) loadingSig(false);
+        if (untrack(loadFailureSig) !== null) loadFailureSig(null);
         if (untrack(coarseSig)) coarseSig(false);
         if (untrack(forceDarkSig)) forceDarkSig(false);
         if (untrack(mediaCacheBytesSig) !== null) mediaCacheBytesSig(null);
@@ -936,6 +951,15 @@ export class Settings {
         if (untrack(showAllKeywordsSig)) showAllKeywordsSig(false);
         if (untrack(showAllUpsSig)) showAllUpsSig(false);
       });
+    };
+
+    const retryLoad = (phase?: LoadFailurePhase): void => {
+      const resolvedPhase = phase ?? untrack(loadFailureSig)?.phase;
+      if (resolvedPhase !== undefined) {
+        emitIntent({ kind: 'retry', phase: resolvedPhase });
+      } else {
+        emitIntent({ kind: 'retry' });
+      }
     };
 
     const openAccount = (): void => {
@@ -1158,6 +1182,7 @@ export class Settings {
       account,
       pending: pendingSig,
       loading: loadingSig,
+      loadFailure: loadFailureSig,
       coarse: coarseSig,
       values,
       mediaCacheBytes: mediaCacheBytesSig,
@@ -1185,6 +1210,7 @@ export class Settings {
       canAddUp,
       sync,
       reset,
+      retryLoad,
       openAccount,
       logout,
       openHubLink,
@@ -1209,6 +1235,12 @@ export class Settings {
     };
   }
 
+  get loadFailure(): Accessor<LoadFailure | null> {
+    return this.page.loadFailure;
+  }
+  retryLoad(phase?: LoadFailurePhase): void {
+    this.page.retryLoad(phase);
+  }
   get revision() {
     return this.rev;
   }

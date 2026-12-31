@@ -159,8 +159,9 @@ export interface LimTextInputGlobal {
   ): ViewportScrollResult;
   focus?(id: number, node: NodeHandle, options: TextInputHostFocusOptions): void;
   blur?(id: number): void;
-  detach?(id: number): void;
+  detach?(id?: number | null): void;
   notifyProgrammaticSync?(id: number): void;
+  usesNativeEditor?(): boolean;
 }
 
 export interface TextInputControllerHandle {
@@ -289,6 +290,14 @@ const DEFAULT_MAX_UNDO_STEPS = 64;
 
 export function hostTextInput(): LimTextInputGlobal | null {
   return g.__lim_text_input ?? null;
+}
+
+export function usesNativeEditor(): boolean {
+  return g.__lim_text_input?.usesNativeEditor?.() === true;
+}
+
+export function detachActiveHostTextInput(): void {
+  g.__lim_text_input?.detach?.(null);
 }
 
 function buildNativeConfig(config?: TextDocumentConfig): TextDocumentConfig | undefined {

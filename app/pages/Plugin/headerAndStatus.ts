@@ -19,7 +19,7 @@ import {
   Skeleton,
   Text,
 } from '../../components';
-import type { PluginDetailItemProjection } from '../../contracts/m2';
+import type { PluginDetailItemProjection } from '../../contracts/plugins';
 import {
   clampUnit,
   formatModelSize,

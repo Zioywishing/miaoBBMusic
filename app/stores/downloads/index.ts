@@ -13,7 +13,7 @@ import type {
   DownloadStatus,
   DownloadsProjection,
   DownloadTabId,
-} from '../../contracts/m2';
+} from '../../contracts/downloads';
 import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
 import {
   clamp01,
@@ -21,7 +21,12 @@ import {
   sanitizeCount,
   sanitizeNonNegative,
 } from '../../utils/collections';
-import { formatBinaryBytes, formatDownloadMeta, formatQuotaBytes } from '../../utils/format';
+import {
+  classifyDownloadError,
+  formatBinaryBytes,
+  formatDownloadMeta,
+  formatQuotaBytes,
+} from '../../utils/format';
 import type { TsOverlayStore } from '../overlay';
 
 export type {
@@ -599,8 +604,9 @@ function sameRawDownloadItem(a: DownloadItemProjection, b: DownloadItemProjectio
     a.totalBytes === b.totalBytes &&
     a.downloadedBytes === b.downloadedBytes &&
     a.speedBytesPerSec === b.speedBytesPerSec &&
-    (a.errorKind ?? null) === (b.errorKind ?? null) &&
-    (a.safeErrorMessage ?? null) === (b.safeErrorMessage ?? null)
+    (a.errorCode ?? null) === (b.errorCode ?? null) &&
+    (a.httpStatus ?? null) === (b.httpStatus ?? null) &&
+    (a.errorMessage ?? null) === (b.errorMessage ?? null)
   );
 }
 
@@ -622,9 +628,14 @@ function sameTaskMap(
 }
 
 function deriveItemView(raw: DownloadItemProjection): DownloadItemView {
+  const classified =
+    raw.status === 'failed'
+      ? classifyDownloadError(raw.errorCode, raw.httpStatus, raw.errorMessage)
+      : null;
   const meta = formatDownloadMeta({
     ...raw,
-    errorKind: raw.errorKind ?? undefined,
+    errorKind: classified?.kind,
+    safeErrorMessage: classified?.message ?? null,
   });
   return {
     ...raw,

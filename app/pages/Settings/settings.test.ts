@@ -18,13 +18,13 @@ import {
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { TextInputInstance } from '../../components';
+import type { PageFrame } from '../../contracts/page';
 import type {
-  M2PageFrame,
   SettingsBlockKeyword,
   SettingsBlockUp,
   SettingsDiagnosticsProjection,
   SettingsProjection,
-} from '../../contracts/m2';
+} from '../../contracts/settings';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
@@ -76,7 +76,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number): M2PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const edge = edgeMargin(width);
   const rail = width > 750 ? 60 + edge : 0;
   const left = edge + rail;
@@ -720,7 +720,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(390);
     const height = signal(844);
     const viewportHeight = signal(844);
-    const frame = signal<M2PageFrame>(makeFrame(390, 844));
+    const frame = signal<PageFrame>(makeFrame(390, 844));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -900,7 +900,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(800);
     const height = signal(900);
     const viewportHeight = signal(900);
-    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const frame = signal<PageFrame>(makeFrame(800, 900));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -991,7 +991,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(800);
     const height = signal(900);
     const viewportHeight = signal(900);
-    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const frame = signal<PageFrame>(makeFrame(800, 900));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1151,7 +1151,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(800);
     const height = signal(900);
     const viewportHeight = signal(900);
-    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const frame = signal<PageFrame>(makeFrame(800, 900));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1340,7 +1340,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(800);
     const height = signal(900);
     const viewportHeight = signal(900);
-    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const frame = signal<PageFrame>(makeFrame(800, 900));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1759,7 +1759,9 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
         blurCalls.push(id);
       },
       detach(id) {
-        detachCalls.push(id);
+        if (id != null) {
+          detachCalls.push(id);
+        }
       },
       notifyProgrammaticSync(id) {
         programmaticSyncCalls.push(id);
@@ -1769,7 +1771,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     const width = signal(800);
     const height = signal(900);
     const viewportHeight = signal(900);
-    const frame = signal<M2PageFrame>(makeFrame(800, 900));
+    const frame = signal<PageFrame>(makeFrame(800, 900));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -1857,6 +1859,174 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     expect(detachCalls).toEqual([controllerId]);
     expect(blurCalls).toEqual([]);
     expect(getPrimaryScrollId()).toBeNull();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('C1-05: renders full RetryState for unready remote sections and non-blocking top banner for local/refresh failures', () => {
+    const harness = setupHarness(800, 900);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      projection: SettingsProjection,
+      loadFailure: SettingsPageAddress['loadFailure'] = null,
+    ): SettingsPageAddress => ({
+      w: 800,
+      h: 900,
+      viewportHeight: 900,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'settings',
+      params: projection.section.length > 0 ? { section: projection.section } : null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: 'g1',
+      snapshot: {
+        frame: makeFrame(800, 900),
+        settingsData: projection,
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '77',
+      },
+    });
+
+    const settingsOwner = new Settings({ emitIntent: emitUiIntent });
+    const addrSig = signal<SettingsPageAddress>(
+      makeAddress(
+        makeProjection({
+          section: 'blocklist',
+          blocklist: { ready: false, keywords: [], ups: [] },
+        }),
+        { phase: 'initial', message: '屏蔽列表加载失败', retryable: true },
+      ),
+    );
+
+    let mountedSync: ((next: SettingsPageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountSettingsPage(scope, {
+          address: addrSig,
+          dark: signal(false),
+          reduced: signal(false),
+          interactions: harness.interactions,
+          stores: { settings: settingsOwner.page },
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Unready remote blocklist + initial failure -> full RetryState (H2, suppresses section fallback)
+    const findLiveA11y = (pred: (s: LimA11yNodeSpec) => boolean): NodeHandle[] =>
+      harness.findA11yNodes(pred).filter((n) => harness.mock.core.engine.containsNode(n));
+
+    expect(settingsOwner.loadFailure()).toEqual({
+      phase: 'initial',
+      message: '屏蔽列表加载失败',
+      retryable: true,
+    });
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 2 && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.label === '屏蔽列表加载失败')).toHaveLength(1);
+    expect(findLiveA11y((s) => s.role === A11yRole.TextInput)).toHaveLength(0);
+
+    const retryBtn1 = findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')[0]!;
+    expect(harness.interactions.dispatchClick(retryBtn1)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Unready remote diagnostics + initial failure -> full RetryState (H2)
+    const diagFailAddr = makeAddress(
+      makeProjection({
+        section: 'diagnostics',
+        diagnostics: makeDiagnostics({ ready: false }),
+      }),
+      { phase: 'initial', message: '诊断信息读取失败', retryable: true },
+    );
+    addrSig(diagFailAddr);
+    mountedSync!(diagFailAddr);
+    flushAll();
+
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 2 && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.label === '诊断信息读取失败')).toHaveLength(1);
+    expect(findLiveA11y((s) => s.role === A11yRole.Button && s.label === '检查更新')).toHaveLength(
+      0,
+    );
+    const retryBtn2 = findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')[0]!;
+    expect(harness.interactions.dispatchClick(retryBtn2)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 3. Ready remote blocklist + refresh failure -> top banner (H3) keeps blocklist controls interactive
+    const blocklistRefreshAddr = makeAddress(
+      makeProjection({
+        section: 'blocklist',
+        blocklist: { ready: true, keywords: [], ups: [] },
+      }),
+      { phase: 'refresh', message: '屏蔽规则同步失败', retryable: true },
+    );
+    addrSig(blocklistRefreshAddr);
+    mountedSync!(blocklistRefreshAddr);
+    flushAll();
+
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 3 && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.role === A11yRole.TextInput)).toHaveLength(1);
+    const retryBtn3 = findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')[0]!;
+    expect(harness.interactions.dispatchClick(retryBtn3)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 4. Local preferences section (appearance) + initial failure -> top banner (H3) does NOT block local theme toggles
+    const localFailAddr = makeAddress(makeProjection({ section: 'appearance' }), {
+      phase: 'initial',
+      message: '远端配置拉取失败',
+      retryable: true,
+    });
+    addrSig(localFailAddr);
+    mountedSync!(localFailAddr);
+    flushAll();
+
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 3 && s.label === '加载失败'),
+    ).toHaveLength(1);
+    const darkThemeBtn = findLiveA11y((s) => s.role === A11yRole.Button && s.label === '深色')[0]!;
+    expect(harness.interactions.dispatchClick(darkThemeBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'settingsUpdate', key: 'themeMode', value: 'dark' }]);
+    intents.length = 0;
+
+    const retryBtn4 = findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')[0]!;
+    expect(harness.interactions.dispatchClick(retryBtn4)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 5. Clearing failure via sync/reset removes RetryState cleanly with zero leaks on unmount
+    settingsOwner.page.reset();
+    flushAll();
+    expect(settingsOwner.loadFailure()).toBeNull();
+    expect(findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
     expect(harness.mock.liveNodeCount()).toBe(1);
     expect(harness.mock.core.engine.slotCount()).toBe(0);
   });

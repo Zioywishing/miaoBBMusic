@@ -496,8 +496,9 @@ test('singleton DomainStores share DownloadsDomain state and reset atomically on
         downloadedBytes: 1024,
         totalBytes: 1024,
         speedBytesPerSec: 0,
-        errorKind: null,
-        safeErrorMessage: null,
+        errorCode: null,
+        httpStatus: null,
+        errorMessage: null,
       },
     ],
   });

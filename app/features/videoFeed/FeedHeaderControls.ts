@@ -34,7 +34,7 @@ import {
 } from '@lim/ui-core';
 import { A11yRole, useA11y, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { Button, Column, Flex, Icon, ScrollView, Skeleton, Text } from '../../components';
-import type { M3LoadIssue } from '../../contracts/m3';
+import type { LoadIssue } from '../../contracts/page';
 import { measureAnchorBox } from '../../native/measureAnchor';
 import { createElasticController } from '../../native/motion';
 import type { ScrollControllerHandle } from '../../native/scroll';
@@ -583,7 +583,7 @@ function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): Lim
 // ---------------------------------------------------------------------------
 
 export interface IssueBannerRowProps {
-  readonly issue: Accessor<M3LoadIssue>;
+  readonly issue: Accessor<LoadIssue>;
   readonly width: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;

@@ -37,9 +37,9 @@ import type {
   VirtualListController,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
+import type { FeedCardProjection } from '../../contracts/feed';
+import type { PageFrame } from '../../contracts/page';
 import type {
-  FeedCardProjection,
-  M3PageFrame,
   SearchDirectJumpProjection,
   SearchFilterRowProjection,
   SearchLiveItemProjection,
@@ -47,7 +47,7 @@ import type {
   SearchProjection,
   SearchTabId,
   SearchUserItemProjection,
-} from '../../contracts/m3';
+} from '../../contracts/search';
 import type { LimLiquidGlassGlobal } from '../../native/glass';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
@@ -140,7 +140,7 @@ function lpLength(lp: unknown): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number, topInset = 16): M3PageFrame {
+function makeFrame(width: number, height: number, topInset = 16): PageFrame {
   const edge = edgeMargin(width);
   const rail = width > 750 ? 60 + edge : 0;
   const left = edge + rail;
@@ -278,11 +278,14 @@ function makeLive(count: number): readonly SearchLiveItemProjection[] {
 
 function makeProjection(overrides: Partial<SearchProjection> = {}): SearchProjection {
   const activeTab: SearchTabId = overrides.activeTab ?? 'video';
+  const query = overrides.query ?? '';
+  const resultTab = overrides.resultTab ?? (query.trim().length > 0 ? activeTab : '');
   return {
     ...DEFAULT_SEARCH_PROJECTION,
     tabs: DEFAULT_SEARCH_TABS.map((t) => ({ ...t, active: t.id === activeTab })),
     ...overrides,
     activeTab,
+    resultTab,
   };
 }
 
@@ -764,8 +767,6 @@ describe('SearchStore, TS formatting & layout math', () => {
       displayPath: '',
       part: 3,
       startSecs: 125,
-      busy: false,
-      error: null,
       direct: true,
     });
     expect(videoJump.title).toBe('打开视频 BV1xx411c7mD（P3 · 跳至 02:05）');
@@ -780,8 +781,6 @@ describe('SearchStore, TS formatting & layout math', () => {
       displayPath: '',
       part: null,
       startSecs: 3723,
-      busy: false,
-      error: null,
       direct: false,
     });
     expect(barePgcJump.title).toBe('打开剧集 ss5001（跳至 1:02:03）');
@@ -795,39 +794,39 @@ describe('SearchStore, TS formatting & layout math', () => {
       displayPath: '',
       part: null,
       startSecs: null,
-      busy: false,
-      error: null,
       direct: true,
     });
     expect(liveJump.title).toBe('进入直播间 7777');
     expect(liveJump.buttonLabel).toBe('进入直播间');
 
-    const shortBusy = formatSearchDirectJump({
-      kind: 'short',
-      targetId: '',
-      displayHost: 'b23.tv',
-      displayPath: '/abc',
-      part: null,
-      startSecs: null,
-      busy: true,
-      error: null,
-      direct: true,
-    });
+    const shortBusy = formatSearchDirectJump(
+      {
+        kind: 'short',
+        targetId: '',
+        displayHost: 'b23.tv',
+        displayPath: '/abc',
+        part: null,
+        startSecs: null,
+        direct: true,
+      },
+      { busy: true, error: null },
+    );
     expect(shortBusy.title).toBe('正在解析 B 站短链…');
     expect(shortBusy.badge).toBe('解析中');
     expect(shortBusy.buttonLabel).toBe('解析中');
 
-    const shortReady = formatSearchDirectJump({
-      kind: 'short',
-      targetId: '',
-      displayHost: 'b23.tv',
-      displayPath: '/abc',
-      part: null,
-      startSecs: null,
-      busy: false,
-      error: null,
-      direct: true,
-    });
+    const shortReady = formatSearchDirectJump(
+      {
+        kind: 'short',
+        targetId: '',
+        displayHost: 'b23.tv',
+        displayPath: '/abc',
+        part: null,
+        startSecs: null,
+        direct: true,
+      },
+      { busy: false, error: null },
+    );
     expect(shortReady.title).toBe('解析并打开 B 站短链 b23.tv/abc');
     expect(shortReady.meta).toBe('b23.tv/abc');
     expect(shortReady.badge).toBe('Enter 直达');
@@ -867,8 +866,6 @@ describe('SearchStore, TS formatting & layout math', () => {
         suggestVisible: (gen) => hostSuggestOpen() && gen >= 1,
       },
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '初音',
         draft: '初音',
         activeTab: 'video',
@@ -893,7 +890,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     expect(store.filtersOpen()).toBe(false);
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         draft: '初音',
         activeTab: 'video',
@@ -910,7 +906,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     // Switching tab resets manual filter override -> auto-expands when new tab has routeFilterOpen / active filters
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         draft: '初音',
         activeTab: 'user',
@@ -937,7 +932,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     // Redraw with stale projection.draft === '初音' and same query === '初音' MUST NOT clobber draft
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         draft: '初音',
         activeTab: 'user',
@@ -964,7 +958,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     expect(intents).toEqual([]);
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         draft: '初音',
         activeTab: 'user',
@@ -981,7 +974,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     // Route query change updates draft cleanly and resets manual filter disclosure
     store.sync(
       makeProjection({
-        idle: false,
         query: '新查询词',
         draft: '新查询词',
         activeTab: 'video',
@@ -999,8 +991,8 @@ describe('SearchStore, TS formatting & layout math', () => {
     store.submit();
     store.submit('自定义词');
     expect(intents).toEqual([
-      { kind: 'searchAction', op: 'submit', query: '新查询词' },
-      { kind: 'searchAction', op: 'submit', query: '自定义词' },
+      { kind: 'searchAction', op: 'submit', query: '新查询词', acceptSuggestion: false },
+      { kind: 'searchAction', op: 'submit', query: '自定义词', acceptSuggestion: false },
     ]);
 
     // reset() clears everything back to clean defaults
@@ -1014,12 +1006,95 @@ describe('SearchStore, TS formatting & layout math', () => {
     expect(store.videos()).toEqual([]);
   });
 
+  test('C1-02 / C1-04 / C2-04: TS derives modes & tab gating, syncDraftFromHost emits 0 intents, and dismissed suggestions never submit hidden item', () => {
+    const intents: UiIntent[] = [];
+    const store = createSearchStore(
+      { emitIntent: (i) => intents.push(i) },
+      makeProjection({
+        query: '初音',
+        draft: '初音',
+        activeTab: 'user',
+        resultTab: 'video',
+        videos: makeVideos(2),
+        users: makeUsers(2),
+      }),
+    );
+
+    // Tab mismatch hides stale resultTab items in TS until resultTab matches activeTab
+    expect(store.idle()).toBe(false);
+    expect(store.videos()).toEqual([]);
+    expect(store.users()).toEqual([]);
+    expect(store.currentResultCount()).toBe(0);
+
+    store.sync(
+      makeProjection({
+        query: '初音',
+        draft: '初音',
+        activeTab: 'user',
+        resultTab: 'user',
+        users: makeUsers(2),
+      }),
+    );
+    expect(store.users()).toHaveLength(2);
+    expect(store.currentResultCount()).toBe(2);
+
+    // C2-04: active suggestion visible -> submit emits acceptSuggestion: true
+    store.sync(makeProjection({ query: '', draft: '', editing: true }));
+    store.setDraft('初音');
+    store.sync(
+      makeProjection({
+        query: '',
+        draft: '初音',
+        editing: true,
+        suggestions: ['初音未来', '初音 现场'],
+        activeSuggestion: 1,
+      }),
+    );
+    expect(store.showSuggestions()).toBe(true);
+    expect(store.activeSuggestion()).toBe(1);
+    intents.length = 0;
+    store.submit();
+    store.submit('手动词');
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'submit', query: '初音', acceptSuggestion: true },
+      { kind: 'searchAction', op: 'submit', query: '手动词', acceptSuggestion: false },
+    ]);
+
+    // C2-04: dismissing suggestions clears activeSuggestion to null even across stale redraws,
+    // and pressing Enter (submit) MUST emit acceptSuggestion: false
+    store.setDraft('初音');
+    intents.length = 0;
+    store.dismissSuggestions();
+    expect(store.showSuggestions()).toBe(false);
+    expect(store.activeSuggestion()).toBeNull();
+    store.sync(
+      makeProjection({
+        query: '',
+        draft: '初音',
+        editing: true,
+        suggestions: ['初音未来', '初音 现场'],
+        activeSuggestion: 1,
+      }),
+    );
+    expect(store.activeSuggestion()).toBeNull();
+    expect(store.showSuggestions()).toBe(false);
+    store.submit();
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'submit', query: '初音', acceptSuggestion: false },
+    ]);
+
+    // C1-04: syncDraftFromHost updates local draft & reopens suggestions with ZERO intents
+    intents.length = 0;
+    store.syncDraftFromHost('宿主键盘同步词');
+    expect(store.draft()).toBe('宿主键盘同步词');
+    expect(store.suggestionsDismissed()).toBe(false);
+    expect(intents).toEqual([]);
+  });
+
   test('store covers all semantic actions and optimistic follow reconciliation + rollback', () => {
     const intents: UiIntent[] = [];
     const store = createSearchStore(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '初音',
         draft: '初音',
         activeTab: 'user',
@@ -1051,7 +1126,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     // While server reports followPending: true, keep optimistic state
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         activeTab: 'user',
         users: [{ ...makeUsers(2)[0]!, following: false, followPending: true }, makeUsers(2)[1]!],
@@ -1063,7 +1137,6 @@ describe('SearchStore, TS formatting & layout math', () => {
     // Server resolves with failure rollback (followPending: false, following: false) -> reconciles
     store.sync(
       makeProjection({
-        idle: false,
         query: '初音',
         activeTab: 'user',
         users: [{ ...makeUsers(2)[0]!, following: false, followPending: false }, makeUsers(2)[1]!],
@@ -1095,7 +1168,7 @@ describe('SearchStore, TS formatting & layout math', () => {
 
     expect(intents).toEqual([
       { kind: 'searchAction', op: 'syncQueryForSuggest', query: 'VOCALOID' },
-      { kind: 'searchAction', op: 'submit', query: 'VOCALOID' },
+      { kind: 'searchAction', op: 'submit', query: 'VOCALOID', acceptSuggestion: false },
       { kind: 'replace', route: 'search' },
       { kind: 'searchAction', op: 'cancel' },
       { kind: 'searchAction', op: 'selectTab', tab: 'video' },
@@ -1113,7 +1186,7 @@ describe('SearchStore, TS formatting & layout math', () => {
   test('handles long Chinese queries (120+ chars), clamps overlong inputs, and reconciles TOO_LONG without throwing', () => {
     const intents: UiIntent[] = [];
     const store = createSearchStore(
-      makeProjection({ idle: true, draft: '原词', editing: true, suggestions: ['联想'] }),
+      makeProjection({ draft: '原词', editing: true, suggestions: ['联想'] }),
       (intent) => intents.push(intent),
     );
 
@@ -1147,7 +1220,7 @@ describe('SearchStore, TS formatting & layout math', () => {
 
     const bridgeCalls: UiIntent[] = [];
     const guardedStore = createSearchStore(
-      makeProjection({ idle: true, draft: '初始' }),
+      makeProjection({ draft: '初始' }),
       (intent): UiIntentEmitResult => {
         bridgeCalls.push(intent);
         if (
@@ -1185,8 +1258,6 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     const reduced = signal(false);
     const store = createSearchStore(
       makeProjection({
-        idle: true,
-        discovery: true,
         historyEnabled: true,
         showDiscovery: true,
         history: ['进击的巨人', 'Rust 教程'],
@@ -1309,7 +1380,12 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     expect(dimLength(submitStyle.size?.width)).toBe(44);
     expect(dimLength(submitStyle.size?.height)).toBe(44);
     expect(h.interactions.dispatchClick([submitBtn!])).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit', query: 'nihao' });
+    expect(h.intents).toContainEqual({
+      kind: 'searchAction',
+      op: 'submit',
+      query: 'nihao',
+      acceptSuggestion: false,
+    });
 
     // Enter action submits via TextInput with query
     const prevSubmitCount = h.intents.filter(
@@ -1337,7 +1413,7 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
 
     // Soft keyboard popup (imeHeight > 0): search bar automatically shifts upward
     const beforeImePad = lpLength((h.mock.getNodeStyle(barWrapper) as TaffyStyle).padding?.top)!;
-    store.sync(makeProjection({ idle: true, imeHeight: 340 }));
+    store.sync(makeProjection({ imeHeight: 340 }));
     viewportHeight(768 - 340);
     flushAll();
     const afterImePad = lpLength((h.mock.getNodeStyle(barWrapper) as TaffyStyle).padding?.top)!;
@@ -1347,8 +1423,6 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     // Empty discovery + issues state
     store.sync(
       makeProjection({
-        idle: true,
-        discovery: true,
         history: [],
         hot: [],
         issues: [{ label: '热搜加载失败', detail: '网络超时，请稍后重试' }],
@@ -1376,8 +1450,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     const reduced = signal(false);
     const store = createSearchStore(
       makeProjection({
-        idle: true,
-        discovery: false,
         draft: 'https://www.bilibili.com/video/BV1xx411c7mD',
         directJump: {
           kind: 'video',
@@ -1386,8 +1458,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
           displayPath: '',
           part: null,
           startSecs: null,
-          busy: false,
-          error: null,
           direct: true,
         },
       }),
@@ -1426,14 +1496,10 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
       displayPath: '',
       part: null,
       startSecs: null,
-      busy: false,
-      error: null,
       direct: true,
     };
     store.sync(
       makeProjection({
-        idle: true,
-        discovery: false,
         draft: 'https://live.bilibili.com/7777',
         directJump: liveJump,
       }),
@@ -1444,9 +1510,10 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     // Short link busy -> shared Spinner clock runs; reducedMotion pauses clock & snaps phase
     store.sync(
       makeProjection({
-        idle: true,
-        discovery: false,
+        query: 'https://b23.tv/abc',
         draft: 'https://b23.tv/abc',
+        linkFlag: true,
+        loading: true,
         directJump: {
           kind: 'short',
           targetId: '',
@@ -1454,8 +1521,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
           displayPath: '/abc',
           part: null,
           startSecs: null,
-          busy: true,
-          error: null,
           direct: true,
         },
       }),
@@ -1482,9 +1547,11 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     // Short link failed -> red error banner + PillButton 重试
     store.sync(
       makeProjection({
-        idle: true,
-        discovery: false,
+        query: 'https://b23.tv/abc',
         draft: 'https://b23.tv/abc',
+        linkFlag: true,
+        loading: false,
+        issues: [{ label: '短链解析失败', detail: '短链解析超时' }],
         directJump: {
           kind: 'short',
           targetId: '',
@@ -1492,8 +1559,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
           displayPath: '/abc',
           part: null,
           startSecs: null,
-          busy: false,
-          error: '短链解析超时',
           direct: true,
         },
       }),
@@ -1510,17 +1575,13 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
     // Link fallback view: 修改关键词 fills draft & focuses in pure TS (0 intents); 按关键词搜索 & target row emit intents
     store.sync(
       makeProjection({
-        idle: true,
-        linkPage: true,
-        fallback: true,
-        discovery: false,
+        linkFlag: true,
         query: 'https://b23.tv/abc',
-        draft: '',
+        draft: 'https://b23.tv/abc',
         editing: false,
         directJump: null,
-        linkFallback: {
-          query: 'https://b23.tv/abc',
-          resolvedTitle: '解析结果：精彩现场回放',
+        linkTarget: {
+          title: '解析结果：精彩现场回放',
           canOpenTarget: true,
         },
       }),
@@ -1556,8 +1617,6 @@ describe('DirectJumpCard, LinkFallback & Suggestions', () => {
 
     const store = createSearchStore(
       makeProjection({
-        idle: true,
-        discovery: false,
         draft: '初音',
         editing: true,
         suggestions: ['初音未来', '初音 现场', '初音 十周年'],
@@ -1624,8 +1683,6 @@ describe('SearchView 160ms filter disclosure panel', () => {
     const reduced = signal(false);
     const store = createSearchStore(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '测试',
         draft: '测试',
         activeTab: 'video',
@@ -1689,8 +1746,6 @@ describe('SearchView 160ms filter disclosure panel', () => {
     // Sync active filter state -> "重置筛选" button appears and emits resetFilters
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '测试',
         draft: '测试',
         activeTab: 'video',
@@ -1773,8 +1828,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     const dark = signal(false);
     const store = createSearchStore(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'video',
@@ -1875,8 +1928,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Sync UP 主 results (with TS-formatted fansLabel/videosLabel, live badge, bio fallback & follow PillButton)
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'user',
@@ -1924,8 +1975,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Switch to Bangumi (PGC) tab with TS-formatted meta, missing cover fallback & mediaKey forwarding
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'bangumi',
@@ -1946,8 +1995,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Switch to Film/TV ('ft') tab
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'ft',
@@ -1962,8 +2009,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Switch to Live tab (TS-formatted onlineLabel + CoverOverlayBadge + author stopPropagation)
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'live',
@@ -2005,8 +2050,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Skeleton loading state -> derives TS busy status text & mounts skeletons
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '音乐',
         draft: '音乐',
         activeTab: 'video',
@@ -2020,8 +2063,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Empty state with active filters shows "重置筛选条件" button
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '冷门无结果词',
         draft: '冷门无结果词',
         activeTab: 'video',
@@ -2074,7 +2115,8 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
       snapshot: {
         searchData,
         empty: false,
-        hasGrid: !searchData.idle && searchData.activeTab === 'video',
+        hasGrid:
+          searchData.query.length > 0 && !searchData.linkFlag && searchData.activeTab === 'video',
         next: searchData.hasMore,
         pending: searchData.pending,
         authenticated: true,
@@ -2086,8 +2128,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     const addressSig = signal<SearchPageAddress>(
       makeAddress(
         makeProjection({
-          idle: true,
-          discovery: true,
           history: ['搜索记录A'],
           hot: [{ rank: 1, keyword: '热门1', showName: '热门1' }],
         }),
@@ -2123,8 +2163,6 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Sync into results state via mounted.sync()
     const resultsAddr = makeAddress(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '测试',
         draft: '测试',
         activeTab: 'video',
@@ -2279,7 +2317,7 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
       notifyProgrammaticSync() {},
     };
 
-    const store = createSearchStore(makeProjection({ idle: true, editing: false }));
+    const store = createSearchStore(makeProjection({ editing: false }));
     let inputHandle: TextInputInstance | null = null;
 
     activeApp = mountLimApp(
@@ -2313,7 +2351,7 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     expect(focusCalls[0]!.options.multiline).toBe(false);
     expect(h.intents).toEqual([]);
 
-    // Host IME composing sync updates draft and emits read-only syncQueryForSuggest
+    // Host IME composing sync updates draft via syncDraftFromHost (C1-04: zero redundant suggest echo)
     docs.set(controllerId, {
       ...docs.get(controllerId)!,
       text: 'mihoyo',
@@ -2328,12 +2366,10 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     expect(store.draft()).toBe('mihoyo');
     expect(inputHandle!.snapshot().composingStart).toBe(0);
     expect(inputHandle!.snapshot().composingEnd).toBe(6);
-    expect(h.intents).toEqual([
-      { kind: 'searchAction', op: 'syncQueryForSuggest', query: 'mihoyo' },
-    ]);
+    expect(h.intents).toEqual([]);
 
     // Redraw while composing MUST NOT touch composing range or draft
-    store.sync(makeProjection({ idle: true, query: '', draft: '' }));
+    store.sync(makeProjection({ query: '', draft: '' }));
     flushAll();
     expect(store.draft()).toBe('mihoyo');
     expect(inputHandle!.snapshot().composingStart).toBe(0);
@@ -2341,7 +2377,12 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
 
     // Host IME submit triggers Search submit intent carrying the edited query
     expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId })).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'submit', query: 'mihoyo' });
+    expect(h.intents).toContainEqual({
+      kind: 'searchAction',
+      op: 'submit',
+      query: 'mihoyo',
+      acceptSuggestion: false,
+    });
 
     // Host blur updates TS editing state without emitting a blur intent
     h.intents.length = 0;
@@ -2362,10 +2403,8 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
 
     const store = createSearchStore(
       makeProjection({
-        idle: true,
-        discovery: true,
         editing: true,
-        draft: '初音',
+        draft: '',
         suggestions: ['初音未来', '初音 现场'],
         history: ['历史一', '历史二'],
         hot: [{ rank: 1, keyword: '热词', showName: '热词' }],
@@ -2397,14 +2436,21 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     );
     flushAll();
 
-    // Idle discovery main ScrollView is primary; SuggestionsCard & SearchHistoryCard nested scrolls are NOT
+    // Idle discovery main ScrollView is primary; SearchHistoryCard nested scroll is NOT
     const idlePrimaryId = getPrimaryScrollId();
     expect(idlePrimaryId).not.toBeNull();
-    expect(h.activeScrolls.size).toBe(3);
+    expect(h.activeScrolls.size).toBe(2);
+
+    // Typing draft mounts SuggestionsCard nested scroll without hijacking primary scroll
+    store.setDraft('初音');
+    flushAll();
+    expect(h.activeScrolls.size).toBe(2);
+    expect(getPrimaryScrollId()).toBe(idlePrimaryId);
 
     // Dismissing SuggestionsCard must NOT alter getPrimaryScrollId()
     store.dismissSuggestions();
     flushAll();
+    expect(h.activeScrolls.size).toBe(1);
     expect(getPrimaryScrollId()).toBe(idlePrimaryId);
 
     // Switch to video results -> VirtualGrid becomes primary; opening FilterPanel horizontal rails must NOT hijack it
@@ -2414,8 +2460,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     ];
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '测试',
         draft: '测试',
         activeTab: 'video',
@@ -2467,8 +2511,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     // Switch to user tab -> VirtualList becomes primary; SearchUserCard & follow PillButton have NO CAP_CONTEXT_MENU
     store.sync(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '测试',
         draft: '测试',
         activeTab: 'user',
@@ -2523,7 +2565,8 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
       snapshot: {
         searchData,
         empty: false,
-        hasGrid: !searchData.idle && searchData.activeTab === 'video',
+        hasGrid:
+          searchData.query.length > 0 && !searchData.linkFlag && searchData.activeTab === 'video',
         next: searchData.hasMore,
         pending: searchData.pending,
         authenticated: true,
@@ -2535,8 +2578,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     const addressSig = signal<SearchPageAddress>(
       makeAddress(
         makeProjection({
-          idle: false,
-          discovery: false,
           query: '量子力学',
           draft: '量子力学',
           activeTab: 'video',
@@ -2584,8 +2625,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     // 2) Refresh failure: shows refresh banner above existing video results
     const refreshAddr = makeAddress(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '量子力学',
         draft: '量子力学',
         activeTab: 'video',
@@ -2613,8 +2652,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     // 3) Append failure on VirtualGrid (video tab): shows footer RetryState & suppresses SEARCH_END_TEXT
     const videoAppendAddr = makeAddress(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '量子力学',
         draft: '量子力学',
         activeTab: 'video',
@@ -2642,8 +2679,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     // 4) Append failure on VirtualList (user tab): shows footer RetryState & suppresses SEARCH_END_TEXT
     const userAppendAddr = makeAddress(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '量子力学',
         draft: '量子力学',
         activeTab: 'user',
@@ -2671,8 +2706,6 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     // 5) Clearing loadFailure removes RetryState and restores SEARCH_END_TEXT cleanly
     const healthyAddr = makeAddress(
       makeProjection({
-        idle: false,
-        discovery: false,
         query: '量子力学',
         draft: '量子力学',
         activeTab: 'user',
@@ -2693,7 +2726,7 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     const storeIntents: UiIntent[] = [];
     const guardedStore = createSearchStore(
       makeProjection({
-        idle: false,
+        query: '量子力学',
         activeTab: 'video',
         loading: false,
         hasMore: true,

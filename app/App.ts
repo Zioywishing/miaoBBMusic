@@ -1,4 +1,6 @@
 import { RouteSheets } from './layouts/RouteSheets';
+import { ActivityBar } from './layouts/ActivityBar';
+import { ToastLayer } from './layouts/ToastLayer';
 import { SessionBanner } from './layouts/SessionBanner';
 import { placePrompt } from './layouts/Chrome';
 import { NavigationBar } from './layouts/NavigationBar';
@@ -24,7 +26,6 @@ import { commandEvent } from './features/commands';
 import { compose, nativePageComposition, resolveNativeRoute } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
-import { ensureTextFonts } from './native/fonts';
 import { createAppInteractions } from './native/interactions';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
@@ -48,16 +49,15 @@ import {
 } from '@lim/ui-core';
 import {
   computed,
-  createDerivedSlot,
+  createSlot,
   fixed,
   flushAll,
   LimNode,
   mountLimApp,
-  Show,
   signal,
+  untrack,
   type Scope,
 } from '@lim/signals-runtime';
-import { LimText, TextAlign } from '@lim/signals-widgets';
 import {
   createShell,
   type LegacyOverlayPayload,
@@ -68,8 +68,6 @@ import {
 const t = taffy();
 const px = t.Dimension.length;
 const pad = t.LengthPercentage.length;
-const inset = t.LengthPercentageAuto.length;
-const ignore = fixed({ hit: HitMode.IgnoreSubtree });
 const pass = HitMode.PassThroughSelf;
 
 function canvasFill(dark: boolean) {
@@ -103,94 +101,6 @@ function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
   );
 }
 
-// Rust draws its own page-specific placeholders. This also signals background
-// loads that leave existing content on screen, without intercepting input.
-function Activity(ui: Shell) {
-  return Show({
-    when: () => ui.loading() || ui.loadingVisible(),
-    children: (scope) => {
-      const offset = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(ui.reduced() ? 0 : ui.width() * (1.3 * ui.loadingPhase() - 0.3), 0),
-      );
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.loadingAlpha());
-      return LimNode({
-        style: () => ({
-          position: t.Position.Absolute,
-          inset: { left: inset(0), top: inset(ui.top()) },
-          size: { width: t.Dimension.percent(ui.reduced() ? 1 : 0.3), height: px(2) },
-        }),
-        visual: () => ({
-          transform: offset.handle,
-          layer: { opacity: opacity.handle },
-          hit: HitMode.IgnoreSubtree,
-          content: [
-            { op: 'shape', paint: { color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f') } },
-          ],
-        }),
-      });
-    },
-  });
-}
-
-function Toast(ui: Shell) {
-  return Show({
-    when: ui.toastDisplay,
-    children: (scope, text) => {
-      const shift = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(0, ui.toastDy()),
-      );
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.toastAlpha());
-      return LimNode(
-        {
-          style: () => ({
-            ...screen,
-            flexDirection: t.FlexDirection.Column,
-            alignItems: t.AlignItems.Center,
-            justifyContent: t.JustifyContent.End,
-            padding: { bottom: pad(ui.bottom() + 20) },
-          }),
-          visual: ignore,
-        },
-        LimNode(
-          {
-            style: fixed({
-              padding: { left: pad(16), right: pad(16), top: pad(10), bottom: pad(10) },
-            }),
-            visual: () => ({
-              hit: HitMode.IgnoreSubtree,
-              transform: shift.handle,
-              layer: { opacity: opacity.handle },
-              shape: { kind: 'SelfRRect', radius: 10 },
-              underlay: [
-                {
-                  op: 'shape',
-                  paint: {
-                    color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'),
-                    antiAlias: true,
-                  },
-                },
-              ],
-            }),
-          },
-          (() => {
-            ensureTextFonts();
-            return LimText(scope, {
-              text,
-              fontSize: fixed(14),
-              lineHeight: fixed(21),
-              fontWeight: fixed(500),
-              maxWidth: () => Math.max(1, Math.min(ui.width() - 60, 440)),
-              maxLines: fixed(3),
-              textAlign: fixed(TextAlign.Center),
-              color: () => hexColor4f(ui.dark() ? '#0e0f12' : '#fff'),
-            });
-          })(),
-        ),
-      );
-    },
-  });
-}
-
 function resolveDark(state: ShellState): boolean {
   const mode = state.settings?.themeMode ?? (state.settings?.followSystem ? 'system' : 'light');
   return mode === 'dark' || (mode === 'system' && state.systemDark);
@@ -200,7 +110,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const ui = createShell(initial, touch);
   const interactions = createAppInteractions();
   const uninstallInteractions = interactions.installGlobal();
-  const toast = Toast(ui);
   const chromeStore = selectors.stores.chrome;
   if (initial.chrome) {
     chromeStore.sync({
@@ -229,6 +138,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const legacyOverlayState = signal<LegacyOverlayPayload | null>(initial.legacyOverlay ?? null);
 
   let banner!: ReturnType<typeof SessionBanner>;
+  let activityBar!: ReturnType<typeof ActivityBar>;
+  let toastLayer!: ReturnType<typeof ToastLayer>;
   let navigationBar!: ReturnType<typeof NavigationBar>;
   let miniPlayer!: ReturnType<typeof MiniPlayer>;
   let globalMenu!: ReturnType<typeof GlobalMenu>;
@@ -237,12 +148,56 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   let dialog!: ReturnType<typeof Dialog>;
   let tsOverlay!: ReturnType<typeof TsOverlayHost>;
   let sheets!: ReturnType<typeof RouteSheets>;
+  let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
+  let outgoingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let outgoingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let outgoingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
   let content: NodeHandle;
   const layers = nativeLayers();
   let page!: ReturnType<typeof MainLayout>;
 
+  let pageTransitionSlotsDirty = false;
+  function syncPageTransitionSlots(force = false): void {
+    const m = untrack(ui.animation);
+    const composite = untrack(ui.compositeCover);
+    const changing =
+      !composite && (m.kind === 'page' || m.kind === 'cover-in' || m.kind === 'cover-out');
+    if (!force && !changing && !pageTransitionSlotsDirty) {
+      return;
+    }
+    incomingFrameOpacitySlot.set(changing && !m.back ? m.incomingFrameAlpha : 1);
+    incomingOpacitySlot.set(changing ? m.incomingAlpha : 1);
+    incomingTranslationSlot.set(skia().Matrix.translate(changing ? m.incomingDx : 0, 0));
+    outgoingFrameOpacitySlot.set(changing && m.back ? m.outgoingFrameAlpha : 1);
+    outgoingOpacitySlot.set(changing ? m.outgoingAlpha : 0);
+    outgoingTranslationSlot.set(skia().Matrix.translate(changing ? m.outgoingDx : 0, 0));
+    pageTransitionSlotsDirty = changing;
+  }
+
   function App(scope: Scope) {
     banner = SessionBanner(scope, ui, interactions.registry);
+    activityBar = ActivityBar(scope, {
+      loading: ui.loading,
+      width: ui.width,
+      top: ui.top,
+      dark: ui.dark,
+      reduced: ui.reduced,
+    });
+    toastLayer = ToastLayer(scope, {
+      text: ui.toast,
+      width: ui.width,
+      bottom: ui.bottom,
+      dark: ui.dark,
+      reduced: ui.reduced,
+    });
+    incomingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    incomingOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    incomingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    outgoingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    outgoingOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
+    outgoingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
     navigationBar = NavigationBar(scope, {
       store: chromeStore,
       interactions: interactions.registry,
@@ -339,6 +294,10 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     interactions.setPageScrollableHandler((scrollable) => {
       chromeStore.setPageScrollable(scrollable);
     });
+    interactions.setClearTransitionMaskHandler(() => {
+      ui.clearTransition();
+      syncPageTransitionSlots(true);
+    });
     page = MainLayout(
       scope,
       ui.dark,
@@ -390,20 +349,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         };
       });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
-      // The host blends cached covers directly. Keep both native pages
-      // stationary and avoid writing unused opacity slots on those ticks.
-      const frameOpacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
-        if (!foreground()) return 1;
-        return leaving ? ui.animation().outgoingFrameAlpha : ui.animation().incomingFrameAlpha;
-      });
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
-        if (!changingPage()) return leaving ? 0 : 1;
-        return leaving ? ui.animation().outgoingAlpha : ui.animation().incomingAlpha;
-      });
-      const dx = leaving ? computed(() => ui.animation().outgoingDx) : ui.shift;
-      const translation = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(dx(), 0),
-      );
+      // Native Rust `TransitionPlayback::apply_slots()` writes these slots directly
+      // during intermediate frames with zero JS re-entry; JS only seeds `t = 0` and settled state.
+      const frameOpacity = leaving ? outgoingFrameOpacitySlot : incomingFrameOpacitySlot;
+      const opacity = leaving ? outgoingOpacitySlot : incomingOpacitySlot;
+      const translation = leaving ? outgoingTranslationSlot : incomingTranslationSlot;
       return LimNode(
         {
           style: slotStyle,
@@ -446,7 +396,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
       navigationBar.node,
       banner.node,
-      Activity(ui),
+      activityBar.node,
       LimNode({
         style: slotStyle,
         visual: fixed({ hit: pass }),
@@ -460,7 +410,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       updateModal.node,
       dialog.node,
       tsOverlay.node,
-      toast,
+      toastLayer.node,
     ];
   }
 
@@ -524,6 +474,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     );
     banner.present(state, selectors.expiration(), now);
     ui.update(state, now);
+    syncPageTransitionSlots();
 
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
@@ -539,19 +490,29 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       syncObservedLayouts(viewport);
     }
 
-    // Native `lim-motion` Tweens drive NavigationBar, MiniPlayer, SessionBanner,
-    // GlobalMenu, UpdateModal, Dialog, LegacyOverlayHost, and TsOverlayHost with
-    // 0 per-frame JS re-entry; only `Shell.ts` page/toast/loading transitions request JS `update()`.
-    const shellAnimating = ui.animating();
+    // All shell/overlay/transition animations run purely in Rust (`lim-motion` or
+    // `TransitionPlayback`), so per-frame JS re-entry is strictly disabled.
+    const shellAnimating = false;
 
     return {
       body: page.foreground(),
       outgoing: layers.get('outgoing'),
       motion: ui.animation(),
+      transitionDirection: ui.transitionDirection(),
+      transitionClipTop: ui.transitionClipTop(),
+      pageTransitionSlots: {
+        incomingFrameOpacity: incomingFrameOpacitySlot.handle,
+        incomingOpacity: incomingOpacitySlot.handle,
+        incomingTranslation: incomingTranslationSlot.handle,
+        outgoingFrameOpacity: outgoingFrameOpacitySlot.handle,
+        outgoingOpacity: outgoingOpacitySlot.handle,
+        outgoingTranslation: outgoingTranslationSlot.handle,
+      },
       chrome: layers.get('chrome'),
       underlay: layers.get('underlay'),
       sheets: sheets.bindings(),
       sheetSlots: sheets.slots(),
+      sheetMotionMeta: sheets.sheetMotionMeta(),
       overlay: layers.get('overlay'),
       legacyOverlay: legacyOverlay.nodeHandle(),
       dialog: dialog.current(),
@@ -579,6 +540,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       tsOverlayActive: tsOverlay.active(),
       tsOverlayClosing: tsOverlay.isClosing(),
       tsOverlayRoot: tsOverlay.modalRoot(),
+      toastActive: toastLayer.active(),
+      toastClosing: toastLayer.isClosing(),
+      activityActive: activityBar.active(),
     };
   }
   return {

@@ -32,7 +32,7 @@ import {
   computeVideoCardHeight,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type { SearchTabId } from '../../contracts/m3';
+import type { SearchTabId } from '../../contracts/search';
 import type { SearchLinkFallbackView, SearchStore } from '../../stores/search';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import {

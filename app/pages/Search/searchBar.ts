@@ -204,7 +204,8 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         value: props.store.draft,
         focused: props.store.editing,
         imeAction: 'search',
-        onChange: (text) => props.store.setDraft(text),
+        onChange: (text, source) =>
+          source === 'host' ? props.store.syncDraftFromHost(text) : props.store.setDraft(text),
         onSubmit: (text) => props.store.submit(text),
         onFocus: () => props.store.focus(),
         onBlur: () => props.store.blur(),

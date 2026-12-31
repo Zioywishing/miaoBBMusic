@@ -278,7 +278,10 @@ pub(crate) fn me_recent_items(page: &Page) -> Vec<MeRecentItem> {
                 id,
                 title: s(&item["title"]).to_owned(),
                 cover_url: cover(item).to_owned(),
-                position_ms: item["positionMs"].as_u64().unwrap_or_default(),
+                position_ms: item["positionMs"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .max(item["progressMs"].as_u64().unwrap_or_default()),
                 duration_ms: item["durationMs"].as_u64().unwrap_or_default(),
                 target,
             }

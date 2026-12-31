@@ -12,6 +12,7 @@ import {
   type PageFrame,
 } from './collections';
 import {
+  classifyDownloadError,
   computeHistoryDateBucket,
   extractWeeklySpan,
   formatBinaryBytes,
@@ -34,7 +35,7 @@ const GB = 1024 ** 3;
 const TB = 1024 ** 4;
 
 describe('app/utils/format', () => {
-  test('formatDecimalBytes aligns 1:1 with m2_projection::byte_label', () => {
+  test('formatDecimalBytes formats 1000-based storage labels accurately', () => {
     expect(formatDecimalBytes(0)).toBe('0 KB');
     expect(formatDecimalBytes(-500)).toBe('0 KB');
     expect(formatDecimalBytes(Number.NaN)).toBe('0 KB');
@@ -49,7 +50,7 @@ describe('app/utils/format', () => {
     expect(formatDecimalBytes(2_345_000_000)).toBe('2.35 GB');
   });
 
-  test('formatBinaryBytes aligns 1:1 with m2_projection::binary_bytes', () => {
+  test('formatBinaryBytes formats 1024-based half-up storage labels accurately', () => {
     expect(formatBinaryBytes(0)).toBe('0 B');
     expect(formatBinaryBytes(-10)).toBe('0 B');
     expect(formatBinaryBytes(Number.NaN)).toBe('0 B');
@@ -144,7 +145,7 @@ describe('app/utils/format', () => {
     expect(formatPublishDate(undefined, now)).toBe('');
   });
 
-  test('formatRelativeTime aligns 1:1 with m2_projection::relative_time', () => {
+  test('formatRelativeTime formats relative timestamps accurately', () => {
     const now = new Date(2026, 5, 20, 14, 30, 0);
     const nowMs = now.getTime();
 
@@ -164,7 +165,7 @@ describe('app/utils/format', () => {
     expect(formatRelativeTime(older.getTime(), nowMs)).toBe('2026-06-10');
   });
 
-  test('formatHistoryTime and computeHistoryDateBucket align 1:1 with m4_projection', () => {
+  test('formatHistoryTime and computeHistoryDateBucket format history timestamps and buckets', () => {
     const now = new Date(2026, 4, 15, 20, 0, 0);
     const todayTs = Math.floor(new Date(2026, 4, 15, 9, 5, 0).getTime() / 1000);
     const yesterdayTs = Math.floor(new Date(2026, 4, 14, 23, 45, 0).getTime() / 1000);
@@ -208,7 +209,61 @@ describe('app/utils/format', () => {
     expect(extractWeeklySpan('暂无日期')).toBe('');
   });
 
-  test('formatDownloadError, formatDownloadQualityLabel, and formatDownloadMeta align with m2_projection', () => {
+  test('classifyDownloadError classifies raw API codes, HTTP statuses, and sanitized messages in TS', () => {
+    // Auth codes
+    expect(classifyDownloadError(-101, null, '账号未登录')).toEqual({
+      kind: 'auth',
+      message: null,
+    });
+    expect(classifyDownloadError(-401, null, null)).toEqual({ kind: 'auth', message: null });
+
+    // Rate limit codes & HTTP statuses
+    expect(classifyDownloadError(-352, null, null)).toEqual({ kind: 'rateLimit', message: null });
+    expect(classifyDownloadError(-412, null, null)).toEqual({ kind: 'rateLimit', message: null });
+    expect(classifyDownloadError(-799, null, null)).toEqual({ kind: 'rateLimit', message: null });
+    expect(classifyDownloadError(null, 412, null)).toEqual({ kind: 'rateLimit', message: null });
+    expect(classifyDownloadError(null, 429, 'Too Many Requests')).toEqual({
+      kind: 'rateLimit',
+      message: null,
+    });
+
+    // Not found code & message marker
+    expect(classifyDownloadError(-404, null, null)).toEqual({ kind: 'notFound', message: null });
+    expect(classifyDownloadError(null, null, '啥都木有')).toEqual({
+      kind: 'notFound',
+      message: null,
+    });
+
+    // Safe user-facing Chinese message
+    expect(classifyDownloadError(null, null, '磁盘空间不足')).toEqual({
+      kind: 'message',
+      message: '磁盘空间不足',
+    });
+
+    // Technical / sensitive / non-Chinese messages fall back to interrupted
+    expect(classifyDownloadError(null, null, 'https://example.com 失败')).toEqual({
+      kind: 'interrupted',
+      message: null,
+    });
+    expect(classifyDownloadError(null, null, 'http 500 内部错误')).toEqual({
+      kind: 'interrupted',
+      message: null,
+    });
+    expect(classifyDownloadError(null, null, 'SESSDATA 已失效')).toEqual({
+      kind: 'interrupted',
+      message: null,
+    });
+    expect(classifyDownloadError(null, null, 'network timeout')).toEqual({
+      kind: 'interrupted',
+      message: null,
+    });
+    expect(classifyDownloadError(null, null, null)).toEqual({
+      kind: 'interrupted',
+      message: null,
+    });
+  });
+
+  test('formatDownloadError, formatDownloadQualityLabel, and formatDownloadMeta format download metadata', () => {
     expect(formatDownloadError('auth')).toBe('请先登录 B 站账号');
     expect(formatDownloadError('rateLimit')).toBe('请求过于频繁或触发安全校验，请稍后再试');
     expect(formatDownloadError('notFound')).toBe('内容已不存在或已被删除');

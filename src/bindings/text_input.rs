@@ -254,6 +254,8 @@ impl ActiveTextFieldBridge {
     }
 
     /// Detaches either a specific controller (`Some(id)`) or unconditionally (`None`).
+    /// Unconditional detach records the removed controller in `previous_replaced_id` so the
+    /// next host flush delivers a `"blur"` event to the displaced TS `<TextInput>`.
     pub(crate) fn detach(&mut self, controller_id: Option<u32>) -> Option<ActiveTextFieldTarget> {
         let should_detach = match (controller_id, self.active.as_ref()) {
             (Some(id), Some(cur)) => cur.controller_id == id,
@@ -263,7 +265,13 @@ impl ActiveTextFieldBridge {
         if should_detach {
             self.programmatic_dirty = false;
             self.focus_changed = true;
-            self.active.take()
+            let removed = self.active.take();
+            if controller_id.is_none()
+                && let Some(ref target) = removed
+            {
+                self.previous_replaced_id = Some(target.controller_id);
+            }
+            removed
         } else {
             None
         }
@@ -501,19 +509,25 @@ pub(crate) fn install<'js>(
         )?;
     }
 
-    // detach(id) -> void
+    // detach(id?) -> void
     {
         let br = Rc::clone(&bridge);
         ns.set(
             "detach",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, id_val: Value<'js>| -> rquickjs::Result<()> {
-                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                move |ctx: Ctx<'js>,
+                      id_val: rquickjs::function::Opt<Value<'js>>|
+                      -> rquickjs::Result<()> {
+                    let target_id = match id_val.0 {
+                        None => None,
+                        Some(v) if v.is_null() || v.is_undefined() => None,
+                        Some(v) => Some(parse_u32(&v, "id").map_err(|m| throw_js(&ctx, m))?),
+                    };
                     let mut guard = br.try_borrow_mut().map_err(|_| {
                         throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
                     })?;
-                    guard.detach(Some(id));
+                    guard.detach(target_id);
                     Ok(())
                 },
             )?,
@@ -538,6 +552,14 @@ pub(crate) fn install<'js>(
             )?,
         )?;
     }
+
+    // usesNativeEditor() -> boolean
+    ns.set(
+        "usesNativeEditor",
+        Function::new(ctx.clone(), || -> rquickjs::Result<bool> {
+            Ok(cfg!(target_os = "android"))
+        })?,
+    )?;
 
     Ok(())
 }
@@ -707,7 +729,18 @@ mod tests {
         assert_eq!(bridge.borrow_mut().set_page_generation(2), Some(id));
         assert!(bridge.borrow().active_target().is_none());
 
-        // Refocus on generation 2, then destroy auto-detaches.
+        // Refocus on generation 2, verify usesNativeEditor() and detach(null) blur notification, then destroy.
+        let native_editor: bool = vm.eval("__lim_text_input.usesNativeEditor()")?;
+        assert_eq!(native_editor, cfg!(target_os = "android"));
+
+        vm.eval::<()>(&format!(
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false }});"
+        ))?;
+        assert_eq!(bridge.borrow().active(), Some(id));
+        vm.eval::<()>("__lim_text_input.detach(null)")?;
+        assert!(bridge.borrow().active().is_none());
+        assert_eq!(bridge.borrow_mut().take_replaced_controller(), Some(id));
+
         vm.eval::<()>(&format!(
             "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false }});"
         ))?;

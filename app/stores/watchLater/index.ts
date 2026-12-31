@@ -7,13 +7,15 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
-import type { LibraryVideoItemProjection, WatchLaterProjection } from '../../contracts/m4';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
+import type { WatchLaterProjection } from '../../contracts/watchLater';
 import {
   emitUiIntent,
   type AnchorBoxTuple,
   type UiIntentEmitter,
   type WatchLaterActionIntent,
 } from '../../native/uiIntents';
+import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
 import {
   chunkIntoRows,
   clamp01,
@@ -96,7 +98,6 @@ export const DEFAULT_WATCH_LATER_PROJECTION: WatchLaterProjection = Object.freez
   pending: false,
   filterPending: false,
   totalCount: 0,
-  watchedCount: 0,
   items: EMPTY_RAW_ITEMS,
   coarse: false,
   initialScrollY: 0,
@@ -238,6 +239,8 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.unavailable === b.unavailable &&
     a.liveOnline === b.liveOnline &&
     a.canOpen === b.canOpen &&
+    a.canPlay === b.canPlay &&
+    a.canOrganize === b.canOrganize &&
     a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
@@ -313,7 +316,6 @@ export function createWatchLaterStore(
   const pendingSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.pending);
   const filterPendingSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.filterPending);
   const rawTotalCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.totalCount);
-  const rawWatchedCountSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.watchedCount);
   const rawItemsSig = signal<readonly LibraryVideoItemProjection[]>(EMPTY_RAW_ITEMS);
   const coarseSig = signal<boolean>(DEFAULT_WATCH_LATER_PROJECTION.coarse);
   const initialScrollYSig = signal<number>(DEFAULT_WATCH_LATER_PROJECTION.initialScrollY);
@@ -343,7 +345,6 @@ export function createWatchLaterStore(
 
   const watchedCount = computed<number>(() => {
     if (authRequiredSig()) return 0;
-    const total = totalCount();
     let derivedWatched = 0;
     const all = formattedAllItems();
     for (let i = 0; i < all.length; i++) {
@@ -351,7 +352,7 @@ export function createWatchLaterStore(
         derivedWatched += 1;
       }
     }
-    return Math.min(total, Math.max(rawWatchedCountSig(), derivedWatched));
+    return derivedWatched;
   });
 
   const unfinishedCount = computed<number>(() => Math.max(0, totalCount() - watchedCount()));
@@ -429,7 +430,6 @@ export function createWatchLaterStore(
     const nextPending = Boolean(src.pending);
     const nextFilterPending = !nextAuthRequired && Boolean(src.filterPending);
     const nextTotalCount = nextAuthRequired ? 0 : sanitizeCount(src.totalCount);
-    const nextWatchedCount = nextAuthRequired ? 0 : sanitizeCount(src.watchedCount);
     const nextItems =
       nextAuthRequired || src.items.length === 0 ? EMPTY_RAW_ITEMS : src.items.slice();
     const nextCoarse = Boolean(src.coarse);
@@ -442,7 +442,6 @@ export function createWatchLaterStore(
       if (untrack(pendingSig) !== nextPending) pendingSig(nextPending);
       if (untrack(filterPendingSig) !== nextFilterPending) filterPendingSig(nextFilterPending);
       if (untrack(rawTotalCountSig) !== nextTotalCount) rawTotalCountSig(nextTotalCount);
-      if (untrack(rawWatchedCountSig) !== nextWatchedCount) rawWatchedCountSig(nextWatchedCount);
       if (!sameVideoList(untrack(rawItemsSig), nextItems)) rawItemsSig(nextItems);
       if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
       if (untrack(initialScrollYSig) !== nextInitialScrollY) {
@@ -589,11 +588,28 @@ export function createWatchLaterStore(
     if (item === undefined || item.unavailable || !item.hasMenu) {
       return;
     }
-    emit({
-      kind: 'watchLaterAction',
-      op: 'openItemMenu',
-      id: item.id,
-      ...(anchor !== undefined ? { anchor } : {}),
+    openLibraryCardMenu({
+      overlay,
+      item,
+      source: 'later',
+      remove: 'later',
+      queueVisible: untrack(queueVisible),
+      anchor,
+      onQueueNext: () => {
+        emit({ kind: 'watchLaterAction', op: 'queueNext', id: item.id });
+      },
+      onEnqueue: () => {
+        emit({ kind: 'watchLaterAction', op: 'enqueue', id: item.id });
+      },
+      onOpenAuthor: () => {
+        openAuthor(item.authorId);
+      },
+      onBlockAuthor: () => {
+        emit({ kind: 'watchLaterAction', op: 'blockAuthor', id: item.id });
+      },
+      onRemove: () => {
+        removeItem(item.id);
+      },
     });
   }
 

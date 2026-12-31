@@ -587,7 +587,7 @@ export function HistoryVideoRowView(
       const cur = item();
       return cur.unavailable ? cur.canRemove : cur.hasMenu;
     });
-    const actionSize = computed(() =>
+    const actionVisualSize = computed(() =>
       ctx.isTouch() ? TOUCH_CARD_ACTION_SIZE : DESKTOP_CARD_ACTION_SIZE,
     );
 
@@ -597,7 +597,8 @@ export function HistoryVideoRowView(
         IconActionButton(btnScope, {
           icon: () => (item().unavailable ? 'close' : 'more'),
           iconSize: fixed(16),
-          size: actionSize,
+          size: fixed(HIT_TARGET_MIN),
+          visualSize: actionVisualSize,
           tone: fixed('ghost'),
           label: () => (item().unavailable ? '移除失效记录' : '更多操作'),
           palette: ctx.palette,

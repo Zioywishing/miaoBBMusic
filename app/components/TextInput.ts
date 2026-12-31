@@ -37,12 +37,21 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import {
+  A11yRole,
+  TextAffinity as WidgetTextAffinity,
+  useInteractive,
+  type InteractionRegistry,
+  type LimTextHandle,
+  type PointerDetail,
+} from '@lim/signals-widgets';
 import { observeNodeLayout } from '../native/layoutMeasure';
+import { measureAnchorBox } from '../native/measureAnchor';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
   createTextInputController,
   registerTextInputHostListener,
+  usesNativeEditor,
   type TextAffinity,
   type TextEditActionName,
   type TextEditEffects,
@@ -63,9 +72,11 @@ import { Icon } from './Icon';
 import type { IconName } from './icons/lucide';
 import { Text } from './Text';
 
+export type TextInputChangeSource = 'host' | 'programmatic';
+
 export interface TextInputProps {
   readonly value: Accessor<string>;
-  readonly onChange: (value: string) => void;
+  readonly onChange: (value: string, source?: TextInputChangeSource) => void;
   readonly placeholder?: MaybeProp<string | undefined> | undefined;
   readonly focused?: Accessor<boolean> | undefined;
   readonly onFocus?: (() => void) | undefined;
@@ -293,6 +304,49 @@ function rangeRectsForUtf16(
   return rects;
 }
 
+function toWidgetAffinity(affinity: TextAffinity): WidgetTextAffinity {
+  return affinity === 'upstream' ? WidgetTextAffinity.Upstream : WidgetTextAffinity.Downstream;
+}
+
+function estimateOffsetForPoint(
+  raw: string,
+  paraX: number,
+  paraY: number,
+  fontSize: number,
+  lineHeight: number,
+  obscure: boolean,
+  multiline: boolean,
+): { readonly offset: number; readonly affinity: TextAffinity } {
+  const clampedX = Math.max(0, paraX);
+  let start = 0;
+  let end = raw.length;
+  if (multiline) {
+    const lines = splitLinesUtf16(raw);
+    const lineIdx = Math.max(
+      0,
+      Math.min(lines.length - 1, Math.floor(Math.max(0, paraY) / Math.max(1, lineHeight))),
+    );
+    const line = lines[lineIdx];
+    if (line !== undefined) {
+      start = line.start;
+      end = line.end;
+    }
+  }
+  let x = 0;
+  let i = start;
+  while (i < end) {
+    const cp = raw.codePointAt(i) ?? 0;
+    const step = cp > 0xffff ? 2 : 1;
+    const advance = cp === 0x0a || cp === 0x0d ? 0 : charAdvance(obscure ? 0x2022 : cp, fontSize);
+    if (clampedX < x + advance * 0.5) {
+      return { offset: i, affinity: 'downstream' };
+    }
+    x += advance;
+    i += step;
+  }
+  return { offset: end, affinity: 'downstream' };
+}
+
 function buildAbsFillStyle(): TaffyStyleFull {
   const t = taffy();
   const st = t.Style.default();
@@ -382,6 +436,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const isFocused = computed<boolean>(
     () => !isDisabled() && (props.focused !== undefined ? props.focused() : internalFocused()),
   );
+  const nativeOverlayOwnsText = computed<boolean>(
+    () => usesNativeEditor() && isFocused() && !isDisabled(),
+  );
   const isSelectionCollapsed = computed<boolean>(() => {
     const snap = snapshot();
     return snap.selectionBase === snap.selectionExtent;
@@ -423,12 +480,38 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     scrollMatrixSlot.set(nextMatrix);
   };
 
+  const textHandleSig = signal<LimTextHandle | null>(null);
+  const paragraphRevision = signal(0);
+  let textHandle: LimTextHandle | null = null;
+  let viewportHandle: NodeHandle | null = null;
+  let hostFocused = false;
+  let hostDetached = false;
+  let syncSource: 'none' | 'host' | 'programmatic' = 'none';
+  let lastHostFocusOpts: TextInputHostFocusOptions | null = null;
+  let unregisterHostListener: (() => void) | undefined;
+
   const refreshSnapshotAndScroll = (clampCaret: boolean): TextEditingSnapshot => {
     let cur = controller.value();
+    const prevText = untrack(snapshot).text;
     if (clampCaret && !multiline) {
       const fSize = untrack(resolvedFontSize);
-      const contentW = measureSliceWidth(cur.text, 0, cur.text.length, fSize, obscure);
-      const caretX = measureSliceWidth(cur.text, 0, cur.selectionExtent, fSize, obscure);
+      let contentW: number;
+      let caretX: number;
+      if (textHandle !== null && !obscure && cur.text === prevText && cur.text.length > 0) {
+        const metrics = textHandle.measureMetrics();
+        const cRect = textHandle.caretRect(cur.selectionExtent, toWidgetAffinity(cur.affinity));
+        contentW =
+          metrics !== null && Number.isFinite(metrics.width)
+            ? metrics.width
+            : measureSliceWidth(cur.text, 0, cur.text.length, fSize, obscure);
+        caretX =
+          cRect !== null && Number.isFinite(cRect[0])
+            ? cRect[0]
+            : measureSliceWidth(cur.text, 0, cur.selectionExtent, fSize, obscure);
+      } else {
+        contentW = measureSliceWidth(cur.text, 0, cur.text.length, fSize, obscure);
+        caretX = measureSliceWidth(cur.text, 0, cur.selectionExtent, fSize, obscure);
+      }
       const res = controller.clampViewportScroll(
         effectiveViewportWidth(),
         contentW,
@@ -449,20 +532,18 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   };
 
   const syncCaretOpacity = (): void => {
-    const show = isFocused() && !isReadOnly() && !isDisabled() && isSelectionCollapsed();
+    const show =
+      !nativeOverlayOwnsText() &&
+      isFocused() &&
+      !isReadOnly() &&
+      !isDisabled() &&
+      isSelectionCollapsed();
     if (!show) {
       caretOpacitySlot.set(0);
       return;
     }
     caretOpacitySlot.set(props.reduced() || caretBlinkVisible() ? 1 : 0);
   };
-
-  let viewportHandle: NodeHandle | null = null;
-  let hostFocused = false;
-  let hostDetached = false;
-  let syncSource: 'none' | 'host' | 'programmatic' = 'none';
-  let lastHostFocusOpts: TextInputHostFocusOptions | null = null;
-  let unregisterHostListener: (() => void) | undefined;
 
   const buildHostFocusOptions = (): TextInputHostFocusOptions => {
     const palette = props.palette();
@@ -515,7 +596,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
           const prevText = untrack(snapshot).text;
           const next = refreshSnapshotAndScroll(true);
           if (next.text !== prevText) {
-            props.onChange(next.text);
+            props.onChange(next.text, 'host');
           }
         } finally {
           syncSource = prevSource;
@@ -546,11 +627,12 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     detachHostNow();
   });
 
-  // Keep caretOpacitySlot synced with focus, selection, blink, and reducedMotion.
+  // Keep caretOpacitySlot synced with focus, native overlay ownership, selection, blink, and reducedMotion.
   watch(
     scope,
     () =>
       [
+        nativeOverlayOwnsText(),
         isFocused(),
         isReadOnly(),
         isDisabled(),
@@ -718,7 +800,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       }
     }
     if (fx.textChanged) {
-      props.onChange(next.text);
+      props.onChange(next.text, 'programmatic');
     }
     return ro && fx.syncToIme ? { ...fx, syncToIme: false } : fx;
   };
@@ -744,10 +826,11 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         syncSource = prevSource;
       }
     }
-    if (prev.length > 0) {
-      props.onChange('');
+    if (props.onClear !== undefined) {
+      props.onClear();
+    } else if (prev.length > 0) {
+      props.onChange('', 'programmatic');
     }
-    props.onClear?.();
   };
 
   const instance: TextInputInstance = {
@@ -762,8 +845,56 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   props.onController?.(instance);
 
   const containerInteractive = useInteractive(scope, props.interactions, {
-    onClick: () => {
+    onClick: (_handle, pointer) => {
       focus();
+      if (isDisabled() || pointer == null) return;
+      const cur = untrack(snapshot);
+      if (cur.text.length === 0) return;
+
+      const lineH = untrack(resolvedLineHeight);
+      const ptr = pointer as PointerDetail & {
+        readonly windowPos?: readonly [number, number] | undefined;
+      };
+      const vpPos = ptr.viewportPos ?? ptr.windowPos;
+      let paraX: number;
+      let paraY: number;
+      if (vpPos !== undefined && Number.isFinite(vpPos[0]) && Number.isFinite(vpPos[1])) {
+        const vpRect = measureAnchorBox(viewportHandle, null, {
+          fallbackWidth: effectiveViewportWidth(),
+          fallbackHeight: untrack(resolvedContainerHeight),
+        });
+        paraX = Math.max(0, vpPos[0] - vpRect[0] + cur.scrollX);
+        paraY = multiline ? Math.max(0, vpPos[1] - vpRect[1]) : lineH * 0.5;
+      } else if (pointer.localPos !== null) {
+        const hPad = variant === 'ghost' ? 4 : 12;
+        const leadingOffset = resolveMaybeProp(props.leadingIcon) !== undefined ? 24 : 0;
+        paraX = Math.max(0, pointer.localPos[0] - hPad - leadingOffset + cur.scrollX);
+        paraY = multiline ? Math.max(0, pointer.localPos[1] - 8) : lineH * 0.5;
+      } else {
+        return;
+      }
+
+      let pos: { readonly offset: number; readonly affinity: TextAffinity };
+      const hit = textHandle !== null && !obscure ? textHandle.hitTestPosition(paraX, paraY) : null;
+      if (hit !== null && Number.isFinite(hit.offset)) {
+        pos = {
+          offset: Math.max(0, Math.min(cur.text.length, Math.trunc(hit.offset))),
+          affinity: hit.affinity === 'upstream' ? 'upstream' : 'downstream',
+        };
+      } else {
+        pos = estimateOffsetForPoint(
+          cur.text,
+          paraX,
+          paraY,
+          untrack(resolvedFontSize),
+          lineH,
+          obscure,
+          multiline,
+        );
+      }
+      controller.selectPosition(pos.offset, pos.affinity, false);
+      refreshSnapshotAndScroll(true);
+      controller.notifyProgrammaticSync();
     },
     trackPress: false,
     trackHover: true,
@@ -894,24 +1025,55 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   const absFillStyle = fixed<TaffyStyle>(buildAbsFillStyle());
 
+  const queryRangeRects = (
+    text: string,
+    startUtf16: number,
+    endUtf16: number,
+    topY: number,
+  ): MeasureRect[] => {
+    const th = textHandleSig();
+    if (th !== null && !obscure && text.length > 0) {
+      paragraphRevision();
+      const lo = Math.max(0, Math.min(text.length, Math.trunc(Math.min(startUtf16, endUtf16))));
+      const hi = Math.max(lo, Math.min(text.length, Math.trunc(Math.max(startUtf16, endUtf16))));
+      if (lo < hi) {
+        const nativeRects = th.selectionRects(lo, hi);
+        if (nativeRects.length > 0) {
+          return nativeRects.map((r) => ({
+            x: r[0],
+            y: topY + r[1],
+            width: Math.max(2, r[2] - r[0]),
+            height: Math.max(1, r[3] - r[1]),
+          }));
+        }
+      }
+    }
+    return rangeRectsForUtf16(
+      text,
+      startUtf16,
+      endUtf16,
+      resolvedFontSize(),
+      resolvedLineHeight(),
+      topY,
+      obscure,
+      multiline,
+    );
+  };
+
   const selectionVisual = computed<VisualSpec>(() => {
     const snap = snapshot();
-    if (snap.selectionBase === snap.selectionExtent) {
+    if (nativeOverlayOwnsText() || snap.selectionBase === snap.selectionExtent) {
       return {
         hit: HitMode.IgnoreSubtree,
         transform: scrollMatrixSlot.handle,
       };
     }
     const palette = props.palette();
-    const rects = rangeRectsForUtf16(
+    const rects = queryRangeRects(
       snap.text,
       snap.selectionBase,
       snap.selectionExtent,
-      resolvedFontSize(),
-      resolvedLineHeight(),
       textTopOffsetY(),
-      obscure,
-      multiline,
     );
     const fillColor: Color4f = color4f(palette.accent, palette.dark ? 0.28 : 0.18);
     const content: DrawOp[] = rects.map((r) => ({
@@ -933,6 +1095,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const composingVisual = computed<VisualSpec>(() => {
     const snap = snapshot();
     if (
+      nativeOverlayOwnsText() ||
       snap.composingStart === null ||
       snap.composingEnd === null ||
       snap.composingEnd <= snap.composingStart
@@ -943,15 +1106,11 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       };
     }
     const palette = props.palette();
-    const rects = rangeRectsForUtf16(
+    const rects = queryRangeRects(
       snap.text,
       snap.composingStart,
       snap.composingEnd,
-      resolvedFontSize(),
-      resolvedLineHeight(),
       textTopOffsetY(),
-      obscure,
-      multiline,
     );
     const lineColor: Color4f = color4f(palette.accent, 0.9);
     const content: DrawOp[] = rects.map((r) => ({
@@ -977,7 +1136,11 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const caretVisual = computed<VisualSpec>(() => {
     const snap = snapshot();
     const active =
-      isFocused() && !isReadOnly() && !isDisabled() && snap.selectionBase === snap.selectionExtent;
+      !nativeOverlayOwnsText() &&
+      isFocused() &&
+      !isReadOnly() &&
+      !isDisabled() &&
+      snap.selectionBase === snap.selectionExtent;
     if (!active) {
       return {
         hit: HitMode.IgnoreSubtree,
@@ -987,18 +1150,49 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
     const palette = props.palette();
     const fSize = resolvedFontSize();
-    const lineH = resolvedLineHeight();
-    const pos = caretCoordsForUtf16(
-      snap.text,
-      snap.selectionExtent,
-      fSize,
-      lineH,
-      textTopOffsetY(),
-      obscure,
-      multiline,
-    );
+    const defaultLineH = resolvedLineHeight();
+    const topY = textTopOffsetY();
+    const th = textHandleSig();
+    let caretX: number;
+    let lineY: number;
+    let lineH = defaultLineH;
+    if (th !== null && !obscure && snap.text.length > 0) {
+      paragraphRevision();
+      const rect = th.caretRect(snap.selectionExtent, toWidgetAffinity(snap.affinity));
+      if (rect !== null && Number.isFinite(rect[0]) && Number.isFinite(rect[1])) {
+        caretX = rect[0];
+        lineY = topY + rect[1];
+        if (Number.isFinite(rect[3]) && rect[3] > 0) {
+          lineH = rect[3];
+        }
+      } else {
+        const pos = caretCoordsForUtf16(
+          snap.text,
+          snap.selectionExtent,
+          fSize,
+          defaultLineH,
+          topY,
+          obscure,
+          multiline,
+        );
+        caretX = pos.x;
+        lineY = pos.y;
+      }
+    } else {
+      const pos = caretCoordsForUtf16(
+        snap.text,
+        snap.selectionExtent,
+        fSize,
+        defaultLineH,
+        topY,
+        obscure,
+        multiline,
+      );
+      caretX = pos.x;
+      lineY = pos.y;
+    }
     const caretH = Math.max(fSize * 1.15, 14);
-    const caretY = pos.y + Math.max(0, (lineH - caretH) * 0.5);
+    const caretY = lineY + Math.max(0, (lineH - caretH) * 0.5);
     return {
       hit: HitMode.IgnoreSubtree,
       transform: scrollMatrixSlot.handle,
@@ -1008,7 +1202,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
           op: 'shape',
           geometry: {
             kind: 'Rect',
-            rect: { x: pos.x, y: caretY, width: CARET_WIDTH, height: caretH },
+            rect: { x: caretX, y: caretY, width: CARET_WIDTH, height: caretH },
           },
           paint: { color: color4f(palette.accent), antiAlias: true },
         },
@@ -1022,6 +1216,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   });
 
   const showPlaceholder = computed<boolean>(() => {
+    if (nativeOverlayOwnsText()) return false;
     const ph = resolveMaybeProp(props.placeholder);
     return snapshot().text.length === 0 && ph !== undefined && ph.length > 0;
   });
@@ -1139,9 +1334,35 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       }),
       // 3. Actual text (or masked bullets when `obscure`) driven by scrollMatrixSlot.
       Show({
-        when: () => snapshot().text.length > 0,
-        children: (branchScope) =>
-          LimNode(
+        when: () => snapshot().text.length > 0 && !nativeOverlayOwnsText(),
+        children: (branchScope) => {
+          branchScope.onCleanup(() => {
+            textHandle = null;
+            textHandleSig(null);
+          });
+          const textNode = Text(branchScope, {
+            text: displayText,
+            color: () => color4f(props.palette().ink),
+            fontSize: resolvedFontSize,
+            lineHeight: resolvedLineHeight,
+            ...(multiline ? {} : { maxLines: fixed(1) }),
+            a11yHidden: fixed(true),
+            onParagraphReady: (ref) => {
+              textHandle = ref;
+              textHandleSig(ref);
+            },
+          });
+          watch(
+            branchScope,
+            () => [displayText(), resolvedFontSize(), resolvedLineHeight()] as const,
+            () => {
+              if (textHandle !== null) {
+                paragraphRevision(untrack(paragraphRevision) + 1);
+              }
+            },
+            { equals: shallowArrayEqual },
+          );
+          return LimNode(
             {
               style: textWrapperStyle,
               visual: fixed({
@@ -1149,15 +1370,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
                 transform: scrollMatrixSlot.handle,
               }),
             },
-            Text(branchScope, {
-              text: displayText,
-              color: () => color4f(props.palette().ink),
-              fontSize: resolvedFontSize,
-              lineHeight: resolvedLineHeight,
-              ...(multiline ? {} : { maxLines: fixed(1) }),
-              a11yHidden: fixed(true),
-            }),
-          ),
+            textNode,
+          );
+        },
       }),
       // 4. IME composing underline (1.5dp below composing range, zero reflow).
       LimNode({

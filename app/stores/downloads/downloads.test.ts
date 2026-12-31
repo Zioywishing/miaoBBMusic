@@ -320,8 +320,9 @@ function makeDomainItem(overrides: Partial<DownloadItemProjection> = {}): Downlo
     totalBytes: 120 * 1024 * 1024,
     downloadedBytes: 120 * 1024 * 1024,
     speedBytesPerSec: 0,
-    errorKind: null,
-    safeErrorMessage: null,
+    errorCode: null,
+    httpStatus: null,
+    errorMessage: null,
     ...overrides,
   };
 }
@@ -543,4 +544,31 @@ test('createDownloadsDomain auto-invalidates drawer cache on page mutations, bat
   const legacyRpc = createDownloads();
   expect(legacyRpc({ op: 'reset' })).toBeNull();
   expect(legacyRpc({ op: 'invalidate' })).toBeNull();
+});
+
+test('DownloadsPageStore classifies raw errorCode/httpStatus/errorMessage into user-facing metaText', () => {
+  const domain = createDownloadsDomain({
+    emitIntent: () => {},
+    queueVisible: () => true,
+  });
+
+  domain.page.sync(
+    makeDomainProjection({
+      items: [
+        makeDomainItem({ id: 'e-auth', status: 'failed', errorCode: -101 }),
+        makeDomainItem({ id: 'e-rate', status: 'failed', httpStatus: 429 }),
+        makeDomainItem({ id: 'e-404', status: 'failed', errorMessage: '啥都木有' }),
+        makeDomainItem({ id: 'e-msg', status: 'failed', errorMessage: '磁盘空间不足' }),
+        makeDomainItem({ id: 'e-raw', status: 'failed', errorMessage: 'connection reset' }),
+      ],
+    }),
+  );
+
+  expect(domain.page.items().map((item) => [item.id, item.metaText])).toEqual([
+    ['e-auth', '请先登录 B 站账号'],
+    ['e-rate', '请求过于频繁或触发安全校验，请稍后再试'],
+    ['e-404', '内容已不存在或已被删除'],
+    ['e-msg', '磁盘空间不足'],
+    ['e-raw', '下载中断'],
+  ]);
 });

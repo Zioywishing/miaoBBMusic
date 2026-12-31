@@ -31,7 +31,8 @@ import {
   type VirtualListController,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type { M2PageFrame, MessagesProjection, MessageUnreadCounts } from '../../contracts/m2';
+import type { MessagesProjection, MessageUnreadCounts } from '../../contracts/messages';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import { channel } from '../../stores/inbox';
@@ -75,7 +76,7 @@ export interface MessagesViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: MessagesStore;
@@ -1158,7 +1159,7 @@ function toMessagesStoreInput(address: MessagesPageAddress): MessagesProjection 
   };
 }
 
-function readMessagesFrame(address: MessagesPageAddress): M2PageFrame {
+function readMessagesFrame(address: MessagesPageAddress): PageFrame {
   const f = address.snapshot?.frame;
   if (f !== undefined) {
     return {

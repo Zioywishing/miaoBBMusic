@@ -93,6 +93,8 @@ export interface MatrixTweenCreateParams {
 export interface ScalarTweenStartOptions {
   readonly durationSecs?: number | undefined;
   readonly curve?: MotionCurveSpec | undefined;
+  readonly delaySecs?: number | undefined;
+  readonly repeat?: 'none' | 'loop' | undefined;
   readonly from?: number | undefined;
   readonly reducedMotion?: boolean | undefined;
 }
@@ -100,6 +102,8 @@ export interface ScalarTweenStartOptions {
 export interface Vec4TweenStartOptions {
   readonly durationSecs?: number | undefined;
   readonly curve?: MotionCurveSpec | undefined;
+  readonly delaySecs?: number | undefined;
+  readonly repeat?: 'none' | 'loop' | undefined;
   readonly from?: Vec4 | undefined;
   readonly reducedMotion?: boolean | undefined;
 }
@@ -107,6 +111,8 @@ export interface Vec4TweenStartOptions {
 export interface MatrixTweenStartOptions {
   readonly durationSecs?: number | undefined;
   readonly curve?: MotionCurveSpec | undefined;
+  readonly delaySecs?: number | undefined;
+  readonly repeat?: 'none' | 'loop' | undefined;
   readonly pivot?: Vec2 | undefined;
   /** `[sx, sy, tx, ty]` */
   readonly from?: Vec4 | undefined;
@@ -467,6 +473,10 @@ function vec4Close(a: Vec4, b: Vec4): boolean {
     Math.abs(a[2] - b[2]) <= TWEEN_CLOSE_EPS &&
     Math.abs(a[3] - b[3]) <= TWEEN_CLOSE_EPS
   );
+}
+
+function normalizeDelaySecs(raw: number | undefined): number {
+  return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
 export function createSpringController(
@@ -870,6 +880,8 @@ export function createScalarTweenController(
   let curve: MotionCurveSpec = params?.curve ?? 'ease';
   let durationSecs = params?.durationSecs ?? DEFAULT_TWEEN_DURATION_SECS;
   let elapsedSecs = 0;
+  let delayRemainingSecs = 0;
+  let repeat: 'none' | 'loop' = 'none';
   let active = false;
   let activeRunId = 0;
   let pendingCallback: (() => void) | null = null;
@@ -892,17 +904,37 @@ export function createScalarTweenController(
     isActive: () => !destroyed && active,
     step(dtSecs, outSettled) {
       if (destroyed || !active) return false;
-      elapsedSecs += dtSecs;
-      if (durationSecs <= 0 || elapsedSecs >= durationSecs) {
+      let stepDt = dtSecs;
+      if (delayRemainingSecs > 0) {
+        if (stepDt < delayRemainingSecs) {
+          delayRemainingSecs -= stepDt;
+          return true;
+        }
+        stepDt -= delayRemainingSecs;
+        delayRemainingSecs = 0;
+      }
+      if (repeat === 'loop' && durationSecs > 0) {
+        const wrapped = (elapsedSecs + stepDt) % durationSecs;
+        elapsedSecs = wrapped;
+        const p = evaluateMockCurve(curve, wrapped / durationSecs);
+        curVal = fromVal + (toVal - fromVal) * p;
+        trySetScalarSlot(slot, curVal);
+        return true;
+      }
+      const nextElapsed = elapsedSecs + stepDt;
+      if (durationSecs <= 0 || nextElapsed >= durationSecs) {
         curVal = toVal;
         fromVal = toVal;
         active = false;
-        elapsedSecs = 0;
+        repeat = 'none';
+        delayRemainingSecs = 0;
+        elapsedSecs = Math.max(0, durationSecs);
         trySetScalarSlot(slot, curVal);
         outSettled.push({ controllerId: mockId, runId: activeRunId });
         return false;
       }
-      const p = evaluateMockCurve(curve, elapsedSecs / durationSecs);
+      elapsedSecs = nextElapsed;
+      const p = evaluateMockCurve(curve, nextElapsed / durationSecs);
       curVal = fromVal + (toVal - fromVal) * p;
       trySetScalarSlot(slot, curVal);
       return true;
@@ -918,19 +950,27 @@ export function createScalarTweenController(
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);
+      const nextDuration = opts?.durationSecs ?? durationSecs;
+      const nextRepeat: 'none' | 'loop' = opts?.repeat === 'loop' ? 'loop' : 'none';
+      if (nextRepeat === 'loop' && nextDuration <= 0) {
+        throw new Error("InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'");
+      }
       activeRunId = nextMockRunId++;
-      if (opts?.durationSecs !== undefined) durationSecs = opts.durationSecs;
+      durationSecs = nextDuration;
       if (opts?.curve !== undefined) curve = opts.curve;
       const startVal = opts?.from ?? curVal;
+      const delay = normalizeDelaySecs(opts?.delaySecs);
       elapsedSecs = 0;
       const syncImmediate =
         opts?.reducedMotion === true ||
-        durationSecs <= 0 ||
+        (durationSecs <= 0 && delay <= 0) ||
         Math.abs(startVal - target) <= TWEEN_CLOSE_EPS;
       if (syncImmediate) {
         fromVal = target;
         toVal = target;
         curVal = target;
+        delayRemainingSecs = 0;
+        repeat = 'none';
         active = false;
         trySetScalarSlot(slot, target);
         onSettled?.();
@@ -938,6 +978,8 @@ export function createScalarTweenController(
         fromVal = startVal;
         toVal = target;
         curVal = startVal;
+        delayRemainingSecs = delay;
+        repeat = nextRepeat;
         active = true;
         if (opts?.from !== undefined) {
           trySetScalarSlot(slot, startVal);
@@ -959,6 +1001,8 @@ export function createScalarTweenController(
       toVal = value;
       curVal = value;
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
       trySetScalarSlot(slot, value);
     },
@@ -971,6 +1015,8 @@ export function createScalarTweenController(
       fromVal = curVal;
       toVal = curVal;
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
     },
     current() {
@@ -986,6 +1032,8 @@ export function createScalarTweenController(
       if (destroyed) return;
       destroyed = true;
       active = false;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);
@@ -1100,6 +1148,8 @@ export function createVec4TweenController(
   let curve: MotionCurveSpec = params?.curve ?? 'ease';
   let durationSecs = params?.durationSecs ?? DEFAULT_TWEEN_DURATION_SECS;
   let elapsedSecs = 0;
+  let delayRemainingSecs = 0;
+  let repeat: 'none' | 'loop' = 'none';
   let active = false;
   let activeRunId = 0;
   let pendingCallback: (() => void) | null = null;
@@ -1122,17 +1172,42 @@ export function createVec4TweenController(
     isActive: () => !destroyed && active,
     step(dtSecs, outSettled) {
       if (destroyed || !active) return false;
-      elapsedSecs += dtSecs;
-      if (durationSecs <= 0 || elapsedSecs >= durationSecs) {
+      let stepDt = dtSecs;
+      if (delayRemainingSecs > 0) {
+        if (stepDt < delayRemainingSecs) {
+          delayRemainingSecs -= stepDt;
+          return true;
+        }
+        stepDt -= delayRemainingSecs;
+        delayRemainingSecs = 0;
+      }
+      if (repeat === 'loop' && durationSecs > 0) {
+        const wrapped = (elapsedSecs + stepDt) % durationSecs;
+        elapsedSecs = wrapped;
+        const p = evaluateMockCurve(curve, wrapped / durationSecs);
+        curVal = [
+          fromVal[0] + (toVal[0] - fromVal[0]) * p,
+          fromVal[1] + (toVal[1] - fromVal[1]) * p,
+          fromVal[2] + (toVal[2] - fromVal[2]) * p,
+          fromVal[3] + (toVal[3] - fromVal[3]) * p,
+        ];
+        trySetVec4Slot(slot, curVal);
+        return true;
+      }
+      const nextElapsed = elapsedSecs + stepDt;
+      if (durationSecs <= 0 || nextElapsed >= durationSecs) {
         curVal = [...toVal];
         fromVal = [...toVal];
         active = false;
-        elapsedSecs = 0;
+        repeat = 'none';
+        delayRemainingSecs = 0;
+        elapsedSecs = Math.max(0, durationSecs);
         trySetVec4Slot(slot, curVal);
         outSettled.push({ controllerId: mockId, runId: activeRunId });
         return false;
       }
-      const p = evaluateMockCurve(curve, elapsedSecs / durationSecs);
+      elapsedSecs = nextElapsed;
+      const p = evaluateMockCurve(curve, nextElapsed / durationSecs);
       curVal = [
         fromVal[0] + (toVal[0] - fromVal[0]) * p,
         fromVal[1] + (toVal[1] - fromVal[1]) * p,
@@ -1153,17 +1228,27 @@ export function createVec4TweenController(
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);
+      const nextDuration = opts?.durationSecs ?? durationSecs;
+      const nextRepeat: 'none' | 'loop' = opts?.repeat === 'loop' ? 'loop' : 'none';
+      if (nextRepeat === 'loop' && nextDuration <= 0) {
+        throw new Error("InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'");
+      }
       activeRunId = nextMockRunId++;
-      if (opts?.durationSecs !== undefined) durationSecs = opts.durationSecs;
+      durationSecs = nextDuration;
       if (opts?.curve !== undefined) curve = opts.curve;
       const startVal: Vec4 = opts?.from ? [...opts.from] : [...curVal];
+      const delay = normalizeDelaySecs(opts?.delaySecs);
       elapsedSecs = 0;
       const syncImmediate =
-        opts?.reducedMotion === true || durationSecs <= 0 || vec4Close(startVal, target);
+        opts?.reducedMotion === true ||
+        (durationSecs <= 0 && delay <= 0) ||
+        vec4Close(startVal, target);
       if (syncImmediate) {
         fromVal = [...target];
         toVal = [...target];
         curVal = [...target];
+        delayRemainingSecs = 0;
+        repeat = 'none';
         active = false;
         trySetVec4Slot(slot, curVal);
         onSettled?.();
@@ -1171,6 +1256,8 @@ export function createVec4TweenController(
         fromVal = [...startVal];
         toVal = [...target];
         curVal = [...startVal];
+        delayRemainingSecs = delay;
+        repeat = nextRepeat;
         active = true;
         if (opts?.from !== undefined) {
           trySetVec4Slot(slot, curVal);
@@ -1192,6 +1279,8 @@ export function createVec4TweenController(
       toVal = [...value];
       curVal = [...value];
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
       trySetVec4Slot(slot, curVal);
     },
@@ -1204,6 +1293,8 @@ export function createVec4TweenController(
       fromVal = [...curVal];
       toVal = [...curVal];
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
     },
     current() {
@@ -1219,6 +1310,8 @@ export function createVec4TweenController(
       if (destroyed) return;
       destroyed = true;
       active = false;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);
@@ -1339,6 +1432,8 @@ export function createMatrixTweenController(
   let curve: MotionCurveSpec = params?.curve ?? 'ease';
   let durationSecs = params?.durationSecs ?? DEFAULT_TWEEN_DURATION_SECS;
   let elapsedSecs = 0;
+  let delayRemainingSecs = 0;
+  let repeat: 'none' | 'loop' = 'none';
   let active = false;
   let activeRunId = 0;
   let pendingCallback: (() => void) | null = null;
@@ -1367,17 +1462,42 @@ export function createMatrixTweenController(
     isActive: () => !destroyed && active,
     step(dtSecs, outSettled) {
       if (destroyed || !active) return false;
-      elapsedSecs += dtSecs;
-      if (durationSecs <= 0 || elapsedSecs >= durationSecs) {
+      let stepDt = dtSecs;
+      if (delayRemainingSecs > 0) {
+        if (stepDt < delayRemainingSecs) {
+          delayRemainingSecs -= stepDt;
+          return true;
+        }
+        stepDt -= delayRemainingSecs;
+        delayRemainingSecs = 0;
+      }
+      if (repeat === 'loop' && durationSecs > 0) {
+        const wrapped = (elapsedSecs + stepDt) % durationSecs;
+        elapsedSecs = wrapped;
+        const p = evaluateMockCurve(curve, wrapped / durationSecs);
+        curVal = [
+          fromVal[0] + (toVal[0] - fromVal[0]) * p,
+          fromVal[1] + (toVal[1] - fromVal[1]) * p,
+          fromVal[2] + (toVal[2] - fromVal[2]) * p,
+          fromVal[3] + (toVal[3] - fromVal[3]) * p,
+        ];
+        syncSlot();
+        return true;
+      }
+      const nextElapsed = elapsedSecs + stepDt;
+      if (durationSecs <= 0 || nextElapsed >= durationSecs) {
         curVal = [...toVal];
         fromVal = [...toVal];
         active = false;
-        elapsedSecs = 0;
+        repeat = 'none';
+        delayRemainingSecs = 0;
+        elapsedSecs = Math.max(0, durationSecs);
         syncSlot();
         outSettled.push({ controllerId: mockId, runId: activeRunId });
         return false;
       }
-      const p = evaluateMockCurve(curve, elapsedSecs / durationSecs);
+      elapsedSecs = nextElapsed;
+      const p = evaluateMockCurve(curve, nextElapsed / durationSecs);
       curVal = [
         fromVal[0] + (toVal[0] - fromVal[0]) * p,
         fromVal[1] + (toVal[1] - fromVal[1]) * p,
@@ -1398,18 +1518,28 @@ export function createMatrixTweenController(
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);
+      const nextDuration = opts?.durationSecs ?? durationSecs;
+      const nextRepeat: 'none' | 'loop' = opts?.repeat === 'loop' ? 'loop' : 'none';
+      if (nextRepeat === 'loop' && nextDuration <= 0) {
+        throw new Error("InvalidSpec: 'durationSecs' must be > 0 when repeat is 'loop'");
+      }
       activeRunId = nextMockRunId++;
-      if (opts?.durationSecs !== undefined) durationSecs = opts.durationSecs;
+      durationSecs = nextDuration;
       if (opts?.curve !== undefined) curve = opts.curve;
       if (opts?.pivot !== undefined) pivot = [opts.pivot[0], opts.pivot[1]];
       const startVal: Vec4 = opts?.from ? [...opts.from] : [...curVal];
+      const delay = normalizeDelaySecs(opts?.delaySecs);
       elapsedSecs = 0;
       const syncImmediate =
-        opts?.reducedMotion === true || durationSecs <= 0 || vec4Close(startVal, target);
+        opts?.reducedMotion === true ||
+        (durationSecs <= 0 && delay <= 0) ||
+        vec4Close(startVal, target);
       if (syncImmediate) {
         fromVal = [...target];
         toVal = [...target];
         curVal = [...target];
+        delayRemainingSecs = 0;
+        repeat = 'none';
         active = false;
         syncSlot();
         onSettled?.();
@@ -1417,6 +1547,8 @@ export function createMatrixTweenController(
         fromVal = [...startVal];
         toVal = [...target];
         curVal = [...startVal];
+        delayRemainingSecs = delay;
+        repeat = nextRepeat;
         active = true;
         if (opts?.from !== undefined || opts?.pivot !== undefined) {
           syncSlot();
@@ -1439,6 +1571,8 @@ export function createMatrixTweenController(
       toVal = [...value];
       curVal = [...value];
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
       syncSlot();
     },
@@ -1456,6 +1590,8 @@ export function createMatrixTweenController(
       fromVal = [...curVal];
       toVal = [...curVal];
       elapsedSecs = 0;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       active = false;
     },
     current() {
@@ -1471,6 +1607,8 @@ export function createMatrixTweenController(
       if (destroyed) return;
       destroyed = true;
       active = false;
+      delayRemainingSecs = 0;
+      repeat = 'none';
       pendingCallback = null;
       pendingCallbackRunId = 0;
       clearMockSettledFor(mockId);

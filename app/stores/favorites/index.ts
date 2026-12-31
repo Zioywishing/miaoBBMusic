@@ -25,8 +25,8 @@ import type {
   FavoritesTimelineDayProjection,
   FavoritesTimelineEpisodeItem,
   FavoritesTimelineProjection,
-  LibraryVideoItemProjection,
-} from '../../contracts/m4';
+} from '../../contracts/favorites';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
 import {
   UI_INTENT_LIMITS,
   clampUnicodeChars,
@@ -36,6 +36,7 @@ import {
   type FavoritesActionIntent,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
+import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
 import { clamp01, sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import {
   formatDurationMs,
@@ -416,7 +417,7 @@ function buildCloudOrderChoices(orderId: CloudOrderId): readonly FavoritesOption
 }
 
 /**
- * Pure TS local favorites filter & sort (replaces `m4_projection.rs::filtered_local_entries`).
+ * Pure TS local favorites filter & sort over projected library video entries.
  */
 export function filterAndSortLocalVideos(
   videos: readonly LibraryVideoItemProjection[],
@@ -578,11 +579,18 @@ function formatLocalFolderCard(
   };
 }
 
+function isCloudFolderSubscribed(
+  folder: Pick<FavoritesCloudFolderItemProjection, 'ownership'>,
+): boolean {
+  return folder.ownership === 'collected';
+}
+
 function formatCloudFolderCard(
   folder: FavoritesCloudFolderItemProjection,
 ): FavoritesFolderCardItem {
+  const subscribed = isCloudFolderSubscribed(folder);
   const countText = `${sanitizeCount(folder.mediaCount)} 个视频`;
-  const scopeTag = folder.subscribed ? '已订阅' : folder.isPrivate ? '私密' : '公开';
+  const scopeTag = subscribed ? '已订阅' : folder.isPrivate ? '私密' : '公开';
   return {
     id: folder.id,
     title: folder.title,
@@ -591,7 +599,7 @@ function formatCloudFolderCard(
     coverAsset: folder.coverAsset,
     active: folder.active,
     isPrivate: folder.isPrivate,
-    subscribed: folder.subscribed,
+    subscribed,
     hasMenu: hasCloudCapabilities(folder.capabilities),
   };
 }
@@ -648,7 +656,7 @@ function sameCloudFolder(
     a.coverAsset === b.coverAsset &&
     a.active === b.active &&
     a.isPrivate === b.isPrivate &&
-    a.subscribed === b.subscribed &&
+    a.ownership === b.ownership &&
     sameCloudCaps(a.capabilities, b.capabilities)
   );
 }
@@ -687,6 +695,8 @@ function sameVideo(a: LibraryVideoItemProjection, b: LibraryVideoItemProjection)
     a.unavailable === b.unavailable &&
     a.liveOnline === b.liveOnline &&
     a.canOpen === b.canOpen &&
+    a.canPlay === b.canPlay &&
+    a.canOrganize === b.canOrganize &&
     a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
@@ -740,8 +750,6 @@ function sameCloud(
   if (a === null || b === null) return false;
   if (
     a.external !== b.external ||
-    a.createdCount !== b.createdCount ||
-    a.subscribedCount !== b.subscribedCount ||
     a.activeFolderId !== b.activeFolderId ||
     a.hasFolderParam !== b.hasFolderParam ||
     a.detailTitle !== b.detailTitle ||
@@ -1016,22 +1024,27 @@ export function createFavoritesStore(
     return normalizeCloudOrderId(rawCloudSig()?.activeOrder);
   });
 
-  const cloudFolderCards = computed<readonly FavoritesFolderCardItem[]>(() => {
+  const cloudCreatedFolders = computed<readonly FavoritesFolderCardItem[]>(() => {
     const raw = rawCloudSig();
     if (raw === null || raw.folders.length === 0) return EMPTY_FOLDER_CARDS;
-    return raw.folders.map(formatCloudFolderCard);
-  });
-
-  const cloudCreatedFolders = computed<readonly FavoritesFolderCardItem[]>(() => {
-    const cards = cloudFolderCards();
-    if (cards.length === 0) return EMPTY_FOLDER_CARDS;
-    return cards.filter((f) => !f.subscribed);
+    const out = raw.folders.filter((f) => !isCloudFolderSubscribed(f)).map(formatCloudFolderCard);
+    return out.length === 0 ? EMPTY_FOLDER_CARDS : out;
   });
 
   const cloudSubscribedFolders = computed<readonly FavoritesFolderCardItem[]>(() => {
-    const cards = cloudFolderCards();
-    if (cards.length === 0) return EMPTY_FOLDER_CARDS;
-    return cards.filter((f) => f.subscribed);
+    const raw = rawCloudSig();
+    if (raw === null || raw.folders.length === 0) return EMPTY_FOLDER_CARDS;
+    const out = raw.folders.filter((f) => isCloudFolderSubscribed(f)).map(formatCloudFolderCard);
+    return out.length === 0 ? EMPTY_FOLDER_CARDS : out;
+  });
+
+  const cloudFolderCards = computed<readonly FavoritesFolderCardItem[]>(() => {
+    const created = cloudCreatedFolders();
+    const subscribed = cloudSubscribedFolders();
+    if (created.length === 0 && subscribed.length === 0) return EMPTY_FOLDER_CARDS;
+    if (subscribed.length === 0) return created;
+    if (created.length === 0) return subscribed;
+    return [...created, ...subscribed];
   });
 
   const cloud = computed<FavoritesCloudView | null>(() => {
@@ -1040,6 +1053,8 @@ export function createFavoritesStore(
     const kw = cloudKeyword();
     const trimmedKw = kw.trim();
     const order = cloudOrder();
+    const created = cloudCreatedFolders();
+    const subscribed = cloudSubscribedFolders();
     const subtitleParts = [`共 ${sanitizeCount(raw.mediaCount)} 个视频`];
     if (raw.detailSubscribed) {
       subtitleParts.push('订阅');
@@ -1051,8 +1066,8 @@ export function createFavoritesStore(
     return {
       external: raw.external,
       folders: cloudFolderCards(),
-      createdCount: raw.createdCount,
-      subscribedCount: raw.subscribedCount,
+      createdCount: created.length,
+      subscribedCount: subscribed.length,
       activeFolderId: raw.activeFolderId,
       hasFolderParam: raw.hasFolderParam,
       detailTitle: raw.detailTitle,
@@ -1774,11 +1789,12 @@ export function createFavoritesStore(
     const isCloud = untrack(modeSig) === 'cloud';
     if (isCloud) {
       const raw = untrack(rawCloudSig);
-      if (raw === null || raw.folders.length === 0) return;
-      const activeIdx = raw.folders.findIndex((f) => f.active || f.id === raw.activeFolderId);
+      const grouped = untrack(cloudFolderCards);
+      if (raw === null || grouped.length === 0) return;
+      const activeIdx = grouped.findIndex((f) => f.active || f.id === raw.activeFolderId);
       overlay.openMenu({
         kind: 'select',
-        items: raw.folders.map((f) => ({
+        items: grouped.map((f) => ({
           key: f.id,
           label: f.title,
           selected: f.active || f.id === raw.activeFolderId,
@@ -1786,7 +1802,7 @@ export function createFavoritesStore(
         anchor: anchor ?? [0, 0, 144, 36],
         initialFocusIndex: activeIdx >= 0 ? activeIdx : null,
         onSelect: (idx) => {
-          const target = raw.folders[idx];
+          const target = grouped[idx];
           if (target !== undefined) {
             selectFolder('cloud', target.id, true);
           }
@@ -2097,11 +2113,35 @@ export function createFavoritesStore(
     if (video === undefined || !video.hasMenu) {
       return;
     }
-    emitFavorites({
-      kind: 'favoritesAction',
-      op: 'openVideoMenu',
-      id: video.id,
-      ...(anchor !== undefined ? { anchor } : {}),
+    const source = untrack(modeSig) === 'cloud' ? 'cloud' : 'local';
+    openLibraryCardMenu({
+      overlay,
+      item: video,
+      source,
+      remove: 'folder',
+      queueVisible: untrack(queueVisible),
+      anchor,
+      onQueueNext: () => {
+        emitFavorites({ kind: 'favoritesAction', op: 'queueNext', id: video.id });
+      },
+      onEnqueue: () => {
+        emitFavorites({ kind: 'favoritesAction', op: 'enqueue', id: video.id });
+      },
+      onAddWatchLater: () => {
+        emitFavorites({ kind: 'favoritesAction', op: 'addWatchLater', id: video.id });
+      },
+      onOpenAuthor: () => {
+        openVideoAuthor(video.authorId);
+      },
+      onBlockAuthor: () => {
+        emitFavorites({ kind: 'favoritesAction', op: 'blockAuthor', id: video.id });
+      },
+      onOrganize: (mode) => {
+        emitFavorites({ kind: 'favoritesAction', op: 'organizeVideo', id: video.id, mode });
+      },
+      onRemove: () => {
+        removeVideo(video.id);
+      },
     });
   }
 

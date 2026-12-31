@@ -29,7 +29,7 @@ import {
   createTabContentFade,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type { FavoritesTimelineEpisodeItem } from '../../contracts/m4';
+import type { FavoritesTimelineEpisodeItem } from '../../contracts/favorites';
 import { createTactileScale } from '../../native/motion';
 import type { FavoritesPgcTabOption } from '../../stores/favorites';
 import { SCALE } from '../../theme/motion';

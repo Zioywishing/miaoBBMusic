@@ -7,11 +7,8 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
-import type {
-  HistoryBusinessId,
-  HistoryProjection,
-  LibraryVideoItemProjection,
-} from '../../contracts/m4';
+import type { HistoryBusinessId, HistoryProjection } from '../../contracts/history';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
 import {
   UI_INTENT_LIMITS,
   clampUnicodeChars,
@@ -19,6 +16,7 @@ import {
   type AnchorBoxTuple,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
+import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
 import {
   chunkIntoRows,
   clamp01,
@@ -92,6 +90,7 @@ export type HistoryVirtualRow = HistoryGroupHeaderRow | HistoryVideoRow;
 
 export interface HistoryStoreDeps {
   readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly queueVisible?: (() => boolean) | undefined;
   readonly overlay?: TsOverlayStore | undefined;
 }
 
@@ -228,7 +227,7 @@ export function normalizeHistoryDateBucket(raw: unknown): HistoryDateBucket {
 }
 
 /**
- * Stable descending sort by `order` (replaces `m4_projection.rs::sorted_history_entries`).
+ * Stable descending sort by `order` over projected history entries.
  */
 export function sortHistoryItems(
   items: readonly LibraryVideoItemProjection[],
@@ -419,6 +418,8 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.unavailable === b.unavailable &&
     a.liveOnline === b.liveOnline &&
     a.canOpen === b.canOpen &&
+    a.canPlay === b.canPlay &&
+    a.canOrganize === b.canOrganize &&
     a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
@@ -446,7 +447,9 @@ export function createHistoryStore(
   const resolvedDeps: HistoryStoreDeps =
     typeof deps === 'function' ? { emitIntent: deps } : (deps ?? {});
   const emitIntent = resolvedDeps.emitIntent ?? emitUiIntent;
+  const readQueueVisible = resolvedDeps.queueVisible;
   const overlay = resolvedDeps.overlay;
+  const queueVisible = computed<boolean>(() => Boolean(readQueueVisible?.() ?? false));
 
   const cloudSig = signal<boolean>(DEFAULT_HISTORY_PROJECTION.cloud);
   const authRequiredSig = signal<boolean>(DEFAULT_HISTORY_PROJECTION.authRequired);
@@ -810,11 +813,32 @@ export function createHistoryStore(
     if (item === undefined || !item.hasMenu) {
       return;
     }
-    emitIntent({
-      kind: 'historyAction',
-      op: 'openItemMenu',
-      id: item.id,
-      ...(anchor !== undefined ? { anchor } : {}),
+    const isCloud = untrack(cloudSig);
+    openLibraryCardMenu({
+      overlay,
+      item,
+      source: 'history',
+      remove: isCloud ? 'cloudHistory' : 'localHistory',
+      queueVisible: untrack(queueVisible),
+      anchor,
+      onQueueNext: () => {
+        emitIntent({ kind: 'historyAction', op: 'queueNext', id: item.id });
+      },
+      onEnqueue: () => {
+        emitIntent({ kind: 'historyAction', op: 'enqueue', id: item.id });
+      },
+      onAddWatchLater: () => {
+        emitIntent({ kind: 'historyAction', op: 'addWatchLater', id: item.id });
+      },
+      onOpenAuthor: () => {
+        openAuthor(item.authorId);
+      },
+      onBlockAuthor: () => {
+        emitIntent({ kind: 'historyAction', op: 'blockAuthor', id: item.id });
+      },
+      onRemove: () => {
+        removeItem(item.id);
+      },
     });
   }
 

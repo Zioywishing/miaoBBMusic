@@ -26,11 +26,9 @@ import {
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { TextInputInstance, VirtualListController } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type {
-  HistoryProjection,
-  LibraryVideoItemProjection,
-  M4PageFrame,
-} from '../../contracts/m4';
+import type { HistoryProjection } from '../../contracts/history';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
+import type { PageFrame } from '../../contracts/page';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import { resetMockTweens, stepMockTweens, type LimMotionGlobal } from '../../native/motion';
@@ -120,7 +118,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number): M4PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const margin = edgeMargin(width);
   const top = 56;
   const bottom = width <= 750 ? 24 : 0;
@@ -165,6 +163,9 @@ function makeHistoryItem(
 ): LibraryVideoItemProjection {
   const { dateBucket, ...rest } = overrides;
   const index = rest.index ?? 0;
+  const unavailable = rest.unavailable ?? false;
+  const canOpen = rest.canOpen ?? true;
+  const business = rest.business ?? 'archive';
   return {
     index,
     id: `BV1hist${index}`,
@@ -179,13 +180,15 @@ function makeHistoryItem(
     playCount: 32_000,
     watchedAtMs: watchedAtForBucket(dateBucket ?? 0),
     order: 1000 - index,
-    business: 'archive',
+    business,
     badge: '',
     showTitle: '',
     watched: false,
-    unavailable: false,
+    unavailable,
     liveOnline: false,
-    canOpen: true,
+    canOpen,
+    canPlay: !unavailable && canOpen && business !== 'live' && business !== 'article',
+    canOrganize: false,
     hasMenu: true,
     canRemove: true,
     ...rest,
@@ -646,7 +649,7 @@ describe('History store and virtual row slicer', () => {
     ];
 
     const store = createHistoryStore(
-      { emitIntent: emit, overlay },
+      { emitIntent: emit, queueVisible: () => true, overlay },
       makeProjection({
         cloud: false,
         totalRecords: 3,
@@ -681,7 +684,6 @@ describe('History store and virtual row slicer', () => {
     store.openAuthor('10000');
     store.openAuthor('   '); // blank -> ignored
     store.removeItem('BV1hist1');
-    store.openItemMenu('BV1hist0', [10, 20, 30, 40]);
     store.openItemMenu('BV1hist1'); // hasMenu: false -> ignored
     store.goLogin();
 
@@ -693,8 +695,51 @@ describe('History store and virtual row slicer', () => {
       { kind: 'historyAction', op: 'openItem', id: 'cv2024' },
       { kind: 'historyAction', op: 'openAuthor', mid: '10000' },
       { kind: 'historyAction', op: 'removeItem', id: 'BV1hist1' },
-      { kind: 'historyAction', op: 'openItemMenu', id: 'BV1hist0', anchor: [10, 20, 30, 40] },
       { kind: 'historyAction', op: 'goLogin' },
+    ]);
+
+    // Pure-TS library card menu for local history: queue, watchLater, block confirm, direct remove
+    intents.length = 0;
+    store.openItemMenu('BV1hist0', [10, 20, 30, 40]);
+    const localMenu = overlay.active();
+    expect(localMenu?.kind).toBe('menu');
+    if (localMenu?.kind === 'menu') {
+      expect(localMenu.anchor).toEqual({ x: 10, y: 20, width: 30, height: 40 });
+      expect(localMenu.items.map((it) => it.label)).toEqual([
+        '下一个播放',
+        '加入播放队列',
+        '加入稍后再看',
+        '前往 UP 主空间',
+        '屏蔽此 UP 主',
+        '删除历史记录',
+      ]);
+    }
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([]);
+    expect(overlay.selectMenu(0)).toBe(true);
+    store.openItemMenu('BV1hist0');
+    expect(overlay.selectMenu(1)).toBe(true);
+    store.openItemMenu('BV1hist0');
+    expect(overlay.selectMenu(2)).toBe(true);
+    // Block author requires danger confirm
+    store.openItemMenu('BV1hist0');
+    expect(overlay.selectMenu(4)).toBe(true);
+    const blockConfirm = overlay.active();
+    expect(blockConfirm?.kind).toBe('confirm');
+    if (blockConfirm?.kind === 'confirm') {
+      expect(blockConfirm.message).toBe('屏蔽「UP主_0」？');
+      expect(blockConfirm.danger).toBe(true);
+    }
+    expect(overlay.confirmActive()).toBe(true);
+    // Local history delete fires directly without confirm
+    store.openItemMenu('BV1hist0');
+    expect(overlay.selectMenu(5)).toBe(true);
+    expect(overlay.activeKind()).toBeNull();
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([
+      { kind: 'historyAction', op: 'queueNext', id: 'BV1hist0' },
+      { kind: 'historyAction', op: 'enqueue', id: 'BV1hist0' },
+      { kind: 'historyAction', op: 'addWatchLater', id: 'BV1hist0' },
+      { kind: 'historyAction', op: 'blockAuthor', id: 'BV1hist0' },
+      { kind: 'historyAction', op: 'removeItem', id: 'BV1hist0' },
     ]);
 
     // promptSearch opens TsOverlayStore input -> submit emits setQuery
@@ -727,6 +772,32 @@ describe('History store and virtual row slicer', () => {
     expect(store.activeTab()).toBe('cloud');
     expect(store.maxContentWidth()).toBe(HISTORY_CLOUD_MAX_WIDTH);
 
+    // Cloud history menu delete requires confirm before emitting removeItem, and finished/watched renders 已看完.
+    const finishedItem = formatHistoryVideoItem(
+      makeHistoryItem({
+        index: 0,
+        id: 'BV1DONE',
+        durationMs: 600_000,
+        positionMs: 0,
+        watched: true,
+      }),
+      true,
+    );
+    expect(finishedItem.statusText).toBe('已看完');
+    expect(finishedItem.progress).toBe(1);
+
+    intents.length = 0;
+    store.openItemMenu('BV1hist0');
+    expect(overlay.activeKind()).toBe('menu');
+    expect(overlay.selectMenu(5)).toBe(true);
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([]);
+    expect(overlay.confirmActive()).toBe(true);
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([
+      { kind: 'historyAction', op: 'removeItem', id: 'BV1hist0' },
+    ]);
+
+    intents.length = 0;
     store.selectBusiness('all'); // already active -> no-op
     store.selectBusiness('pgc');
     store.resumeCloudHistory();
@@ -1399,8 +1470,9 @@ describe('HistoryView mounted UI and interactions', () => {
       }),
     ];
 
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createHistoryStore(
-      undefined,
+      { emitIntent: (intent) => intents.push(intent), queueVisible: () => true, overlay },
       makeProjection({
         cloud: true,
         items,
@@ -1486,11 +1558,13 @@ describe('HistoryView mounted UI and interactions', () => {
     )[0]!;
     h.interactions.dispatchClick(authorBtn);
 
-    // Click item menu button -> openItemMenu(0).
+    // Click item menu button -> opens pure-TS overlay menu (no openItemMenu intent).
     const moreBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '更多操作',
     )[0]!;
     h.interactions.dispatchClick(moreBtn);
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss();
 
     // Click unavailable remove (close) button -> removeItem(3); right-click MUST NOT remove or fire onClick!
     const removeBtn = h.findA11yNodes(
@@ -1500,26 +1574,16 @@ describe('HistoryView mounted UI and interactions', () => {
     expect(h.interactions.dispatchClick(moreBtn, makeSecondaryPointer())).toBeFalse();
     h.interactions.dispatchClick(removeBtn);
 
-    // Right-click on normal desktop card opens item menu via onContextMenu.
+    // Right-click on normal desktop card opens pure-TS item menu via onContextMenu.
     expect(h.interactions.dispatchClick(videoCard, makeSecondaryPointer(240, 180))).toBeTrue();
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
 
-    expect(intents).toEqual([
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([
       { kind: 'historyAction', op: 'openItem', id: 'BV1video' },
       { kind: 'historyAction', op: 'openItem', id: 'cv9988' },
       { kind: 'historyAction', op: 'openAuthor', mid: '946974' },
-      {
-        kind: 'historyAction',
-        op: 'openItemMenu',
-        id: 'BV1video',
-        anchor: [0, 0, 100, 100],
-      },
       { kind: 'historyAction', op: 'removeItem', id: 'BV1gone' },
-      {
-        kind: 'historyAction',
-        op: 'openItemMenu',
-        id: 'BV1video',
-        anchor: [0, 0, 100, 100],
-      },
     ]);
 
     // Mobile layout (390dp): horizontal cards keep 44x44 touch menu & remove actions and support onContextMenu.
@@ -1530,30 +1594,22 @@ describe('HistoryView mounted UI and interactions', () => {
       (s) => s.role === A11yRole.Button && s.label === '普通视频条目',
     )[0]!;
     expect(h.interactions.dispatchClick(mobileCard, makeSecondaryPointer(120, 220))).toBeTrue();
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
     const mobileMoreBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '更多操作',
     )[0]!;
     expect(dimLength(h.mock.getNodeStyle(mobileMoreBtn)?.size?.width)).toBe(44);
     expect(dimLength(h.mock.getNodeStyle(mobileMoreBtn)?.size?.height)).toBe(44);
     h.interactions.dispatchClick(mobileMoreBtn);
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
     const mobileRemoveBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '移除失效记录',
     )[0]!;
     expect(h.interactions.dispatchClick(mobileRemoveBtn, makeSecondaryPointer())).toBeFalse();
     h.interactions.dispatchClick(mobileRemoveBtn);
-    expect(intents).toEqual([
-      {
-        kind: 'historyAction',
-        op: 'openItemMenu',
-        id: 'BV1video',
-        anchor: [0, 0, 100, 100],
-      },
-      {
-        kind: 'historyAction',
-        op: 'openItemMenu',
-        id: 'BV1video',
-        anchor: [0, 0, 100, 100],
-      },
+    expect(intents.filter((i) => i.kind === 'historyAction')).toEqual([
       { kind: 'historyAction', op: 'removeItem', id: 'BV1gone' },
     ]);
 

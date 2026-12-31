@@ -17,7 +17,8 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { LoginProjection, M2PageFrame } from '../../contracts/m2';
+import type { LoginProjection } from '../../contracts/account';
+import type { PageFrame } from '../../contracts/page';
 import type {
   LimMediaImageGlobal,
   MediaImageBindOptions,
@@ -64,7 +65,7 @@ function dimLength(dim: Dim | LP | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number): M2PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const edge = edgeMargin(width);
   const maxContent = width < 1280 ? 768 : 832;
   const available = Math.max(1, width - edge * 2);
@@ -611,7 +612,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     const width = signal(390);
     const height = signal(844);
     const viewportHeight = signal(844);
-    const frame = signal<M2PageFrame>(makeFrame(390, 844));
+    const frame = signal<PageFrame>(makeFrame(390, 844));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -823,7 +824,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -999,7 +1000,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     const width = signal(390);
     const height = signal(844);
     const viewportHeight = signal(844);
-    const frame = signal<M2PageFrame>(makeFrame(390, 844));
+    const frame = signal<PageFrame>(makeFrame(390, 844));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1376,5 +1377,158 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     expect(harness.a11yNodes.get(accountBtn)?.description).toBe('UID 5566');
     expect(harness.interactions.dispatchClick(accountBtn)).toBeTrue();
     expect(intents).toEqual([{ kind: 'go', route: 'space', params: { mid: 5566 } }]);
+  });
+
+  test('C1-05: renders RetryState for initial (full) and refresh/active (banner) LoadFailure and emits typed retry intents', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      loginData: LoginProjection,
+      loadFailure: LoginPageAddress['loadFailure'] = null,
+    ): LoginPageAddress => ({
+      w: 390,
+      h: 844,
+      viewportHeight: 844,
+      dpr: 2,
+      top: 52,
+      bottom: 0,
+      mini: 0,
+      route: 'login',
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: loginData.loading,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: 'g1',
+      snapshot: {
+        frame: makeFrame(390, 844),
+        loginData,
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: loginData.pending,
+        authenticated: loginData.authenticated,
+        userId: loginData.user.mid,
+      },
+    });
+
+    const store = createLoginStore(emitUiIntent);
+    const addrSig = signal<LoginPageAddress>(
+      makeAddress(makeLoginProjection({ status: 'anonymous', hasQr: false }), {
+        phase: 'initial',
+        message: '登录服务暂不可用',
+        retryable: true,
+      }),
+    );
+
+    let mountedSync: ((next: LoginPageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountLoginPage(scope, {
+          address: addrSig,
+          dark: signal(false),
+          reduced: signal(false),
+          interactions: harness.interactions,
+          stores: { login: store },
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Initial failure when !signed && !poll -> full RetryState (H2) replaces QR card
+    const findLiveA11y = (pred: (s: LimA11yNodeSpec) => boolean): NodeHandle[] =>
+      harness.findA11yNodes(pred).filter((n) => harness.mock.core.engine.containsNode(n));
+
+    expect(store.loadFailure()).toEqual({
+      phase: 'initial',
+      message: '登录服务暂不可用',
+      retryable: true,
+    });
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 2 && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.label === '登录服务暂不可用')).toHaveLength(1);
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Button && s.label === '获取二维码'),
+    ).toHaveLength(0);
+
+    const initialRetryBtn = findLiveA11y(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(initialRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Refresh failure while polling QR -> banner RetryState (H3) above QR card without unmounting QR
+    const pollRefreshAddr = makeAddress(
+      makeLoginProjection({ status: 'waiting', hasQr: true, qrAsset: 'm:55' }),
+      { phase: 'refresh', message: '刷新登录状态失败', retryable: true },
+    );
+    addrSig(pollRefreshAddr);
+    mountedSync!(pollRefreshAddr);
+    flushAll();
+
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 3 && s.label === '刷新失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.label === '刷新登录状态失败')).toHaveLength(1);
+    expect(findLiveA11y((s) => s.role === A11yRole.Button && s.label === '刷新状态')).toHaveLength(
+      1,
+    );
+    expect(harness.activeMediaBindings.size).toBe(1);
+
+    const refreshRetryBtn = findLiveA11y(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(refreshRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 3. Initial failure while signed-in -> top banner (H3) preserves signed-in account & links
+    const signedFailAddr = makeAddress(
+      makeLoginProjection({
+        status: 'authenticated',
+        authenticated: true,
+        user: { name: '喵春', uid: '10086', mid: '10086', avatarAsset: '' },
+      }),
+      { phase: 'initial', message: '账号刷新失败', retryable: true },
+    );
+    addrSig(signedFailAddr);
+    mountedSync!(signedFailAddr);
+    flushAll();
+
+    expect(
+      findLiveA11y((s) => s.role === A11yRole.Heading && s.level === 3 && s.label === '加载失败'),
+    ).toHaveLength(1);
+    expect(findLiveA11y((s) => s.role === A11yRole.Button && s.label === '退出登录')).toHaveLength(
+      1,
+    );
+    const signedRetryBtn = findLiveA11y(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(signedRetryBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // 4. Clearing failure via reset/sync removes RetryState cleanly with zero leaks on unmount
+    store.reset();
+    flushAll();
+    expect(store.loadFailure()).toBeNull();
+    expect(findLiveA11y((s) => s.role === A11yRole.Button && s.label === '重试')).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 });

@@ -26,6 +26,7 @@ import {
   Icon,
   Image,
   ListRow,
+  RetryState,
   Row,
   ScrollView,
   Skeleton,
@@ -33,7 +34,13 @@ import {
   Spinner,
   Text,
 } from '../../components';
-import type { LoginProjection, M2PageFrame } from '../../contracts/m2';
+import type { LoginProjection } from '../../contracts/account';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+} from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import type { LoginStore } from '../../stores/login';
@@ -63,7 +70,7 @@ export interface LoginViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: LoginStore;
@@ -203,6 +210,20 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
   const qrPadTop = computed(() => (compact() ? 29 : 33));
   const qrPadBottom = computed(() => (compact() ? 25 : 29));
   const qrInnerWidth = computed(() => Math.max(1, qrCardWidth() - qrInsetH() * 2));
+
+  const fullFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' && !props.store.signed() && !props.store.poll()
+      ? f
+      : null;
+  });
+
+  const bannerFailure = computed<LoadFailure | null>((prev) => {
+    const f = props.store.loadFailure();
+    if (f === null || fullFailure() !== null) return null;
+    const next: LoadFailure = f.phase === 'refresh' ? f : { ...f, phase: 'refresh' };
+    return prev !== undefined && sameLoadFailure(prev, next) ? prev : next;
+  });
 
   const dangerSoftColor = computed<Color4f>(() => {
     const p = palette();
@@ -818,16 +839,48 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
       contentStyle: scrollContentStyle,
     },
     Show({
-      when: props.store.signed,
-      fallback: renderQrContent,
-      children: renderSignedContent,
+      when: bannerFailure,
+      children: (bannerScope) =>
+        RetryState(bannerScope, {
+          failure: bannerFailure,
+          title: () => (props.store.loadFailure()?.phase === 'initial' ? '加载失败' : undefined),
+          onRetry: () => props.store.retryLoad(),
+          busy: props.store.busy,
+          width: () => (props.store.signed() ? signedWidth() : qrCardWidth()),
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+          style: fixed({ margin: { bottom: t.LengthPercentageAuto.length(12) } }),
+        }),
+    }),
+    Show({
+      when: fullFailure,
+      children: (retryScope) =>
+        RetryState(retryScope, {
+          failure: fullFailure,
+          onRetry: () => props.store.retryLoad('initial'),
+          busy: props.store.busy,
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+      fallback: () =>
+        Show({
+          when: props.store.signed,
+          fallback: renderQrContent,
+          children: renderSignedContent,
+        }),
     }),
   );
 }
 
 export function mountLoginPage(scope: Scope, ctx: LoginPageContext): MountedLoginPage {
   const store = ctx.stores.login;
-  store.sync(toLoginStoreInput(untrack(ctx.address)));
+  const initial = untrack(ctx.address);
+  store.sync(toLoginStoreInput(initial), normalizeLoadFailure(initial.loadFailure));
   const node = LoginView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -841,7 +894,7 @@ export function mountLoginPage(scope: Scope, ctx: LoginPageContext): MountedLogi
   return {
     node,
     sync(address: LoginPageAddress) {
-      store.sync(toLoginStoreInput(address));
+      store.sync(toLoginStoreInput(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

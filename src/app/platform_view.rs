@@ -267,10 +267,11 @@ mod presentation {
                 let rescale =
                     prev_window.is_some_and(|w| (w.density - window.density).abs() > 1e-4);
                 let created = field.map(|f| f.id) != prev_active.map(|f| f.id);
-                let caret = if let Some(item) = frame.as_ref().filter(|_| created) {
-                    item.caret_utf16
+                let (selection_base, caret) = if let Some(item) = frame.as_ref().filter(|_| created)
+                {
+                    (item.selection_base_utf16, item.caret_utf16)
                 } else {
-                    0
+                    (0, 0)
                 };
 
                 // Strictly emit PositionEditor BEFORE DecorateComment so HostCommandDispatcher creates or
@@ -298,6 +299,7 @@ mod presentation {
                         comment: f.comment,
                         grid: f.grid,
                         sending: f.sending,
+                        selection_base,
                         caret,
                     });
                 }
@@ -365,6 +367,7 @@ mod presentation {
                     comment: false,
                     grid: false,
                     sending: false,
+                    selection_base: 0,
                     caret: 0,
                 });
             }
@@ -452,6 +455,7 @@ mod presentation {
         snapshot: EditorSnapshot,
         initial_text: String,
         hint: String,
+        selection_base_utf16: i32,
         caret_utf16: i32,
         programmatic_sync: Option<ProgrammaticEditorSync>,
     }
@@ -493,7 +497,7 @@ mod presentation {
                 .borrow()
                 .value(target.controller_id)
                 .cloned();
-            let (initial_text, caret_utf16, programmatic_sync) = match value {
+            let (initial_text, selection_base_utf16, caret_utf16, programmatic_sync) = match value {
                 Some(val) => {
                     let sync = prog_dirty.then(|| ProgrammaticEditorSync {
                         text: val.text.clone(),
@@ -502,9 +506,14 @@ mod presentation {
                         comp_start: val.composing.map_or(-1, |r| r.start as i32),
                         comp_end: val.composing.map_or(-1, |r| r.end as i32),
                     });
-                    (val.text, val.selection.extent as i32, sync)
+                    (
+                        val.text,
+                        val.selection.base as i32,
+                        val.selection.extent as i32,
+                        sync,
+                    )
                 }
-                None => (String::new(), 0, None),
+                None => (String::new(), 0, 0, None),
             };
             return Ok(Some(ResolvedEditorFrame {
                 snapshot: EditorSnapshot {
@@ -532,6 +541,7 @@ mod presentation {
                 },
                 initial_text,
                 hint: target.placeholder,
+                selection_base_utf16,
                 caret_utf16,
                 programmatic_sync,
             }));
@@ -559,15 +569,19 @@ mod presentation {
         );
         let argb = |c: sk::Color| i32::from_be_bytes([c.a(), c.r(), c.g(), c.b()]);
         let comment = app.discussion.composer.is_some();
-        let caret_utf16 = if comment {
-            app.editor
-                .text
-                .get(..app.editor.cursor)
-                .unwrap_or(&app.editor.text)
+        let text = &app.editor.text;
+        let utf16_at = |byte_offset: usize| -> i32 {
+            text.get(..byte_offset.min(text.len()))
+                .unwrap_or(text)
                 .encode_utf16()
                 .count() as i32
+        };
+        let (selection_base_utf16, caret_utf16) = if app.editor.all {
+            (0, text.encode_utf16().count() as i32)
         } else {
-            0
+            let extent = utf16_at(app.editor.cursor);
+            let base = app.editor.anchor.map_or(extent, utf16_at);
+            (base, extent)
         };
         Ok(Some(ResolvedEditorFrame {
             snapshot: EditorSnapshot {
@@ -595,6 +609,7 @@ mod presentation {
             },
             initial_text: app.editor.text.clone(),
             hint,
+            selection_base_utf16,
             caret_utf16,
             programmatic_sync: None,
         }))
@@ -979,7 +994,7 @@ mod fixtures {
             let mut state = json!({"unread":if app.inbox.counts.is_object() { Value::Object(unread) } else { Value::Null },"portalEpoch":app.following.epoch,"navigation":app.scene.script.read_live_nav_inspect(engine),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&{let mut display = app.screen.projection().params;if app.tray_view.is_object(){crate::app::merge(&mut display,app.tray_view.clone());}display}),
         "modal":modal,"focus":focus,"ready":app.settled(),"busy":app.loading||app.mutation.is_some(),
         "error":app.error.is_some(),"auth":app.auth["status"]=="authenticated","settings":safe_props(&app.settings),
-        "suggestions":app.suggestions["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.editor.text.chars().count(),
+        "suggestions":app.suggestions["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.active_input_text().map_or(0, |t| t.chars().count()),
         "full":app.fullscreen(),"locked":app.media.locked,"stage":app.in_stage(),"video":app.media.playing(),
         "part":part,"live":p.live,"offline":p.offline,"paused":p.paused,"frame":p.video_ready,
         "position":p.position_ms,"duration":p.duration_ms,"speed":p.speed,"volume":p.volume,"audioOnly":p.audio_only,

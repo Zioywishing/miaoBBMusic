@@ -1,5 +1,5 @@
 use super::*;
-use crate::{bindings::Program, m3_projection::search_projection};
+use crate::{bindings::Program, projections::search::search_projection};
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };

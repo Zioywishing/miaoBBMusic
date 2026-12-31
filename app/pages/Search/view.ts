@@ -44,7 +44,8 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
-import type { M3PageFrame, SearchProjection } from '../../contracts/m3';
+import type { PageFrame } from '../../contracts/page';
+import type { SearchProjection } from '../../contracts/search';
 import type { PageInput } from '../../contracts/sections';
 import { createElasticController, createSpringController } from '../../native/motion';
 import type { DomainStores } from '../../stores/domains';
@@ -155,7 +156,7 @@ export interface SearchViewProps {
   readonly viewportHeight: Accessor<number>;
   readonly dpr?: Accessor<number> | undefined;
   readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
-  readonly frame: Accessor<M3PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: SearchStore;
@@ -770,11 +771,9 @@ function toSearchStoreInput(address: SearchPageAddress): SearchProjection {
   const params = address.params ?? {};
   const query = typeof params.query === 'string' ? params.query : '';
   const activeTab = normalizeSearchTab(params.tab);
-  const idle = query.trim().length === 0;
   return {
     ...DEFAULT_SEARCH_PROJECTION,
-    idle,
-    discovery: idle,
+    literal: params.literal === true,
     query,
     draft: query,
     activeTab,
@@ -785,7 +784,7 @@ function toSearchStoreInput(address: SearchPageAddress): SearchProjection {
   };
 }
 
-function readSearchFrame(address: SearchPageAddress): M3PageFrame {
+function readSearchFrame(address: SearchPageAddress): PageFrame {
   if (address.snapshot?.frame !== undefined) return readPageFrame(address);
   const margin = edgeMargin(address.w);
   const rail = address.w > NARROW_BREAKPOINT ? 60 + margin : 0;

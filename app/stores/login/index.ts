@@ -1,10 +1,17 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { IconName } from '../../components/icons/lucide';
-import type { LoginProjection, LoginUserProjection, M2PageFrame } from '../../contracts/m2';
+import type { LoginProjection, LoginUserProjection } from '../../contracts/account';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
 import { emitUiIntent, type UiIntent } from '../../native/uiIntents';
 import { numberKey } from '../../router/routes';
 
-export type { LoginProjection, LoginUserProjection, M2PageFrame };
+export type { LoginProjection, LoginUserProjection, PageFrame };
 
 export type LoginQrImageMode = 'loading' | 'resource' | 'placeholder';
 export type LoginActionVariant = 'primary' | 'secondary';
@@ -38,14 +45,16 @@ export interface LoginStore {
   readonly qrAsset: Accessor<string>;
   readonly error: Accessor<string>;
   readonly showError: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
   readonly actionLabel: Accessor<string>;
   readonly actionVariant: Accessor<LoginActionVariant>;
   readonly actionOp: Accessor<LoginActionOp>;
   readonly laterLabel: Accessor<string>;
   readonly account: Accessor<LoginAccountView>;
   readonly links: Accessor<readonly LoginQuickLink[]>;
-  sync(input: LoginProjection): void;
+  sync(input: LoginProjection, loadFailure?: LoadFailure | null): void;
   reset(): void;
+  retryLoad(phase?: LoadFailurePhase): void;
   openAccountSpace(): void;
   openQuickLink(dest: LoginQuickLinkDest): void;
   logout(): void;
@@ -78,6 +87,7 @@ function formatAccountCaption(rawUid: string): string {
 export function createLoginStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
   initial?: LoginProjection,
+  initialLoadFailure?: LoadFailure | null,
 ): LoginStore {
   const status = signal('');
   const sessionExpired = signal(false);
@@ -87,6 +97,7 @@ export function createLoginStore(
   const hasQr = signal(false);
   const rawQrAsset = signal('');
   const rawError = signal('');
+  const loadFailureSig = signal<LoadFailure | null>(null);
   const userName = signal('');
   const userUid = signal('');
   const userMid = signal('0');
@@ -146,7 +157,7 @@ export function createLoginStore(
 
   const links: Accessor<readonly LoginQuickLink[]> = () => LOGIN_QUICK_LINKS;
 
-  function sync(input: LoginProjection): void {
+  function sync(input: LoginProjection, loadFailure?: LoadFailure | null): void {
     const nextStatus = input.status;
     const nextSessionExpired = Boolean(input.sessionExpired);
     const nextPending = Boolean(input.pending);
@@ -155,6 +166,7 @@ export function createLoginStore(
     const nextHasQr = Boolean(input.hasQr);
     const nextQrAsset = input.qrAsset.trim();
     const nextError = input.error.trim();
+    const nextLoadFailure = normalizeLoadFailure(loadFailure);
     const nextUserName = input.user.name;
     const nextUserUid = input.user.uid;
     const nextUserMid = numberKey(input.user.mid);
@@ -169,6 +181,9 @@ export function createLoginStore(
       if (untrack(hasQr) !== nextHasQr) hasQr(nextHasQr);
       if (untrack(rawQrAsset) !== nextQrAsset) rawQrAsset(nextQrAsset);
       if (untrack(rawError) !== nextError) rawError(nextError);
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
       if (untrack(userName) !== nextUserName) userName(nextUserName);
       if (untrack(userUid) !== nextUserUid) userUid(nextUserUid);
       if (untrack(userMid) !== nextUserMid) userMid(nextUserMid);
@@ -186,11 +201,21 @@ export function createLoginStore(
       if (untrack(hasQr)) hasQr(false);
       if (untrack(rawQrAsset) !== '') rawQrAsset('');
       if (untrack(rawError) !== '') rawError('');
+      if (untrack(loadFailureSig) !== null) loadFailureSig(null);
       if (untrack(userName) !== '') userName('');
       if (untrack(userUid) !== '') userUid('');
       if (untrack(userMid) !== '0') userMid('0');
       if (untrack(userAvatarAsset) !== '') userAvatarAsset('');
     });
+  }
+
+  function retryLoad(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailureSig)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
   }
 
   function openAccountSpace(): void {
@@ -227,7 +252,12 @@ export function createLoginStore(
   }
 
   if (initial !== undefined) {
-    sync(initial);
+    sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    const normalized = normalizeLoadFailure(initialLoadFailure);
+    if (normalized !== null) {
+      loadFailureSig(normalized);
+    }
   }
 
   return {
@@ -242,6 +272,7 @@ export function createLoginStore(
     qrAsset,
     error,
     showError,
+    loadFailure: loadFailureSig,
     actionLabel,
     actionVariant,
     actionOp,
@@ -250,6 +281,7 @@ export function createLoginStore(
     links,
     sync,
     reset,
+    retryLoad,
     openAccountSpace,
     openQuickLink,
     logout,

@@ -135,14 +135,7 @@ impl ShellMotionSnapshot {
         })
     }
 }
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SheetSlots {
-    pub enter_matrix: Slot<Matrix>,
-    pub enter_opacity: Slot<f32>,
-    pub leave_matrix: Slot<Matrix>,
-    pub leave_opacity: Slot<f32>,
-}
+use crate::app::transition_motion::{PageTransitionSlots, SheetSlots, SheetTransitionState};
 #[derive(Debug)]
 pub(crate) enum EditorPlacement {
     Comment {
@@ -194,9 +187,7 @@ pub struct Layout {
 pub struct Motion {
     pub kind: String,
     pub back: bool,
-    #[cfg(test)]
     pub incoming_dx: f32,
-    #[cfg(test)]
     pub outgoing_dx: f32,
     pub outgoing_alpha: f32,
     pub incoming_alpha: f32,
@@ -205,7 +196,7 @@ pub struct Motion {
     /// Round this card using radius. In fullscreen transitions this is
     /// the player surface itself, so use the existing player at this rect.
     pub rect: Option<[f32; 4]>,
-    fullscreen_progress: Option<f32>,
+    pub(crate) fullscreen_progress: Option<f32>,
     /// Draw the poster here, clipped by both the rounded card and clip.
     pub image: Option<[f32; 4]>,
     pub clip: Option<[f32; 4]>,
@@ -243,9 +234,7 @@ impl Motion {
         Ok(Self {
             kind: value.get("kind")?,
             back: value.get("back")?,
-            #[cfg(test)]
             incoming_dx: value.get("incomingDx")?,
-            #[cfg(test)]
             outgoing_dx: value.get("outgoingDx")?,
             outgoing_alpha: value.get("outgoingAlpha")?,
             incoming_alpha: value.get("incomingAlpha")?,
@@ -336,8 +325,11 @@ pub struct Script {
     ts_overlay_active: bool,
     ts_overlay_closing: bool,
     ts_overlay_root: Option<NodeId>,
-    #[cfg(test)]
+    page_transition_slots: Option<PageTransitionSlots>,
     sheet_slots: Option<SheetSlots>,
+    sheet_motion_meta: Option<SheetTransitionState>,
+    transition_direction: f32,
+    transition_clip_top: f32,
 }
 
 impl Script {
@@ -523,8 +515,11 @@ impl Script {
             ts_overlay_active: false,
             ts_overlay_closing: false,
             ts_overlay_root: None,
-            #[cfg(test)]
+            page_transition_slots: None,
             sheet_slots: None,
+            sheet_motion_meta: None,
+            transition_direction: 1.0,
+            transition_clip_top: 0.0,
         })
     }
 
@@ -853,9 +848,40 @@ impl Script {
         self.update_closing
     }
 
-    #[cfg(test)]
+    pub(crate) fn page_transition_slots(&self) -> Option<PageTransitionSlots> {
+        self.page_transition_slots
+    }
+
     pub(crate) fn sheet_slots(&self) -> Option<SheetSlots> {
         self.sheet_slots
+    }
+
+    pub(crate) fn sheet_motion_meta(&self) -> Option<SheetTransitionState> {
+        self.sheet_motion_meta
+    }
+
+    pub(crate) fn transition_direction(&self) -> f32 {
+        self.transition_direction
+    }
+
+    pub(crate) fn transition_clip_top(&self) -> f32 {
+        self.transition_clip_top
+    }
+
+    /// Synchronously clears static cover hole masks and resets page transition slots
+    /// without JSON serialization before `freeze_page` captures an interrupted cover.
+    pub(crate) fn clear_transition_mask(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(());
+            };
+            if let Ok(f) = bridge.get::<_, Function<'_>>("clearTransitionMask") {
+                let _: rquickjs::Value<'_> = f.call(())?;
+            }
+            Ok(())
+        })?;
+        self.animating = false;
+        Ok(())
     }
 
     pub(crate) fn take_ui_intents(&self) -> Vec<crate::bindings::ui_intents::UiIntent> {
@@ -1136,8 +1162,11 @@ impl Script {
             ts_overlay_active: bool,
             ts_overlay_closing: bool,
             ts_overlay_root: Option<NodeId>,
-            #[cfg(test)]
+            page_transition_slots: PageTransitionSlots,
             sheet_slots: SheetSlots,
+            sheet_motion_meta: Option<SheetTransitionState>,
+            transition_direction: f32,
+            transition_clip_top: f32,
         }
         let sync = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
@@ -1274,7 +1303,29 @@ impl Script {
             let mini_matrix_slot = handle
                 .extract_slot_matrix(&result.get("miniMatrixSlot")?)
                 .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-            #[cfg(test)]
+            let page_transition_slots = {
+                let p_obj: Object = result.get("pageTransitionSlots")?;
+                PageTransitionSlots {
+                    incoming_frame_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("incomingFrameOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    incoming_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("incomingOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    incoming_translation: handle
+                        .extract_slot_matrix(&p_obj.get("incomingTranslation")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_frame_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("outgoingFrameOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("outgoingOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_translation: handle
+                        .extract_slot_matrix(&p_obj.get("outgoingTranslation")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                }
+            };
             let sheet_slots = {
                 let s_obj: Object = result.get("sheetSlots")?;
                 SheetSlots {
@@ -1292,6 +1343,23 @@ impl Script {
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                 }
             };
+            let sheet_motion_meta = result
+                .get::<_, Option<Object>>("sheetMotionMeta")?
+                .and_then(|m| {
+                    let has_enter: bool = m.get("hasEnter").ok()?;
+                    let has_leave: bool = m.get("hasLeave").ok()?;
+                    (has_enter || has_leave).then(|| SheetTransitionState {
+                        has_enter,
+                        enter_gallery: m.get("enterGallery").unwrap_or(false),
+                        has_leave,
+                        leave_gallery: m.get("leaveGallery").unwrap_or(false),
+                        viewer_anchored: m.get("viewerAnchored").unwrap_or(false),
+                        w: m.get("width").unwrap_or(0.0),
+                        h: m.get("height").unwrap_or(0.0),
+                    })
+                });
+            let transition_direction: f32 = result.get("transitionDirection").unwrap_or(1.0);
+            let transition_clip_top: f32 = result.get("transitionClipTop").unwrap_or(0.0);
             let layout = Layout {
                 underlay: mount("underlay")?,
                 sheets,
@@ -1342,15 +1410,18 @@ impl Script {
                     .flatten()
                     .filter(|v| !v.is_null() && !v.is_undefined())
                     .and_then(|v| handle.extract_node_id(&v).ok()),
-                #[cfg(test)]
+                page_transition_slots,
                 sheet_slots,
+                sheet_motion_meta,
+                transition_direction,
+                transition_clip_top,
             })
         })?;
         #[cfg(test)]
         {
             self.update_calls = self.update_calls.saturating_add(1);
         }
-        self.animating = sync.animating;
+        self.animating = sync.animating || sync.layout.motion.kind != "none";
         self.nav_inspect = sync.nav_inspect;
         self.nav_active = sync.nav_active;
         self.mini_visible = sync.mini_visible;
@@ -1374,10 +1445,11 @@ impl Script {
         } else {
             None
         };
-        #[cfg(test)]
-        {
-            self.sheet_slots = Some(sync.sheet_slots);
-        }
+        self.page_transition_slots = Some(sync.page_transition_slots);
+        self.sheet_slots = Some(sync.sheet_slots);
+        self.sheet_motion_meta = sync.sheet_motion_meta;
+        self.transition_direction = sync.transition_direction;
+        self.transition_clip_top = sync.transition_clip_top;
         Ok(sync.layout)
     }
 
@@ -1418,10 +1490,11 @@ impl Script {
         self.ts_overlay_active = false;
         self.ts_overlay_closing = false;
         self.ts_overlay_root = None;
-        #[cfg(test)]
-        {
-            self.sheet_slots = None;
-        }
+        self.page_transition_slots = None;
+        self.sheet_slots = None;
+        self.sheet_motion_meta = None;
+        self.transition_direction = 1.0;
+        self.transition_clip_top = 0.0;
         Ok(())
     }
 }

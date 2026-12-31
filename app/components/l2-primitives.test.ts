@@ -1246,6 +1246,81 @@ describe('Wave 3.1-C pure UI primitives', () => {
     assertZeroLeaks(mock);
   });
 
+  test('C1-07: IconActionButton enforces >= 44dp outer hit box while preserving smaller visual surface and blocking style.size shrink', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const t = mock.core.taffy;
+
+    // 1. size: 32 without visualSize -> outer >= 44x44 (with minSize 44x44), inner visual == 32x32
+    const appCompact = mountLimApp(
+      (s) =>
+        IconActionButton(s, {
+          icon: fixed('more'),
+          size: fixed(32),
+          label: fixed('紧凑操作'),
+          palette: fixed(LIGHT_PALETTE),
+          reduced: () => false,
+          interactions: interactions.registry,
+        }),
+      { viewport: 0, root },
+    );
+
+    const outerCompact = mock.core.engine.children(root)[0]!;
+    const surfaceCompact = mock.core.engine.children(outerCompact)[0]!;
+    const outerCompactStyle = mock.getNodeStyle(outerCompact) as TaffyStyleFull;
+    const surfaceCompactStyle = mock.getNodeStyle(surfaceCompact) as TaffyStyleFull;
+
+    expect(outerCompactStyle.size.width).toEqual(t.Dimension.length(44));
+    expect(outerCompactStyle.size.height).toEqual(t.Dimension.length(44));
+    expect(outerCompactStyle.minSize.width).toEqual(t.Dimension.length(44));
+    expect(outerCompactStyle.minSize.height).toEqual(t.Dimension.length(44));
+    expect(surfaceCompactStyle.size.width).toEqual(t.Dimension.length(32));
+    expect(surfaceCompactStyle.size.height).toEqual(t.Dimension.length(32));
+    expect(mock.getNodeVisual(surfaceCompact)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 16,
+    });
+
+    appCompact.unmount();
+    flushDeferredDisposals();
+
+    // 2. props.style.size < 44 cannot shrink outer hit box below 44dp; >= 44dp override is preserved
+    const appOverride = mountLimApp(
+      (s) =>
+        IconActionButton(s, {
+          icon: fixed('back'),
+          size: fixed(30),
+          label: fixed('返回'),
+          palette: fixed(LIGHT_PALETTE),
+          reduced: () => false,
+          interactions: interactions.registry,
+          style: fixed({
+            size: {
+              width: t.Dimension.length(28),
+              height: t.Dimension.length(48),
+            },
+          }),
+        }),
+      { viewport: 0, root },
+    );
+
+    const outerOverride = mock.core.engine.children(root)[0]!;
+    const surfaceOverride = mock.core.engine.children(outerOverride)[0]!;
+    const outerOverrideStyle = mock.getNodeStyle(outerOverride) as TaffyStyleFull;
+    const surfaceOverrideStyle = mock.getNodeStyle(surfaceOverride) as TaffyStyleFull;
+
+    expect(outerOverrideStyle.size.width).toEqual(t.Dimension.length(44));
+    expect(outerOverrideStyle.size.height).toEqual(t.Dimension.length(48));
+    expect(outerOverrideStyle.minSize.width).toEqual(t.Dimension.length(44));
+    expect(outerOverrideStyle.minSize.height).toEqual(t.Dimension.length(44));
+    expect(surfaceOverrideStyle.size.width).toEqual(t.Dimension.length(30));
+    expect(surfaceOverrideStyle.size.height).toEqual(t.Dimension.length(30));
+
+    appOverride.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
   test('PillButton renders all 5 variants with SelfRRect capsule, leading/trailing icons, hitHeight, maxWidth ellipsis, and anchor trigger', () => {
     const { mock, root } = setupMockCore();
     const { boundSpecs } = installMockText(mock);

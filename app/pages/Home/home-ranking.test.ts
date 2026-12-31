@@ -28,10 +28,10 @@ import type {
   FeedCardProjection,
   FeedTabProjection,
   HomeProjection,
-  M3PageFrame,
   RankingProjection,
   WeeklyIssueOption,
-} from '../../contracts/m3';
+} from '../../contracts/feed';
+import type { PageFrame } from '../../contracts/page';
 import {
   FeedGridView,
   HOME_STRIP_DESKTOP_HEIGHT,
@@ -97,7 +97,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFeedFrame(width: number, height: number, ranked = false): M3PageFrame {
+function makeFeedFrame(width: number, height: number, ranked = false): PageFrame {
   const edge = edgeMargin(width);
   const rail = !ranked && width > 750 ? 60 + edge : 0;
   const left = edge + rail;

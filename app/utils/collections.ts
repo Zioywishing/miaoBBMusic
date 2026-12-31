@@ -4,16 +4,10 @@
  * Strictly zero store/feature/layout/page/router imports.
  */
 
+import type { PageFrame } from '../contracts/page';
 import { edgeMargin } from '../theme/tokens';
 
-export interface PageFrame {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly top: number;
-  readonly bottom: number;
-}
+export type { PageFrame };
 
 export interface PageFrameAddress {
   readonly snapshot?: { readonly frame?: PageFrame | undefined } | null | undefined;

@@ -35,6 +35,7 @@ import type {
   ParagraphAlign,
   ParagraphSpec,
   RectTuple,
+  TextAffinity,
   TextMetrics,
   TextPosition,
 } from './host';
@@ -53,6 +54,7 @@ export interface LimTextHandle {
   measureMetrics(): TextMetrics | null;
   hitTestPosition(x: number, y: number): TextPosition | null;
   selectionRects(startUtf16: number, endUtf16: number): readonly RectTuple[];
+  caretRect(offsetUtf16: number, affinity?: TextAffinity): RectTuple | null;
 }
 
 export interface LimTextProps {
@@ -214,6 +216,10 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
           selectionRects(startUtf16: number, endUtf16: number): readonly RectTuple[] {
             if (paragraphId !== boundId || !textApi.selectionRects) return [];
             return textApi.selectionRects(boundId, startUtf16, endUtf16);
+          },
+          caretRect(offsetUtf16: number, affinity?: TextAffinity): RectTuple | null {
+            if (paragraphId !== boundId || !textApi.caretRect) return null;
+            return textApi.caretRect(boundId, offsetUtf16, affinity);
           },
         });
       }

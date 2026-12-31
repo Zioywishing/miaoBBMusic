@@ -55,6 +55,16 @@ function sheetMatrix(w: number, h: number, progress: number, gallery: boolean): 
 
 const empty: readonly SheetResource[] = [];
 
+export interface SheetMotionMeta {
+  readonly hasEnter: boolean;
+  readonly enterGallery: boolean;
+  readonly hasLeave: boolean;
+  readonly leaveGallery: boolean;
+  readonly viewerAnchored: boolean;
+  readonly width: number;
+  readonly height: number;
+}
+
 export function RouteSheets(
   scope: Scope,
   props: {
@@ -78,6 +88,15 @@ export function RouteSheets(
 
   let enterDirty = false;
   let leaveDirty = false;
+  let motionMeta: SheetMotionMeta = {
+    hasEnter: false,
+    enterGallery: false,
+    hasLeave: false,
+    leaveGallery: false,
+    viewerAnchored: false,
+    width: 0,
+    height: 0,
+  };
 
   const node = For({
     each: ordered,
@@ -178,6 +197,15 @@ export function RouteSheets(
     list(nextRows);
 
     if (nextRows.length === 0) {
+      motionMeta = {
+        hasEnter: false,
+        enterGallery: false,
+        hasLeave: false,
+        leaveGallery: false,
+        viewerAnchored: Boolean(viewerAnchored),
+        width: w,
+        height: h,
+      };
       if (enterDirty) {
         enterMatrix.set(skia().Matrix.identity());
         enterOpacity.set(1);
@@ -197,10 +225,22 @@ export function RouteSheets(
         : easeCurve(Math.max(0, Math.min(1, elapsedMs / DURATION.standard)));
 
     const enterRow = nextRows.find((r) => r.phase === 'enter');
+    const leaveRow = nextRows.find((r) => r.phase === 'leave');
+    const enterGallery = enterRow?.widget === 'lightbox';
+    const leaveGallery = leaveRow?.widget === 'lightbox';
+    motionMeta = {
+      hasEnter: enterRow !== undefined,
+      enterGallery,
+      hasLeave: leaveRow !== undefined,
+      leaveGallery,
+      viewerAnchored: Boolean(viewerAnchored),
+      width: w,
+      height: h,
+    };
+
     if (enterRow) {
-      const isGallery = enterRow.widget === 'lightbox';
-      const a = isGallery && viewerAnchored ? 1 : t;
-      enterMatrix.set(sheetMatrix(w, h, a, isGallery));
+      const a = enterGallery && viewerAnchored ? 1 : t;
+      enterMatrix.set(sheetMatrix(w, h, a, enterGallery));
       enterOpacity.set(a);
       enterDirty = true;
     } else if (enterDirty) {
@@ -209,11 +249,9 @@ export function RouteSheets(
       enterDirty = false;
     }
 
-    const leaveRow = nextRows.find((r) => r.phase === 'leave');
     if (leaveRow) {
-      const isGallery = leaveRow.widget === 'lightbox';
-      const a = isGallery && viewerAnchored ? 1 : 1 - t;
-      leaveMatrix.set(sheetMatrix(w, h, a, isGallery));
+      const a = leaveGallery && viewerAnchored ? 1 : 1 - t;
+      leaveMatrix.set(sheetMatrix(w, h, a, leaveGallery));
       leaveOpacity.set(a);
       leaveDirty = true;
     } else if (leaveDirty) {
@@ -241,5 +279,6 @@ export function RouteSheets(
       leaveMatrix: leaveMatrix.handle,
       leaveOpacity: leaveOpacity.handle,
     }),
+    sheetMotionMeta: (): SheetMotionMeta => motionMeta,
   };
 }

@@ -30,7 +30,7 @@ import {
   Text,
 } from '../../components';
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
-import type { M3LoadIssue } from '../../contracts/m3';
+import type { LoadIssue } from '../../contracts/page';
 import type { SearchStore } from '../../stores/search';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 import { SEARCH_LIVE_MOBILE_BREAKPOINT } from './resultCards';
@@ -76,7 +76,7 @@ export interface IdleDiscoveryBodyProps {
 
 export function IssueCard(
   scope: Scope,
-  issue: Accessor<M3LoadIssue>,
+  issue: Accessor<LoadIssue>,
   palette: Accessor<ThemePalette>,
 ): LimChild {
   const t = taffy();

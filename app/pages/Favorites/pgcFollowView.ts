@@ -34,7 +34,7 @@ import { measureAnchorBox } from '../../native/measureAnchor';
 import { createTactileScale } from '../../native/motion';
 import type { FavoritesPgcSeasonView, FavoritesPgcTabOption } from '../../stores/favorites';
 import { SCALE } from '../../theme/motion';
-import { TYPOGRAPHY, color4f } from '../../theme/tokens';
+import { HIT_TARGET_MIN, TYPOGRAPHY, color4f } from '../../theme/tokens';
 import { chunkIntoRows, quantizeDp } from '../../utils/collections';
 import {
   PosterFrame,
@@ -222,7 +222,7 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
       const cols = columns();
       return Math.max(1, (props.contentWidth() - 16 * (cols - 1)) / cols);
     });
-    const menuSize = computed(() => (touchControls() ? 40 : 32));
+    const menuVisualSize = computed(() => (touchControls() ? 40 : 32));
     let cardHandle: NodeHandle | null = null;
     let cancelledByScroll = false;
 
@@ -370,7 +370,8 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
             IconActionButton(cardScope, {
               icon: fixed('more'),
               iconSize: fixed(16),
-              size: menuSize,
+              size: fixed(HIT_TARGET_MIN),
+              visualSize: menuVisualSize,
               tone: fixed('ghost'),
               label: () => `更多操作 ${item().title}`,
               palette: props.palette,

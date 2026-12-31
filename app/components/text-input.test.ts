@@ -15,6 +15,11 @@ import {
   mountLimApp,
   signal,
 } from '@lim/signals-runtime';
+import {
+  TextAffinity as WidgetTextAffinity,
+  type LimTextGlobal,
+  type PointerDetail,
+} from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount } from '../native/layoutMeasure';
@@ -22,19 +27,27 @@ import {
   EMPTY_TEXT_EDIT_EFFECTS,
   clearTextInputHostListeners,
   createTextInputController,
+  detachActiveHostTextInput,
   dispatchTextInputHostEvent,
   hostTextInput,
   registerTextInputHostListener,
+  usesNativeEditor,
   type LimTextInputGlobal,
   type TextDocumentConfig,
   type TextEditingSnapshot,
   type TextInputHostFocusOptions,
 } from '../native/textInput';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, type ThemePalette } from '../theme/tokens';
-import { TextInput, hexToArgbInt, type TextInputInstance } from './TextInput';
+import {
+  TextInput,
+  hexToArgbInt,
+  type TextInputChangeSource,
+  type TextInputInstance,
+} from './TextInput';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
+  __lim_text?: LimTextGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
@@ -64,6 +77,7 @@ function collectTree(core: LimCoreGlobal, node: NodeHandle): NodeHandle[] {
 
 afterEach(() => {
   clearTextInputHostListeners();
+  g.__lim_text = undefined;
   g.__lim_text_input = undefined;
   g.__lim_core = undefined;
 });
@@ -431,6 +445,7 @@ describe('<TextInput>', () => {
           onSubmit: (v) => submits.push(v),
           onClear: () => {
             clears++;
+            valueSig('');
           },
           placeholder: '搜索视频、番剧或 UP 主',
           clearable: true,
@@ -470,11 +485,11 @@ describe('<TextInput>', () => {
     expect(submits).toEqual(['你好']);
     expect(valueSig()).toBe('你好');
 
-    // Clicking trailing clear button clears text and triggers onChange('') + onClear()
+    // Clicking trailing clear button invokes onClear() without duplicating onChange('')
     const clearBtnNode = mock.core.engine.children(rootContainer)[2]!;
     interactions.bridge.dispatchNodeClick(clearBtnNode);
     expect(valueSig()).toBe('');
-    expect(changes).toEqual(['你好', '']);
+    expect(changes).toEqual(['你好']);
     expect(clears).toBe(1);
     expect(mock.core.engine.children(rootContainer)).toHaveLength(2);
 
@@ -482,7 +497,7 @@ describe('<TextInput>', () => {
     valueSig('外部同步');
     flushAll();
     expect(instance!.snapshot().text).toBe('外部同步');
-    expect(changes).toEqual(['你好', '']);
+    expect(changes).toEqual(['你好']);
 
     app.unmount();
     flushDeferredDisposals();
@@ -907,9 +922,15 @@ interface MockHostTextInputHarness {
     readonly options: TextInputHostFocusOptions;
   }>;
   readonly blurCalls: number[];
-  readonly detachCalls: number[];
+  readonly detachCalls: Array<number | null>;
   readonly destroyCalls: number[];
   readonly programmaticSyncCalls: number[];
+  readonly selectPositionCalls: Array<{
+    readonly id: number;
+    readonly offset: number;
+    readonly affinity: string;
+    readonly extend: boolean;
+  }>;
   readonly setTextCalls: Array<{ readonly id: number; readonly text: string }>;
   setHostSnapshot(id: number, patch: Partial<TextEditingSnapshot>): TextEditingSnapshot;
   getSnapshot(id: number): TextEditingSnapshot;
@@ -926,9 +947,15 @@ function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
     readonly options: TextInputHostFocusOptions;
   }> = [];
   const blurCalls: number[] = [];
-  const detachCalls: number[] = [];
+  const detachCalls: Array<number | null> = [];
   const destroyCalls: number[] = [];
   const programmaticSyncCalls: number[] = [];
+  const selectPositionCalls: Array<{
+    readonly id: number;
+    readonly offset: number;
+    readonly affinity: string;
+    readonly extend: boolean;
+  }> = [];
   const setTextCalls: Array<{ readonly id: number; readonly text: string }> = [];
 
   const getSnap = (id: number): TextEditingSnapshot => {
@@ -1064,8 +1091,28 @@ function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
       }
       return EMPTY_TEXT_EDIT_EFFECTS;
     },
-    selectPosition() {
-      return EMPTY_TEXT_EDIT_EFFECTS;
+    selectPosition(id, offset, affinity = 'downstream', extend = false) {
+      const prev = getSnap(id);
+      const clamped = Math.max(0, Math.min(prev.text.length, Math.trunc(offset)));
+      selectPositionCalls.push({ id, offset: clamped, affinity, extend });
+      const nextBase = extend ? prev.selectionBase : clamped;
+      snapshots.set(id, {
+        ...prev,
+        selectionBase: nextBase,
+        selectionExtent: clamped,
+        affinity,
+        composingStart: null,
+        composingEnd: null,
+        revision: prev.revision + 1,
+      });
+      return {
+        ...EMPTY_TEXT_EDIT_EFFECTS,
+        selectionChanged:
+          prev.selectionBase !== nextBase ||
+          prev.selectionExtent !== clamped ||
+          prev.affinity !== affinity,
+        syncToIme: true,
+      };
     },
     selectWord() {
       return EMPTY_TEXT_EDIT_EFFECTS;
@@ -1126,8 +1173,9 @@ function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
       eventLog.push(`blur:${id}`);
     },
     detach(id) {
-      detachCalls.push(id);
-      eventLog.push(`detach:${id}`);
+      const target = id ?? null;
+      detachCalls.push(target);
+      eventLog.push(`detach:${target === null ? 'all' : target}`);
     },
     notifyProgrammaticSync(id) {
       programmaticSyncCalls.push(id);
@@ -1144,6 +1192,7 @@ function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
     detachCalls,
     destroyCalls,
     programmaticSyncCalls,
+    selectPositionCalls,
     setTextCalls,
     setHostSnapshot(id, patch) {
       const prev = getSnap(id);
@@ -1471,6 +1520,7 @@ describe('TextInput host focus/IME bridge', () => {
           },
           onClear: () => {
             clears++;
+            valueSig('');
           },
           clearable: true,
           width: 140,
@@ -1521,7 +1571,7 @@ describe('TextInput host focus/IME bridge', () => {
     flushAll();
 
     expect(valueSig()).toBe('');
-    expect(changes).toEqual(['']);
+    expect(changes).toEqual([]);
     expect(clears).toBe(1);
     expect(host.programmaticSyncCalls).toEqual([id, id]);
     expect(instance!.snapshot().text).toBe('');
@@ -1647,6 +1697,243 @@ describe('TextInput host focus/IME bridge', () => {
     expect(host.blurCalls).toEqual([]);
 
     appControlled.unmount();
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-02: Android native LimEditText active focus suppresses duplicate TS text/placeholder/caret/selection layers and restores on blur', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(40);
+    (
+      host.api as unknown as {
+        usesNativeEditor?: () => boolean;
+      }
+    ).usesNativeEditor = () => true;
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(true);
+    const valueSig = signal('hello android');
+    const focusedSig = signal(false);
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          placeholder: '搜索',
+          focused: focusedSig,
+          onChange: (v) => valueSig(v),
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const countViewportDrawOps = (): { textNodes: number; overlayOps: number } => {
+      const viewport = mock.core.engine.children(container)[0]!;
+      const subtree = collectTree(mock.core, viewport).slice(1);
+      let textNodes = 0;
+      let overlayOps = 0;
+      for (const n of subtree) {
+        const vis = mock.getNodeVisual(n);
+        const content = vis?.content ?? [];
+        for (const op of content) {
+          if (op.op === 'picture') textNodes++;
+          else overlayOps++;
+        }
+      }
+      return { textNodes, overlayOps };
+    };
+
+    // Unfocused: TS renders static text cleanly.
+    expect(countViewportDrawOps().textNodes).toBeGreaterThan(0);
+
+    // Focused on Android native editor: TS must suppress duplicate text/placeholder/selection/caret layers.
+    focusedSig(true);
+    flushAll();
+    const focusedDraw = countViewportDrawOps();
+    expect(focusedDraw.textNodes).toBe(0);
+    expect(focusedDraw.overlayOps).toBe(0);
+
+    // Blurred: TS static text immediately returns.
+    focusedSig(false);
+    flushAll();
+    expect(countViewportDrawOps().textNodes).toBeGreaterThan(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-01: clicking <TextInput> maps pointer via hitTestPosition, calls selectPosition + notifyProgrammaticSync, and aligns caret/selection visuals', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(50);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    // Override worldRect for viewport node so viewportPos - vpRect[0] exercises exact world-to-paragraph math.
+    const origWithSpatial = mock.core.engine.withSpatial.bind(mock.core.engine);
+    let viewportRef: NodeHandle | null = null;
+    mock.core.engine.withSpatial = (vp, cb) =>
+      origWithSpatial(vp, (snap) =>
+        cb({
+          ...snap,
+          worldRect(node) {
+            if (viewportRef !== null && node === viewportRef) {
+              return { x: 100, y: 40, width: 200, height: 40 };
+            }
+            return snap.worldRect(node);
+          },
+        }),
+      );
+
+    const hitCalls: Array<{ readonly x: number; readonly y: number }> = [];
+    const caretRectCalls: Array<{
+      readonly offset: number;
+      readonly affinity?: string | undefined;
+    }> = [];
+    const selectionRectCalls: Array<{ readonly start: number; readonly end: number }> = [];
+    let nextParagraphId = 1;
+    const mockText: LimTextGlobal = {
+      bindParagraph(_node, _spec) {
+        const id = nextParagraphId++;
+        const picture = mock.core.skia.recordPicture([], [0, 0, 40, 20]) as unknown as ReturnType<
+          LimTextGlobal['bindParagraph']
+        >['picture'];
+        return { id, picture, width: 40, height: 20 };
+      },
+      updateParagraph(_id, _node, _spec) {
+        const picture = mock.core.skia.recordPicture([], [0, 0, 40, 20]) as unknown as ReturnType<
+          LimTextGlobal['updateParagraph']
+        >['picture'];
+        return { picture, width: 40, height: 20 };
+      },
+      destroyParagraph() {},
+      measureMetrics() {
+        return {
+          width: 40,
+          height: 20,
+          maxIntrinsicWidth: 40,
+          minIntrinsicWidth: 10,
+          alphabeticBaseline: 16,
+          lineCount: 1,
+        };
+      },
+      hitTestPosition(_id, x, y) {
+        hitCalls.push({ x, y });
+        const offset = Math.max(0, Math.min(4, Math.round(x / 10)));
+        return { offset, affinity: WidgetTextAffinity.Downstream };
+      },
+      caretRect(_id, offsetUtf16, affinity) {
+        caretRectCalls.push({ offset: offsetUtf16, affinity });
+        return [offsetUtf16 * 10, 0, 2, 20];
+      },
+      selectionRects(_id, startUtf16, endUtf16) {
+        selectionRectCalls.push({ start: startUtf16, end: endUtf16 });
+        return [[startUtf16 * 10, 0, endUtf16 * 10, 20]];
+      },
+    };
+    g.__lim_text = mockText;
+
+    const valueSig = signal('abcd');
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(true);
+    const changeSources: Array<readonly [string, TextInputChangeSource | undefined]> = [];
+    let instance: TextInputInstance | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v, source) => {
+            changeSources.push([v, source]);
+            valueSig(v);
+          },
+          clearable: true,
+          width: 220,
+          height: 40,
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            instance = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    viewportRef = mock.core.engine.children(container)[0]!;
+    const id = instance!.controller.id!;
+
+    // Click at viewportPos x = 120 (vpRect.x = 100 -> paraX = 20 -> offset 2 between 'b' and 'c').
+    const clickPointer: PointerDetail = {
+      pointerId: 1,
+      device: 'mouse',
+      phase: 'up',
+      viewportPos: [120, 60],
+      downPos: [120, 60],
+      localPos: [32, 20],
+      timestampSecs: 1,
+      shift: false,
+      secondary: false,
+    };
+    interactions.bridge.dispatchNodeClick(container, clickPointer);
+    flushAll();
+
+    expect(hitCalls).toHaveLength(1);
+    expect(hitCalls[0]!.x).toBeCloseTo(20, 3);
+    expect(host.selectPositionCalls).toEqual([
+      { id, offset: 2, affinity: 'downstream', extend: false },
+    ]);
+    expect(host.programmaticSyncCalls).toEqual([id]);
+    expect(instance!.snapshot().selectionBase).toBe(2);
+    expect(instance!.snapshot().selectionExtent).toBe(2);
+
+    // Caret visual uses LimTextHandle.caretRect(2, downstream) -> x = 20.
+    const vpChildren = mock.core.engine.children(viewportRef);
+    const selectionLayer = vpChildren[0]!;
+    const caretLayer = vpChildren[vpChildren.length - 1]!;
+    const caretOp = mock.getNodeVisual(caretLayer)?.content?.[0] as ShapeDrawOp | undefined;
+    expect(caretOp?.geometry).toMatchObject({
+      kind: 'Rect',
+      rect: expect.objectContaining({ x: 20, width: 1.5 }),
+    });
+    expect(caretRectCalls.some((c) => c.offset === 2)).toBe(true);
+
+    // Selection highlight uses LimTextHandle.selectionRects(1, 3) -> x = 10, width = 20.
+    host.setHostSnapshot(id, { selectionBase: 1, selectionExtent: 3 });
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id })).toBe(true);
+    flushAll();
+    const selOp = mock.getNodeVisual(selectionLayer)?.content?.[0] as ShapeDrawOp | undefined;
+    expect(selOp?.geometry).toMatchObject({
+      kind: 'RRect',
+      rect: expect.objectContaining({ x: 10, width: 20 }),
+    });
+    expect(selectionRectCalls).toContainEqual({ start: 1, end: 3 });
+
+    // Host IME text change forwards source === 'host', and clear without onClear forwards 'programmatic'.
+    host.setHostSnapshot(id, { text: 'abXcd', selectionBase: 3, selectionExtent: 3 });
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id })).toBe(true);
+    flushAll();
+    expect(changeSources).toEqual([['abXcd', 'host']]);
+
+    const clearBtnNode = mock.core.engine.children(container)[1]!;
+    interactions.bridge.dispatchNodeClick(clearBtnNode);
+    flushAll();
+    expect(changeSources).toEqual([
+      ['abXcd', 'host'],
+      ['', 'programmatic'],
+    ]);
+
+    // Native helpers detachActiveHostTextInput() and usesNativeEditor() forward cleanly.
+    expect(usesNativeEditor()).toBe(false);
+    detachActiveHostTextInput();
+    expect(host.detachCalls).toContain(null);
+
     app.unmount();
     flushDeferredDisposals();
     assertZeroLeaks(mock);

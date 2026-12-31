@@ -1,5 +1,6 @@
 import {
   Match,
+  Show,
   Switch as ControlSwitch,
   computed,
   fixed,
@@ -10,8 +11,13 @@ import {
 } from '@lim/signals-runtime';
 import { taffy, type TaffyStyle } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
-import { ScrollView, type TextInputInstance } from '../../components';
-import type { M2PageFrame } from '../../contracts/m2';
+import { RetryState, ScrollView, type TextInputInstance } from '../../components';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+} from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import type { SettingsStore, SettingsStoreInput } from '../../stores/settings';
@@ -52,7 +58,7 @@ export interface SettingsViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: SettingsStore;
@@ -82,6 +88,7 @@ function toSettingsStoreInput(address: SettingsPageAddress): SettingsStoreInput 
     fallbackCoarse: address.coarse ?? false,
     fallbackMediaCacheBytes: null,
     fallbackRulesCount: null,
+    loadFailure: normalizeLoadFailure(address.loadFailure),
   };
 }
 
@@ -90,6 +97,29 @@ export function SettingsView(scope: Scope, props: SettingsViewProps): LimChild {
 
   const palette = computed(() => resolvePalette(props.dark()));
   const contentWidth = computed(() => Math.max(1, props.frame().width));
+
+  const isUnreadyRemoteSection = computed<boolean>(() => {
+    const sec = props.store.section();
+    if (sec === 'blocklist') {
+      return props.store.blocklist()?.ready !== true;
+    }
+    if (sec === 'diagnostics') {
+      return props.store.diagnostics()?.ready !== true;
+    }
+    return false;
+  });
+
+  const fullFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' && isUnreadyRemoteSection() ? f : null;
+  });
+
+  const bannerFailure = computed<LoadFailure | null>((prev) => {
+    const f = props.store.loadFailure();
+    if (f === null || fullFailure() !== null) return null;
+    const next: LoadFailure = f.phase === 'refresh' ? f : { ...f, phase: 'refresh' };
+    return prev !== undefined && sameLoadFailure(prev, next) ? prev : next;
+  });
 
   const pageContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
@@ -173,7 +203,37 @@ export function SettingsView(scope: Scope, props: SettingsViewProps): LimChild {
       }),
       contentStyle: pageContentStyle,
     },
-    sectionBody,
+    Show({
+      when: bannerFailure,
+      children: (bannerScope) =>
+        RetryState(bannerScope, {
+          failure: bannerFailure,
+          title: () => (props.store.loadFailure()?.phase === 'initial' ? '加载失败' : undefined),
+          onRetry: () => props.store.retryLoad(),
+          busy: () => props.store.loading() || props.store.pending(),
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+          style: fixed({ margin: { bottom: t.LengthPercentageAuto.length(12) } }),
+        }),
+    }),
+    Show({
+      when: fullFailure,
+      children: (retryScope) =>
+        RetryState(retryScope, {
+          failure: fullFailure,
+          onRetry: () => props.store.retryLoad('initial'),
+          busy: () => props.store.loading() || props.store.pending(),
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+      fallback: () => sectionBody,
+    }),
   );
 }
 

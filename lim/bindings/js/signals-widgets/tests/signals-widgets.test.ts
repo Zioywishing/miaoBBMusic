@@ -583,6 +583,67 @@ describe('@lim/signals-widgets standalone contract', () => {
     expect(mock.liveReactiveCount()).toBe(0);
   });
 
+  test('LimText onParagraphReady handle exposes and forwards caretRect safely', () => {
+    const mock = createStrictMockLimCore();
+    g.__lim_core = mock.core;
+    const root = mock.core.engine.createViewport(0, { width: 320, height: 200 }, 1.0);
+
+    const caretCalls: Array<{
+      readonly id: number;
+      readonly offsetUtf16: number;
+      readonly affinity: TextAffinity | undefined;
+    }> = [];
+
+    g.__lim_text = {
+      bindParagraph() {
+        const pic = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id: 21, picture: pic, width: 120, height: 22 };
+      },
+      updateParagraph() {
+        const pic = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { picture: pic, width: 120, height: 22 };
+      },
+      destroyParagraph() {},
+      caretRect(id, offsetUtf16, affinity) {
+        caretCalls.push({ id, offsetUtf16, affinity });
+        return [offsetUtf16 * 8, affinity === TextAffinity.Upstream ? 0 : 22, 2, 22];
+      },
+    };
+
+    let readyHandle: LimTextHandle | null = null;
+    const app = mountLimApp(
+      (s) =>
+        LimText(s, {
+          text: fixed('Caret geometry probe'),
+          color: fixed([1, 1, 1, 1]),
+          fontSize: fixed(16),
+          onParagraphReady: (ref) => {
+            readyHandle = ref;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(readyHandle).not.toBeNull();
+    expect(readyHandle!.caretRect(4)).toEqual([32, 22, 2, 22]);
+    expect(readyHandle!.caretRect(6, TextAffinity.Upstream)).toEqual([48, 0, 2, 22]);
+    expect(caretCalls).toEqual([
+      { id: 21, offsetUtf16: 4, affinity: undefined },
+      { id: 21, offsetUtf16: 6, affinity: TextAffinity.Upstream },
+    ]);
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // Post-unmount queries must return null without calling the host adapter.
+    expect(readyHandle!.caretRect(4)).toBeNull();
+    expect(caretCalls.length).toBe(2);
+    expect(mock.core.engine.slotCount()).toBe(0);
+    expect(mock.livePictureCount()).toBe(0);
+    expect(mock.liveEffectCount()).toBe(0);
+    expect(mock.liveReactiveCount()).toBe(0);
+  });
+
   test('InteractionRegistry.bridge() enforces canonical 5-phase batch commit order without duplicate flushes', () => {
     const mock = createStrictMockLimCore();
     g.__lim_core = mock.core;

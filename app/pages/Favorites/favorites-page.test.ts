@@ -41,9 +41,9 @@ import type {
   FavoritesTimelineDayProjection,
   FavoritesTimelineEpisodeItem,
   FavoritesTimelineProjection,
-  LibraryVideoItemProjection,
-  M4PageFrame,
-} from '../../contracts/m4';
+} from '../../contracts/favorites';
+import type { LibraryVideoItemProjection } from '../../contracts/library';
+import type { PageFrame } from '../../contracts/page';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
@@ -114,7 +114,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number): M4PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const edge = edgeMargin(width);
   const rail = width > 750 ? 60 + edge : 0;
   const left = edge + rail;
@@ -137,6 +137,8 @@ function makeVideo(
   index: number,
   overrides: Partial<LibraryVideoItemProjection> = {},
 ): LibraryVideoItemProjection {
+  const unavailable = overrides.unavailable ?? false;
+  const canOpen = overrides.canOpen ?? true;
   return {
     index,
     id: `BV1fav${index}`,
@@ -155,9 +157,11 @@ function makeVideo(
     badge: '',
     showTitle: '',
     watched: false,
-    unavailable: false,
+    unavailable,
     liveOnline: false,
-    canOpen: true,
+    canOpen,
+    canPlay: !unavailable && canOpen,
+    canOrganize: false,
     hasMenu: true,
     canRemove: true,
     ...overrides,
@@ -206,7 +210,8 @@ function makeCloudFolder(
   title: string,
   overrides: Partial<FavoritesCloudFolderItemProjection> = {},
 ): FavoritesCloudFolderItemProjection {
-  const subscribed = overrides.subscribed ?? false;
+  const ownership = overrides.ownership ?? 'created';
+  const subscribed = ownership === 'collected';
   return {
     id,
     title,
@@ -216,7 +221,7 @@ function makeCloudFolder(
     coverAsset: `m:folder-${id}`,
     active: false,
     isPrivate: false,
-    subscribed,
+    ownership,
     capabilities: subscribed
       ? makeCloudCaps({
           canEditTitle: false,
@@ -288,22 +293,20 @@ function makeCloudProjection(
       makeCloudFolder('1001', '我的默认云端夹', {
         active: true,
         isPrivate: false,
-        subscribed: false,
+        ownership: 'created',
         mediaCount: 24,
       }),
       makeCloudFolder('1002', '私密灵感库', {
         isPrivate: true,
-        subscribed: false,
+        ownership: 'created',
         mediaCount: 6,
       }),
       makeCloudFolder('2001', '前端大合集', {
-        subscribed: true,
+        ownership: 'collected',
         mediaCount: 42,
         coverAsset: '',
       }),
     ],
-    createdCount: 2,
-    subscribedCount: 1,
     activeFolderId: '1001',
     hasFolderParam: true,
     detailTitle: '我的默认云端夹',
@@ -1140,12 +1143,36 @@ describe('createFavoritesStore', () => {
     ]);
   });
 
-  test('syncs cloud order capsules, keyword, created/subscribed groups, and loadMore deduplication', () => {
+  test('syncs cloud order capsules, keyword, TS-derived ownership grouping/counts, and loadMore deduplication', () => {
     const emitted: UiIntent[] = [];
-    const store = createFavoritesStore((i) => emitted.push(i), makeProjection({ mode: 'cloud' }));
+    const store = createFavoritesStore(
+      (i) => emitted.push(i),
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({
+          folders: [
+            makeCloudFolder('2001', '前端大合集', { ownership: 'collected', mediaCount: 42 }),
+            makeCloudFolder('1001', '我的默认云端夹', {
+              active: true,
+              ownership: 'created',
+              mediaCount: 24,
+            }),
+            makeCloudFolder('2002', '设计合集', { ownership: 'collected', mediaCount: 15 }),
+            makeCloudFolder('1002', '私密灵感库', {
+              isPrivate: true,
+              ownership: 'created',
+              mediaCount: 6,
+            }),
+          ],
+        }),
+      }),
+    );
 
-    expect(store.cloudCreatedFolders().length).toBe(2);
-    expect(store.cloudSubscribedFolders().length).toBe(1);
+    expect(store.cloudCreatedFolders().map((f) => f.id)).toEqual(['1001', '1002']);
+    expect(store.cloudSubscribedFolders().map((f) => f.id)).toEqual(['2001', '2002']);
+    expect(store.cloud()?.folders.map((f) => f.id)).toEqual(['1001', '1002', '2001', '2002']);
+    expect(store.cloud()?.createdCount).toBe(2);
+    expect(store.cloud()?.subscribedCount).toBe(2);
     expect(store.cloudOrder()).toBe('mtime');
 
     store.setCloudOrder('view');
@@ -1176,6 +1203,130 @@ describe('createFavoritesStore', () => {
     expect(emitted.filter((i) => i.kind === 'favoritesAction' && i.op === 'loadMore').length).toBe(
       2,
     );
+  });
+
+  test('opens TS library card menu for local & cloud videos with queue, watchLater, organize, block confirm, and remove confirm', () => {
+    const emitted: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => emitted.push(i));
+    const store = createFavoritesStore(
+      { emitIntent: (i) => emitted.push(i), overlay, queueVisible: () => true },
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          videos: [
+            makeVideo(0, {
+              id: 'BV1MENU0',
+              author: '测试作者',
+              authorId: '551122',
+              canOpenAuthor: true,
+              canPlay: true,
+              canOrganize: true,
+              canRemove: true,
+            }),
+          ],
+        }),
+      }),
+    );
+    const favIntents = () => emitted.filter((i) => i.kind === 'favoritesAction');
+
+    // Local video menu options and order
+    store.openVideoMenu('BV1MENU0', [10, 20, 40, 40]);
+    const localMenu = overlay.active();
+    expect(localMenu?.kind).toBe('menu');
+    if (localMenu?.kind === 'menu') {
+      expect(localMenu.items.map((it) => it.label)).toEqual([
+        '下一个播放',
+        '加入播放队列',
+        '加入稍后再看',
+        '前往 UP 主空间',
+        '屏蔽此 UP 主',
+        '移至其他收藏夹',
+        '复制到收藏夹',
+        '从收藏夹移除',
+      ]);
+    }
+    expect(favIntents()).toEqual([]); // Pure TS menu open emits zero intents
+
+    // Queue next / enqueue / add watch later / organize move & copy
+    expect(overlay.selectMenu(0)).toBe(true);
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(1)).toBe(true);
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(2)).toBe(true);
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(5)).toBe(true);
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(6)).toBe(true);
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'queueNext', id: 'BV1MENU0' },
+      { kind: 'favoritesAction', op: 'enqueue', id: 'BV1MENU0' },
+      { kind: 'favoritesAction', op: 'addWatchLater', id: 'BV1MENU0' },
+      { kind: 'favoritesAction', op: 'organizeVideo', id: 'BV1MENU0', mode: 'move' },
+      { kind: 'favoritesAction', op: 'organizeVideo', id: 'BV1MENU0', mode: 'copy' },
+    ]);
+
+    // Block author opens danger confirm -> emits blockAuthor only after confirm
+    emitted.length = 0;
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(4)).toBe(true);
+    const blockConfirm = overlay.active();
+    expect(blockConfirm?.kind).toBe('confirm');
+    if (blockConfirm?.kind === 'confirm') {
+      expect(blockConfirm.message).toBe('屏蔽「测试作者」？');
+      expect(blockConfirm.danger).toBe(true);
+    }
+    expect(favIntents()).toEqual([]);
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toEqual([{ kind: 'favoritesAction', op: 'blockAuthor', id: 'BV1MENU0' }]);
+
+    // Remove video from local folder opens confirm -> emits removeVideo after confirm
+    emitted.length = 0;
+    store.openVideoMenu('BV1MENU0');
+    expect(overlay.selectMenu(7)).toBe(true);
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(favIntents()).toEqual([]);
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toEqual([{ kind: 'favoritesAction', op: 'removeVideo', id: 'BV1MENU0' }]);
+
+    // Cloud video menu delete also requires confirm
+    store.sync(
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({
+          videos: [
+            makeVideo(0, {
+              id: 'BV1CLOUDMENU',
+              author: '云端UP',
+              authorId: '778899',
+              canOpenAuthor: true,
+              canPlay: true,
+              canOrganize: false,
+              canRemove: true,
+            }),
+          ],
+        }),
+      }),
+    );
+    emitted.length = 0;
+    store.openVideoMenu('BV1CLOUDMENU');
+    const cloudMenu = overlay.active();
+    expect(cloudMenu?.kind).toBe('menu');
+    if (cloudMenu?.kind === 'menu') {
+      expect(cloudMenu.items.map((it) => it.label)).toEqual([
+        '下一个播放',
+        '加入播放队列',
+        '加入稍后再看',
+        '前往 UP 主空间',
+        '屏蔽此 UP 主',
+        '移出此收藏夹',
+      ]);
+    }
+    expect(overlay.selectMenu(5)).toBe(true);
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(overlay.confirmActive()).toBe(true);
+    expect(favIntents()).toEqual([
+      { kind: 'favoritesAction', op: 'removeVideo', id: 'BV1CLOUDMENU' },
+    ]);
   });
 
   test('handles picker optimistic check toggle with stable id, organizeTransfer flows, pending guard, and rollback on sync', () => {
@@ -1541,6 +1692,8 @@ describe('FavoritesView — Local mode', () => {
     h.overlay.dismiss();
     h.clickA11y('Rust 异步引擎实战');
     h.clickA11y('视频更多操作 Rust 异步引擎实战');
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
     h.clickA11y('移除失效视频 已下架旧视频');
 
     expect(h.intents).toContainEqual({
@@ -1572,9 +1725,6 @@ describe('FavoritesView — Local mode', () => {
       op: 'openVideo',
       id: 'BV1fav0',
     });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', id: 'BV1fav0' }),
-    );
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
       op: 'removeVideo',
@@ -1627,11 +1777,10 @@ describe('FavoritesView — Local mode', () => {
     expect(coverBindings.length).toBe(2);
     expect(coverBindings[0]?.opts?.width).toBe(120);
 
-    // Secondary click (right click) on card opens video menu with stable id
+    // Secondary click (right click) on card opens pure-TS video menu overlay
     h.clickA11y('Rust 异步引擎实战', { secondary: true });
-    expect(h.intents).toContainEqual(
-      expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', id: 'BV1fav0' }),
-    );
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
 
     // Loading state renders skeleton placeholders cleanly
     store.sync(

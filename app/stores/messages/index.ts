@@ -13,7 +13,7 @@ import type {
   MessageItemProjection,
   MessagesProjection,
   MessageUnreadCounts,
-} from '../../contracts/m2';
+} from '../../contracts/messages';
 import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
 import { sameArrayBy, sanitizeCount } from '../../utils/collections';
 import { formatRelativeTime } from '../../utils/format';

@@ -96,6 +96,7 @@ impl App {
             .borrow_mut()
             .detach(None);
         self.pending_ts_text_host_sync = None;
+        self.ts_input_text_cache = None;
         if let Some(target) = detached {
             self.pending_ts_text_blur = Some(target.controller_id);
             if let Some(conn) = target.connection_id
@@ -104,6 +105,8 @@ impl App {
                 let _ = self.host_io.close_ime(ImeCloseReason::AppClosed);
             }
             if target.search {
+                self.search_suggest_composing = false;
+                self.search_suggest_synced = false;
                 self.editor.composing = false;
                 self.editor.preedit.clear();
             }
@@ -123,6 +126,7 @@ impl App {
             .blur(target.controller_id);
         self.pending_ts_text_host_sync = None;
         self.pending_ts_text_blur = None;
+        self.ts_input_text_cache = None;
         if let Some(conn) = target.connection_id
             && self.host_io.active_ime_connection() == Some(conn)
         {
@@ -130,6 +134,8 @@ impl App {
         }
         if target.search {
             self.cancel_suggestions();
+            self.search_suggest_composing = false;
+            self.search_suggest_synced = false;
             self.editor.active = false;
             self.editor.composing = false;
             self.editor.preedit.clear();
@@ -143,6 +149,8 @@ impl App {
     }
 
     pub(super) fn sync_ts_text_input_generation(&mut self) {
+        self.search_suggest_composing = false;
+        self.search_suggest_synced = false;
         let old_conn = {
             let bridge = self.scene.script.text_input_bridge().borrow();
             bridge.active_target().and_then(|t| t.connection_id)
@@ -198,39 +206,100 @@ impl App {
         ImeGeometry::new(InputRect::new(x, y, 1.0, 22.0))
     }
 
-    pub(super) fn mirror_ts_search_state(
+    pub(super) fn emit_search_suggest_edit(&mut self, text: &str, composing: bool) {
+        if self.screen.route.name != "search" || self.has_active_modal() {
+            return;
+        }
+        if self.search_suggest_synced
+            && self.search_suggest_query == text
+            && self.search_suggest_composing == composing
+        {
+            return;
+        }
+        self.suggest_at = None;
+        self.search_suggest_query.clear();
+        self.search_suggest_query.push_str(text);
+        self.search_suggest_composing = composing;
+        self.search_suggest_synced = true;
+        self.program_event(json!({
+            "type": "edit",
+            "page": self.generation,
+            "text": text,
+            "composing": composing,
+            "direct": crate::projections::search::is_jump(text),
+        }));
+    }
+
+    pub(super) fn notify_ts_search_text_change(
         &mut self,
         target: &crate::bindings::text_input::ActiveTextFieldTarget,
         state: &ImeState,
     ) {
-        if !target.search || self.screen.route.name != "search" || self.has_active_modal() {
+        self.ts_input_text_cache = Some(state.text.clone());
+        if target.search {
+            self.emit_search_suggest_edit(&state.text, state.composing.is_some());
+        }
+    }
+
+    pub(super) fn ts_text_target_in_active_modal(&self, engine: &UiEngine) -> bool {
+        if !self.has_active_modal() {
+            return true;
+        }
+        if self.modal.is_some()
+            || !self.scene.script.ts_overlay_open()
+            || self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input)
+        {
+            return false;
+        }
+        let Some(target) = self.active_ts_text_target() else {
+            return false;
+        };
+        let Some(root) = self.scene.script.ts_overlay_modal_root() else {
+            return false;
+        };
+        let mut cursor = Some(target.node_id);
+        while let Some(node) = cursor {
+            if node == root {
+                return true;
+            }
+            cursor = engine.parent(node).ok().flatten();
+        }
+        false
+    }
+
+    pub(super) fn flush_ts_programmatic_sync(&mut self, engine: &mut UiEngine) {
+        if self.platform.uses_native_editor() {
             return;
         }
-        let pos = state.selection.unwrap_or_else(|| {
-            ImeSelection::collapsed(utf8_to_utf16(&state.text, state.text.len()).unwrap_or(0))
-        });
-        let composing = state.composing.is_some();
-        let cursor = utf16_to_utf8(&state.text, pos.extent).unwrap_or(state.text.len());
-        let all = !composing
-            && pos.base != pos.extent
-            && (pos.base == 0 || pos.extent == 0)
-            && utf16_to_utf8(&state.text, pos.base.max(pos.extent))
-                .is_ok_and(|end| end == state.text.len());
-        let anchor = if pos.base != pos.extent {
-            utf16_to_utf8(&state.text, pos.base).ok()
-        } else {
-            None
+        let Some(target) = self.active_ts_text_target() else {
+            return;
         };
-        let changed = self.editor.text != state.text || self.editor.composing != composing;
-        self.editor.active = true;
-        self.editor.cursor = cursor;
-        self.editor.anchor = anchor;
-        self.editor.all = all;
-        self.editor.preedit.clear();
-        if changed {
-            self.editor.text.clone_from(&state.text);
-            self.editor.composing = composing;
-            self.edited();
+        let dirty = self
+            .scene
+            .script
+            .text_input_bridge()
+            .borrow_mut()
+            .take_programmatic_dirty();
+        if !dirty {
+            return;
+        }
+        let state = {
+            let bridge = self.scene.script.text_input_bridge().borrow();
+            let store = self.scene.script.text_input_store().borrow();
+            bridge.to_ime_state(&store)
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if target.connection_id.is_some()
+            && self.host_io.is_ime_open()
+            && self.host_io.active_ime_connection() == target.connection_id
+        {
+            let _ = self.host_io.sync_ime_state(state);
+            let geom = self.ts_ime_geometry(engine, &target);
+            let _ = self.host_io.set_ime_geometry(geom);
+        } else {
+            self.sync_ime_host(engine);
         }
     }
 
@@ -260,7 +329,9 @@ impl App {
         if let Some(old_id) = replaced {
             self.dispatch_ts_text_host_event(engine, "blur", old_id);
         }
-        if let Some(blur_id) = self.pending_ts_text_blur.take() {
+        if let Some(blur_id) = self.pending_ts_text_blur.take()
+            && Some(blur_id) != replaced
+        {
             self.dispatch_ts_text_host_event(engine, "blur", blur_id);
         }
         if let Some(sync_id) = self.pending_ts_text_host_sync.take() {
@@ -319,7 +390,7 @@ impl App {
             let _ = self.platform.clipboard().write_text(clip);
         }
         if effects.has_any() {
-            self.mirror_ts_search_state(&target, &normalized);
+            self.notify_ts_search_text_change(&target, &normalized);
             if effects.sync_to_ime {
                 self.push_ts_text_state_to_host(&target, normalized);
             }
@@ -613,6 +684,7 @@ impl App {
                     .to_ime_state(&store)
                     .unwrap_or_else(|| ImeState::from_text_end(String::new()))
             };
+            self.ts_input_text_cache = Some(state.text.clone());
             let conn = self.host_io.open_ime(config, state, None)?;
             {
                 let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
@@ -725,7 +797,7 @@ impl App {
             } else {
                 self.host_io.update_ime_mirror_silent(normalized.clone());
             }
-            self.mirror_ts_search_state(&target, &normalized);
+            self.notify_ts_search_text_change(&target, &normalized);
             if let Some(engine) = engine {
                 self.dispatch_ts_text_host_event(engine, "imeSync", target.controller_id);
             } else {
@@ -867,7 +939,7 @@ impl App {
                 bridge.cancel_composing(&mut store)
             };
             if let Some(state) = cleaned {
-                self.mirror_ts_search_state(&target, &state);
+                self.notify_ts_search_text_change(&target, &state);
                 if self.host_io.is_ime_open()
                     && self.host_io.active_ime_connection() == target.connection_id
                 {
@@ -1035,7 +1107,7 @@ impl App {
                     } else {
                         self.host_io.update_ime_mirror_silent(normalized.clone());
                     }
-                    self.mirror_ts_search_state(&target, &normalized);
+                    self.notify_ts_search_text_change(&target, &normalized);
                     self.dispatch_ts_text_host_event(engine, "imeSync", target.controller_id);
                     self.dirty = true;
                     return Ok(true);
@@ -1088,7 +1160,7 @@ impl App {
                             bridge.cancel_composing(&mut store)
                         };
                         if let Some(state) = cleaned {
-                            self.mirror_ts_search_state(&target, &state);
+                            self.notify_ts_search_text_change(&target, &state);
                             self.dispatch_ts_text_host_event(
                                 engine,
                                 "imeSync",

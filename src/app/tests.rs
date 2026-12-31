@@ -379,7 +379,7 @@ fn real_shell_pagination_search_ime_back_and_density() {
     assert!(b.app.wants_text());
     b.app.replace_text("现场x");
     b.app.key(&mut b.engine, Key::Backspace);
-    assert_eq!(b.app.input_text(), Some("现场"));
+    assert_eq!(b.app.active_input_text().as_deref(), Some("现场"));
     b.app.key(&mut b.engine, Key::Enter);
     b.settled();
     assert_eq!(b.app.screen.route.params["query"], "现场");
@@ -4893,7 +4893,7 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
 
     let first_item_id = {
         let mut store = b.app.scene.script.media_images().borrow_mut();
-        crate::m2_projection::messages_projection(
+        crate::projections::messages::messages_projection(
             &b.app.screen.route,
             &b.app.auth,
             &b.app.screen.page,
@@ -4910,7 +4910,7 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
     };
     let like_action = (0..4)
         .map(|control_index| {
-            crate::m2_projection::resolve_message_action(
+            crate::projections::messages::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
                     item_id: first_item_id.clone(),
                     control_index,
@@ -5037,7 +5037,7 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
 
     let first_item_id = {
         let mut store = b.app.scene.script.media_images().borrow_mut();
-        crate::m2_projection::messages_projection(
+        crate::projections::messages::messages_projection(
             &b.app.screen.route,
             &b.app.auth,
             &b.app.screen.page,
@@ -5054,7 +5054,7 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
     };
     let reply_action = (0..4)
         .map(|control_index| {
-            crate::m2_projection::resolve_message_action(
+            crate::projections::messages::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
                     item_id: first_item_id.clone(),
                     control_index,
@@ -5156,7 +5156,7 @@ fn local_patch_removes_watch_later_without_full_reload() {
     let vm = b.app.scene.script.program();
     let first_id = {
         let mut store = b.app.scene.script.media_images().borrow_mut();
-        crate::m4_projection::watch_later_projection(
+        crate::projections::watch_later::watch_later_projection(
             &vm,
             &b.app.screen.route,
             &b.app.screen.page,
@@ -5170,32 +5170,17 @@ fn local_patch_removes_watch_later_without_full_reload() {
             .unwrap()
             .to_owned()
     };
-    let (menu_act, _) = crate::m4_projection::resolve_watch_later_action(
-        &crate::bindings::ui_intents::WatchLaterActionOp::OpenItemMenu {
-            id: first_id,
-            anchor: None,
-        },
+    let remove = crate::projections::watch_later::resolve_watch_later_action(
+        &crate::bindings::ui_intents::WatchLaterActionOp::RemoveItem { id: first_id },
         &vm,
-        &mut b.app.scene.card_menus,
         &b.app.screen.route,
         &b.app.screen.page,
         b.app.scene.preferences.queue,
     );
-    let Action::Menu(menu) = menu_act else {
-        panic!("later page must expose item menu");
-    };
-    let remove = menu
-        .iter()
-        .find_map(|btn| match &btn.action {
-            act @ Action::Run("watchLater.remove", _) => Some(act.clone()),
-            Action::Confirm(_, inner)
-                if matches!(inner.as_ref(), Action::Run("watchLater.remove", _)) =>
-            {
-                Some(inner.as_ref().clone())
-            }
-            _ => None,
-        })
-        .expect("later page must expose watchLater.remove");
+    assert!(
+        matches!(remove, Action::Run("watchLater.remove", _)),
+        "later page must resolve watchLater.remove directly via semantic intent"
+    );
 
     b.app.dispatch(&mut b.engine, remove);
     b.settled();
@@ -6787,7 +6772,7 @@ fn w31a_p01_ime_cjk_emoji_composing_and_route_account_isolation() {
         )
         .unwrap();
     assert!(handled);
-    assert_eq!(b.app.input_text(), Some("你好🌱ni"));
+    assert_eq!(b.app.active_input_text().as_deref(), Some("你好🌱ni"));
     assert!(b.app.is_composing());
     {
         let store = b.app.scene.script.text_input_store().borrow();
@@ -8294,8 +8279,8 @@ fn w31b_extension_panel_switch_cleans_cache_and_rejects_stale_hit() {
     let stale_hit = crate::bindings::ui_intents::ExtensionActionOp::PanelHit {
         id: "demo.plugin".into(),
         hit_index: 0,
-        mount: Some("stale-mount".into()),
-        revision: Some(1),
+        mount: "stale-mount".into(),
+        revision: 1,
     };
     assert_eq!(b.app.extensions.resolve_intent(&stale_hit), Action::None);
 }
@@ -8412,7 +8397,7 @@ fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
         "120-char CJK search input must never throw bridge error: {:?}",
         b.app.scene.error
     );
-    assert_eq!(b.app.editor.text, cjk_120);
+    assert_eq!(b.app.active_input_text().as_deref(), Some(cjk_120.as_str()));
 
     // Submitting a 600-CJK-char query via QuickJS __lim_ui_intents returns structured non-throwing rejection.
     let cjk_600: String = "长中文搜索测试词".repeat(75); // 600 chars > 512 char cap
@@ -9262,5 +9247,489 @@ fn w31c_account_switch_resets_all_singleton_domain_stores() {
         b.app.active_input_text().as_deref(),
         Some(""),
         "Bob must see empty Search draft, never Alice's draft"
+    );
+}
+
+#[test]
+fn w32_c201_desktop_text_input_click_positions_caret() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.active_ts_text_target().is_some());
+
+    b.app.text_with_engine(&mut b.engine, "abcd");
+    b.draw();
+    assert_eq!(b.app.active_input_text().as_deref(), Some("abcd"));
+
+    let target = b
+        .app
+        .active_ts_text_target()
+        .expect("search text input must remain focused");
+    let vp_rect = b
+        .app
+        .scene
+        .bounds(&mut b.engine, target.node_id)
+        .expect("search viewport must have spatial bounds");
+    // Locate the rendered text leaf inside viewport to compute the exact midpoint between 'b' and 'c'.
+    let mut text_width = 0.0_f32;
+    let mut stack = vec![target.node_id];
+    while let Some(node) = stack.pop() {
+        if node != target.node_id
+            && let Ok(layout) = b.engine.layout(node)
+            && layout.size.width > 12.0
+            && layout.size.width < vp_rect.width() * 0.5
+        {
+            text_width = text_width.max(layout.size.width);
+        }
+        if let Ok(children) = b.engine.children(node) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    assert!(
+        text_width > 12.0,
+        "expected rendered 'abcd' text leaf width > 12dp, got {text_width}"
+    );
+
+    let click_x = vp_rect.left + text_width * 0.5;
+    let click_y = vp_rect.center_y();
+    b.tap(click_x, click_y);
+    b.draw();
+
+    b.app.text_with_engine(&mut b.engine, "X");
+    b.draw();
+
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some("abXcd"),
+        "C2-01: clicking between 'b' and 'c' then typing 'X' must produce 'abXcd'"
+    );
+    let sel = {
+        let store = b.app.scene.script.text_input_store().borrow();
+        store.value(target.controller_id).unwrap().selection
+    };
+    assert_eq!((sel.base, sel.extent), (3, 3));
+}
+
+#[test]
+fn w32_c203_ts_modal_blocks_background_text_input_keyboard() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Navigate to local favorites, seed one video into root folder so filter bar + sort menu render.
+    b.app
+        .navigate(&mut b.engine, Route::root("favorites"), false);
+    b.settled();
+    let folder_id = b.app.screen.page.extra["favorites"]["id"]
+        .as_str()
+        .unwrap_or("root")
+        .to_owned();
+    let host = b.app.host.clone();
+    b.app.runtime.block_on(async {
+        host.dispatch(
+            "favorite.addVideo",
+            json!({
+                "folderId": folder_id,
+                "videoId": "BV1FIXTURE001"
+            }),
+        )
+        .await
+        .unwrap();
+    });
+    b.app.refresh_page();
+    b.settled();
+
+    // Click the local favorites search TextInput ("筛选当前收藏夹") and type "abc".
+    let (_, search_rect) = find_ts_clickable_by_label(&mut b, "筛选当前收藏夹")
+        .expect("local favorites search input must exist");
+    b.tap(search_rect.center_x(), search_rect.center_y());
+    b.draw();
+    assert!(
+        b.app.active_ts_text_target().is_some(),
+        "local favorites search input must focus on tap"
+    );
+    b.app.text_with_engine(&mut b.engine, "abc");
+    b.draw();
+    assert_eq!(b.app.active_input_text().as_deref(), Some("abc"));
+
+    // Open TS sort Menu via sort button.
+    let (_, sort_rect) = find_ts_clickable_by_label(&mut b, "默认顺序")
+        .expect("local favorites sort button must exist");
+    b.tap(sort_rect.center_x(), sort_rect.center_y());
+    b.draw();
+    assert!(
+        b.app.scene.script.ts_overlay_open(),
+        "sort button must open TsOverlayHost menu"
+    );
+    assert!(b.app.has_active_modal());
+    assert!(
+        b.app.active_ts_text_target().is_none(),
+        "C2-03: opening TS modal menu must blur/detach background TextInput"
+    );
+
+    // Backspace, Down, Enter while menu is open must NEVER edit background input and must operate menu.
+    assert!(b.app.key(&mut b.engine, Key::Backspace));
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    b.draw();
+    assert!(
+        !b.app.scene.script.ts_overlay_open(),
+        "C2-03: Down+Enter must select a menu item and close TS sort menu"
+    );
+
+    // Refocus search input and verify "abc" was NOT truncated by Backspace while modal was open.
+    let (_, search_rect_after) = find_ts_clickable_by_label(&mut b, "筛选当前收藏夹")
+        .expect("local favorites search input must still exist");
+    b.tap(search_rect_after.center_x(), search_rect_after.center_y());
+    b.draw();
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some("abc"),
+        "C2-03: background search input must not receive Backspace while TS modal menu is open"
+    );
+}
+
+#[test]
+fn w32_c204_dismissed_search_suggestions_never_hijack_enter() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.active_ts_text_target().is_some());
+
+    b.app.text_with_engine(&mut b.engine, "晴天");
+    b.draw();
+    // Advance suggestion debounce and wait for real fixture suggestions to arrive.
+    b.app.poll_input(&mut b.engine, crate::motion::now() + Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while b.app.suggestions["_suggestions"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        && Instant::now() < deadline
+    {
+        if b.tick() {
+            b.draw();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    b.draw();
+    let first_suggestion = b.app.suggestions["_suggestions"][0]
+        .as_str()
+        .expect("fixture search suggestions must arrive")
+        .to_owned();
+    assert_ne!(first_suggestion, "晴天");
+
+    // Press Down to highlight suggestion #0.
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    b.draw();
+    assert_eq!(b.app.suggestions["_activeSuggestion"], json!(0));
+
+    // Click the dismiss target ("收起搜索建议") to collapse suggestions while keeping focus on Search input.
+    let (_, dismiss_rect) = find_ts_clickable_by_label(&mut b, "收起搜索建议")
+        .expect("suggestions card must expose dismiss click target");
+    // Tap near the right edge of the SuggestionsCard padding (outside suggestion rows, inside dismiss area)
+    // or bottom edge of card so cardDismissInteractive fires without clicking a suggestion row.
+    b.tap(dismiss_rect.left + 2., dismiss_rect.bottom - 2.);
+    b.draw();
+    assert!(
+        find_ts_clickable_by_label(&mut b, &first_suggestion).is_none(),
+        "dismissing suggestions must hide suggestion panel"
+    );
+    assert!(
+        b.app.active_ts_text_target().is_some(),
+        "search input must stay focused after dismissing suggestions"
+    );
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    b.settled();
+    assert_eq!(
+        b.app.screen.route.params["query"],
+        json!("晴天"),
+        "C2-04: Enter after dismissing suggestions must submit draft '晴天', not hidden suggestion '{first_suggestion}'"
+    );
+}
+
+#[test]
+fn w32_c205_watch_later_progress_and_cloud_history_finished_parity() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Real fixture WatchLater item emits `progressMs: 90_000` (without `positionMs`).
+    b.app.navigate(&mut b.engine, Route::root("later"), false);
+    b.settled();
+    let vm = b.app.scene.script.program();
+    let later_proj = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        crate::projections::watch_later::watch_later_projection(
+            &vm,
+            &b.app.screen.route,
+            &b.app.screen.page,
+            false,
+            false,
+            false,
+            0.0,
+            &mut store,
+        )
+    };
+    assert_eq!(
+        later_proj["items"][0]["positionMs"],
+        json!(90_000),
+        "C2-05: WatchLater projection must read host `progressMs` (90_000), not drop to 0"
+    );
+
+    // 2. Real host cloud_history_item_dto emits `finished: true` (without `watched`) with partial positionMs=96_000.
+    let cloud_route = Route::new("history", json!({"tab": "cloud"}));
+    let raw_cloud = json!({
+        "items": [{
+            "videoId": "BV1FIXTURE001",
+            "aid": 100_001,
+            "business": "archive",
+            "kid": "archive_100001",
+            "partId": "1000",
+            "title": "晴天 · 现场版",
+            "authorName": "测试UP",
+            "authorId": "42",
+            "coverResourceId": "https://i0.hdslb.com/fixture-cover.jpg",
+            "durationMs": 240_000,
+            "positionMs": 96_000,
+            "progressPercent": 40,
+            "finished": true,
+            "watchedAt": 1_700_060_000_u64
+        }],
+        "total": 1
+    });
+    let cloud_page = crate::library::present_activity_for_test(
+        &vm,
+        &cloud_route.params,
+        &json!({"kind": "cursor", "business": "all", "keyword": ""}),
+        raw_cloud,
+    )
+    .expect("activity::present must build real cloud history page");
+    let history_proj = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        crate::projections::history::history_projection(
+            &vm,
+            &cloud_route,
+            &cloud_page,
+            false,
+            false,
+            false,
+            0.0,
+            &mut store,
+        )
+    };
+    assert_eq!(
+        history_proj["items"][0]["watched"],
+        json!(true),
+        "C2-05: cloud history projection must honor host `finished: true` so UI matches resume startMs=0"
+    );
+    let item_id = history_proj["items"][0]["id"].as_str().unwrap().to_owned();
+    let open_act = crate::projections::history::resolve_history_action(
+        &crate::bindings::ui_intents::HistoryActionOp::OpenItem { id: item_id },
+        &vm,
+        &cloud_route,
+        &cloud_page,
+        false,
+    );
+    assert!(
+        matches!(open_act, Action::Go(ref r) if r.name == "detail" && r.params["startMs"] == json!(0)),
+        "C2-05: opening finished cloud history item must resume from 0ms, got {open_act:?}"
+    );
+}
+
+#[test]
+fn w32_c101_page_cover_activity_toast_zero_per_frame_js_update() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(false);
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // 1. Page transition (Settings -> Home back-navigation with cached Home):
+    //    0 script.update() calls across all intermediate frames.
+    b.app.navigate(&mut b.engine, Route::root("settings"), false);
+    b.settled();
+    let mut clock = Instant::now().max(b.app.last_tick);
+    {
+        let _f = crate::motion::Frame::at(clock);
+        assert!(b.app.back(&mut b.engine));
+        b.draw_at(clock);
+    }
+    let after_page_start = b.app.scene.script.update_calls();
+    assert!(
+        b.app.animation.is_some(),
+        "C1-01: page transition must keep native Animation playback"
+    );
+    let mut alphas = Vec::new();
+    for &ms in &[32_u64, 64, 96, 128] {
+        let now = clock + Duration::from_millis(ms);
+        let _f = crate::motion::Frame::at(now);
+        b.app.tick_frame(&mut b.engine, now);
+        b.draw_at(now);
+        alphas.push(b.app.animation.as_ref().unwrap().motion.incoming_alpha);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        after_page_start,
+        "C1-01: page transition intermediate frames must perform 0 JS script.update() calls"
+    );
+    assert!(
+        alphas[0] < alphas[3] && alphas[3] > 0.5,
+        "C1-01: page transition motion must advance smoothly in Rust, got {alphas:?}"
+    );
+    clock += Duration::from_millis(200);
+    {
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(
+        b.app.animation.is_none() && b.app.previous.is_none(),
+        "C1-01: page transition must settle cleanly after 160ms"
+    );
+
+    // 2. ActivityBar (loading bar): 0 script.update() calls across debounce, fade-in, loop sweep, and fade-out.
+    b.settled();
+    clock = Instant::now().max(b.app.last_tick);
+    b.app.loading = true;
+    b.app.invalidate();
+    b.draw_at(clock);
+    let after_load_start = b.app.scene.script.update_calls();
+    for _ in 0..20 {
+        clock += Duration::from_millis(30);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        after_load_start,
+        "C1-01: ActivityBar debounce/fade/loop frames must perform 0 JS script.update() calls"
+    );
+    assert!(
+        b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        "C1-01: ActivityBar loop tween must remain natively active while loading"
+    );
+    b.app.loading = false;
+    b.app.invalidate();
+    b.draw_at(clock);
+    let after_load_stop = b.app.scene.script.update_calls();
+    for _ in 0..10 {
+        clock += Duration::from_millis(30);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        after_load_stop,
+        "C1-01: ActivityBar fade-out frames must perform 0 JS script.update() calls"
+    );
+    assert!(
+        !b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        "C1-01: ActivityBar must stop all native clocks once fade-out settles"
+    );
+
+    // 3. ToastLayer: 0 script.update() calls across enter and exit animations.
+    {
+        let _f = crate::motion::Frame::at(clock);
+        b.app.notify("已加入稍后再看");
+        b.draw_at(clock);
+    }
+    let after_toast_enter = b.app.scene.script.update_calls();
+    for _ in 0..6 {
+        clock += Duration::from_millis(25);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        after_toast_enter,
+        "C1-01: Toast enter frames must perform 0 JS script.update() calls"
+    );
+    clock += Duration::from_secs(4);
+    {
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    let after_toast_exit_start = b.app.scene.script.update_calls();
+    for _ in 0..8 {
+        clock += Duration::from_millis(25);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        after_toast_exit_start,
+        "C1-01: Toast exit frames must perform 0 JS script.update() calls"
+    );
+    assert!(
+        !b.app.scene.script.motion_store().borrow().wants_next_frame(),
+        "C1-01: ToastLayer must settle with zero remaining active motion controllers"
+    );
+}
+
+#[test]
+fn w32_c104_search_single_edit_per_keystroke_and_zero_draft_roundtrip() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.active_ts_text_target().is_some());
+
+    // 1. Desktop keystroke emits exactly 1 edit event (sets suggest_at once), never mutates legacy self.editor,
+    //    and triggers 0 SyncQueryForSuggest roundtrips back into Rust.
+    b.app.suggest_at = None;
+    b.app.text_with_engine(&mut b.engine, "晴");
+    assert_eq!(b.app.search_suggest_query, "晴");
+    assert!(b.app.search_suggest_synced);
+    assert!(
+        b.app.suggest_at.is_some(),
+        "C1-04: desktop keystroke must trigger 1 edit suggest event"
+    );
+    assert!(
+        b.app.editor.text.is_empty(),
+        "C1-04: TS search keystroke must not mirror into legacy self.editor"
+    );
+    // Clear suggest_at and flush draw/intents; a duplicate SyncQueryForSuggest roundtrip would re-arm suggest_at.
+    b.app.suggest_at = None;
+    b.draw();
+    assert!(
+        b.app.suggest_at.is_none(),
+        "C1-04: imeSync back to TS must emit 0 SyncQueryForSuggest roundtrips and 0 duplicate edit events"
+    );
+
+    // 2. Android editable_snapshot_with_engine path also fires exactly 1 edit event with 0 roundtrip.
+    let (conn_id, is_search, _) = b.app.input_connection().expect("search input connection");
+    assert!(is_search);
+    b.app.suggest_at = None;
+    let _ = b
+        .app
+        .editable_snapshot_with_engine(Some(&mut b.engine), conn_id, "晴天".into(), [2, 2], [-1, -1])
+        .expect("editable snapshot");
+    assert_eq!(b.app.search_suggest_query, "晴天");
+    assert!(
+        b.app.suggest_at.is_some(),
+        "C1-04: Android IME edit must trigger 1 edit suggest event"
+    );
+    b.app.suggest_at = None;
+    b.draw();
+    assert!(
+        b.app.suggest_at.is_none(),
+        "C1-04: Android IME edit must not trigger duplicate edit via TS SyncQueryForSuggest roundtrip"
     );
 }

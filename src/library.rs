@@ -12,6 +12,15 @@ use controller::{BATCH, decide, project};
 mod account;
 mod activity;
 pub(crate) use activity::{ActivityBinding, activity_rows, me_recent_items};
+#[cfg(test)]
+pub(crate) fn present_activity_for_test(
+    vm: &Program,
+    params: &Value,
+    plan: &Value,
+    data: Value,
+) -> Result<Page> {
+    activity::present(vm, params, plan, data)
+}
 mod messages;
 pub(crate) use messages::MessageBinding;
 mod favorites;

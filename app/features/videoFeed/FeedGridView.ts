@@ -40,7 +40,7 @@ import {
   type VirtualGridController,
 } from '../../components';
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
-import type { M3PageFrame } from '../../contracts/m3';
+import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import {
   computeFeedGridMetrics,
@@ -107,7 +107,7 @@ export interface FeedGridViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M3PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: FeedStore;
@@ -123,7 +123,7 @@ export interface FeedGridViewProps {
 
 const EMPTY_CARDS: readonly FeedCardProjection[] = Object.freeze([]);
 
-export function readFeedFrame(address: FeedPageAddress, ranked: boolean): M3PageFrame {
+export function readFeedFrame(address: FeedPageAddress, ranked: boolean): PageFrame {
   const f = address.snapshot?.frame;
   if (f !== undefined) {
     return {

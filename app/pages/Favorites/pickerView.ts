@@ -291,7 +291,13 @@ export function PickerBranch(branchScope: Scope, props: FavoritesBranchSharedPro
             },
             Row(
               pickerCardScope,
-              { width: innerW, minHeight: 36, align: 'center', justify: 'between', gap: 8 },
+              {
+                width: innerW,
+                minHeight: HIT_TARGET_MIN,
+                align: 'center',
+                justify: 'between',
+                gap: 8,
+              },
               Text(pickerCardScope, {
                 text: () => pickerData()?.title || '收藏到',
                 fontSize: fixed(16),
@@ -313,7 +319,8 @@ export function PickerBranch(branchScope: Scope, props: FavoritesBranchSharedPro
                   IconActionButton(plusScope, {
                     icon: fixed('plus'),
                     iconSize: fixed(17.6),
-                    size: fixed(36),
+                    size: fixed(HIT_TARGET_MIN),
+                    visualSize: fixed(36),
                     tone: fixed('ghost'),
                     label: fixed('新建收藏夹'),
                     palette: props.palette,

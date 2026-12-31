@@ -16,8 +16,9 @@
 | **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` + 首次 release `perf` 对标 | ✅ 已通过门禁 | `5275a43`（M3）<br>`1db45fc`（M4）<br>`d2987d0`（perf） | 整删 `src/tiles.rs`（-1,346）、`src/search_ui.rs`（-2,942）、`src/library_ui.rs`（-4,829，**合计清场 9,117 行旧 Rust UI**）；删 11 个旧 TS 胶水/单测文件、`WidgetTree.transition`、全部 M3/M4 `Row` / `ShelfRow` / `List` / `ShelfKey` / `QueueTools` / `Snapshot.library`、`Ui::{search_input,image_layer}`、`Route::fixture_address` |
 | **Wave 3.1-A** | **正确性止血专项**（P0-01~P0-04 + LIM 通用反哺 + 7 项运行态回归） | ✅ 已通过门禁 | `82ad85a` | 接通 TS `TextInput` ↔ `ActiveTextFieldBridge` ↔ 桌面/Android IME 全闭环；修复 `visual_path()` 隔离/右键隔离/Drag-Scroll 轴向竞争/终止清理与真实时间戳；反哺 `lim-scroll` 完整事件与 `lim-app-interaction` `CONTEXT_MENU`/`DragAxis`，删除 `App.ts_scroll_tracked` 与 DFS 主滚轴猜测；全量 10 个纯 TS 页恢复 `LoadFailure` + `<RetryState>` 重试链 |
 | **Wave 3.1-B** | **LIM 反哺 + 消除逐帧 JS 动画 + 生命周期与契约加固**（P1-05/06/07/08/10） | ✅ 已通过门禁 | `82c710d` | 反哺 `SelfRRect` / 零无效 `SaveLayer` / Taffy ABI 对齐 / `InteractionRegistry` 5 阶段批处理 / `LimText` 原生 `ellipsis` / `lim-motion` 原生 `Tween` + 版本化 `drainSettled()` + `Clock` 调度闭环 / 原生 SVG `PathSpec` + `LinearGradient`；删 `svgPath.ts`（-533 行）、`Text.ts` 假截断、7 处 `.sample(now)` + `ScalarMotion`、`TopBar` SkSL、30+ 处圆角专用 `observeNodeLayout`、5 处重复 `withSpatial` 锚点读取；`NavigationBar` 0 `SkPicture` 重录 + `NavigationBar`/`MiniPlayer` 内部 Taffy Flex；完成 P1-05/06/07/08/10 加固与 9 类全量回归 |
-| **Wave 3.1-C** | **全仓架构收敛 + Rust 投影零中文去业务 + 巨石拆分 + 二轮 Release 性能基准** | ✅ 已通过门禁 | 本提交 | 全量 M0–M4 13 个页面领域 Store 单源收归 `app/createOwners.ts`（合并分裂的 `settings`/`downloads`，0 局部建 Store，13 页 0 次 `compose()`）；`src/m2/m3/m4_projection.rs` 生产代码净减 **-996 行**、`src/m{2,3,4}_projection.rs` + `ui_intents.rs` + `extensions.rs` **中文 0 命中**；新建 `TsOverlayHost` 接入宿主模态仲裁（Android Back / Tab 焦点隔离 / 防穿透 / 与旧 Modal 互斥）；拆除 Search `EditDraft` 双轨覆写（`ActiveTextFieldBridge` 单权威 + 只读 `SyncQueryForSuggest`）；提取 `app/utils/{format,collections}.ts` 与 7 个零业务导入纯 UI 原语，拆分全部 8 个 1,700–4,300 行巨石视图；补齐 5 项 `w31c_*` 运行态回归（含 13 页 × 5 循环全资源池稳定性）并完成二轮 release `perf` & `transition` 基准 |
-| **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动（Wave 3.1-C 后） | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
+| **Wave 3.1-C** | **全仓架构收敛 + Rust 投影零中文去业务 + 巨石拆分 + 二轮 Release 性能基准** | ✅ 已通过门禁 | `ab030cc` | 全量 M0–M4 13 个页面领域 Store 单源收归 `app/createOwners.ts`（合并分裂的 `settings`/`downloads`，0 局部建 Store，13 页 0 次 `compose()`）；`src/m2/m3/m4_projection.rs` 生产代码净减 **-996 行**、`src/m{2,3,4}_projection.rs` + `ui_intents.rs` + `extensions.rs` **中文 0 命中**；新建 `TsOverlayHost` 接入宿主模态仲裁（Android Back / Tab 焦点隔离 / 防穿透 / 与旧 Modal 互斥）；拆除 Search `EditDraft` 双轨覆写（`ActiveTextFieldBridge` 单权威 + 只读 `SyncQueryForSuggest`）；提取 `app/utils/{format,collections}.ts` 与 7 个零业务导入纯 UI 原语，拆分全部 8 个 1,700–4,300 行巨石视图；补齐 5 项 `w31c_*` 运行态回归（含 13 页 × 5 循环全资源池稳定性）并完成二轮 release `perf` & `transition` 基准 |
+| **Wave 3.2** | **Wave 3.1 独立终审 12 项阻断全闭合（跳过 C3-01..04）+ 业务域目录重构** | ✅ 已通过门禁 | 本提交 | 页面/封面/全屏/`RouteSheets` 转场 + `ActivityBar` + `ToastLayer` 全迁原生 Slot/Rust（运行期 **0 逐帧 JS 重入 / 0 全量 JSON 重序列化**）；清退 Downloads 错误码翻译 / Search 模式与 Tab 过滤 / Favorites 分组重排 / WatchLater `watchedCount` 至 TS Store；彻底删除 Rust `CardMenus::bind()` 与屏蔽确认框拼装，收归 TS `libraryMenu.ts` + `TsOverlayHost`；收敛 Search 单权威联想事件（0 草稿往返 / 1 次 `edit`/键）；补齐 `Login`/`Settings`/`Plugin` 统一 `LoadFailure` + `<RetryState>`（13/13 全覆盖）；强制 `ExtensionPanel` `panelHit` 携带 `(mount, revision)`；解耦 `IconActionButton` 视觉尺寸与 `>= 44 dp` 热区；红→绿闭合 `C2-01..C2-05` 全部 5 项用户路径 Bug；彻底拆散并删除 `src/m{2,3,4}_projection.rs` 与 `app/contracts/m{2,3,4}.ts` 为业务域模块 `src/projections/*.rs` 与 `app/contracts/*.ts` |
+| **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动（Wave 3.2 后） | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
 | **Wave 5** | **M6** 播放核心 + 总清场 + 终验 | ⬜ 待启动 | — | 目标：`src/watch.rs`（UI）、`src/drawer.rs`、`src/controls.rs`、`src/tracks/panel.rs`、`src/ui.rs`、`src/components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
 
 ---
@@ -382,6 +383,78 @@
   - `1280x800`：`stage_ms = 64.56 / 49.28 / 30.84 ms`，`completed_320ms = 17 / 17 / 18`，`draw_p50_ms = 13.98 / 10.57 / 10.40 ms`；
   - `2560x1600`：`stage_ms = 151.65 / 98.96 / 95.29 ms`，`completed_320ms = 4 / 6 / 6`，`draw_p50_ms = 55.48 / 42.37 / 42.25 ms`，`draw_p95_ms = 49.44–49.74 ms`（**优于 Wave 3 首轮的 `45.03 / 44.76 ms` 与 `0.4.0` 的 `57.05 / 56.26 / 48.42 ms`**）；
   - `780x1688`：`stage_ms = 80.11 / 48.62 / 48.10 ms`，`completed_320ms = 9 / 18 / 19`，`draw_p50_ms = 25.47 / 10.43 / 10.48 ms`（**3 轮全面优于 Wave 3 首轮与 `0.4.0`**）。
+
+---
+
+## Wave 3.2（Wave 3.1 独立终审 12 项阻断全闭合 + 业务域目录重构）已交付资产清单
+
+> **范围覆盖**：① 闭合 Wave 3.1 独立终审全部 **12 项阻断**（`C1-01..C1-07` + `C2-01..C2-05`），**严格跳过 `C3-01..C3-04`**；② 按真实业务域彻底拆散并消除 `src/m{2,3,4}_projection.rs` 与 `app/contracts/m{2,3,4}.ts`（严禁简单重命名）。所有写入 `lim/` 的通用原语保持 **100% 领域无关**。
+
+### 1. 100% 领域无关 LIM 通用反哺（全绿通过 `just check-lim`）
+- [lim/bindings/adapters/lim-motion-rquickjs/src/lib.rs](../lim/bindings/adapters/lim-motion-rquickjs/src/lib.rs)：为 `TweenController` 增加可选 `delaySecs`（延迟期内保持 `from`、不发 `SettledEvent`、归类 `animations_active`）与 `repeat?: 'none' | 'loop'`（`TweenRepeat::{None, Loop}`，归类 `clocks_active` 不发 `SettledEvent`，`reducedMotion` 跳过延迟与循环同步 snap），补充单测 `tween_delay_repeat_loop_and_reduced_motion_semantics`。
+- [lim/bindings/js/signals-widgets/src/LimText.ts](../lim/bindings/js/signals-widgets/src/LimText.ts)：在 `LimTextHandle` 补充 `caretRect(offsetUtf16, affinity?)` 透传与单测（43/43 pass）。
+- [lim/plugins/platform/lim-input/android/src/main/java/dev/lim/input/LimEditText.java](../lim/plugins/platform/lim-input/android/src/main/java/dev/lim/input/LimEditText.java)：新增 4 参 UTF-16 代理对安全重载 `bind(String initial, int selectionBase, int selectionExtent, Sink listener)`（设置初始选区先于挂载 `sink`，避免初始化回声），并通过 `javac` 校验。
+
+### 2. 范围 A：12 项阻断全闭合台账（严格跳过 `C3-01..C3-04`）
+
+#### 类别 1 · 规范级问题（7/7 闭合）
+1. **`C1-01`（页面/封面/全屏/`RouteSheets` 转场 + `ActivityBar` + `ToastLayer` 零逐帧 JS 重入）**：
+   - 新增纯 Rust [src/app/transition_motion.rs](../src/app/transition_motion.rs)（`TransitionPlayback`、`PageTransitionSlots`、`SheetSlots`、`SheetTransitionState`、`CoverResume`、`sample()`、`apply_slots()`，5 项参考曲线对比单测通过），`src/app/render.rs::Animation` 彻底移除 `state: Value` 每帧 JSON 改写与 `script.update()` 重入；`interrupt_cover()` 改为无 JSON 桥接 `clearTransitionMask`（挂载于 `__lim_interactions` 保持 `VMContract` 洁净）同步清挖孔与复位 6 个转场 Slot。
+   - 新增原生 `lim-motion` 驱动的 [app/layouts/ActivityBar.ts](../app/layouts/ActivityBar.ts)（120ms 防抖 + 120ms 淡入淡出 + 960ms 循环滑移）与 [app/layouts/ToastLayer.ts](../app/layouts/ToastLayer.ts)（120ms `ease` 淡入淡出 + `dy: 8 <-> 0 dp` + 退场冻结 + `drainSettled()` 单次卸载）；[app/layouts/Shell.ts](../app/layouts/Shell.ts) 彻底删除全部运行态 loading/toast 时钟推演，[app/App.ts](../app/App.ts) 恒返回 `animating: false`。
+   - 新增运行态回归 `w32_c101_page_cover_activity_toast_zero_per_frame_js_update` 验证页面转场、`ActivityBar`、`ToastLayer` 中间帧 `script.update_calls()` 严格 `+0`。
+2. **`C1-02`（Rust 投影清退错误码翻译、模式决策、Tab 过滤与分组统计）**：
+   - [src/projections/downloads.rs](../src/projections/downloads.rs) 删 `classify_download_error` 改透传原始 `errorCode`/`httpStatus`/`errorMessage`，错误分类迁至纯 TS [app/utils/format.ts](../app/utils/format.ts) `classifyDownloadError` 与 [app/stores/downloads/index.ts](../app/stores/downloads/index.ts)；
+   - [src/projections/search.rs](../src/projections/search.rs) 透传全量结果与原始 `literal`/`linkFlag`/`resultTab`/`linkTarget`，模式决策与 Tab 过滤迁至 [app/stores/search/index.ts](../app/stores/search/index.ts)；
+   - [src/projections/favorites.rs](../src/projections/favorites.rs) 原样透传 `ownership`，分组计数与重排迁至 [app/stores/favorites/index.ts](../app/stores/favorites/index.ts)；
+   - [src/projections/watch_later.rs](../src/projections/watch_later.rs) 移除 `watchedCount` 计算并全量透传列表，由 [app/stores/watchLater/index.ts](../app/stores/watchLater/index.ts) 派生；全量 `src/projections/*.rs` 生产代码 0 中文、0 转义中文业务词。
+3. **`C1-03`（清退 Rust `CardMenus::bind()` 与屏蔽确认框拼装）**：
+   - 彻底删除 Rust `CardMenus` / `resolve_video_menu`、`Scene.card_menus`、`OpenItemMenu`/`OpenVideoMenu` 意图，仅暴露纯数据事实 `canPlay`/`canOrganize` 与原子语义操作（`QueueNext`/`Enqueue`/`AddWatchLater`/`BlockAuthor`/`OrganizeVideo`/`RemoveItem`）；
+   - 新建 [app/features/videoCard/libraryMenu.ts](../app/features/videoCard/libraryMenu.ts) 统一在 TS `TsOverlayHost` 构造收藏/历史/稍后再看三页卡片操作菜单及屏蔽作者/删除二次确认。
+4. **`C1-04`（消除 Search 草稿往返与单次按键双重 `edit` 联想事件）**：
+   - 拆除 [src/app/ime.rs](../src/app/ime.rs) `mirror_ts_search_state()` 对旧 `self.editor` 的镜像覆写与 `invalidate()`，收敛为去重单出口 `emit_search_suggest_edit` / `notify_ts_search_text_change`；TS [app/components/TextInput.ts](../app/components/TextInput.ts) 通过 `ChangeSource`（`'host' | 'programmatic'`）与 [app/pages/Search/searchBar.ts](../app/pages/Search/searchBar.ts) / `syncDraftFromHost` 隔离宿主同步与程序化改词，确保桌面与 Android 每次按键严格仅触发 1 次 `edit` 且 0 `SyncQueryForSuggest` 往返（由 `w32_c104_search_single_edit_per_keystroke_and_zero_draft_roundtrip` 验证）；为 `App::input_text()` 维护独立只读 TS 文本缓存不触碰 `self.editor`，同时保障 `tests/host_driver.rs` 12/12 与命令面板兼容。
+5. **`C1-05`（补齐剩余 3 页统一 `LoadFailure` + `<RetryState>` 契约）**：
+   - `Login`（[app/stores/login/index.ts](../app/stores/login/index.ts)、[app/pages/Login/view.ts](../app/pages/Login/view.ts)）、`Settings`（[app/stores/settings/index.ts](../app/stores/settings/index.ts)、[app/pages/Settings/view.ts](../app/pages/Settings/view.ts)）与 `Plugin`（[app/stores/plugins/index.ts](../app/stores/plugins/index.ts)、[app/pages/Plugin/view.ts](../app/pages/Plugin/view.ts)）全部接入 `LoadFailure` + `<RetryState>` 与 `UiIntent::Retry`，实现 **13/13** 纯 TS 页面全覆盖。
+6. **`C1-06`（`ExtensionPanel` 离散点击强制 `(mount, revision)` 契约）**：
+   - [src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs)、[src/extensions.rs](../src/extensions.rs)、[app/native/uiIntents.ts](../app/native/uiIntents.ts) 与 [app/pages/Plugin/ExtensionPanelSurface.ts](../app/pages/Plugin/ExtensionPanelSurface.ts) 强制 `panelHit` 必填非空 `mount` 与安全整数 `revision`（缺失/失配直接拒绝），保留 `panelSlider` 连续平滑版本策略。
+7. **`C1-07`（`IconActionButton` 视觉尺寸与 `>= 44 dp` 热区解耦）**：
+   - [app/components/IconActionButton.ts](../app/components/IconActionButton.ts) 外层交互盒强制 `Math.max(HIT_TARGET_MIN, visualSize)`（`>= 44 dp`），内层保持调用方请求的 `32/40 dp` 视觉胶囊；同步核查并修正 `Favorites`（`pgcFollowView`/`cloudView`/`localView`/`pickerView`/`shared`）、`History`、`WatchLater`、`Downloads` 父布局间距，确保零裁切、零重叠误触。
+
+#### 类别 2 · 常见用户路径可复现 Bug（5/5 严格先红后绿）
+
+| 编号 | 复现测试 | 修复前（红测实测） | 修复后（绿测实测） | 核心修复文件 |
+|---|---|---|---|---|
+| **C2-01** | `src/app/tests.rs` `w32_c201_desktop_text_input_click_positions_caret` + `app/components/text-input.test.ts` | ❌ FAIL：`left=Some("abcdX")`, `right=Some("abXcd")` | ✅ PASS：`Some("abXcd")`, selection `(3,3)` | `app/components/Text.ts`, `app/components/TextInput.ts`, `src/app/ime.rs` |
+| **C2-02** | `app/components/text-input.test.ts`（Android 原生编辑去重影）+ `tests/test_android_editor_contract.py` | ❌ FAIL：TS 仍画文字层（`Expected 0, Received 1`）且 Java 仅 `comment` 应用 `caret`（2/2 FAIL） | ✅ PASS：TS 聚焦隐文字层（`0`），全编辑器统一下发 `(selectionBase, caret)` 并调用 4 参 `LimEditText.bind`（2/2 OK） | `src/bindings/text_input.rs`, `app/native/textInput.ts`, `app/components/TextInput.ts`, `src/platform.rs`, `src/android.rs`, `src/app/platform_view.rs`, `HostCommandDispatcher.java`, `LimEditText.java` |
+| **C2-03** | `src/app/tests.rs` `w32_c203_ts_modal_blocks_background_text_input_keyboard` | ❌ FAIL：打开排序模态菜单未 blur/detach 后台输入框，方向/回车/退格被后台输入框抢占 | ✅ PASS：模态打开即时 blur/detach 后台输入框，键盘路由严格优先服务模态框 | `app/stores/overlay/index.ts`, `app/layouts/TsOverlayHost.ts`, `src/app/ime.rs`, `src/app/input.rs`, `src/app/navigation.rs` |
+| **C2-04** | `src/app/tests.rs` `w32_c204_dismissed_search_suggestions_never_hijack_enter` + `app/pages/Search/search-page.test.ts` | ❌ FAIL：`left="晴天 现场"`, `right="晴天"` | ✅ PASS：收起建议清空选中态，未展示面板时 `acceptSuggestion: false` 仅提交草稿 `"晴天"` | `app/stores/search/index.ts`, `app/pages/Search/discoveryView.ts`, `src/bindings/ui_intents.rs`, `src/projections/search.rs` |
+| **C2-05** | `src/app/tests.rs` `w32_c205_watch_later_progress_and_cloud_history_finished_parity` | ❌ FAIL：稍后再看 `positionMs = 0`（丢 `progressMs = 90000`）；云端历史 `finished: true` 未映射 `watched: true` | ✅ PASS：稍后再看 `positionMs = 90000`；云端历史 `watched = true` 且点击播放 `startMs = 0` | `src/projections/library.rs`, `src/library/activity.rs` |
+
+### 3. 范围 B：Rust & TS 业务域目录重构台账（彻底消除 `m2/m3/m4` 里程碑大杂烩）
+- **彻底删除**：`src/m2_projection.rs`、`src/m3_projection.rs`、`src/m4_projection.rs`、`app/contracts/m2.ts`、`app/contracts/m3.ts`、`app/contracts/m4.ts` 及全部 `M[234]PageFrame` / `M3LoadIssue` 命名。
+- **Rust 业务域目录（`src/projections/`，最大 DAG 深度 2，严格单向无环）**：
+  - [src/projections/mod.rs](../src/projections/mod.rs)：共享纯脱敏/句柄/时间原语（`s`/`list`/`num`/`first`/`cover`/`video_id`/`decimal_id`/`normalize_timestamp_ms`/`project_issues`）；
+  - [src/projections/me.rs](../src/projections/me.rs)、[account.rs](../src/projections/account.rs)、[settings.rs](../src/projections/settings.rs)（→ `account`）、[messages.rs](../src/projections/messages.rs)、[downloads.rs](../src/projections/downloads.rs)、[feed.rs](../src/projections/feed.rs)、[search.rs](../src/projections/search.rs)（→ `feed`）、[library.rs](../src/projections/library.rs)、[favorites.rs](../src/projections/favorites.rs)（→ `library`）、[history.rs](../src/projections/history.rs)（→ `library`）、[watch_later.rs](../src/projections/watch_later.rs)（→ `library`）。
+- **TS 业务域契约目录（`app/contracts/`，严格单向无环）**：
+  - 叶契约：[page.ts](../app/contracts/page.ts)（统一 `PageFrame`、`LoadIssue`）、[account.ts](../app/contracts/account.ts)、[settings.ts](../app/contracts/settings.ts)、[messages.ts](../app/contracts/messages.ts)、[downloads.ts](../app/contracts/downloads.ts)、[plugins.ts](../app/contracts/plugins.ts)、[library.ts](../app/contracts/library.ts)；
+  - 域契约：[feed.ts](../app/contracts/feed.ts)（→ `page`）、[search.ts](../app/contracts/search.ts)（→ `page`, `feed`）、[favorites.ts](../app/contracts/favorites.ts)（→ `library`）、[history.ts](../app/contracts/history.ts)（→ `library`）、[watchLater.ts](../app/contracts/watchLater.ts)（→ `library`），统一汇入 [sections.ts](../app/contracts/sections.ts)。
+- **后续 M5/M6 扩展规范**：后续社区与播放域直接在 `src/projections/<domain>.rs` 与 `app/contracts/<domain>.ts` 归位，永不再建按里程碑编号命名的源码文件。
+
+### 4. Wave 3.2 全量实测验收摘要
+- **静态红线与零残留扫描**：`*m[234]*` 文件 **0**、里程碑/旧类型与 `CardMenus`/`classify_download_error` 残留 **0**、`src/projections/*.rs` 生产代码中文 **0**（仅保留 URL 标点与中点分隔符）、`app/layouts/` & `App.ts` JS 时钟轮询残留 **0**、`git diff lim/` 业务词 **0**、`app/components/` & `app/utils/` 反向业务导入 **0**；`LimEditText.java` 通过 `javac` 编译。
+- **`just check-lim`**：0 警告、0 失败（Rust workspace 测试 + `lim-ui-core --features profiling,ganesh` + clippy `-D warnings` + rustdoc `-D warnings` + `lim/bindings/js` **43/43 pass**）。
+- **`just check`**：0 警告、0 失败（`tsc --noEmit`、`oxlint` 334 文件 0 警告 0 错误、`oxfmt --check` 331 文件、`ownership.py --check`、`bun test ./app` **521 pass / 0 fail / 17,725 assertions**（含 `motion-reference.test.ts` 15/15）、`unittest discover -s tests` **45/45 OK**（含 `test_vm_contract.py` & `test_android_editor_contract.py`）、`cargo test --locked --workspace --features fixtures` **491 lib + 2 bin + 12 `host_driver` + 全工作区 crate**、`extensions/tests/mbx/run.sh` 全绿）。
+- **`python3 tests/refactor/filter_probe.py`**：**3/3 PASS**。
+- **视觉比对（`tests/compare.py`，14 用例 × 3 视口 = 42 项，输出至未提交的 `artifacts/ts-ui-w32/compare`）**：**0 error** 完成，人工抽检 `1280x800` 与 `390x844` 渲染结果（`watch-later` 底部进度条与 `看到 01:30`/`已看完` 真实呈现，其余 13 页与 `IconActionButton` 热区/对齐零破版、零裁切、零重影）。
+- **Release 共享封面转场（`examples/transition --first-cover`，`LC_ALL=C.UTF-8`，9/9 trial 全过）**：
+  - `1280x800`：`stage_ms = 64.19 / 32.63 / 31.18 ms`（trial 2 较 Wave 3.1-C 的 `49.28 ms` 再降 `-34%`），`completed_320ms = 17 / 20 / 19`，`draw_p50_ms = 11.91 / 10.33 / 10.34 ms`；
+  - `2560x1600`：`stage_ms = 151.29 / 100.32 / 100.53 ms`，`completed_320ms = 4 / 5 / 5`，`draw_p50_ms = 54.40 / 44.40 / 43.64 ms`；
+  - `780x1688`：`stage_ms = 79.18 / 48.78 / 48.25 ms`，`completed_320ms = 9 / 17 / 19`，`draw_p50_ms = 25.10 / 10.59 / 9.99 ms`。
+- **Release 配对性能基准（`tests/refactor/paired.py --pairs 10`，`LC_ALL=C.UTF-8`，对比 `0.4.0` 基线 `6d8dfca`）**：
+  - `1280x800`：`settings-scroll-p95 = 0.885 ms`（`-22.6%`）、`theme-rebuild-p50 = 1.846 ms`（`-11.8%`）、`theme-rebuild-p95 = 2.056 ms`（`-13.6%`）；
+  - `2560x1600`：`settings-scroll-p95 = 4.095 ms`（`-22.6%`）、`theme-rebuild-p50 = 5.786 ms`（`-20.5%`）、`theme-rebuild-p95 = 6.036 ms`（`-20.4%`）；
+  - `390x844`：`home-settled = 207.105 ms`（`-7.0%`）、`settings-scroll-p95 = 0.004 ms`（`-99.0%`）、`theme-rebuild-p50 = 1.049 ms`（`-4.0%`）、`theme-rebuild-p95 = 1.299 ms`（`-4.9%`）；
+  - `*/idle-tick-p50 / p95`：`0.000 ms`（零轮询持平）。
+- **边界守恒**：零触碰 `src/core/`、`src/host/`、`tests/host_driver.rs` 及参考仓 `miaoBBMusic`；未运行 `tests/refactor/coverage.py`；严格跳过 `C3-01..C3-04`；`artifacts/` 未入 Git。
 
 ---
 

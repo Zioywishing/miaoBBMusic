@@ -63,30 +63,21 @@ fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
 }
 fn shelf_action(page: &Page, route: Route, op_name: &str) -> Action {
     let vm = crate::script::Script::new().unwrap().program();
-    let mut menus = crate::m4_projection::CardMenus::default();
     match (route.name, op_name) {
-        ("history", "pause_cloud") => {
-            crate::m4_projection::resolve_history_action(
-                &HistoryActionOp::SetCloudPaused { paused: true },
-                &vm,
-                &mut menus,
-                &route,
-                page,
-                true,
-            )
-            .0
-        }
-        ("later", "clear_all") => {
-            crate::m4_projection::resolve_watch_later_action(
-                &WatchLaterActionOp::ClearAll,
-                &vm,
-                &mut menus,
-                &route,
-                page,
-                true,
-            )
-            .0
-        }
+        ("history", "pause_cloud") => crate::projections::history::resolve_history_action(
+            &HistoryActionOp::SetCloudPaused { paused: true },
+            &vm,
+            &route,
+            page,
+            true,
+        ),
+        ("later", "clear_all") => crate::projections::watch_later::resolve_watch_later_action(
+            &WatchLaterActionOp::ClearAll,
+            &vm,
+            &route,
+            page,
+            true,
+        ),
         _ => panic!("Missing shelf action: {op_name}"),
     }
 }
@@ -96,9 +87,10 @@ use crate::bindings::ui_intents::{
     DownloadActionOp, FavoritesActionOp, HistoryActionOp, LoginActionOp, SettingsActionOp,
     WatchLaterActionOp,
 };
-use crate::m2_projection::{
-    downloads_projection, login_projection, resolve_download_action, resolve_login_action,
-    resolve_settings_action, settings_projection,
+use crate::projections::{
+    account::{login_projection, resolve_login_action},
+    downloads::{downloads_projection, resolve_download_action},
+    settings::{resolve_settings_action, settings_projection},
 };
 
 fn method_of(action: &Action) -> Option<&'static str> {
@@ -346,9 +338,8 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     {
         let vm = crate::script::Script::new().unwrap().program();
         let mut media = MediaImageStore::new();
-        let mut menus = crate::m4_projection::CardMenus::default();
         let later_page = view(&other, "later", Value::Null).await;
-        let proj = crate::m4_projection::watch_later_projection(
+        let proj = crate::projections::watch_later::watch_later_projection(
             &vm,
             &Route::root("later"),
             &later_page,
@@ -359,10 +350,9 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
             &mut media,
         );
         assert_eq!(proj["authRequired"], true);
-        let (go_login, _) = crate::m4_projection::resolve_watch_later_action(
+        let go_login = crate::projections::watch_later::resolve_watch_later_action(
             &WatchLaterActionOp::GoLogin,
             &vm,
-            &mut menus,
             &Route::root("later"),
             &later_page,
             true,
@@ -675,17 +665,15 @@ async fn settings_and_quota_write_through_native_host() {
         assert!(page.failure.is_none() && page.issues.is_empty() && page.cards().is_empty());
         let vm = crate::script::Script::new().unwrap().program();
         let mut media = MediaImageStore::new();
-        let mut menus = crate::m4_projection::CardMenus::default();
         let route = Route::new("favorites", json!({"tab":tab}));
-        let proj = crate::m4_projection::favorites_projection(
+        let proj = crate::projections::favorites::favorites_projection(
             &vm, &route, &page, false, false, false, 0.0, &mut media,
         );
         if tab == "pgc" {
             assert!(!proj["pgc"]["items"].as_array().unwrap().is_empty());
-            let (open, _) = crate::m4_projection::resolve_favorites_action(
+            let open = crate::projections::favorites::resolve_favorites_action(
                 &FavoritesActionOp::OpenSeason { index: 0 },
                 &vm,
-                &mut menus,
                 &route,
                 &page,
                 false,
@@ -695,13 +683,12 @@ async fn settings_and_quota_write_through_native_host() {
             let item = &page.extra["items"][0];
             let season_id = number(&item["seasonId"]);
             for status in 1..=3u8 {
-                let (act, _) = crate::m4_projection::resolve_favorites_action(
+                let act = crate::projections::favorites::resolve_favorites_action(
                     &FavoritesActionOp::SetPgcFollowStatus {
                         season_id,
                         status,
                     },
                     &vm,
-                    &mut menus,
                     &route,
                     &page,
                     false,
@@ -713,12 +700,9 @@ async fn settings_and_quota_write_through_native_host() {
                         if v["seasonId"] == item["seasonId"] && v["status"] == status
                 ));
             }
-            let (unfollow, _) = crate::m4_projection::resolve_favorites_action(
-                &FavoritesActionOp::UnfollowSeason {
-                    season_id,
-                },
+            let unfollow = crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::UnfollowSeason { season_id },
                 &vm,
-                &mut menus,
                 &route,
                 &page,
                 false,
@@ -731,10 +715,9 @@ async fn settings_and_quota_write_through_native_host() {
             ));
         } else {
             assert!(!proj["timeline"]["items"].as_array().unwrap().is_empty());
-            let (open, _) = crate::m4_projection::resolve_favorites_action(
+            let open = crate::projections::favorites::resolve_favorites_action(
                 &FavoritesActionOp::OpenEpisode { index: 0 },
                 &vm,
-                &mut menus,
                 &route,
                 &page,
                 false,
@@ -1050,20 +1033,17 @@ async fn timeline_opens_the_season_when_an_episode_is_delayed() {
     let (_dir, host) = fixture().await;
     let timeline = view(&host, "favorites", json!({"tab":"timeline"})).await;
     let vm = crate::script::Script::new().unwrap().program();
-    let mut menus = crate::m4_projection::CardMenus::default();
     let route = Route::new("favorites", json!({"tab":"timeline"}));
     let actions: Vec<Action> = (0..timeline.calendar.len())
         .map(|index| {
-            crate::m4_projection::resolve_favorites_action(
+            crate::projections::favorites::resolve_favorites_action(
                 &FavoritesActionOp::OpenEpisode { index },
                 &vm,
-                &mut menus,
                 &route,
                 &timeline,
                 false,
                 true,
             )
-            .0
         })
         .collect();
     let opens = |id: &str| {
@@ -1220,13 +1200,11 @@ async fn missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries() {
             matches!(&**remove,Action::Run("cloudFavorites.deal",v) if v["delFolderIds"]==json!([actual]))
         );
         let vm = crate::script::Script::new().unwrap().program();
-        let mut menus = crate::m4_projection::CardMenus::default();
         let route = Route::new("favorites", params);
         for order in ["mtime", "view", "pubtime"] {
-            let (act, _) = crate::m4_projection::resolve_favorites_action(
+            let act = crate::projections::favorites::resolve_favorites_action(
                 &FavoritesActionOp::SetCloudOrder { order },
                 &vm,
-                &mut menus,
                 &route,
                 &page,
                 false,
@@ -1236,12 +1214,11 @@ async fn missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries() {
                 matches!(act, Action::Replace(r) if r.params["folderId"] == actual && r.params["order"] == order)
             );
         }
-        let (kw_act, _) = crate::m4_projection::resolve_favorites_action(
+        let kw_act = crate::projections::favorites::resolve_favorites_action(
             &FavoritesActionOp::SetCloudKeyword {
                 keyword: "古典".into(),
             },
             &vm,
-            &mut menus,
             &route,
             &page,
             false,

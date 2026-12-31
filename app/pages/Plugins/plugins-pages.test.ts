@@ -26,15 +26,15 @@ import {
   type PointerDetail,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { PageFrame } from '../../contracts/page';
 import type {
-  M2PageFrame,
   PluginCatalogItemProjection,
   PluginDetailItemProjection,
   PluginDetailProjection,
   PluginPanelHitProjection,
   PluginPreviewProjection,
   PluginsCatalogProjection,
-} from '../../contracts/m2';
+} from '../../contracts/plugins';
 import type { LimExtensionPanelGlobal } from '../../native/extensionPanel';
 import type { LimMotionGlobal } from '../../native/motion';
 import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
@@ -112,7 +112,7 @@ function makePointer(localX: number, localY = 10): PointerDetail {
   };
 }
 
-function makeFrame(width: number, height: number): M2PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const edge = edgeMargin(width);
   const available = Math.max(1, width - edge * 2);
   const contentWidth = Math.min(available, width < 1280 ? 768 : 832);
@@ -861,7 +861,7 @@ describe('Plugins stores & pure helpers', () => {
     store.importSelectedModel();
     store.removeSelectedModel(); // blocked because canRemoveModel === false
     store.setPreset(1); // blocked while disabled
-    store.panelHit(0); // blocked while disabled
+    store.panelHit(0, 'm-1', 1); // blocked while disabled
 
     // Switch canRemoveModel -> true
     store.sync({
@@ -916,7 +916,12 @@ describe('Plugins stores & pure helpers', () => {
     store.reloadPlugin();
     store.triggerControllerJob();
     store.runControllerCommand('export');
-    store.panelHit(2);
+    store.panelHit(2, 'm-1', 3);
+    store.panelHit(2, '', 3); // rejected: empty mount
+    store.panelHit(2, '   ', 3); // rejected: whitespace mount
+    store.panelHit(2, 'm-1', -1); // rejected: negative revision
+    store.panelHit(2, 'm-1', 1.5); // rejected: non-integer revision
+    store.panelHit(2, 'm-1', Number.NaN); // rejected: NaN revision
     store.panelSlider(3, 1.4);
     store.setPreset(1);
     store.setPreset(99); // unknown index with no label -> blocked
@@ -953,7 +958,14 @@ describe('Plugins stores & pure helpers', () => {
       { kind: 'extensionAction', op: 'reload', id: 'com.demo.eq' },
       { kind: 'extensionAction', op: 'controllerJob', id: 'com.demo.eq', cancel: true },
       { kind: 'extensionAction', op: 'controllerAction', id: 'com.demo.eq', actionKey: 'export' },
-      { kind: 'extensionAction', op: 'panelHit', id: 'com.demo.eq', hitIndex: 2 },
+      {
+        kind: 'extensionAction',
+        op: 'panelHit',
+        id: 'com.demo.eq',
+        hitIndex: 2,
+        mount: 'm-1',
+        revision: 3,
+      },
       { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.eq', hitIndex: 3, value: 1 },
       {
         kind: 'extensionAction',
@@ -1137,6 +1149,148 @@ describe('Plugins stores & pure helpers', () => {
     expect(diStore.present()).toBeFalse();
     expect(diStore.loading()).toBeTrue();
     expect(diStore.activeItem()).toBeNull();
+    expect(diStore.loadFailure()).toBeNull();
+  });
+
+  test('C1-05: PluginDetailView & mountPluginDetailPage render full/banner RetryState and emit typed retry intents', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (
+      detailData: PluginDetailProjection,
+      loadFailure: PluginDetailPageAddress['loadFailure'] = null,
+    ): PluginDetailPageAddress => ({
+      w: 1138,
+      h: 711,
+      viewportHeight: 711,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'plugin',
+      params: { id: detailData.pluginId, extension: true },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: detailData.loading,
+      failed: loadFailure !== null && loadFailure !== undefined,
+      loadFailure,
+      generation: 'g1',
+      snapshot: {
+        frame: makeFrame(1138, 711),
+        pluginDetailData: detailData,
+        empty: detailData.item === null,
+        hasGrid: false,
+        next: false,
+        pending: detailData.loading,
+        authenticated: true,
+        userId: '1',
+      },
+    });
+
+    const detailStore = createPluginDetailStore({ emitIntent: emitUiIntent });
+    const addrSig = signal<PluginDetailPageAddress>(
+      makeAddress(
+        {
+          pluginId: 'com.demo.eq',
+          present: false,
+          loading: false,
+          mbx: true,
+          item: null,
+        },
+        { phase: 'initial', message: '插件详情加载失败', retryable: true },
+      ),
+    );
+
+    let mountedSync: ((next: PluginDetailPageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountPluginDetailPage(scope, {
+          address: addrSig,
+          dark: signal(false),
+          reduced: signal(false),
+          interactions: harness.interactions,
+          stores: { pluginDetail: detailStore },
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. item === null && phase === 'initial' -> full RetryState (H2) suppresses missing notice
+    expect(detailStore.loadFailure()).toEqual({
+      phase: 'initial',
+      message: '插件详情加载失败',
+      retryable: true,
+    });
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Heading && s.level === 2 && s.label === '加载失败',
+      ),
+    ).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '插件详情加载失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '未找到这个插件，请确认安装状态。')).toHaveLength(0);
+
+    harness.interactions.dispatchClick(harness.findButtons('重试')[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+    intents.length = 0;
+
+    // 2. Loaded item + refresh failure -> top banner RetryState (H3) preserves detail header
+    const refreshAddr = makeAddress(
+      {
+        pluginId: 'com.demo.eq',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({ name: '十段均衡器' }),
+      },
+      { phase: 'refresh', message: '刷新插件详情失败', retryable: true },
+    );
+    addrSig(refreshAddr);
+    mountedSync!(refreshAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Heading && s.level === 3 && s.label === '刷新失败',
+      ),
+    ).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '刷新插件详情失败')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === '十段均衡器')).toHaveLength(1);
+
+    harness.interactions.dispatchClick(harness.findButtons('重试')[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'refresh' }]);
+    intents.length = 0;
+
+    // 3. Clearing failure removes RetryState cleanly with zero leaks on unmount
+    const cleanAddr = makeAddress(
+      {
+        pluginId: 'com.demo.eq',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({ name: '十段均衡器' }),
+      },
+      null,
+    );
+    addrSig(cleanAddr);
+    mountedSync!(cleanAddr);
+    flushAll();
+
+    expect(detailStore.loadFailure()).toBeNull();
+    expect(harness.findButtons('重试')).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 });
 
@@ -1152,7 +1306,7 @@ describe('PluginsView & mountPluginsPage', () => {
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -1593,7 +1747,7 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -1844,7 +1998,7 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -2195,7 +2349,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
     const intents: UiIntent[] = [];
@@ -2684,6 +2838,24 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
       { id: 1, pluginId: 'plugin.two', mount: 'mount-3', revision: 1 },
     ]);
 
+    // 5. C1-06: empty mount or negative/non-integer revision strictly blocks onHit emission
+    hitCalls.length = 0;
+    mount('');
+    flushAll();
+    harness.interactions.dispatchClick(clickNode);
+    expect(hitCalls).toEqual([]);
+
+    mount('mount-3');
+    revision(-1);
+    flushAll();
+    harness.interactions.dispatchClick(clickNode);
+    expect(hitCalls).toEqual([]);
+
+    revision(1.5);
+    flushAll();
+    harness.interactions.dispatchClick(clickNode);
+    expect(hitCalls).toEqual([]);
+
     activeApp.unmount();
     activeApp = null;
     flushAll();
@@ -2700,7 +2872,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -2864,7 +3036,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
 

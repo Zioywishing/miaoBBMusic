@@ -105,6 +105,7 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   submitTsOverlay(): boolean;
   readTsResourceStats(): TsResourceStats;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
+  clearTransitionMask(): void;
   dispatchScrollEvents(events: readonly ScrollStateEvent[]): void;
   dispatchMotionSettled(events: readonly MotionSettledEvent[]): number;
   dispatchTextInputHostEvent(event: TextInputHostEvent): boolean;
@@ -137,6 +138,7 @@ export interface AppInteractions {
   setShellMotionReader(reader: (() => ShellMotionState) | null): void;
   setTsOverlayControl(control: TsOverlayHostControl | null): void;
   setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void;
+  setClearTransitionMaskHandler(handler: (() => void) | null): void;
   installGlobal(): () => void;
 }
 
@@ -147,6 +149,7 @@ export function createAppInteractions(): AppInteractions {
   let shellMotionReader: (() => ShellMotionState) | null = null;
   let tsOverlayControl: TsOverlayHostControl | null = null;
   let pageScrollableHandler: ((scrollable: boolean) => void) | null = null;
+  let clearTransitionMaskHandler: (() => void) | null = null;
   const runBatched = <R>(fn: () => R): R => {
     const result = batch(fn);
     flushAll();
@@ -202,6 +205,13 @@ export function createAppInteractions(): AppInteractions {
       runBatched(() => handler(scrollable));
       return navInspectReader !== null ? navInspectReader() : null;
     },
+    clearTransitionMask(): void {
+      if (clearTransitionMaskHandler === null) {
+        return;
+      }
+      const handler = clearTransitionMaskHandler;
+      runBatched(() => handler());
+    },
     dispatchScrollEvents(events: readonly ScrollStateEvent[]): void {
       if (!Array.isArray(events) || events.length === 0) return;
       runBatched(() => dispatchScrollStateEvents(events));
@@ -234,6 +244,9 @@ export function createAppInteractions(): AppInteractions {
     setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void {
       pageScrollableHandler = handler;
     },
+    setClearTransitionMaskHandler(handler: (() => void) | null): void {
+      clearTransitionMaskHandler = handler;
+    },
     installGlobal(): () => void {
       g.__lim_interactions = bridge;
       setPrimaryScrollReporter((id) => {
@@ -248,6 +261,7 @@ export function createAppInteractions(): AppInteractions {
         shellMotionReader = null;
         tsOverlayControl = null;
         pageScrollableHandler = null;
+        clearTransitionMaskHandler = null;
         if (g.__lim_interactions === bridge) {
           g.__lim_interactions = undefined;
         }

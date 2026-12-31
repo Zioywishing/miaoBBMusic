@@ -23,7 +23,8 @@ import {
   Text,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
-import type { M2PageFrame, PluginsCatalogProjection } from '../../contracts/m2';
+import type { PageFrame } from '../../contracts/page';
+import type { PluginsCatalogProjection } from '../../contracts/plugins';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import { EMPTY_PLUGINS_CATALOG, type PluginsCatalogStore } from '../../stores/plugins';
@@ -57,7 +58,7 @@ export interface PluginsViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: PluginsCatalogStore;

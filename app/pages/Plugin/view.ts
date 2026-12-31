@@ -9,8 +9,14 @@ import {
 } from '@lim/signals-runtime';
 import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
-import { Column, ScrollView } from '../../components';
-import type { M2PageFrame, PluginDetailProjection } from '../../contracts/m2';
+import { Column, RetryState, ScrollView } from '../../components';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+} from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
+import type { PluginDetailProjection } from '../../contracts/plugins';
 import type { PageInput } from '../../contracts/sections';
 import type { DomainStores } from '../../stores/domains';
 import { EMPTY_PLUGIN_DETAIL, type PluginDetailStore } from '../../stores/plugins';
@@ -55,7 +61,7 @@ export interface PluginDetailViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
-  readonly frame: Accessor<M2PageFrame>;
+  readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: PluginDetailStore;
@@ -81,6 +87,18 @@ export function PluginDetailView(scope: Scope, props: PluginDetailViewProps): Li
   const contentWidth = computed(() =>
     Math.min(Math.max(1, props.frame().width), PLUGIN_DETAIL_MAX_CONTENT_WIDTH),
   );
+
+  const fullFailure = computed<LoadFailure | null>(() => {
+    const f = props.store.loadFailure();
+    return f !== null && f.phase === 'initial' && props.store.activeItem() === null ? f : null;
+  });
+
+  const bannerFailure = computed<LoadFailure | null>((prev) => {
+    const f = props.store.loadFailure();
+    if (f === null || fullFailure() !== null) return null;
+    const next: LoadFailure = f.phase === 'refresh' ? f : { ...f, phase: 'refresh' };
+    return prev !== undefined && sameLoadFailure(prev, next) ? prev : next;
+  });
 
   const pageContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
@@ -181,7 +199,36 @@ export function PluginDetailView(scope: Scope, props: PluginDetailViewProps): Li
       }),
       contentStyle: pageContentStyle,
     },
-    body,
+    Show({
+      when: bannerFailure,
+      children: (bannerScope) =>
+        RetryState(bannerScope, {
+          failure: bannerFailure,
+          title: () => (props.store.loadFailure()?.phase === 'initial' ? '加载失败' : undefined),
+          onRetry: () => props.store.retryLoad(),
+          busy: props.store.loading,
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+    }),
+    Show({
+      when: fullFailure,
+      children: (retryScope) =>
+        RetryState(retryScope, {
+          failure: fullFailure,
+          onRetry: () => props.store.retryLoad('initial'),
+          busy: props.store.loading,
+          width: contentWidth,
+          palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+        }),
+      fallback: () => body,
+    }),
   );
 }
 
@@ -191,7 +238,7 @@ export function mountPluginDetailPage(
 ): MountedPluginDetailPage {
   const store = ctx.stores.pluginDetail;
   const initial = untrack(ctx.address);
-  store.sync(toDetailProjection(initial));
+  store.sync(toDetailProjection(initial), normalizeLoadFailure(initial.loadFailure));
   const node = PluginDetailView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
@@ -205,7 +252,7 @@ export function mountPluginDetailPage(
   return {
     node,
     sync(address: PluginDetailPageAddress) {
-      store.sync(toDetailProjection(address));
+      store.sync(toDetailProjection(address), normalizeLoadFailure(address.loadFailure));
     },
   };
 }

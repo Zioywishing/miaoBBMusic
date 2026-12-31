@@ -12,6 +12,7 @@
 import { HitMode, taffy } from '@lim/ui-core';
 import type {
   Color4f,
+  Dim,
   DrawOp,
   NodeHandle,
   NodeShape,
@@ -62,18 +63,40 @@ const DEFAULT_ICON_SIZE = 18;
 const OVERLAY_HEX = '#0e0f12';
 const OVERLAY_FG = color4f('#ffffff');
 
+function clampMinDimLength(dim: Dim | undefined, min: number, fallback: number): Dim {
+  const t = taffy();
+  if (dim === undefined) return t.Dimension.length(fallback);
+  const raw = dim as unknown as {
+    readonly kind?: unknown;
+    readonly tag?: unknown;
+    readonly value?: unknown;
+  };
+  const kind = raw.kind ?? raw.tag;
+  if (kind === 'length' && typeof raw.value === 'number' && Number.isFinite(raw.value)) {
+    return raw.value < min ? t.Dimension.length(min) : dim;
+  }
+  return dim;
+}
+
 export function IconActionButton(scope: Scope, props: IconActionButtonProps): LimChild {
   const t = taffy();
 
+  const rawRequestedSize = computed<number>(() => {
+    const raw = readProp(props.size);
+    return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : HIT_TARGET_MIN;
+  });
   const resolvedSize = computed<number>(() =>
-    Math.max(1, sanitizeNonNegative(readPropOr(props.size, HIT_TARGET_MIN), HIT_TARGET_MIN)),
+    Math.max(
+      HIT_TARGET_MIN,
+      sanitizeNonNegative(readPropOr(props.size, HIT_TARGET_MIN), HIT_TARGET_MIN),
+    ),
   );
   const resolvedVisualSize = computed<number>(() => {
     const explicit = readProp(props.visualSize);
     if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) {
       return explicit;
     }
-    return resolvedSize();
+    return rawRequestedSize();
   });
   const resolvedIconSize = computed<number>(() =>
     Math.max(
@@ -158,12 +181,10 @@ export function IconActionButton(scope: Scope, props: IconActionButtonProps): Li
     if (extra?.flexShrink === undefined) {
       st.flexShrink = 0;
     }
-    if (extra?.size?.width === undefined) {
-      st.size.width = t.Dimension.length(sz);
-    }
-    if (extra?.size?.height === undefined) {
-      st.size.height = t.Dimension.length(sz);
-    }
+    st.size.width = clampMinDimLength(extra?.size?.width, HIT_TARGET_MIN, sz);
+    st.size.height = clampMinDimLength(extra?.size?.height, HIT_TARGET_MIN, sz);
+    st.minSize.width = clampMinDimLength(extra?.minSize?.width, HIT_TARGET_MIN, HIT_TARGET_MIN);
+    st.minSize.height = clampMinDimLength(extra?.minSize?.height, HIT_TARGET_MIN, HIT_TARGET_MIN);
     return st;
   };
 

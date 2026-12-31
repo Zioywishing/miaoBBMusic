@@ -36,7 +36,7 @@ import {
   type TabItem,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
-import type { SearchTabId } from '../../contracts/m3';
+import type { SearchTabId } from '../../contracts/search';
 import type { SearchStore } from '../../stores/search';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 import { IssueCard } from './discoveryView';

@@ -18,7 +18,7 @@ pub(super) enum CoverSource {
     },
     Stage {
         live: bool,
-        resume: Option<Value>,
+        resume: Option<super::transition_motion::CoverResume>,
     },
 }
 

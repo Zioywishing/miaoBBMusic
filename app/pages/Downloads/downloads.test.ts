@@ -18,7 +18,8 @@ import {
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { VirtualListController } from '../../components';
-import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
+import type { DownloadItemProjection, DownloadsProjection } from '../../contracts/downloads';
+import type { PageFrame } from '../../contracts/page';
 import type { LimMediaImageGlobal, MediaImageRole } from '../../native/mediaImage';
 import { stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import { clearPrimaryScrolls, getPrimaryScrollId, type LimScrollGlobal } from '../../native/scroll';
@@ -66,7 +67,7 @@ function dimLength(dim: Dim | undefined): number | undefined {
   return raw.tag === 'length' ? raw.value : undefined;
 }
 
-function makeFrame(width: number, height: number): M2PageFrame {
+function makeFrame(width: number, height: number): PageFrame {
   const edge = edgeMargin(width);
   const left = edge;
   const maxContent = width < 1280 ? 768 : 832;
@@ -101,8 +102,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 128 * 1024 * 1024,
       downloadedBytes: 128 * 1024 * 1024,
       speedBytesPerSec: 0,
-      errorKind: null,
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: null,
     },
     {
       id: 'dl-done-2',
@@ -118,8 +120,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 18 * 1024 * 1024,
       downloadedBytes: 18 * 1024 * 1024,
       speedBytesPerSec: 0,
-      errorKind: null,
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: null,
     },
     {
       id: 'dl-active-3',
@@ -135,8 +138,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 100 * 1024 * 1024,
       downloadedBytes: 42 * 1024 * 1024,
       speedBytesPerSec: Math.round(4.2 * 1024 * 1024),
-      errorKind: null,
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: null,
     },
     {
       id: 'dl-paused-4',
@@ -152,8 +156,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 100 * 1024 * 1024,
       downloadedBytes: 65 * 1024 * 1024,
       speedBytesPerSec: 0,
-      errorKind: null,
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: null,
     },
     {
       id: 'dl-queued-5',
@@ -169,8 +174,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 100 * 1024 * 1024,
       downloadedBytes: 0,
       speedBytesPerSec: 0,
-      errorKind: null,
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: null,
     },
     {
       id: 'dl-failed-6',
@@ -186,8 +192,9 @@ function sampleItems(): readonly DownloadItemProjection[] {
       totalBytes: 100 * 1024 * 1024,
       downloadedBytes: 12 * 1024 * 1024,
       speedBytesPerSec: 0,
-      errorKind: 'interrupted',
-      safeErrorMessage: null,
+      errorCode: null,
+      httpStatus: null,
+      errorMessage: 'connection reset',
     },
   ];
 }
@@ -221,8 +228,9 @@ function makeLargeItems(count: number): readonly DownloadItemProjection[] {
     totalBytes: 80 * 1024 * 1024,
     downloadedBytes: idx % 3 === 0 ? 80 * 1024 * 1024 : 40 * 1024 * 1024,
     speedBytesPerSec: 0,
-    errorKind: null,
-    safeErrorMessage: null,
+    errorCode: null,
+    httpStatus: null,
+    errorMessage: null,
   }));
 }
 
@@ -756,7 +764,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const width = signal(1360);
     const height = signal(800);
     const viewportHeight = signal(800);
-    const frame = signal<M2PageFrame>(makeFrame(1360, 800));
+    const frame = signal<PageFrame>(makeFrame(1360, 800));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -866,7 +874,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const width = signal(1138);
     const height = signal(711);
     const viewportHeight = signal(711);
-    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const frame = signal<PageFrame>(makeFrame(1138, 711));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1034,7 +1042,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const width = signal(1024);
     const height = signal(800);
     const viewportHeight = signal(800);
-    const frame = signal<M2PageFrame>(makeFrame(1024, 800));
+    const frame = signal<PageFrame>(makeFrame(1024, 800));
     const dark = signal(false);
     const reduced = signal(false);
 
@@ -1115,7 +1123,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     const width = signal(1024);
     const height = signal(640);
     const viewportHeight = signal(640);
-    const frame = signal<M2PageFrame>(makeFrame(1024, 640));
+    const frame = signal<PageFrame>(makeFrame(1024, 640));
     const dark = signal(false);
     const reduced = signal(false);
 

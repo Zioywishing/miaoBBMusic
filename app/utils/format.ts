@@ -2,9 +2,12 @@
  * Pure formatting utilities shared across pages and pure UI primitives.
  *
  * Strictly zero store/feature/layout/page/router imports.
- * Aligns 1:1 with `src/m2_projection.rs`, `src/m3_projection.rs`, `src/m4_projection.rs`,
- * and `VideoCard.ts` formatting semantics.
+ * Aligns 1:1 with host domain projections and `VideoCard.ts` formatting semantics.
  */
+
+import type { DownloadErrorKind } from '../contracts/downloads';
+
+export type { DownloadErrorKind };
 
 const BYTES_PER_GB = 1024 ** 3;
 const MS_PER_DAY = 86_400_000;
@@ -12,8 +15,32 @@ const BINARY_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
 const BINARY_PRECISIONS = [0, 0, 1, 2, 2] as const;
 const WEEKDAY_LABELS = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const;
 const WEEKLY_SPAN_RE = /([0-9]{2}\.[0-9]{2})\s*-\s*([0-9]{2}\.[0-9]{2})/;
+const HAN_CHAR_RE = /[\u4e00-\u9fff]/;
+const DOWNLOAD_TECHNICAL_ERROR_PATTERNS = [
+  '://',
+  'http ',
+  'bilibili returned api code',
+  'error:',
+  'network error',
+  'bilibili transport failed',
+  'failed to fetch',
+  'load failed',
+  'econnrefused',
+  'etimedout',
+  'aborterror',
+  'hls_',
+  'media_',
+  'unexpected_error',
+  'bootstrap_failed',
+  'sessdata',
+  'cookie',
+  'authorization',
+] as const;
 
-export type DownloadErrorKind = 'auth' | 'rateLimit' | 'notFound' | 'message' | 'interrupted';
+export interface DownloadErrorClassification {
+  readonly kind: DownloadErrorKind;
+  readonly message: string | null;
+}
 
 export interface FormatDurationMsOptions {
   readonly compactHour?: boolean | undefined;
@@ -72,7 +99,7 @@ function localDayDifference(refDate: Date, targetDate: Date): number {
   return Math.round((refUtcDay - targetUtcDay) / MS_PER_DAY);
 }
 
-/** Formats decimal storage sizes (1000-based) matching `m2_projection.rs::byte_label`. */
+/** Formats decimal storage sizes (1000-based) for storage and plugin diagnostics labels. */
 export function formatDecimalBytes(bytes: number): string {
   const b = Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes) : 0;
   if (b < 1_000_000) {
@@ -84,7 +111,7 @@ export function formatDecimalBytes(bytes: number): string {
   return `${(b / 1e9).toFixed(2)} GB`;
 }
 
-/** Formats binary storage sizes (1024-based, rounded half-up) matching `m2_projection.rs::binary_bytes`. */
+/** Formats binary storage sizes (1024-based, rounded half-up) for cache and download labels. */
 export function formatBinaryBytes(bytes: number): string {
   const safe = Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes) : 0;
   const value = BigInt(safe);
@@ -210,7 +237,7 @@ export function formatPublishDate(timestampSeconds: number | null | undefined, n
   return `${yy}-${mm}-${dd}`;
 }
 
-/** Formats relative timestamps matching `m2_projection.rs::relative_time`. */
+/** Formats relative timestamps for messages and feed metadata. */
 export function formatRelativeTime(
   timestampMsOrSec: number | null | undefined,
   nowMs?: number,
@@ -241,7 +268,7 @@ export function formatRelativeTime(
   return `${year}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
-/** Formats history watched-at timestamps matching `m4_projection.rs`. */
+/** Formats history watched-at timestamps (search date vs relative local time). */
 export function formatHistoryTime(
   timestampMsOrSec: number | null | undefined,
   searching: boolean,
@@ -305,10 +332,55 @@ export function formatWeekdayLabel(dayOfWeek: number, isToday: boolean): string 
   return WEEKDAY_LABELS[dayOfWeek] ?? '';
 }
 
-/** Extracts `MM.DD - MM.DD` weekly chart span matching `m3_projection.rs::weekly_span`. */
+/** Extracts `MM.DD - MM.DD` weekly chart span from a weekly issue title. */
 export function extractWeeklySpan(name: string): string {
   const match = WEEKLY_SPAN_RE.exec(name);
   return match !== null ? `${match[1]} - ${match[2]}` : '';
+}
+
+/** Classifies raw download API error code, HTTP status, and sanitized message into a typed error kind. */
+export function classifyDownloadError(
+  errorCode?: number | null,
+  httpStatus?: number | null,
+  errorMessage?: string | null,
+): DownloadErrorClassification {
+  const trimmed = errorMessage?.trim() ?? '';
+  const raw = trimmed.toLowerCase();
+  const compact = raw.replace(/\s+/g, '');
+
+  if (
+    errorCode === -101 ||
+    errorCode === -401 ||
+    compact.includes('code-101') ||
+    compact.includes('code-401')
+  ) {
+    return { kind: 'auth', message: null };
+  }
+  if (
+    errorCode === -352 ||
+    errorCode === -412 ||
+    errorCode === -799 ||
+    httpStatus === 412 ||
+    httpStatus === 429 ||
+    compact.includes('code-352') ||
+    compact.includes('code-412') ||
+    compact.includes('code-799') ||
+    compact.includes('http412') ||
+    compact.includes('http429')
+  ) {
+    return { kind: 'rateLimit', message: null };
+  }
+  if (errorCode === -404 || trimmed.includes('啥都木有') || compact.includes('code-404')) {
+    return { kind: 'notFound', message: null };
+  }
+  if (
+    trimmed.length > 0 &&
+    HAN_CHAR_RE.test(trimmed) &&
+    !DOWNLOAD_TECHNICAL_ERROR_PATTERNS.some((pat) => raw.includes(pat))
+  ) {
+    return { kind: 'message', message: trimmed };
+  }
+  return { kind: 'interrupted', message: null };
 }
 
 /** Maps a typed download error kind and optional sanitized message to user-facing copy. */
@@ -332,7 +404,7 @@ export function formatDownloadError(
   }
 }
 
-/** Formats download quality label matching `m2_projection.rs::download_meta`. */
+/** Formats download quality label from mode, quality ID, and optional explicit label. */
 export function formatDownloadQualityLabel(
   mode: string,
   quality: number,
@@ -354,7 +426,7 @@ export function formatDownloadQualityLabel(
   return `${q}P`;
 }
 
-/** Computes download task metadata text and progress ratio (`0..1`) matching `m2_projection.rs::download_meta`. */
+/** Computes download task metadata text and progress ratio (`0..1`). */
 export function formatDownloadMeta(item: DownloadMetaInput): DownloadMetaResult {
   const size =
     Number.isFinite(item.totalBytes) && item.totalBytes > 0 ? Math.floor(item.totalBytes) : 0;

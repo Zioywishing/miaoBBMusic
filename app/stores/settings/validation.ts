@@ -1,4 +1,4 @@
-import type { SettingsBlockKeyword, SettingsBlockUp } from '../../contracts/m2';
+import type { SettingsBlockKeyword, SettingsBlockUp } from '../../contracts/settings';
 
 export const BLOCKLIST_LIMIT = 200;
 export const BLOCKLIST_PREVIEW_LIMIT = 6;

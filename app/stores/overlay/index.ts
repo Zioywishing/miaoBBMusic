@@ -11,6 +11,7 @@ import type { MenuItemSpec, MenuKind } from '../../components/Menu';
 import type { RectBox } from '../../components/Popover';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import { emitUiIntent } from '../../native/uiIntents';
+import { detachActiveHostTextInput } from '../../native/textInput';
 
 export interface TsOverlayMenuRequest {
   readonly kind: MenuKind;
@@ -133,6 +134,7 @@ export function createTsOverlayStore(
 
   function openMenu(req: TsOverlayMenuRequest): void {
     if (req.items.length === 0) return;
+    detachActiveHostTextInput();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -149,6 +151,7 @@ export function createTsOverlayStore(
   }
 
   function openConfirm(req: TsOverlayConfirmRequest): void {
+    detachActiveHostTextInput();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -165,6 +168,7 @@ export function createTsOverlayStore(
   }
 
   function openInput(req: TsOverlayInputRequest): void {
+    detachActiveHostTextInput();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
