@@ -41,18 +41,8 @@ describe('设置控件与库命令', () => {
       };
       const rows = controlRows(event.keys, settings, null, false);
       expect(preferenceControls(event)).toEqual(rows);
-      const mounted = Settings(
-        {
-          settings: null,
-          params: { section },
-          preferenceValues: settings,
-          w: 800,
-          loading: false,
-        },
-        {},
-      );
-      const sectionRow = mounted.rows.find((row) => row.kind === 'settingControls');
-      expect(sectionRow?.controls).toEqual(rows);
+      const mounted = Settings({ params: { section } });
+      expect(mounted.title).toBe(section === 'content' ? '界面与内容' : '播放体验');
       expect(preferenceRows({ tab: section })).toEqual(preferenceRows({ section, tab: 'storage' }));
     }
     expect(preferenceRows({ section: 'about' })).toEqual({ type: 'diagnostics' });

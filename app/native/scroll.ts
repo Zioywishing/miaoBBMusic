@@ -78,6 +78,35 @@ interface ScrollGlobalScope {
 
 const g = globalThis as unknown as ScrollGlobalScope;
 
+const scrollOffsetObservers = new Map<number, (offsetY: number) => void>();
+
+export function registerScrollOffsetObserver(
+  id: number,
+  onOffsetY: (offsetY: number) => void,
+): () => void {
+  scrollOffsetObservers.set(id, onOffsetY);
+  return () => {
+    if (scrollOffsetObservers.get(id) === onOffsetY) {
+      scrollOffsetObservers.delete(id);
+    }
+  };
+}
+
+export function notifyScrollOffsets(updates: readonly (readonly [number, number])[]): void {
+  for (let i = 0; i < updates.length; i++) {
+    const entry = updates[i];
+    if (!entry) continue;
+    const cb = scrollOffsetObservers.get(entry[0]);
+    if (cb !== undefined) {
+      cb(entry[1]);
+    }
+  }
+}
+
+export function clearScrollOffsetObservers(): void {
+  scrollOffsetObservers.clear();
+}
+
 export function hostScroll(): LimScrollGlobal | null {
   return g.__lim_scroll ?? null;
 }

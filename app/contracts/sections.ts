@@ -14,7 +14,6 @@ export interface SheetResource {
 export interface WidgetTree {
   dark: Accessor<boolean>;
   handle: (key: string) => { onMountNode: (n: NodeHandle) => void; onUnmountNode: () => void };
-  position: (scope: Scope, key: string, handle: unknown) => void;
 
   scope: Scope;
   state: Accessor<PageInput>;
@@ -39,27 +38,6 @@ export type LoginForm = {
   dest: string;
   links: { dest: string; label: string; tab?: string }[];
 };
-export type QrPart =
-  | { kind: 'title'; label: string; height: number }
-  | { kind: 'hint'; label: string; before: number; height: number }
-  | {
-      kind: 'code';
-      size: number;
-      before: number;
-      after: number;
-      image: 'loading' | 'resource' | 'placeholder';
-    }
-  | { kind: 'error'; after: number }
-  | {
-      kind: 'refresh';
-      before: number;
-      label: string;
-      action: 'poll' | 'request';
-      busy: boolean;
-      width: number;
-      height: number;
-    }
-  | { kind: 'later'; before: number; label: string; dest: string; width: number; height: number };
 export type LoginInput = {
   type: 'login';
   status: string;
@@ -144,30 +122,6 @@ export type List =
       empty: string;
       reset: string | null;
       footer: string;
-    }
-  | {
-      kind: 'storageSummary';
-      loading: boolean;
-      clear: string;
-      prompt: string | null;
-      presets: number[];
-      limit: string;
-      warning: string | null;
-    }
-  | {
-      kind: 'taskTabs';
-      loading: boolean;
-      tabs: { id: string; label: string; active: boolean }[];
-      play: string | null;
-    }
-  | {
-      kind: 'taskList';
-      loading: boolean;
-      empty: string;
-      hint: string;
-      retry: string;
-      cancel: string;
-      remove: string;
     };
 export type ShelfRow = {
   kind: 'shelf';
@@ -298,19 +252,14 @@ export type CatalogPart =
   | { kind: 'empty'; label: string };
 export interface Snapshot {
   me?: import('./me').MeProjection | null | undefined;
+  settingsData?: import('./m2').SettingsProjection | null | undefined;
+  loginData?: import('./m2').LoginProjection | null | undefined;
+  messagesData?: import('./m2').MessagesProjection | null | undefined;
+  downloadsData?: import('./m2').DownloadsProjection | null | undefined;
+  pluginsData?: import('./m2').PluginsCatalogProjection | null | undefined;
+  pluginDetailData?: import('./m2').PluginDetailProjection | null | undefined;
   feed?: import('./feed').FeedInput;
-  catalog?: CatalogFacts;
-  account?: {
-    status: string;
-    name: string;
-    uid: string;
-    rules: number | null;
-    cache: string | null;
-  };
-
   pluginId?: boolean;
-  extension?: import('./package').PackageFacts;
-  login?: Pick<LoginInput, 'status' | 'sessionExpired' | 'pending' | 'hasQr'> & { error?: boolean };
   attached?: boolean;
   bar?: boolean;
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
@@ -383,78 +332,10 @@ export type Row =
       emptyHeight: number;
     }
   | { kind: 'search'; widget: SearchWidget }
-  | {
-      kind: 'settingsAccount' | 'appearanceChooser' | 'keyboardHelp' | 'diagnostics' | 'blocklist';
-    }
-  | {
-      kind: 'settingsLinks';
-      group: string;
-      height: number;
-      items: {
-        id: string;
-        label: string;
-        dest: string;
-        value: string;
-        pending: boolean;
-        section?: string;
-      }[];
-    }
-  | {
-      kind: 'settingControls';
-      keys: string[];
-      controls: readonly {
-        title: string;
-        hint: string;
-        control: { kind: 'backup' | 'cache' | 'select' | 'toggle' };
-      }[];
-    }
   | ShelfRow
   | PlayerPart
   | DiscussionPart
   | { kind: 'groupList'; widget: GroupWidget; width: number }
-  | {
-      kind: 'accountBadge';
-      width: number;
-      height: number;
-      fallback: string;
-      caption: string;
-      dest: 'space';
-    }
-  | {
-      kind: 'accountLinks';
-      width: number;
-      rowHeight: number;
-      links: (LoginForm['links'][number] & { id: string })[];
-    }
-  | {
-      kind: 'accountLogout';
-      prompt: string;
-      width: number;
-      height: number;
-      label: string;
-      disabled: boolean;
-    }
-  | { kind: 'qrCard'; width: number; inset: number; top: number; bottom: number; parts: QrPart[] }
-  | { kind: 'packageSection'; part: import('./package').PackagePart; width: number }
-  | { kind: 'extensions'; width: number }
-  | {
-      kind: 'messageGate';
-      control: number;
-      body: number;
-      title: string | null;
-      hint: string;
-      label: string;
-      dest: 'login';
-    }
-  | { kind: 'messageNotice'; text: string }
-  | {
-      kind: 'inbox';
-      tabs: { id: string; label: string; dot: boolean; active: boolean }[];
-      empty: string;
-      system: boolean;
-      mode: 'items' | 'skeleton' | 'empty';
-      footer: string;
-    }
   | { kind: 'profileNotice'; field: 'profile' | 'feed'; title: string; retry: string }
   | { kind: 'profileLogin' }
   | { kind: 'profileOrder'; placeholder: string; label: string }
@@ -521,10 +402,9 @@ export type SearchWidget =
 export type Plan = {
   [template]: PageTemplate;
   title?: string;
-  catalog?: CatalogPart[];
   surface: 'scroll' | 'stage' | 'stream' | 'discussion';
   keyboard?: boolean;
-  pinned?: 'creators' | 'messages';
+  pinned?: 'creators';
   spacing?: number;
   headerHeight?: number;
   rows: Row[];

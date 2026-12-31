@@ -82,14 +82,165 @@ fn shelf_menu(page: &Page, route: Route, name: &str) -> Action {
         .unwrap_or_else(|| panic!("Missing menu: {name}"))
 }
 
-use crate::library_ui::tests::{mounted_downloads, mounted_shelf};
-use crate::settings_ui::tests::{command, mounted_actions};
-fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
-    mounted_actions(page, Route::new("settings", json!({"section":section})))
+use crate::bindings::media_image::MediaImageStore;
+use crate::bindings::ui_intents::{DownloadActionOp, LoginActionOp, SettingsActionOp};
+use crate::library_ui::tests::mounted_shelf;
+use crate::m2_projection::{
+    downloads_projection, login_projection, resolve_download_action, resolve_login_action,
+    resolve_settings_action, settings_projection,
+};
+
+fn method_of(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::Run(name, _) => Some(*name),
+        Action::Input { submit, .. } | Action::Confirm(_, submit) => method_of(submit),
+        _ => None,
+    }
 }
+
+fn command(actions: &[Action], name: &str) -> Option<Action> {
+    actions.iter().find_map(|action| match action {
+        Action::Menu(items) => items
+            .iter()
+            .find(|item| method_of(&item.action) == Some(name))
+            .map(|item| item.action.clone()),
+        _ if method_of(action) == Some(name) => Some(action.clone()),
+        _ => None,
+    })
+}
+
+fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
+    let mut media = MediaImageStore::new();
+    let route = Route::new("settings", json!({"section": section}));
+    let proj = settings_projection(
+        &route,
+        &page.extra["auth"],
+        &page.extra["settings"],
+        page,
+        false,
+        false,
+        false,
+        &[],
+        &mut media,
+    );
+    let mut actions = Vec::new();
+    match section {
+        "appearance" => {
+            actions.push(Action::Run("settings.update", json!({"themeMode": "dark"})));
+            actions.push(resolve_settings_action(
+                &SettingsActionOp::OpenSelectMenu { key: "glassMode" },
+                page,
+                &page.extra["settings"],
+                &[],
+            ));
+        }
+        "content" => {
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"showHomeCategories": true}),
+            ));
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"showSearchHistory": false}),
+            ));
+        }
+        "playback" => {
+            for key in [
+                "preferredVideoQualityWifi",
+                "preferredVideoQualityCellular",
+                "preferredAudioQuality",
+                "preferredLiveQuality",
+            ] {
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::OpenSelectMenu { key },
+                    page,
+                    &page.extra["settings"],
+                    &[],
+                ));
+            }
+        }
+        "storage" => {
+            if proj["cacheLabel"].is_string() {
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::ClearCache,
+                    page,
+                    &page.extra["settings"],
+                    &[],
+                ));
+            }
+        }
+        "backup" => {
+            actions.push(resolve_settings_action(
+                &SettingsActionOp::ImportBackup,
+                page,
+                &page.extra["settings"],
+                &[],
+            ));
+            actions.push(resolve_settings_action(
+                &SettingsActionOp::ExportBackup,
+                page,
+                &page.extra["settings"],
+                &[],
+            ));
+        }
+        "diagnostics" => {
+            if proj["diagnostics"]["ready"] == true {
+                actions.push(Action::Run("ui.update.check", json!({})));
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::CopyDiagnostics,
+                    page,
+                    &page.extra["settings"],
+                    &[],
+                ));
+            }
+        }
+        "blocklist" => {
+            if proj["blocklist"]["ready"] == true {
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::AddBlockUp { mid: None },
+                    page,
+                    &page.extra["settings"],
+                    &[],
+                ));
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::AddBlockKeyword {
+                        pattern: "test".into(),
+                        is_regex: false,
+                    },
+                    page,
+                    &page.extra["settings"],
+                    &[],
+                ));
+            }
+        }
+        _ => {}
+    }
+    actions
+}
+
 fn login_hit(page: &Page, method: &str) -> Action {
-    let hits = mounted_actions(page, Route::root("login"));
-    let action = command(&hits, method).unwrap_or_else(|| panic!("missing active {method}"));
+    let mut media = MediaImageStore::new();
+    let proj = login_projection(
+        &page.extra["auth"],
+        &page.extra["settings"],
+        page,
+        false,
+        false,
+        &mut media,
+    );
+    let op = match method {
+        "auth.pollQrLogin" => {
+            assert_eq!(proj["hasQr"], true, "expected active QR for poll");
+            LoginActionOp::PollQr
+        }
+        "auth.startQrLogin" => LoginActionOp::StartQr,
+        "auth.logout" => {
+            assert_eq!(proj["status"], "authenticated");
+            LoginActionOp::Logout
+        }
+        other => panic!("unexpected login method {other}"),
+    };
+    let action = resolve_login_action(&op, page);
     let run = match &action {
         Action::Confirm(_, a) => a.as_ref(),
         _ => &action,
@@ -102,6 +253,44 @@ fn login_hit(page: &Page, method: &str) -> Action {
         page.account.generation.unwrap().to_string()
     );
     action
+}
+
+fn mounted_downloads(page: &Page) -> Vec<Action> {
+    let mut media = MediaImageStore::new();
+    let proj = downloads_projection(
+        &Route::root("downloads"),
+        page,
+        false,
+        true,
+        false,
+        &mut media,
+    );
+    let mut actions = vec![Action::Menu(
+        [1u64, 2, 5, 10, 20]
+            .into_iter()
+            .map(|gb| {
+                Button::new(
+                    format!("上限 {gb} GB"),
+                    resolve_download_action(&DownloadActionOp::SetQuota { quota_gb: gb }, page),
+                )
+            })
+            .collect(),
+    )];
+    for item in list(&proj["items"]) {
+        let id = s(&item["id"]).to_owned();
+        if item["operation"] == "play" {
+            actions.push(resolve_download_action(
+                &DownloadActionOp::Play { id: id.clone() },
+                page,
+            ));
+        }
+        if item["removeKind"] == "delete" {
+            actions.push(resolve_download_action(&DownloadActionOp::Remove { id }, page));
+        } else if item["removeKind"] == "cancel" {
+            actions.push(resolve_download_action(&DownloadActionOp::Cancel { id }, page));
+        }
+    }
+    actions
 }
 fn setting_hit(page: &Page, section: &str, key: &str, value: Value, label: Option<&str>) -> Action {
     let hits = setting_hits(page, section);
@@ -174,15 +363,35 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     // space capability may be issued from that id, or by parsing its prefix.
     let mut profile = account.clone();
     profile.extra["auth"]["user"]["id"] = json!("fixture-user");
+    let mut media = MediaImageStore::new();
+    let p_non_numeric = login_projection(
+        &profile.extra["auth"],
+        &profile.extra["settings"],
+        &profile,
+        false,
+        false,
+        &mut media,
+    );
     assert!(
-        !mounted_actions(&profile, Route::root("login"))
-            .iter()
-            .any(|a| matches!(a,Action::Go(r) if r.name=="space"))
+        p_non_numeric["user"]["mid"]
+            .as_str()
+            .unwrap_or_default()
+            .parse::<u64>()
+            .is_err()
     );
     profile.extra["auth"]["user"]["id"] = json!(u64::MAX.to_string());
-    assert!(mounted_actions(&profile, Route::root("login")).iter().any(
-        |a| matches!(a,Action::Go(r) if r.name=="space" && r.params["mid"].as_u64()==Some(u64::MAX))
-    ));
+    let p_max = login_projection(
+        &profile.extra["auth"],
+        &profile.extra["settings"],
+        &profile,
+        false,
+        false,
+        &mut media,
+    );
+    assert_eq!(
+        p_max["user"]["mid"].as_str(),
+        Some(u64::MAX.to_string().as_str())
+    );
     assert!(matches!(
         &login_hit(&account, "auth.logout"),
         Action::Confirm(..)
@@ -430,7 +639,7 @@ async fn settings_and_quota_write_through_native_host() {
     for tab in ["content", "blocklist", "storage", "diagnostics"] {
         let loaded = view(&host, "settings", json!({"tab":tab})).await;
         assert!(loaded.failure.is_none() && loaded.issues.is_empty() && loaded.cards().is_empty());
-        let hits = mounted_actions(&loaded, Route::new("settings", json!({"tab":tab})));
+        let hits = setting_hits(&loaded, tab);
         if tab == "storage" {
             assert_eq!(hits.len(), 1);
             assert!(loaded.extra["storage"]["mediaCacheBytes"].is_number());

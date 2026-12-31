@@ -112,7 +112,7 @@ impl App {
     pub fn fixture_panel_center(&mut self, engine: &mut UiEngine) -> (f64, f64) {
         use super::Action;
         assert!(self.fixture);
-        let id = self
+        if let Some(id) = self
             .scene
             .order
             .iter()
@@ -124,12 +124,53 @@ impl App {
                 }
                 _ => false,
             })
-            .expect("mounted panel tile or reload button");
-        let point = self
-            .scene
-            .bounds(engine, id)
-            .expect("panel control layout")
-            .center();
+        {
+            let point = self
+                .scene
+                .bounds(engine, id)
+                .expect("panel control layout")
+                .center();
+            return (f64::from(point.x * self.dpr), f64::from(point.y * self.dpr));
+        }
+
+        // Pure TS Signals Plugins / Plugin detail pages register interactive nodes
+        // directly in `InteractionRegistry` (no legacy `scene.actions`).
+        let mut clickable = Vec::new();
+        let mut stack = vec![self.scene.root];
+        let reg = self.scene.script.interaction_registry().borrow();
+        while let Some(node) = stack.pop() {
+            if reg
+                .node_capabilities(node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+            {
+                clickable.push(node);
+            }
+            if let Ok(children) = engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        drop(reg);
+
+        let mut rects: Vec<lim_ui_core::skia_safe::Rect> = clickable
+            .into_iter()
+            .filter_map(|node| self.scene.bounds(engine, node))
+            .filter(|r| r.width() > 0.5 && r.height() > 0.5)
+            .collect();
+        rects.sort_by(|a, b| a.top.total_cmp(&b.top).then_with(|| a.left.total_cmp(&b.left)));
+
+        let rect = match self.screen.route.name {
+            "plugins" => rects
+                .into_iter()
+                .find(|r| r.top >= 120. && r.width() >= 240. && r.height() >= 60.)
+                .expect("mounted TS plugin catalog card"),
+            "plugin" => rects
+                .into_iter()
+                .filter(|r| r.top >= 180. && r.width() >= 90. && r.width() <= 160. && r.height() >= 40. && r.height() <= 48.)
+                .max_by(|a, b| a.top.total_cmp(&b.top))
+                .expect("mounted TS plugin reload button"),
+            other => panic!("unexpected route for fixture_panel_center: {other}"),
+        };
+        let point = rect.center();
         (f64::from(point.x * self.dpr), f64::from(point.y * self.dpr))
     }
 

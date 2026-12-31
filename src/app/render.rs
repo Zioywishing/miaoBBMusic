@@ -135,7 +135,10 @@ impl Animation {
 pub(super) use crate::motion::RectFlight as SearchFlight;
 
 fn is_ts_native_route(name: &str) -> bool {
-    name == "me"
+    matches!(
+        name,
+        "me" | "settings" | "login" | "messages" | "downloads" | "plugins" | "plugin"
+    )
 }
 
 fn me_facts(
@@ -185,9 +188,6 @@ fn mount_content(
     plan: &Mounted,
     bottom: f32,
     error: Option<(&str, Action)>,
-    extensions: &mut crate::extensions::Extensions,
-    dpr: f32,
-    audible: bool,
 ) -> Option<[f32; 4]> {
     let _scope = lim_ui_core::profile::scope("Body");
     let Layout { x, y, w, h, .. } = *layout;
@@ -311,11 +311,6 @@ fn mount_content(
     } else {
         0.
     };
-    let fixed_messages = if plan.pinned == Some(Header::Messages) {
-        plan.header_height
-    } else {
-        0.
-    };
     let mut shelf = crate::library_ui::ShelfData::default();
     if !is_ts_native_route(ui.route.name) {
         ui.mounted_lane(plan, height, |ui| {
@@ -324,13 +319,7 @@ fn mount_content(
             let mut feed = crate::tiles::GridState::default();
             if error.is_none() || page.has_projection() {
                 for (row, &node) in plan.rows.iter().zip(&plan.children) {
-                    if !matches!(
-                        row,
-                        Row::SettingsLinks { .. }
-                            | Row::AccountLinks { .. }
-                            | Row::MessageGate(_)
-                            | Row::Gap { .. }
-                    ) {
+                    if !matches!(row, Row::Gap { .. }) {
                         ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
                     }
                     let y = range;
@@ -342,113 +331,7 @@ fn mount_content(
                         Row::TileGrid => feed.cells(ui, page, x, y, w),
                         Row::FeedEnd { label } => feed.footer(ui, label, x, y, w),
                         Row::Search { widget } => field.draw(ui, page, plan, widget, x, y, w),
-                        Row::MessageGate(view) => view.place(ui, plan, x, y, w),
-                        Row::MessageNotice { text } => {
-                            crate::library_ui::message_notice(ui, text, x, y, w)
-                        }
-                        Row::Inbox(view) => {
-                            crate::library_ui::messages_content(ui, page, view, x, y, w)
-                        }
                         Row::Shelf(style) => shelf.draw(ui, page, style, x, y, w),
-                        Row::Extensions { width } => {
-                            let width = w.min(*width);
-                            let mut top = y;
-                            for part in &plan.catalog {
-                                let Some(&parent) = plan.outlets.get(part.slot()) else {
-                                    ui.scene.error =
-                                        Some(anyhow::anyhow!("catalog component detached"));
-                                    break;
-                                };
-                                ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
-                                top += extensions.package_widget(
-                                    ui,
-                                    part,
-                                    x + (w - width) * 0.5,
-                                    top,
-                                    width,
-                                    false,
-                                );
-                            }
-                            top - y + 4.
-                        }
-                        Row::PackageSection { width, part } => {
-                            let width = w.min(*width);
-                            extensions.package_part(
-                                ui,
-                                s(&ui.route.params["id"]),
-                                part,
-                                [x + (w - width) * 0.5, y, width],
-                                dpr,
-                                audible,
-                            )
-                        }
-                        Row::SettingControls { controls, keys } => {
-                            if controls.len() != keys.len() {
-                                ui.scene.error = Some(anyhow::anyhow!("settings binding mismatch"));
-                                0.
-                            } else {
-                                crate::settings_ui::preference_group(
-                                    Some((keys, plan)),
-                                    ui,
-                                    controls,
-                                    x,
-                                    y,
-                                    w,
-                                )
-                            }
-                        }
-                        Row::AppearanceChooser { choices } => {
-                            crate::settings_ui::appearance(ui, choices, x, y, w)
-                        }
-                        Row::KeyboardHelp { shortcuts } => {
-                            crate::settings_ui::shortcuts(ui, shortcuts, x, y, w, true)
-                        }
-                        Row::Diagnostics => {
-                            crate::settings_ui::diagnostics(ui, page, x, y, w, true)
-                        }
-                        Row::Blocklist => crate::settings_ui::blocklist(
-                            ui,
-                            &page.extra["blocklist"],
-                            x,
-                            y,
-                            w,
-                            true,
-                        ),
-                        Row::SettingsAccount { account } => {
-                            crate::settings_ui::account_card(ui, page, account, x, y, w)
-                        }
-                        Row::SettingsLinks {
-                            group,
-                            height,
-                            items,
-                        } => {
-                            crate::settings_ui::bind_links(ui, plan, group, items, [x, y, w]);
-                            *height
-                        }
-                        Row::QrCard(card) => {
-                            crate::settings_ui::qr_card(ui, page, Some(plan), card, [x, y, w])
-                        }
-                        Row::AccountBadge(badge) => {
-                            crate::settings_ui::account_badge(ui, page, badge, [x, y, w])
-                        }
-                        Row::AccountLinks {
-                            links,
-                            width,
-                            row_height,
-                        } => {
-                            crate::settings_ui::bind_account_links(
-                                ui,
-                                plan,
-                                links,
-                                [x, y, w],
-                                *width,
-                                *row_height,
-                            );
-                            links.len() as f32 * row_height
-                        }
-                        Row::AccountLogout(button) => {
-                            crate::settings_ui::account_logout(ui, page, button, [x, y, w])
-                        }
                         Row::Activity => {
                             let dy = fixed_following + plan.spacing;
                             dy + social_ui::following_content(ui, page, x, y + dy, w)
@@ -554,11 +437,7 @@ fn mount_content(
             range + bottom + chrome::edge(ui.w)
         });
     }
-    if let Some(&parent) = plan
-        .outlets
-        .get("creators")
-        .or_else(|| plan.outlets.get("messages"))
-    {
+    if let Some(&parent) = plan.outlets.get("creators") {
         ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
     }
     if fixed_following > 0. {
@@ -566,13 +445,6 @@ fn mount_content(
         crate::components::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
         social_ui::following_header(ui, x, y, w);
-    } else if fixed_messages > 0. {
-        let solid = y + fixed_messages;
-        crate::components::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
-        ui.hit(0., 0., ui.w, solid, Action::None);
-        if let Some(Row::Inbox(view)) = plan.rows.iter().find(|r| matches!(r, Row::Inbox(_))) {
-            crate::library_ui::messages_header(ui, view, x, y, w);
-        }
     }
     ui.h = window_height;
     None
@@ -1509,6 +1381,93 @@ impl App {
                 let mut store = ui.scene.script.media_images().borrow_mut();
                 me_facts(ui.auth, &page, &mut store)
             });
+            if route.name == "settings" && page.extra["diagnostics"].is_object() {
+                // Do not put service state or the author's task results in diagnostics.
+                page.to_mut().extra["diagnostics"]["plugins"] = Value::Array(
+                    self.extensions
+                        .items()
+                        .iter()
+                        .map(|item| json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]}))
+                        .collect(),
+                );
+            }
+            let settings_data = (route.name == "settings").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                let installed = if settings["installedMbx"].is_array() {
+                    settings["installedMbx"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                } else {
+                    self.extensions.items()
+                };
+                crate::m2_projection::settings_projection(
+                    &route,
+                    ui.auth,
+                    ui.settings,
+                    &page,
+                    ui.pending,
+                    self.coarse,
+                    self.override_dark,
+                    installed,
+                    &mut store,
+                )
+            });
+            let login_data = (route.name == "login").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m2_projection::login_projection(
+                    ui.auth,
+                    ui.settings,
+                    &page,
+                    ui.loading,
+                    ui.pending,
+                    &mut store,
+                )
+            });
+            let messages_data = (route.name == "messages").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m2_projection::messages_projection(
+                    &route,
+                    ui.auth,
+                    &page,
+                    &self.inbox.counts,
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    &mut store,
+                )
+            });
+            let downloads_data = (route.name == "downloads").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::m2_projection::downloads_projection(
+                    &route,
+                    &page,
+                    ui.loading,
+                    ui.scene.preferences.queue,
+                    self.coarse,
+                    &mut store,
+                )
+            });
+            let has_plugin_id = !s(&route.params["id"]).is_empty();
+            let plugins_data = (route.name == "plugins"
+                || (route.name == "plugin" && !has_plugin_id))
+                .then(|| {
+                    self.extensions
+                        .catalog_projection(playing && !self.player.status.ended)
+                });
+            let plugin_detail_data = (route.name == "plugin" && has_plugin_id).then(|| {
+                let mut panel_host = ui.scene.script.extension_panel_host().borrow_mut();
+                let panel_width = layout.w.min(640.0);
+                self.extensions.detail_projection(
+                    s(&route.params["id"]),
+                    panel_width,
+                    self.dpr,
+                    layout.dark,
+                    playing && !self.player.status.paused && !self.player.status.ended,
+                    &mut panel_host,
+                )
+            });
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
@@ -1519,14 +1478,18 @@ impl App {
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
                     "me":me,
-                    "extension":(route.name=="plugin").then(||self.extensions.package_facts(s(&route.params["id"]),playing&&!self.player.status.paused&&!self.player.status.ended)),
-                    "catalog":(route.name=="plugins"||route.name=="plugin").then(||self.extensions.catalog_facts(playing&&!self.player.status.ended)),
+                    "settingsData":settings_data,
+                    "loginData":login_data,
+                    "messagesData":messages_data,
+                    "downloadsData":downloads_data,
+                    "pluginsData":plugins_data,
+                    "pluginDetailData":plugin_detail_data,
                     "feed":matches!(route.name,"home"|"ranking").then(||crate::catalog::feed_input(&route,&settings)),
                     "community":social_ui::facts(&ui,&page),
                     "stage":crate::watch::stage_facts(&ui),"attached":in_stage,
                     "search":crate::search_ui::facts(&ui,&page),
                     "library":crate::library_ui::facts(&ui,&page),
-                    "login":crate::settings_ui::login_facts(&ui,&page),"account":crate::settings_ui::account_facts(&ui,&page),"pluginId":!s(&route.params["id"]).is_empty(),
+                    "pluginId":has_plugin_id,
                     "empty":!page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a|!a.is_empty()),
                     "hasGrid":!page.cards().is_empty(),
                     "next":page.next.is_some(),"pending":ui.loading,
@@ -1555,16 +1518,6 @@ impl App {
                 let page = page.to_mut();
                 page.extra["activeNodes"] = json!(self.extensions.active_nodes());
                 page.extra["hasSource"] = playing.into();
-            }
-            if route.name == "settings" && page.extra["diagnostics"].is_object() {
-                // Do not put service state or the author's task results in diagnostics.
-                page.to_mut().extra["diagnostics"]["plugins"] = Value::Array(
-                    self.extensions
-                        .items()
-                        .iter()
-                        .map(|item| json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]}))
-                        .collect(),
-                );
             }
             let error = self.error.as_deref().zip(self.retry.clone());
             let active_search_bg = if route.name == "search" {
@@ -1675,9 +1628,6 @@ impl App {
                     &plan,
                     bottom + mini_h + reserve + sb,
                     if drawer { None } else { error },
-                    &mut self.extensions,
-                    self.dpr,
-                    playing && !self.player.status.paused && !self.player.status.ended,
                 )
             };
             ui.scene.finish_widgets(ui.engine)?;

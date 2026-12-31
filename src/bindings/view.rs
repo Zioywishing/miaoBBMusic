@@ -74,14 +74,12 @@ pub(crate) enum Surface {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Header {
     Creators,
-    Messages,
 }
 /// Handles are extracted using the active EngineHandle, never reconstructed
 /// from integer indices. The Signals scope owns the viewport and scroll slot.
 pub(crate) struct Mounted {
     pub media: Option<Rc<crate::watch::Plan>>,
     pub view: Composition,
-    pub positions: std::collections::HashMap<String, lim_ui_core::Slot<skia_safe::Matrix>>,
     pub outlets: std::collections::HashMap<String, lim_ui_core::NodeId>,
     pub viewport: lim_ui_core::NodeId,
     pub offset: lim_ui_core::Slot<[f32; 2]>,
@@ -114,8 +112,6 @@ pub(crate) struct Composition {
     pub keyboard: bool,
     pub pinned: Option<Header>,
     #[serde(default)]
-    pub catalog: Vec<crate::extensions::CatalogPart>,
-    #[serde(default)]
     pub spacing: f32,
     #[serde(default, rename = "headerHeight")]
     pub header_height: f32,
@@ -138,48 +134,7 @@ pub(crate) enum Row {
     Search {
         widget: crate::search_ui::Widget,
     },
-    MessageGate(crate::library_ui::MessageGate),
-    MessageNotice {
-        text: String,
-    },
-    Inbox(crate::library_ui::Mailbox),
     Shelf(crate::library_ui::Shelf),
-    SettingsAccount {
-        account: crate::settings_ui::Hub,
-    },
-    SettingsLinks {
-        group: String,
-        height: f32,
-        items: Vec<crate::settings_ui::Link>,
-    },
-    SettingControls {
-        keys: Vec<String>,
-        controls: Vec<crate::settings_ui::Setting>,
-    },
-    AppearanceChooser {
-        choices: crate::settings_ui::Appearance,
-    },
-    KeyboardHelp {
-        shortcuts: Vec<crate::settings_ui::ShortcutGroup>,
-    },
-    Diagnostics,
-    Blocklist,
-    AccountBadge(crate::settings_ui::Badge),
-    AccountLinks {
-        width: f32,
-        #[serde(rename = "rowHeight")]
-        row_height: f32,
-        links: Vec<crate::settings_ui::LoginLink>,
-    },
-    AccountLogout(crate::settings_ui::Logout),
-    QrCard(crate::settings_ui::QrCard),
-    Extensions {
-        width: f32,
-    },
-    PackageSection {
-        part: crate::extensions::PackagePart,
-        width: f32,
-    },
     Activity,
     ProfileHeader {
         moderation: Option<Moderation>,

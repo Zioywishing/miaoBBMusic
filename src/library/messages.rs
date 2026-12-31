@@ -131,9 +131,6 @@ impl MessageBinding {
     pub fn cover(&self, item: &Value) -> Action {
         self.bind(item, self.cover, Surface::Cover)
     }
-    pub fn has_controls(&self) -> bool {
-        !self.controls.is_empty()
-    }
     // Read current reaction from the projected target. Optimism/rollback use
     // exactly the same row as the visible state and the next hit payload.
     pub fn controls<'a>(

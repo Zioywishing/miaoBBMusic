@@ -39,7 +39,7 @@ export interface EmptyStateProps {
 const MEDALLION_SIZE = 56;
 const MEDALLION_RADIUS = 28;
 const MEDALLION_ICON_SIZE = 26;
-const DESCRIPTION_MAX_WIDTH = 320;
+const DESCRIPTION_MAX_WIDTH = 380;
 
 export function EmptyState(scope: Scope, props: EmptyStateProps): LimChild {
   const t = taffy();

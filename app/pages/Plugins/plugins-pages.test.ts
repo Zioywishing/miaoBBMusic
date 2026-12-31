@@ -1,0 +1,1966 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import type {
+  Dim,
+  LimCoreGlobal,
+  Matrix3,
+  NodeHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  DragPhase,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+  type PointerDetail,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type {
+  M2PageFrame,
+  PluginCatalogItemProjection,
+  PluginDetailItemProjection,
+  PluginDetailProjection,
+  PluginPanelHitProjection,
+  PluginPreviewProjection,
+  PluginsCatalogProjection,
+} from '../../contracts/m2';
+import type { LimExtensionPanelGlobal } from '../../native/extensionPanel';
+import type { LimMotionGlobal } from '../../native/motion';
+import type { LimScrollGlobal } from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import type { MountedNativePage, NativePageContext } from '../../router/pages';
+import {
+  clampUnit,
+  createPluginDetailStore,
+  createPluginsCatalogStore,
+  formatSignatureText,
+  quantizeParamValue,
+} from '../../stores/plugins';
+import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
+import {
+  ExtensionPanelSurface,
+  computePanelSliderRatio,
+  isValidPanelHitRect,
+} from '../Plugin/ExtensionPanelSurface';
+import {
+  PLUGIN_DETAIL_MAX_CONTENT_WIDTH,
+  PLUGIN_PANEL_SKELETON_HEIGHT,
+  PluginDetailView,
+  mountPluginDetailPage,
+  type PluginDetailPageAddress,
+} from '../Plugin/view';
+import {
+  PLUGINS_ITEM_CARD_HEIGHT,
+  PLUGINS_MAX_CONTENT_WIDTH,
+  PluginsView,
+  mountPluginsPage,
+  type PluginsPageAddress,
+} from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_extension_panel?: LimExtensionPanelGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+interface DimLike {
+  readonly tag?: string;
+  readonly value?: number;
+}
+
+function dimLength(dim: Dim | undefined): number | undefined {
+  if (dim === undefined) return undefined;
+  const raw = dim as unknown as DimLike;
+  return raw.tag === 'length' ? raw.value : undefined;
+}
+
+function makePointer(localX: number, localY = 10): PointerDetail {
+  return {
+    pointerId: 1,
+    device: 'mouse',
+    phase: 'up',
+    viewportPos: [localX, localY],
+    downPos: [localX, localY],
+    localPos: [localX, localY],
+    timestampSecs: 1,
+    shift: false,
+    secondary: false,
+  };
+}
+
+function makeFrame(width: number, height: number): M2PageFrame {
+  const edge = edgeMargin(width);
+  const available = Math.max(1, width - edge * 2);
+  const contentWidth = Math.min(available, width < 1280 ? 768 : 832);
+  const x = edge + (available - contentWidth) / 2;
+  const top = 56;
+  const bottom = width <= 750 ? 34 : 0;
+  return {
+    x,
+    y: top,
+    width: contentWidth,
+    height: Math.max(1, height - top - bottom),
+    top,
+    bottom,
+  };
+}
+
+function samplePreview(overrides: Partial<PluginPreviewProjection> = {}): PluginPreviewProjection {
+  return {
+    id: 'com.demo.eq',
+    name: '十段均衡器',
+    version: '1.2.0',
+    author: 'MiaoLab',
+    signed: true,
+    signerShort: 'ab12cd34ef56',
+    sizeLabel: '1.4 MiB',
+    warning: '将替换当前版本并保留参数设置。',
+    replacing: false,
+    deferred: false,
+    canDefer: false,
+    ...overrides,
+  };
+}
+
+function sampleCatalogItem(
+  overrides: Partial<PluginCatalogItemProjection> = {},
+): PluginCatalogItemProjection {
+  return {
+    id: 'com.demo.eq',
+    name: '十段均衡器',
+    version: '1.2.0',
+    kindLabel: '音效',
+    originLabel: '已签名',
+    statusLabel: '已启用',
+    openable: true,
+    ...overrides,
+  };
+}
+
+function sampleDetailItem(
+  overrides: Partial<PluginDetailItemProjection> = {},
+): PluginDetailItemProjection {
+  return {
+    id: 'com.demo.eq',
+    name: '十段均衡器',
+    author: 'MiaoLab',
+    version: '1.2.0',
+    description: '高质量十段参量均衡与空间混响插件。',
+    enabled: true,
+    connected: true,
+    ready: true,
+    running: false,
+    error: '',
+    buttonLabel: '停用',
+    toggleKind: 'disable',
+    signed: true,
+    bundled: false,
+    signerShort: 'ab12cd34ef567890',
+    canRemove: true,
+    removeLabel: '卸载插件',
+    canRollback: true,
+    models: null,
+    statusText: '正在处理播放音频',
+    frameInfo: null,
+    controller: null,
+    hasPanel: false,
+    panel: null,
+    presets: [
+      { index: 0, label: '默认', active: true },
+      { index: 1, label: '人声增强', active: false },
+    ],
+    parameters: [
+      {
+        index: 0,
+        id: 'bypass',
+        label: '启用增强',
+        value: 1,
+        displayText: '开',
+        isBoolean: true,
+        min: 0,
+        max: 1,
+        step: 1,
+      },
+      {
+        index: 1,
+        id: 'gain',
+        label: '主增益',
+        value: 0.5,
+        displayText: '0 dB',
+        isBoolean: false,
+        min: -12,
+        max: 12,
+        step: 3,
+      },
+    ],
+    tasks: [{ id: 'calibrate', label: '分析当前曲目' }],
+    taskResultText: '最近一次分析：-14.2 LUFS',
+    routing: {
+      ready: true,
+      activeLabel: '人声置前',
+      presets: [
+        { id: 'dry', label: '原始分轨', active: false },
+        { id: 'vocal', label: '人声置前', active: true },
+      ],
+    },
+    order: {
+      index: 1,
+      count: 3,
+      canUp: true,
+      canDown: true,
+    },
+    ...overrides,
+  };
+}
+
+interface PanelBindingRecord {
+  readonly id: number;
+  readonly node: NodeHandle;
+  pluginId: string;
+  readonly versionSlot: SlotHandle<'scalar'>;
+  readonly picture: ReactivePictureHandle;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeCapabilities: Map<NodeHandle, number>;
+  readonly activePanelBindings: Map<number, PanelBindingRecord>;
+  readonly panelBindCalls: Array<{ readonly id: number; readonly pluginId: string }>;
+  readonly panelUpdateCalls: Array<{ readonly id: number; readonly pluginId: string }>;
+  readonly panelUnbindCalls: number[];
+  readonly lifecycleEvents: string[];
+  readonly springTargets: Array<{
+    readonly id: number;
+    readonly target: number;
+    readonly snapped: boolean;
+  }>;
+  readonly elasticTargets: Array<{
+    readonly id: number;
+    readonly sx: number;
+    readonly sy: number;
+    readonly tx: number;
+    readonly snapped: boolean;
+  }>;
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  findButtons(label: string): NodeHandle[];
+  findLiveTexts(predicate: (text: string) => boolean): string[];
+  walkSubtree(node: NodeHandle): NodeHandle[];
+  cleanup(): void;
+}
+
+function setupHarness(width = 390, height = 844): TestHarness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeCapabilities = new Map<NodeHandle, number>();
+  const activeScrolls = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activePanelBindings = new Map<number, PanelBindingRecord>();
+  const panelBindCalls: Array<{ readonly id: number; readonly pluginId: string }> = [];
+  const panelUpdateCalls: Array<{ readonly id: number; readonly pluginId: string }> = [];
+  const panelUnbindCalls: number[] = [];
+  const lifecycleEvents: string[] = [];
+  const springTargets: Array<{
+    readonly id: number;
+    readonly target: number;
+    readonly snapped: boolean;
+  }> = [];
+  const elasticTargets: Array<{
+    readonly id: number;
+    readonly sx: number;
+    readonly sy: number;
+    readonly tx: number;
+    readonly snapped: boolean;
+  }> = [];
+
+  let nextScrollId = 1;
+  let nextElasticId = 1;
+  let nextSpringId = 1;
+  let nextPanelId = 1;
+
+  // Mirror removeNode, destroyPicture, destroySlot into `lifecycleEvents` so strict
+  // `unbind -> removeNode -> destroyPicture -> destroySlot` ordering can be asserted.
+  const origRemoveNode = mock.core.engine.removeNode.bind(mock.core.engine);
+  mock.core.engine.removeNode = (node) => {
+    const nid = mock.getNodeId(node);
+    lifecycleEvents.push(`removeNode:#${nid}`);
+    return origRemoveNode(node);
+  };
+  const origDestroySlot = mock.core.engine.destroySlot.bind(mock.core.engine);
+  mock.core.engine.destroySlot = (slot) => {
+    lifecycleEvents.push(`destroySlot:${slot.kind}`);
+    origDestroySlot(slot);
+  };
+  mock.setOnDestroyPictureHook(() => {
+    lifecycleEvents.push('destroyPicture');
+  });
+
+  g.__lim_host_io = {
+    setNodeCapabilities(node, bits) {
+      if (bits > 0) activeCapabilities.set(node, bits);
+      else activeCapabilities.delete(node);
+    },
+    clearNodeCapabilities(node) {
+      activeCapabilities.delete(node);
+    },
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create(_slot, _config) {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      return id;
+    },
+    setBounds() {},
+    scrollTo() {},
+    animateTo() {},
+    cancel() {},
+    offset: () => [0, 0] as const,
+    destroy(id) {
+      activeScrolls.delete(id);
+    },
+  };
+
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<
+    number,
+    { readonly slot: SlotHandle<'matrix'>; readonly px: number; readonly py: number }
+  >();
+
+  function writeElasticMatrix(id: number, sx: number, sy: number, tx: number, ty: number): void {
+    const rec = elasticSlots.get(id);
+    if (!rec) return;
+    const mat: Matrix3 =
+      sx === 1 && sy === 1 && tx === 0 && ty === 0
+        ? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        : [sx, 0, rec.px * (1 - sx) + tx, 0, sy, rec.py * (1 - sy) + ty, 0, 0, 1];
+    mock.core.engine.setSlot(rec.slot, mat);
+  }
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      if (params.initial !== undefined) {
+        mock.core.engine.setSlot(slot, params.initial);
+      }
+      return id;
+    },
+    setSpringTarget(id, target) {
+      springTargets.push({ id, target, snapped: false });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    snapSpring(id, target) {
+      springTargets.push({ id, target, snapped: true });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot, _energySlot, params) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, {
+        slot: matrixSlot,
+        px: params.pivotX ?? 0,
+        py: params.pivotY ?? 0,
+      });
+      writeElasticMatrix(id, 1, 1, 0, 0);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      elasticTargets.push({ id, sx, sy, tx, snapped: false });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    impulseElastic() {},
+    snapElastic(id, sx, sy, tx, ty) {
+      elasticTargets.push({ id, sx, sy, tx, snapped: true });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_extension_panel = {
+    bind(node, pluginId, versionSlot) {
+      const id = nextPanelId++;
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      const rec: PanelBindingRecord = { id, node, pluginId, versionSlot, picture };
+      activePanelBindings.set(id, rec);
+      panelBindCalls.push({ id, pluginId });
+      lifecycleEvents.push(`bind:${id}:${pluginId}`);
+      return { id, picture };
+    },
+    update(id, pluginId) {
+      const rec = activePanelBindings.get(id);
+      if (!rec) return false;
+      rec.pluginId = pluginId;
+      panelUpdateCalls.push({ id, pluginId });
+      return true;
+    },
+    unbind(id) {
+      const existed = activePanelBindings.delete(id);
+      panelUnbindCalls.push(id);
+      lifecycleEvents.push(`unbind:${id}`);
+      return existed;
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function walkSubtree(node: NodeHandle): NodeHandle[] {
+    const result: NodeHandle[] = [node];
+    for (const child of mock.core.engine.children(node)) {
+      result.push(...walkSubtree(child));
+    }
+    return result;
+  }
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (mock.core.engine.containsNode(node) && predicate(spec)) {
+        matches.push(node);
+      }
+    }
+    return matches;
+  }
+
+  function findButtons(label: string): NodeHandle[] {
+    return findA11yNodes((spec) => spec.role === A11yRole.Button && spec.label === label);
+  }
+
+  function findLiveTexts(predicate: (text: string) => boolean): string[] {
+    const out: string[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (
+        mock.core.engine.containsNode(node) &&
+        (spec.role === A11yRole.Label || spec.role === A11yRole.Heading) &&
+        spec.label !== undefined &&
+        predicate(spec.label)
+      ) {
+        out.push(spec.label);
+      }
+    }
+    return out;
+  }
+
+  function cleanup(): void {
+    setTestUiIntentSink(null);
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_extension_panel = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeElastics,
+    activeSprings,
+    activeCapabilities,
+    activePanelBindings,
+    panelBindCalls,
+    panelUpdateCalls,
+    panelUnbindCalls,
+    lifecycleEvents,
+    springTargets,
+    elasticTargets,
+    findA11yNodes,
+    findButtons,
+    findLiveTexts,
+    walkSubtree,
+    cleanup,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1. Pure Store & Helper Unit Tests
+// ---------------------------------------------------------------------------
+
+describe('Plugins stores & pure helpers', () => {
+  test('clampUnit, quantizeParamValue, and formatSignatureText match Rust rules', () => {
+    expect(clampUnit(-0.4)).toBe(0);
+    expect(clampUnit(Number.NaN)).toBe(0);
+    expect(clampUnit(0.42)).toBe(0.42);
+    expect(clampUnit(1.9)).toBe(1);
+
+    // Stepped [-12, 12] step 3 => 8 intervals (0.125 each)
+    expect(quantizeParamValue(0.2, -12, 12, 3)).toBeCloseTo(0.25, 6);
+    expect(quantizeParamValue(0.5, -12, 12, 3)).toBeCloseTo(0.5, 6);
+    expect(quantizeParamValue(1.5, -12, 12, 3)).toBe(1);
+    expect(quantizeParamValue(-0.3, -12, 12, 3)).toBe(0);
+    // Continuous (step === 0) passes through clamped
+    expect(quantizeParamValue(0.37, 0, 100, 0)).toBeCloseTo(0.37, 6);
+
+    expect(formatSignatureText({ signed: true, bundled: false, signerShort: 'abc123456789' })).toBe(
+      '作者签名  abc123456789…',
+    );
+    expect(formatSignatureText({ signed: false, bundled: true, signerShort: '' })).toBe(
+      '随应用安装',
+    );
+    expect(formatSignatureText({ signed: false, bundled: false, signerShort: '' })).toBe(
+      '本地导入 · 未签名',
+    );
+  });
+
+  test('createPluginsCatalogStore derives catalog visibility and emits typed intents with guards', () => {
+    const intents: UiIntent[] = [];
+    const store = createPluginsCatalogStore((i) => intents.push(i));
+
+    expect(store.mbx()).toBeFalse();
+    expect(store.showCatalogSection()).toBeTrue();
+    expect(store.emptyMessage()).toBe('当前设备尚未提供插件运行环境。');
+
+    // Busy blocks importPackage
+    store.sync({
+      mbx: true,
+      busy: true,
+      scanning: false,
+      error: '',
+      attached: false,
+      preview: null,
+      items: [],
+    });
+    expect(store.emptyMessage()).toBe('还没有安装插件。可从本机导入音效、视频处理或控制器。');
+    store.importPackage();
+    expect(intents).toEqual([]);
+
+    // Non-busy allows import + refresh; preview with empty items hides catalog section
+    store.sync({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '',
+      attached: true,
+      preview: samplePreview({ replacing: true, canDefer: true }),
+      items: [],
+    });
+    expect(store.showCatalogSection()).toBeFalse();
+    store.importPackage();
+    store.refresh();
+    store.installPreview();
+    store.deferPreview();
+    store.discardPreview();
+
+    // Openable vs non-openable items
+    store.openPlugin(sampleCatalogItem({ id: 'open.ok', openable: true }));
+    store.openPlugin(sampleCatalogItem({ id: 'open.no', openable: false }));
+
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'import' },
+      { kind: 'extensionAction', op: 'refresh' },
+      { kind: 'extensionAction', op: 'install' },
+      { kind: 'extensionAction', op: 'defer' },
+      { kind: 'extensionAction', op: 'discard' },
+      { kind: 'go', route: 'plugin', params: { id: 'open.ok', extension: true } },
+    ]);
+  });
+
+  test('createPluginDetailStore enforces state guards and emits all extension intents', () => {
+    const intents: UiIntent[] = [];
+    const store = createPluginDetailStore((i) => intents.push(i));
+
+    // Absent plugin ignores item-scoped actions except refresh
+    store.refresh();
+    store.toggleEnabled();
+    store.removePlugin();
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'refresh' }]);
+    intents.length = 0;
+
+    // Disabled plugin with offline models allows enable, remove, rollback, model actions
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        enabled: false,
+        toggleKind: 'enable',
+        buttonLabel: '启用',
+        models: {
+          selectedId: 'small',
+          selectedName: 'Small Model',
+          selectedFilename: 'small.onnx',
+          progress: null,
+          importing: false,
+          canRemoveModel: false,
+          items: [
+            {
+              id: 'small',
+              name: 'Small Model',
+              sizeMbText: '42.0 MB',
+              local: false,
+              selected: true,
+            },
+            {
+              id: 'large',
+              name: 'Large Model',
+              sizeMbText: '128.0 MB',
+              local: true,
+              selected: false,
+            },
+          ],
+        },
+      }),
+    });
+
+    store.toggleEnabled();
+    store.removePlugin();
+    store.rollbackPlugin();
+    store.selectModel('large');
+    store.importSelectedModel();
+    store.removeSelectedModel(); // blocked because canRemoveModel === false
+    store.setPreset(1); // blocked while disabled
+    store.panelHit(0); // blocked while disabled
+
+    // Switch canRemoveModel -> true
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        enabled: false,
+        toggleKind: 'modelCancel',
+        models: {
+          selectedId: 'large',
+          selectedName: 'Large Model',
+          selectedFilename: 'large.onnx',
+          progress: null,
+          importing: false,
+          canRemoveModel: true,
+          items: [],
+        },
+      }),
+    });
+    store.toggleEnabled();
+    store.removeSelectedModel();
+
+    // Enabled + connected + ready plugin with controller + panel + controls + routing + order
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        enabled: true,
+        connected: true,
+        ready: true,
+        running: false,
+        toggleKind: 'disable',
+        controller: {
+          error: '连接中断',
+          job: {
+            text: '运行中 40%',
+            failed: false,
+            running: true,
+            buttonLabel: '取消任务',
+            cancel: true,
+          },
+          commands: [{ key: 'export', label: '导出配置' }],
+        },
+      }),
+    });
+    store.toggleEnabled();
+    store.reloadPlugin();
+    store.triggerControllerJob();
+    store.runControllerCommand('export');
+    store.panelHit(2);
+    store.panelSlider(3, 1.4);
+    store.setPreset(1);
+    store.setParam(0, 0);
+    store.setParam(1, 0.2); // quantized to 0.25 for [-12, 12] step 3
+    store.runTask('calibrate');
+    store.selectGraphPreset('vocal');
+    store.openGraphMenu();
+    store.moveOrder(-1);
+    store.moveOrder(1);
+    store.cancelTask(); // blocked when running === false
+
+    // Running === true allows cancelTask and blocks runTask
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({ running: true }),
+    });
+    store.runTask('calibrate'); // blocked while running
+    store.cancelTask();
+
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'enable', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'remove', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'rollback', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'modelSelect', id: 'com.demo.eq', model: 'large' },
+      { kind: 'extensionAction', op: 'modelImport', id: 'com.demo.eq', model: 'small' },
+      { kind: 'extensionAction', op: 'modelCancel', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'modelRemove', id: 'com.demo.eq', model: 'large' },
+      { kind: 'extensionAction', op: 'disable', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'reload', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'controllerJob', id: 'com.demo.eq', cancel: true },
+      { kind: 'extensionAction', op: 'controllerAction', id: 'com.demo.eq', actionKey: 'export' },
+      { kind: 'extensionAction', op: 'panelHit', id: 'com.demo.eq', hitIndex: 2 },
+      { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.eq', hitIndex: 3, value: 1 },
+      { kind: 'extensionAction', op: 'setPreset', id: 'com.demo.eq', presetIndex: 1 },
+      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 0, value: 0 },
+      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.25 },
+      { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
+      { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'vocal' },
+      { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: -1 },
+      { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: 1 },
+      { kind: 'extensionAction', op: 'cancel', id: 'com.demo.eq' },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Plugins Catalog Page View & Mount Tests
+// ---------------------------------------------------------------------------
+
+describe('PluginsView & mountPluginsPage', () => {
+  test('renders centered 640dp layout across breakpoints, import/preview/defer/installed/skeleton/empty/error states, and dark theme', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+    const intents: UiIntent[] = [];
+
+    const store = createPluginsCatalogStore((i) => intents.push(i), {
+      mbx: false,
+      busy: false,
+      scanning: false,
+      error: '',
+      attached: false,
+      preview: null,
+      items: [],
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Verify centered 640dp padding inside 768dp tablet frame:
+    // frame.x = 185, available = 768, colW = 640 -> leftPad = 185 + 64 = 249, topPad = 56 + 8 = 64
+    const outerScroll = harness.mock.core.engine.children(harness.root)[0]!;
+    const outerStyle = harness.mock.getNodeStyle(outerScroll);
+    expect(outerStyle?.position).toBe(harness.mock.core.taffy.Position.Absolute);
+    const contentNode = harness.mock.core.engine.children(outerScroll)[0]!;
+    const contentStyle = harness.mock.getNodeStyle(contentNode);
+    expect((contentStyle?.padding?.left as unknown as DimLike)?.value).toBeCloseTo(249, 2);
+    expect((contentStyle?.padding?.top as unknown as DimLike)?.value).toBe(64);
+    expect((contentStyle?.padding?.bottom as unknown as DimLike)?.value).toBe(edgeMargin(1138));
+
+    // When mbx === false, no import button exists; empty card displays environment notice.
+    expect(harness.findButtons('导入 .mbx')).toHaveLength(0);
+    expect(harness.findLiveTexts((t) => t === '当前设备尚未提供插件运行环境。')).toHaveLength(1);
+    const refreshBtn = harness.findButtons('刷新插件列表')[0]!;
+    expect(harness.interactions.dispatchClick(refreshBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'refresh' }]);
+    intents.length = 0;
+
+    // Switch to scanning skeleton -> 2 skeleton cards of height 68dp
+    store.sync({
+      mbx: true,
+      busy: false,
+      scanning: true,
+      error: '',
+      attached: false,
+      preview: null,
+      items: [],
+    });
+    flushAll();
+
+    const importBtn = harness.findButtons('导入 .mbx')[0]!;
+    expect(harness.interactions.dispatchClick(importBtn)).toBeTrue();
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'import' }]);
+    intents.length = 0;
+
+    const skelCards = harness
+      .walkSubtree(harness.root)
+      .filter(
+        (n) =>
+          dimLength(harness.mock.getNodeStyle(n)?.size?.height) === PLUGINS_ITEM_CARD_HEIGHT &&
+          harness.mock.getNodeVisual(n)?.shape?.kind === 'RRect',
+      );
+    expect(skelCards).toHaveLength(2);
+    expect(dimLength(harness.mock.getNodeStyle(skelCards[0]!)?.size?.width)).toBe(
+      PLUGINS_MAX_CONTENT_WIDTH,
+    );
+
+    // Busy disables import button & changes label to '正在读取…'; error hides skeleton/empty
+    store.sync({
+      mbx: true,
+      busy: true,
+      scanning: false,
+      error: '扫描插件目录失败',
+      attached: false,
+      preview: null,
+      items: [],
+    });
+    flushAll();
+    expect(harness.findLiveTexts((t) => t === '扫描插件目录失败')).toHaveLength(1);
+    const busyBtn = harness.findButtons('正在读取…')[0]!;
+    expect(harness.a11yNodes.get(busyBtn)?.disabled).toBeTrue();
+    harness.interactions.dispatchClick(busyBtn);
+    expect(intents).toEqual([]);
+
+    // Preview with empty items hides catalog section (aligning with Catalog.ts)
+    store.sync({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '',
+      attached: true,
+      preview: samplePreview({ replacing: true, canDefer: true, deferred: false }),
+      items: [],
+    });
+    flushAll();
+    expect(harness.findButtons('刷新插件列表')).toHaveLength(0);
+    expect(
+      harness.findLiveTexts((t) => t.includes('十段均衡器') && t.includes('1.4 MiB')),
+    ).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t.includes('签名 ab12cd34ef56…'))).toHaveLength(1);
+
+    const updateBtn = harness.findButtons('确认更新')[0]!;
+    const cancelBtn = harness.findButtons('取消')[0]!;
+    const deferBtn = harness.findButtons('本次播放结束后更新')[0]!;
+    harness.interactions.dispatchClick(updateBtn);
+    harness.interactions.dispatchClick(deferBtn);
+    harness.interactions.dispatchClick(cancelBtn);
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'install' },
+      { kind: 'extensionAction', op: 'defer' },
+      { kind: 'extensionAction', op: 'discard' },
+    ]);
+    intents.length = 0;
+
+    // Preview deferred + installed items shows both preview and catalog list
+    store.sync({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '',
+      attached: true,
+      preview: samplePreview({
+        replacing: false,
+        signed: false,
+        deferred: true,
+        canDefer: false,
+      }),
+      items: [
+        sampleCatalogItem({ id: 'ext.a', name: '插件 A', openable: true }),
+        sampleCatalogItem({ id: 'ext.b', name: '插件 B', openable: false }),
+      ],
+    });
+    flushAll();
+    expect(harness.findButtons('确认安装')).toHaveLength(1);
+    expect(harness.findButtons('本次播放结束后更新')).toHaveLength(0);
+    expect(
+      harness.findLiveTexts((t) => t === '本次播放结束或切换曲目时更新。退出应用将取消预约。'),
+    ).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t.includes('未签名'))).toHaveLength(1);
+    expect(harness.findButtons('刷新插件列表')).toHaveLength(1);
+
+    const cardA = harness.findButtons('插件 A')[0]!;
+    const cardB = harness.findButtons('插件 B')[0]!;
+    expect(harness.a11yNodes.get(cardA)?.disabled).toBeFalse();
+    expect(harness.a11yNodes.get(cardB)?.disabled).toBeTrue();
+
+    // Verify light -> dark theme updates card surface fill
+    expect(harness.mock.getNodeVisual(cardA)?.underlay?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(LIGHT_PALETTE.surface) },
+    });
+    dark(true);
+    flushAll();
+    expect(harness.mock.getNodeVisual(cardA)?.underlay?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(DARK_PALETTE.surface) },
+    });
+
+    // Click openable vs unopenable item
+    harness.interactions.dispatchClick(cardA);
+    harness.interactions.dispatchClick(cardB);
+    expect(intents).toEqual([
+      { kind: 'go', route: 'plugin', params: { id: 'ext.a', extension: true } },
+    ]);
+
+    // Phone width (390dp) clamps column width below 640dp
+    width(390);
+    height(844);
+    viewportHeight(844);
+    frame(makeFrame(390, 844));
+    flushAll();
+    expect(dimLength(harness.mock.getNodeStyle(cardA)?.size?.width)).toBe(358);
+
+    // Unmount leaks zero resources
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.activeCapabilities.size).toBe(0);
+  });
+
+  test('mountPluginsPage matches NativePageContext contract and syncs snapshots', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (pluginsData: PluginsCatalogProjection): PluginsPageAddress => ({
+      w: 390,
+      h: 844,
+      viewportHeight: 844,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'plugins',
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: false,
+      generation: 'g1',
+      snapshot: {
+        empty: pluginsData.items.length === 0,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+        frame: makeFrame(390, 844),
+        pluginsData,
+      },
+    });
+
+    const addrSig = signal<PluginsPageAddress>(
+      makeAddress({
+        mbx: true,
+        busy: false,
+        scanning: false,
+        error: '',
+        attached: false,
+        preview: null,
+        items: [sampleCatalogItem({ id: 'ext.one', name: '空间音频' })],
+      }),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    // Compile-time check that mountPluginsPage is assignable to router/pages.ts NativePage contract
+    const checkNativeMount: (
+      scope: Parameters<typeof mountPluginsPage>[0],
+      ctx: NativePageContext,
+    ) => MountedNativePage = mountPluginsPage;
+    expect(typeof checkNativeMount).toBe('function');
+
+    let mountedRef: ReturnType<typeof mountPluginsPage> | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedRef = mountPluginsPage(scope, {
+          address: addrSig,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const itemNode = harness.findButtons('空间音频')[0]!;
+    harness.interactions.dispatchClick(itemNode);
+    expect(intents).toEqual([
+      { kind: 'go', route: 'plugin', params: { id: 'ext.one', extension: true } },
+    ]);
+
+    const nextAddr = makeAddress({
+      mbx: true,
+      busy: false,
+      scanning: false,
+      error: '',
+      attached: false,
+      preview: null,
+      items: [sampleCatalogItem({ id: 'ext.two', name: '超分辨率' })],
+    });
+    addrSig(nextAddr);
+    mountedRef!.sync(nextAddr);
+    flushAll();
+
+    expect(harness.findButtons('超分辨率')).toHaveLength(1);
+    expect(harness.findButtons('空间音频')).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Plugin Detail Page View, Default Controls, Models, Routing & Order Tests
+// ---------------------------------------------------------------------------
+
+describe('PluginDetailView & mountPluginDetailPage', () => {
+  test('renders loading skeleton (>150dp), missing state, disabled state with models, and version actions', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+    const intents: UiIntent[] = [];
+
+    const store = createPluginDetailStore((i) => intents.push(i), {
+      pluginId: 'com.demo.ai',
+      present: false,
+      loading: true,
+      mbx: true,
+      item: null,
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginDetailView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Loading state has refresh button + 132dp panel skeleton + 48dp header skeleton + 12dp ID (> 150dp)
+    const loadingRefresh = harness.findA11yNodes((s) => s.label === '刷新插件状态')[0]!;
+    harness.interactions.dispatchClick(loadingRefresh);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'refresh' }]);
+    intents.length = 0;
+
+    const panelSkelNodes = harness
+      .walkSubtree(harness.root)
+      .filter(
+        (n) =>
+          dimLength(harness.mock.getNodeStyle(n)?.size?.height) === PLUGIN_PANEL_SKELETON_HEIGHT,
+      );
+    expect(panelSkelNodes).toHaveLength(1);
+    expect(dimLength(harness.mock.getNodeStyle(panelSkelNodes[0]!)?.size?.width)).toBe(
+      PLUGIN_DETAIL_MAX_CONTENT_WIDTH,
+    );
+    // Total loading skeleton height = 48 (header) + 12 (gap) + 12 (id) + 12 (gap) + 132 (panel) = 216 > 150
+    const skeletonHeights = harness
+      .walkSubtree(harness.root)
+      .map((n) => dimLength(harness.mock.getNodeStyle(n)?.size?.height) ?? 0);
+    expect(skeletonHeights.some((h) => h === 48)).toBeTrue();
+    expect(skeletonHeights.some((h) => h === 132)).toBeTrue();
+
+    // Missing state
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: false,
+      loading: false,
+      mbx: true,
+      item: null,
+    });
+    flushAll();
+    expect(harness.findLiveTexts((t) => t === '未找到这个插件，请确认安装状态。')).toHaveLength(1);
+    const missingRefresh = harness.findButtons('刷新插件状态')[0]!;
+    harness.interactions.dispatchClick(missingRefresh);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'refresh' }]);
+    intents.length = 0;
+
+    // Present + Disabled + Models picker (import local file path) + Version management
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.ai',
+        name: 'AI 伴奏分离',
+        enabled: false,
+        buttonLabel: '启用',
+        toggleKind: 'enable',
+        error: '上次运行发生异常',
+        canRemove: true,
+        removeLabel: '卸载插件',
+        canRollback: true,
+        models: {
+          selectedId: 'm1',
+          selectedName: '轻量模型',
+          selectedFilename: 'demucs-lite.onnx',
+          progress: null,
+          importing: false,
+          canRemoveModel: false,
+          items: [
+            { id: 'm1', name: '轻量模型', sizeMbText: '38.5 MB', local: false, selected: true },
+            { id: 'm2', name: '高清模型', sizeMbText: '96.0 MB', local: true, selected: false },
+          ],
+        },
+      }),
+    });
+    flushAll();
+
+    // Disabled state must NOT mount controls / switches / sliders / routing
+    expect(harness.findA11yNodes((s) => s.role === A11yRole.Switch)).toHaveLength(0);
+    expect(harness.findA11yNodes((s) => s.role === A11yRole.Slider)).toHaveLength(0);
+    expect(harness.findLiveTexts((t) => t === '上次运行发生异常')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t.startsWith('作者签名  '))).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t === 'demucs-lite.onnx')).toHaveLength(1);
+    expect(harness.findLiveTexts((t) => t.includes('只启用你信任的插件'))).toHaveLength(1);
+
+    harness.interactions.dispatchClick(harness.findButtons('启用')[0]!);
+    harness.interactions.dispatchClick(harness.findButtons('卸载插件')[0]!);
+    harness.interactions.dispatchClick(harness.findButtons('回退版本')[0]!);
+    harness.interactions.dispatchClick(harness.findButtons('选用 高清模型')[0]!);
+    harness.interactions.dispatchClick(harness.findButtons('导入本地文件')[0]!);
+
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'enable', id: 'com.demo.ai' },
+      { kind: 'extensionAction', op: 'remove', id: 'com.demo.ai' },
+      { kind: 'extensionAction', op: 'rollback', id: 'com.demo.ai' },
+      { kind: 'extensionAction', op: 'modelSelect', id: 'com.demo.ai', model: 'm2' },
+      { kind: 'extensionAction', op: 'modelImport', id: 'com.demo.ai', model: 'm1' },
+    ]);
+    intents.length = 0;
+
+    // Switch canRemoveModel -> true
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.ai',
+        enabled: false,
+        buttonLabel: '启用',
+        toggleKind: 'enable',
+        models: {
+          selectedId: 'm2',
+          selectedName: '高清模型',
+          selectedFilename: 'demucs-hq.onnx',
+          progress: null,
+          importing: false,
+          canRemoveModel: true,
+          items: [
+            { id: 'm1', name: '轻量模型', sizeMbText: '38.5 MB', local: false, selected: false },
+            { id: 'm2', name: '高清模型', sizeMbText: '96.0 MB', local: true, selected: true },
+          ],
+        },
+      }),
+    });
+    flushAll();
+    harness.interactions.dispatchClick(
+      harness.findA11yNodes((s) => s.label === '移除所选模型')[0]!,
+    );
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'modelRemove', id: 'com.demo.ai', model: 'm2' },
+    ]);
+    intents.length = 0;
+
+    // Model download progress state + modelCancel toggle
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.ai',
+        enabled: false,
+        buttonLabel: '取消',
+        toggleKind: 'modelCancel',
+        models: {
+          selectedId: 'm1',
+          selectedName: '轻量模型',
+          selectedFilename: 'demucs-lite.onnx',
+          progress: 65,
+          importing: false,
+          canRemoveModel: false,
+          items: [],
+        },
+      }),
+    });
+    flushAll();
+    expect(harness.findLiveTexts((t) => t === '正在下载 轻量模型  ·  65%')).toHaveLength(1);
+    // 4dp progress bar exists
+    const progressBarTracks = harness
+      .walkSubtree(harness.root)
+      .filter((n) => dimLength(harness.mock.getNodeStyle(n)?.size?.height) === 4);
+    expect(progressBarTracks.length).toBeGreaterThanOrEqual(2); // bg + fill
+    harness.interactions.dispatchClick(harness.findButtons('取消')[0]!);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'modelCancel', id: 'com.demo.ai' }]);
+    intents.length = 0;
+
+    // Model import progress state ('正在导入') and enabled locked model state ('停用后可切换模型')
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.ai',
+        enabled: false,
+        buttonLabel: '取消',
+        toggleKind: 'modelCancel',
+        models: {
+          selectedId: 'm1',
+          selectedName: '轻量模型',
+          selectedFilename: 'demucs-lite.onnx',
+          progress: 40,
+          importing: true,
+          canRemoveModel: false,
+          items: [],
+        },
+      }),
+    });
+    flushAll();
+    expect(harness.findLiveTexts((t) => t === '正在导入 轻量模型  ·  40%')).toHaveLength(1);
+
+    store.sync({
+      pluginId: 'com.demo.ai',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.ai',
+        enabled: true,
+        buttonLabel: '停用',
+        toggleKind: 'disable',
+        models: {
+          selectedId: 'm1',
+          selectedName: '轻量模型',
+          selectedFilename: 'demucs-lite.onnx',
+          progress: null,
+          importing: false,
+          canRemoveModel: true,
+          items: [],
+        },
+      }),
+    });
+    flushAll();
+    expect(harness.findLiveTexts((t) => t === '轻量模型  ·  停用后可切换模型')).toHaveLength(1);
+  });
+
+  test('drives default controls (presets, Switch, quantized slider drag/click, tasks, controller, routing, order, cancel) and reducedMotion', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+    const intents: UiIntent[] = [];
+
+    const store = createPluginDetailStore((i) => intents.push(i), {
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        frameInfo: 'RIFE 2x · 目标 60 fps · 已插入 120 帧 · 迟到 0 帧',
+        controller: {
+          error: '控制器超时',
+          job: {
+            text: '正在分析 · 50%',
+            failed: false,
+            running: true,
+            buttonLabel: '停止分析',
+            cancel: true,
+          },
+          commands: [{ key: 'measure', label: '测量响度' }],
+        },
+      }),
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginDetailView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Controller retry, job button, command button
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '重试控制器')[0]!);
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '停止分析')[0]!);
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '测量响度')[0]!);
+
+    // 2. Preset chip click
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '人声增强')[0]!);
+
+    // 3. Boolean parameter Switch click (value: 1 -> next false -> 0)
+    const switchNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Switch && s.label === '启用增强',
+    )[0]!;
+    harness.interactions.dispatchClick(switchNode);
+
+    // 4. Stepped parameter Slider click & drag quantization (contentWidth=640, railWidth=620)
+    const sliderNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Slider && s.label === '主增益',
+    )[0]!;
+    const expectedRailW = PLUGIN_DETAIL_MAX_CONTENT_WIDTH - 20; // 620
+    // Click at 20% of 620 = 124 -> quantizes [-12,12] step 3 to 0.25
+    harness.interactions.dispatchClick(sliderNode, makePointer(expectedRailW * 0.2));
+    // Drag Move to 74% -> quantizes to 0.75
+    harness.interactions.dispatchDrag(sliderNode, expectedRailW * 0.74, 22, DragPhase.Move);
+    // Drag Cancel -> must NOT emit
+    harness.interactions.dispatchDrag(sliderNode, 0, 22, DragPhase.Cancel);
+
+    // 5. Task button
+    harness.interactions.dispatchClick(
+      harness.findA11yNodes((s) => s.label === '分析当前曲目')[0]!,
+    );
+
+    // 6. Routing preset chip + manage scenes button
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '原始分轨')[0]!);
+    harness.interactions.dispatchClick(
+      harness.findA11yNodes((s) => s.label === '管理分轨场景')[0]!,
+    );
+
+    // 7. Order up / down
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '上移')[0]!);
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '下移')[0]!);
+
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'reload', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'controllerJob', id: 'com.demo.eq', cancel: true },
+      { kind: 'extensionAction', op: 'controllerAction', id: 'com.demo.eq', actionKey: 'measure' },
+      { kind: 'extensionAction', op: 'setPreset', id: 'com.demo.eq', presetIndex: 1 },
+      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 0, value: 0 },
+      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.25 },
+      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.75 },
+      { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
+      { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'dry' },
+      { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
+      { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: -1 },
+      { kind: 'extensionAction', op: 'move', id: 'com.demo.eq', delta: 1 },
+    ]);
+    intents.length = 0;
+
+    // Verify reducedMotion snaps Switch spring/elastic immediately on value update
+    reduced(true);
+    flushAll();
+    const prevSpringCount = harness.springTargets.length;
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        running: true,
+        parameters: [
+          {
+            index: 0,
+            id: 'bypass',
+            label: '启用增强',
+            value: 0,
+            displayText: '关',
+            isBoolean: true,
+            min: 0,
+            max: 1,
+            step: 1,
+          },
+          {
+            index: 1,
+            id: 'gain',
+            label: '主增益',
+            value: 0.75,
+            displayText: '+6 dB',
+            isBoolean: false,
+            min: -12,
+            max: 12,
+            step: 3,
+          },
+        ],
+        routing: { ready: false, activeLabel: '人声置前', presets: [] },
+        order: { index: 0, count: 2, canUp: false, canDown: true },
+      }),
+    });
+    flushAll();
+
+    // Spring snapped directly to 0 under reducedMotion
+    const newSprings = harness.springTargets.slice(prevSpringCount);
+    expect(newSprings.some((s) => s.snapped && s.target === 0)).toBeTrue();
+
+    // Running === true shows '取消任务', disables task button; routing.ready === false shows skeleton;
+    // canUp === false hides '上移'
+    expect(harness.findButtons('上移')).toHaveLength(0);
+    expect(harness.findButtons('管理分轨场景')).toHaveLength(0);
+    const disabledTaskBtn = harness.findButtons('分析当前曲目')[0]!;
+    expect(harness.a11yNodes.get(disabledTaskBtn)?.disabled).toBeTrue();
+    harness.interactions.dispatchClick(disabledTaskBtn);
+    harness.interactions.dispatchClick(harness.findButtons('取消任务')[0]!);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'cancel', id: 'com.demo.eq' }]);
+    intents.length = 0;
+
+    // Not-ready state disables presets, switch, and slider
+    store.sync({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({ connected: true, ready: false }),
+    });
+    flushAll();
+    const disabledPreset = harness.findA11yNodes((s) => s.label === '人声增强')[0]!;
+    const disabledSwitch = harness.findA11yNodes((s) => s.role === A11yRole.Switch)[0]!;
+    const disabledSlider = harness.findA11yNodes((s) => s.role === A11yRole.Slider)[0]!;
+    expect(harness.a11yNodes.get(disabledPreset)?.disabled).toBeTrue();
+    expect(harness.a11yNodes.get(disabledSwitch)?.disabled).toBeTrue();
+    expect(harness.a11yNodes.get(disabledSlider)?.disabled).toBeTrue();
+    harness.interactions.dispatchClick(disabledPreset);
+    harness.interactions.dispatchClick(disabledSwitch);
+    harness.interactions.dispatchClick(disabledSlider, makePointer(310));
+    harness.interactions.dispatchDrag(disabledSlider, 310, 22, DragPhase.Move);
+    expect(intents).toEqual([]);
+
+    // Dark theme switch works cleanly & unmount leaves zero leaks
+    dark(true);
+    flushAll();
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.activeElastics.size).toBe(0);
+    expect(harness.activeSprings.size).toBe(0);
+    expect(harness.activeCapabilities.size).toBe(0);
+  });
+
+  test('mountPluginDetailPage matches NativePageContext contract and syncs snapshots', () => {
+    const harness = setupHarness(390, 844);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const makeAddress = (detail: PluginDetailProjection): PluginDetailPageAddress => ({
+      w: 390,
+      h: 844,
+      viewportHeight: 844,
+      dpr: 2,
+      top: 56,
+      bottom: 0,
+      mini: 0,
+      route: 'plugin',
+      params: { id: detail.pluginId, extension: true },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: false,
+      generation: 'g1',
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+        frame: makeFrame(390, 844),
+        pluginDetailData: detail,
+      },
+    });
+
+    const addrSig = signal<PluginDetailPageAddress>(
+      makeAddress({
+        pluginId: 'com.demo.eq',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({ enabled: true, buttonLabel: '停用', toggleKind: 'disable' }),
+      }),
+    );
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    // Compile-time check against router/pages.ts NativePage contract
+    const checkNativeMount: (
+      scope: Parameters<typeof mountPluginDetailPage>[0],
+      ctx: NativePageContext,
+    ) => MountedNativePage = mountPluginDetailPage;
+    expect(typeof checkNativeMount).toBe('function');
+
+    let mountedRef: ReturnType<typeof mountPluginDetailPage> | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedRef = mountPluginDetailPage(scope, {
+          address: addrSig,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    harness.interactions.dispatchClick(harness.findButtons('停用')[0]!);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'disable', id: 'com.demo.eq' }]);
+
+    const nextAddr = makeAddress({
+      pluginId: 'com.demo.eq',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({ enabled: false, buttonLabel: '启用', toggleKind: 'enable' }),
+    });
+    addrSig(nextAddr);
+    mountedRef!.sync(nextAddr);
+    flushAll();
+
+    expect(harness.findButtons('启用')).toHaveLength(1);
+    expect(harness.findButtons('停用')).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. ExtensionPanelSurface Sandbox Host & Strict Disposal Tests
+// ---------------------------------------------------------------------------
+
+describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integration', () => {
+  test('validates hit rects and clamps slider ratios accurately', () => {
+    expect(isValidPanelHitRect([10, 5, 100, 30], 300, 120)).toBeTrue();
+    expect(isValidPanelHitRect([-1, 5, 100, 30], 300, 120)).toBeFalse();
+    expect(isValidPanelHitRect([10, 5, 0, 30], 300, 120)).toBeFalse();
+    expect(isValidPanelHitRect([250, 5, 60, 30], 300, 120)).toBeFalse();
+    expect(isValidPanelHitRect([10, 5, Number.NaN, 30], 300, 120)).toBeFalse();
+
+    expect(computePanelSliderRatio(-10, 200)).toBe(0);
+    expect(computePanelSliderRatio(50, 200)).toBeCloseTo(0.25, 6);
+    expect(computePanelSliderRatio(250, 200)).toBe(1);
+    expect(computePanelSliderRatio(50, 0)).toBe(0);
+  });
+
+  test('binds native picture, updates versionSlot on revision changes, handles click & slider drag hits, and enforces strict unbind -> removeNode -> destroyPicture -> destroySlot order', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+    const intents: UiIntent[] = [];
+
+    const initialHits: readonly PluginPanelHitProjection[] = [
+      { hitIndex: 0, rect: [16, 12, 120, 40], kind: 'click' },
+      { hitIndex: 1, rect: [20, 68, 200, 28], kind: 'slider', paramIndex: 0 },
+      // Invalid out-of-bounds hit must be ignored
+      { hitIndex: 99, rect: [600, 10, 100, 30], kind: 'click' },
+    ];
+
+    const store = createPluginDetailStore((i) => intents.push(i), {
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'loading',
+          error: '',
+          height: 0,
+          revision: 0,
+          hits: [],
+        },
+      }),
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginDetailView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Loading state renders 132dp skeleton and creates zero panel bindings
+    expect(harness.panelBindCalls).toHaveLength(0);
+    expect(harness.activePanelBindings.size).toBe(0);
+
+    // Transition loading -> ready mounts ExtensionPanelSurface
+    store.sync({
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'ready',
+          error: '',
+          height: 112,
+          revision: 1,
+          hits: initialHits,
+        },
+      }),
+    });
+    flushAll();
+
+    expect(harness.panelBindCalls).toEqual([{ id: 1, pluginId: 'com.demo.panel' }]);
+    const binding = harness.activePanelBindings.get(1)!;
+    expect(binding).toBeDefined();
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(1);
+    expect(harness.mock.getNodeStyle(binding.node)?.position).toBe(
+      harness.mock.core.taffy.Position.Relative,
+    );
+    expect(dimLength(harness.mock.getNodeStyle(binding.node)?.size?.width)).toBe(
+      PLUGIN_DETAIL_MAX_CONTENT_WIDTH,
+    );
+    expect(dimLength(harness.mock.getNodeStyle(binding.node)?.size?.height)).toBe(112);
+
+    // Picture draw op attached on surface node
+    const surfaceVisual = harness.mock.getNodeVisual(binding.node);
+    expect(surfaceVisual?.content?.[0]).toMatchObject({
+      op: 'picture',
+      handle: binding.picture,
+    });
+
+    // Valid hit overlays mounted (2 valid, 1 out-of-bounds filtered out)
+    const clickHitNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === 'panel-hit-0',
+    )[0]!;
+    const sliderHitNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Slider && s.label === 'panel-slider-1',
+    )[0]!;
+    expect(harness.findA11yNodes((s) => s.label === 'panel-hit-99')).toHaveLength(0);
+
+    // Check Absolute positioning of hit overlays
+    const sliderStyle = harness.mock.getNodeStyle(sliderHitNode);
+    expect(sliderStyle?.position).toBe(harness.mock.core.taffy.Position.Absolute);
+    expect((sliderStyle?.inset?.left as unknown as DimLike)?.value).toBe(20);
+    expect((sliderStyle?.inset?.top as unknown as DimLike)?.value).toBe(68);
+    expect(dimLength(sliderStyle?.size?.width)).toBe(200);
+    expect(dimLength(sliderStyle?.size?.height)).toBe(28);
+
+    // Trigger click hit, slider click, slider drag Down/Move/Up/Cancel (clamping out-of-range)
+    harness.interactions.dispatchClick(clickHitNode);
+    harness.interactions.dispatchClick(sliderHitNode, makePointer(50, 14)); // 50/200 = 0.25
+    harness.interactions.dispatchDrag(sliderHitNode, 150, 14, DragPhase.Down); // 0.75
+    harness.interactions.dispatchDrag(sliderHitNode, 260, 14, DragPhase.Move); // clamped to 1
+    harness.interactions.dispatchDrag(sliderHitNode, -20, 14, DragPhase.Up); // clamped to 0
+    harness.interactions.dispatchDrag(sliderHitNode, 100, 14, DragPhase.Cancel); // ignored
+
+    expect(intents).toEqual([
+      { kind: 'extensionAction', op: 'panelHit', id: 'com.demo.panel', hitIndex: 0 },
+      {
+        kind: 'extensionAction',
+        op: 'panelSlider',
+        id: 'com.demo.panel',
+        hitIndex: 1,
+        value: 0.25,
+      },
+      {
+        kind: 'extensionAction',
+        op: 'panelSlider',
+        id: 'com.demo.panel',
+        hitIndex: 1,
+        value: 0.75,
+      },
+      { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.panel', hitIndex: 1, value: 1 },
+      { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.panel', hitIndex: 1, value: 0 },
+    ]);
+    intents.length = 0;
+
+    // Revision update writes versionSlot WITHOUT rebinding panel
+    store.sync({
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'ready',
+          error: '',
+          height: 128,
+          revision: 4,
+          hits: initialHits,
+        },
+      }),
+    });
+    flushAll();
+    expect(harness.panelBindCalls).toHaveLength(1);
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(4);
+    expect(dimLength(harness.mock.getNodeStyle(binding.node)?.size?.height)).toBe(128);
+
+    // Disconnecting (connected: false) removes hit overlays while keeping panel picture alive
+    store.sync({
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: false,
+        ready: true,
+        panel: {
+          state: 'ready',
+          error: '',
+          height: 128,
+          revision: 4,
+          hits: initialHits,
+        },
+      }),
+    });
+    flushAll();
+    expect(harness.activePanelBindings.size).toBe(1);
+    expect(harness.findA11yNodes((s) => s.label === 'panel-hit-0')).toHaveLength(0);
+    expect(harness.findA11yNodes((s) => s.label === 'panel-slider-1')).toHaveLength(0);
+    expect(harness.interactions.dispatchClick(clickHitNode)).toBeFalse();
+
+    // Transition ready -> error tears down ExtensionPanelSurface in strict order:
+    // unbind -> removeNode -> destroyPicture -> destroySlot
+    const surfaceNodeId = harness.mock.getNodeId(binding.node);
+    harness.lifecycleEvents.length = 0;
+    store.sync({
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'error',
+          error: '面板脚本超出预算',
+          height: 0,
+          revision: 4,
+          hits: [],
+        },
+      }),
+    });
+    flushAll();
+
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.panelUnbindCalls).toEqual([1]);
+
+    const unbindIdx = harness.lifecycleEvents.indexOf('unbind:1');
+    const removeIdx = harness.lifecycleEvents.indexOf(`removeNode:#${surfaceNodeId}`);
+    const destroyPicIdx = harness.lifecycleEvents.indexOf('destroyPicture');
+    const destroySlotIdx = harness.lifecycleEvents.indexOf('destroySlot:scalar');
+    expect(unbindIdx).toBeGreaterThanOrEqual(0);
+    expect(removeIdx).toBeGreaterThan(unbindIdx);
+    expect(destroyPicIdx).toBeGreaterThan(removeIdx);
+    expect(destroySlotIdx).toBeGreaterThan(destroyPicIdx);
+
+    // Reload panel button emits reload intent
+    harness.interactions.dispatchClick(harness.findA11yNodes((s) => s.label === '重载面板')[0]!);
+    expect(intents).toEqual([{ kind: 'extensionAction', op: 'reload', id: 'com.demo.panel' }]);
+
+    // Full unmount leaves zero leaks
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.activeCapabilities.size).toBe(0);
+  });
+
+  test('ExtensionPanelSurface standalone updates pluginId and disposes in strict order on full Scope unmount', () => {
+    const harness = setupHarness(640, 400);
+    activeHarness = harness;
+
+    const pluginId = signal('plugin.alpha');
+    const revision = signal(2);
+    const hits = signal<readonly PluginPanelHitProjection[]>([
+      { hitIndex: 0, rect: [0, 0, 100, 40], kind: 'click' },
+    ]);
+    const interactive = signal(true);
+    const events: string[] = [];
+
+    activeApp = mountLimApp(
+      (scope) =>
+        ExtensionPanelSurface(scope, {
+          pluginId,
+          width: () => 400,
+          height: () => 120,
+          revision,
+          hits,
+          interactive,
+          interactions: harness.interactions,
+          onHit: (idx) => events.push(`hit:${idx}`),
+          onSlider: (idx, val) => events.push(`slider:${idx}:${val}`),
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const binding = harness.activePanelBindings.get(1)!;
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(2);
+
+    // Changing pluginId calls hostExtensionPanel.update
+    pluginId('plugin.beta');
+    revision(5);
+    flushAll();
+    expect(harness.panelUpdateCalls).toEqual([{ id: 1, pluginId: 'plugin.beta' }]);
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(5);
+
+    // Full scope unmount follows strict unbind -> removeNode -> destroyPicture -> destroySlot
+    const surfaceNodeId = harness.mock.getNodeId(binding.node);
+    harness.lifecycleEvents.length = 0;
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+
+    const unbindIdx = harness.lifecycleEvents.indexOf('unbind:1');
+    const removeIdx = harness.lifecycleEvents.indexOf(`removeNode:#${surfaceNodeId}`);
+    const destroyPicIdx = harness.lifecycleEvents.indexOf('destroyPicture');
+    const destroySlotIdx = harness.lifecycleEvents.indexOf('destroySlot:scalar');
+    expect(unbindIdx).toBeGreaterThanOrEqual(0);
+    expect(removeIdx).toBeGreaterThan(unbindIdx);
+    expect(destroyPicIdx).toBeGreaterThan(removeIdx);
+    expect(destroySlotIdx).toBeGreaterThan(destroyPicIdx);
+
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.activeCapabilities.size).toBe(0);
+    expect(events).toEqual([]);
+  });
+});

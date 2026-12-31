@@ -29,6 +29,7 @@ export interface AvatarProps {
   readonly assetKey?: Prop<string | undefined> | undefined;
   readonly variant?: Prop<AvatarVariant | undefined> | undefined;
   readonly name?: Prop<string | undefined> | undefined;
+  readonly background?: Prop<string | undefined> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly style?: Prop<TaffyStyle | undefined> | undefined;
 }
@@ -79,7 +80,8 @@ export function Avatar(_scope: Scope, props: AvatarProps): LimChild {
     const r = d * 0.5;
     const p = props.palette();
     const profile = isProfile();
-    const bgHex = profile ? p.surface : p.soft;
+    const customBg = props.background !== undefined ? readProp(props.background) : undefined;
+    const bgHex = customBg && customBg.length > 0 ? customBg : profile ? p.surface : p.soft;
 
     const underlay: DrawOp[] = [
       shapeOp({ color: color4f(bgHex), antiAlias: true }, { bounds: autoBounds() }),

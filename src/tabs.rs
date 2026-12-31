@@ -368,7 +368,6 @@ pub(crate) struct Entry<'a> {
     pub label: &'a str,
     pub active: bool,
     pub action: crate::model::Action,
-    pub badge_dot: bool,
 }
 
 impl<'a> Entry<'a> {
@@ -377,12 +376,7 @@ impl<'a> Entry<'a> {
             label,
             active,
             action,
-            badge_dot: false,
         }
-    }
-    pub fn with_dot(mut self, dot: bool) -> Self {
-        self.badge_dot = dot;
-        self
     }
 }
 
@@ -449,14 +443,6 @@ pub(crate) fn text_tabs(
                 if entry.active { ui.p.ink } else { ui.p.muted },
                 1,
             );
-        }
-        if entry.badge_dot {
-            let dot_x = if compact {
-                (slot_x + (slot_w + tw.min(slot_w)) * 0.5 + 3.).min(slot_x + slot_w - 6.)
-            } else {
-                text_x + tw + 3.
-            };
-            ui.rect(dot_x, y + top_pad + 1., 6., 6., 3., ui.p.danger);
         }
         if entry.active {
             let ind_w = 24f32.min(tw.max(16.));

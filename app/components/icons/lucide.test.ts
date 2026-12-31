@@ -279,9 +279,9 @@ describe('svgPath parser', () => {
 });
 
 describe('lucide icon catalog & Icon component', () => {
-  test('every icon in ICON_NAMES (all 83 icons including down/up/chevron and menu/player glyphs) compiles in bounds', () => {
-    expect(ICON_NAMES).toHaveLength(83);
-    expect(new Set(ICON_NAMES).size).toBe(83);
+  test('every icon in ICON_NAMES (all 84 icons including qr-code, down/up/chevron and menu/player glyphs) compiles in bounds', () => {
+    expect(ICON_NAMES).toHaveLength(84);
+    expect(new Set(ICON_NAMES).size).toBe(84);
     expect(ICON_NAMES).toContain('down');
     expect(ICON_NAMES).toContain('up');
     expect(ICON_NAMES).toContain('chevron');

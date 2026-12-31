@@ -177,6 +177,7 @@ pub struct Script {
     motion_store: Rc<RefCell<MotionAdapterStore>>,
     text_input_store: Rc<RefCell<TextInputAdapterStore>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
+    extension_panel_host: Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
@@ -217,6 +218,9 @@ impl Script {
         let media_images = Rc::new(RefCell::new(
             crate::bindings::media_image::MediaImageStore::new(),
         ));
+        let extension_panel_host = Rc::new(RefCell::new(
+            crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
+        ));
         let ui_intents = Rc::new(RefCell::new(
             crate::bindings::ui_intents::UiIntentStore::new(),
         ));
@@ -253,6 +257,13 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM media image: {e}"))?;
+                crate::bindings::extension_panel_host::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&extension_panel_host),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM extension panel host: {e}"))?;
                 crate::bindings::ui_intents::install(&ctx, Rc::clone(&ui_intents))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM UI intents: {e}"))
@@ -286,6 +297,7 @@ impl Script {
             motion_store,
             text_input_store,
             media_images,
+            extension_panel_host,
             ui_intents,
             clock,
             animating: false,
@@ -330,6 +342,12 @@ impl Script {
         &self,
     ) -> &Rc<RefCell<crate::bindings::media_image::MediaImageStore>> {
         &self.media_images
+    }
+
+    pub(crate) fn extension_panel_host(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
+        &self.extension_panel_host
     }
 
     #[cfg(test)]
@@ -390,8 +408,33 @@ impl Script {
         self.sheet_slots
     }
 
-    pub(crate) fn take_ui_intents(&self) -> Vec<crate::model::Action> {
+    pub(crate) fn take_ui_intents(&self) -> Vec<crate::bindings::ui_intents::UiIntent> {
         self.ui_intents.borrow_mut().take_all()
+    }
+
+    pub(crate) fn sync_scroll_offsets(
+        &self,
+        engine: &mut UiEngine,
+        updates: &[(u32, f32)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let payload: Vec<[f64; 2]> = updates
+            .iter()
+            .map(|&(id, y)| [f64::from(id), f64::from(y)])
+            .collect();
+        let data = serde_json::to_vec(&payload)?;
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(());
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("syncScrollOffsets") else {
+                return Ok(());
+            };
+            let arg = ctx.json_parse(data)?;
+            handler.call::<_, ()>((arg,))
+        })
     }
 
     pub(crate) fn sync_page_scrollable(
@@ -598,17 +641,6 @@ impl Script {
                     Ok((name, read(value)?))
                 })
                 .collect::<rquickjs::Result<_>>()?;
-            let positions = output
-                .get::<_, Object>("positions")?
-                .props::<String, rquickjs::Value>()
-                .map(|pair| {
-                    let (name, value) = pair?;
-                    let slot = handle
-                        .extract_slot_matrix(&value)
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                    Ok((name, slot))
-                })
-                .collect::<rquickjs::Result<_>>()?;
             let media = output
                 .get::<_, Option<Object>>("media")?
                 .map(|obj| -> rquickjs::Result<_> {
@@ -627,7 +659,6 @@ impl Script {
                 view,
                 media,
                 outlets,
-                positions,
                 children,
                 backdrop: read(output.get("backdrop")?)?,
                 foreground: read(output.get("foreground")?)?,
@@ -1501,6 +1532,13 @@ mod tests {
         });
         script.present(&mut engine, &away)?;
         assert_eq!(script.media_images().borrow().len(), 0);
+        // Settings is also a pure TS Signals native page with its own ScrollView (1 active scroll).
+        assert_eq!(script.scroll_store().borrow().len(), 1);
+        // Navigating to a legacy route releases all native-page ScrollViews cleanly.
+        let mut legacy = away.clone();
+        legacy["route"] = json!("history");
+        legacy["generation"] = json!("3");
+        script.present(&mut engine, &legacy)?;
         assert_eq!(script.scroll_store().borrow().len(), 0);
         // Only the persistent NavigationBar's 2 lens/lift controllers remain mounted while shell is live.
         assert_eq!(script.motion_store().borrow().total_controllers(), 2);

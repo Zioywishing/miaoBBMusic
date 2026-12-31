@@ -9,23 +9,23 @@ import { Player } from '../pages/Player';
 import { Dynamic, model as DynamicModel } from '../pages/Dynamic';
 import { Comments, model as CommentsModel } from '../pages/Comments';
 import { Image, model as ImageModel } from '../pages/Image';
-import { Downloads } from '../pages/Downloads';
-import { Messages, model as MessagesModel } from '../pages/Messages';
+import { Downloads, mountDownloadsPage } from '../pages/Downloads';
+import { Messages, model as MessagesModel, mountMessagesPage } from '../pages/Messages';
 import { History } from '../pages/History';
 import { WatchLater } from '../pages/WatchLater';
 import { Favorites, model as FavoritesModel } from '../pages/Favorites';
 import { title } from './titles';
 import type { ShellState } from '../layouts/Shell';
 import { canonical, discussion, type Dest } from './routes';
-import { Login } from '../pages/Login';
-import { Plugins } from '../pages/Plugins';
-import { Plugin } from '../pages/Plugin';
+import { Login, mountLoginPage } from '../pages/Login';
+import { Plugins, mountPluginsPage } from '../pages/Plugins';
+import { Plugin, mountPluginDetailPage } from '../pages/Plugin';
 import { type Plan, type Snapshot } from '../contracts/sections';
 import { Search, model as SearchModel, addressKeys } from '../pages/Search';
 import { Me, mountMePage } from '../pages/Me';
 import { Home } from '../pages/Home';
 import { Ranking } from '../pages/Ranking';
-import { Settings, model as SettingsModel } from '../pages/Settings';
+import { Settings, model as SettingsModel, mountSettingsPage } from '../pages/Settings';
 import type { Route } from './routes';
 import type { Controls } from '../composables/useControls';
 export type PageControls = Controls & {
@@ -127,8 +127,48 @@ export interface MountedNativePage {
   readonly sync: (address: NativePageAddress) => void;
 }
 
+export type NativePageRoute =
+  | 'me'
+  | 'settings'
+  | 'login'
+  | 'messages'
+  | 'downloads'
+  | 'plugins'
+  | 'plugin';
+
 export function isNativePage(route: string): boolean {
-  return canonical(route as Dest) === 'me';
+  switch (canonical(route as Dest)) {
+    case 'me':
+    case 'settings':
+    case 'login':
+    case 'messages':
+    case 'downloads':
+    case 'plugins':
+    case 'plugin':
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function resolveNativeRoute(
+  state: Pick<ShellState, 'route' | 'snapshot'>,
+): NativePageRoute | null {
+  const name = canonical(state.route as Dest);
+  if (name === 'plugin') {
+    return state.snapshot?.pluginId ? 'plugin' : 'plugins';
+  }
+  switch (name) {
+    case 'me':
+    case 'settings':
+    case 'login':
+    case 'messages':
+    case 'downloads':
+    case 'plugins':
+      return name;
+    default:
+      return null;
+  }
 }
 
 export function mountNativePage(
@@ -136,8 +176,22 @@ export function mountNativePage(
   route: string,
   ctx: NativePageContext,
 ): MountedNativePage | null {
-  if (canonical(route as Dest) === 'me') {
-    return mountMePage(scope, ctx);
+  switch (canonical(route as Dest)) {
+    case 'me':
+      return mountMePage(scope, ctx);
+    case 'settings':
+      return mountSettingsPage(scope, ctx);
+    case 'login':
+      return mountLoginPage(scope, ctx);
+    case 'messages':
+      return mountMessagesPage(scope, ctx);
+    case 'downloads':
+      return mountDownloadsPage(scope, ctx);
+    case 'plugins':
+      return mountPluginsPage(scope, ctx);
+    case 'plugin':
+      return mountPluginDetailPage(scope, ctx);
+    default:
+      return null;
   }
-  return null;
 }

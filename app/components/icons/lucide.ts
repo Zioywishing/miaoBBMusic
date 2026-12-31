@@ -88,6 +88,7 @@ export const ICON_NAMES = [
   'unsubscribe',
   'comment',
   'comment-off',
+  'qr-code',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -641,6 +642,17 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
       {
         kind: 'path',
         d: 'M19 19H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 1.184-1.826 M2 2 22 22 M8.656 3H20a2 2 0 0 1 2 2v11.344',
+      },
+    ],
+  },
+  'qr-code': {
+    shapes: [
+      { kind: 'rrect', x: 3.0, y: 3.0, w: 5.0, h: 5.0, rx: 1.0, ry: 1.0 },
+      { kind: 'rrect', x: 16.0, y: 3.0, w: 5.0, h: 5.0, rx: 1.0, ry: 1.0 },
+      { kind: 'rrect', x: 3.0, y: 16.0, w: 5.0, h: 5.0, rx: 1.0, ry: 1.0 },
+      {
+        kind: 'path',
+        d: 'M21 16h-3a2 2 0 0 0-2 2v3 M21 21v.01 M12 7v3a2 2 0 0 1-2 2H7 M3 12h.01 M12 3h.01 M12 16v.01 M16 12h1 M21 12v.01 M12 21v-1',
       },
     ],
   },

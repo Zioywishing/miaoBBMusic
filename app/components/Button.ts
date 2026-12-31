@@ -10,7 +10,6 @@ import {
 } from '@lim/signals-runtime';
 import {
   HitMode,
-  engine,
   taffy,
   type Color4f,
   type DrawOp,
@@ -21,6 +20,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
 import { mergeTaffyStyle, resolveMaybeProp, type MaybeProp } from './Flex';
 import { Icon } from './Icon';
@@ -181,12 +181,20 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
     return spec;
   };
 
+  let unobserveLayout: (() => void) | undefined;
   const onMountNode = (handle: NodeHandle): void => {
     if (props.variant === 'ghost') return;
-    const rect = engine().layout(handle);
-    if (rect.width > 0 && rect.height > 0) {
-      measured({ width: rect.width, height: rect.height });
-    }
+    unobserveLayout?.();
+    unobserveLayout = observeNodeLayout(handle, (box) => {
+      const prev = measured();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        measured(box);
+      }
+    });
   };
 
   return LimNode(
@@ -196,6 +204,8 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
       attach: interactive.attach,
       onMountNode,
       onUnmountNode: () => {
+        unobserveLayout?.();
+        unobserveLayout = undefined;
         measured(null);
       },
     },

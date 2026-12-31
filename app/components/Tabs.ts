@@ -29,7 +29,6 @@ import {
 import {
   HitMode,
   SlotKind,
-  engine,
   skia,
   taffy,
   type DrawOp,
@@ -40,6 +39,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useA11y, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import { createElasticController, createSpringController } from '../native/motion';
 import { SPRING_PRESETS } from '../theme/motion';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -54,6 +54,7 @@ export interface TabItem<T extends string = string> {
   readonly label: string;
   readonly icon?: IconName | undefined;
   readonly badge?: string | number | undefined;
+  readonly dot?: boolean | undefined;
   readonly disabled?: boolean | undefined;
 }
 
@@ -80,6 +81,7 @@ export interface SegmentedControlProps<T extends string = string> {
   readonly reduced: Accessor<boolean>;
   readonly width?: MaybeProp<number | '100%' | undefined> | undefined;
   readonly height?: number | undefined;
+  readonly pill?: boolean | undefined;
   readonly style?: MaybeProp<TaffyStyle | undefined> | undefined;
 }
 
@@ -450,17 +452,30 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
               palette: props.palette,
             }),
         }),
+        Show({
+          when: () => item().dot === true,
+          children: (dotScope) =>
+            Badge(dotScope, {
+              dot: true,
+              tone: 'danger',
+              palette: props.palette,
+            }),
+        }),
       );
     },
   });
 
+  let unobserveTabs: (() => void) | undefined;
   const onMountNode = (handle: NodeHandle): void => {
     const explicitW = resolveMaybeProp(props.width);
     if (props.itemWidth !== undefined || typeof explicitW === 'number') return;
-    const rect = engine().layout(handle);
-    if (rect.width > 0) {
-      measuredWidth(rect.width);
-    }
+    unobserveTabs?.();
+    unobserveTabs = observeNodeLayout(handle, (box) => {
+      const prev = measuredWidth();
+      if (prev === null || Math.abs(prev - box.width) > 0.25) {
+        measuredWidth(box.width);
+      }
+    });
   };
 
   return LimNode(
@@ -470,6 +485,8 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       attach: tabListA11y.attach,
       onMountNode,
       onUnmountNode: () => {
+        unobserveTabs?.();
+        unobserveTabs = undefined;
         measuredWidth(null);
       },
     },
@@ -592,11 +609,12 @@ export function SegmentedControl<T extends string = string>(
     const p = props.palette();
     const outerW = resolvedOuterWidth();
     const hasBounds = outerW > 0 && height > 0;
+    const outerRadius = props.pill ? height * 0.5 : SEGMENTED_OUTER_RADIUS;
     const shape: NodeShape = hasBounds
       ? {
           kind: 'RRect',
           rect: { x: 0, y: 0, width: outerW, height },
-          radius: SEGMENTED_OUTER_RADIUS,
+          radius: outerRadius,
         }
       : { kind: 'SelfBox' };
     const underlay: DrawOp[] = [
@@ -608,7 +626,7 @@ export function SegmentedControl<T extends string = string>(
         geometry: {
           kind: 'RRect',
           rect: { x: 0.5, y: 0.5, width: outerW - 1, height: height - 1 },
-          radius: SEGMENTED_OUTER_RADIUS - 0.5,
+          radius: Math.max(0, outerRadius - 0.5),
         },
         paint: {
           style: 'Stroke',
@@ -641,7 +659,9 @@ export function SegmentedControl<T extends string = string>(
     const p = props.palette();
     const cw = cellWidth();
     const isVisible = hasActive() && cw > 0;
-    const radius = Math.min(SEGMENTED_INNER_RADIUS, innerHeight * 0.5, cw * 0.5);
+    const radius = props.pill
+      ? Math.min(innerHeight * 0.5, cw * 0.5)
+      : Math.min(SEGMENTED_INNER_RADIUS, innerHeight * 0.5, cw * 0.5);
     const shape: NodeShape = isVisible
       ? {
           kind: 'RRect',
@@ -680,13 +700,17 @@ export function SegmentedControl<T extends string = string>(
     };
   };
 
+  let unobserveSeg: (() => void) | undefined;
   const onMountNode = (handle: NodeHandle): void => {
     const explicitW = resolveMaybeProp(props.width);
     if (typeof explicitW === 'number') return;
-    const rect = engine().layout(handle);
-    if (rect.width > 0) {
-      measuredWidth(rect.width);
-    }
+    unobserveSeg?.();
+    unobserveSeg = observeNodeLayout(handle, (box) => {
+      const prev = measuredWidth();
+      if (prev === null || Math.abs(prev - box.width) > 0.25) {
+        measuredWidth(box.width);
+      }
+    });
   };
 
   return LimNode(
@@ -696,6 +720,8 @@ export function SegmentedControl<T extends string = string>(
       attach: tabListA11y.attach,
       onMountNode,
       onUnmountNode: () => {
+        unobserveSeg?.();
+        unobserveSeg = undefined;
         measuredWidth(null);
       },
     },

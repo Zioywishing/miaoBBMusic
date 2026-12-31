@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { commandEvent } from './index';
 import { keyboardEvent } from './keyboard';
-import { compose } from '../../router/pages';
+import { compose, isNativePage, resolveNativeRoute } from '../../router/pages';
 import { routes } from '../../router/routes';
 import type { ShellState } from '../../layouts/Shell';
 
@@ -132,11 +132,23 @@ test('all CLI destinations compose, including the dynamic alias and panels', () 
   }
   expect(compose({ ...shell, route: 'article' }).surface).toBe('discussion');
   expect(compose({ ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe('stream');
-  expect(compose({ ...shell, route: 'plugin', params: { extension: true } }).rows).toEqual([
-    { kind: 'gap', height: 8 },
-    { kind: 'extensions', width: 640 },
-    { kind: 'gap', height: 28 },
-  ]);
+  expect(compose({ ...shell, route: 'plugin', params: { extension: true } }).rows).toEqual([]);
+  expect(isNativePage('plugin')).toBe(true);
+  expect(resolveNativeRoute({ route: 'plugin' })).toBe('plugins');
+  expect(
+    resolveNativeRoute({
+      route: 'plugin',
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: false,
+        userId: '0',
+        pluginId: true,
+      },
+    }),
+  ).toBe('plugin');
   expect(compose({ ...shell, route: 'following', w: 751 }).spacing).toBe(18.390625);
   expect(compose({ ...shell, route: 'settings', params: { section: 'backup' } })).toMatchObject({
     title: '备份与迁移',

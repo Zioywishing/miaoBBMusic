@@ -1,0 +1,1341 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import type {
+  Dim,
+  LimCoreGlobal,
+  Matrix3,
+  NodeHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { VirtualListController } from '../../components';
+import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
+import type { LimMediaImageGlobal, MediaImageRole } from '../../native/mediaImage';
+import type { LimMotionGlobal } from '../../native/motion';
+import type { LimScrollGlobal } from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  DOWNLOADS_EMPTY_HINT,
+  DOWNLOADS_WARNING_TEXT,
+  createDownloadsPageStore,
+  normalizeDownloadTab,
+  resolveActiveQuotaGb,
+} from '../../stores/downloads/page';
+import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
+import {
+  DOWNLOADS_CARD_RADIUS,
+  DOWNLOADS_MAX_WIDTH,
+  DownloadsView,
+  computeDownloadItemHeight,
+  computeDownloadsContentGeometry,
+  mountDownloadsPage,
+  type DownloadsPageAddress,
+} from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+const GB = 1024 * 1024 * 1024;
+
+interface DimLike {
+  readonly tag?: string;
+  readonly value?: number;
+}
+
+function dimLength(dim: Dim | undefined): number | undefined {
+  if (dim === undefined) return undefined;
+  const raw = dim as unknown as DimLike;
+  return raw.tag === 'length' ? raw.value : undefined;
+}
+
+function makeFrame(width: number, height: number): M2PageFrame {
+  const edge = edgeMargin(width);
+  const left = edge;
+  const maxContent = width < 1280 ? 768 : 832;
+  const available = Math.max(1, width - left - edge);
+  const contentWidth = Math.min(available, maxContent);
+  const x = left + (available - contentWidth) / 2;
+  const top = 52 + edge;
+  const bottom = width <= 750 ? 24 : 0;
+  return {
+    x,
+    y: top,
+    width: contentWidth,
+    height: Math.max(1, height - top - bottom),
+    top: 24,
+    bottom,
+  };
+}
+
+function sampleItems(): readonly DownloadItemProjection[] {
+  return [
+    {
+      id: 'dl-done-1',
+      title: '已完成视频一 · 高清缓存',
+      coverAsset: 'm:101',
+      status: 'completed',
+      operation: 'play',
+      removeKind: 'delete',
+      metaText: '离线可用 · 1080P · 128 MB',
+      progress: 1,
+      visible: true,
+    },
+    {
+      id: 'dl-done-2',
+      title: '已完成音频二 · 仅音频',
+      coverAsset: 'm:102',
+      status: 'completed',
+      operation: 'play',
+      removeKind: 'delete',
+      metaText: '离线音频 · 18 MB',
+      progress: 1,
+      visible: true,
+    },
+    {
+      id: 'dl-active-3',
+      title: '下载中视频三 · 实时进度',
+      coverAsset: 'm:103',
+      status: 'downloading',
+      operation: 'pause',
+      removeKind: 'cancel',
+      metaText: '42% · 4.2 MB/s · 1080P',
+      progress: 0.42,
+      visible: true,
+    },
+    {
+      id: 'dl-paused-4',
+      title: '已暂停视频四 · 断点续传',
+      coverAsset: 'm:104',
+      status: 'paused',
+      operation: 'resume',
+      removeKind: 'cancel',
+      metaText: '已暂停 · 65% · 720P',
+      progress: 0.65,
+      visible: true,
+    },
+    {
+      id: 'dl-queued-5',
+      title: '排队中视频五 · 等待队列',
+      coverAsset: 'm:105',
+      status: 'queued',
+      operation: 'queued',
+      removeKind: 'cancel',
+      metaText: '等待下载 · 1080P',
+      progress: 0,
+      visible: true,
+    },
+    {
+      id: 'dl-failed-6',
+      title: '失败任务六 · 网络中断',
+      coverAsset: 'm:106',
+      status: 'failed',
+      operation: 'retry',
+      removeKind: 'cancel',
+      metaText: '下载中断',
+      progress: 0.12,
+      visible: true,
+    },
+  ];
+}
+
+function makeProjection(overrides: Partial<DownloadsProjection> = {}): DownloadsProjection {
+  const items = overrides.items ?? sampleItems();
+  const doneCount =
+    overrides.doneCount ?? items.filter((item) => item.status === 'completed').length;
+  const totalCount = overrides.totalCount ?? items.length;
+  const activeCount = overrides.activeCount ?? Math.max(0, totalCount - doneCount);
+  return {
+    known: true,
+    loading: false,
+    tab: 'all',
+    totalBytes: 512 * 1024 * 1024,
+    quotaBytes: 2 * GB,
+    usedLabel: '512 MB',
+    quotaLabel: '2 GB',
+    usageRatio: 0.25,
+    warning: false,
+    totalCount,
+    doneCount,
+    activeCount,
+    queueVisible: true,
+    coarse: false,
+    items,
+    ...overrides,
+  };
+}
+
+function makeLargeItems(count: number): readonly DownloadItemProjection[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `dl-bulk-${idx}`,
+    title: `批量缓存条目 #${idx + 1}`,
+    coverAsset: `m:${1000 + idx}`,
+    status: idx % 3 === 0 ? 'completed' : idx % 3 === 1 ? 'downloading' : 'paused',
+    operation: idx % 3 === 0 ? 'play' : idx % 3 === 1 ? 'pause' : 'resume',
+    removeKind: idx % 3 === 0 ? 'delete' : 'cancel',
+    metaText: idx % 3 === 0 ? '离线可用 · 1080P · 80 MB' : '50% · 1080P',
+    progress: idx % 3 === 0 ? 1 : 0.5,
+    visible: true,
+  }));
+}
+
+interface SpringEvent {
+  readonly id: number;
+  readonly value: number;
+  readonly snapped: boolean;
+}
+
+interface ElasticEvent {
+  readonly id: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly tx: number;
+  readonly ty: number;
+  readonly snapped: boolean;
+}
+
+interface MediaBindRecord {
+  readonly id: number;
+  readonly assetKey: string;
+  readonly role: MediaImageRole;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeMediaBindings: Map<number, MediaBindRecord>;
+  readonly activeCapabilities: Map<NodeHandle, number>;
+  readonly springEvents: SpringEvent[];
+  readonly elasticEvents: ElasticEvent[];
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  findButton(label: string): NodeHandle;
+  clickButton(label: string): NodeHandle;
+  hasText(text: string): boolean;
+  walkSubtree(node: NodeHandle): NodeHandle[];
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): TestHarness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeCapabilities = new Map<NodeHandle, number>();
+  const activeScrolls = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeMediaBindings = new Map<number, MediaBindRecord>();
+  const springEvents: SpringEvent[] = [];
+  const elasticEvents: ElasticEvent[] = [];
+
+  let nextScrollId = 1;
+  let nextSpringId = 1;
+  let nextElasticId = 1;
+  let nextMediaId = 1;
+
+  g.__lim_host_io = {
+    setNodeCapabilities(node, bits) {
+      if (bits > 0) activeCapabilities.set(node, bits);
+      else activeCapabilities.delete(node);
+    },
+    clearNodeCapabilities(node) {
+      activeCapabilities.delete(node);
+    },
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create(_slot, _config) {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      return id;
+    },
+    setBounds() {},
+    scrollTo() {},
+    animateTo() {},
+    cancel() {},
+    offset: () => [0, 0] as const,
+    destroy(id) {
+      activeScrolls.delete(id);
+    },
+  };
+
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<
+    number,
+    {
+      readonly slot: SlotHandle<'matrix'>;
+      readonly px: number;
+      readonly py: number;
+    }
+  >();
+
+  function writeElasticMatrix(id: number, sx: number, sy: number, tx: number, ty: number): void {
+    const rec = elasticSlots.get(id);
+    if (!rec) return;
+    const mat: Matrix3 =
+      sx === 1 && sy === 1 && tx === 0 && ty === 0
+        ? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        : [sx, 0, rec.px * (1 - sx) + tx, 0, sy, rec.py * (1 - sy) + ty, 0, 0, 1];
+    mock.core.engine.setSlot(rec.slot, mat);
+  }
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget(id, target) {
+      springEvents.push({ id, value: target, snapped: false });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    snapSpring(id, value) {
+      springEvents.push({ id, value, snapped: true });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot, _energySlot, params) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, {
+        slot: matrixSlot,
+        px: params.pivotX ?? 0,
+        py: params.pivotY ?? 0,
+      });
+      writeElasticMatrix(id, 1, 1, 0, 0);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      elasticEvents.push({ id, sx, sy, tx, ty, snapped: false });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    impulseElastic() {},
+    snapElastic(id, sx, sy, tx, ty) {
+      elasticEvents.push({ id, sx, sy, tx, ty, snapped: true });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_media_image = {
+    bind(_node, assetKey, role, _imageSlot, _alphaSlot, opts) {
+      const id = nextMediaId++;
+      activeMediaBindings.set(id, {
+        id,
+        assetKey,
+        role,
+        width: opts?.width,
+        height: opts?.height,
+      });
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update(id, assetKey, role, opts) {
+      if (!activeMediaBindings.has(id)) return false;
+      activeMediaBindings.set(id, {
+        id,
+        assetKey,
+        role,
+        width: opts?.width,
+        height: opts?.height,
+      });
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function walkSubtree(node: NodeHandle): NodeHandle[] {
+    const result: NodeHandle[] = [node];
+    for (const child of mock.core.engine.children(node)) {
+      result.push(...walkSubtree(child));
+    }
+    return result;
+  }
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (mock.core.engine.containsNode(node) && predicate(spec)) {
+        matches.push(node);
+      }
+    }
+    return matches;
+  }
+
+  function findButton(label: string): NodeHandle {
+    const matches = findA11yNodes((spec) => spec.role === A11yRole.Button && spec.label === label);
+    expect(matches).toHaveLength(1);
+    return matches[0]!;
+  }
+
+  function clickButton(label: string): NodeHandle {
+    const target = findButton(label);
+    expect(interactions.dispatchClick(target)).toBeTrue();
+    flushAll();
+    return target;
+  }
+
+  function hasText(text: string): boolean {
+    return (
+      findA11yNodes(
+        (spec) =>
+          (spec.role === A11yRole.Label || spec.role === A11yRole.Heading) && spec.label === text,
+      ).length > 0
+    );
+  }
+
+  function cleanup(): void {
+    setTestUiIntentSink(null);
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_media_image = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeSprings,
+    activeElastics,
+    activeMediaBindings,
+    activeCapabilities,
+    springEvents,
+    elasticEvents,
+    findA11yNodes,
+    findButton,
+    clickButton,
+    hasText,
+    walkSubtree,
+    cleanup,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+describe('DownloadsPageStore domain logic, batch state, quota presets & intents', () => {
+  test('normalizes tabs, resolves quota presets, derives warning/playAll/empty copy', () => {
+    expect(normalizeDownloadTab('completed')).toBe('completed');
+    expect(normalizeDownloadTab('active')).toBe('active');
+    expect(normalizeDownloadTab('all')).toBe('all');
+    expect(normalizeDownloadTab('unexpected')).toBe('all');
+
+    expect(resolveActiveQuotaGb(5 * GB, '5 GB')).toBe(5);
+    expect(resolveActiveQuotaGb(0, '10 GB')).toBe(10);
+    expect(resolveActiveQuotaGb(3 * GB, '3 GB')).toBeNull();
+
+    const intents: UiIntent[] = [];
+    const store = createDownloadsPageStore((intent) => intents.push(intent));
+
+    expect(store.showSkeleton()).toBeFalse();
+    expect(store.usageSummary()).toBe('已用 0 B / 2 GB');
+    expect(store.activeQuotaGb()).toBe(2);
+    expect(store.canClearAll()).toBeFalse();
+    expect(store.canPlayAll()).toBeFalse();
+    expect(store.canBatchManage()).toBeFalse();
+    expect(store.emptyTitle()).toBe('暂无离线缓存');
+    expect(store.emptyHint()).toBe(DOWNLOADS_EMPTY_HINT);
+
+    // Loading skeleton state
+    store.sync(
+      makeProjection({ known: false, loading: true, items: [], totalCount: 0, doneCount: 0 }),
+    );
+    expect(store.showSkeleton()).toBeTrue();
+    store.toggleQuotaExpanded();
+    expect(store.quotaExpanded()).toBeFalse();
+    store.enterBatchMode();
+    expect(store.batchMode()).toBeFalse();
+
+    // Loaded with warning (>= 90%) and playAll available
+    store.sync(
+      makeProjection({
+        known: true,
+        loading: false,
+        usageRatio: 0.94,
+        warning: false,
+        usedLabel: '1.88 GB',
+        quotaLabel: '2 GB',
+        queueVisible: true,
+      }),
+    );
+    expect(store.showSkeleton()).toBeFalse();
+    expect(store.warning()).toBeTrue();
+    expect(store.usageSummary()).toBe('已用 1.88 GB / 2 GB');
+    expect(store.canClearAll()).toBeTrue();
+    expect(store.canPlayAll()).toBeTrue();
+    expect(store.canBatchManage()).toBeTrue();
+    expect(store.tabs().map((t) => t.label)).toEqual(['全部 6', '已完成 2', '下载中 4']);
+
+    // Tab empty titles and playAll gating
+    store.sync(makeProjection({ tab: 'completed', items: [], totalCount: 2, doneCount: 2 }));
+    expect(store.emptyTitle()).toBe('暂无已完成的离线缓存');
+    expect(store.canPlayAll()).toBeTrue();
+
+    store.sync(makeProjection({ tab: 'active', items: [], totalCount: 2, doneCount: 2 }));
+    expect(store.emptyTitle()).toBe('当前没有进行中的下载任务');
+    expect(store.canPlayAll()).toBeFalse();
+
+    store.sync(makeProjection({ tab: 'all', doneCount: 1, queueVisible: true }));
+    expect(store.canPlayAll()).toBeFalse();
+
+    store.sync(makeProjection({ tab: 'all', doneCount: 3, queueVisible: false }));
+    expect(store.canPlayAll()).toBeFalse();
+
+    expect(intents).toEqual([]);
+  });
+
+  test('manages quota expansion, tab switches, single actions, and batch selection lifecycle', () => {
+    const intents: UiIntent[] = [];
+    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+
+    // Quota toggle + preset selection collapses panel and emits setQuota
+    store.toggleQuotaExpanded();
+    expect(store.quotaExpanded()).toBeTrue();
+    store.selectQuota(10);
+    expect(store.quotaExpanded()).toBeFalse();
+
+    // Clear all & play all
+    store.clearAll();
+    store.playAll();
+
+    // Single item actions
+    const [done1, , active3, paused4, queued5, failed6] = sampleItems();
+    store.openItem(done1!);
+    store.openItem(active3!);
+    store.pauseItem(active3!.id);
+    store.resumeItem(paused4!.id);
+    store.resumeItem(failed6!.id);
+    store.cancelItem(queued5!.id);
+    store.removeItem(done1!.id);
+    store.removeOrCancelItem(done1!);
+    store.removeOrCancelItem(failed6!);
+    store.removeOrCancelItem({ ...failed6!, removeKind: 'none' });
+
+    // Batch selection workflow
+    store.toggleBatchMode();
+    expect(store.batchMode()).toBeTrue();
+    // Clicking item body in batch mode selects instead of opening
+    store.openItem(paused4!);
+    store.toggleSelect(done1!.id);
+    // Selection order follows visible item order, not click order
+    expect(store.selectedIds()).toEqual(['dl-done-1', 'dl-paused-4']);
+    expect(store.selectedCount()).toBe(2);
+    expect(store.allSelected()).toBeFalse();
+
+    // Select all & deselect all
+    store.toggleSelectAll();
+    expect(store.allSelected()).toBeTrue();
+    expect(store.selectedCount()).toBe(6);
+    store.toggleSelectAll();
+    expect(store.allSelected()).toBeFalse();
+    expect(store.selectedCount()).toBe(0);
+
+    // removeSelected with empty selection is a no-op
+    store.removeSelected();
+
+    // Select two items and batch delete
+    store.toggleSelect(failed6!.id);
+    store.toggleSelect(active3!.id);
+    store.removeSelected();
+    expect(store.batchMode()).toBeFalse();
+    expect(store.selectedIds()).toEqual([]);
+
+    // Pruning stale selection when items shrink on sync
+    store.enterBatchMode();
+    store.toggleSelect(done1!.id);
+    store.toggleSelect(active3!.id);
+    store.sync(
+      makeProjection({
+        items: sampleItems().filter((item) => item.id !== active3!.id),
+      }),
+    );
+    expect(store.selectedIds()).toEqual(['dl-done-1']);
+    expect(store.batchMode()).toBeTrue();
+
+    // Switching tabs emits replace and exits batch mode
+    store.selectTab('completed');
+    expect(store.batchMode()).toBeFalse();
+    store.selectTab('active');
+    store.selectTab('all');
+
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'setQuota', quotaGb: 10 },
+      { kind: 'downloadAction', op: 'clearAll' },
+      { kind: 'downloadAction', op: 'playAll' },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'resume', id: 'dl-paused-4' },
+      { kind: 'downloadAction', op: 'resume', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-queued-5' },
+      { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
+      { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'removeBatch', ids: ['dl-active-3', 'dl-failed-6'] },
+      { kind: 'replace', route: 'downloads', params: { tab: 'completed' } },
+      { kind: 'replace', route: 'downloads', params: { tab: 'active' } },
+      { kind: 'replace', route: 'downloads' },
+    ]);
+  });
+});
+
+describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & lifecycle', () => {
+  test('renders storage summary card, quota preset Chips, 90% warning, clearAll, and 768dp centering', () => {
+    const harness = setupHarness(1360, 800);
+    activeHarness = harness;
+
+    const width = signal(1360);
+    const height = signal(800);
+    const viewportHeight = signal(800);
+    const frame = signal<M2PageFrame>(makeFrame(1360, 800));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createDownloadsPageStore(
+      (intent) => intents.push(intent),
+      makeProjection({
+        usedLabel: '1.85 GB',
+        quotaLabel: '2 GB',
+        quotaBytes: 2 * GB,
+        usageRatio: 0.925,
+        warning: true,
+      }),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        DownloadsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Content max width 768dp centered inside 832dp desktop frame
+    const geom = computeDownloadsContentGeometry(1360, frame());
+    expect(geom.contentWidth).toBe(DOWNLOADS_MAX_WIDTH);
+    expect(geom.paddingLeft).toBeCloseTo(frame().x + (frame().width - DOWNLOADS_MAX_WIDTH) / 2, 4);
+
+    // Desktop heading, usage summary, and 90% danger warning
+    expect(harness.hasText('离线缓存')).toBeTrue();
+    expect(harness.hasText('已用 1.85 GB / 2 GB')).toBeTrue();
+    expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeTrue();
+
+    // Verify 6dp progress bar fill uses danger color when warning === true
+    const allNodes = harness.walkSubtree(harness.root);
+    const progressBars = allNodes.filter((n) => {
+      const st = harness.mock.getNodeStyle(n);
+      const vis = harness.mock.getNodeVisual(n);
+      return dimLength(st?.size?.height) === 6 && (vis?.content?.length ?? 0) === 2;
+    });
+    expect(progressBars).toHaveLength(1);
+    const dangerBarOps = harness.mock.getNodeVisual(progressBars[0]!)?.content;
+    expect(dangerBarOps?.[1]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(LIGHT_PALETTE.danger) },
+    });
+
+    // Drop below 90% -> warning hides and bar fill switches to palette.cta
+    store.sync(
+      makeProjection({
+        usedLabel: '512 MB',
+        quotaLabel: '2 GB',
+        quotaBytes: 2 * GB,
+        usageRatio: 0.25,
+        warning: false,
+      }),
+    );
+    flushAll();
+    expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeFalse();
+    const normalBarOps = harness.mock.getNodeVisual(progressBars[0]!)?.content;
+    expect(normalBarOps?.[1]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(LIGHT_PALETTE.cta) },
+    });
+
+    // Quota presets are collapsed by default; click '上限 2 GB' to expand all 5 Chips
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '5 GB'),
+    ).toHaveLength(0);
+    harness.clickButton('上限 2 GB');
+
+    for (const label of ['1 GB', '2 GB', '5 GB', '10 GB', '20 GB']) {
+      const chipNode = harness.findButton(label);
+      expect(harness.a11yNodes.get(chipNode)?.selected).toBe(label === '2 GB');
+    }
+
+    // Select '5 GB' -> emits setQuota(5) and collapses preset Chip row
+    harness.clickButton('5 GB');
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '5 GB'),
+    ).toHaveLength(0);
+
+    // Click '清空全部' -> emits clearAll
+    harness.clickButton('清空全部');
+
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'setQuota', quotaGb: 5 },
+      { kind: 'downloadAction', op: 'clearAll' },
+    ]);
+
+    // Phone width (<= 750) hides desktop '离线缓存' heading inside card (TopBar handles title)
+    width(390);
+    height(844);
+    viewportHeight(844);
+    frame(makeFrame(390, 844));
+    flushAll();
+    expect(harness.hasText('离线缓存')).toBeFalse();
+    expect(harness.hasText('已用 512 MB / 2 GB')).toBeTrue();
+  });
+
+  test('drives 3-tab SegmentedControl, createTabContentFade, playAll, and all 5 task action states', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+
+    activeApp = mountLimApp(
+      (scope) =>
+        DownloadsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Verify all 6 thumbnail Images are bound with role 'thumbnail' and desktop width 104
+    expect(harness.activeMediaBindings.size).toBe(6);
+    for (const rec of harness.activeMediaBindings.values()) {
+      expect(rec.role).toBe('thumbnail');
+      expect(rec.width).toBe(104);
+    }
+
+    // Verify 3 tabs in SegmentedControl
+    const allTabs = harness.findA11yNodes((spec) => spec.role === A11yRole.Tab);
+    expect(allTabs).toHaveLength(3);
+    expect(allTabs.map((n) => harness.a11yNodes.get(n)?.label)).toEqual([
+      '全部 6',
+      '已完成 2',
+      '下载中 4',
+    ]);
+    expect(harness.a11yNodes.get(allTabs[0]!)?.selected).toBeTrue();
+
+    // Verify completed play badge (22dp circle, Position.Absolute) and hover scale to 26dp
+    const completedBody = harness.findButton('已完成视频一 · 高清缓存');
+    const findPlayBadges = (size: number) =>
+      harness.walkSubtree(completedBody).filter((n) => {
+        const st = harness.mock.getNodeStyle(n);
+        const vis = harness.mock.getNodeVisual(n);
+        return (
+          st?.position === harness.mock.core.taffy.Position.Absolute &&
+          dimLength(st.size?.width) === size &&
+          dimLength(st.size?.height) === size &&
+          vis?.shape?.kind === 'RRect'
+        );
+      });
+    expect(findPlayBadges(22)).toHaveLength(1);
+    harness.interactions.dispatchHover(completedBody);
+    flushAll();
+    expect(findPlayBadges(26)).toHaveLength(1);
+    harness.interactions.dispatchHover([]);
+    flushAll();
+    expect(findPlayBadges(22)).toHaveLength(1);
+
+    // Verify 3dp progress bars appear only on downloading/paused/queued (3 items), NOT completed/failed
+    const itemProgressBars = harness.walkSubtree(harness.root).filter((n) => {
+      const st = harness.mock.getNodeStyle(n);
+      const vis = harness.mock.getNodeVisual(n);
+      return dimLength(st?.size?.height) === 3 && (vis?.content?.length ?? 0) >= 1;
+    });
+    expect(itemProgressBars).toHaveLength(3);
+
+    // Verify 1dp horizontal dividers on sliced rows (5 dividers across 6 rows, inset 16dp)
+    const expectedRowW = computeDownloadsContentGeometry(1138, frame()).contentWidth;
+    const rowDividers = harness.walkSubtree(harness.root).filter((n) => {
+      const vis = harness.mock.getNodeVisual(n);
+      return (vis?.underlay ?? []).some(
+        (op) =>
+          op.op === 'shape' &&
+          op.geometry?.kind === 'Rect' &&
+          'x' in op.geometry.rect &&
+          op.geometry.rect.x === 16 &&
+          op.geometry.rect.y === 0 &&
+          op.geometry.rect.width === expectedRowW - 16 &&
+          op.geometry.rect.height === 1,
+      );
+    });
+    expect(rowDividers).toHaveLength(5);
+
+    // Click '全部连播'
+    harness.clickButton('全部连播');
+
+    // Interact with all 5 item states: completed (play + trash), downloading (detail + pause + cancel),
+    // paused (resume + cancel), queued (pause + cancel), failed (retry + cancel)
+    harness.clickButton('已完成视频一 · 高清缓存');
+    harness.clickButton('删除 已完成视频一 · 高清缓存');
+    harness.clickButton('下载中视频三 · 实时进度');
+    harness.clickButton('暂停 下载中视频三 · 实时进度');
+    harness.clickButton('取消 下载中视频三 · 实时进度');
+    harness.clickButton('继续 已暂停视频四 · 断点续传');
+    harness.clickButton('取消 已暂停视频四 · 断点续传');
+    harness.clickButton('暂停 排队中视频五 · 等待队列');
+    harness.clickButton('重试 失败任务六 · 网络中断');
+    harness.clickButton('取消 失败任务六 · 网络中断');
+
+    // Switch tab to 'completed' and sync -> verifies replace intent + 160ms content fade dip/target
+    harness.springEvents.length = 0;
+    expect(harness.interactions.dispatchClick(allTabs[1]!)).toBeTrue();
+    flushAll();
+    store.sync(
+      makeProjection({
+        tab: 'completed',
+        items: sampleItems().map((item) => ({ ...item, visible: item.status === 'completed' })),
+      }),
+    );
+    flushAll();
+
+    // createTabContentFade snapped to 0.45 and set target to 1.0 when !reduced
+    expect(
+      harness.springEvents.some((e) => e.snapped && Math.abs(e.value - 0.45) < 0.01),
+    ).toBeTrue();
+    expect(harness.springEvents.some((e) => !e.snapped && e.value === 1.0)).toBeTrue();
+
+    // Switch to 'active' under reducedMotion -> hides '全部连播' and snaps fade straight to 1.0
+    reduced(true);
+    flushAll();
+    harness.springEvents.length = 0;
+    expect(harness.interactions.dispatchClick(allTabs[2]!)).toBeTrue();
+    flushAll();
+    store.sync(
+      makeProjection({
+        tab: 'active',
+        items: sampleItems().map((item) => ({ ...item, visible: item.status !== 'completed' })),
+      }),
+    );
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部连播'),
+    ).toHaveLength(0);
+    expect(harness.springEvents.every((e) => e.snapped && e.value === 1.0)).toBeTrue();
+
+    // Switch back to 'all'
+    expect(harness.interactions.dispatchClick(allTabs[0]!)).toBeTrue();
+    flushAll();
+
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'playAll' },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
+      { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-active-3' },
+      { kind: 'downloadAction', op: 'resume', id: 'dl-paused-4' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-paused-4' },
+      { kind: 'downloadAction', op: 'pause', id: 'dl-queued-5' },
+      { kind: 'downloadAction', op: 'resume', id: 'dl-failed-6' },
+      { kind: 'downloadAction', op: 'cancel', id: 'dl-failed-6' },
+      { kind: 'replace', route: 'downloads', params: { tab: 'completed' } },
+      { kind: 'replace', route: 'downloads', params: { tab: 'active' } },
+      { kind: 'replace', route: 'downloads' },
+    ]);
+  });
+
+  test('executes full batch management flow (enter, checkbox/body toggle, select all, removeBatch)', () => {
+    const harness = setupHarness(1024, 800);
+    activeHarness = harness;
+
+    const width = signal(1024);
+    const height = signal(800);
+    const viewportHeight = signal(800);
+    const frame = signal<M2PageFrame>(makeFrame(1024, 800));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const intents: UiIntent[] = [];
+    const store = createDownloadsPageStore((intent) => intents.push(intent), makeProjection());
+
+    activeApp = mountLimApp(
+      (scope) =>
+        DownloadsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Enter batch mode
+    harness.clickButton('批量管理');
+    expect(harness.findButton('完成')).toBeDefined();
+    expect(harness.findButton('全选')).toBeDefined();
+    expect(harness.hasText('已选 0 / 6')).toBeTrue();
+
+    // Single-row trash button is hidden while in batch mode
+    expect(
+      harness.findA11yNodes(
+        (s) => s.role === A11yRole.Button && s.label === '删除 已完成视频一 · 高清缓存',
+      ),
+    ).toHaveLength(0);
+
+    // Disabled '删除所选 (0)' ignores click
+    harness.clickButton('删除所选 (0)');
+    expect(intents).toEqual([]);
+
+    // Toggle item via checkbox button and another via body click
+    harness.clickButton('选择 已完成视频一 · 高清缓存');
+    harness.clickButton('失败任务六 · 网络中断');
+    expect(harness.hasText('已选 2 / 6')).toBeTrue();
+    expect(harness.findButton('删除所选 (2)')).toBeDefined();
+    expect(intents).toEqual([]);
+
+    // Select all -> label flips to '取消全选'
+    harness.clickButton('全选');
+    expect(harness.hasText('已选 6 / 6')).toBeTrue();
+    expect(harness.findButton('取消全选')).toBeDefined();
+    expect(harness.findButton('删除所选 (6)')).toBeDefined();
+
+    // Deselect one item -> back to '全选' and count 5
+    harness.clickButton('选择 排队中视频五 · 等待队列');
+    expect(harness.findButton('全选')).toBeDefined();
+    expect(harness.hasText('已选 5 / 6')).toBeTrue();
+
+    // Batch delete -> emits removeBatch with 5 ordered IDs and exits batch mode
+    harness.clickButton('删除所选 (5)');
+    expect(store.batchMode()).toBeFalse();
+    expect(harness.findButton('批量管理')).toBeDefined();
+    expect(intents).toEqual([
+      {
+        kind: 'downloadAction',
+        op: 'removeBatch',
+        ids: ['dl-done-1', 'dl-done-2', 'dl-active-3', 'dl-paused-4', 'dl-failed-6'],
+      },
+    ]);
+  });
+
+  test('slices long lists via VirtualList viewport window and releases offscreen media bindings', () => {
+    const harness = setupHarness(1024, 640);
+    activeHarness = harness;
+
+    const width = signal(1024);
+    const height = signal(640);
+    const viewportHeight = signal(640);
+    const frame = signal<M2PageFrame>(makeFrame(1024, 640));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const bulk = makeLargeItems(60);
+    const store = createDownloadsPageStore(
+      () => {},
+      makeProjection({ items: bulk, totalCount: 60, doneCount: 20, activeCount: 40 }),
+    );
+
+    let listCtrl: VirtualListController | null = null;
+    activeApp = mountLimApp(
+      (scope) =>
+        DownloadsView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+          onListController: (ctrl) => {
+            listCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(listCtrl).not.toBeNull();
+    const initialWin = listCtrl!.window();
+    expect(initialWin.startIndex).toBe(0);
+    expect(initialWin.endIndex).toBeGreaterThan(0);
+    expect(initialWin.endIndex).toBeLessThan(20);
+    expect(initialWin.topSpacer).toBe(0);
+    expect(initialWin.bottomSpacer).toBeGreaterThan(0);
+    expect(harness.activeMediaBindings.size).toBe(initialWin.endIndex - initialWin.startIndex);
+
+    // Scroll deep into the 60-item list -> window shifts and recycles offscreen Image bindings
+    listCtrl!.scrollToOffset(2800);
+    flushAll();
+    const midWin = listCtrl!.window();
+    expect(midWin.startIndex).toBeGreaterThan(15);
+    expect(midWin.endIndex).toBeLessThan(60);
+    expect(midWin.topSpacer).toBeGreaterThan(0);
+    expect(midWin.bottomSpacer).toBeGreaterThan(0);
+    expect(harness.activeMediaBindings.size).toBe(midWin.endIndex - midWin.startIndex);
+
+    const mountedAssetKeys = Array.from(harness.activeMediaBindings.values()).map(
+      (r) => r.assetKey,
+    );
+    expect(mountedAssetKeys).not.toContain('m:1000');
+    expect(mountedAssetKeys).toContain(`m:${1000 + midWin.startIndex}`);
+  });
+
+  test('renders skeleton state, tab-specific EmptyState, dark/light themes, narrow 420dp layout, and zero leaks on unmount', () => {
+    const harness = setupHarness(1280, 800);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+
+    const address = signal<DownloadsPageAddress>({
+      route: 'downloads',
+      w: 1280,
+      h: 800,
+      dpr: 2,
+      top: 52,
+      bottom: 0,
+      mini: 0,
+      viewportHeight: 800,
+      failed: false,
+      generation: '1',
+      params: null,
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: true,
+      coarse: false,
+      snapshot: {
+        empty: true,
+        hasGrid: false,
+        next: false,
+        pending: true,
+        authenticated: true,
+        userId: '1',
+        frame: makeFrame(1280, 800),
+        downloadsData: makeProjection({
+          known: false,
+          loading: true,
+          items: [],
+          totalCount: 0,
+          doneCount: 0,
+          activeCount: 0,
+        }),
+      },
+    });
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    let mounted!: ReturnType<typeof mountDownloadsPage>;
+    activeApp = mountLimApp(
+      (scope) => {
+        mounted = mountDownloadsPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return mounted.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Skeleton state: desktop heading visible, 0 Image bindings, 0 interactive row buttons
+    expect(harness.hasText('离线缓存')).toBeTrue();
+    expect(harness.activeMediaBindings.size).toBe(0);
+    expect(harness.findA11yNodes((s) => s.role === A11yRole.Tab)).toHaveLength(0);
+
+    // Transition to loaded empty across all 3 tabs
+    const syncProjection = (
+      proj: DownloadsProjection,
+      w = address().w,
+      h = address().h,
+      coarse = proj.coarse,
+    ) => {
+      const nextAddr: DownloadsPageAddress = {
+        ...address(),
+        w,
+        h,
+        viewportHeight: h,
+        loading: proj.loading,
+        coarse,
+        snapshot: {
+          ...address().snapshot!,
+          pending: proj.loading,
+          empty: proj.items.length === 0,
+          frame: makeFrame(w, h),
+          downloadsData: proj,
+        },
+      };
+      address(nextAddr);
+      mounted.sync(nextAddr);
+      flushAll();
+    };
+
+    for (const [tab, expectedTitle] of [
+      ['all', '暂无离线缓存'],
+      ['completed', '暂无已完成的离线缓存'],
+      ['active', '当前没有进行中的下载任务'],
+    ] as const) {
+      syncProjection(
+        makeProjection({
+          known: true,
+          loading: false,
+          tab,
+          items: [],
+          totalCount: 0,
+          doneCount: 0,
+          activeCount: 0,
+        }),
+      );
+      expect(harness.hasText(expectedTitle)).toBeTrue();
+      expect(harness.hasText(DOWNLOADS_EMPTY_HINT)).toBeTrue();
+    }
+
+    // Verify light vs dark surface color on 16dp outlined Cards
+    const findRadius16Cards = () =>
+      harness.walkSubtree(harness.root).filter((n) => {
+        const vis = harness.mock.getNodeVisual(n);
+        return (
+          vis?.shape !== undefined &&
+          vis.shape.kind === 'RRect' &&
+          'radius' in vis.shape &&
+          vis.shape.radius === DOWNLOADS_CARD_RADIUS &&
+          (vis.underlay?.length ?? 0) === 2
+        );
+      });
+
+    const lightCards = findRadius16Cards();
+    expect(lightCards.length).toBeGreaterThanOrEqual(2);
+    expect(harness.mock.getNodeVisual(lightCards[0]!)?.underlay?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(LIGHT_PALETTE.surface) },
+    });
+
+    dark(true);
+    flushAll();
+    expect(harness.mock.getNodeVisual(lightCards[0]!)?.underlay?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f(DARK_PALETTE.surface) },
+    });
+
+    // Populate items and resize into narrow <= 420dp phone layout (72dp thumbnail, 44dp controls)
+    syncProjection(makeProjection({ coarse: true }), 390, 844, true);
+    expect(harness.activeMediaBindings.size).toBe(6);
+    for (const rec of harness.activeMediaBindings.values()) {
+      expect(rec.role).toBe('thumbnail');
+      expect(rec.width).toBe(72);
+    }
+    expect(computeDownloadItemHeight(390, true, sampleItems()[0])).toBeGreaterThanOrEqual(120);
+
+    // Click an item via mounted page -> hits global test intent sink
+    const staleBtn = harness.clickButton('已完成视频一 · 高清缓存');
+    expect(intents).toEqual([{ kind: 'downloadAction', op: 'play', id: 'dl-done-1' }]);
+
+    // Expand quota presets and enter batch mode before unmounting to stress-test full cleanup
+    harness.clickButton('上限 2 GB');
+    harness.clickButton('批量管理');
+    expect(harness.activeSprings.size).toBeGreaterThan(0);
+    expect(harness.activeElastics.size).toBeGreaterThan(0);
+
+    // Unmount entire Scope -> ZERO leaks across every engine/motion/scroll/media/a11y resource!
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.liveEffectCount()).toBe(0);
+    expect(harness.mock.liveReactiveCount()).toBe(0);
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.activeSprings.size).toBe(0);
+    expect(harness.activeElastics.size).toBe(0);
+    expect(harness.activeMediaBindings.size).toBe(0);
+    expect(harness.activeCapabilities.size).toBe(0);
+    expect(
+      Array.from(harness.a11yNodes.keys()).filter((n) => harness.mock.core.engine.containsNode(n)),
+    ).toHaveLength(0);
+
+    // Stale clicks on previously mounted handles must not dispatch anything
+    intents.length = 0;
+    expect(harness.interactions.dispatchClick(staleBtn)).toBeFalse();
+    expect(intents).toEqual([]);
+  });
+
+  test('mountDownloadsPage falls back to legacy snapshot fields when downloadsData is absent', () => {
+    const harness = setupHarness(800, 700);
+    activeHarness = harness;
+
+    const address = signal<DownloadsPageAddress>({
+      route: 'downloads',
+      w: 800,
+      h: 700,
+      dpr: 2,
+      top: 52,
+      bottom: 0,
+      mini: 0,
+      viewportHeight: 700,
+      failed: false,
+      generation: '1',
+      params: { tab: 'completed' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      coarse: false,
+      snapshot: {
+        empty: true,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+        library: {
+          downloads: { count: 4, done: 2, known: true, usage: 0.92 },
+          folderId: '',
+          organize: false,
+          records: 0,
+          missing: false,
+          login: false,
+        },
+      },
+    });
+    const dark = signal(false);
+    const reduced = signal(true);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountDownloadsPage(scope, {
+          address,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.hasText(DOWNLOADS_WARNING_TEXT)).toBeTrue();
+    expect(harness.hasText('暂无已完成的离线缓存')).toBeTrue();
+    const tabs = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
+    expect(tabs.map((n) => harness.a11yNodes.get(n)?.label)).toEqual([
+      '全部 4',
+      '已完成 2',
+      '下载中 2',
+    ]);
+    expect(harness.a11yNodes.get(tabs[1]!)?.selected).toBeTrue();
+  });
+});

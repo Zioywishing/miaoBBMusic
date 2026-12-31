@@ -677,23 +677,16 @@ pub(crate) fn disclosure(
 }
 
 pub enum Avatar<'a> {
-    Profile(Color),
     Initial(&'a str, f32),
     Creator(&'a str, f32),
 }
 pub fn avatar(ui: &mut Ui<'_>, x: f32, y: f32, d: f32, url: &str, style: Avatar<'_>) {
     let p = ui.p;
     let r = d * 0.5;
-    let profile = matches!(style, Avatar::Profile(_));
-    let bg = if let Avatar::Profile(color) = style {
-        color
-    } else {
-        p.soft
-    };
-    ui.rect(x, y, d, d, r, bg);
+    let profile = false;
+    ui.rect(x, y, d, d, r, p.soft);
     let mut icon_size = d * 0.5;
     let text = match style {
-        Avatar::Profile(_) => None,
         Avatar::Creator("", _) => {
             icon_size = 17.6;
             None

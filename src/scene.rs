@@ -327,7 +327,6 @@ pub struct Scene {
     pub tile_captions: lim_text::LayoutCache<(bool, Option<usize>, bool, Color, Color)>,
     pub tile_labels: lim_text::LayoutCache<sk::textlayout::TextStyle>,
     pub library_text: lim_text::LayoutCache<crate::library_ui::LibraryStyle>,
-    pub settings_text: lim_text::LayoutCache<crate::settings_ui::SettingsStyle>,
     pub router: lim_input_router::TopologyRouter,
     pub field: Option<(NodeId, f32, Color, Color, String)>,
     pub show_field: bool,
@@ -459,7 +458,6 @@ impl Scene {
             tile_captions: lim_text::LayoutCache::new(96, 512),
             tile_labels: lim_text::LayoutCache::new(144, 160),
             library_text: lim_text::LayoutCache::new(160, 512),
-            settings_text: lim_text::LayoutCache::new(192, 512),
             occluded: engine.create_slot(0.),
             search_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
@@ -909,7 +907,6 @@ impl Scene {
         self.tile_labels.clear();
         self.tile_captions.clear();
         self.library_text.clear();
-        self.settings_text.clear();
     }
 
     pub(crate) fn release_widget(&mut self, engine: &mut UiEngine, parent: NodeId) -> Result<()> {

@@ -156,6 +156,63 @@ impl Bench {
         self.app.pointer_down(&mut self.engine, x, y);
         self.app.pointer_up(&mut self.engine, x, y);
     }
+
+    fn ts_first_scroll_node_and_id(&self) -> Option<(NodeId, u32)> {
+        let store = self.app.scene.script.scroll_store().borrow();
+        let mut stack = vec![self.app.scene.root];
+        while let Some(node) = stack.pop() {
+            if let Some(id) = store.find_by_node(node) {
+                return Some((node, id));
+            }
+            if let Ok(children) = self.engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        None
+    }
+
+    fn ts_clickable_nodes(&mut self) -> Vec<(NodeId, Rect)> {
+        let mut nodes = Vec::new();
+        let mut stack = vec![self.app.scene.root];
+        let reg = self.app.scene.script.interaction_registry().borrow();
+        while let Some(node) = stack.pop() {
+            if reg
+                .node_capabilities(node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+            {
+                nodes.push(node);
+            }
+            if let Ok(children) = self.engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        drop(reg);
+        let mut out = Vec::new();
+        for node in nodes {
+            if let Some(rect) = self.app.scene.bounds(&mut self.engine, node)
+                && rect.width() > 0.5
+                && rect.height() > 0.5
+            {
+                out.push((node, rect));
+            }
+        }
+        out.sort_by(|a, b| {
+            a.1.top
+                .total_cmp(&b.1.top)
+                .then_with(|| a.1.left.total_cmp(&b.1.left))
+        });
+        out
+    }
+
+    fn ts_hit_clickable(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        let snap = self.engine.spatial_snapshot(VP).ok()?;
+        let reg = self.app.scene.script.interaction_registry().borrow();
+        snap.hit_test(sk::Point::new(x, y)).into_iter().find_map(|h| {
+            reg.node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                .then_some(h.node)
+        })
+    }
 }
 
 fn assert_rect(app: &App, expected: [f32; 4]) {
@@ -213,21 +270,60 @@ fn momentum_survives_rebuild_and_menu_intercepts_background_input() {
     b.resize(390., 616., 1.);
     b.app.navigate(&mut b.engine, Route::root("settings"), true);
     b.settled();
+    let (_, sid) = b
+        .ts_first_scroll_node_and_id()
+        .expect("settings pure TS ScrollView");
     b.app.pointer_down(&mut b.engine, 280., 600.);
     b.app.pointer_move(&mut b.engine, 280., 494.);
-    assert!(b.app.scene.lanes["page"].state.is_dragging());
-    let y = b.app.scene.lanes["page"].state.offset()[1];
+    assert!(
+        b.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .get(sid)
+            .unwrap()
+            .state
+            .is_dragging()
+    );
+    let y = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(sid)
+        .unwrap()[1];
     assert!(y > 0.);
     b.app.invalidate();
     b.draw();
     b.app.pointer_move(&mut b.engine, 280., 380.);
-    assert!(b.app.scene.lanes["page"].state.offset()[1] > y);
+    assert!(
+        b.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .offset(sid)
+            .unwrap()[1]
+            > y
+    );
     b.app.pointer_up(&mut b.engine, 280., 380.);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.cancel();
-        Ok(())
-    });
-    let pos = b.app.scene.lanes["page"].state.offset();
+    b.app
+        .scene
+        .script
+        .scroll_store()
+        .borrow_mut()
+        .cancel(sid, &mut b.engine)
+        .unwrap();
+    let pos = b
+        .app
+        .scene
+        .script
+        .scroll_store()
+        .borrow()
+        .offset(sid)
+        .unwrap();
     b.app.dispatch(
         &mut b.engine,
         Action::Menu(vec![Button::new("设置", Action::Back)]),
@@ -235,11 +331,29 @@ fn momentum_survives_rebuild_and_menu_intercepts_background_input() {
     b.draw();
     b.app.pointer_move(&mut b.engine, 82., 100.);
     b.app.wheel(&mut b.engine, 180.);
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), pos);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .offset(sid)
+            .unwrap(),
+        pos
+    );
     assert!(b.app.key(&mut b.engine, Key::Escape));
     assert!(b.app.modal.is_none());
     b.draw();
-    assert_eq!(b.app.scene.lanes["page"].state.offset(), pos);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .scroll_store()
+            .borrow()
+            .offset(sid)
+            .unwrap(),
+        pos
+    );
 }
 
 #[test]
@@ -1493,13 +1607,19 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
     b.tap(100., 208.);
     b.settled();
     assert_eq!(b.app.screen.route.params["section"], "appearance");
-    assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Menu(opts) if opts.len() == 5))
-    );
+    // Click the TS glass-mode selector pill button below the 3 theme preview cards -> opens 5-option menu.
+    let glass_btn = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top >= 220. && (r.height() - 44.).abs() < 2.)
+        .expect("appearance glass mode selector")
+        .1
+        .center();
+    b.tap(glass_btn.x, glass_btn.y);
+    b.draw();
+    assert!(matches!(&b.app.modal, Some(Modal::Menu(opts, _)) if opts.len() == 5));
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.settled();
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert!(b.app.screen.route.params["section"].is_null());
@@ -1540,10 +1660,31 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
         b.tap(x, 164.);
         b.settled();
         assert_eq!(b.app.screen.route.name, dest, "shortcut tap at x={x}");
-        // Leaving Me must clean up all Me Scope-owned native resources immediately
-        // (only persistent NavigationBar's 2 lens/lift controllers remain mounted).
-        assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+        // Leaving Me must clean up all Me Scope-owned native resources immediately.
+        // Downloads is also a pure TS native page with its own VirtualList ScrollView (1 scroll).
+        let expected_scrolls = usize::from(dest == "downloads");
+        assert_eq!(
+            b.app.scene.script.scroll_store().borrow().len(),
+            expected_scrolls
+        );
+        if dest != "downloads" {
+            assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+        }
+        // Downloads mounts its own SegmentedControl + tab-fade motion controllers (2)
+        // in addition to the persistent NavigationBar's 2 lens/lift controllers.
+        let expected_motions = if dest == "downloads" { 4 } else { 2 };
+        assert_eq!(
+            b.app
+                .scene
+                .script
+                .motion_store()
+                .borrow()
+                .total_controllers(),
+            expected_motions
+        );
+        assert!(b.app.back(&mut b.engine));
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "me");
         assert_eq!(
             b.app
                 .scene
@@ -1553,9 +1694,6 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
                 .total_controllers(),
             2
         );
-        assert!(b.app.back(&mut b.engine));
-        b.settled();
-        assert_eq!(b.app.screen.route.name, "me");
     }
 
     // Real click on Profile row: guest session navigates to login (y = 28 + 32 = 60).
@@ -4090,29 +4228,29 @@ fn following_and_messages_pin_top_headers_while_scrolling() {
         "following tabs must stay pinned while scrolling: before={before}, after={after}"
     );
 
-    // Messages page pins message category tabs while scrolling the message list.
+    // Messages page pins message category tabs while scrolling the TS VirtualList.
     b.app
         .navigate(&mut b.engine, Route::root("messages"), false);
     b.settled();
-    let msg_tab_top = |b: &mut Bench| {
-        let node = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&node, act)| {
-                matches!(act, Action::Replace(r) if r.name == "messages").then_some(node)
-            })
-            .expect("messages tab");
-        b.app.scene.bounds(&mut b.engine, node).unwrap().top
-    };
-    let msg_before = msg_tab_top(&mut b);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.jump_to([0., 240.])?;
-        Ok(())
-    });
+    let msg_tab = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top < 120. && (r.height() - 44.).abs() < 2. && r.left >= 80.)
+        .expect("messages sticky TS tab")
+        .0;
+    let msg_before = b.app.scene.bounds(&mut b.engine, msg_tab).unwrap().top;
+    let (_, msg_sid) = b
+        .ts_first_scroll_node_and_id()
+        .expect("messages VirtualList scroll");
+    b.app
+        .scene
+        .script
+        .scroll_store()
+        .borrow_mut()
+        .scroll_to(msg_sid, &mut b.engine, [0., 240.])
+        .unwrap();
     b.draw();
-    let msg_after = msg_tab_top(&mut b);
+    let msg_after = b.app.scene.bounds(&mut b.engine, msg_tab).unwrap().top;
     assert!(
         (msg_before - msg_after).abs() < 0.5,
         "messages tabs must stay pinned while scrolling: before={msg_before}, after={msg_after}"
@@ -4162,11 +4300,15 @@ fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
         b.app.navigate(&mut b.engine, route, false);
         b.draw();
         let back = find_back(&mut b);
-        let lane = b.app.scene.lanes["page"].node;
-        let page_layer = b.engine.parent(lane).unwrap().unwrap();
+        let (scroll_node, _) = b
+            .ts_first_scroll_node_and_id()
+            .expect("TS ScrollView node");
+        let fg = b.app.scene.composition.peek().unwrap().foreground;
+        let page_layer = b.engine.parent(fg).unwrap().unwrap();
         assert!(
-            has_ancestor(&b.engine, back, page_layer),
-            "TS TopBar back button must share the animated pageLayer parent with the scroll lane"
+            has_ancestor(&b.engine, back, page_layer)
+                && has_ancestor(&b.engine, scroll_node, page_layer),
+            "TS TopBar back button and TS ScrollView must share the animated pageLayer parent"
         );
         let start = b.app.scene.bounds(&mut b.engine, back).unwrap();
         b.settled();
@@ -4651,18 +4793,28 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
         false
     );
 
-    let like_action = b
-        .app
-        .scene
-        .order
-        .iter()
-        .filter_map(|node| b.app.scene.actions.get(node))
+    let like_action = (0..4)
+        .map(|control_index| {
+            crate::m2_projection::resolve_message_action(
+                &crate::bindings::ui_intents::MessageActionOp::Control {
+                    index: 0,
+                    control_index,
+                },
+                &b.app.screen.page,
+            )
+        })
         .find(|a| matches!(a, Action::Run("comments.like", _)))
-        .cloned()
-        .expect("messages page must expose comments.like button");
+        .expect("messages page must resolve comments.like button");
 
-    // Dispatch optimistic like: UI flips to liked immediately before the host completes.
-    b.app.dispatch(&mut b.engine, like_action.clone());
+    // Verify clicking the rendered TS "赞" button (controls[0], height <= 36dp) dispatches optimistic comments.like.
+    let like_btn = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top >= 110. && r.top <= 340. && r.width() <= 96. && r.height() <= 36.)
+        .expect("messages TS like button")
+        .1
+        .center();
+    b.tap(like_btn.x, like_btn.y);
     assert_eq!(b.app.screen.page.extra["items"][0]["target"]["liked"], true);
     assert!(b.app.optimistic.is_some());
 
@@ -4768,20 +4920,32 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
         .navigate(&mut b.engine, Route::root("messages"), false);
     b.settled();
 
-    let reply_action = b
-        .app
-        .scene
-        .order
-        .iter()
-        .filter_map(|node| b.app.scene.actions.get(node))
-        .find(|a| matches!(a,Action::Go(r) if r.params["autoReply"]==true))
-        .cloned()
+    let reply_action = (0..4)
+        .map(|control_index| {
+            crate::m2_projection::resolve_message_action(
+                &crate::bindings::ui_intents::MessageActionOp::Control {
+                    index: 0,
+                    control_index,
+                },
+                &b.app.screen.page,
+            )
+        })
+        .find(|a| matches!(a, Action::Go(r) if r.params["autoReply"] == true))
         .expect("messages reply row must expose 回复 button");
     assert!(
         matches!(&reply_action, Action::Go(r) if r.name == "detail" && r.params["autoReply"] == true)
     );
 
-    b.app.dispatch(&mut b.engine, reply_action);
+    // Tap the rendered TS "回复" button (controls[1], second compact control button in row 0, height <= 36dp).
+    let reply_btn = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .filter(|(_, r)| r.top >= 110. && r.top <= 340. && r.width() <= 96. && r.height() <= 36.)
+        .nth(1)
+        .expect("messages TS reply button")
+        .1
+        .center();
+    b.tap(reply_btn.x, reply_btn.y);
     b.settled();
 
     assert_eq!(b.app.screen.route.name, "detail");
@@ -5137,34 +5301,37 @@ fn settings_links_survive_neighbor_data_changes_and_unregister_on_section_exit()
     b.app
         .navigate(&mut b.engine, Route::root("settings"), false);
     b.settled();
-    let plan = b.app.scene.composition.peek().unwrap();
-    let hit = plan.outlets["settings.appearance"];
-    let icons = plan.outlets["settings.appearance.icons"];
-    let before = b.engine.children(icons).unwrap().to_vec();
-    assert!(!before.is_empty());
-    let glyphs = b.engine.children(before[0]).unwrap().to_vec();
-    assert!(!glyphs.is_empty());
-    let binding = b.app.scene.target(&mut b.engine, hit).unwrap();
-    let expected = Action::Go(Route::new("settings", json!({"section":"appearance"})));
-    assert_eq!(b.app.scene.bound(&binding), Some(&expected));
+    // First 56dp Settings hub link row ("外观") below the 84dp account card.
+    let (hit, before_rect) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| (r.height() - 56.).abs() < 1. && r.width() >= 300. && r.top >= 140.)
+        .expect("settings appearance TS ListRow");
     for count in [73, 0, 88] {
         b.app.screen.edit().extra["blocklist"] = json!({"keywords":vec!["example";count]});
         b.app.invalidate();
         b.draw();
-        let view = b.app.scene.composition.peek().unwrap();
-        assert_eq!(view.outlets["settings.appearance"], hit);
-        assert_eq!(view.outlets["settings.appearance.icons"], icons);
-        assert_eq!(b.engine.children(icons).unwrap(), before);
-        assert_eq!(b.engine.children(before[0]).unwrap(), glyphs);
-        assert_eq!(b.app.scene.bound(&binding), Some(&expected));
+        assert!(b.engine.contains_node(hit));
+        assert_eq!(b.app.scene.bounds(&mut b.engine, hit), Some(before_rect));
+        assert_eq!(
+            b.ts_hit_clickable(before_rect.center_x(), before_rect.center_y()),
+            Some(hit)
+        );
     }
-    let point = b.app.scene.bounds(&mut b.engine, hit).unwrap().center();
+    let point = before_rect.center();
     b.tap(point.x, point.y);
     b.settled();
     assert_eq!(b.app.screen.param("section"), "appearance");
-    assert!(b.app.scene.bound(&binding).is_none());
     assert!(!b.engine.contains_node(hit));
-    assert!(!b.engine.contains_node(before[0]));
+    assert!(
+        b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .node_capabilities(hit)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -5181,61 +5348,57 @@ fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
         let page = b.app.screen.edit();
         page.extra = json!({"auth":auth});
         page.failure = None;
-        if qr {
-            page.account.qr = Some("http://127.0.0.1/qr".into());
-        }
+        page.account.qr = qr.then(|| "http://127.0.0.1/qr".into());
         b.app.invalidate();
         b.draw();
     };
     show(&mut b, json!({"status":"waiting"}), true);
-    let button = b
-        .app
-        .scene
-        .actions
-        .iter()
-        .find_map(|(&id, action)| {
-            matches!(action, Action::Run("auth.pollQrLogin", _)).then_some(id)
-        })
-        .unwrap();
-    let old = b.app.scene.target(&mut b.engine, button).unwrap();
-    let code = b.app.scene.composition.peek().unwrap().outlets["login.code"];
-    assert!(!b.engine.children(code).unwrap().is_empty());
+    assert_eq!(
+        b.app.scene.script.media_images().borrow().len(),
+        1,
+        "waiting QR must bind MediaImageStore QR role"
+    );
+    let (refresh_btn, _) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| (r.width() - 152.).abs() < 2. && (r.height() - 44.).abs() < 2.)
+        .expect("QR refresh TS button");
+
     show(&mut b, json!({"status":"expired"}), true);
-    assert!(b.app.scene.bound(&old).is_none());
+    assert_eq!(
+        b.app.scene.script.media_images().borrow().len(),
+        0,
+        "expired QR must release MediaImageStore binding and show placeholder icon"
+    );
+    assert!(b.engine.contains_node(refresh_btn));
+
+    show(
+        &mut b,
+        json!({"status":"authenticated","user":{"id":42,"name":"喵春"}}),
+        false,
+    );
+    assert!(!b.engine.contains_node(refresh_btn));
+    let links: Vec<_> = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .filter(|(_, r)| (r.height() - 56.).abs() < 1. && r.width() >= 300.)
+        .collect();
+    assert_eq!(links.len(), 4, "signed-in login must render 4 quick links");
+    let (link, bounds) = links[1]; // "云端历史"
+    assert!((bounds.height() - 56.).abs() < 0.5);
+    assert_eq!(b.ts_hit_clickable(bounds.center_x(), bounds.center_y()), Some(link));
+
+    show(&mut b, json!({"status":"anonymous"}), false);
+    assert!(!b.engine.contains_node(link));
     assert!(
         b.app
             .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("auth.startQrLogin", _)))
+            .script
+            .interaction_registry()
+            .borrow()
+            .node_capabilities(link)
+            .is_empty()
     );
-    show(
-        &mut b,
-        json!({"status":"authenticated","user":{"id":42}}),
-        false,
-    );
-    assert!(!b.engine.contains_node(code));
-    let plan = b.app.scene.composition.peek().unwrap();
-    let link = plan.outlets["login.history"];
-    let icon = plan.outlets["login.history.icons"];
-    let binding = b.app.scene.target(&mut b.engine, link).unwrap();
-    assert_eq!(
-        b.app.scene.bound(&binding),
-        Some(&Action::Go(Route::new("history", json!({"tab":"cloud"}))))
-    );
-    let bounds = b.app.scene.bounds(&mut b.engine, link).unwrap();
-    assert_eq!(bounds.height(), 56.);
-    assert_eq!(
-        b.app
-            .scene
-            .hit(&mut b.engine, bounds.center_x(), bounds.center_y())
-            .map(|v| v.binding_id),
-        Some(link)
-    );
-    show(&mut b, json!({"status":"anonymous"}), false);
-    assert!(b.app.scene.bound(&binding).is_none());
-    assert!(!b.engine.contains_node(icon));
-    assert!(!b.engine.contains_node(link));
 }
 
 #[test]
@@ -5308,9 +5471,30 @@ fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
     b.app
         .navigate(&mut b.engine, Route::root("downloads"), false);
     b.settled();
-    for tab in ["active", "completed", "all"] {
-        let id=b.app.scene.actions.iter().find_map(|(&id,a)|matches!(a, Action::Replace(r) if r.name=="downloads" && r.params["tab"].as_str().unwrap_or("all")==tab).then_some(id)).unwrap();
-        let p = b.app.scene.bounds(&mut b.engine, id).unwrap().center();
+    // Locate the 3 horizontally aligned SegmentedControl tab buttons ("全部", "已完成", "下载中").
+    let mut tabs: Vec<_> = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .filter(|(_, r)| r.top >= 150. && r.top <= 340. && r.width() >= 60. && r.width() <= 130.)
+        .collect();
+    // Group by row (same top within 2dp) and pick the 3-item segmented row.
+    let mut seg_row: Vec<Rect> = Vec::new();
+    for &(_, rect) in &tabs {
+        let same_row: Vec<Rect> = tabs
+            .iter()
+            .filter(|(_, o)| (o.top - rect.top).abs() < 2.)
+            .map(|(_, o)| *o)
+            .collect();
+        if same_row.len() == 3 {
+            seg_row = same_row;
+            break;
+        }
+    }
+    tabs.clear();
+    assert_eq!(seg_row.len(), 3, "downloads must expose 3 segmented filter tabs");
+    seg_row.sort_by(|a, c| a.left.total_cmp(&c.left));
+    for (idx, tab) in [(2usize, "active"), (1, "completed"), (0, "all")] {
+        let p = seg_row[idx].center();
         b.tap(p.x, p.y);
         assert!(!b.app.fetching);
         b.settled();
@@ -5654,31 +5838,34 @@ fn message_guest_button_and_native_icon_survive_relayout_and_expire_together() {
     b.app.screen.edit().extra = json!({"authRequired":true});
     b.app.invalidate();
     b.draw();
-    let parts = b.app.scene.composition.peek().unwrap();
-    let login = parts.outlets["messageLogin"];
-    let icon = parts.outlets["messageIcon"];
-    let descendants = b.engine.children(icon).unwrap().to_vec();
-    assert!(!descendants.is_empty());
-    assert!(matches!(b.app.scene.actions.get(&login),Some(Action::Go(r)) if r.name=="login"));
-    let old = b.app.scene.target(&mut b.engine, login).unwrap();
-    let before = b.app.scene.bounds(&mut b.engine, login).unwrap();
+    let (login, before) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(_, r)| r.top >= 150. && (r.height() - 44.).abs() < 1.)
+        .expect("TS EmptyState login button");
     assert!((before.height() - 44.).abs() < 0.01);
     b.app.notify("刷新");
     b.app.invalidate();
     b.draw();
-    let parts = b.app.scene.composition.peek().unwrap();
-    assert_eq!(parts.outlets["messageLogin"], login);
-    assert_eq!(parts.outlets["messageIcon"], icon);
-    assert_eq!(b.engine.children(icon).unwrap(), descendants);
-    assert!(b.app.scene.bound(&old).is_some());
+    assert!(b.engine.contains_node(login));
+    assert_eq!(
+        b.ts_hit_clickable(before.center_x(), before.center_y()),
+        Some(login)
+    );
     let center = before.center();
     b.tap(center.x, center.y);
     b.settled();
     assert_eq!(b.app.screen.route.name, "login");
-    assert!(b.app.scene.bound(&old).is_none());
-    assert!(!b.engine.contains_node(icon));
     assert!(!b.engine.contains_node(login));
-    assert!(descendants.iter().all(|id| !b.engine.contains_node(*id)));
+    assert!(
+        b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .node_capabilities(login)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -5960,5 +6147,132 @@ fn m1_phone_home_light_dock_uses_dark_glass_over_scrollable_feed() {
     assert!(
         bg[0] < 200,
         "expected dark translucent glass track on scrollable phone light home; max_y={max_y}, icon={icon:?}, bg={bg:?}"
+    );
+}
+
+#[test]
+fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+
+    // 1. Settings hub + all sub-sections (pure TS, zero legacy scene.actions).
+    for section in [
+        None,
+        Some("appearance"),
+        Some("content"),
+        Some("playback"),
+        Some("storage"),
+        Some("backup"),
+        Some("shortcuts"),
+        Some("diagnostics"),
+        Some("blocklist"),
+    ] {
+        let route = match section {
+            Some(sec) => Route::new("settings", json!({"section": sec})),
+            None => Route::root("settings"),
+        };
+        b.app.navigate(&mut b.engine, route, false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "settings");
+        assert!(
+            b.app.scene.actions.is_empty(),
+            "settings/{section:?} must mount 0 legacy scene.actions"
+        );
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+    }
+
+    // 2. Toggle reducedMotion across Login, Messages, Downloads, Plugins, and Plugin detail.
+    for reduced in [false, true] {
+        b.app.set_reduced_motion(reduced);
+
+        // Login (signed-in fixture)
+        b.app.navigate(&mut b.engine, Route::root("login"), false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "login");
+        assert!(b.app.scene.actions.is_empty());
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+
+        // Messages (authenticated + sticky Tabs + VirtualList)
+        b.app
+            .navigate(&mut b.engine, Route::root("messages"), false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "messages");
+        assert!(b.app.scene.actions.is_empty());
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+
+        // Downloads (storage summary + SegmentedControl + VirtualList)
+        b.app
+            .navigate(&mut b.engine, Route::root("downloads"), false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "downloads");
+        assert!(b.app.scene.actions.is_empty());
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+
+        // Plugins catalog
+        b.app.navigate(&mut b.engine, Route::root("plugins"), false);
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "plugins");
+        assert!(b.app.scene.actions.is_empty());
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+
+        // Plugin detail (missing plugin ID fallback & explicit plugin detail route)
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("plugin", json!({"id": "nonexistent.mbx"})),
+            false,
+        );
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "plugin");
+        assert!(b.app.scene.actions.is_empty());
+        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+        assert_eq!(
+            b.app.scene.script.extension_panel_host().borrow().len(),
+            0
+        );
+    }
+
+    // 3. Return to non-native Home -> all M2 page ScrollViews, MediaImages, TextInputs, and PanelHosts unmount cleanly.
+    b.app.navigate(&mut b.engine, Route::root("home"), true);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert_eq!(
+        b.app.scene.script.extension_panel_host().borrow().len(),
+        0
+    );
+
+    // 4. Full teardown leaves zero leaked resources anywhere in UiEngine or native stores.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+    assert_eq!(
+        b.app.scene.script.glass_store().borrow().live_effects_count(),
+        0
+    );
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .total_controllers(),
+        0
+    );
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert_eq!(
+        b.app.scene.script.extension_panel_host().borrow().len(),
+        0
+    );
+    assert!(
+        !b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .has_any_node_capabilities()
     );
 }

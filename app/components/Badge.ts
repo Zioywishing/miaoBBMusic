@@ -19,7 +19,6 @@ import {
 } from '@lim/signals-runtime';
 import {
   HitMode,
-  engine,
   taffy,
   type Color4f,
   type DrawOp,
@@ -30,6 +29,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -200,12 +200,20 @@ export function Badge(scope: Scope, props: BadgeProps): LimChild {
     };
   };
 
+  let unobserveBadge: (() => void) | undefined;
   const onMountNode = (handle: NodeHandle): void => {
     if (isDot()) return;
-    const rect = engine().layout(handle);
-    if (rect.width > 0 && rect.height > 0) {
-      measured({ width: rect.width, height: rect.height });
-    }
+    unobserveBadge?.();
+    unobserveBadge = observeNodeLayout(handle, (box) => {
+      const prev = measured();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        measured(box);
+      }
+    });
   };
 
   return LimNode(
@@ -214,6 +222,8 @@ export function Badge(scope: Scope, props: BadgeProps): LimChild {
       visual,
       onMountNode,
       onUnmountNode: () => {
+        unobserveBadge?.();
+        unobserveBadge = undefined;
         measured(null);
       },
     },
@@ -386,11 +396,19 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
     };
   };
 
+  let unobservePill: (() => void) | undefined;
   const onMountPill = (handle: NodeHandle): void => {
-    const rect = engine().layout(handle);
-    if (rect.width > 0 && rect.height > 0) {
-      measuredPill({ width: rect.width, height: rect.height });
-    }
+    unobservePill?.();
+    unobservePill = observeNodeLayout(handle, (box) => {
+      const prev = measuredPill();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        measuredPill(box);
+      }
+    });
   };
 
   return LimNode(
@@ -405,6 +423,8 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
         visual: pillVisual,
         onMountNode: onMountPill,
         onUnmountNode: () => {
+          unobservePill?.();
+          unobservePill = undefined;
           measuredPill(null);
         },
       },

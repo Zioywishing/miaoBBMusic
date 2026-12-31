@@ -13,7 +13,6 @@ import {
   ClipScope,
   HitMode,
   SlotKind,
-  engine,
   skia,
   taffy,
   type Color4f,
@@ -39,6 +38,7 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
   createTextInputController,
@@ -893,18 +893,34 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     })(),
   );
 
+  let unobserveContainer: (() => void) | undefined;
   const onMountContainer = (handle: NodeHandle): void => {
-    const rect = engine().layout(handle);
-    if (rect.width > 0 && rect.height > 0) {
-      containerBox({ width: rect.width, height: rect.height });
-    }
+    unobserveContainer?.();
+    unobserveContainer = observeNodeLayout(handle, (box) => {
+      const prev = containerBox();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        containerBox(box);
+      }
+    });
   };
 
+  let unobserveViewport: (() => void) | undefined;
   const onMountViewport = (handle: NodeHandle): void => {
-    const rect = engine().layout(handle);
-    if (rect.width > 0 && rect.height > 0) {
-      viewportBox({ width: rect.width, height: rect.height });
-    }
+    unobserveViewport?.();
+    unobserveViewport = observeNodeLayout(handle, (box) => {
+      const prev = viewportBox();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        viewportBox(box);
+      }
+    });
   };
 
   return LimNode(
@@ -914,6 +930,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       attach: containerInteractive.attach,
       onMountNode: onMountContainer,
       onUnmountNode: () => {
+        unobserveContainer?.();
+        unobserveContainer = undefined;
         containerBox(null);
       },
     },
@@ -942,6 +960,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         }),
         onMountNode: onMountViewport,
         onUnmountNode: () => {
+          unobserveViewport?.();
+          unobserveViewport = undefined;
           viewportBox(null);
         },
       },

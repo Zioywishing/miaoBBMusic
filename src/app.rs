@@ -657,6 +657,7 @@ pub struct App {
     hover: Option<Target>,
     ts_hover: Option<NodeId>,
     ts_scroll_animating: bool,
+    ts_scroll_tracked: std::collections::HashMap<u32, f32>,
     focus: Option<usize>,
     editor: Editor,
     suggestions: Value,
@@ -862,6 +863,7 @@ impl App {
             hover: None,
             ts_hover: None,
             ts_scroll_animating: false,
+            ts_scroll_tracked: std::collections::HashMap::new(),
             focus: None,
             editor: Editor::default(),
             suggestions: Value::Null,
@@ -1770,6 +1772,7 @@ impl App {
         self.ts_scroll_animating = ts_scroll_active;
         if ts_scroll_active || was_ts_scrolling {
             self.moved();
+            self.sync_ts_scroll_offsets_after_step(engine, !ts_scroll_active);
         }
         match self
             .scene

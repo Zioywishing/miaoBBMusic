@@ -8,6 +8,7 @@
 import { batch, flushAll } from '@lim/signals-runtime';
 import { InteractionRegistry } from '@lim/signals-widgets';
 import type { StandardInteractionBridge } from '@lim/signals-widgets';
+import { clearScrollOffsetObservers, notifyScrollOffsets } from './scroll';
 
 export type ShellMenuKey =
   | 'Up'
@@ -34,6 +35,7 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
+  syncScrollOffsets(updates: readonly (readonly [number, number])[]): void;
 }
 
 interface InteractionsGlobalScope {
@@ -94,6 +96,10 @@ export function createAppInteractions(): AppInteractions {
       runBatched(() => handler(scrollable));
       return navInspectReader !== null ? navInspectReader() : null;
     },
+    syncScrollOffsets(updates: readonly (readonly [number, number])[]): void {
+      if (!Array.isArray(updates) || updates.length === 0) return;
+      runBatched(() => notifyScrollOffsets(updates));
+    },
   };
 
   return {
@@ -121,6 +127,7 @@ export function createAppInteractions(): AppInteractions {
           g.__lim_interactions = undefined;
         }
         registry.clearAll();
+        clearScrollOffsetObservers();
       };
     },
   };

@@ -17,7 +17,6 @@ import { watchFromFacts, type WatchFacts } from './features/playback/watch';
 import { drawerEvent } from './features/playback/drawer';
 import { socialControls } from './features/community/controls';
 import { tileMenuEvent } from './features/videoCard/menu';
-import { preferenceControls as preferences } from './pages/Settings/controls';
 import { resumePrompt } from './features/playback/resume';
 import { keyboardEvent } from './features/commands/keyboard';
 import { commandEvent } from './features/commands';
@@ -25,6 +24,7 @@ import { compose } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
 import { createAppInteractions } from './native/interactions';
+import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
 import { emitUiIntent } from './native/uiIntents';
@@ -537,7 +537,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         return measured;
       });
       if (toast.applyLayout(toastBox)) flushAll();
+      if (measuredFrame !== frame) markObservedLayoutsDirty();
       measuredFrame = frame;
+    }
+    if (!ui.compositeCover()) {
+      syncObservedLayouts(viewport);
     }
     measuredToast = message;
     const anyAnimating =
@@ -585,7 +589,14 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   return {
     root,
     update,
-    present: page.present,
+    present(
+      input: Parameters<ReturnType<typeof MainLayout>['present']>[0],
+      motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
+    ) {
+      const result = page.present(input, motion);
+      syncObservedLayouts(viewport, true);
+      return result;
+    },
     viewportChanged: ui.viewportChanged,
     unmount() {
       app.unmount();
@@ -649,17 +660,76 @@ export const bridge = {
       thread: media.discussion.thread,
       compose: media.discussion.compose,
     };
+    const unreadCounts = address.route === 'messages' ? selectors.unread() : null;
+    const unsupportedNotice = address.route === 'messages' && selectors.notice() === 'unsupported';
+    const prefValues = address.route === 'settings' ? selectors.preferenceValues() : undefined;
+    let snapshot = address.snapshot;
+    if (snapshot) {
+      if (address.route === 'messages' && snapshot.messagesData) {
+        const prev = snapshot.messagesData;
+        const nextCounts = unreadCounts
+          ? {
+              reply: unreadCounts.reply ?? prev.counts.reply,
+              at: unreadCounts.at ?? prev.counts.at,
+              like: unreadCounts.like ?? prev.counts.like,
+              system: unreadCounts.system ?? prev.counts.system,
+            }
+          : prev.counts;
+        snapshot = {
+          ...snapshot,
+          messagesData: {
+            ...prev,
+            counts: nextCounts,
+            unsupportedNotice: prev.unsupportedNotice || unsupportedNotice,
+          },
+        };
+      } else if (address.route === 'settings' && snapshot.settingsData && prefValues) {
+        const merged: Record<string, string | number | boolean | null> = {
+          ...snapshot.settingsData.values,
+        };
+        for (const [k, v] of Object.entries(prefValues)) {
+          if (
+            typeof v === 'string' ||
+            typeof v === 'number' ||
+            typeof v === 'boolean' ||
+            v === null
+          ) {
+            merged[k] = v;
+          }
+        }
+        if (address.forceDark) merged.themeMode = 'dark';
+        snapshot = {
+          ...snapshot,
+          settingsData: {
+            ...snapshot.settingsData,
+            values: merged,
+          },
+        };
+      } else if (address.route === 'downloads' && snapshot.downloadsData) {
+        const queueVisible = selectors.queueVisible();
+        if (snapshot.downloadsData.queueVisible !== queueVisible) {
+          snapshot = {
+            ...snapshot,
+            downloadsData: {
+              ...snapshot.downloadsData,
+              queueVisible,
+            },
+          };
+        }
+      }
+    }
     const page = app.present(
       {
         ...address,
+        ...(snapshot !== undefined ? { snapshot } : {}),
         reading,
         inbox:
           address.route === 'messages'
-            ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
+            ? { counts: unreadCounts, unsupported: unsupportedNotice }
             : undefined,
         searchOpen: selectors.searchOpen(),
         queueVisible: selectors.queueVisible,
-        preferenceValues: address.route === 'settings' ? selectors.preferenceValues() : undefined,
+        preferenceValues: prefValues,
       },
       motion,
     );
@@ -668,7 +738,6 @@ export const bridge = {
   login: loginEvent,
   preference_page: sectionEvent,
   pagination,
-  preferences,
   tile_menu: tileMenuEvent,
   discovery: discoveryEvent,
   feed: feedPlan,

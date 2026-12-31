@@ -631,14 +631,15 @@ pub fn render(
             if section == "extension" {
                 let id = extensions.drawer_id.clone();
                 let playing = !status.paused && !status.ended;
-                match decide::<Vec<crate::extensions::PackagePart>>(
+                match decide::<Vec<crate::drawer_extensions::DrawerPackagePart>>(
                     &d.vm,
                     "packageDetail",
                     extensions.package_facts(&id, playing),
                 ) {
                     Ok(parts) => {
                         for part in parts.iter() {
-                            flow.y += extensions.package_part(
+                            flow.y += crate::drawer_extensions::drawer_package_part(
+                                extensions,
                                 flow.ui,
                                 &id,
                                 part,
@@ -664,15 +665,16 @@ pub fn render(
                 end = flow.y;
                 return;
             } else if section == "plugins" {
-                match decide::<Vec<crate::extensions::CatalogPart>>(
+                match decide::<Vec<crate::drawer_extensions::DrawerCatalogPart>>(
                     &d.vm,
                     "catalog",
                     extensions.catalog_facts(false),
                 ) {
                     Ok(parts) => {
                         for part in parts.iter() {
-                            flow.y += extensions
-                                .package_widget(flow.ui, part, inset, flow.y, inner, true);
+                            flow.y += crate::drawer_extensions::drawer_catalog_part(
+                                extensions, flow.ui, part, inset, flow.y, inner,
+                            );
                         }
                         flow.y += 4.;
                     }

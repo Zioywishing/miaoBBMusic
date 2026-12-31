@@ -116,6 +116,28 @@ pub(crate) async fn run(
         "library.importJson" | "library.exportJson" | "library.exportM3u8" => {
             return preferences::backup(host, method, payload).await;
         }
+        "downloads.remove" if payload["batch"].is_array() => {
+            let entries = list(&payload["batch"]);
+            let mut removed = 0usize;
+            for entry in entries {
+                let id = s(&entry["id"]);
+                if id.is_empty() {
+                    continue;
+                }
+                let rpc = if s(&entry["method"]) == "downloads.cancel" {
+                    "downloads.cancel"
+                } else {
+                    "downloads.remove"
+                };
+                call(host, rpc, json!({"id": id})).await?;
+                removed += 1;
+            }
+            return Ok(if removed > 0 {
+                format!("已删除 {removed} 项离线任务")
+            } else {
+                String::new()
+            });
+        }
         _ => {}
     }
     let result = call(host, method, payload).await?;

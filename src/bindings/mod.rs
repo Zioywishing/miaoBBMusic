@@ -8,6 +8,7 @@ use lim_rquickjs::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
+pub(crate) mod extension_panel_host;
 pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
@@ -58,7 +59,6 @@ impl Program {
         login,
         preference_page,
         pagination,
-        preferences,
         tracks,
         downloads,
         keyboard,

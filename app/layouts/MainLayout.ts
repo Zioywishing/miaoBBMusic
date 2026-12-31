@@ -8,7 +8,7 @@ import { LimNode, fixed } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import { screen } from '../theme/layout';
 import { template, type WidgetTree } from '../contracts/sections';
-import { compose, isNativePage, mountNativePage } from '../router/pages';
+import { compose, mountNativePage, resolveNativeRoute } from '../router/pages';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import type { ShellState } from './Shell';
 
@@ -25,14 +25,15 @@ export function MainLayout(
   interactions: InteractionRegistry,
 ) {
   let entrance: Motion | null | undefined;
+  let activeNativeRoute: string | null = null;
   let activeNativeSync: ((input: Address) => void) | undefined;
   const address = signal<Address | null>(null);
   // Navigation can switch owners before the outgoing tree has been captured.
   // Observe only the binding committed with this address under the engine lease.
   const committed = signal<ReturnType<typeof binding>>(undefined);
   const nativeRoute = computed(() => {
-    const r = address()?.route;
-    return r !== undefined && isNativePage(r) ? r : null;
+    const current = address();
+    return current ? resolveNativeRoute(current) : null;
   });
   const plan = computed(() => {
     const value = address();
@@ -50,18 +51,15 @@ export function MainLayout(
           ? 'notice.' + row.field
           : row.kind === 'groupList'
             ? 'groups.' + row.widget.part
-            : row.kind === 'packageSection'
-              ? 'plugin.' + row.part.kind
-              : row.kind === 'search' || row.kind === 'shelf'
-                ? row.widget.kind
-                : row.kind;
+            : row.kind === 'search' || row.kind === 'shelf'
+              ? row.widget.kind
+              : row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };
     });
   });
   const mounts = new Map<string, NodeHandle>();
-  const positions = new Map<string, unknown>();
   function bind(key: string) {
     return (node: NodeHandle) => {
       if (mounts.has(key)) throw new Error('Duplicate widget ' + key);
@@ -113,12 +111,6 @@ export function MainLayout(
             },
             onUnmountNode: () => detach?.(),
           };
-        },
-        position: (owner, key, handle) => {
-          positions.set(key, handle);
-          owner.onCleanup(() => {
-            if (positions.get(key) === handle) positions.delete(key);
-          });
         },
         scope,
         state: () => address()!,
@@ -182,7 +174,8 @@ export function MainLayout(
     when: nativeRoute,
     keyed: true,
     children: (owner, route) => {
-      const mountedPage = mountNativePage(owner, route(), {
+      const targetRoute = route();
+      const mountedPage = mountNativePage(owner, targetRoute, {
         address: () => address()!,
         dark,
         reduced,
@@ -190,9 +183,13 @@ export function MainLayout(
       });
       if (!mountedPage) return null;
       const sync = mountedPage.sync;
+      activeNativeRoute = targetRoute;
       activeNativeSync = sync;
       owner.onCleanup(() => {
-        if (activeNativeSync === sync) activeNativeSync = undefined;
+        if (activeNativeSync === sync) {
+          activeNativeRoute = null;
+          activeNativeSync = undefined;
+        }
       });
       return mountedPage.node;
     },
@@ -229,12 +226,13 @@ export function MainLayout(
   ];
   function present(input: Address, motion?: Motion | null) {
     entrance = motion;
+    const nextNative = resolveNativeRoute(input);
     batch(() => {
       const incoming = binding();
       incoming?.receive?.(input.snapshot);
       committed(incoming);
       address(input);
-      if (isNativePage(input.route)) {
+      if (nextNative !== null && activeNativeRoute === nextNative) {
         activeNativeSync?.(input);
       }
     });
@@ -249,7 +247,6 @@ export function MainLayout(
     return {
       view,
       outlets,
-      positions: Object.fromEntries(positions),
       backdrop: mounted('backdrop'),
       foreground: mounted('foreground'),
       failure: retry && {

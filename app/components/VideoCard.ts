@@ -37,6 +37,7 @@ import {
   type InteractionRegistry,
   type PointerDetail,
 } from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -227,15 +228,19 @@ function CoverBadge(scope: Scope, opts: CoverBadgeOptions): LimChild {
   const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   let mountedHandle: NodeHandle | null = null;
 
+  let unobserveBadge: (() => void) | undefined;
   const measureNode = (handle: NodeHandle): void => {
-    try {
-      const rect = engine().layout(handle);
-      if (rect.width > 0 && rect.height > 0) {
-        measured({ width: rect.width, height: rect.height });
+    unobserveBadge?.();
+    unobserveBadge = observeNodeLayout(handle, (box) => {
+      const prev = measured();
+      if (
+        prev === null ||
+        Math.abs(prev.width - box.width) > 0.25 ||
+        Math.abs(prev.height - box.height) > 0.25
+      ) {
+        measured(box);
       }
-    } catch {
-      // Node may not be laid out yet or already removed.
-    }
+    });
   };
 
   watch(scope, opts.text, () => {
@@ -299,6 +304,8 @@ function CoverBadge(scope: Scope, opts: CoverBadgeOptions): LimChild {
         measureNode(handle);
       },
       onUnmountNode: () => {
+        unobserveBadge?.();
+        unobserveBadge = undefined;
         mountedHandle = null;
         measured(null);
       },

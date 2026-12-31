@@ -338,22 +338,110 @@ impl App {
     }
 
     fn flush_ts_intents(&mut self, engine: &mut UiEngine) {
+        use crate::bindings::ui_intents::UiIntent;
         let intents = self.scene.script.take_ui_intents();
-        for action in intents {
-            if let Action::Run("ui.menu.select", ref idx_val) = action {
-                let resolved = idx_val.as_u64().and_then(|idx| {
-                    if let Some(Modal::Menu(items, _)) = &self.modal {
-                        items.get(idx as usize).map(|b| b.action.clone())
-                    } else {
-                        None
+        for intent in intents {
+            let action = match intent {
+                UiIntent::Action(Action::Run("ui.menu.select", ref idx_val)) => {
+                    let resolved = idx_val.as_u64().and_then(|idx| {
+                        if let Some(Modal::Menu(items, _)) = &self.modal {
+                            items.get(idx as usize).map(|b| b.action.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(selected) = resolved {
+                        self.dispatch(engine, selected);
                     }
-                });
-                if let Some(selected) = resolved {
-                    self.dispatch(engine, selected);
+                    continue;
                 }
-                continue;
+                UiIntent::Action(action) => action,
+                UiIntent::SettingsAction(ref op) => crate::m2_projection::resolve_settings_action(
+                    op,
+                    &self.screen.page,
+                    &self.settings,
+                    self.extensions.items(),
+                ),
+                UiIntent::LoginAction(ref op) => {
+                    crate::m2_projection::resolve_login_action(op, &self.screen.page)
+                }
+                UiIntent::MessageAction(ref op) => {
+                    crate::m2_projection::resolve_message_action(op, &self.screen.page)
+                }
+                UiIntent::DownloadAction(ref op) => {
+                    crate::m2_projection::resolve_download_action(op, &self.screen.page)
+                }
+                UiIntent::ExtensionAction(ref op) => self.extensions.resolve_intent(op),
+            };
+            if action != Action::None {
+                self.dispatch(engine, action);
             }
-            self.dispatch(engine, action);
+        }
+    }
+
+    pub(super) fn sync_ts_scroll_offset(
+        &mut self,
+        engine: &mut UiEngine,
+        sid: u32,
+        force_small_delta: bool,
+    ) {
+        let current_y = {
+            let store = self.scene.script.scroll_store().borrow();
+            let Ok(offset) = store.offset(sid) else {
+                self.ts_scroll_tracked.remove(&sid);
+                return;
+            };
+            offset[1]
+        };
+        let threshold = if force_small_delta { 24.0 } else { 96.0 };
+        let should_sync = match self.ts_scroll_tracked.get(&sid).copied() {
+            Some(prev) => (current_y - prev).abs() >= threshold || (current_y <= 0.5 && prev > 0.5),
+            None => current_y.abs() > 0.5,
+        };
+        if !should_sync {
+            self.ts_scroll_tracked.entry(sid).or_insert(current_y);
+            return;
+        }
+        self.ts_scroll_tracked.insert(sid, current_y);
+        if let Err(e) = self
+            .scene
+            .script
+            .sync_scroll_offsets(engine, &[(sid, current_y)])
+        {
+            self.scene.error = Some(e);
+        }
+        self.flush_ts_intents(engine);
+    }
+
+    pub(super) fn sync_ts_scroll_offsets_after_step(
+        &mut self,
+        engine: &mut UiEngine,
+        settled: bool,
+    ) {
+        if self.ts_scroll_tracked.is_empty() {
+            return;
+        }
+        let mut updates = Vec::new();
+        {
+            let store = self.scene.script.scroll_store().borrow();
+            self.ts_scroll_tracked.retain(|&sid, last_y| {
+                let Ok(offset) = store.offset(sid) else {
+                    return false;
+                };
+                let y = offset[1];
+                let delta = (y - *last_y).abs();
+                if delta >= 96.0 || (settled && delta > 0.5) {
+                    *last_y = y;
+                    updates.push((sid, y));
+                }
+                true
+            });
+        }
+        if !updates.is_empty() {
+            if let Err(e) = self.scene.script.sync_scroll_offsets(engine, &updates) {
+                self.scene.error = Some(e);
+            }
+            self.flush_ts_intents(engine);
         }
     }
 
@@ -943,6 +1031,9 @@ impl App {
                                 || scroll_delta.consumed[1].abs() > 0.001
                             {
                                 self.moved();
+                                if scroll_delta.consumed[1].abs() > 0.001 {
+                                    self.sync_ts_scroll_offset(engine, sid, true);
+                                }
                             }
                             match axes {
                                 ScrollAxes::Horizontal => {
@@ -1772,6 +1863,7 @@ impl App {
                 self.scene.error = Some(e.into());
             }
             self.moved();
+            self.sync_ts_scroll_offset(engine, sid, false);
         }
         p.last = (x, y);
         p.at = now;
@@ -1855,6 +1947,7 @@ impl App {
             }
             drop(store);
             self.moved();
+            self.sync_ts_scroll_offset(engine, sid, true);
         }
         if p.ts_pressed {
             p.ts_pressed = false;
