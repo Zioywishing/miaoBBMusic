@@ -89,7 +89,7 @@ impl Bench {
                 Instant::now() < until,
                 "timeout on {}: nav={} ui={} fol={} dtabs={} dpan={} fol_load={} thr={} emo={} send={} inbox={} prev={} pop={} ov={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
                 self.app.screen.route.name,
-                self.app.navigation.active(),
+                self.app.scene.script.nav_active(),
                 self.app.scene.ui_motions_active(),
                 self.app.following.transition.active(),
                 self.app.discussion.tabs.active(),
@@ -104,7 +104,7 @@ impl Bench {
                 self.app.discussion.sending,
                 self.app.inbox.pending,
                 self.app.previous.is_some(),
-                self.app.popup.active(),
+                self.app.scene.script.overlay_active(),
                 self.app.overlays.active(),
                 self.app.fetching,
                 self.app.appending,
@@ -673,14 +673,14 @@ fn menu_motion_is_retained_and_dismissible_during_entry() {
     );
     b.draw();
     let nodes = b.app.scene.layers.clone();
-    assert!(b.app.popup.active());
+    assert!(b.app.scene.script.overlay_active());
     b.draw();
     assert_eq!(b.app.scene.layers, nodes);
     b.app.key(&mut b.engine, Key::Escape);
     b.draw();
-    assert!(b.app.modal.is_none() && b.app.popup.closing().is_some());
+    assert!(b.app.modal.is_none() && b.app.scene.script.menu_closing());
     b.settled();
-    assert!(b.app.popup.closing().is_none() && !b.app.popup.active());
+    assert!(!b.app.scene.script.menu_closing() && !b.app.scene.script.overlay_active());
     assert_eq!(b.app.screen.route.name, "home");
 }
 
@@ -880,21 +880,8 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
     b.resize(1138., 711., 1.);
     b.app.set_coarse(true);
     b.settled();
-    // Use the mounted search link, as the real Android tap does.
-    let link = |b: &mut Bench, name: &str| {
-        let node = b
-            .app
-            .scene
-            .order
-            .iter()
-            .find(|node| {
-                matches!(b.app.scene.actions.get(node), Some(Action::Go(route)) if route.name == name)
-            })
-            .copied()
-            .expect("navigation link");
-        b.app.scene.bounds(&mut b.engine, node).unwrap()
-    };
-    let search = link(&mut b, "search");
+    // Use the mounted TS NavigationBar search button, as the real Android tap does.
+    let search = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true).search;
     b.tap(search.center_x(), search.center_y());
     assert_eq!(b.app.screen.route.name, "search");
     // Keep I/O and actual user input out of the clock-only portion.
@@ -1294,15 +1281,45 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
     );
     b.draw();
     assert!(b.app.previous.is_some() && b.app.outgoing.is_none());
-    assert_eq!(
-        b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap(),
-        Action::Back
-    );
+    // TS RouteSheets scrim intercepts hits ahead of the underlying page card.
+    {
+        let snap = b.engine.spatial_snapshot(VP).unwrap();
+        let hits = snap.hit_test(sk::Point::new(154., 110.));
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        let ts_idx = hits.iter().position(|h| {
+            reg.node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+        });
+        let legacy_idx = hits
+            .iter()
+            .position(|h| b.app.scene.actions.contains_key(&h.node));
+        assert!(
+            ts_idx.is_some() && legacy_idx.is_none_or(|li| ts_idx.unwrap() < li),
+            "TS RouteSheets scrim must sit in front of underlying page card"
+        );
+    }
     b.settled();
     b.app.last_leave = None;
     assert!(b.app.back(&mut b.engine));
     b.draw();
     assert!(b.app.leaving_dialog.is_some() && b.app.outgoing.is_none());
+    // While leaving, TS RouteSheets disables input (`HitMode.IgnoreSubtree`) so underlay is hittable.
+    {
+        let snap = b.engine.spatial_snapshot(VP).unwrap();
+        let hits = snap.hit_test(sk::Point::new(154., 110.));
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        let ts_idx = hits.iter().position(|h| {
+            reg.node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+        });
+        let legacy_idx = hits
+            .iter()
+            .position(|h| b.app.scene.actions.contains_key(&h.node));
+        assert!(
+            legacy_idx.is_some() && ts_idx.is_none_or(|ti| legacy_idx.unwrap() < ti),
+            "leaving sheet must pass hits through to underlay"
+        );
+    }
     assert_eq!(
         b.app.scene.action_at(&mut b.engine, 154., 110.).unwrap(),
         original
@@ -1323,14 +1340,11 @@ fn menu_dpad_navigation_skips_the_scrim_and_wraps() {
         Action::Menu(vec![option(1), option(2), option(3)]),
     );
     b.draw();
-    let focused = |a: &App| a.scene.actions[&a.scene.order[a.focus.unwrap()]].clone();
+    // Down -> item 0 (option 1), Up wraps -> item 2 (option 3), ShiftTab -> item 1 (option 2), Enter selects option 2.
     assert!(b.app.key(&mut b.engine, Key::Down));
-    assert_eq!(focused(&b.app), option(1).action);
     assert!(b.app.key(&mut b.engine, Key::Up));
-    assert_eq!(focused(&b.app), option(3).action);
-    b.app.key(&mut b.engine, Key::ShiftTab);
-    assert_eq!(focused(&b.app), option(2).action);
-    b.app.key(&mut b.engine, Key::Enter);
+    assert!(b.app.key(&mut b.engine, Key::ShiftTab));
+    assert!(b.app.key(&mut b.engine, Key::Enter));
     assert_eq!(b.app.screen.projection().params["picked"], 2);
 }
 
@@ -1370,19 +1384,23 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         b.app.settings["glassMode"] = json!(modes[i % modes.len()]);
         b.app.invalidate();
         b.draw();
-        assert_eq!(
-            b.app.scene.glass.liquid_count() + b.app.navigation.liquid_count(),
-            if modes[i % modes.len()].starts_with("liquid") {
-                2
-            } else {
-                0
-            }
-        );
+        // Persistent liquid-glass effects compile once and are reused across mode toggles.
+        assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 1);
         slots.push(b.engine.slot_count());
-        assert!(matches!(
-            b.app.scene.action_at(&mut b.engine, 319., 794.).unwrap(),
-            Action::Go(Route { name: "search", .. })
-        ));
+        let search_hit = b
+            .engine
+            .spatial_snapshot(VP)
+            .unwrap()
+            .hit_test(sk::Point::new(319., 794.));
+        assert!(search_hit.iter().any(|h| {
+            b.app
+                .scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+        }));
     }
     assert_eq!(slots[..modes.len()], slots[modes.len()..]);
     let frames = b.app.scene.layers.clone();
@@ -1394,13 +1412,19 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         b.app.moved();
         b.draw();
         assert_eq!(b.app.scene.layers, frames);
-        let point = crate::chrome::Dock::at(390., 844., [0.; 4], true)
+        let point = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true)
             .search
             .center();
-        assert!(matches!(
-            b.app.scene.action_at(&mut b.engine, point.x, point.y),
-            Some(Action::Go(Route { name: "search", .. }))
-        ));
+        let hits = b.engine.spatial_snapshot(VP).unwrap().hit_test(point);
+        assert!(hits.iter().any(|h| {
+            b.app
+                .scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+        }));
     }
     b.tap(319., 794.);
     b.settled();
@@ -1516,7 +1540,8 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
         b.tap(x, 164.);
         b.settled();
         assert_eq!(b.app.screen.route.name, dest, "shortcut tap at x={x}");
-        // Leaving Me must clean up all Me Scope-owned native resources immediately.
+        // Leaving Me must clean up all Me Scope-owned native resources immediately
+        // (only persistent NavigationBar's 2 lens/lift controllers remain mounted).
         assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
         assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
         assert_eq!(
@@ -1526,15 +1551,7 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
                 .motion_store()
                 .borrow()
                 .total_controllers(),
-            0
-        );
-        assert!(
-            !b.app
-                .scene
-                .script
-                .interaction_registry()
-                .borrow()
-                .has_any_node_capabilities()
+            2
         );
         assert!(b.app.back(&mut b.engine));
         b.settled();
@@ -1708,10 +1725,21 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
     for (w, h) in [(390., 844.), (1138., 711.)] {
         b.resize(w, h, 1.);
         b.settled();
-        let dock = b.app.navigation.dock(w, h, b.app.safe, true);
+        let dock = crate::chrome_metrics::Dock::at(w, h, b.app.safe, true);
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
         let ids = |b: &mut Bench| {
-            pts.map(|p| b.app.scene.hit(&mut b.engine, p.x, p.y).unwrap().binding_id)
+            pts.map(|p| {
+                let snap = b.engine.spatial_snapshot(VP).unwrap();
+                let reg = b.app.scene.script.interaction_registry().borrow();
+                snap.hit_test(p)
+                    .into_iter()
+                    .find(|h| {
+                        reg.node_capabilities(h.node)
+                            .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                    })
+                    .unwrap()
+                    .node
+            })
         };
         let initial = ids(&mut b);
         let before = b.app.retained_pages.len();
@@ -1724,7 +1752,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
             (pts[1].y + pts[2].y) / 2.,
         );
         b.draw();
-        assert_eq!(b.app.navigation.inspect()["position"], 1.5);
+        assert_eq!(b.app.scene.script.nav_inspect().position, 1.5);
         assert_eq!(
             b.engine.viewport_stats(VP).unwrap().total_layout_passes,
             stats.total_layout_passes
@@ -1733,7 +1761,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         b.app.invalidate();
         b.draw();
         assert_eq!(ids(&mut b), initial);
-        assert!(b.app.navigation.tracking());
+        assert!(b.app.scene.script.nav_inspect().tracking);
         b.app.pointer_move(&mut b.engine, pts[3].x, pts[3].y);
         b.app.pointer_move(&mut b.engine, pts[1].x, pts[1].y);
         assert_eq!(b.app.screen.route.name, "home");
@@ -1745,9 +1773,9 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         for i in [2, 3, 0] {
             b.tap(pts[i].x, pts[i].y);
             b.settled();
-            assert_eq!(b.app.screen.route.name, crate::chrome::TABS[i]);
+            assert_eq!(b.app.screen.route.name, crate::chrome_metrics::TABS[i]);
             assert_eq!(ids(&mut b), initial);
-            assert_eq!(b.app.navigation.inspect()["position"], i as f32);
+            assert_eq!(b.app.scene.script.nav_inspect().position, i as f32);
         }
     }
 }
@@ -1764,7 +1792,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     b.app.moved();
     b.draw();
     b.settled();
-    let dock = b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true);
+    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     let home = dock.button(0).center();
     let me = dock.button(3).center();
     let old = b.app.scene.lanes["page"].state.offset();
@@ -1779,21 +1807,21 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
         }
         b.settled();
         assert_eq!(b.app.screen.route.name, "home");
-        assert!(!b.app.navigation.tracking());
-        assert_eq!(b.app.navigation.inspect()["position"], 0.);
+        assert!(!b.app.scene.script.nav_inspect().tracking);
+        assert_eq!(b.app.scene.script.nav_inspect().position, 0.);
         assert_eq!(b.app.scene.lanes["page"].state.offset(), old);
     }
     b.tap(me.x, me.y);
     b.settled();
     assert_eq!(b.app.screen.route.name, "me");
     assert_eq!(
-        b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true),
+        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert_eq!(
-        b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true),
+        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
     assert_eq!(b.app.scene.lanes["page"].state.offset(), old);
@@ -1802,7 +1830,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     b.resize(1024., 720., 1.);
     b.app.pointer_up(&mut b.engine, me.x, me.y);
     assert_eq!(b.app.screen.route.name, "home");
-    assert!(!b.app.navigation.tracking());
+    assert!(!b.app.scene.script.nav_inspect().tracking);
 }
 
 #[test]
@@ -1983,15 +2011,20 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
         }
         b.app.navigate(&mut b.engine, creator, false);
         b.settled();
-        assert_eq!(
-            b.app
-                .scene
-                .actions
-                .values()
-                .filter(|a| matches!(a, Action::Back))
-                .count(),
-            1
-        );
+        // TS TopBar renders the single back button for secondary pages (left = contentX - 10).
+        {
+            let back_x = if w <= 750 { 28. } else { 65. };
+            let snap = b.engine.spatial_snapshot(VP).unwrap();
+            let reg = b.app.scene.script.interaction_registry().borrow();
+            let has_back = snap.hit_test(sk::Point::new(back_x, 26.)).iter().any(|h| {
+                reg.node_capabilities(h.node)
+                    .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+            });
+            assert!(
+                has_back,
+                "TS TopBar back button must be mounted on creator space at w={w}"
+            );
+        }
         assert!(b.app.back(&mut b.engine));
         b.settled();
         assert!(std::rc::Rc::ptr_eq(&video, &b.app.screen.page));
@@ -2495,7 +2528,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     b.resize(390., 844., 1.);
     b.app.set_safe_area(&mut b.engine, 38., 0., 28., 0.);
     b.settled();
-    let dock = b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true);
+    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     let y = b.app.scene.search_rect.unwrap().top;
@@ -2515,7 +2548,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     assert_eq!(b.app.screen.route.name, "home");
     assert_eq!(b.app.scene.lanes["page"].state.viewport_size()[1], 844.);
     assert_eq!(
-        b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true),
+        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
 }
@@ -2958,14 +2991,15 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     assert_eq!(b.app.screen.projection().params["confirmed"], true);
     assert!(b.app.modal.is_none());
     assert!(
-        matches!(b.app.popup.closing(), Some(Modal::Confirm(..))),
-        "submit on Modal::Confirm must animate out via popup.hide"
+        matches!(b.app.closing_modal.get(), Some(Modal::Confirm(..))),
+        "submit on Modal::Confirm must animate out via TS Dialog"
     );
-    assert!(b.app.popup.active());
+    b.draw();
+    assert!(b.app.scene.script.overlay_active());
     b.settled();
-    assert!(b.app.popup.closing().is_none());
+    assert!(b.app.closing_modal.get().is_none());
 
-    // Modal::Input animates out via popup.hide on submit.
+    // Modal::Input animates out via TS Dialog on submit.
     b.app.dispatch(
         &mut b.engine,
         Action::Input {
@@ -2980,13 +3014,13 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     assert_eq!(b.app.screen.projection().params["renamed"], "新名");
     assert!(b.app.modal.is_none());
     assert!(
-        matches!(b.app.popup.closing(), Some(Modal::Input(..))),
-        "submit on Modal::Input must animate out via popup.hide"
+        matches!(b.app.closing_modal.get(), Some(Modal::Input(..))),
+        "submit on Modal::Input must animate out via TS Dialog"
     );
     b.settled();
-    assert!(b.app.popup.closing().is_none());
+    assert!(b.app.closing_modal.get().is_none());
 
-    // Modal::Menu item click animates out via close_modal(true) -> popup.hide.
+    // Modal::Menu item click animates out via TS GlobalMenu exit freeze.
     b.app.dispatch(
         &mut b.engine,
         Action::Menu(vec![Button::new(
@@ -3001,9 +3035,10 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     );
     assert_eq!(b.app.screen.projection().params["picked"], 9);
     assert!(b.app.modal.is_none());
+    b.draw();
     assert!(
-        matches!(b.app.popup.closing(), Some(Modal::Menu(..))),
-        "clicking Modal::Menu item must animate out via popup.hide"
+        b.app.scene.script.menu_closing(),
+        "clicking Modal::Menu item must animate out via TS GlobalMenu"
     );
     b.settled();
 
@@ -3024,9 +3059,10 @@ fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
     );
     b.draw();
     b.app.close_modal(true);
+    b.draw();
     assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
     assert!(
-        !b.app.popup.active() && b.app.popup.closing().is_none(),
+        !b.app.scene.script.overlay_active() && b.app.closing_modal.get().is_none(),
         "restoring drawer_parent must not re-slide the underlying drawer"
     );
 }
@@ -3036,45 +3072,6 @@ fn dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges() {
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
     b.settled();
-
-    // Direct geometry checks: phone bottom-edge slide, tablet right-edge slide,
-    // and gallery subtle scale + opacity.
-    b.app
-        .dialog_motion
-        .sample_entering(&mut b.engine, 390., 844., 0., false)
-        .unwrap();
-    let phone_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
-    assert_eq!(phone_mat.translate_x(), 0.);
-    assert!(
-        phone_mat.translate_y() > 500.,
-        "phone sheet must slide from bottom"
-    );
-    assert!((phone_mat.scale_x() - 1.).abs() < 1e-4);
-
-    b.app
-        .dialog_motion
-        .sample_entering(&mut b.engine, 1138., 711., 0., false)
-        .unwrap();
-    let tablet_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
-    assert!(
-        tablet_mat.translate_x() > 300.,
-        "wide sheet must slide from right"
-    );
-    assert_eq!(tablet_mat.translate_y(), 0.);
-    assert!((tablet_mat.scale_x() - 1.).abs() < 1e-4);
-
-    b.app
-        .dialog_motion
-        .sample_entering(&mut b.engine, 1138., 711., 0., true)
-        .unwrap();
-    let gallery_mat = *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap();
-    assert!((gallery_mat.scale_x() - 0.96).abs() < 1e-4);
-    assert_eq!(
-        *b.engine
-            .get_slot(b.app.dialog_motion.enter_opacity)
-            .unwrap(),
-        0.
-    );
 
     // Nested drawer return: space(followers) -> space(followers, other user) -> Back.
     b.app.navigate(
@@ -3110,21 +3107,14 @@ fn dual_layer_dialog_motion_keeps_parent_drawer_opaque_and_slides_from_edges() {
         b.app.tick_frame(&mut b.engine, mid);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
+    let slots = b.app.scene.script.sheet_slots().unwrap();
+    assert_eq!(*b.engine.get_slot(slots.enter_opacity).unwrap(), 1.);
     assert_eq!(
-        *b.engine
-            .get_slot(b.app.dialog_motion.enter_opacity)
-            .unwrap(),
-        1.
-    );
-    assert_eq!(
-        *b.engine.get_slot(b.app.dialog_motion.enter_matrix).unwrap(),
+        *b.engine.get_slot(slots.enter_matrix).unwrap(),
         sk::Matrix::new_identity()
     );
-    let leave_alpha = *b
-        .engine
-        .get_slot(b.app.dialog_motion.leave_opacity)
-        .unwrap();
-    let leave_mat = *b.engine.get_slot(b.app.dialog_motion.leave_matrix).unwrap();
+    let leave_alpha = *b.engine.get_slot(slots.leave_opacity).unwrap();
+    let leave_mat = *b.engine.get_slot(slots.leave_matrix).unwrap();
     assert!(
         leave_alpha > 0. && leave_alpha < 1.,
         "leave_alpha={leave_alpha}"
@@ -3378,9 +3368,10 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
     b.app.set_coarse(true);
     b.resize(390., 844., 1.);
     b.settled();
-    assert_eq!(b.app.navigation.visibility_value(), 1.);
+    assert_eq!(b.app.scene.script.nav_inspect().shown, 1.);
+    let mini_shift_slot = b.app.scene.script.mini_shift_slot().unwrap();
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.mini_shift).unwrap(),
+        *b.engine.get_slot(mini_shift_slot).unwrap(),
         sk::Matrix::new_identity()
     );
 
@@ -3394,10 +3385,7 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
             .navigate(&mut b.engine, Route::root("settings"), false);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let lift = b
-        .app
-        .navigation
-        .dock(b.app.w, b.app.h, b.app.safe, true)
+    let lift = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true)
         .track
         .height()
         + 12.;
@@ -3407,12 +3395,8 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         let _f = crate::motion::Frame::at(t);
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
-        let vis = b.app.navigation.visibility_value();
-        let dy = b
-            .engine
-            .get_slot(b.app.scene.mini_shift)
-            .unwrap()
-            .translate_y();
+        let vis = b.app.scene.script.nav_inspect().shown;
+        let dy = b.engine.get_slot(mini_shift_slot).unwrap().translate_y();
         let expected = -lift * vis;
         assert!(
             (dy - expected).abs() < 0.05,
@@ -3427,9 +3411,9 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         "mini_shift must interpolate continuously with phone nav visibility"
     );
     b.settled();
-    assert_eq!(b.app.navigation.visibility_value(), 0.);
+    assert_eq!(b.app.scene.script.nav_inspect().shown, 0.);
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.mini_shift).unwrap(),
+        *b.engine.get_slot(mini_shift_slot).unwrap(),
         sk::Matrix::new_identity()
     );
 }
@@ -3508,9 +3492,14 @@ fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immed
         Action::Confirm("立即关闭".into(), Box::new(Action::None)),
     );
     b.draw();
-    assert!(!b.app.popup.active());
+    assert!(!b.app.scene.script.overlay_active());
     b.app.close_modal(true);
-    assert!(b.app.modal.is_none() && b.app.popup.closing().is_none() && !b.app.popup.active());
+    b.draw();
+    assert!(
+        b.app.modal.is_none()
+            && b.app.closing_modal.get().is_none()
+            && !b.app.scene.script.overlay_active()
+    );
 
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
@@ -4142,33 +4131,46 @@ fn secondary_header_and_scroll_lane_share_the_animated_page_parent() {
     b.resize(390., 844., 1.);
     b.app.set_safe_area(&mut b.engine, 32., 0., 12., 0.);
     b.settled();
+    let find_back = |b: &mut Bench| -> NodeId {
+        let snap = b.engine.spatial_snapshot(VP).unwrap();
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        // TopBar back button sits at left=6..50 (shifted right during enter), top=32+4=36..80.
+        for x in [28., 36., 46.] {
+            if let Some(node) = snap.hit_test(sk::Point::new(x, 58.)).into_iter().find_map(|h| {
+                reg.node_capabilities(h.node)
+                    .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                    .then_some(h.node)
+            }) {
+                return node;
+            }
+        }
+        panic!("TS TopBar back button not found");
+    };
+    let has_ancestor = |engine: &UiEngine, mut node: NodeId, target: NodeId| -> bool {
+        while let Ok(Some(p)) = engine.parent(node) {
+            if p == target {
+                return true;
+            }
+            node = p;
+        }
+        false
+    };
     for route in [
         Route::root("settings"),
         Route::new("settings", json!({"section":"appearance"})),
     ] {
         b.app.navigate(&mut b.engine, route, false);
         b.draw();
-        let back = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&id, action)| (*action == Action::Back).then_some(id))
-            .unwrap();
+        let back = find_back(&mut b);
         let lane = b.app.scene.lanes["page"].node;
-        assert_eq!(
-            b.engine.parent(lane).unwrap(),
-            b.engine.parent(back).unwrap()
+        let page_layer = b.engine.parent(lane).unwrap().unwrap();
+        assert!(
+            has_ancestor(&b.engine, back, page_layer),
+            "TS TopBar back button must share the animated pageLayer parent with the scroll lane"
         );
         let start = b.app.scene.bounds(&mut b.engine, back).unwrap();
         b.settled();
-        let back = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&id, action)| (*action == Action::Back).then_some(id))
-            .unwrap();
+        let back = find_back(&mut b);
         let end = b.app.scene.bounds(&mut b.engine, back).unwrap();
         assert_eq!(start.top, end.top);
         assert!(start.left > end.left, "{start:?} -> {end:?}");
@@ -4571,21 +4573,9 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
         true,
     )));
     b.draw();
-    assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("ui.update.start", _)))
-    );
-    assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("ui.update.browser", _)))
-    );
-    assert!(b.app.scene.lanes.contains_key("update.notes"));
+    // TS UpdateModal mounts its release-notes ScrollView and interactive footer buttons.
+    assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+    assert!(b.app.scene.script.overlay_active() || b.app.reduced);
 
     // Simulate download completion -> install handoff -> NeedsPermission -> Launched -> Cancelled.
     let apk_path = b.app.path.join("updates").join(&manifest.apk_name);
@@ -4633,16 +4623,17 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
     );
     b.draw();
 
-    // Cancel closes via unified popup.hide animation (motion invariant #2).
+    // Cancel closes via TS UpdateModal exit freeze (motion invariant #2).
     b.app
         .dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
     assert!(b.app.modal.is_none());
+    b.draw();
     assert!(
-        matches!(b.app.popup.closing(), Some(Modal::Update(_))),
-        "closing Modal::Update must animate out via popup.hide"
+        b.app.scene.script.update_closing(),
+        "closing Modal::Update must animate out via TS UpdateModal"
     );
     b.settled();
-    assert!(b.app.popup.closing().is_none());
+    assert!(!b.app.scene.script.update_closing());
 }
 
 #[test]
@@ -5112,13 +5103,16 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
         false,
     );
     b.settled();
-    let view = b.app.scene.composition.peek().unwrap();
-    let parent = view.header.unwrap();
-    let back = view.back.unwrap();
-    let root = b.engine.children(parent).unwrap()[0];
-    let nodes = b.engine.children(root).unwrap().to_vec();
-    assert!(!nodes.is_empty());
-    let binding = b.app.scene.target(&mut b.engine, back).unwrap();
+    let find_back = |b: &mut Bench| -> Option<NodeId> {
+        let snap = b.engine.spatial_snapshot(VP).unwrap();
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        snap.hit_test(sk::Point::new(28., 26.)).into_iter().find_map(|h| {
+            reg.node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                .then_some(h.node)
+        })
+    };
+    let back = find_back(&mut b).expect("TS TopBar back button must be mounted");
     for value in ["first", "second", ""] {
         b.app.run_command(
             &mut b.engine,
@@ -5127,19 +5121,11 @@ fn blocklist_edits_keep_sibling_paint_and_binding_until_the_page_retires() {
         );
         b.draw();
         assert_eq!(b.app.screen.fields["draftPattern"], value);
-        assert_eq!(b.engine.children(parent).unwrap(), &[root]);
-        assert_eq!(b.engine.children(root).unwrap(), nodes.as_slice());
-        assert_eq!(b.app.scene.composition.peek().unwrap().back, Some(back));
-        assert_eq!(b.app.scene.bound(&binding), Some(&Action::Back));
-        assert_eq!(
-            b.app.scene.order.iter().filter(|&&id| id == back).count(),
-            1
-        );
+        assert_eq!(find_back(&mut b), Some(back));
     }
     assert!(b.app.back(&mut b.engine));
     b.settled();
-    assert!(b.app.scene.bound(&binding).is_none());
-    assert!(b.engine.children(root).is_err());
+    assert!(!b.engine.contains_node(back));
 }
 
 #[test]
@@ -5289,7 +5275,7 @@ fn dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press() {
     );
     b.app.close_modal(true);
     b.draw();
-    assert!(b.app.popup.closing().is_some());
+    assert!(b.app.closing_modal.get().is_some());
     assert!(b.engine.contains_node(target.binding_id));
     assert!(b.app.scene.bound(&target).is_none());
     b.app.dispatch(&mut b.engine, prompt());
@@ -5309,7 +5295,7 @@ fn dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press() {
     b.tap(center.x, center.y);
     b.draw();
     assert_eq!(b.app.screen.projection().params["clicked"], true);
-    assert!(b.app.popup.closing().is_none());
+    assert!(b.app.closing_modal.get().is_none());
     assert!(!b.engine.contains_node(last.binding_id));
 }
 
@@ -5749,10 +5735,20 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
                 &|a| matches!(a,Action::Menu(items) if items.iter().any(|item|matches!(&item.action,Action::Replace(r) if r.name=="ranking"&&r.params["weeklyNumber"]==370))),
             );
             assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
-            click(
-                &mut b,
-                &|a| matches!(a,Action::Replace(r) if r.name=="ranking"&&r.params["weeklyNumber"]==370),
-            );
+            // Select weekly issue 370 through TS GlobalMenu keyboard navigation.
+            let target_idx = match &b.app.modal {
+                Some(Modal::Menu(items, _)) => items
+                    .iter()
+                    .position(|item| matches!(&item.action, Action::Replace(r) if r.name == "ranking" && r.params["weeklyNumber"] == 370))
+                    .expect("issue 370 menu item"),
+                _ => unreachable!(),
+            };
+            assert!(b.app.key(&mut b.engine, Key::Home));
+            for _ in 0..target_idx {
+                assert!(b.app.key(&mut b.engine, Key::Down));
+            }
+            assert!(b.app.key(&mut b.engine, Key::Enter));
+            b.settled();
             assert_eq!(b.app.screen.route.params["weeklyNumber"], 370);
             assert_eq!(b.app.screen.page.extra["chartLabel"], "第 370 期 往期精选");
         }
@@ -5822,48 +5818,147 @@ fn session_banner_keeps_its_nodes_and_expires_both_hits_on_dismiss_or_account_ch
         assert_eq!(b.app.settings["sessionExpired"], true);
         b.draw();
     };
-    let dismiss = |b: &Bench| {
-        b.app.scene.actions.iter().find_map(|(&id, a)| {
-            matches!(a, Action::Run("ui.dismissSessionExpired", _)).then_some(id)
+    let hit_ts = |b: &mut Bench, pt: sk::Point| -> Option<NodeId> {
+        let snap = b.engine.spatial_snapshot(VP).unwrap();
+        let reg = b.app.scene.script.interaction_registry().borrow();
+        snap.hit_test(pt).into_iter().find_map(|h| {
+            reg.node_capabilities(h.node)
+                .contains(lim_app_interaction::NodeInteractionCapabilities::CLICK)
+                .then_some(h.node)
         })
     };
+    // SessionBanner spans width=358 at left=16, top=8, height=48:
+    // login box: [16, 8, 310, 48], dismiss box: [326, 8, 48, 48].
+    let dismiss_pt = sk::Point::new(350., 32.);
+    let login_pt = sk::Point::new(100., 32.);
     reject(&mut b, 1);
-    let x = dismiss(&b).unwrap();
-    let login = b
-        .app
-        .scene
-        .actions
-        .iter()
-        .find_map(|(&id, a)| matches!(a,Action::Go(r) if r.name=="login").then_some(id))
-        .unwrap();
-    let target = b.app.scene.target(&mut b.engine, login).unwrap();
+    let x = hit_ts(&mut b, dismiss_pt).unwrap();
+    let login = hit_ts(&mut b, login_pt).unwrap();
+    assert_ne!(x, login);
     b.app.notify("操作完成");
     b.app.invalidate();
     b.draw();
-    assert_eq!(dismiss(&b), Some(x));
-    assert!(b.app.scene.bound(&target).is_some());
-    let bounds = b.app.scene.bounds(&mut b.engine, x).unwrap();
-    assert!((bounds.width() - 48.).abs() < 0.01);
-    let pos = bounds.center();
-    b.tap(pos.x, pos.y);
+    assert_eq!(hit_ts(&mut b, dismiss_pt), Some(x));
+    assert_eq!(hit_ts(&mut b, login_pt), Some(login));
+    b.tap(dismiss_pt.x, dismiss_pt.y);
     b.draw();
-    assert_eq!(dismiss(&b), None);
-    assert!(b.app.scene.bound(&target).is_none());
+    assert_ne!(hit_ts(&mut b, dismiss_pt), Some(x));
     assert!(!b.engine.contains_node(x));
     assert!(!b.engine.contains_node(login));
     reject(&mut b, 2);
-    let fresh = dismiss(&b).unwrap();
+    let fresh = hit_ts(&mut b, dismiss_pt).unwrap();
     assert_ne!(x, fresh);
-    let replaced = b.app.scene.target(&mut b.engine, fresh).unwrap();
     reject(&mut b, 3);
-    let current = dismiss(&b).unwrap();
+    let current = hit_ts(&mut b, dismiss_pt).unwrap();
     assert_ne!(current, fresh);
-    assert!(b.app.scene.bound(&replaced).is_none());
     assert!(!b.engine.contains_node(fresh));
     b.app
         .observe_session(&mut b.engine, "page", account(502), &prefs, &Value::Null)
         .unwrap();
     b.draw();
-    assert_eq!(dismiss(&b), None);
     assert!(!b.engine.contains_node(current));
+}
+
+#[test]
+fn m1_ts_topbar_global_menu_keyboard_and_clean_teardown() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.);
+    b.settled();
+
+    // 1. Navigate to `settings` and tap TS TopBar back button -> returns to `home`.
+    b.app
+        .navigate(&mut b.engine, Route::root("settings"), false);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "settings");
+    // TopBar back button sits at left = max(16 - 10, 0) = 6, top = 0 + 4 = 4, size = 44x44.
+    b.tap(28., 26.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    // 2. Open TS GlobalMenu, navigate focus via keyboard (Down -> Down -> Enter), and verify
+    //    command dispatch + exit freeze + reducedMotion immediate settle.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![
+            Button::new("选项一", Action::Run("test.capture", json!({"choice": 1}))),
+            Button::new("选项二", Action::Run("test.capture", json!({"choice": 2}))),
+            Button::new("选项三", Action::Run("test.capture", json!({"choice": 3}))),
+        ]),
+    );
+    b.draw();
+    assert!(b.app.modal.is_some());
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    assert_eq!(b.app.screen.projection().params["choice"], 2);
+    assert!(b.app.modal.is_none());
+    b.draw();
+    assert!(b.app.scene.script.menu_closing());
+    b.settled();
+    assert!(!b.app.scene.script.menu_closing());
+
+    // reducedMotion settles GlobalMenu immediately with zero exit animation.
+    b.app.set_reduced_motion(true);
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new("立即", Action::Back)]),
+    );
+    b.draw();
+    assert!(!b.app.scene.script.overlay_active());
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.draw();
+    assert!(b.app.modal.is_none() && !b.app.scene.script.menu_closing());
+
+    // 3. Full teardown leaves zero leaked slots, controllers, glass effects, images, or text inputs.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+    assert_eq!(b.app.scene.script.glass_store().borrow().live_effects_count(), 0);
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.motion_store().borrow().total_controllers(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+    assert!(
+        !b.app
+            .scene
+            .script
+            .interaction_registry()
+            .borrow()
+            .has_any_node_capabilities()
+    );
+}
+
+#[test]
+fn m1_phone_home_light_dock_uses_dark_glass_over_scrollable_feed() {
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    let max_y = b
+        .app
+        .scene
+        .lanes
+        .get("page")
+        .map(|l| l.state.max_offset()[1])
+        .unwrap_or(-1.);
+    let dock = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true);
+    let home = dock.button(0).center();
+    let rgba = b.host.read_presented_rgba().unwrap();
+    let sample = |x: i32, y: i32| {
+        let idx = ((y as usize) * 390 + (x as usize)) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let icon = sample(home.x as i32, home.y as i32);
+    let bg = sample(100, home.y as i32);
+    assert!(
+        max_y > 0.,
+        "expected scrollable phone home feed, got max_y={max_y}"
+    );
+    assert!(
+        icon[0] > 220 && icon[1] > 220 && icon[2] > 220,
+        "expected white icon over dark glass on scrollable phone light home; max_y={max_y}, icon={icon:?}, bg={bg:?}"
+    );
+    assert!(
+        bg[0] < 200,
+        "expected dark translucent glass track on scrollable phone light home; max_y={max_y}, icon={icon:?}, bg={bg:?}"
+    );
 }

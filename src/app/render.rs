@@ -3,7 +3,7 @@
 use super::*;
 use crate::bindings::view::{Header, Mounted, Row, Surface};
 use crate::{
-    chrome,
+    chrome_metrics as chrome,
     scene::{PosterOverlay, crop, fill},
     script::Layout,
     social_ui,
@@ -120,8 +120,11 @@ impl Animation {
     }
 
     fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
-        self.state["transition"]["elapsedMs"] =
-            json!(crate::motion::elapsed(&self.start).as_secs_f64() * 1000.);
+        let elapsed_ms = crate::motion::elapsed(&self.start).as_secs_f64() * 1000.;
+        self.state["transition"]["elapsedMs"] = json!(elapsed_ms);
+        if !self.state["sheetElapsedMs"].is_null() {
+            self.state["sheetElapsedMs"] = json!(elapsed_ms);
+        }
         self.motion = scene
             .script
             .update(engine, scene.viewport, scene.root, &self.state)?
@@ -551,24 +554,6 @@ fn mount_content(
             range + bottom + chrome::edge(ui.w)
         });
     }
-    if let Some(node) = plan.header {
-        let dependencies = json!([
-            ui.w,
-            ui.h,
-            x,
-            ui.p.dark,
-            plan.title,
-            plan.back.map(|n| format!("{n:?}")),
-            plan.fade,
-            ui.settings["safeLeft"],
-            ui.settings["safeRight"],
-            ui.settings["safeAreaInsetTop"]
-        ]);
-        ui.static_widget(node, dependencies, |ui| {
-            chrome::fixed_header(ui, x, plan);
-            0.
-        });
-    }
     if let Some(&parent) = plan
         .outlets
         .get("creators")
@@ -578,12 +563,12 @@ fn mount_content(
     }
     if fixed_following > 0. {
         let solid = y + fixed_following;
-        chrome::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
+        crate::components::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
         social_ui::following_header(ui, x, y, w);
     } else if fixed_messages > 0. {
         let solid = y + fixed_messages;
-        chrome::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
+        crate::components::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
         ui.hit(0., 0., ui.w, solid, Action::None);
         if let Some(Row::Inbox(view)) = plan.rows.iter().find(|r| matches!(r, Row::Inbox(_))) {
             crate::library_ui::messages_header(ui, view, x, y, w);
@@ -593,36 +578,17 @@ fn mount_content(
     None
 }
 
-fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup, layout: &Layout) {
+/// Renders only legacy native-content modal internals (`Confirm`/`Input` text/field
+/// and M6 `EditorPlacement`). Scrims, animations, `GlobalMenu`, and `UpdateModal`
+/// are owned completely by TS Signals.
+fn modal(ui: &mut Ui<'_>, dialog: &Modal, layout: &Layout, interactive: bool) {
     use crate::script::EditorPlacement;
     let p = ui.p;
     let (w, h) = (ui.w, ui.h);
-    ui.hit(0., 0., w, h, run("ui.dismiss"));
-    if matches!(dialog, Modal::Update(u) if u.view.as_ref().is_some_and(|v|v.block_dismiss)) {
-        // Prevent accidental backdrop taps from cancelling an active APK download.
-        ui.hit(0., 0., w, h, Action::None);
-    }
-    if let Some(EditorPlacement::Comment { sheet }) = layout.editor.as_ref() {
-        let Some(d) = ui.discussion else {
+    if let Some(EditorPlacement::Comment { .. }) = layout.editor.as_ref() {
+        if ui.discussion.is_none() {
             ui.scene.error = Some(anyhow::anyhow!("missing editor resource"));
             return;
-        };
-        popup.scrim(ui, p.scrim);
-        if !sheet {
-            popup.group(ui, true, (0., 0.));
-        } else {
-            let grid_h = if d.grid {
-                let last = ui.settings["lastImeHeight"].as_f64().unwrap_or_default() as f32;
-                if last > 0. {
-                    last
-                } else {
-                    (h * 0.38).min(320.)
-                }
-            } else {
-                0.
-            };
-            let sheet_h = 116. + grid_h;
-            popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
         }
         crate::watch::comment_editor(ui);
         return;
@@ -633,83 +599,15 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup, layout: &Lay
         enabled,
     }) = layout.editor.as_ref()
     {
-        popup.scrim(ui, p.scrim);
-        let ime = ui.settings["imeHeight"].as_f64().unwrap_or_default() as f32;
-        let safe = ui.settings["safeAreaInsetBottom"]
-            .as_f64()
-            .unwrap_or_default() as f32;
-        let sheet_h = 62. + ime.max(safe);
-        popup.drawer(ui, [0., (h - sheet_h).max(0.), w, sheet_h], true);
         crate::watch::inline_send_editor(ui, placeholder, label, *enabled);
         return;
     }
-    let dialog_window = matches!(
-        dialog,
-        Modal::Input(..) | Modal::Confirm(..) | Modal::Update(..)
-    );
-    if dialog_window {
-        popup.scrim(ui, p.scrim);
-    }
-    let origin = match dialog {
-        Modal::Menu(_, point) => ui
-            .scene
-            .menu_anchor
-            .or_else(|| {
-                if point.0 < 0. || point.1 < 0. {
-                    popup.last_anchor()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(*point),
-        _ => (w - 28., 24.),
-    };
-    popup.group(ui, dialog_window, origin);
     match dialog {
-        Modal::Menu(items, mouse) => {
-            crate::menu_ui::render(ui, items, *mouse);
-            if let Some(anchor) = ui.scene.menu_anchor {
-                popup.set_menu_anchor(anchor);
-            } else if let Some(lane) = ui.scene.lanes.get("action.menu")
-                && let Ok(st) = ui.engine.style(lane.node)
-            {
-                let px = match st.inset.left.into_raw().tag() {
-                    taffy::CompactLength::LENGTH_TAG => st.inset.left.into_raw().value(),
-                    _ => origin.0,
-                };
-                let py = match st.inset.top.into_raw().tag() {
-                    taffy::CompactLength::LENGTH_TAG => st.inset.top.into_raw().value(),
-                    _ => origin.1,
-                };
-                let pw = match st.size.width.into_raw().tag() {
-                    taffy::CompactLength::LENGTH_TAG => st.size.width.into_raw().value(),
-                    _ => 0.,
-                };
-                let ph = match st.size.height.into_raw().tag() {
-                    taffy::CompactLength::LENGTH_TAG => st.size.height.into_raw().value(),
-                    _ => 0.,
-                };
-                if pw > 0. && ph > 0. {
-                    let ax = if origin.0 >= px + pw * 0.5 {
-                        px + pw
-                    } else {
-                        px
-                    };
-                    let ay = if origin.1 >= py + ph * 0.5 {
-                        py + ph
-                    } else {
-                        py
-                    };
-                    popup.set_menu_anchor((ax, ay));
-                }
-            }
-        }
         Modal::Confirm(label, _) | Modal::Input(label, _) => {
             let Some(card) = layout.dialog.as_ref() else {
                 ui.scene.error = Some(anyhow::anyhow!("missing dialog attachment"));
                 return;
             };
-            let interactive = popup.closing().is_none();
             let [x, y, width, lines] = card.heading;
             ui.parent = ui.scene.layer(ui.engine, card.content, w, h);
             ui.text(label, x, y, width, 16., true, p.ink, lines as usize);
@@ -738,174 +636,42 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, popup: &mut popup::Popup, layout: &Lay
                 }
             }
         }
-        Modal::Update(dialog) => {
-            render_update_modal(ui, dialog);
-        }
-        Modal::Drawer(_) => {}
+        Modal::Menu(..) | Modal::Update(_) | Modal::Drawer(_) => {}
     }
 }
 
-fn render_update_modal(ui: &mut Ui<'_>, dialog: &update::UpdateDialog) {
-    let p = ui.p;
-    let safe = crate::components::window(ui, true);
-    let width = 416f32.min((safe.width() - 32.).max(1.));
-    let pad = if width < 340. { 18. } else { 24. };
-    let inner = (width - pad * 2.).max(1.);
-    let Some(view) = dialog.view.as_ref() else {
-        return;
-    };
-    let has_status = view.status.is_some();
-    let status_h = view
-        .status
-        .as_ref()
-        .map_or(0., |status| f32::from(status.height));
-    let notes_h = ((safe.height() - 230. - status_h).clamp(84., 156.)).max(64.);
-    let footer_h = 44.;
-    let height = (pad
-        + 28.
-        + 22.
-        + 14.
-        + notes_h
-        + if has_status { 12. + status_h } else { 0. }
-        + 16.
-        + footer_h
-        + pad)
-        .min((safe.height() - 24.).max(220.));
-    let x = safe.center_x() - width * 0.5;
-    let y = safe.center_y() - height * 0.5;
-
-    ui.rect(x, y, width, height, 28., p.surface);
-    ui.border(x, y, width, height, 28., p.line);
-    ui.hit(x, y, width, height, Action::None);
-
-    let m = &dialog.manifest;
-    let (title, meta) = (&view.title, &view.meta);
-    let mut top = y + pad;
-    ui.text(title, x + pad, top, inner, 18., true, p.ink, 1);
-    top += 28.;
-    ui.text(meta, x + pad, top, inner, 13., false, p.muted, 1);
-    top += 22. + 14.;
-
-    let notes_text = if m.notes.is_empty() {
-        view.fallback.as_str()
+fn returning_search_pill(ui: &mut Ui<'_>, b: Rect, light: bool) {
+    let rad = b.width().min(b.height()) * 0.5;
+    let tint = crate::glass::tint(crate::glass::Mode::Tint, light);
+    let rim = sk::Color::WHITE.with_a(if light { 202 } else { 110 });
+    let ink = if light {
+        sk::Color::from_rgb(23, 25, 31)
     } else {
-        m.notes.as_str()
+        sk::Color::WHITE
     };
-    let avail_notes_h =
-        (y + height - pad - footer_h - 16. - if has_status { 12. + status_h } else { 0. } - top)
-            .max(48.);
-    ui.rect(x + pad, top, inner, avail_notes_h, 12., p.soft);
-    ui.scroll("update.notes", x + pad, top, inner, avail_notes_h, |ui| {
-        let th = ui.text(
-            notes_text,
-            12.,
-            10.,
-            (inner - 24.).max(1.),
-            13.,
-            false,
-            p.ink,
-            0,
-        );
-        th + 20.
-    });
-    top += avail_notes_h;
-
-    if let Some(status) = &view.status {
-        top += 12.;
-        match status.kind {
-            update::StatusKind::Meter => {
-                let (downloaded, total) = &dialog.progress;
-                let denom = (*total).max(*downloaded).max(1);
-                let frac = (*downloaded as f32 / denom as f32).clamp(0., 1.);
-                let pct = (frac * 100.0).round() as u32;
-                let progress_label = format!(
-                    "{} / {} ({pct}%)",
-                    crate::updater::format_bytes(*downloaded),
-                    crate::updater::format_bytes(denom)
-                );
-                let right_w = ui.measure(&progress_label, 12., false).min(inner * 0.65);
-                ui.text(
-                    &status.text,
-                    x + pad,
-                    top,
-                    (inner - right_w - 8.).max(1.),
-                    12.,
-                    false,
-                    p.muted,
-                    1,
-                );
-                ui.text(
-                    &progress_label,
-                    x + pad + inner - right_w,
-                    top,
-                    right_w,
-                    12.,
-                    false,
-                    p.ink,
-                    1,
-                );
-                let bar_y = top + 24.;
-                ui.rect(x + pad, bar_y, inner, 6., 3., p.soft);
-                let fill_w = (inner * frac).max(if *downloaded > 0 { 6. } else { 0. });
-                if fill_w > 0. {
-                    ui.rect(x + pad, bar_y, fill_w, 6., 3., p.cta);
-                }
-            }
-            update::StatusKind::Hint | update::StatusKind::Error => {
-                let failed = status.kind == update::StatusKind::Error;
-                let text = dialog.hint.as_deref().unwrap_or(&status.text);
-                ui.text(
-                    text,
-                    x + pad,
-                    top + f32::from(status.offset),
-                    inner,
-                    13.,
-                    false,
-                    if failed { p.danger } else { p.muted },
-                    2,
-                );
-            }
-        }
-    }
-    let by = y + height - pad - 40.;
-    let primary_label = view.primary.as_deref();
-    let cancel_label = view.secondary.as_str();
-    let cancel_w = (ui.measure(cancel_label, 14., true) + 32.).clamp(72., 96.);
-    let primary_w = primary_label
-        .map(|l| (ui.measure(l, 14., true) + 36.).clamp(88., 116.))
-        .unwrap_or(0.);
-
-    if let Some(link_label) = view.browser.as_deref() {
-        let link_w = ui.measure(link_label, 13., false) + 12.;
-        let max_link_w = inner - cancel_w - if primary_w > 0. { primary_w + 8. } else { 0. } - 8.;
-        if max_link_w >= link_w {
-            ui.center(link_label, x + pad, by, link_w, 40., 13., false, p.muted);
-            ui.hit(
-                x + pad,
-                by - 2.,
-                link_w.max(44.),
-                44.,
-                run("ui.update.browser"),
+    crate::controls::layer(ui, Some(ui.scene.search_shift), None, false, |ui| {
+        ui.rect(b.left, b.top, b.width(), b.height(), rad, tint);
+        if b.width() > 1. && b.height() > 1. {
+            ui.border(
+                b.left + 0.5,
+                b.top + 0.5,
+                b.width() - 1.,
+                b.height() - 1.,
+                (rad - 0.5).max(0.),
+                rim,
             );
         }
-    }
-
-    if let Some(label) = primary_label {
-        let px = x + pad + inner - primary_w;
-        let cx = px - 8. - cancel_w;
-        crate::components::pill(ui, Rect::from_xywh(cx, by, cancel_w, 40.), p.soft, None);
-        ui.center(cancel_label, cx, by, cancel_w, 40., 14., true, p.ink);
-        ui.hit(cx, by - 2., cancel_w, 44., run("ui.update.cancel"));
-
-        crate::components::pill(ui, Rect::from_xywh(px, by, primary_w, 40.), p.cta, None);
-        ui.center(label, px, by, primary_w, 40., 14., true, p.on_cta);
-        ui.hit(px, by - 2., primary_w, 44., run("ui.update.start"));
-    } else {
-        let cx = x + pad + inner - cancel_w;
-        crate::components::pill(ui, Rect::from_xywh(cx, by, cancel_w, 40.), p.soft, None);
-        ui.center(cancel_label, cx, by, cancel_w, 40., 14., true, p.ink);
-        ui.hit(cx, by - 2., cancel_w, 44., run("ui.update.cancel"));
-    }
+    });
+    crate::controls::layer(ui, Some(ui.scene.search_icon_shift), None, true, |ui| {
+        ui.icon("search", b.center_x() - 12.5, b.center_y() - 12.5, 25., ink);
+        ui.hit(
+            b.left,
+            b.top,
+            b.width(),
+            b.height(),
+            Action::Go(Route::root("search")),
+        );
+    });
 }
 
 fn blit(canvas: &sk::Canvas, image: &sk::Image, dst: Rect, alpha: f32) {
@@ -1223,8 +989,9 @@ impl App {
         let (w, h) = (self.w, self.h);
         let physical_size = self.physical_size();
         let full = self.fullscreen() || self.pip;
-        self.popup
-            .sync(self.modal.as_ref(), self.menu_id, self.reduced);
+        if self.reduced {
+            self.closing_modal.cancel();
+        }
         let drawer = social_ui::is_drawer(&self.screen.route);
         let mut settings = self.settings.clone();
         if self.override_dark {
@@ -1342,7 +1109,7 @@ impl App {
                 data["authorName"] = author.into()
             }
             if matches!(
-                self.modal.as_ref().or(self.popup.closing()),
+                self.modal.as_ref().or(self.closing_modal.get()),
                 Some(Modal::Drawer(_))
             ) {
                 let meta = &current.page.extra;
@@ -1373,7 +1140,7 @@ impl App {
                         "danmakuCount": meta["detail"]["danmakuCount"],
                         "audioFocusMode": self.player.status.audio_only,
                         "fullscreen": full,
-                        "sidebar": self.modal.as_ref().or(self.popup.closing()).is_some_and(|m| m.split(full, w, self.player.status.live)),
+                        "sidebar": self.modal.as_ref().or(self.closing_modal.get()).is_some_and(|m| m.split(full, w, self.player.status.live)),
                         "sleepMode": self.media.stop_at
                     }),
                 );
@@ -1385,7 +1152,7 @@ impl App {
                     data["partId"] = json!(part_id);
                 }
                 if matches!(
-                    self.modal.as_ref().or(self.popup.closing()),
+                    self.modal.as_ref().or(self.closing_modal.get()),
                     Some(Modal::Drawer(section)) if section == "download"
                 ) {
                     merge(&mut data, self.media.downloads.clone());
@@ -1410,14 +1177,10 @@ impl App {
             && self.playback_policy.mini
             && !full;
         let primary = chrome::primary(&route);
-        let from_primary = self
-            .previous
-            .as_ref()
-            .is_some_and(|(from, _)| chrome::primary(from));
-        let dock = self.navigation.dock(w, h, self.safe, primary);
+        let dock = chrome::Dock::at(w, h, self.safe, primary);
         let reserve = if primary && dock.phone { 92. } else { 0. };
         let mini_h = if mini { 84. } else { 0. };
-        let prompt = self.modal.as_ref().or(self.popup.closing());
+        let prompt = self.modal.as_ref().or(self.closing_modal.get());
         let prompt = match prompt {
             Some(Modal::Confirm(..)) => Some((false,"")),
             Some(Modal::Input(_,action)) => Some((true, match action {
@@ -1432,6 +1195,142 @@ impl App {
               "composer":self.discussion.composer.is_some()||self.discussion.closing.is_some(),
               "closing":self.modal.is_none(),"left":bounds.left,"top":bounds.top,"right":bounds.right,"bottom":bounds.bottom})
         });
+        let menu_payload = if let Some(Modal::Menu(items, mouse)) = &self.modal {
+            let (anchor, nested_title) = if let Some(cached) =
+                self.closing_modal.cached_menu_anchor(self.menu_id)
+            {
+                cached
+            } else {
+                let resolved =
+                    overlays::resolve_menu_trigger(engine, &mut self.scene, items, *mouse);
+                self.closing_modal
+                    .set_menu_anchor(self.menu_id, resolved.0, resolved.1.clone());
+                resolved
+            };
+            let vp = overlays::menu_viewport(w, h, &route, &settings, mini, items);
+            Some(overlays::menu_payload(
+                self.menu_id,
+                items,
+                anchor,
+                nested_title.as_deref(),
+                vp,
+                self.coarse,
+            ))
+        } else {
+            self.closing_modal.clear_menu_anchor();
+            None
+        };
+        let update_modal_payload = match &self.modal {
+            Some(Modal::Update(dialog)) => overlays::update_modal_payload(dialog),
+            _ => None,
+        };
+        let keep_sheet = self.closing_modal.take_keep_sheet();
+        let legacy_overlay_payload = overlays::legacy_overlay_payload(
+            self.modal.as_ref(),
+            &route,
+            w,
+            h,
+            full,
+            self.player.status.live,
+            if self
+                .modal
+                .as_ref()
+                .is_some_and(|m| m.split(full, w, self.player.status.live))
+            {
+                [0., 0., w, h]
+            } else {
+                self.media.rect.unwrap_or([0., 0., w, h])
+            },
+            self.scene.live_anchors,
+            &settings,
+            &self.discussion,
+            self.coarse,
+            keep_sheet,
+        );
+        let page_scrollable = self.scene.lanes.get("page").map_or_else(
+            || {
+                matches!(route.name, "home" | "following")
+                    && (!current.page.cards().is_empty() || !current.page.activity.is_empty())
+            },
+            |lane| lane.state.max_offset()[1] > 0.,
+        );
+        let mini_payload = if mini {
+            let player_ui = &route.params["playerUi"];
+            let (title, cover_raw, paused, ended, loading_m, error_m, pos_ms, dur_ms) =
+                if let Some(item) = &dormant {
+                    (
+                        s(&item["title"]).to_owned(),
+                        s(&item["coverId"]).to_owned(),
+                        true,
+                        false,
+                        false,
+                        false,
+                        0u64,
+                        item["durationMs"].as_u64().unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        self.media.title.clone(),
+                        self.media.cover.clone(),
+                        self.player.status.paused,
+                        self.player.status.ended,
+                        self.player.status.loading,
+                        self.player
+                            .status
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| !e.is_empty()),
+                        self.player.status.position_ms,
+                        self.player.status.duration_ms,
+                    )
+                };
+            let cover_asset = if cover_raw.is_empty() {
+                String::new()
+            } else {
+                self.scene
+                    .script
+                    .media_images()
+                    .borrow_mut()
+                    .register_asset(&cover_raw)
+            };
+            Some(json!({
+                "visible": true,
+                "dormant": dormant.is_some() || player_ui["dormant"] == true,
+                "title": title,
+                "author": s(&player_ui["authorName"]),
+                "coverAsset": cover_asset,
+                "paused": paused,
+                "ended": ended,
+                "loading": loading_m,
+                "error": error_m,
+                "canNext": player_ui["canNext"] == true,
+                "canPrev": self.queue.can_prev(),
+                "queue": self.scene.preferences.queue,
+                "sleepMode": player_ui["sleepMode"].as_str().is_some_and(|m| m != "off"),
+                "sleepLabel": s(&player_ui["sleepLabel"]),
+                "sleepFading": player_ui["sleepFading"] == true,
+                "positionMs": pos_ms,
+                "durationMs": dur_ms,
+                "coarse": self.coarse,
+            }))
+        } else {
+            None
+        };
+        let chrome_payload = json!({
+            "gpu": self.renderer_is_gpu,
+            "glassMode": settings["glassMode"],
+            "fromRoute": self.previous.as_ref().map(|(from, _)| from.name),
+            "unread": self.inbox.counts["total"].as_u64().unwrap_or(0),
+            "pageScrollable": page_scrollable,
+            "safeTop": st,
+            "safeBottom": sb,
+            "mini": mini_payload,
+        });
+        let sheet_elapsed_ms = self
+            .previous
+            .as_ref()
+            .map(|(_, at)| crate::motion::elapsed(at).as_secs_f64() * 1000.);
+        let viewer_anchored = self.scene.viewer.anchored();
         let mut sheets = Vec::new();
         let mut retain = |screen: &Screen, phase: &str| {
             let mid = screen.route.params["mid"]
@@ -1464,8 +1363,13 @@ impl App {
         }
         let mut state = json!({
             "sheets":sheets,
+            "sheetElapsedMs": sheet_elapsed_ms,
+            "viewerAnchored": viewer_anchored,
             "prompt":prompt,
-            "retainingBanner":self.scene.session_banner_visible(),
+            "chrome": chrome_payload,
+            "menu": menu_payload,
+            "updateModal": update_modal_payload,
+            "legacyOverlay": legacy_overlay_payload,
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
             "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
@@ -1554,14 +1458,13 @@ impl App {
         let layout = scene
             .script
             .update(engine, scene.viewport, scene.root, &state)?;
-        self.popup.slots = layout.dialog.as_ref().map(|d| (d.transform, d.opacity));
+        self.closing_modal.mark_synced();
         let p = Palette::new(layout.dark);
         if let Some(mut offsets) = offsets {
             scene.show_field = self.platform.uses_native_editor()
                 && !drawer
                 && self.modal.is_none()
                 && (self.previous.is_none() || self.editor.active);
-            scene.search_plate.origin = self.search_flight.as_ref().map(|f| f.current);
             let parent = layout.body;
             let fonts = scene.fonts.clone();
             let editor = &self.editor;
@@ -1816,7 +1719,7 @@ impl App {
                 self.overlays.clear_pause();
             }
             self.overlays
-                .sync(in_stage && self.media.visible, mini, self.reduced);
+                .sync(in_stage && self.media.visible, self.reduced);
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
             let mut decor = None;
@@ -1924,7 +1827,7 @@ impl App {
                             && !live_target
                             && !from_live
                             && !mini
-                            && !self.overlays.mini_visible()
+                            && !ui.scene.script.mini_visible()
                             && w > 750.
                             && self.modal.is_none()
                             && !drawer
@@ -1992,6 +1895,17 @@ impl App {
                     handle: handle.clone(),
                 });
             }
+            let post_page_scrollable = ui
+                .scene
+                .lanes
+                .get("page")
+                .map_or(page_scrollable, |lane| lane.state.max_offset()[1] > 0.);
+            if post_page_scrollable != page_scrollable {
+                state["chrome"]["pageScrollable"] = json!(post_page_scrollable);
+                ui.scene
+                    .script
+                    .sync_page_scrollable(ui.engine, post_page_scrollable)?;
+            }
             self.animation = clock.map(|start| Animation {
                 decor,
                 state,
@@ -2033,26 +1947,23 @@ impl App {
             self.media.stage_sig = None;
             self.media.rect = live_source;
             ui.parent = ui.scene.layer(ui.engine, layout.chrome, w, h);
-            self.navigation.sync(
-                &mut ui,
-                layout.chrome,
-                self.previous.as_ref().map(|v| &v.0),
-                self.inbox.counts["total"].as_u64().unwrap_or(0),
-                full,
-            )?;
-            let rail = if flat && (primary || from_primary) {
-                self.navigation.snapshot()
-            } else {
-                None
-            };
-            if !full && !flat {
-                chrome::bind_session(&mut ui, layout.banner);
+            let returning_search = primary
+                && !full
+                && self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(from, _)| from.name == "search");
+            if returning_search {
+                let button = dock.search;
+                ui.scene.search_rect = Some(button);
+                let light = !p.dark && (!dock.phone || !post_page_scrollable);
+                returning_search_pill(&mut ui, button, light);
             }
             ui.parent = ui.scene.layer(ui.engine, layout.underlay, w, h);
             let split = self
                 .modal
                 .as_ref()
-                .or(self.popup.closing())
+                .or(self.closing_modal.get())
                 .is_some_and(|m| m.split(full, w, self.player.status.live));
             if let Some(stage) = stage.filter(|_| in_stage) {
                 let flight = motion.fullscreen_frame();
@@ -2098,36 +2009,9 @@ impl App {
                         );
                     }
                 }
-            } else if mini {
-                let rect = dock.mini;
-                if let Some(item) = &dormant {
-                    let status = crate::playback::Status {
-                        paused: true,
-                        duration_ms: item["durationMs"].as_u64().unwrap_or_default(),
-                        ..Default::default()
-                    };
-                    self.overlays.mini(
-                        &mut ui,
-                        rect,
-                        &status,
-                        s(&item["title"]),
-                        s(&item["coverId"]),
-                    );
-                } else {
-                    self.overlays.mini(
-                        &mut ui,
-                        rect,
-                        &self.player.status,
-                        &self.media.title,
-                        &self.media.cover,
-                    )
-                }
             }
-            if !mini {
-                self.overlays.mini_exit(&mut ui);
-            }
-            // Every sheet has a dedicated LIM parent. Ancestors and the
-            // outgoing layer remain painted without registering input.
+            // Every sheet has a dedicated LIM parent owned and animated by TS `RouteSheets`.
+            // Ancestors and the outgoing layer remain painted without registering input.
             if drawer {
                 let parent_start = backing_index.map_or(0, |i| i + 1);
                 for (idx, ancestor) in self.retained_pages.values().skip(parent_start).enumerate() {
@@ -2142,7 +2026,7 @@ impl App {
                     }
                     let saved_order = std::mem::take(&mut ui.scene.order);
                     crate::controls::layer(&mut ui, None, None, false, |ui| {
-                        social_ui::sheet_widget_content(ui, &ancestor.page, sheet, false);
+                        social_ui::sheet_widget_content(ui, &ancestor.page, sheet, true);
                     });
                     ui.scene.order = saved_order;
                     ui.route = saved_route;
@@ -2152,12 +2036,7 @@ impl App {
                 ui.parent = ui.scene.layer(ui.engine, active.node, w, h);
                 ui.route = active_drawer.as_ref().unwrap_or(&self.screen.route);
                 ui.loading = self.loading;
-                if self.previous.is_some() && self.leaving_dialog.is_none() {
-                    self.dialog_motion
-                        .draw_entering(&mut ui, &self.screen.page, active);
-                } else {
-                    social_ui::sheet_widget_content(&mut ui, &self.screen.page, active, false);
-                }
+                social_ui::sheet_widget_content(&mut ui, &self.screen.page, active, true);
             }
             if let Some(leaving) = &self.leaving_dialog {
                 let sheet = layout
@@ -2172,8 +2051,9 @@ impl App {
                 for (&id, &pos) in &leaving.offsets {
                     ui.offsets.entry(id).or_insert(pos);
                 }
-                self.dialog_motion
-                    .draw_leaving(&mut ui, &leaving.page, sheet);
+                let saved_order = std::mem::take(&mut ui.scene.order);
+                social_ui::sheet_widget_content(&mut ui, &leaving.page, sheet, true);
+                ui.scene.order = saved_order;
                 ui.route = route;
                 ui.loading = loading;
             }
@@ -2215,12 +2095,12 @@ impl App {
                     },
                 );
             }
-            let closing = self.popup.closing().cloned();
+            let closing = self.closing_modal.get().cloned();
             if let Some(dialog) = self.modal.as_ref().or(closing.as_ref()) {
+                let interactive = self.modal.is_some();
                 if let Modal::Drawer(section) = dialog {
-                    if !split {
-                        ui.hit(0., 0., w, h, run("ui.dismiss"));
-                    }
+                    let host_parent = layout.legacy_overlay.unwrap_or(layout.overlay);
+                    ui.parent = ui.scene.layer(ui.engine, host_parent, w, h);
                     crate::drawer::render(
                         &mut ui,
                         section,
@@ -2232,41 +2112,34 @@ impl App {
                         } else {
                             self.media.rect.unwrap_or([0., 0., w, h])
                         },
-                        &mut self.popup,
                         &mut self.extensions,
                         self.dpr,
                     );
                 } else {
+                    if layout.editor.is_some()
+                        && let Some(host_parent) = layout.legacy_overlay
+                    {
+                        ui.parent = ui.scene.layer(ui.engine, host_parent, w, h);
+                    }
                     ui.editing = editor.active && matches!(self.modal, Some(Modal::Input(..)));
                     ui.scene.show_field = self.platform.uses_native_editor()
                         && matches!(self.modal, Some(Modal::Input(..)));
-                    modal(&mut ui, dialog, &mut self.popup, &layout)
+                    modal(&mut ui, dialog, &layout, interactive)
                 }
             }
-            if self.modal.is_some()
-                && !split
-                && let Some(idx) = ui.scene.order.iter().position(|node| {
-                    matches!(
-                        ui.scene.actions.get(node),
-                        Some(Action::Run("ui.dismiss", _))
-                    )
-                })
-            {
-                ui.scene.order.drain(..idx);
-            }
-            // Mount the 6 retained overlay nodes (composite, cover poster, rail
-            // snapshot, focus ring, hover "more", pull indicator) inside UiEngine
-            // so 100% of pixels go through the standard 3-phase FramePump.
+            // Mount the retained overlay nodes (composite inside `chrome` beneath
+            // TS `NavigationBar`, plus cover poster, focus ring, hover "more", pull)
+            // inside UiEngine so 100% of pixels go through the standard FramePump.
             let has_poster = matches!(self.media.transition, Some(Transition::Cover { .. }));
             ui.scene.mount_overlays(
                 ui.engine,
                 crate::scene::OverlayMount {
                     parent: layout.overlay,
+                    composite_parent: layout.chrome,
                     w,
                     h,
                     composite: composite_handle.map(|c| Box::new(c) as Box<dyn NativeDraw>),
                     has_poster,
-                    rail,
                 },
             );
             // A filter or deletion can shorten a list while scrolled to its
@@ -2372,50 +2245,11 @@ impl App {
     fn sync_slots(&mut self, engine: &mut UiEngine, p: Palette, top: f32) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
-        self.popup.sample(engine)?;
         let flight = self
             .animation
             .as_ref()
             .and_then(|a| a.motion.fullscreen_frame());
         self.overlays.sample(engine, flight)?;
-        if let Some((_, start)) = &self.previous {
-            // A clock tick only changes the two small ink layers. The page,
-            // including any scrollers and the editor, stays mounted.
-            let t = chrome::ease(crate::motion::elapsed(start).as_secs_f32() * 1000.);
-            let enter_gallery = social_ui::is_gallery(&self.screen.route);
-            if social_ui::is_drawer(&self.screen.route) && self.leaving_dialog.is_none() {
-                self.dialog_motion.sample_entering(
-                    engine,
-                    w,
-                    h,
-                    if enter_gallery && self.scene.viewer.anchored() {
-                        1.
-                    } else {
-                        t
-                    },
-                    enter_gallery,
-                )?;
-            } else {
-                self.dialog_motion
-                    .sample_entering(engine, w, h, 1., enter_gallery)?;
-            }
-            if let Some(leaving) = &self.leaving_dialog {
-                let leave_gallery = social_ui::is_gallery(&leaving.route);
-                self.dialog_motion.sample_leaving(
-                    engine,
-                    w,
-                    h,
-                    if leave_gallery && self.scene.viewer.anchored() {
-                        1.
-                    } else {
-                        1. - t
-                    },
-                    leave_gallery,
-                )?;
-            }
-        }
-        self.navigation
-            .sample(engine, &mut self.scene, w, self.safe)?;
         self.scene.sample_ui_motions(engine, self.reduced)?;
         self.following.transition.sample(engine, self.reduced)?;
         self.discussion.tabs.sample(engine, self.reduced)?;
@@ -2532,16 +2366,6 @@ impl App {
             }
             sk::Matrix::new_identity()
         };
-        if let Some(dest) = self.scene.search_rect {
-            let field = if self.previous.is_some() {
-                self.search_flight
-                    .as_ref()
-                    .map_or(dest, |flight| flight.current)
-            } else {
-                dest
-            };
-            self.scene.search_plate.sample(engine, dest, field)?;
-        }
         engine.set_slot(self.scene.search_shift, field_motion)?;
         engine.set_slot(self.scene.search_icon_shift, icon_motion)?;
         engine.set_slot(self.scene.search_text_shift, text_motion)?;
@@ -2586,18 +2410,7 @@ impl App {
         if self.pending_external_video.is_none() {
             self.update_stage_picture(engine)?;
         }
-        let menu = if let Some(Modal::Menu(items, _)) = &self.modal {
-            let hover = self
-                .hover
-                .as_ref()
-                .filter(|_| !self.coarse && self.pointer.is_none())
-                .map(|t| t.binding_id);
-            let focus = self.focus.and_then(|i| self.scene.order.get(i).copied());
-            crate::menu_ui::highlight(engine, &mut self.scene, items, p, hover, focus);
-            true
-        } else {
-            false
-        };
+        let menu = matches!(self.modal, Some(Modal::Menu(..)));
         let is_composite = self
             .animation
             .as_ref()

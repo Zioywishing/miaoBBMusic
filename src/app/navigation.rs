@@ -1,5 +1,5 @@
 use super::*;
-use crate::chrome;
+use crate::chrome_metrics as chrome;
 use std::rc::Rc;
 
 fn num(v: &Value) -> u64 {
@@ -1136,7 +1136,7 @@ impl App {
                     .map(|pic| (pic, true))
                     .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
                 if changes_view {
-                    let button = self.navigation.dock(self.w, self.h, self.safe, true).search;
+                    let button = chrome::Dock::at(self.w, self.h, self.safe, true).search;
                     self.search_flight = Some(render::SearchFlight::new(button));
                 } else {
                     self.outgoing = None;
@@ -1465,7 +1465,7 @@ impl App {
             self.present_modal(Modal::Drawer(section), false);
             self.offsets = Some(offsets);
             self.media.show();
-            self.popup.keep_sheet();
+            self.closing_modal.keep_sheet();
         }
     }
     /// Unified modal closing channel: restores `drawer_parent` without
@@ -1487,10 +1487,10 @@ impl App {
         }
         match mode {
             commands::Mode::Keep => return,
-            commands::Mode::Cancel => self.popup.cancel(),
+            commands::Mode::Cancel => self.closing_modal.cancel(),
             commands::Mode::Animate => {
                 if let Some(old) = old {
-                    self.popup.hide(old);
+                    self.closing_modal.hide(old);
                 }
             }
             commands::Mode::Restore => self.return_to_drawer(),

@@ -87,8 +87,6 @@ pub(crate) struct Mounted {
     pub offset: lim_ui_core::Slot<[f32; 2]>,
     pub backdrop: lim_ui_core::NodeId,
     pub foreground: lim_ui_core::NodeId,
-    pub back: Option<lim_ui_core::NodeId>,
-    pub header: Option<lim_ui_core::NodeId>,
     pub failure: Option<Failure>,
     pub children: Vec<lim_ui_core::NodeId>,
 }
@@ -108,7 +106,9 @@ impl std::ops::Deref for Mounted {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Composition {
     pub surface: Surface,
+    #[allow(dead_code)]
     pub title: String,
+    #[allow(dead_code)]
     pub fade: bool,
     #[serde(default)]
     pub keyboard: bool,

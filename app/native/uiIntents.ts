@@ -7,6 +7,20 @@ import type { Dest } from '../router/routes';
 
 export type UiIntentParams = Readonly<Record<string, string | number | boolean>>;
 
+export type UiIntentCommand =
+  | 'history.articleNotice'
+  | 'ui.dismiss'
+  | 'ui.dismissSessionExpired'
+  | 'ui.update.start'
+  | 'ui.update.cancel'
+  | 'ui.update.browser'
+  | 'player.toggle'
+  | 'player.next'
+  | 'player.prev'
+  | 'player.sleep'
+  | 'player.queue'
+  | 'player.close';
+
 export type UiIntent =
   | {
       readonly kind: 'go';
@@ -19,7 +33,8 @@ export type UiIntent =
       readonly params?: UiIntentParams | undefined;
     }
   | { readonly kind: 'back' }
-  | { readonly kind: 'run'; readonly command: 'history.articleNotice' };
+  | { readonly kind: 'run'; readonly command: UiIntentCommand }
+  | { readonly kind: 'menuSelect'; readonly index: number };
 
 export interface LimUiIntentsGlobal {
   emit(intent: UiIntent): void;

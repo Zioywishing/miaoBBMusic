@@ -32,7 +32,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DESKTOP: f32 = crate::chrome::NARROW;
+const DESKTOP: f32 = crate::chrome_metrics::NARROW;
 
 // Keep the same 1/64px precision as PageFrame for repeated CSS lengths.
 fn layout_px(dp: f32) -> f32 {
@@ -1284,7 +1284,7 @@ impl Watch<'_> {
         ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
         if wide && safe_top > 0. {
             let fade = safe_top.min(6.);
-            crate::chrome::fade_mask(
+            crate::components::fade_mask(
                 ui,
                 left,
                 0.,

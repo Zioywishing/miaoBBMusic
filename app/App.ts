@@ -1,6 +1,11 @@
 import { RouteSheets } from './layouts/RouteSheets';
-import { SessionBanner, type BannerMotion } from './layouts/SessionBanner';
+import { SessionBanner } from './layouts/SessionBanner';
 import { placePrompt } from './layouts/Chrome';
+import { NavigationBar } from './layouts/NavigationBar';
+import { MiniPlayer } from './layouts/MiniPlayer';
+import { GlobalMenu, type GlobalMenuState } from './layouts/GlobalMenu';
+import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
+import { LegacyOverlayHost } from './layouts/LegacyOverlayHost';
 import { pagination } from './composables/pagination';
 import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
@@ -22,10 +27,12 @@ import { colors, fill, screen } from './theme/layout';
 import { createAppInteractions } from './native/interactions';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
+import { emitUiIntent } from './native/uiIntents';
 import { Capabilities } from './services/reads';
 import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
+import { createChromeStore } from './stores/chrome';
 import {
   engine,
   hexColor4f,
@@ -50,7 +57,12 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { LimText, TextAlign } from '@lim/signals-widgets';
-import { createShell, type Shell, type ShellState } from './layouts/Shell';
+import {
+  createShell,
+  type LegacyOverlayPayload,
+  type Shell,
+  type ShellState,
+} from './layouts/Shell';
 
 const t = taffy();
 const px = t.Dimension.length;
@@ -206,28 +218,117 @@ function Toast(ui: Shell) {
   return { node, readLayout, applyLayout };
 }
 
-function mount(
-  viewport: number,
-  root: NodeHandle,
-  initial: ShellState,
-  touch: boolean,
-  slots?: BannerMotion | null,
-) {
+function resolveDark(state: ShellState): boolean {
+  const mode = state.settings?.themeMode ?? (state.settings?.followSystem ? 'system' : 'light');
+  return mode === 'dark' || (mode === 'system' && state.systemDark);
+}
+
+function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
   const ui = createShell(initial, touch);
   const interactions = createAppInteractions();
   const uninstallInteractions = interactions.installGlobal();
   const toast = Toast(ui);
-  const banner = SessionBanner(ui, slots);
+  const chromeStore = createChromeStore(
+    initial.chrome
+      ? {
+          width: initial.w,
+          height: initial.h,
+          dpr: initial.dpr,
+          safeTop: initial.chrome.safeTop,
+          safeRight: initial.safeRight ?? 0,
+          safeBottom: initial.chrome.safeBottom,
+          safeLeft: initial.safeLeft ?? 0,
+          dark: resolveDark(initial),
+          reduced: initial.reduced,
+          gpu: initial.chrome.gpu,
+          glassMode: initial.chrome.glassMode,
+          route: initial.route,
+          fromRoute: initial.chrome.fromRoute ?? null,
+          fullscreen: initial.fullscreen,
+          unread: initial.chrome.unread,
+          pageScrollable: initial.chrome.pageScrollable,
+          mini: initial.chrome.mini,
+          nowMs: 0,
+        }
+      : undefined,
+  );
+  const menuState = signal<GlobalMenuState | null>(initial.menu ?? null);
+  const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
+  const legacyOverlayState = signal<LegacyOverlayPayload | null>(initial.legacyOverlay ?? null);
+  let currentNow = 0;
+
+  let banner!: ReturnType<typeof SessionBanner>;
+  let navigationBar!: ReturnType<typeof NavigationBar>;
+  let miniPlayer!: ReturnType<typeof MiniPlayer>;
+  let globalMenu!: ReturnType<typeof GlobalMenu>;
+  let updateModal!: ReturnType<typeof UpdateModal>;
+  let legacyOverlay!: ReturnType<typeof LegacyOverlayHost>;
   let dialog!: ReturnType<typeof Dialog>;
+  let sheets!: ReturnType<typeof RouteSheets>;
   let content: NodeHandle;
   const layers = nativeLayers();
-  const sheets = RouteSheets();
   let page!: ReturnType<typeof MainLayout>;
 
   function App(scope: Scope) {
+    banner = SessionBanner(scope, ui, interactions.registry);
+    navigationBar = NavigationBar(scope, {
+      store: chromeStore,
+      interactions: interactions.registry,
+    });
+    miniPlayer = MiniPlayer(scope, {
+      store: chromeStore,
+      interactions: interactions.registry,
+      navMiniShiftSlot: navigationBar.miniShiftSlot,
+    });
+    sheets = RouteSheets(scope, {
+      dark: ui.dark,
+      interactions: interactions.registry,
+    });
+    legacyOverlay = LegacyOverlayHost(scope, {
+      state: legacyOverlayState,
+      width: ui.width,
+      height: ui.height,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      nowMs: () => currentNow,
+    });
+    globalMenu = GlobalMenu(scope, {
+      state: menuState,
+      width: ui.width,
+      height: ui.height,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      nowMs: () => currentNow,
+    });
+    const readNavState = () => ({
+      ...navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      miniActive: miniPlayer.active(),
+    });
+    interactions.setMenuKeyHandler((key) => globalMenu.handleKey(key));
+    interactions.setNavInspectReader(readNavState);
+    interactions.setPageScrollableHandler((scrollable) => {
+      chromeStore.setPageScrollable(scrollable);
+    });
+    updateModal = UpdateModal(scope, {
+      state: updateModalState,
+      width: ui.width,
+      height: ui.height,
+      safeArea: chromeStore.safeInsets,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      nowMs: () => currentNow,
+    });
     dialog = Dialog(scope, {
       frame: ui.dialog,
       dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      nowMs: () => currentNow,
+      onDismiss: () => emitUiIntent({ kind: 'run', command: 'ui.dismiss' }),
       labels: ['取消', '确定'],
       placeholder: '请输入',
     });
@@ -320,6 +421,8 @@ function mount(
     }
 
     // Only the current page has live sections. Outgoing is a frozen picture.
+    // Composite cover attaches inside `chrome` right beneath `navigationBar` so
+    // the sliding dock stays live above cached cover transitions with zero snapshots.
     return [
       PageFrame(ui, (node) => {
         content = node;
@@ -327,6 +430,7 @@ function mount(
       pageLayer(true),
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
+      navigationBar.node,
       banner.node,
       Activity(ui),
       LimNode({
@@ -334,8 +438,12 @@ function mount(
         visual: fixed({ hit: pass }),
         attach: layers.attach('underlay'),
       }),
+      miniPlayer.node,
       sheets.node,
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
+      legacyOverlay.node,
+      globalMenu.node,
+      updateModal.node,
       dialog.node,
       toast.node,
     ];
@@ -349,6 +457,7 @@ function mount(
   let rect: LayoutRect;
 
   function update(state: ShellState, now: number) {
+    currentNow = now;
     // Only publish a new dialog identity in the engine owner phase. Command
     // delivery has no native engine lease and must never trigger a mount.
     const placement = placePrompt(
@@ -359,9 +468,61 @@ function mount(
     );
     if (placement.dialog) state.dialog = placement.dialog;
     else delete state.dialog;
-    sheets.present(state.w, !!state.coarse, state.sheets);
-    banner.present(state, selectors.expiration());
+
+    if (state.chrome) {
+      chromeStore.sync({
+        width: state.w,
+        height: state.h,
+        dpr: state.dpr,
+        safeTop: state.chrome.safeTop,
+        safeRight: state.safeRight ?? 0,
+        safeBottom: state.chrome.safeBottom,
+        safeLeft: state.safeLeft ?? 0,
+        dark: resolveDark(state),
+        reduced: state.reduced,
+        gpu: state.chrome.gpu,
+        glassMode: state.chrome.glassMode,
+        route: state.route,
+        fromRoute: state.chrome.fromRoute ?? null,
+        fullscreen: state.fullscreen,
+        unread: state.chrome.unread,
+        pageScrollable: state.chrome.pageScrollable,
+        mini: state.chrome.mini,
+        nowMs: now,
+      });
+    }
+    const nextMenu = state.menu ?? null;
+    if (menuState() !== nextMenu) menuState(nextMenu);
+    const nextUpdate = state.updateModal ?? null;
+    if (updateModalState() !== nextUpdate) updateModalState(nextUpdate);
+    const nextLegacy = state.legacyOverlay ?? null;
+    if (legacyOverlayState() !== nextLegacy) legacyOverlayState(nextLegacy);
+
+    sheets.present(
+      state.w,
+      state.h,
+      !!state.coarse,
+      state.sheets,
+      state.sheetElapsedMs,
+      state.viewerAnchored,
+      state.reduced,
+    );
+    banner.present(state, selectors.expiration(), now);
     ui.update(state, now);
+
+    // Step active TS animations without writing unused slots during cached cover ticks.
+    if (state.chrome) {
+      if (navigationBar.active()) navigationBar.sample(now);
+      if (miniPlayer.active()) miniPlayer.sample(now);
+    }
+    if (!ui.compositeCover()) {
+      if (banner.active()) banner.sample(now);
+      if (globalMenu.active()) globalMenu.sample(now);
+      if (updateModal.active()) updateModal.sample(now);
+      if (dialog.active()) dialog.sample(now);
+      if (legacyOverlay.active()) legacyOverlay.sample(now);
+    }
+
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
     const frame = ui.frame();
@@ -379,22 +540,46 @@ function mount(
       measuredFrame = frame;
     }
     measuredToast = message;
+    const anyAnimating =
+      ui.animating() ||
+      navigationBar.active() ||
+      miniPlayer.active() ||
+      banner.active() ||
+      globalMenu.active() ||
+      updateModal.active() ||
+      dialog.active() ||
+      legacyOverlay.active();
+
     return {
       body: page.foreground(),
       outgoing: layers.get('outgoing'),
-
       motion: ui.animation(),
       chrome: layers.get('chrome'),
       underlay: layers.get('underlay'),
       sheets: sheets.bindings(),
+      sheetSlots: sheets.slots(),
       overlay: layers.get('overlay'),
+      legacyOverlay: legacyOverlay.nodeHandle(),
       dialog: dialog.current(),
       editor: placement.editor,
-      banner: banner.bindings(),
       rect,
       dark: ui.dark(),
       view: ui.view(),
-      animating: ui.animating(),
+      animating: anyAnimating,
+      navInspect: navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      navShiftSlot: navigationBar.navShiftSlot,
+      miniShiftSlot: navigationBar.miniShiftSlot,
+      miniMatrixSlot: miniPlayer.miniMatrixSlot,
+      miniVisible: miniPlayer.visible(),
+      menuActive: globalMenu.active(),
+      menuClosing: globalMenu.isClosing(),
+      updateActive: updateModal.active(),
+      updateClosing: updateModal.isClosing(),
+      dialogActive: dialog.active(),
+      dialogClosing: dialog.isClosing(),
+      legacyOverlayActive: legacyOverlay.active(),
+      legacyOverlayClosing: legacyOverlay.isClosing(),
     };
   }
   return {
@@ -488,19 +673,12 @@ export const bridge = {
   discovery: discoveryEvent,
   feed: feedPlan,
   startup: startupEvent,
-  update(
-    viewport: number,
-    root: NodeHandle,
-    state: ShellState,
-    now: number,
-    touch: boolean,
-    slots?: BannerMotion | null,
-  ) {
+  update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');
     if (!app || app.viewportChanged(state))
       engine().setViewportSize(viewport, { width: state.w, height: state.h }, state.dpr);
-    app ??= mount(viewport, root, state, touch, slots);
+    app ??= mount(viewport, root, state, touch);
     return app.update(state, now);
   },
   unmount() {

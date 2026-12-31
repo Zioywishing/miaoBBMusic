@@ -17,7 +17,7 @@ mod thumbs;
 
 pub mod app;
 pub use app::{LaunchOptions, MiaoBiliHostApp};
-mod chrome;
+mod chrome_metrics;
 mod components;
 mod controls;
 #[cfg(not(target_os = "android"))]
@@ -46,7 +46,6 @@ mod extension_controller;
 mod extension_panel;
 mod extensions;
 mod live_chat;
-mod menu_ui;
 mod plugin_support;
 mod social_ui;
 mod tile_menu;

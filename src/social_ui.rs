@@ -2450,7 +2450,7 @@ fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
     } else {
         cards(page).cloned().collect()
     };
-    let row_gap = if ui.w <= crate::chrome::NARROW {
+    let row_gap = if ui.w <= crate::chrome_metrics::NARROW {
         20.
     } else {
         24.
@@ -3133,7 +3133,7 @@ pub(crate) fn profile_clips(
     tab_content(ui, |ui| {
         let draw = |ui: &mut Ui<'_>| {
             let clips: Vec<_> = cards(page).cloned().collect();
-            let row_gap = if ui.w <= crate::chrome::NARROW {
+            let row_gap = if ui.w <= crate::chrome_metrics::NARROW {
                 20.
             } else {
                 24.
@@ -3810,7 +3810,7 @@ fn live_info(ui: &mut Ui<'_>, a: Area, v: &Value, expanded: bool) -> f32 {
         return head_h;
     }
     let pos = head_h
-        + if ui.w <= crate::chrome::NARROW {
+        + if ui.w <= crate::chrome_metrics::NARROW {
             12.
         } else {
             14.
@@ -3967,7 +3967,7 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &ChatPanel) -> f32 {
     let p = ui.p;
     let signed = matches!(plan.editor, ChatEditor::Send { .. });
     let coarse = touch(ui);
-    let mobile = ui.w <= crate::chrome::NARROW;
+    let mobile = ui.w <= crate::chrome_metrics::NARROW;
     let bottom = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
     let pad_bottom = if mobile { bottom.max(10.) } else { 10. };
     let bh = if coarse { 44. } else { 32. };
@@ -3989,7 +3989,7 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, plan: &ChatPanel) -> f32 {
         let max = (ui.h * 0.42).min(ui.h - 320.).max(160.);
         (chrome + content_h.min(max)).max(256.)
     } else {
-        let (top, _) = crate::chrome::metrics(ui.w, ui.h, ui.route, ui.settings);
+        let (top, _) = crate::chrome_metrics::metrics(ui.w, ui.h, ui.route, ui.settings);
         (ui.h - top + 1. - 104.).min(600.).max(chrome + 24.)
     };
     a.panel(ui, height, 16.);
@@ -4707,9 +4707,9 @@ fn page_top_bar(
 ) {
     let bar_h = 52.;
     let fade = 6.;
-    crate::chrome::fade_mask(ui, x, 0., w, safe_top + bar_h, fade, bg);
+    crate::components::fade_mask(ui, x, 0., w, safe_top + bar_h, fade, bg);
     ui.hit(x, 0., w, safe_top + bar_h, Action::None);
-    let pad = if w <= crate::chrome::NARROW { 12. } else { 16. };
+    let pad = if w <= crate::chrome_metrics::NARROW { 12. } else { 16. };
     let row = Rect::from_xywh(x + pad, safe_top + 4., (w - 2. * pad).max(1.), 44.);
     crate::components::icon_button(
         ui,
@@ -4856,7 +4856,7 @@ pub(crate) fn comment_rail(
     );
     if side && top > 0. {
         let fade = top.min(6.);
-        crate::chrome::fade_mask(ui, x, 0., w, (top - fade).max(0.), fade, p.surface);
+        crate::components::fade_mask(ui, x, 0., w, (top - fade).max(0.), fade, p.surface);
         ui.hit(x, 0., w, top, Action::None);
     }
 }

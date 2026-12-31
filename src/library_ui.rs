@@ -1985,7 +1985,7 @@ fn local_favorites(
         .create
         .first()
         .map_or(Action::None, |b| b.action.clone());
-    let wide = ui.w > crate::chrome::NARROW;
+    let wide = ui.w > crate::chrome_metrics::NARROW;
     let has_folder_param = !s(&ui.route.params["folderId"]).is_empty();
     if !wide && has_folder_param {
         return local_detail(ui, b, page, folders, filter, tools);
@@ -2596,7 +2596,7 @@ fn cloud_rail(
     };
     let list_h = items_height(created) + sub_header + items_height(subscribed);
     let header = 2. * pad + header_h;
-    let height = if ui.w <= crate::chrome::NARROW {
+    let height = if ui.w <= crate::chrome_metrics::NARROW {
         list_h
     } else {
         list_h.min((ui.h - 60. - 84. - header).max(row_h))
@@ -2676,7 +2676,7 @@ fn cloud_rail(
                         .icon(ui, "lock", 17.28, 12.48, ui.p.muted);
                 }
                 let open = match row.open {
-                    Action::Go(route) if ui.w > crate::chrome::NARROW => {
+                    Action::Go(route) if ui.w > crate::chrome_metrics::NARROW => {
                         Action::Replace(route.clone())
                     }
                     other => other.clone(),
@@ -2724,7 +2724,7 @@ fn cloud_detail(
     let mobile = ui.w <= 600.;
     let folder = selected.map_or(&Value::Null, |(f, _)| f);
     let mut y = 0.;
-    if ui.w <= crate::chrome::NARROW && !list(&data["folders"]).is_empty() {
+    if ui.w <= crate::chrome_metrics::NARROW && !list(&data["folders"]).is_empty() {
         let back = b.at(0., 0., 120.);
         icon_label(
             ui,
@@ -3044,7 +3044,7 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page, view: &CloudFolders) 
         .iter()
         .find(|(f, _)| n(&f["id"]) == selected)
         .copied();
-    let mobile = ui.w <= crate::chrome::NARROW;
+    let mobile = ui.w <= crate::chrome_metrics::NARROW;
     if !public && mobile && param_fid == 0 {
         if ui.loading && folder_rows.is_empty() {
             return folder_cards_skeleton(ui, b, "我创建的", 4);
@@ -3181,7 +3181,7 @@ fn history_tools(ui: &mut Ui<'_>, b: Strip, view: &HistoryTools) -> f32 {
         return h + if stacked { dp(9.6) + field_h } else { 0. } + dp(21.6);
     }
     let gap = if mobile { 16. } else { 20. };
-    let stacked = ui.w <= crate::chrome::NARROW;
+    let stacked = ui.w <= crate::chrome_metrics::NARROW;
     let biz_entries: Vec<_> = view
         .filters
         .iter()
@@ -4514,7 +4514,7 @@ fn download_header(
 ) -> f32 {
     let mobile = ui.w <= 600.;
     let ctl = control(ui);
-    let desktop = ui.w > crate::chrome::NARROW;
+    let desktop = ui.w > crate::chrome_metrics::NARROW;
     let py = dp(if mobile { 16.2 } else { 18.6 });
     let inner = b.inset(if mobile { 17. } else { 21. }, py);
     if loading {

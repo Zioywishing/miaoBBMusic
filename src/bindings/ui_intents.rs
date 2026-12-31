@@ -68,6 +68,17 @@ fn throw_js<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> rquickjs::Error {
 fn allowed_command(command: &str) -> Option<&'static str> {
     match command {
         "history.articleNotice" => Some("history.articleNotice"),
+        "ui.dismiss" => Some("ui.dismiss"),
+        "ui.dismissSessionExpired" => Some("ui.dismissSessionExpired"),
+        "ui.update.start" => Some("ui.update.start"),
+        "ui.update.cancel" => Some("ui.update.cancel"),
+        "ui.update.browser" => Some("ui.update.browser"),
+        "player.toggle" => Some("player.toggle"),
+        "player.next" => Some("player.next"),
+        "player.prev" => Some("player.prev"),
+        "player.sleep" => Some("player.sleep"),
+        "player.queue" => Some("player.queue"),
+        "player.close" => Some("player.close"),
         _ => None,
     }
 }
@@ -211,7 +222,7 @@ fn parse_intent(val: &JsValue<'_>) -> Result<Action, String> {
         ));
     };
     let kind = kind_js.to_string().map_err(|e| format!("JsError: {e}"))?;
-    if !matches!(kind.as_str(), "go" | "replace" | "back" | "run") {
+    if !matches!(kind.as_str(), "go" | "replace" | "back" | "run" | "menuSelect") {
         return Err(format!("InvalidIntent: unsupported intent kind '{kind}'"));
     }
 
@@ -224,6 +235,7 @@ fn parse_intent(val: &JsValue<'_>) -> Result<Action, String> {
             "go" | "replace" => matches!(key.as_str(), "kind" | "route" | "params"),
             "back" => key == "kind",
             "run" => matches!(key.as_str(), "kind" | "command"),
+            "menuSelect" => matches!(key.as_str(), "kind" | "index"),
             _ => false,
         };
         if !allowed {
@@ -270,6 +282,26 @@ fn parse_intent(val: &JsValue<'_>) -> Result<Action, String> {
                 ));
             };
             Ok(Action::Run(whitelisted, JsonValue::Null))
+        }
+        "menuSelect" => {
+            let idx_val: JsValue<'_> = obj.get("index").map_err(|e| format!("JsError: {e}"))?;
+            let index = if let Some(i) = idx_val.as_int() {
+                if i < 0 {
+                    return Err("InvalidParams: menuSelect index must be non-negative".into());
+                }
+                i as u64
+            } else if let Some(f) = idx_val.as_float() {
+                if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > 65535.0 {
+                    return Err("InvalidParams: menuSelect index must be a valid integer".into());
+                }
+                f as u64
+            } else {
+                return Err(format!(
+                    "TypeMismatch: intent.index must be a non-negative integer, got {:?}",
+                    idx_val.type_of()
+                ));
+            };
+            Ok(Action::Run("ui.menu.select", JsonValue::Number(Number::from(index))))
         }
         _ => unreachable!(),
     }
@@ -344,10 +376,13 @@ mod tests {
             });
             __lim_ui_intents.emit({ kind: 'back' });
             __lim_ui_intents.emit({ kind: 'run', command: 'history.articleNotice' });
+            __lim_ui_intents.emit({ kind: 'run', command: 'ui.dismiss' });
+            __lim_ui_intents.emit({ kind: 'run', command: 'player.toggle' });
+            __lim_ui_intents.emit({ kind: 'menuSelect', index: 3 });
             "#,
         )?;
 
-        assert_eq!(store.borrow().len(), 5);
+        assert_eq!(store.borrow().len(), 8);
         let actions = store.borrow_mut().take_all();
         assert_eq!(store.borrow().len(), 0);
         assert!(store.borrow().is_empty());
@@ -368,6 +403,9 @@ mod tests {
                 Action::Replace(Route::new("dynamic", json!({ "dynamicId": "42" }))),
                 Action::Back,
                 Action::Run("history.articleNotice", JsonValue::Null),
+                Action::Run("ui.dismiss", JsonValue::Null),
+                Action::Run("player.toggle", JsonValue::Null),
+                Action::Run("ui.menu.select", json!(3)),
             ]
         );
 
@@ -410,6 +448,26 @@ mod tests {
             (
                 "__lim_ui_intents.emit({ kind: 'run', command: 'settings.update' })",
                 "InvalidCommand",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'run', command: 'ui.menu.select' })",
+                "InvalidCommand",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'menuSelect', index: -1 })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'menuSelect', index: 1.5 })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'menuSelect', index: '0' })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'menuSelect', index: 0, extra: 1 })",
+                "InvalidIntent",
             ),
             (
                 "__lim_ui_intents.emit({ kind: 'run', command: 'history.articleNotice', payload: {} })",

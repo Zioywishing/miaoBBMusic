@@ -280,9 +280,6 @@ pub struct Scene {
     pub viewer: crate::gallery::Viewer,
     pub clock: crate::controls::TransportClock,
     pub occluded: Slot<f32>,
-    pub glass: crate::glass::Materials,
-    pub bottom_shift: Slot<sk::Matrix>,
-    pub search_plate: crate::glass::SearchPlate,
     pub search_shift: Slot<sk::Matrix>,
     pub search_icon_shift: Slot<sk::Matrix>,
     pub search_text_shift: Slot<sk::Matrix>,
@@ -297,16 +294,11 @@ pub struct Scene {
     pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
     pub(crate) discussion_plan: crate::bindings::view::Projection<crate::watch::Plan>,
 
-    pub mini_shift: Slot<sk::Matrix>,
     pub switches: crate::components::SwitchBank,
     pub disclosures: crate::components::DisclosureBank,
-    pub menu_anchor: Option<(f32, f32)>,
     pub notice_alpha: Slot<f32>,
     pub notice_shift: Slot<sk::Matrix>,
     notice_motion: ScalarMotion,
-    pub session_alpha: Slot<f32>,
-    pub session_shift: Slot<sk::Matrix>,
-    session_motion: ScalarMotion,
     // Retained overlay slots replacing former post-replay naked Canvas draws.
     focus_rect: Slot<[f32; 4]>,
     focus_color: Slot<[f32; 4]>,
@@ -417,11 +409,11 @@ pub fn crop(w: f32, h: f32, img: &sk::Image, contain: bool) -> Rect {
 /// Parameters for mounting the 6 retained overlay nodes inside `UiEngine`.
 pub struct OverlayMount {
     pub parent: NodeId,
+    pub composite_parent: NodeId,
     pub w: f32,
     pub h: f32,
     pub composite: Option<Box<dyn NativeDraw>>,
     pub has_poster: bool,
-    pub rail: Option<sk::Picture>,
 }
 
 impl Scene {
@@ -451,9 +443,6 @@ impl Scene {
         let search_body_alpha = engine.create_slot(1.);
         let mut script = Script::new_at(clock_origin)?;
         script.bind_content_motion(search_body_shift, search_body_alpha);
-        let session_alpha = engine.create_slot(0.);
-        let session_shift = engine.create_slot(sk::Matrix::translate((0., -8.)));
-        script.bind_banner_motion(session_shift, session_alpha);
         let preferences = script
             .program()
             .session(&serde_json::json!({"op":"display"}))?;
@@ -472,9 +461,6 @@ impl Scene {
             library_text: lim_text::LayoutCache::new(160, 512),
             settings_text: lim_text::LayoutCache::new(192, 512),
             occluded: engine.create_slot(0.),
-            glass: Default::default(),
-            bottom_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_plate: crate::glass::SearchPlate::new(engine),
             search_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
@@ -489,16 +475,11 @@ impl Scene {
             composition: Default::default(),
             discussion_plan: Default::default(),
 
-            mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             switches: Default::default(),
             disclosures: Default::default(),
-            menu_anchor: None,
             notice_alpha: engine.create_slot(0.),
             notice_shift: engine.create_slot(sk::Matrix::translate((0., 8.))),
             notice_motion: ScalarMotion::at(0.),
-            session_alpha,
-            session_shift,
-            session_motion: ScalarMotion::at(0.),
             focus_rect: engine.create_slot([0.; 4]),
             focus_color: engine.create_slot([0.; 4]),
             focus_alpha: ScalarMotion::at(0.),
@@ -599,17 +580,18 @@ impl Scene {
     pub fn mount_overlays(&mut self, engine: &mut UiEngine, mount: OverlayMount) {
         let OverlayMount {
             parent: overlay_parent,
+            composite_parent,
             w,
             h,
             composite,
             has_poster,
-            rail,
         } = mount;
         let root = self.layer(engine, overlay_parent, w, h);
         self.composite_node = composite.map(|draw| {
+            let comp_layer = self.layer(engine, composite_parent, w, h);
             self.add(
                 engine,
-                root,
+                comp_layer,
                 Rect::from_wh(w, h),
                 VisualSpec {
                     hit: HitMode::IgnoreSubtree,
@@ -636,24 +618,6 @@ impl Scene {
                 },
             )
         });
-        if let Some(picture) = rail {
-            self.add(
-                engine,
-                root,
-                Rect::from_wh(w, h),
-                VisualSpec {
-                    hit: HitMode::IgnoreSubtree,
-                    transform: Prop::Slot(self.bottom_shift),
-                    content: vec![DrawOp::Picture {
-                        picture: Reactive::Static(picture),
-                        matrix: None,
-                        paint: None,
-                        bounds: BoundsPolicy::Auto,
-                    }],
-                    ..Default::default()
-                },
-            );
-        }
 
         // Keyboard focus ring (exact partial-repaint bounds via BoundsPolicy::Auto).
         let focus_rect = self.focus_rect;
@@ -995,9 +959,7 @@ impl Scene {
         self.tab_line.remount(engine)?;
         self.switches.remount(engine)?;
         self.disclosures.remount(engine)?;
-        self.menu_anchor = None;
         self.watch.clear();
-        self.glass.reset();
         self.search_rect = None;
         self.poster_node = None;
         self.composite_node = None;
@@ -1054,23 +1016,18 @@ impl Scene {
         self.router.on_viewport_destroyed(self.viewport);
         self.clear(engine)?;
         self.script.unmount(engine)?;
-        self.glass.teardown(engine)?;
-        self.search_plate.teardown(engine)?;
         self.tab_line.teardown(engine)?;
         self.switches.teardown(engine)?;
         self.disclosures.teardown(engine)?;
         self.watch.teardown(engine)?;
         self.viewer.teardown(engine)?;
         for slot in [
-            self.bottom_shift,
             self.search_shift,
             self.search_icon_shift,
             self.search_text_shift,
             self.search_body_shift,
             self.search_chrome_shift,
-            self.mini_shift,
             self.notice_shift,
-            self.session_shift,
             self.hover_more_shift,
             self.pull_shift,
         ] {
@@ -1082,7 +1039,6 @@ impl Scene {
             self.search_chrome_alpha,
             self.search_body_alpha,
             self.notice_alpha,
-            self.session_alpha,
         ] {
             engine.destroy_slot(slot)?;
         }
@@ -1108,15 +1064,6 @@ impl Scene {
         self.notice_motion.value > 0.001 || self.notice_motion.target > 0.5
     }
 
-    pub fn sync_session_banner(&mut self, shown: bool) {
-        self.session_motion
-            .to(if shown { 1. } else { 0. }, self.reduced);
-    }
-
-    pub fn session_banner_visible(&self) -> bool {
-        self.session_motion.value > 0.001 || self.session_motion.target > 0.5
-    }
-
     pub fn ui_motions_active(&self) -> bool {
         self.viewer.active()
             || self.tab_line.active()
@@ -1129,18 +1076,16 @@ impl Scene {
             || self.pull_vis.active()
             || self.pull_arm.active()
             || self.notice_motion.active()
-            || self.session_motion.active()
     }
 
     /// Returns `true` if a structural motion finished and requires a scene
-    /// remount (tab line, switches, disclosures, or banner exit). Pure slot
+    /// remount (tab line, switches, disclosures, or notice exit). Pure slot
     /// motions (cover feedback, focus ring, hover-more, pull retract) finish
     /// cleanly without triggering a scene rebuild.
     pub fn finish_ui_motions(&mut self) -> bool {
         let structural =
             self.tab_line.finish() | self.switches.finish() | self.disclosures.finish();
         let notice_done = self.notice_motion.finish() && self.notice_motion.target <= 0.001;
-        let session_done = self.session_motion.finish() && self.session_motion.target <= 0.001;
         for tween in &mut self.cover_tweens {
             tween.motion.finish();
         }
@@ -1151,7 +1096,7 @@ impl Scene {
         self.hover_more_alpha.finish();
         self.pull_vis.finish();
         self.pull_arm.finish();
-        structural || notice_done || session_done
+        structural || notice_done
     }
 
     pub fn sample_ui_motions(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
@@ -1165,12 +1110,6 @@ impl Scene {
         engine.set_slot(
             self.notice_shift,
             sk::Matrix::translate((0., 8. * (1. - nv))),
-        )?;
-        let sv = self.session_motion.step(now, MICRO, Curve::Ease, reduced);
-        engine.set_slot(self.session_alpha, sv)?;
-        engine.set_slot(
-            self.session_shift,
-            sk::Matrix::translate((0., -8. * (1. - sv))),
         )?;
         self.sample_cover_tweens(engine, reduced)?;
         Ok(())
@@ -1263,10 +1202,15 @@ impl Scene {
         self.previews
             .clear_active(engine, &mut self.images, self.lanes.get("page"))?;
 
-        let saved_bottom = *engine.get_slot(self.bottom_shift)?;
-        let saved_mini = *engine.get_slot(self.mini_shift)?;
+        let nav_shift_slot = self.script.nav_shift_slot();
+        let mini_matrix_slot = self.script.mini_matrix_slot();
+        let saved_nav = nav_shift_slot
+            .map(|slot| engine.get_slot(slot).copied())
+            .transpose()?;
+        let saved_mini = mini_matrix_slot
+            .map(|slot| engine.get_slot(slot).copied())
+            .transpose()?;
         let saved_notice_alpha = *engine.get_slot(self.notice_alpha)?;
-        let saved_session_alpha = *engine.get_slot(self.session_alpha)?;
         let saved_focus_rect = *engine.get_slot(self.focus_rect)?;
         let saved_focus_color = *engine.get_slot(self.focus_color)?;
         let saved_hover_shift = *engine.get_slot(self.hover_more_shift)?;
@@ -1279,10 +1223,13 @@ impl Scene {
             .map(|t| Ok((t.slot, *engine.get_slot(t.slot)?)))
             .collect::<Result<_>>()?;
 
-        engine.set_slot(self.bottom_shift, hidden_shift())?;
-        engine.set_slot(self.mini_shift, hidden_shift())?;
+        if let Some(slot) = nav_shift_slot {
+            engine.set_slot(slot, hidden_shift())?;
+        }
+        if let Some(slot) = mini_matrix_slot {
+            engine.set_slot(slot, hidden_shift())?;
+        }
         engine.set_slot(self.notice_alpha, 0.)?;
-        engine.set_slot(self.session_alpha, 0.)?;
         engine.set_slot(self.focus_rect, [0.; 4])?;
         engine.set_slot(self.focus_color, [0.; 4])?;
         engine.set_slot(self.hover_more_shift, hidden_shift())?;
@@ -1317,10 +1264,13 @@ impl Scene {
         engine.set_slot(self.hover_more_shift, saved_hover_shift)?;
         engine.set_slot(self.focus_color, saved_focus_color)?;
         engine.set_slot(self.focus_rect, saved_focus_rect)?;
-        engine.set_slot(self.session_alpha, saved_session_alpha)?;
         engine.set_slot(self.notice_alpha, saved_notice_alpha)?;
-        engine.set_slot(self.mini_shift, saved_mini)?;
-        engine.set_slot(self.bottom_shift, saved_bottom)?;
+        if let (Some(slot), Some(matrix)) = (mini_matrix_slot, saved_mini) {
+            engine.set_slot(slot, matrix)?;
+        }
+        if let (Some(slot), Some(matrix)) = (nav_shift_slot, saved_nav) {
+            engine.set_slot(slot, matrix)?;
+        }
         result
     }
 

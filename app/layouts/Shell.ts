@@ -2,12 +2,42 @@ import { destinationIndex, isPrimary, type Prompt } from './Chrome';
 import type { PageInput, SheetResource } from '../contracts/sections';
 import { batch, computed, signal } from '@lim/signals-runtime';
 
+export interface ChromeShellPayload {
+  readonly gpu: boolean;
+  readonly glassMode?: string | null;
+  readonly fromRoute?: string | null;
+  readonly unread: number;
+  readonly pageScrollable: boolean;
+  readonly safeTop: number;
+  readonly safeBottom: number;
+  readonly mini: import('../stores/chrome').MiniPlayerProjection | null;
+}
+
+export interface LegacyOverlayPayload {
+  readonly key: string;
+  readonly variant: 'dialog' | 'bottom-sheet' | 'side-sheet' | 'popover';
+  readonly sheetX: number;
+  readonly sheetY: number;
+  readonly sheetWidth: number;
+  readonly sheetHeight: number;
+  readonly showScrim: boolean;
+  readonly embedded: boolean;
+  readonly keepSheet?: boolean;
+  readonly anchorX?: number;
+  readonly anchorY?: number;
+}
+
 export interface ShellState extends PageInput {
   toast?: string;
-  retainingBanner?: boolean;
   sheets?: SheetResource[];
+  sheetElapsedMs?: number;
+  viewerAnchored?: boolean;
   prompt?: Prompt | null;
   dialog?: import('../components/Dialog').DialogBounds;
+  chrome?: ChromeShellPayload | null;
+  menu?: import('./GlobalMenu').GlobalMenuState | null;
+  updateModal?: import('./UpdateModal').UpdateModalState | null;
+  legacyOverlay?: LegacyOverlayPayload | null;
 
   /** The host can composite the two static pages at device resolution. */
   compositeCover?: boolean;

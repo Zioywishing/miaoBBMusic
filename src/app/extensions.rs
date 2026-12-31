@@ -557,7 +557,7 @@ impl App {
             .drawer_parent
             .as_ref()
             .is_some_and(|(t, _)| t == "extension");
-        let closing = matches!(self.popup.closing(),Some(Modal::Drawer(t)) if t=="extension");
+        let closing = matches!(self.closing_modal.get(), Some(Modal::Drawer(t)) if t == "extension");
         let detail = if self.screen.route.name == "plugin"
             && self.screen.route.params["extension"] == true
         {

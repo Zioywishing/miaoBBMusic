@@ -14,7 +14,7 @@ export type {
 export { Grid } from './Grid';
 export type { GridProps } from './Grid';
 
-export { Text } from './Text';
+export { Text, truncateTextWithEllipsis } from './Text';
 export type { TextAlignInput, TextProps } from './Text';
 
 export { Icon } from './Icon';
@@ -48,3 +48,51 @@ export type { ScrollViewProps } from './ScrollView';
 
 export { GlassSurface } from './GlassSurface';
 export type { GlassSurfaceMode, GlassSurfaceProps } from './GlassSurface';
+
+export { Switch } from './Switch';
+export type { SwitchProps } from './Switch';
+
+export { Tabs, SegmentedControl, createTabContentFade } from './Tabs';
+export type { TabItem, TabsProps, SegmentedControlProps } from './Tabs';
+
+export { Badge, Chip } from './Badge';
+export type { BadgeProps, BadgeTone, ChipProps } from './Badge';
+
+export { SectionHeader } from './SectionHeader';
+export type { SectionHeaderProps } from './SectionHeader';
+
+export { EmptyState } from './EmptyState';
+export type { EmptyStateProps } from './EmptyState';
+
+export { Popover, computePopoverPlacement } from './Popover';
+export type {
+  RectBox,
+  PopoverAlign,
+  PopoverPlacement,
+  PopoverProps,
+  PopoverHandle,
+} from './Popover';
+
+export { Menu } from './Menu';
+export type { MenuItemSpec, MenuProps, MenuHandle, MenuKey, MenuKind } from './Menu';
+
+export { ModalSheet } from './ModalSheet';
+export type { ModalSheetVariant, ModalSheetProps, ModalSheetHandle } from './ModalSheet';
+
+export { TextInput } from './TextInput';
+export type { TextInputProps, TextInputInstance } from './TextInput';
+
+export { VirtualList, computeLinearWindow } from './VirtualList';
+export type { VirtualWindow, VirtualListProps, VirtualListController } from './VirtualList';
+
+export { VirtualGrid, computeGridWindow } from './VirtualGrid';
+export type { VirtualGridWindow, VirtualGridProps, VirtualGridController } from './VirtualGrid';
+
+export {
+  VideoCard,
+  formatPlayCount,
+  formatDuration,
+  formatPublishDate,
+  computeVideoCardHeight,
+} from './VideoCard';
+export type { VideoCardAnchorRect, VideoCardProps } from './VideoCard';

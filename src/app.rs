@@ -28,7 +28,6 @@ mod navigation;
 mod overlay_motion;
 mod overlays;
 mod platform_view;
-pub(crate) mod popup;
 mod reactions;
 mod relations;
 mod render;
@@ -575,7 +574,6 @@ pub struct App {
     retained_pages: std::collections::BTreeMap<u64, Screen>,
     previous: Option<(Route, Instant)>,
     leaving_dialog: Option<Screen>,
-    dialog_motion: popup::DialogMotion,
     outgoing: Option<sk::Picture>,
     search_background: Option<(sk::Picture, bool)>,
     leaving_search_bg: Option<(sk::Picture, bool)>,
@@ -592,7 +590,6 @@ pub struct App {
     search_flight: Option<render::SearchFlight>,
     last_leave: Option<Instant>,
     fills: u8,
-    navigation: crate::chrome::NavigationBar,
     tab_cache: router::Resources,
     need_snapshot: bool,
     generation: u64,
@@ -640,7 +637,7 @@ pub struct App {
     system_dark: bool,
     reduced: bool,
     coarse: bool,
-    popup: popup::Popup,
+    closing_modal: overlays::ClosingModal,
     overlays: overlay_motion::OverlayMotion,
     menu_id: u64,
     animation: Option<render::Animation>,
@@ -775,9 +772,7 @@ impl App {
             controllers: Default::default(),
             following: Following::new(engine),
             discussion: Discussion::new(engine),
-            navigation: crate::chrome::NavigationBar::new(engine),
-            popup: popup::Popup::new(engine),
-            dialog_motion: popup::DialogMotion::new(engine),
+            closing_modal: overlays::ClosingModal::default(),
             overlays: overlay_motion::OverlayMotion::new(engine),
             menu_id: 0,
             animation: None,
@@ -1267,9 +1262,7 @@ impl App {
         let _ = self.scene.teardown(engine);
         let _ = self.following.teardown(engine);
         let _ = self.discussion.teardown(engine);
-        let _ = self.navigation.teardown(engine);
-        let _ = self.popup.teardown(engine);
-        let _ = self.dialog_motion.teardown(engine);
+        self.closing_modal.cancel();
         let _ = self.overlays.teardown(engine);
     }
 
@@ -1348,8 +1341,8 @@ impl App {
             && self.dpr == dpr
             && self.previous.as_ref().is_some_and(|(from, _)| {
                 (self.screen.route.name == "search"
-                    && (from.name == "search" || crate::chrome::primary(from)))
-                    || (from.name == "search" && crate::chrome::primary(&self.screen.route))
+                    && (from.name == "search" || crate::chrome_metrics::primary(from)))
+                    || (from.name == "search" && crate::chrome_metrics::primary(&self.screen.route))
             });
         if self.w != w || self.dpr != dpr {
             self.search_background = None;
@@ -1422,8 +1415,7 @@ impl App {
         }
     }
     pub fn settled(&self) -> bool {
-        !self.navigation.active()
-            && !self.scene.ui_motions_active()
+        !self.scene.ui_motions_active()
             && !self.following.transition.active()
             && !self.discussion.tabs.active()
             && !self.discussion.panel.active()
@@ -1434,7 +1426,7 @@ impl App {
             && !self.discussion.sending
             && !self.inbox.pending
             && self.previous.is_none()
-            && !self.popup.active()
+            && self.closing_modal.get().is_none()
             && !self.overlays.active()
             && !self.fetching
             && self.operation.is_none()
@@ -1497,6 +1489,9 @@ impl App {
             self.leaving_search_bg = None;
             self.leaving_search_overlay = None;
             self.closing_notice = None;
+            if value {
+                self.closing_modal.cancel();
+            }
             self.previous = None;
             self.animation = None;
             self.outgoing = None;
@@ -1519,12 +1514,11 @@ impl App {
             || !self.retained_pages.is_empty()
     }
     pub(crate) fn animated(&self) -> bool {
-        let fast = self.navigation.active()
-            || self.scene.ui_motions_active()
+        let fast = self.scene.ui_motions_active()
             || self.following.transition.active()
             || self.discussion.tabs.active()
             || self.discussion.panel.active()
-            || self.popup.active()
+            || self.closing_modal.get().is_some()
             || self.scene.clock.active()
             || self.overlays.active()
             || self.scene.script.animating()
@@ -1744,21 +1738,17 @@ impl App {
         } else if self.overlays.active() {
             self.dirty = true;
         }
-        let closing = self.popup.closing().is_some();
-        if self.popup.finished() {
+        if self
+            .closing_modal
+            .clear_if_done(self.scene.script.overlay_closing())
+        {
             self.discussion.closing = None;
             if self.discussion.composer.is_none() {
                 self.discussion.grid = false;
             }
-            if closing {
-                self.invalidate()
-            } else {
-                // The entering controls are already mounted and hit-testable.
-                // Sample the final slots without remounting the whole route.
-                self.dirty = true
-            }
-        } else if self.popup.active() {
-            self.dirty = true
+            self.invalidate();
+        } else if self.closing_modal.get().is_some() || self.scene.script.overlay_active() {
+            self.dirty = true;
         }
         if self.scene.animate(engine, dt) {
             self.moved()
@@ -1806,7 +1796,7 @@ impl App {
             Ok(false) => {}
             Err(e) => self.scene.error = Some(e),
         }
-        if self.navigation.active() || self.scene.script.animating() || self.scene.clock.active() {
+        if self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {

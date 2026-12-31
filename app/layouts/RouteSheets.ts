@@ -1,9 +1,32 @@
+import {
+  computed,
+  createSlot,
+  fixed,
+  For,
+  LimNode,
+  Show,
+  signal,
+  untrack,
+  type Accessor,
+  type Scope,
+} from '@lim/signals-runtime';
+import {
+  HitMode,
+  skia,
+  SlotKind,
+  type Matrix3,
+  type NodeHandle,
+  type VisualSpec,
+} from '@lim/ui-core';
+import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { photoControls } from '../features/community/photo';
-import { computed, For, signal } from '@lim/signals-runtime';
-import type { NodeHandle } from '@lim/ui-core';
-import { NativePart } from '../components/VirtualList';
+import { emitUiIntent } from '../native/uiIntents';
 import { relationsHeading } from '../router/pages';
 import type { SheetResource } from '../contracts/sections';
+import { screen } from '../theme/layout';
+import { DURATION, easeCurve } from '../theme/motion';
+import { color4f, resolvePalette } from '../theme/tokens';
+import { NativePart } from './NativePart';
 
 export function sheetPlan(list: readonly SheetResource[], width: number, coarse: boolean) {
   return list.map((r, index) => ({
@@ -15,34 +38,194 @@ export function sheetPlan(list: readonly SheetResource[], width: number, coarse:
     ...(r.widget === 'relations' ? relationsHeading(r.own) : { title: '', placeholder: '' }),
   }));
 }
+
+function sheetMatrix(w: number, h: number, progress: number, gallery: boolean): Matrix3 {
+  const a = Math.max(0, Math.min(1, progress));
+  const k = 1 - a;
+  if (k <= 0) return skia().Matrix.identity();
+  if (gallery) {
+    const scale = 1 - 0.04 * k;
+    return [scale, 0, w * 0.5 * (1 - scale), 0, scale, h * 0.5 * (1 - scale), 0, 0, 1];
+  }
+  if (w <= 600) {
+    return skia().Matrix.translate(0, h * 0.82 * k);
+  }
+  return skia().Matrix.translate(Math.min(w * 0.9, 416) * k, 0);
+}
+
 const empty: readonly SheetResource[] = [];
-export function RouteSheets() {
+
+export function RouteSheets(
+  scope: Scope,
+  props: {
+    readonly dark: Accessor<boolean>;
+    readonly interactions: InteractionRegistry;
+  },
+) {
   const list = signal<readonly SheetResource[]>(empty);
   const width = signal(0);
   const coarse = signal(false);
   const ordered = computed(() => sheetPlan(list(), width(), coarse()));
+  const palette = computed(() => resolvePalette(props.dark()));
   const mounts = new Map<string, NodeHandle>();
+
+  // Dual independent slot pairs so nested returns keep the parent sheet
+  // completely opaque and static while only the departing child slides out.
+  const enterMatrix = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const enterOpacity = createSlot(scope, SlotKind.Scalar, 1);
+  const leaveMatrix = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const leaveOpacity = createSlot(scope, SlotKind.Scalar, 1);
+
+  let enterDirty = false;
+  let leaveDirty = false;
+
   const node = For({
     each: ordered,
     key: (row) => row.key,
-    children: (_, row) => {
+    children: (rowScope, row) => {
       const key = row().key;
-      return NativePart((handle) => {
-        if (mounts.has(key)) throw new Error('Duplicate sheet lease');
-        mounts.set(key, handle);
-        return () => {
-          if (mounts.get(key) === handle) mounts.delete(key);
-        };
+      const scrimInteractive = useInteractive(rowScope, props.interactions, {
+        onClick: () => {
+          if (!untrack(() => row().interactive)) return;
+          emitUiIntent({ kind: 'back' });
+        },
+        trackPress: false,
+        trackHover: false,
       });
+
+      const contentVisual = (): VisualSpec => {
+        const cur = row();
+        const isGallery = cur.photo !== null;
+        const hit = cur.interactive ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree;
+        if (cur.phase === 'enter') {
+          return {
+            hit,
+            transform: enterMatrix.handle,
+            ...(isGallery ? { layer: { opacity: enterOpacity.handle } } : {}),
+          };
+        }
+        if (cur.phase === 'leave') {
+          return {
+            hit,
+            transform: leaveMatrix.handle,
+            ...(isGallery ? { layer: { opacity: leaveOpacity.handle } } : {}),
+          };
+        }
+        return { hit };
+      };
+
+      const scrimVisual = (): VisualSpec => {
+        const cur = row();
+        const opacity =
+          cur.phase === 'enter'
+            ? enterOpacity.handle
+            : cur.phase === 'leave'
+              ? leaveOpacity.handle
+              : 1;
+        return {
+          hit: cur.interactive ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
+          layer: { opacity },
+          content: [{ op: 'shape', paint: { color: color4f(palette().scrim) } }],
+        };
+      };
+
+      return LimNode(
+        {
+          style: fixed(screen),
+          visual: fixed({ hit: HitMode.PassThroughSelf }),
+        },
+        Show({
+          when: () => row().photo === null && (row().scrim || row().interactive),
+          children: () =>
+            LimNode({
+              style: fixed(screen),
+              visual: () =>
+                row().scrim
+                  ? scrimVisual()
+                  : { hit: row().interactive ? HitMode.SelfOnly : HitMode.IgnoreSubtree },
+              attach: scrimInteractive.attach,
+            }),
+        }),
+        LimNode(
+          {
+            style: fixed(screen),
+            visual: contentVisual,
+          },
+          NativePart((handle) => {
+            if (mounts.has(key)) throw new Error('Duplicate sheet lease');
+            mounts.set(key, handle);
+            return () => {
+              if (mounts.get(key) === handle) mounts.delete(key);
+            };
+          }),
+        ),
+      );
     },
   });
+
+  function present(
+    w: number,
+    h: number,
+    touch: boolean,
+    rows?: SheetResource[],
+    elapsedMs?: number,
+    viewerAnchored?: boolean,
+    reduced?: boolean,
+  ): void {
+    width(w);
+    coarse(touch);
+    const nextRows = rows?.length ? rows : empty;
+    list(nextRows);
+
+    if (nextRows.length === 0) {
+      if (enterDirty) {
+        enterMatrix.set(skia().Matrix.identity());
+        enterOpacity.set(1);
+        enterDirty = false;
+      }
+      if (leaveDirty) {
+        leaveMatrix.set(skia().Matrix.identity());
+        leaveOpacity.set(1);
+        leaveDirty = false;
+      }
+      return;
+    }
+
+    const t =
+      reduced || elapsedMs === undefined
+        ? 1
+        : easeCurve(Math.max(0, Math.min(1, elapsedMs / DURATION.standard)));
+
+    const enterRow = nextRows.find((r) => r.phase === 'enter');
+    if (enterRow) {
+      const isGallery = enterRow.widget === 'lightbox';
+      const a = isGallery && viewerAnchored ? 1 : t;
+      enterMatrix.set(sheetMatrix(w, h, a, isGallery));
+      enterOpacity.set(a);
+      enterDirty = true;
+    } else if (enterDirty) {
+      enterMatrix.set(skia().Matrix.identity());
+      enterOpacity.set(1);
+      enterDirty = false;
+    }
+
+    const leaveRow = nextRows.find((r) => r.phase === 'leave');
+    if (leaveRow) {
+      const isGallery = leaveRow.widget === 'lightbox';
+      const a = isGallery && viewerAnchored ? 1 : 1 - t;
+      leaveMatrix.set(sheetMatrix(w, h, a, isGallery));
+      leaveOpacity.set(a);
+      leaveDirty = true;
+    } else if (leaveDirty) {
+      leaveMatrix.set(skia().Matrix.identity());
+      leaveOpacity.set(1);
+      leaveDirty = false;
+    }
+  }
+
   return {
     node,
-    present(w: number, touch: boolean, rows?: SheetResource[]) {
-      width(w);
-      coarse(touch);
-      list(rows?.length ? rows : empty);
-    },
+    present,
     bindings() {
       return ordered().map(
         ({ key, widget, interactive, scrim, title, placeholder, phase, photo }) => {
@@ -52,5 +235,11 @@ export function RouteSheets() {
         },
       );
     },
+    slots: () => ({
+      enterMatrix: enterMatrix.handle,
+      enterOpacity: enterOpacity.handle,
+      leaveMatrix: leaveMatrix.handle,
+      leaveOpacity: leaveOpacity.handle,
+    }),
   };
 }

@@ -9,6 +9,7 @@ use lim_motion_rquickjs::MotionAdapterStore;
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
 use lim_scroll_store::ScrollStore;
+use lim_text_input_rquickjs::TextInputAdapterStore;
 use lim_text_rquickjs::TextAdapterStore;
 use lim_ui_core::{NodeId, Slot, UiEngine, ViewportId, skia_safe::Matrix};
 use serde_json::Value;
@@ -29,12 +30,27 @@ pub(crate) struct Dialog {
     pub heading: [f32; 4],
     pub input: Option<[f32; 3]>,
     pub placeholder: String,
-    pub transform: lim_ui_core::Slot<skia_safe::Matrix>,
-    pub opacity: lim_ui_core::Slot<f32>,
+}
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(crate) struct NavInspect {
+    pub tracking: bool,
+    pub selection: usize,
+    pub position: f32,
+    pub lift: f32,
+    pub shown: f32,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SheetSlots {
+    pub enter_matrix: Slot<Matrix>,
+    pub enter_opacity: Slot<f32>,
+    pub leave_matrix: Slot<Matrix>,
+    pub leave_opacity: Slot<f32>,
 }
 #[derive(Debug)]
 pub(crate) enum EditorPlacement {
     Comment {
+        #[allow(dead_code)]
         sheet: bool,
     },
     Inline {
@@ -57,8 +73,8 @@ pub struct Layout {
     pub(crate) sheets: Vec<Sheet>,
     pub underlay: NodeId,
     pub(crate) editor: Option<EditorPlacement>,
-    pub(crate) banner: Option<[NodeId; 2]>,
     pub(crate) dialog: Option<Dialog>,
+    pub(crate) legacy_overlay: Option<NodeId>,
     pub body: NodeId,
     pub chrome: NodeId,
     pub overlay: NodeId,
@@ -159,13 +175,28 @@ pub struct Script {
     interaction_registry: Rc<RefCell<InteractionRegistry>>,
     scroll_store: Rc<RefCell<ScrollStore>>,
     motion_store: Rc<RefCell<MotionAdapterStore>>,
+    text_input_store: Rc<RefCell<TextInputAdapterStore>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
+    nav_inspect: NavInspect,
+    nav_active: bool,
+    mini_visible: bool,
+    nav_shift_slot: Option<Slot<Matrix>>,
+    mini_shift_slot: Option<Slot<Matrix>>,
+    mini_matrix_slot: Option<Slot<Matrix>>,
+    menu_active: bool,
+    menu_closing: bool,
+    update_active: bool,
+    update_closing: bool,
+    dialog_active: bool,
+    dialog_closing: bool,
+    legacy_overlay_active: bool,
+    legacy_overlay_closing: bool,
+    #[cfg(test)]
+    sheet_slots: Option<SheetSlots>,
     content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
-    banner_motion: Option<(Slot<Matrix>, Slot<f32>)>,
-    mounted: bool,
 }
 
 impl Script {
@@ -182,6 +213,7 @@ impl Script {
         let interaction_registry = Rc::new(RefCell::new(InteractionRegistry::new()));
         let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
         let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
+        let text_input_store = Rc::new(RefCell::new(TextInputAdapterStore::new()));
         let media_images = Rc::new(RefCell::new(
             crate::bindings::media_image::MediaImageStore::new(),
         ));
@@ -195,6 +227,9 @@ impl Script {
                 lim_text_rquickjs::install(&ctx, handle.clone(), texts)
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM text: {e}"))?;
+                crate::bindings::text_input::install(&ctx, Rc::clone(&text_input_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM text input: {e}"))?;
                 lim_liquid_glass_rquickjs::install(&ctx, handle.clone(), Rc::clone(&glass_store))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM liquid glass: {e}"))?;
@@ -249,13 +284,28 @@ impl Script {
             interaction_registry,
             scroll_store,
             motion_store,
+            text_input_store,
             media_images,
             ui_intents,
             clock,
             animating: false,
+            nav_inspect: NavInspect::default(),
+            nav_active: false,
+            mini_visible: false,
+            nav_shift_slot: None,
+            mini_shift_slot: None,
+            mini_matrix_slot: None,
+            menu_active: false,
+            menu_closing: false,
+            update_active: false,
+            update_closing: false,
+            dialog_active: false,
+            dialog_closing: false,
+            legacy_overlay_active: false,
+            legacy_overlay_closing: false,
+            #[cfg(test)]
+            sheet_slots: None,
             content_motion: None,
-            banner_motion: None,
-            mounted: false,
         })
     }
 
@@ -265,6 +315,11 @@ impl Script {
 
     pub(crate) fn motion_store(&self) -> &Rc<RefCell<MotionAdapterStore>> {
         &self.motion_store
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn text_input_store(&self) -> &Rc<RefCell<TextInputAdapterStore>> {
+        &self.text_input_store
     }
 
     pub(crate) fn interaction_registry(&self) -> &Rc<RefCell<InteractionRegistry>> {
@@ -282,25 +337,160 @@ impl Script {
         &self.glass_store
     }
 
+    #[cfg(test)]
+    pub(crate) fn nav_inspect(&self) -> NavInspect {
+        self.nav_inspect
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn nav_active(&self) -> bool {
+        self.nav_active
+    }
+
+    pub(crate) fn mini_visible(&self) -> bool {
+        self.mini_visible
+    }
+
+    pub(crate) fn nav_shift_slot(&self) -> Option<Slot<Matrix>> {
+        self.nav_shift_slot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mini_shift_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_shift_slot
+    }
+
+    pub(crate) fn mini_matrix_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_matrix_slot
+    }
+
+    pub(crate) fn overlay_active(&self) -> bool {
+        self.menu_active || self.update_active || self.dialog_active || self.legacy_overlay_active
+    }
+
+    pub(crate) fn overlay_closing(&self) -> bool {
+        self.menu_closing
+            || self.update_closing
+            || self.dialog_closing
+            || self.legacy_overlay_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn menu_closing(&self) -> bool {
+        self.menu_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_closing(&self) -> bool {
+        self.update_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sheet_slots(&self) -> Option<SheetSlots> {
+        self.sheet_slots
+    }
+
     pub(crate) fn take_ui_intents(&self) -> Vec<crate::model::Action> {
         self.ui_intents.borrow_mut().take_all()
     }
 
-    pub(crate) fn dispatch_interaction(
-        &self,
+    pub(crate) fn sync_page_scrollable(
+        &mut self,
         engine: &mut UiEngine,
-        intent: &InteractionIntent<'_>,
-    ) -> Result<bool> {
-        let handle = self.vm.engine();
+        scrollable: bool,
+    ) -> Result<()> {
+        let nav_state = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(None);
+            };
+            let nav_state = bridge
+                .get::<_, Function<'_>>("syncPageScrollable")
+                .ok()
+                .and_then(|f| {
+                    f.call::<_, Option<Object<'_>>>((scrollable,))
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|obj| {
+                    let inspect = NavInspect {
+                        tracking: obj.get("tracking").ok()?,
+                        selection: obj.get("selection").ok()?,
+                        position: obj.get("position").ok()?,
+                        lift: obj.get("lift").ok()?,
+                        shown: obj.get("shown").ok()?,
+                    };
+                    let nav_active: bool = obj.get("navActive").ok()?;
+                    let mini_active: bool = obj.get("miniActive").ok()?;
+                    Some((inspect, nav_active, mini_active))
+                });
+            Ok(nav_state)
+        })?;
+        if let Some((nav, nav_active, mini_active)) = nav_state {
+            self.nav_inspect = nav;
+            self.nav_active = nav_active;
+            if nav_active || mini_active {
+                self.animating = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_menu_key(&self, engine: &mut UiEngine, key: &str) -> Result<bool> {
         self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok(false);
             };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dispatchMenuKey") else {
+                return Ok(false);
+            };
+            handler.call((key,))
+        })
+    }
+
+    pub(crate) fn dispatch_interaction(
+        &mut self,
+        engine: &mut UiEngine,
+        intent: &InteractionIntent<'_>,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (handled, nav_state) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
             let outcome = lim_app_interaction_rquickjs::dispatch_standard_intent_in_ctx(
                 ctx, &bridge, &handle, intent,
             )?;
-            Ok(outcome.is_some_and(|o| o.handled))
-        })
+            let handled = outcome.is_some_and(|o| o.handled);
+            let nav_state = if handled {
+                bridge
+                    .get::<_, Function<'_>>("readNavInspect")
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                    .and_then(|obj| {
+                        let inspect = NavInspect {
+                            tracking: obj.get("tracking").ok()?,
+                            selection: obj.get("selection").ok()?,
+                            position: obj.get("position").ok()?,
+                            lift: obj.get("lift").ok()?,
+                            shown: obj.get("shown").ok()?,
+                        };
+                        let nav_active: bool = obj.get("navActive").ok()?;
+                        let mini_active: bool = obj.get("miniActive").ok()?;
+                        Some((inspect, nav_active, mini_active))
+                    })
+            } else {
+                None
+            };
+            Ok((handled, nav_state))
+        })?;
+        if let Some((nav, nav_active, mini_active)) = nav_state {
+            self.nav_inspect = nav;
+            self.nav_active = nav_active;
+            if nav_active || mini_active {
+                self.animating = true;
+            }
+        }
+        Ok(handled)
     }
 
     pub(crate) fn program(&self) -> crate::bindings::Program {
@@ -354,10 +544,6 @@ impl Script {
         self.content_motion = Some((matrix, alpha));
     }
 
-    pub(crate) fn bind_banner_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
-        self.banner_motion = Some((matrix, alpha));
-    }
-
     /// Update the committed tree without serializing any engine handles.
     pub(crate) fn present(
         &self,
@@ -387,12 +573,6 @@ impl Script {
                 handle
                     .extract_node_id(&value)
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-            };
-            let opt = |name: &str| {
-                output
-                    .get::<_, Option<rquickjs::Value>>(name)?
-                    .map(read)
-                    .transpose()
             };
             let nodes: Array = output.get("children")?;
             let children = nodes
@@ -452,8 +632,6 @@ impl Script {
                 backdrop: read(output.get("backdrop")?)?,
                 foreground: read(output.get("foreground")?)?,
                 viewport: read(output.get("viewport")?)?,
-                back: opt("back")?,
-                header: opt("header")?,
                 failure: output
                     .get::<_, Option<Object>>("failure")?
                     .map(|obj| -> rquickjs::Result<_> {
@@ -489,27 +667,34 @@ impl Script {
         let handle = self.vm.engine();
         let json = serde_json::to_vec(state)?;
         let now = crate::motion::elapsed(&self.clock).as_secs_f64() * 1000.0;
-        let (layout, animating) = self.call(engine, |ctx, app| {
+        struct ShellSync {
+            layout: Layout,
+            animating: bool,
+            nav_inspect: NavInspect,
+            nav_active: bool,
+            mini_visible: bool,
+            nav_shift_slot: Slot<Matrix>,
+            mini_shift_slot: Slot<Matrix>,
+            mini_matrix_slot: Slot<Matrix>,
+            menu_active: bool,
+            menu_closing: bool,
+            update_active: bool,
+            update_closing: bool,
+            dialog_active: bool,
+            dialog_closing: bool,
+            legacy_overlay_active: bool,
+            legacy_overlay_closing: bool,
+            #[cfg(test)]
+            sheet_slots: SheetSlots,
+        }
+        let sync = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
-            // The banner and its native clock live for the entire shell. Only
-            // bind the slots at mount, never serialize a token to a command.
-            let banner_motion =
-                if let Some((matrix, alpha)) = self.banner_motion.filter(|_| !self.mounted) {
-                    use lim_rquickjs::TypedSlot;
-                    let slots = Object::new(ctx.clone())?;
-                    slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
-                    slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
-                    Some(slots)
-                } else {
-                    None
-                };
             let result: Object = update.call((
                 viewport.0,
                 handle.wrap_node_id(ctx, root)?,
                 ctx.json_parse(json)?,
                 now,
                 cfg!(target_os = "android"),
-                banner_motion,
             ))?;
             let mount = |name: &str| {
                 handle
@@ -543,12 +728,6 @@ impl Script {
                         ],
                         input,
                         placeholder: d.get("placeholder")?,
-                        transform: handle
-                            .extract_slot_matrix(&d.get("matrix")?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                        opacity: handle
-                            .extract_slot_scalar(&d.get("opacity")?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                     })
                 })
                 .transpose()?;
@@ -571,15 +750,12 @@ impl Script {
                     }
                 })
                 .transpose()?;
-            let banner = result
-                .get::<_, Option<Object>>("banner")?
-                .map(|v| -> rquickjs::Result<_> {
-                    let get = |name: &str| {
-                        handle
-                            .extract_node_id(&v.get(name)?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-                    };
-                    Ok([get("login")?, get("dismiss")?])
+            let legacy_overlay = result
+                .get::<_, Option<rquickjs::Value>>("legacyOverlay")?
+                .map(|v| {
+                    handle
+                        .extract_node_id(&v)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
                 })
                 .transpose()?;
             let mounts: Array = result.get("sheets")?;
@@ -629,12 +805,47 @@ impl Script {
                     placeholder: item.get("placeholder")?,
                 });
             }
+            let nav_obj: Object = result.get("navInspect")?;
+            let nav_inspect = NavInspect {
+                tracking: nav_obj.get("tracking")?,
+                selection: nav_obj.get("selection")?,
+                position: nav_obj.get("position")?,
+                lift: nav_obj.get("lift")?,
+                shown: nav_obj.get("shown")?,
+            };
+            let nav_shift_slot = handle
+                .extract_slot_matrix(&result.get("navShiftSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_shift_slot = handle
+                .extract_slot_matrix(&result.get("miniShiftSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_matrix_slot = handle
+                .extract_slot_matrix(&result.get("miniMatrixSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            #[cfg(test)]
+            let sheet_slots = {
+                let s_obj: Object = result.get("sheetSlots")?;
+                SheetSlots {
+                    enter_matrix: handle
+                        .extract_slot_matrix(&s_obj.get("enterMatrix")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    enter_opacity: handle
+                        .extract_slot_scalar(&s_obj.get("enterOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    leave_matrix: handle
+                        .extract_slot_matrix(&s_obj.get("leaveMatrix")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    leave_opacity: handle
+                        .extract_slot_scalar(&s_obj.get("leaveOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                }
+            };
             let layout = Layout {
                 underlay: mount("underlay")?,
                 sheets,
-                banner,
                 editor,
                 dialog,
+                legacy_overlay,
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
                 motion: Motion::read(result.get("motion")?)?,
@@ -648,11 +859,47 @@ impl Script {
                 #[cfg(test)]
                 view: result.get("view")?,
             };
-            Ok((layout, result.get::<_, bool>("animating")?))
+            Ok(ShellSync {
+                layout,
+                animating: result.get("animating")?,
+                nav_inspect,
+                nav_active: result.get("navActive")?,
+                mini_visible: result.get("miniVisible")?,
+                nav_shift_slot,
+                mini_shift_slot,
+                mini_matrix_slot,
+                menu_active: result.get("menuActive")?,
+                menu_closing: result.get("menuClosing")?,
+                update_active: result.get("updateActive")?,
+                update_closing: result.get("updateClosing")?,
+                dialog_active: result.get("dialogActive")?,
+                dialog_closing: result.get("dialogClosing")?,
+                legacy_overlay_active: result.get("legacyOverlayActive")?,
+                legacy_overlay_closing: result.get("legacyOverlayClosing")?,
+                #[cfg(test)]
+                sheet_slots,
+            })
         })?;
-        self.mounted = true;
-        self.animating = animating;
-        Ok(layout)
+        self.animating = sync.animating;
+        self.nav_inspect = sync.nav_inspect;
+        self.nav_active = sync.nav_active;
+        self.mini_visible = sync.mini_visible;
+        self.nav_shift_slot = Some(sync.nav_shift_slot);
+        self.mini_shift_slot = Some(sync.mini_shift_slot);
+        self.mini_matrix_slot = Some(sync.mini_matrix_slot);
+        self.menu_active = sync.menu_active;
+        self.menu_closing = sync.menu_closing;
+        self.update_active = sync.update_active;
+        self.update_closing = sync.update_closing;
+        self.dialog_active = sync.dialog_active;
+        self.dialog_closing = sync.dialog_closing;
+        self.legacy_overlay_active = sync.legacy_overlay_active;
+        self.legacy_overlay_closing = sync.legacy_overlay_closing;
+        #[cfg(test)]
+        {
+            self.sheet_slots = Some(sync.sheet_slots);
+        }
+        Ok(sync.layout)
     }
 
     /// Request another frame while the shell is moving or shows activity.
@@ -666,7 +913,24 @@ impl Script {
         })?;
         self.ui_intents.borrow_mut().clear();
         self.animating = false;
-        self.mounted = false;
+        self.nav_inspect = NavInspect::default();
+        self.nav_active = false;
+        self.mini_visible = false;
+        self.nav_shift_slot = None;
+        self.mini_shift_slot = None;
+        self.mini_matrix_slot = None;
+        self.menu_active = false;
+        self.menu_closing = false;
+        self.update_active = false;
+        self.update_closing = false;
+        self.dialog_active = false;
+        self.dialog_closing = false;
+        self.legacy_overlay_active = false;
+        self.legacy_overlay_closing = false;
+        #[cfg(test)]
+        {
+            self.sheet_slots = None;
+        }
         Ok(())
     }
 }
@@ -808,7 +1072,6 @@ mod tests {
         let watch = script.present(&mut engine, &p)?;
         assert!(engine.layout(bar).is_err());
         assert_eq!(watch.children.len(), 2);
-        assert!(watch.header.is_none());
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
         assert_eq!(engine.slot_count(), 0);
@@ -1239,6 +1502,11 @@ mod tests {
         script.present(&mut engine, &away)?;
         assert_eq!(script.media_images().borrow().len(), 0);
         assert_eq!(script.scroll_store().borrow().len(), 0);
+        // Only the persistent NavigationBar's 2 lens/lift controllers remain mounted while shell is live.
+        assert_eq!(script.motion_store().borrow().total_controllers(), 2);
+        assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
+
+        script.unmount(&mut engine)?;
         assert_eq!(script.motion_store().borrow().total_controllers(), 0);
         assert!(
             !script
@@ -1246,9 +1514,7 @@ mod tests {
                 .borrow()
                 .has_any_node_capabilities()
         );
-        assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
-
-        script.unmount(&mut engine)?;
+        assert_eq!(script.text_input_store().borrow().len(), 0);
         assert!(engine.children(root)?.is_empty());
         assert_eq!(engine.slot_count(), 0);
         Ok(())

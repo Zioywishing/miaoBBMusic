@@ -12,6 +12,7 @@ pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
 mod tasks;
+pub(crate) mod text_input;
 pub(crate) mod ui_intents;
 pub(crate) mod view;
 pub(crate) mod routes {

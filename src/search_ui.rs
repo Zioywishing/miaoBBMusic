@@ -1625,7 +1625,7 @@ fn results(
         top += 24. + gap;
     }
     let has_results = if clips {
-        let row_gap = if ui.w <= crate::chrome::NARROW {
+        let row_gap = if ui.w <= crate::chrome_metrics::NARROW {
             20.
         } else {
             24.
@@ -2803,12 +2803,12 @@ mod tests {
     #[test]
     fn history_and_categories_remain_below_the_moving_field() {
         for (w, h) in [(390., 844.), (1138., 711.), (1440., 900.)] {
-            let button = crate::chrome::Dock::at(w, h, [0.; 4], true).search;
+            let button = crate::chrome_metrics::Dock::at(w, h, [0.; 4], true).search;
             let input = Rect::from_xywh(16., h * 0.24, w.min(672.) - 96., 52.);
             let result = Rect::from_xywh(60., 16., w.min(672.) - 76., 48.);
             for (from, to) in [(button, input), (input, result)] {
                 for frame in 0..=10 {
-                    let t = crate::chrome::ease(frame as f32 * 16.);
+                    let t = crate::chrome_metrics::ease(frame as f32 * 16.);
                     let bottom = transform(from, to, t).map_point((to.left, to.bottom)).y;
                     let body = body_transform(from, transform(from, to, t).map_rect(to).0, to, t);
                     let y = body.map_point((to.left, to.bottom + 8.)).y;
@@ -2882,7 +2882,7 @@ mod tests {
         // Downward flight (results -> idle): negative translation approaching 0.
         let mut prev_y = f32::NEG_INFINITY;
         for frame in 0..=10 {
-            let t = crate::chrome::ease(frame as f32 * 16.);
+            let t = crate::chrome_metrics::ease(frame as f32 * 16.);
             let current = transform(top, idle, t).map_rect(idle).0;
             let m = body_transform(top, current, idle, t);
             let ty = m.map_point((0., 0.)).y;

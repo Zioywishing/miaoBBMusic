@@ -17,7 +17,7 @@ use skia_safe::{
 };
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
-const MOBILE: f32 = crate::chrome::NARROW;
+const MOBILE: f32 = crate::chrome_metrics::NARROW;
 const META_GAP: f32 = layout_px(5.6);
 const CAPTION_GAP: f32 = 4.0;
 const COVER_RATIO: f32 = 9.0 / 16.0;

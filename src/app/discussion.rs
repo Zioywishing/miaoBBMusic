@@ -918,8 +918,8 @@ impl App {
             if !self.reduced
                 && let Some(modal) = retiring
             {
-                self.popup.hide(modal);
-                if self.popup.closing().is_some() {
+                self.closing_modal.hide(modal);
+                if self.closing_modal.get().is_some() {
                     d.closing = Some(Draft {
                         target: target.clone(),
                         text: self.editor.text.clone(),
@@ -941,7 +941,7 @@ impl App {
         }
         if d.closing.is_none() {
             d.grid = false;
-            self.popup.cancel();
+            self.closing_modal.cancel();
         }
         d.waiting_ime = None;
         d.failed = false;

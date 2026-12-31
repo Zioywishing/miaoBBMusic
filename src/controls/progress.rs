@@ -66,6 +66,7 @@ pub(super) struct MiniProgress {
     motion: Cell<Tween>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl MiniProgress {
     pub(super) fn new(status: &Status) -> Self {
         let ratio = progress_ratio(status.position_ms, status.duration_ms);
@@ -108,6 +109,7 @@ impl MiniProgress {
         self.value.replace(value) != value
     }
 
+    #[allow(dead_code)]
     pub(super) fn paint(
         self: &Rc<Self>,
         ui: &mut Ui<'_>,

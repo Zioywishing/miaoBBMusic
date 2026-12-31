@@ -1,9 +1,9 @@
 import { batch, computed, flushAll, Show, signal, type Scope } from '@lim/signals-runtime';
 import type { NodeHandle, SlotHandle } from '@lim/ui-core';
-import { NativePart, VirtualList } from '../components/VirtualList';
+import { LegacyScrollPlane, NativePart } from './NativePart';
+import { TopBar } from './TopBar';
 import { RetryCard } from '../components/RetryCard';
 import { colors } from '../theme/layout';
-import { IconButton } from '../components/IconButton';
 import { LimNode, fixed } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import { screen } from '../theme/layout';
@@ -197,7 +197,7 @@ export function MainLayout(
       return mountedPage.node;
     },
   });
-  const body = VirtualList(scope, {
+  const body = LegacyScrollPlane(scope, {
     children: page,
     height: () => address()?.viewportHeight ?? 1,
     scrolling: legacyScrolling,
@@ -206,26 +206,24 @@ export function MainLayout(
     },
     footer: failure,
   });
-  const back = Show({
-    when: () => scrolling() && address()?.snapshot?.bar,
-    children: () =>
-      IconButton({
-        rect: () => {
-          const p = address()!,
-            frame = p.snapshot?.frame;
-          const x = Math.max((frame?.x ?? 0) - 10, p.safeLeft ?? 0);
-          const width = Math.max(0, Math.min(44, (p.w - (p.safeRight ?? 0) - x - 16) / 2));
-          return { x, y: (frame?.top ?? 0) + 4, width, height: 44 };
-        },
-        bind: bind('back'),
-      }),
+  const topBar = TopBar(scope, {
+    width: () => address()?.w ?? 0,
+    safeTop: () => address()?.snapshot?.frame?.top ?? 0,
+    safeLeft: () => address()?.safeLeft ?? 0,
+    safeRight: () => address()?.safeRight ?? 0,
+    contentX: () => address()?.snapshot?.frame?.x ?? 0,
+    title: () => plan()?.title ?? '',
+    showBar: () => Boolean(scrolling() && address()?.snapshot?.bar),
+    showStatusFade: () => Boolean(scrolling() && !address()?.snapshot?.bar && plan()?.fade),
+    dark,
+    reduced,
+    interactions,
   });
   const nodes = [
     part('backdrop'),
     body.node,
     nativePage,
-    Show({ when: scrolling, children: () => part('header') }),
-    back,
+    topBar,
     Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
     part('foreground'),
   ];
@@ -254,8 +252,6 @@ export function MainLayout(
       positions: Object.fromEntries(positions),
       backdrop: mounted('backdrop'),
       foreground: mounted('foreground'),
-      header: mounts.get('header'),
-      back: mounts.get('back'),
       failure: retry && {
         button: mounted('retry'),
         message: mounted('message'),

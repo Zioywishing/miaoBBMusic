@@ -112,6 +112,22 @@ export interface ElasticControllerHandle {
   destroy(): void;
 }
 
+export interface LiquidLensControllerHandle {
+  readonly id: number | null;
+  setTarget(x: number, y: number, width: number, height: number): void;
+  snap(x: number, y: number, width: number, height: number): void;
+  impulse(dvx: number, dvy: number, dvw: number, dvh: number): void;
+  isActive(): boolean;
+  destroy(): void;
+}
+
+export interface ClockControllerHandle {
+  readonly id: number | null;
+  setRunning(running: boolean): void;
+  isActive(): boolean;
+  destroy(): void;
+}
+
 export interface TactileScaleOptions {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
@@ -171,6 +187,17 @@ function trySetScalarSlot(slot: SlotHandle<'scalar'>, value: number): void {
 }
 
 function trySetMatrixSlot(slot: SlotHandle<'matrix'>, value: Matrix3): void {
+  try {
+    engine().setSlot(slot, value);
+  } catch {
+    // Engine or slot may already be torn down during shutdown.
+  }
+}
+
+function trySetVec4Slot(
+  slot: SlotHandle<'vec4'>,
+  value: readonly [number, number, number, number],
+): void {
   try {
     engine().setSlot(slot, value);
   } catch {
@@ -335,6 +362,142 @@ export function createElasticController(
   energySlot?: SlotHandle<'scalar'> | null,
 ): ElasticControllerHandle {
   const handle = makeElasticController(matrixSlot, params, energySlot);
+  scope.onCleanup(() => {
+    handle.destroy();
+  });
+  return handle;
+}
+
+export function createLiquidLensController(
+  scope: Scope,
+  geomSlot: SlotHandle<'vec4'>,
+  params: LiquidLensCreateParams,
+): LiquidLensControllerHandle {
+  const api = hostMotion();
+  if (api !== null) {
+    const rawId = api.createLiquidLens(geomSlot, params);
+    let destroyed = false;
+
+    const handle: LiquidLensControllerHandle = {
+      get id(): number | null {
+        return destroyed ? null : rawId;
+      },
+      setTarget(x, y, width, height) {
+        if (destroyed) return;
+        api.setLensTarget(rawId, x, y, width, height);
+      },
+      snap(x, y, width, height) {
+        if (destroyed) return;
+        api.snapLens(rawId, x, y, width, height);
+      },
+      impulse(dvx, dvy, dvw, dvh) {
+        if (destroyed) return;
+        api.impulseLens(rawId, dvx, dvy, dvw, dvh);
+      },
+      isActive() {
+        if (destroyed) return false;
+        return api.isActive(rawId);
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        api.destroyLiquidLens(rawId);
+      },
+    };
+
+    scope.onCleanup(() => {
+      handle.destroy();
+    });
+    return handle;
+  }
+
+  let destroyed = false;
+  trySetVec4Slot(geomSlot, [params.x, params.y, params.width, params.height]);
+
+  const handle: LiquidLensControllerHandle = {
+    get id(): number | null {
+      return null;
+    },
+    setTarget(x, y, width, height) {
+      if (destroyed) return;
+      trySetVec4Slot(geomSlot, [x, y, width, height]);
+    },
+    snap(x, y, width, height) {
+      if (destroyed) return;
+      trySetVec4Slot(geomSlot, [x, y, width, height]);
+    },
+    impulse(_dvx, _dvy, _dvw, _dvh) {
+      // Static mock fallback settles immediately with zero velocity.
+    },
+    isActive() {
+      return false;
+    },
+    destroy() {
+      destroyed = true;
+    },
+  };
+
+  scope.onCleanup(() => {
+    handle.destroy();
+  });
+  return handle;
+}
+
+export function createClockController(
+  scope: Scope,
+  slot: SlotHandle<'scalar'>,
+  speed = 1,
+): ClockControllerHandle {
+  const api = hostMotion();
+  if (api !== null) {
+    const rawId = api.createClock(slot, speed);
+    let destroyed = false;
+
+    const handle: ClockControllerHandle = {
+      get id(): number | null {
+        return destroyed ? null : rawId;
+      },
+      setRunning(running) {
+        if (destroyed) return;
+        api.setClockRunning(rawId, running);
+      },
+      isActive() {
+        if (destroyed) return false;
+        return api.isActive(rawId);
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        api.destroyClock(rawId);
+      },
+    };
+
+    scope.onCleanup(() => {
+      handle.destroy();
+    });
+    return handle;
+  }
+
+  let destroyed = false;
+  let running = false;
+
+  const handle: ClockControllerHandle = {
+    get id(): number | null {
+      return null;
+    },
+    setRunning(next) {
+      if (destroyed) return;
+      running = next;
+    },
+    isActive() {
+      return !destroyed && running;
+    },
+    destroy() {
+      destroyed = true;
+      running = false;
+    },
+  };
+
   scope.onCleanup(() => {
     handle.destroy();
   });

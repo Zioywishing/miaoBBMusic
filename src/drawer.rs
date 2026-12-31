@@ -481,7 +481,6 @@ pub fn render(
     tracks: &crate::tracks::TrackView,
     queue: &crate::queue::QueuePanel,
     stage: [f32; 4],
-    popup: &mut crate::app::popup::Popup,
     extensions: &mut crate::extensions::Extensions,
     dpr: f32,
 ) {
@@ -566,7 +565,7 @@ pub fn render(
         ui.p = Palette::new(true);
     }
     if header.popup {
-        d.live_options(ui, popup, stage);
+        d.live_options(ui, stage);
         ui.p = old;
         return;
     }
@@ -588,10 +587,6 @@ pub fn render(
     } else {
         (ui.w - width, 0.)
     };
-    if has_handle || (full && !split) {
-        popup.scrim(ui, ui.p.scrim);
-    }
-    popup.drawer(ui, [x, y, width, height], sheet);
     if embedded {
         ui.rect(x, y, width, height, 0., ui.p.surface);
     } else {
@@ -1470,7 +1465,7 @@ impl Drawer<'_> {
             choice.label.clone()
         }
     }
-    fn live_options(&self, ui: &mut Ui<'_>, popup: &mut crate::app::popup::Popup, stage: Box4) {
+    fn live_options(&self, ui: &mut Ui<'_>, stage: Box4) {
         let theme = ui.p;
         let quality = self.header.section == "quality";
         let choices = match self.choices() {
@@ -1509,15 +1504,12 @@ impl Drawer<'_> {
             let w = (ui.w - 24.).clamp(1., 416.);
             let h = (extent + 66.).min(ui.h * 0.65).min(384.);
             let y = (ui.h - h - safe.max(12.)).max(0.);
-            popup.scrim(ui, theme.scrim);
-            popup.drawer(ui, [0., y, ui.w, ui.h - y], true);
             ((ui.w - w) / 2., y, w, h, 56.)
         } else {
             let w = 96_f32.max(aw + 12.);
             let h = (extent + 10.).min(224.).min(ui.h * 0.48);
             let x = (ax + aw - w).clamp(8., (ui.w - w - 8.).max(8.));
             let y = (ay - 8. - h).clamp(6., (ui.h - h - 6.).max(6.));
-            popup.group(ui, false, (x + w, y + h));
             (x, y, w, h, 0.)
         };
         let r = if narrow { 16. } else { 12. };

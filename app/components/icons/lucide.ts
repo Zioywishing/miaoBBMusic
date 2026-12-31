@@ -77,6 +77,17 @@ export const ICON_NAMES = [
   'chevron-left',
   'lock',
   'unlock',
+  'next',
+  'prev',
+  'queue',
+  'queue-next',
+  'move',
+  'checks',
+  'eraser',
+  'unfollow',
+  'unsubscribe',
+  'comment',
+  'comment-off',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -542,6 +553,95 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
     shapes: [
       { kind: 'rrect', x: 3.0, y: 11.0, w: 18.0, h: 11.0, rx: 2.0, ry: 2.0 },
       { kind: 'path', d: 'M7 11V7a5 5 0 0 1 9.9-1' },
+    ],
+  },
+  next: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M21 4v16 M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z',
+      },
+    ],
+  },
+  prev: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M21 4v16 M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z',
+        flipX: true,
+      },
+    ],
+  },
+  queue: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M21 5H3 M10 12H3 M10 19H3 M15 12.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997a1 1 0 0 1-1.517-.86z',
+      },
+    ],
+  },
+  'queue-next': {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M3 5h6 M3 12h13 M3 19h13 M16 8l-3-3 3-3 M21 19V7a2 2 0 0 0-2-2h-6',
+      },
+    ],
+  },
+  move: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1 M2 13h10 M9 16l3-3-3-3',
+      },
+    ],
+  },
+  checks: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M18 6 7 17l-5-5 M22 10l-7.5 7.5L13 16',
+      },
+    ],
+  },
+  eraser: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21 M5.082 11.09l8.828 8.828',
+      },
+    ],
+  },
+  unfollow: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z M9.5 7.5L14.5 12.5 M14.5 7.5L9.5 12.5',
+      },
+    ],
+  },
+  unsubscribe: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z M9 10L15 10',
+      },
+    ],
+  },
+  comment: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z',
+      },
+    ],
+  },
+  'comment-off': {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M19 19H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 1.184-1.826 M2 2 22 22 M8.656 3H20a2 2 0 0 1 2 2v11.344',
+      },
     ],
   },
 };

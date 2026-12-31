@@ -40,6 +40,7 @@ lim-clipboard = { path = "lim/plugins/platform/lim-clipboard" }
 lim-rquickjs = { path = "lim/bindings/lim-rquickjs" }
 lim-host-rquickjs = { path = "lim/bindings/adapters/lim-host-rquickjs" }
 lim-text-rquickjs = { path = "lim/bindings/adapters/lim-text-rquickjs" }
+lim-text-input-rquickjs = { path = "lim/bindings/adapters/lim-text-input-rquickjs" }
 lim-app-interaction = { path = "lim/crates/lim-app-interaction" }
 lim-app-interaction-rquickjs = { path = "lim/bindings/adapters/lim-app-interaction-rquickjs" }
 lim-scroll-store = { path = "lim/plugins/portable/lim-scroll-store" }
@@ -107,6 +108,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.lim-text-rquickjs]
+opt-level = 2
+
+[profile.dev.package.lim-text-input-rquickjs]
 opt-level = 2
 
 [profile.dev.package.lim-app-interaction-rquickjs]

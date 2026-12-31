@@ -1883,6 +1883,14 @@ name = "lim-text-input"
 version = "0.1.0"
 
 [[package]]
+name = "lim-text-input-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-rquickjs",
+ "lim-text-input",
+]
+
+[[package]]
 name = "lim-text-rquickjs"
 version = "0.1.0"
 dependencies = [
@@ -2106,6 +2114,7 @@ dependencies = [
  "lim-scroll-store",
  "lim-text",
  "lim-text-input",
+ "lim-text-input-rquickjs",
  "lim-text-rquickjs",
  "lim-ui-core",
  "mbx-runtime",

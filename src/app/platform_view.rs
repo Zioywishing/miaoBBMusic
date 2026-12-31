@@ -142,7 +142,7 @@ mod presentation {
             let facts = Facts {
                 op: "presentation",
                 route: app.screen.route.name,
-                narrow: app.w <= crate::chrome::NARROW,
+                narrow: app.w <= crate::chrome_metrics::NARROW,
                 dark: app
                     .retained
                     .map_or(app.override_dark || app.system_dark, |(p, _)| p.dark),
@@ -841,7 +841,7 @@ mod fixtures {
                 Some(Action::Play { part_id, .. }) => safe_props_scalar(&json!(part_id)),
                 _ => Value::Null,
             };
-            let mut state = json!({"unread":if app.inbox.counts.is_object() { Value::Object(unread) } else { Value::Null },"portalEpoch":app.following.epoch,"navigation":app.navigation.inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&{let mut display = app.screen.projection().params;if app.tray_view.is_object(){crate::app::merge(&mut display,app.tray_view.clone());}display}),
+            let mut state = json!({"unread":if app.inbox.counts.is_object() { Value::Object(unread) } else { Value::Null },"portalEpoch":app.following.epoch,"navigation":app.scene.script.nav_inspect(),"overlayCount":app.controllers.overlays(app.media.controller_epoch,p.position_ms).len(),"route":app.screen.route.name,"params":safe_props(&{let mut display = app.screen.projection().params;if app.tray_view.is_object(){crate::app::merge(&mut display,app.tray_view.clone());}display}),
         "modal":modal,"focus":focus,"ready":app.settled(),"busy":app.loading||app.mutation.is_some(),
         "error":app.error.is_some(),"auth":app.auth["status"]=="authenticated","settings":safe_props(&app.settings),
         "suggestions":app.suggestions["_suggestions"].as_array().map_or(0,Vec::len),"editing":app.wants_text(),"length":app.editor.text.chars().count(),

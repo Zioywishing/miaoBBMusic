@@ -1102,8 +1102,22 @@ impl Ui<'_> {
     }
     pub fn search_input(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let p = self.p;
-        crate::glass::search_plate(self, Rect::from_xywh(x, y, w, h), !p.dark);
+        let light = !p.dark;
+        let rad = w.min(h) * 0.5;
+        let tint = crate::glass::tint(crate::glass::Mode::Tint, light);
+        let rim = Color::WHITE.with_a(if light { 202 } else { 110 });
         crate::controls::layer(self, Some(self.scene.search_shift), None, true, |ui| {
+            ui.rect(x, y, w, h, rad, tint);
+            if w > 1. && h > 1. {
+                ui.border(
+                    x + 0.5,
+                    y + 0.5,
+                    w - 1.,
+                    h - 1.,
+                    (rad - 0.5).max(0.),
+                    rim,
+                );
+            }
             ui.hit(x, y, w, h, Action::Run("ui.focus", Value::Null));
         });
         crate::controls::layer(

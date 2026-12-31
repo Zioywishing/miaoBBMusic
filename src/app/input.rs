@@ -1,6 +1,6 @@
 use super::*;
 use lim_app_interaction::{
-    InteractionIntent, NodeInteractionCapabilities, PointerDetail, PressEndReason,
+    DragPhase, InteractionIntent, NodeInteractionCapabilities, PointerDetail, PressEndReason,
 };
 use lim_host::EventResult;
 use lim_input::{
@@ -169,6 +169,7 @@ pub(super) struct Pointer {
     at: Instant,
     target: Option<Target>,
     ts_target: Option<NodeId>,
+    ts_drag_target: Option<NodeId>,
     ts_visual_path: Vec<NodeId>,
     ts_pressed: bool,
     ts_vertical: Option<u32>,
@@ -188,7 +189,6 @@ pub(super) struct Pointer {
     context: Option<Action>,
     down_ns: u64,
     video_active: bool,
-    mini: Option<bool>,
     boost: Option<f64>,
     time: u64,
     volume: f32,
@@ -340,6 +340,19 @@ impl App {
     fn flush_ts_intents(&mut self, engine: &mut UiEngine) {
         let intents = self.scene.script.take_ui_intents();
         for action in intents {
+            if let Action::Run("ui.menu.select", ref idx_val) = action {
+                let resolved = idx_val.as_u64().and_then(|idx| {
+                    if let Some(Modal::Menu(items, _)) = &self.modal {
+                        items.get(idx as usize).map(|b| b.action.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(selected) = resolved {
+                    self.dispatch(engine, selected);
+                }
+                continue;
+            }
             self.dispatch(engine, action);
         }
     }
@@ -379,9 +392,6 @@ impl App {
         hits: &[NodeId],
         mask: NodeInteractionCapabilities,
     ) -> Option<(NodeId, NodeInteractionCapabilities, Vec<NodeId>)> {
-        if self.modal.is_some() {
-            return None;
-        }
         let legacy_idx = hits
             .iter()
             .position(|id| self.scene.actions.contains_key(id));
@@ -414,10 +424,38 @@ impl App {
             .map(|p| [p.x, p.y])
     }
 
-    fn ts_scroll_candidates(&self, hits: &[NodeId]) -> (Option<u32>, Option<u32>) {
-        if self.modal.is_some() || self.screen.route.name == "image" {
+    fn is_modal_backdrop(&self, engine: &UiEngine, node: NodeId) -> bool {
+        let Ok(layout) = engine.layout(node) else {
+            return false;
+        };
+        let full_vp = layout.location.x.abs() < 1.
+            && layout.location.y.abs() < 1.
+            && (layout.size.width - self.w).abs() < 2.
+            && (layout.size.height - self.h).abs() < 2.;
+        full_vp
+            && self
+                .scene
+                .script
+                .interaction_registry()
+                .borrow()
+                .node_capabilities(node)
+                .contains(NodeInteractionCapabilities::CLICK)
+    }
+
+    fn ts_scroll_candidates(
+        &self,
+        engine: &UiEngine,
+        hits: &[NodeId],
+    ) -> (Option<u32>, Option<u32>) {
+        let allow_ts = match self.modal {
+            None => self.screen.route.name != "image",
+            Some(Modal::Menu(..) | Modal::Update(_)) => true,
+            Some(_) => false,
+        };
+        if !allow_ts {
             return (None, None);
         }
+        let modal_open = self.modal.is_some();
         let store = self.scene.script.scroll_store().borrow();
         if store.is_empty() {
             return (None, None);
@@ -425,6 +463,9 @@ impl App {
         let mut vert = None;
         let mut horiz = None;
         for &nid in hits {
+            if modal_open && self.is_modal_backdrop(engine, nid) {
+                break;
+            }
             if let Some(sid) = store.find_by_node(nid)
                 && let Some(binding) = store.get(sid)
             {
@@ -555,40 +596,32 @@ impl App {
         }
     }
 
-    fn menu_focus(&mut self, engine: &mut UiEngine, key: Key) -> bool {
-        if !matches!(self.modal, Some(Modal::Menu(..)))
-            || !matches!(
-                key,
-                Key::Tab | Key::ShiftTab | Key::Up | Key::Down | Key::Home | Key::End
-            )
-        {
+    fn menu_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
+        if !matches!(self.modal, Some(Modal::Menu(..))) {
             return false;
         }
-        // The backdrop dismisses on touch but is never a menu selection.
-        let order = &self.scene.order;
-        let first = order
-            .iter()
-            .rposition(|id| {
-                matches!(
-                    self.scene.actions.get(id),
-                    Some(Action::Run("ui.dismiss", _))
-                )
-            })
-            .map_or(0, |i| i + 1);
-        if first >= order.len() {
-            self.focus = None;
-            return true;
+        let Some(name) = (match key {
+            Key::Up => Some("Up"),
+            Key::Down => Some("Down"),
+            Key::Tab => Some("Tab"),
+            Key::ShiftTab => Some("ShiftTab"),
+            Key::Home => Some("Home"),
+            Key::End => Some("End"),
+            Key::Enter => Some("Enter"),
+            Key::Space => Some("Space"),
+            _ => None,
+        }) else {
+            return false;
+        };
+        match self.scene.script.dispatch_menu_key(engine, name) {
+            Ok(handled) => {
+                if handled {
+                    self.dirty = true;
+                    self.flush_ts_intents(engine);
+                }
+            }
+            Err(e) => self.scene.error = Some(e),
         }
-        let last = order.len() - 1;
-        let current = self.focus.filter(|i| (first..=last).contains(i));
-        self.focus = Some(match key {
-            Key::Home => first,
-            Key::End => last,
-            Key::Up | Key::ShiftTab => current.filter(|&i| i > first).map_or(last, |i| i - 1),
-            _ => current.filter(|&i| i < last).map_or(first, |i| i + 1),
-        });
-        self.reveal_focus(engine, "action.menu");
-        self.dirty = true;
         true
     }
     pub fn key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
@@ -679,12 +712,11 @@ impl App {
             self.invalidate();
             return true;
         }
-        if self.menu_focus(engine, key) {
+        if self.menu_key(engine, key) {
             return true;
         }
         if matches!(self.modal, Some(Modal::Menu(..)))
-            && matches!(key, Key::Left | Key::Right | Key::Space | Key::Enter)
-            && self.focus.is_none()
+            && matches!(key, Key::Left | Key::Right)
         {
             return true;
         }
@@ -801,8 +833,16 @@ impl App {
         let mut targets = Vec::new();
         {
             let store = self.scene.script.scroll_store().borrow();
-            let allow_ts = self.modal.is_none() && self.screen.route.name != "image";
+            let allow_ts = match self.modal {
+                None => self.screen.route.name != "image",
+                Some(Modal::Menu(..) | Modal::Update(_)) => true,
+                Some(_) => false,
+            };
+            let modal_open = self.modal.is_some();
             for &node in &hits {
+                if modal_open && self.is_modal_backdrop(engine, node) {
+                    break;
+                }
                 if let Some((&id, _)) = self
                     .scene
                     .lanes
@@ -1204,7 +1244,10 @@ impl App {
             Some((node, caps, path)) => (Some(node), caps, path),
             None => (None, NodeInteractionCapabilities::NONE, Vec::new()),
         };
-        let target = if ts_target.is_some() {
+        let ts_drag_target = self
+            .resolve_ts_target(&hits, NodeInteractionCapabilities::DRAG)
+            .map(|(node, _, _)| node);
+        let target = if ts_target.is_some() || ts_drag_target.is_some() {
             None
         } else {
             hit.hit_path
@@ -1239,7 +1282,7 @@ impl App {
         };
         let vertical = lane(false);
         let horizontal = lane(true);
-        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(&hits);
+        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(engine, &hits);
         let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
         let edge = if self.coarse {
             EdgeZone {
@@ -1280,20 +1323,33 @@ impl App {
         // touch inside a system gesture strip must prove it is not an edge swipe.
         let defer_slider = (self.coarse && vertical.is_some() && is_slider)
             || (edge.any() && (is_slider || is_scrub));
-        if self.modal.is_none()
-            && crate::chrome::primary(&self.screen.route)
-            && let Some(target) = &target
-        {
-            self.navigation.down(target.binding_id, x, y);
-        }
-        let side_left = g_left.max(28.);
-        let side_right = g_right.max(28.);
         let now = crate::motion::now();
         let context = target
             .as_ref()
             .filter(|_| !edge.any() && self.modal.is_none())
             .and_then(|t| self.scene.context_actions.get(&t.binding_id))
             .cloned();
+        if let Some(drag_tid) = ts_drag_target {
+            let detail = PointerDetail {
+                pointer_id,
+                kind: pointer_kind,
+                phase: PointerPhase::Down,
+                viewport_pos: [x, y],
+                down_pos: Some([x, y]),
+                local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                timestamp_ns: down_ns,
+                shift: false,
+                secondary: false,
+            };
+            self.dispatch_ts_interaction(
+                engine,
+                &InteractionIntent::Drag {
+                    target: drag_tid,
+                    phase: DragPhase::Down,
+                    pointer: detail,
+                },
+            );
+        }
         let in_scroll = ts_vertical.is_some() || ts_horizontal.is_some();
         let mut ts_pressed = false;
         if let Some(tid) = ts_target
@@ -1337,6 +1393,7 @@ impl App {
             down_ns,
             target: target.clone(),
             ts_target,
+            ts_drag_target,
             ts_visual_path,
             ts_pressed,
             ts_vertical,
@@ -1354,17 +1411,6 @@ impl App {
             edge_blocked: false,
             video,
             video_active: false,
-            mini: (self.modal.is_none()
-                && x >= side_left
-                && x <= self.w - side_right
-                && self.media.playing()
-                && !self.in_stage()
-                && self.overlays.mini_visible()
-                && matches!(
-                    target.as_ref().and_then(|t| self.scene.bound(t)),
-                    Some(Action::Go(Route { name: "player", .. }))
-                ))
-            .then_some(false),
             boost: None,
             time: self.player.status.position_ms,
             volume: self.player.status.volume,
@@ -1492,18 +1538,51 @@ impl App {
             return;
         }
         let (dx, dy) = (x - p.start.0, y - p.start.1);
-        if self.navigation.tracking() {
+        if let Some(drag_tid) = p.ts_drag_target {
             let axis = p.gesture.moved(x, y, now);
             if axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
                 p.edge_blocked = true;
-                self.navigation.cancel();
-                self.dirty = true;
-                p.last = (x, y);
-                p.at = now;
-                self.pointer = Some(p);
-                return;
+                p.ts_drag_target = None;
+                let detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Cancel,
+                    viewport_pos: [x, y],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: None,
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Cancel,
+                        pointer: detail,
+                    },
+                );
+            } else if engine.contains_node(drag_tid) {
+                let detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Move,
+                    viewport_pos: [x, y],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Move,
+                        pointer: detail,
+                    },
+                );
             }
-            self.navigation.drag(x, y);
             self.dirty = true;
             p.last = (x, y);
             p.at = now;
@@ -1521,36 +1600,11 @@ impl App {
         if first && axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
             p.edge_blocked = true;
             p.pull = Pull::Inactive;
-            if p.mini == Some(true) {
-                self.overlays.mini_drag(0.);
-            }
-            p.mini = None;
             p.last = (x, y);
             p.at = now;
             self.dirty = true;
             self.pointer = Some(p);
             return;
-        }
-        if let Some(locked) = &mut p.mini {
-            // Wait for intent on the metadata strip. Keep system back edges,
-            // transport buttons and the dormant queue preview independent.
-            if !*locked && dx.hypot(dy) >= 10. {
-                if dx.abs() > 1.5 * dy.abs() && axis == Some(gesture::Axis::Horizontal) {
-                    *locked = true;
-                } else {
-                    p.mini = None;
-                }
-            }
-            if p.mini == Some(true) {
-                if !self.reduced {
-                    self.overlays.mini_drag((dx * 0.4).round().clamp(-36., 36.));
-                }
-                self.dirty = true;
-                p.last = (x, y);
-                p.at = now;
-                self.pointer = Some(p);
-                return;
-            }
         }
         if p.defer_slider && axis == Some(gesture::Axis::Horizontal) && p.target.is_some() {
             self.slide(engine, &p, x, y, false);
@@ -1743,38 +1797,28 @@ impl App {
         if p.edge_blocked {
             return;
         }
-        if self.navigation.tracking() {
+        if let Some(drag_tid) = p.ts_drag_target.take() {
             self.hover = None;
-            if self.modal.is_some() || !crate::chrome::primary(&self.screen.route) {
-                self.navigation.cancel();
-                return;
-            }
-            let route = self.navigation.release(
-                x,
-                y,
-                end == gesture::End::Tap,
-                matches!(end, gesture::End::Drag(_)),
-            );
-            if let Some(route) = route {
-                self.dispatch(engine, Action::Go(route));
-            }
-            return;
-        }
-        if p.mini == Some(true) {
-            self.overlays.mini_drag(0.);
-            let dx = x - p.start.0;
-            if end == gesture::End::Drag(gesture::Axis::Horizontal)
-                && dx.abs() >= 48.
-                && dx.abs() > 1.5 * (y - p.start.1).abs()
-                && self.modal.is_none()
-                && self.media.playing()
-                && !self.in_stage()
-            {
-                if dx < 0. && self.queue.can_next() {
-                    self.dispatch(engine, run("player.next"));
-                } else if dx > 0. && self.queue.can_prev() {
-                    self.dispatch(engine, run("player.prev"));
-                }
+            if engine.contains_node(drag_tid) {
+                let detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Up,
+                    viewport_pos: [x, y],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: self.ts_local_point(engine, drag_tid, x, y),
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Up,
+                        pointer: detail,
+                    },
+                );
             }
             return;
         }
@@ -1923,12 +1967,31 @@ impl App {
         if self.scene.viewer.tracking() {
             self.scene.viewer.cancel(self.reduced);
         }
-        self.navigation.cancel();
         if let Some(mut p) = self.pointer.take() {
             self.scene.route(engine, Contact::Cancel { pointer_id: 0 });
             p.gesture.cancel();
-            if p.mini == Some(true) {
-                self.overlays.mini_drag(0.);
+            if let Some(drag_tid) = p.ts_drag_target.take()
+                && engine.contains_node(drag_tid)
+            {
+                let detail = PointerDetail {
+                    pointer_id: p.pointer_id,
+                    kind: p.pointer_kind,
+                    phase: PointerPhase::Cancel,
+                    viewport_pos: [p.last.0, p.last.1],
+                    down_pos: Some([p.start.0, p.start.1]),
+                    local_pos: None,
+                    timestamp_ns: p.down_ns,
+                    shift: false,
+                    secondary: false,
+                };
+                self.dispatch_ts_interaction(
+                    engine,
+                    &InteractionIntent::Drag {
+                        target: drag_tid,
+                        phase: DragPhase::Cancel,
+                        pointer: detail,
+                    },
+                );
             }
             if let Some(lane) = p.lane {
                 self.scene.scroll(engine, lane, |s| {

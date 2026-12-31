@@ -126,8 +126,8 @@ pub fn icon_button(ui: &mut Ui<'_>, r: Rect, name: &str, size: f32, color: Color
         ui.icon(name, x, y, size, color)
     })
 }
-/// A single glass surface for floating tools. Apply opacity to the plate
-/// and glyph separately, so the backdrop still sees the underlying pixels.
+/// Lightweight translucent rounded pill for legacy M3/M5 floating buttons
+/// until Search and Gallery migrate to pure TS `GlassSurface`.
 pub(crate) fn glass_icon_button(
     ui: &mut Ui<'_>,
     r: Rect,
@@ -136,14 +136,82 @@ pub(crate) fn glass_icon_button(
     alpha: Option<Slot<f32>>,
     action: Action,
 ) {
-    crate::glass::plate(ui, r, [0.; 4], light, alpha);
+    let rad = r.width().min(r.height()) * 0.5;
+    let tint = crate::glass::tint(crate::glass::Mode::Tint, light);
+    let rim = Color::WHITE.with_a(if light { 202 } else { 110 });
     let ink = if light {
         Color::from_rgb(23, 25, 31)
     } else {
         Color::WHITE
     };
     crate::controls::layer(ui, None, alpha, action != Action::None, |ui| {
+        ui.rect(r.left, r.top, r.width(), r.height(), rad, tint);
+        if r.width() > 1. && r.height() > 1. {
+            ui.border(
+                r.left + 0.5,
+                r.top + 0.5,
+                r.width() - 1.,
+                r.height() - 1.,
+                (rad - 0.5).max(0.),
+                rim,
+            );
+        }
         icon_button(ui, r, name, 20., ink, action);
+    });
+}
+
+/// Legacy soft vertical fade scrim for unmigrated M5/M6 pinned headers and
+/// video/discussion surfaces (replaced by TS `TopBar` for all standard pages).
+pub(crate) fn fade_mask(
+    ui: &mut Ui<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    solid_h: f32,
+    fade_h: f32,
+    color: Color,
+) {
+    let total = (solid_h + fade_h).max(0.);
+    if w <= 0. || total <= 0. {
+        return;
+    }
+    let solid = solid_h.clamp(0., total);
+    let fade = (total - solid).max(0.);
+    ui.paint(x, y, w, total, |c| {
+        use skia_safe::gradient::{Colors, Gradient, Interpolation, shaders};
+        let stop = |t: f32| (solid + fade * t) / total;
+        let alpha = |a: f32| color.with_a((color.a() as f32 * a).round() as u8).into();
+        let (colors, positions): (Vec<skia_safe::Color4f>, Vec<f32>) = if fade <= 0.01 {
+            (vec![alpha(1.), alpha(1.)], vec![0., 1.])
+        } else if solid <= 0.01 {
+            (
+                vec![alpha(1.), alpha(0.70), alpha(0.26), alpha(0.04), alpha(0.)],
+                vec![0., 0.26, 0.58, 0.84, 1.],
+            )
+        } else {
+            (
+                vec![
+                    alpha(1.),
+                    alpha(1.),
+                    alpha(0.70),
+                    alpha(0.26),
+                    alpha(0.04),
+                    alpha(0.),
+                ],
+                vec![0., stop(0.), stop(0.26), stop(0.58), stop(0.84), 1.],
+            )
+        };
+        let gradient = Gradient::new(
+            Colors::new(&colors, Some(&positions), skia_safe::TileMode::Clamp, None),
+            Interpolation::default(),
+        );
+        let mut paint = skia_safe::Paint::default();
+        paint.set_shader(shaders::linear_gradient(
+            ((0., 0.), (0., total)),
+            &gradient,
+            None,
+        ));
+        c.draw_rect(Rect::from_wh(w, total), &paint);
     });
 }
 
