@@ -12,8 +12,8 @@
 |---|---|---|---|---|
 | **M0** | 原生底座 + L1 原语 + `Me` 试点 | ✅ 已通过审阅 | `116b669` | `src/me.rs`（-258 行）、`Row::Profile/Shortcuts/Links/Recent` |
 | **Wave 1** | **M1** 全局壳层与浮层 + L2 公共原语 + `<TextInput>` + `VirtualGrid/List` + `<VideoCard>` | ✅ 已通过门禁 | `59d24ee` | 整删 `src/chrome.rs`（-425）、`src/chrome/navigation.rs`（-757）、`src/menu_ui.rs`（-1,122）、`src/app/popup.rs`（-397）；去绘制 `src/glass.rs`（-784）、`src/controls.rs` 迷你栏（-466）、`src/app/overlay_motion.rs`（-262）、`src/app/render.rs` 弹窗与菜单（-187） |
-| **Wave 2** | **M2** `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` | 🟡 即将启动 | — | 目标：`src/settings_ui.rs`、`src/extensions.rs`（UI）、对应 `Row` & `WidgetTree.position` |
-| **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` | ⬜ 待启动 | — | 目标：`src/tiles.rs`、`src/search_ui.rs`、`src/library_ui.rs`、`WidgetTree.transition` + 首次 release `perf` 对标 |
+| **Wave 2** | **M2** `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` | ✅ 已通过门禁 | `e8da631` | 整删 `src/settings_ui.rs`（-3,225）、`ActionList.ts`（-123）、`Guest.ts`（-99）；清零 `src/library_ui.rs` 消息/下载 UI（-1,383）；清除 `src/extensions.rs` 主页面绘制（仅保留 `drawer=true` 临时抽屉兜底于 `src/drawer_extensions.rs` 供 M6 随 `src/drawer.rs` 整删）；删全部 15 个 M2 `Row`、`Header::Messages`、`WidgetTree.position` / `Mounted.positions` |
+| **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` | 🟡 即将启动 | — | 目标：`src/tiles.rs`、`src/search_ui.rs`、`src/library_ui.rs`、`WidgetTree.transition` + 首次 release `perf` 对标 |
 | **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动 | — | 目标：`src/social_ui.rs`、`src/tabs.rs`、`WidgetTree.lane` |
 | **Wave 5** | **M6** 播放核心 + 总清场 + 终验 | ⬜ 待启动 | — | 目标：`src/watch.rs`（UI）、`src/drawer.rs`、`src/controls.rs`、`src/tracks/panel.rs`、`src/ui.rs`、`src/components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
 
@@ -85,6 +85,40 @@
 
 ---
 
+## Wave 2（M2）已交付资产清单（供 Wave 3–5 直接复用）
+
+### 1. Rust 清场、非绘制投影与原生桥扩展
+- **实质删除旧 Rust UI 与 TS 过渡胶水（不含平移的临时抽屉兜底）**：
+  - 整文件删除（-3,447 行）：`src/settings_ui.rs`（-3,225 行）、`app/components/ActionList.ts`（-123 行）、`app/pages/Messages/components/Guest.ts`（-99 行，彻底清除 `tree.outlet('messageIcon')`）。
+  - 剥离旧 Rust UI 绘制：`src/library_ui.rs`（-1,383 行净删，全部 `Messages` 与 `Downloads` UI 控件与列表绘制清零）、`src/extensions.rs`（主页面 UI 绘制全部清零且移除 Skia/`Ui`/Components/Tabs 依赖，仅保留纯插件状态/授权/沙箱会话并新增 `catalog_projection` / `detail_projection` / `resolve_intent`；播放抽屉 `drawer=true` 临时兜底拆分至 `src/drawer_extensions.rs` 1,113 行，待 M6 随 `src/drawer.rs` 一并整删）。
+  - 收敛中间桥接与死代码：`src/app/render.rs`（-150 行旧 M2 分支）、`src/bindings/view.rs`（-45 行，删 `Header::Messages`、`Mounted.positions`、`Composition.catalog` 及全部 15 个 M2 `Row` 变体）、`app/contracts/sections.ts`（-127 行，删 `WidgetTree.position`、`Plan.catalog`、`Plan.pinned: 'messages'`、`Snapshot.{account,login,catalog,extension}`、`List.{storageSummary,taskTabs,taskList}` 及 15 个 M2 `Row`）、`app/layouts/MainLayout.ts`（删除 `positions` Map、`tree.position` 及返回值 `positions`）、`src/components.rs`（删 `Avatar::Profile`）、`src/tabs.rs`（删 `Entry::with_dot`）、`src/scene.rs`（删 `settings_text`）、`src/bindings/mod.rs` + `app/App.ts`（删废弃 `bridge.preferences`）。
+- **新增非绘制 Rust 数据投影与原生宿主桥**：
+  - [src/m2_projection.rs](../src/m2_projection.rs)（1,149 行，含单测）：4 页零本地路径/零凭证只读投影（`settings_projection`、`login_projection`、`messages_projection`、`downloads_projection`）与宿主权威 Intent 解析器（`resolve_settings_action`、`resolve_login_action`、`resolve_message_action`、`resolve_download_action`）。
+  - [src/bindings/extension_panel_host.rs](../src/bindings/extension_panel_host.rs)（392 行）：为 MBX 3 隔离沙箱面板 `src/extension_panel.rs::Frame.picture` 提供 Scope 托管的响应式原生图片绑定（`__lim_extension_panel`），保留完整子 VM 隔离与权限边界。
+  - [src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs) & [app/native/uiIntents.ts](../app/native/uiIntents.ts)：将 `UiIntentStore` 升级为封闭枚举 `UiIntent`，新增 24 键静态设置白名单 `settingsUpdate` 及 `settingsAction` / `loginAction` / `messageAction` / `downloadAction` / `extensionAction`（零通配符）。
+  - [src/library.rs](../src/library.rs)：`downloads.remove` 支持批量 `payload["batch"]` 删除。
+  - **ScrollStore → VirtualList 视口同步桥**（[src/app/input.rs](../src/app/input.rs) `sync_ts_scroll_offset`、[src/script.rs](../src/script.rs) `sync_scroll_offsets`、[app/native/scroll.ts](../app/native/scroll.ts)、[app/components/VirtualList.ts](../app/components/VirtualList.ts)）：滚轮/手势滚动每累积 ≥96dp（或停止/滚轮 ≥24dp）节流回写偏移到 TS `VirtualList`，驱动视口切片与 `onEndReached` 且无逐帧 JS 重入。
+
+### 2. 新增全局基础设施与 L2 增强（Wave 3–5 直接受益）
+- **`app/native/layoutMeasure.ts`**（`observeNodeLayout` / `markObservedLayoutsDirty` / `syncObservedLayouts`）：解决 LIM `NodeShape::SelfBox` 直角与 `NodeShape::RRect` 需 Taffy 实测尺寸的全局难题。已接入 `Button`、`Card`、`Badge`、`Chip`、`Tabs`、`SegmentedControl`、`TextInput`、`VideoCard` 与 `App.ts`（仅在 `present()` / 视口变更 / 新节点挂载后通过单次 `withSpatial` 同步测量并批量回写，稳态 120Hz 动画/滚动/缓存封面帧零额外开销），卸载自动反注册零泄漏。
+- **L2 组件扩展**：`lucide.ts` 补齐 `'qr-code'`（共 84 个图标）；`Avatar` 支持 `background` prop；`Tabs` 的 `TabItem` 支持红点 `dot`；`SegmentedControl` 支持 `pill: true` 全胶囊样式；`EmptyState` 放宽 `DESCRIPTION_MAX_WIDTH` 至 `380dp` 避免中文提示孤字换行。
+- **纯 TS 路由安全隔离**：[app/router/pages.ts](../app/router/pages.ts) 新增 `resolveNativeRoute`（处理 `plugin` 缺省 `pluginId` 自动回退 `plugins`），全部 7 页（`me` + M2 6 页）接入 `isNativePage` / `mountNativePage`；[app/layouts/MainLayout.ts](../app/layouts/MainLayout.ts) 追踪 `activeNativeRoute`，防止原生页之间切换时把新页地址同步到即将卸载的旧页 `sync`。
+
+### 3. M2 6 页纯 TS Store / View 与测试资产
+- **契约**：[app/contracts/m2.ts](../app/contracts/m2.ts)（6 页零敏只读投影与 `M2PageFrame`）。
+- **Settings**：[app/stores/settings/page.ts](../app/stores/settings/page.ts)（含与旧 Rust 1:1 对齐的 ReDoS 防护正则校验）+ [app/pages/Settings/sectionsView.ts](../app/pages/Settings/sectionsView.ts) + [app/pages/Settings/view.ts](../app/pages/Settings/view.ts) + [app/pages/Settings/settings.test.ts](../app/pages/Settings/settings.test.ts)（10 tests / 249 assertions），覆盖全部 9 分区。
+- **Login**：[app/stores/login/index.ts](../app/stores/login/index.ts) + [app/pages/Login/view.ts](../app/pages/Login/view.ts)（QR 走 `Image(role: 'qr', fit: 'contain')`、SkSL `FrameClock` 旋转加载遵守 `reducedMotion`）+ [app/pages/Login/view.test.ts](../app/pages/Login/view.test.ts)（7 tests / 199 assertions）。
+- **Messages**：[app/stores/messages/index.ts](../app/stores/messages/index.ts) + [app/pages/Messages/view.ts](../app/pages/Messages/view.ts)（未登录 `EmptyState`、吸顶 `Tabs` 桌面左对齐/手机等宽、不支持提示条、变高 `VirtualList` + 乐观点赞与回复跳转）+ [app/pages/Messages/messages.test.ts](../app/pages/Messages/messages.test.ts)（10 tests / 156 assertions）。
+- **Downloads**：[app/stores/downloads/page.ts](../app/stores/downloads/page.ts) + [app/pages/Downloads/view.ts](../app/pages/Downloads/view.ts)（容量汇总卡 + 预设上限 `Chip` 展开动效 + 全胶囊 `SegmentedControl` + 全部连播/批量管理 + 5 态下载任务 `VirtualList` + `EmptyState`）+ [app/pages/Downloads/downloads.test.ts](../app/pages/Downloads/downloads.test.ts)（8 tests / 233 assertions）。
+- **Plugins & Plugin**：[app/stores/plugins/index.ts](../app/stores/plugins/index.ts) + [app/pages/Plugins/view.ts](../app/pages/Plugins/view.ts) + [app/pages/Plugin/ExtensionPanelSurface.ts](../app/pages/Plugin/ExtensionPanelSurface.ts) + [app/pages/Plugin/view.ts](../app/pages/Plugin/view.ts) + [app/pages/Plugins/plugins-pages.test.ts](../app/pages/Plugins/plugins-pages.test.ts)（11 tests / 159 assertions）。
+
+### 4. Wave 2 门禁验收摘要
+- **工程与契约全绿**：`CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target just check` 0 警告、0 失败（`tsc --noEmit`、`oxlint` 277 文件、`oxfmt --check` 274 文件、`ownership.py --check`、`bun test ./app` 375 pass / 35,390 assertions、`unittest discover tests` 全绿含 `test_vm_contract.py` 7/7、`cargo test --locked --workspace --features fixtures` 460 lib + 2 bin + 12 `host_driver` 含 Android 插件面板加载/重载与新增 `m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown` 零泄漏验证、MBX 测试全绿）。
+- **视觉基线与对比**：对 `settings`、`settings-dark`、`settings-navigation`、`settings-shortcuts`、`login-signed-in`、`messages`、`downloads`、`plugins` × 3 视口（24 张截图）跑 `tests/compare.py`（保存到未提交的 `artifacts/ts-ui-m2/{baseline,after}-compare`）并逐页人工目视比对：基线对照桌面端 `settings`/`settings-dark`/`login-signed-in`/`messages`/`plugins` RGB MAE `0.65–1.18`，零破版、零重叠、零错色、零缺图，全圆角/胶囊描边/暗色主题对齐基线（`downloads` 仅在空态引入了章程要求的 `EmptyState` 图标徽章）。
+- **边界守恒**：零新增 `WidgetTree` / `Plan.rows` / `outlet` / `position`，零触碰 `lim/`、`src/core/`、`src/host/`。
+
+---
+
 ## 踩坑备忘（每波必读，避免重复踩坑）
 
 1. **Taffy 0.16 包含块**：含 `Position.Absolute` 角标/浮层的容器必须显式写 `position: t.Position.Relative`，否则绝对定位子节点会逃逸到祖先容器。
@@ -94,6 +128,10 @@
 5. **硬件与 `CARGO_TARGET_DIR`**：本机 4 核 CPU / 20 GiB 可用内存，子 Agent 严禁并发 `cargo build/test`；总调度统一使用 `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target`。
 6. **`batch()` 内读取动效状态必踩坑（M1 新增）**：在 `@lim/signals-runtime` 中 `watch()` 副作用在 `batch()` 退出并执行 `flushAll()` 后才触发；任何桥接回调（如 `syncPageScrollable` / `dispatch_interaction`）若需向 Rust 返回 `active()` / `animating` 状态，**必须**在 `batch() + flushAll()` 之后再读取，且 Rust 侧必须把返回的新 `nav_active` / `mini_active` 同步回 `Script.animating`，否则 `prepare_scene` 会走快速早退分支导致动画首帧停滞。
 7. **`Popover` / `ModalSheet` 同帧 `t=0` 立即关闭（M1 新增）**：关闭分支不可因 `currentProgress <= 0` 跳过退场冻结，仅在 `reducedMotion === true` 时立即归零，否则快速点击开合时无法触发退场动画与冻结态。
-8. **Wave 2 起手提示**：
-   - `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` 可直接组合 M1 已交付的 `Switch`、`Tabs` / `SegmentedControl`、`TextInput`、`Badge` / `Chip`、`SectionHeader`、`EmptyState`、`VirtualList`、`ModalSheet`、`Menu`、`TopBar`（`MainLayout` 已内置固定顶栏，无需各页手写返回头）。
-   - 纯 TS 新页继续遵循 `app/router/pages.ts`（`isNativePage` / `mountNativePage`）+ `app/stores/<page>/` 单向流模式；若页面内部有滚动容器且是一级 Tab（如 `Messages`），直接复用 `ScrollView` + `VirtualList` 即可，`Messages` 位于 `selectedIndex >= 2`，底栏自动采用浅色玻璃无需额外同步 `pageScrollable`。
+8. **自动尺寸圆角必须走 `observeNodeLayout`（M2 新增，极其重要）**：LIM 的 `NodeShape::SelfBox` 是直角，`NodeShape::RRect` 必须显式给出 `[0, 0, width, height]`；但在 `onMountNode` 回调执行时 Taffy 尚未排版，`engine().layout(handle)` 返回 `0×0`。任何依赖自动宽高的圆角/描边组件都必须使用 `app/native/layoutMeasure.ts` 的 `observeNodeLayout(handle, cb)` 并在 `onUnmountNode` 调用其清理函数（所有 L2 公共组件已统一接入）。
+9. **原生路由间直切与 `App.ts` 投影合流（M2 新增）**：`MainLayout.ts` 在 `batch()` 内同步 `activeNativeSync` 前必须校验 `activeNativeRoute === nextNative`，避免将目标页 `Address` 误同步给即将卸载的旧页；凡由 TS Owner 持有的即时状态（如 `selectors.notice()`、`selectors.unread()`、`selectors.preferenceValues()`、`selectors.queueVisible()`）需在 `App.ts::present()` 中合流进对应只读投影，且 Rust 侧投影必须兼顾 `page.extra["authRequired"] == true` 门禁。
+10. **Wave 3（M3 + M4）起手提示**：
+   - `Home` / `Ranking` / `Search` / `Favorites` / `History` / `WatchLater` 可直接复用 M1+M2 已就绪且已修复自动圆角测量的 `VirtualGrid`、`VirtualList`（含原生 `ScrollStore` 偏移回写桥）、`VideoCard`、`TextInput`、`Tabs` / `SegmentedControl(pill: true)`、`Chip`、`SectionHeader`、`EmptyState`、`Menu`、`ModalSheet`。
+   - 共享封面转场（`cover-in` / `cover-out`）是 M3 的核心难点：迁移 `Home` / `Ranking` / `Search` 时需在 `VideoCard` 挂载阶段向 Rust 暴露稳定的封面锚点句柄（对应现有 `scene.visible_media` / `CoverAnchor`），避免破坏 `app/motion-reference.test.ts` 与共享元素封面飞行动画。
+   - M3+M4 完成后按章程执行 `src/tiles.rs`、`src/search_ui.rs`、`src/library_ui.rs`（剩余全部）与 `WidgetTree.transition` 清场，并执行首次 `release` `perf` 基线对标。
+   - `src/drawer_extensions.rs` 是 M2 为隔离 `src/extensions.rs` 而暂留的 `drawer=true` 旧抽屉临时兜底，Wave 5（M6）迁移播放抽屉时需随 `src/drawer.rs` 一并整文件删除。
